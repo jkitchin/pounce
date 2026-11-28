@@ -26,7 +26,7 @@
 //! so that minimizing them solves the model. The original sense is exposed
 //! as [`PyNlProblem::minimize`].
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
@@ -60,12 +60,11 @@ use crate::nl_expr::{INLINE_DEPTH, MAX_DEPTH, expr_depth, on_deep_stack, on_work
 //
 // Concurrency is still the GIL's: every `&self` method below borrows
 // `tnlp` and evaluates without releasing the GIL, so the `RefCell`
-// borrows of two threads can never overlap. For the same reason the
-// evaluation walks are pinned serial (`NlTnlp::set_serial_eval`, gh#1271):
-// waiting on the Rayon pool while holding the GIL deadlocks against any pool
-// worker that is itself waiting for the GIL, e.g. a `solve_nlp_batch`
-// callback. Any future method that wants
-// to release the GIL around an evaluation must first take the `NlTnlp`
+// borrows of two threads can never overlap. Holding the GIL also means an
+// evaluation must not wait on the Rayon pool while a pool worker may be
+// waiting for the GIL; `eval_tnlp` picks the serial walk in exactly those
+// cases (gh#1271). Any future method that wants to release the GIL around
+// an evaluation must first take the `NlTnlp`
 // out of the `RefCell` (as `clone_tnlp` does for the batch path) rather
 // than hold a borrow across the release.
 #[pyclass(module = "pounce", name = "NlProblem")]
@@ -324,8 +323,7 @@ impl PyNlProblem {
     /// Objective value `f(x)`.
     fn objective(&self, x: &Bound<'_, PyAny>) -> PyResult<Number> {
         let xv = decode_vec(x, self.n, "objective: x")?;
-        self.tnlp
-            .borrow_mut()
+        self.eval_tnlp()
             .eval_f(&xv, true)
             .ok_or_else(|| PyValueError::new_err("objective evaluation failed"))
     }
@@ -338,7 +336,7 @@ impl PyNlProblem {
     ) -> PyResult<Bound<'py, PyArray1<Number>>> {
         let xv = decode_vec(x, self.n, "gradient: x")?;
         let mut grad = vec![0.0; self.n];
-        if !self.tnlp.borrow_mut().eval_grad_f(&xv, true, &mut grad) {
+        if !self.eval_tnlp().eval_grad_f(&xv, true, &mut grad) {
             return Err(PyValueError::new_err("gradient evaluation failed"));
         }
         Ok(grad.into_pyarray_bound(py))
@@ -352,7 +350,7 @@ impl PyNlProblem {
     ) -> PyResult<Bound<'py, PyArray1<Number>>> {
         let xv = decode_vec(x, self.n, "constraints: x")?;
         let mut g = vec![0.0; self.m];
-        if !self.tnlp.borrow_mut().eval_g(&xv, true, &mut g) {
+        if !self.eval_tnlp().eval_g(&xv, true, &mut g) {
             return Err(PyValueError::new_err("constraint evaluation failed"));
         }
         Ok(g.into_pyarray_bound(py))
@@ -366,7 +364,7 @@ impl PyNlProblem {
     ) -> PyResult<(Bound<'py, PyArray1<Index>>, Bound<'py, PyArray1<Index>>)> {
         let mut rows = vec![0 as Index; self.nnz_jac];
         let mut cols = vec![0 as Index; self.nnz_jac];
-        let ok = self.tnlp.borrow_mut().eval_jac_g(
+        let ok = self.eval_tnlp().eval_jac_g(
             None,
             false,
             SparsityRequest::Structure {
@@ -389,7 +387,7 @@ impl PyNlProblem {
     ) -> PyResult<Bound<'py, PyArray1<Number>>> {
         let xv = decode_vec(x, self.n, "jacobian: x")?;
         let mut values = vec![0.0; self.nnz_jac];
-        let ok = self.tnlp.borrow_mut().eval_jac_g(
+        let ok = self.eval_tnlp().eval_jac_g(
             Some(&xv),
             true,
             SparsityRequest::Values {
@@ -411,7 +409,7 @@ impl PyNlProblem {
     ) -> PyResult<(Bound<'py, PyArray1<Index>>, Bound<'py, PyArray1<Index>>)> {
         let mut rows = vec![0 as Index; self.nnz_h];
         let mut cols = vec![0 as Index; self.nnz_h];
-        let ok = self.tnlp.borrow_mut().eval_h(
+        let ok = self.eval_tnlp().eval_h(
             None,
             false,
             1.0,
@@ -448,7 +446,7 @@ impl PyNlProblem {
             None => vec![0.0; self.m],
         };
         let mut values = vec![0.0; self.nnz_h];
-        let ok = self.tnlp.borrow_mut().eval_h(
+        let ok = self.eval_tnlp().eval_h(
             Some(&xv),
             true,
             obj_factor,
@@ -521,8 +519,7 @@ impl PyNlProblem {
             None => None,
         };
         let mut out = vec![0.0; self.n * dirs.k];
-        self.tnlp
-            .borrow_mut()
+        self.eval_tnlp()
             .hessian_vector_products(
                 &xv,
                 &dirs.data,
@@ -590,6 +587,25 @@ impl PyNlProblem {
 }
 
 impl PyNlProblem {
+    /// Borrow the tape for an evaluation from Python, first deciding whether
+    /// this call may use the parallel walks (gh#1271).
+    ///
+    /// Every evaluator here runs with the GIL held and the `RefCell`
+    /// borrowed. A parallel walk waits on the global Rayon pool, so it
+    /// deadlocks if any pool worker is waiting for the GIL. Inside pounce
+    /// the only such workers are `solve_nlp_batch`'s callback instances, so
+    /// the walk goes serial exactly when one of those batches is in flight
+    /// (this call may come from another Python thread) or when this call is
+    /// itself on a Rayon worker (a callback evaluating its tape). Otherwise,
+    /// e.g. a pyomo_pounce or `pounce.sensitivity` single solve whose
+    /// callbacks run on the calling thread, it keeps the parallel walks.
+    /// The two walks give bit-identical values.
+    fn eval_tnlp(&self) -> RefMut<'_, NlTnlp> {
+        let mut tnlp = self.tnlp.borrow_mut();
+        tnlp.set_serial_eval(crate::nlp_batch::python_eval_must_be_serial());
+        tnlp
+    }
+
     /// Build the pyclass around an owned `NlTnlp`, capturing the
     /// metadata the getters serve. `what` labels error messages.
     pub(crate) fn from_tnlp(
@@ -616,13 +632,6 @@ impl PyNlProblem {
             .iter()
             .map(|c| (c.row, c.var, c.flags))
             .collect();
-        // Every evaluator below runs with the GIL held and the `RefCell`
-        // borrowed, so it must never wait on the global Rayon pool: a
-        // callback batch (`solve_nlp_batch`) runs its instances on that pool
-        // and each callback waits for the GIL, which deadlocks against a
-        // parallel walk started here (gh#1271). The serial walk is
-        // bit-identical; `clone_tnlp` releases the flag for native batches.
-        tnlp.set_serial_eval(true);
         Ok(PyNlProblem {
             tnlp: RefCell::new(tnlp),
             n,
@@ -652,8 +661,9 @@ impl PyNlProblem {
         // The clone copies the `Expr` trees along with the tapes, so it
         // recurses once per level of nesting (pounce#472).
         let mut clone = on_deep_stack(self.expr_depth, move || tnlp.clone());
-        // The clone is solved natively on a pool worker with the GIL
-        // released, so it gets the parallel walks back (gh#1271).
+        // The flag holds whatever the last Python call chose. The clone is
+        // solved natively on a pool worker with the GIL released, so it gets
+        // the parallel walks back (gh#1271).
         clone.set_serial_eval(false);
         clone
     }

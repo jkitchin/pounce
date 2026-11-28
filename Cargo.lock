@@ -1132,6 +1132,7 @@ dependencies = [
  "pounce-solve-report",
  "pounce-studio-pyo3",
  "pyo3",
+ "rayon",
  "tracing",
 ]
 

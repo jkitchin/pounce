@@ -24,8 +24,9 @@ pytest.importorskip("numpy")
 TIMEOUT_S = 120
 
 # Deterministic form (the issue's repro2.py): one pool thread, held inside a
-# callback, while the main thread evaluates an unrelated tape whose Hessian is
-# above the parallel gate (2 colors x 1024 rows).
+# callback, while the main thread evaluates an unrelated tape large enough that
+# all three walks cross their size gates: 4096 rows (constraints gate 4096),
+# 8192 Jacobian nonzeros (gate 4096), 2 colors x 4096 Hessian pairs (gate 1024).
 CROSS_THREAD = textwrap.dedent(
     """
     import threading, time
@@ -33,7 +34,7 @@ CROSS_THREAD = textwrap.dedent(
     import pounce
 
     a, b = (pounce.NlExpr.var(i) for i in range(2))
-    tape = pounce.build_nl_problem(2, a, constraints=[a * a * b] * 1024)
+    tape = pounce.build_nl_problem(2, a, constraints=[a * a * b] * 4096)
     ready = threading.Event()
 
     class Quadratic:  # never touches `tape`
@@ -60,12 +61,12 @@ CROSS_THREAD = textwrap.dedent(
     worker = threading.Thread(target=solve_batch)
     worker.start()
     assert ready.wait(30)
-    h = tape.hessian([1.0, 1.0], lam=np.ones(1024))
+    h = tape.hessian([1.0, 1.0], lam=np.ones(4096))
     g = tape.constraints([1.0, 1.0])
     j = tape.jacobian([1.0, 1.0])
     worker.join()
-    assert list(h) == [2048.0, 2048.0], list(h)
-    assert len(g) == 1024 and len(j) == 2048
+    assert list(h) == [8192.0, 8192.0], list(h)
+    assert len(g) == 4096 and len(j) == 8192
     assert out["statuses"] == [0, 0], out
     print("OK")
     """

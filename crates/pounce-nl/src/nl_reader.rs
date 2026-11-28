@@ -8048,11 +8048,17 @@ mod tests {
     /// gh#1271: `set_serial_eval(true)` closes all three parallel gates on a
     /// model large enough to open every one of them, and `Clone` carries the
     /// flag, so the Python batch path's `clone_tnlp` must reset it (it does).
-    /// The env override is not touched here: it is process-wide and would
-    /// race the other tests in this binary; the flag is checked before it.
+    /// The env override is not set here: it is process-wide and would race
+    /// the other tests in this binary. The flag is checked before it.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn serial_eval_closes_every_parallel_gate() {
+        // The override bypasses the size gates this test checks, so under it
+        // the "every gate open" assertions would prove nothing: skip.
+        if std::env::var_os("POUNCE_NL_PARALLEL_EVAL").is_some() {
+            eprintln!("skipped: POUNCE_NL_PARALLEL_EVAL is set");
+            return;
+        }
         use super::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp};
         let rows = 5000;
         let n = rows + 2;
@@ -8076,10 +8082,8 @@ mod tests {
         })
         .expect("model builds");
         let mut t = NlTnlp::new(prob);
-        let gates = |t: &NlTnlp| {
-            std::env::var("POUNCE_NL_PARALLEL_EVAL").is_ok()
-                || (t.hess_flat_parallel() && t.eval_g_parallel() && t.jac_flat_parallel())
-        };
+        let gates =
+            |t: &NlTnlp| t.hess_flat_parallel() && t.eval_g_parallel() && t.jac_flat_parallel();
         assert!(!t.serial_eval());
         assert!(
             gates(&t),

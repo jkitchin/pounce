@@ -1947,3 +1947,44 @@ check a fix, run `scaled_feasible_a` at `qp_hsde=no` with presolve on, and
 expect about 24 iterations. Then check that `solver_selection=qp-ipm` at
 defaults certifies again (`Optimal`, at most 200 iterations). The sweep should
 then show `scaled_feasible_a` back on `cvx-qp` on both legs.
+
+## Python `NlProblem`: serial evaluation during a callback `solve_nlp_batch` (gh#1271)
+
+*Measured on `claude/festive-darwin-ot7z6k` (PR #1272), 4 cores. Recorded
+2026-11-28.*
+
+**What it costs.** `NlProblem.constraints`, `jacobian` and `hessian` hold the
+GIL while they evaluate. While a callback `solve_nlp_batch` is in flight (its
+instances run on the global Rayon pool, and every callback waits for the GIL),
+or when the call comes from a Rayon worker, they take the serial walks, because
+a parallel walk would wait on that pool and deadlock. Everywhere else they keep
+the parallel walks. On the banded model of `parallel_hessian_matches_serial.rs`
+(`sin(x_i·x_{i+1}) + x_{i+1}²·x_{i+2}`), best of 15, parallel → serial:
+
+| rows | `constraints` | `jacobian` | `hessian` |
+|---|---|---|---|
+| 20 000 | 0.23 → 0.49 ms | 0.60 → 1.16 ms | 1.43 → 3.45 ms |
+| 200 000 | 1.62 → 8.59 ms | 3.46 → 14.12 ms | 16.14 → 38.93 ms |
+
+So a callback that evaluates a large tape inside a batch, or another Python
+thread doing so while one runs, pays the serial column. Before gh#1271 that
+case deadlocked, or (on two pool threads) ran parallel walks that competed with
+the batch's own instances for the same cores; how much of the parallel column
+it could ever have realized there is not measured.
+
+**What was tried.** The first version of the fix pinned every Python
+`NlProblem` evaluation serial. That cost the serial column on every single
+solve `pyomo_pounce` and `pounce.sensitivity` run through `NlProblem`
+callbacks, which cannot deadlock, and was narrowed to the in-flight count
+(`nlp_batch::python_eval_must_be_serial`) in review.
+
+**What would lift it.** Release the GIL around the walk, with the `NlTnlp`
+taken out of the `RefCell` first (gh#1271's option 2), so a pool worker waiting
+for the GIL can make progress. A callback on a Rayon worker would still need the
+serial walk, or a nested `par_iter` steals batch instances.
+
+**How to tell whether a fix works.**
+`python/tests/test_nl_problem_gil_deadlock_gh1271.py` must still pass (every
+leg deadlocks if a parallel walk runs under the GIL while a callback batch is in
+flight). Then time `hessian` on a tape of 200 000 rows from a second Python
+thread while a callback batch runs, and expect the parallel column.
