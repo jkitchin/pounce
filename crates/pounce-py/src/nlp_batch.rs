@@ -18,12 +18,15 @@
 //! support warm-start chaining (`warms=`) and opt-in identical-
 //! sparsity backend pooling (`share_structure=`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use pounce_algorithm::IpoptApplication;
+
 use pounce_algorithm::application::{
     default_backend_factory, feral_config_from_options, ma57_config_from_options,
 };
@@ -45,6 +48,49 @@ use std::sync::Arc;
 use crate::nl_problem::PyNlProblem;
 use crate::problem::{PyProblem, extract_f64_vec, status_message};
 use crate::tnlp_bridge::PyTnlp;
+
+/// Parallel callback batches currently running with the GIL released
+/// (gh#1271).
+///
+/// Their instances run on the global Rayon pool and every Python callback
+/// waits for the GIL, so while one is in flight a GIL holder must not wait on
+/// that pool. It only changes under the GIL (raised before `allow_threads`,
+/// dropped after it returns), and a Python `NlProblem` evaluation reads it
+/// under the GIL and keeps the GIL for its whole walk, so no batch can start
+/// mid-walk: a walk that saw zero cannot be joined by a GIL-waiting worker.
+static CALLBACK_BATCHES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII count in [`CALLBACK_BATCHES_IN_FLIGHT`]; dropping it, on any exit
+/// path including a panic, takes the count back down.
+struct CallbackBatchInFlight;
+
+impl CallbackBatchInFlight {
+    fn enter() -> Self {
+        CALLBACK_BATCHES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CallbackBatchInFlight {
+    fn drop(&mut self) {
+        CALLBACK_BATCHES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether a Python-side `NlProblem` evaluation, which holds the GIL, must
+/// take the serial walks (gh#1271): when a callback batch is in flight (its
+/// workers may be waiting for the GIL), or when the caller is itself a Rayon
+/// worker.
+///
+/// The count is what both reproducers need: a callback evaluating its own
+/// tape always runs inside a counted batch. Measured by removing each half:
+/// without the count the cross-thread case deadlocks; without the worker
+/// check every case still passes. The worker check is kept as a cheap guard
+/// for a future path that runs Python on the pool outside `solve_nlp_batch`,
+/// where a nested `par_iter` would steal work that then waits for the GIL.
+pub(crate) fn python_eval_must_be_serial() -> bool {
+    CALLBACK_BATCHES_IN_FLIGHT.load(Ordering::SeqCst) > 0 || rayon::current_thread_index().is_some()
+}
 
 /// Options decoded from the user dict, in the three value classes the
 /// `OptionsList` distinguishes. Plain data — `Sync`, shared by the
@@ -561,6 +607,14 @@ pub fn solve_problem_batch<'py>(
         bridges.push(PyTnlp::new(init));
     }
 
+    // Raised under the GIL before it is released, dropped after it is
+    // re-acquired: while it is up, a Python `NlProblem` evaluation on any
+    // thread stays off the Rayon pool these callbacks wait on (gh#1271).
+    // Only a parallel batch puts callbacks on the pool: a sequential one
+    // runs every instance on this thread, so no pool worker ever waits for
+    // the GIL and the count would only cost the walks their speed. If this
+    // thread is itself a pool worker, the worker check covers it.
+    let _in_flight = parallel.then(CallbackBatchInFlight::enter);
     let results: Vec<NlpBatchResult> = py.allow_threads(move || {
         let configure = |i: usize, app: &mut IpoptApplication| {
             configure_worker(app, &per_instance[i], parallel, pool.as_ref())
@@ -595,5 +649,42 @@ mod tests {
     fn py_tnlp_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<super::PyTnlp>();
+    }
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::{CALLBACK_BATCHES_IN_FLIGHT, CallbackBatchInFlight, python_eval_must_be_serial};
+    use std::sync::atomic::Ordering;
+
+    /// gh#1271: each branch of the policy. At rest a Python evaluation keeps
+    /// the parallel walks (the pyomo_pounce / sensitivity single-solve case);
+    /// a callback batch in flight, or a caller on a Rayon worker, forces
+    /// serial; and the guard takes the count back down, including on unwind.
+    /// One test, because the count is process-wide.
+    #[test]
+    fn serial_exactly_when_a_pool_worker_may_wait_for_the_gil() {
+        assert_eq!(CALLBACK_BATCHES_IN_FLIGHT.load(Ordering::SeqCst), 0);
+        assert!(!python_eval_must_be_serial(), "at rest: parallel allowed");
+        {
+            let _a = CallbackBatchInFlight::enter();
+            let _b = CallbackBatchInFlight::enter();
+            assert!(python_eval_must_be_serial(), "batch in flight");
+        }
+        assert!(!python_eval_must_be_serial(), "guards dropped");
+        let unwound = std::panic::catch_unwind(|| {
+            let _g = CallbackBatchInFlight::enter();
+            panic!("callback batch panicked");
+        });
+        assert!(unwound.is_err());
+        assert!(!python_eval_must_be_serial(), "guard dropped on unwind");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        assert!(
+            pool.install(python_eval_must_be_serial),
+            "on a Rayon worker"
+        );
     }
 }

@@ -55,6 +55,9 @@ pounce-minima.workspace = true
 # rename to give it a readable path here.
 pounce_studio_pyo3 = { package = "pounce-studio-pyo3", path = "../pounce-studio-pyo3" }
 tracing.workspace = true
+# `rayon::current_thread_index` in `nlp_batch::python_eval_must_be_serial`
+# (gh#1271); already in the tree through pounce-nl and pounce-algorithm.
+rayon = "1"
 pyo3 = { version = "0.22", features = ["abi3-py39"] }
 numpy = "0.22"
 
