@@ -61,12 +61,18 @@ CROSS_THREAD = textwrap.dedent(
     worker = threading.Thread(target=solve_batch)
     worker.start()
     assert ready.wait(30)
-    h = tape.hessian([1.0, 1.0], lam=np.ones(4096))
-    g = tape.constraints([1.0, 1.0])
-    j = tape.jacobian([1.0, 1.0])
+    # The walk under test goes first, while the pool's worker is still held:
+    # before the fix it deadlocked there, so each walk is its own leg.
+    calls = {
+        "constraints": lambda: tape.constraints([1.0, 1.0]),
+        "jacobian": lambda: tape.jacobian([1.0, 1.0]),
+        "hessian": lambda: tape.hessian([1.0, 1.0], lam=np.ones(4096)),
+    }
+    first = calls.pop(WALK)()
+    vals = {WALK: first, **{k: f() for k, f in calls.items()}}
     worker.join()
-    assert list(h) == [8192.0, 8192.0], list(h)
-    assert len(g) == 4096 and len(j) == 8192
+    assert list(vals["hessian"]) == [8192.0, 8192.0], list(vals["hessian"])
+    assert len(vals["constraints"]) == 4096 and len(vals["jacobian"]) == 8192
     assert out["statuses"] == [0, 0], out
     print("OK")
     """
@@ -126,13 +132,13 @@ NESTED = textwrap.dedent(
 )
 
 
-def _run(script, **env):
+def _run(script, prelude="", **env):
     full_env = dict(os.environ)
     full_env.pop("POUNCE_NL_PARALLEL_EVAL", None)
     full_env.update(env)
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", script],
+            [sys.executable, "-c", prelude + script],
             env=full_env,
             capture_output=True,
             text=True,
@@ -154,8 +160,9 @@ def _run(script, **env):
     ],
     ids=["default-gate", "forced-parallel"],
 )
-def test_python_eval_while_callback_batch_holds_pool(env):
-    _run(CROSS_THREAD, **env)
+@pytest.mark.parametrize("walk", ["constraints", "jacobian", "hessian"])
+def test_python_eval_while_callback_batch_holds_pool(env, walk):
+    _run(CROSS_THREAD, prelude=f"WALK = {walk!r}\n", **env)
 
 
 @pytest.mark.parametrize("threads", ["3", "4"])
