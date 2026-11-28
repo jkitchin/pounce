@@ -1948,16 +1948,19 @@ expect about 24 iterations. Then check that `solver_selection=qp-ipm` at
 defaults certifies again (`Optimal`, at most 200 iterations). The sweep should
 then show `scaled_feasible_a` back on `cvx-qp` on both legs.
 
-## Python `NlProblem`: serial evaluation during a callback `solve_nlp_batch` (gh#1271)
+## Python `NlProblem`: serial evaluation during a parallel callback `solve_nlp_batch` (gh#1271)
 
 *Measured on `claude/festive-darwin-ot7z6k` (PR #1272), 4 cores. Recorded
 2026-11-28.*
 
 **What it costs.** `NlProblem.constraints`, `jacobian` and `hessian` hold the
-GIL while they evaluate. While a callback `solve_nlp_batch` is in flight (its
-instances run on the global Rayon pool, and every callback waits for the GIL),
+GIL while they evaluate. While a parallel callback `solve_nlp_batch` is in
+flight (its instances run on the global Rayon pool, and every callback waits
+for the GIL),
 or when the call comes from a Rayon worker, they take the serial walks, because
-a parallel walk would wait on that pool and deadlock. Everywhere else they keep
+a parallel walk would wait on that pool and deadlock. A `parallel=False` batch
+runs its instances on the calling thread, so it does not count. Everywhere else
+they keep
 the parallel walks. On the banded model of `parallel_hessian_matches_serial.rs`
 (`sin(x_i·x_{i+1}) + x_{i+1}²·x_{i+2}`), best of 15, parallel → serial:
 

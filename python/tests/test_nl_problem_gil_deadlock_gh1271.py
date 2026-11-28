@@ -55,7 +55,7 @@ CROSS_THREAD = textwrap.dedent(
         problems = [pounce.Problem(n=1, m=0, problem_obj=Quadratic(), lb=[-2.0],
                                    ub=[2.0], cl=[], cu=[]) for _ in range(2)]
         res = pounce.solve_nlp_batch(problems, x0s=[[1.0], [1.0]],
-                                     options={"print_level": 0})
+                                     options={"print_level": 0}, parallel=PARALLEL)
         out["statuses"] = [info["status"] for _, info in res]
 
     worker = threading.Thread(target=solve_batch)
@@ -162,7 +162,17 @@ def _run(script, prelude="", **env):
 )
 @pytest.mark.parametrize("walk", ["constraints", "jacobian", "hessian"])
 def test_python_eval_while_callback_batch_holds_pool(env, walk):
-    _run(CROSS_THREAD, prelude=f"WALK = {walk!r}\n", **env)
+    _run(CROSS_THREAD, prelude=f"WALK = {walk!r}\nPARALLEL = True\n", **env)
+
+
+@pytest.mark.parametrize("walk", ["constraints", "jacobian", "hessian"])
+def test_python_eval_during_sequential_callback_batch(walk):
+    # A `parallel=False` batch runs its instances on the calling thread, so it
+    # does not raise the in-flight count and the evaluation here takes the
+    # parallel walk. That must still not deadlock: no pool worker is waiting
+    # for the GIL.
+    _run(CROSS_THREAD, prelude=f"WALK = {walk!r}\nPARALLEL = False\n",
+         RAYON_NUM_THREADS="1")
 
 
 @pytest.mark.parametrize("threads", ["3", "4"])

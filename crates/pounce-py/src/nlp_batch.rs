@@ -49,7 +49,8 @@ use crate::nl_problem::PyNlProblem;
 use crate::problem::{PyProblem, extract_f64_vec, status_message};
 use crate::tnlp_bridge::PyTnlp;
 
-/// Callback batches currently running with the GIL released (gh#1271).
+/// Parallel callback batches currently running with the GIL released
+/// (gh#1271).
 ///
 /// Their instances run on the global Rayon pool and every Python callback
 /// waits for the GIL, so while one is in flight a GIL holder must not wait on
@@ -609,7 +610,11 @@ pub fn solve_problem_batch<'py>(
     // Raised under the GIL before it is released, dropped after it is
     // re-acquired: while it is up, a Python `NlProblem` evaluation on any
     // thread stays off the Rayon pool these callbacks wait on (gh#1271).
-    let _in_flight = CallbackBatchInFlight::enter();
+    // Only a parallel batch puts callbacks on the pool: a sequential one
+    // runs every instance on this thread, so no pool worker ever waits for
+    // the GIL and the count would only cost the walks their speed. If this
+    // thread is itself a pool worker, the worker check covers it.
+    let _in_flight = parallel.then(CallbackBatchInFlight::enter);
     let results: Vec<NlpBatchResult> = py.allow_threads(move || {
         let configure = |i: usize, app: &mut IpoptApplication| {
             configure_worker(app, &per_instance[i], parallel, pool.as_ref())

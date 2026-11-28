@@ -593,8 +593,10 @@ impl PyNlProblem {
     /// Every evaluator here runs with the GIL held and the `RefCell`
     /// borrowed. A parallel walk waits on the global Rayon pool, so it
     /// deadlocks if any pool worker is waiting for the GIL. Inside pounce
-    /// the only such workers are `solve_nlp_batch`'s callback instances, so
-    /// the walk goes serial exactly when one of those batches is in flight
+    /// the only such workers are the callback instances of a parallel
+    /// `solve_nlp_batch` (a `parallel=False` one runs them on its calling
+    /// thread), so the walk goes serial exactly when one of those batches is
+    /// in flight
     /// (this call may come from another Python thread) or when this call is
     /// itself on a Rayon worker (a callback evaluating its tape). Otherwise,
     /// e.g. a pyomo_pounce or `pounce.sensitivity` single solve whose
