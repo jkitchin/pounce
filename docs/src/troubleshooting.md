@@ -514,9 +514,24 @@ rung.
 To keep the ladder but bound what it costs, set
 `second_opinion_budget_factor`. At `2`, a solve that declared infeasibility in
 81 iterations and 0.1 s lets the ladder spend at most 162 more iterations and
-0.2 s. The rungs that do not fit are skipped, named in a `pounce: the
-second-opinion budget is spent` line, and listed in the report as
-`second_opinion.skipped_for_budget`.
+0.2 s. The rungs that do not fit are skipped, named in the log, and listed in
+the report as `second_opinion.skipped_for_budget`. On the Wächter–Biegler
+textbook example at `second_opinion_budget_factor=1`:
+
+```
+pounce: second opinion — re-solving with feral_scaling=mc64…
+pounce: feral_scaling=mc64 re-solve did not recover (MaximumIterationsExceeded).
+pounce: the second-opinion budget is spent (14 of 14 iteration(s), 0.005 s of wall
+        time allowed); not running mu_strategy=adaptive, start_point_perturbation=1e-2,
+        presolve=yes (second_opinion_budget_factor bounds the ladder relative to the
+        base solve).
+pounce: keeping the original Infeasible_Problem_Detected verdict; it survived 1
+        independent re-solve(s) (feral_scaling=mc64).
+```
+
+That run is also the warning. The model is feasible, and by default the
+presolve rung recovers its optimum; the budget ran out first, so the wrong
+verdict shipped. A bound trades recoveries for time, and so does `off`.
 
 Which to use depends on how often the verdict is right. When you solve many
 subproblems and most of the infeasible ones are infeasible by construction (a
