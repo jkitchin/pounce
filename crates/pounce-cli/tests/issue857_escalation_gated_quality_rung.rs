@@ -758,8 +758,14 @@ fn an_escalating_infeasibility_verdict_opens_the_quality_rung() {
 #[test]
 fn an_infeasibility_verdict_that_never_escalated_keeps_three_rungs() {
     // Rung 6 (`presolve=yes`, gh#1176) off: this test counts rung 4.
+    //
+    // `infeasible_equalities`, not `issue_372_infeasible_bounds` as before
+    // gh#1277: presolve proves `issue_372` infeasible by bound propagation,
+    // so the ladder now opens no rung on it at all, which says nothing about
+    // rung 4's gate. This model is infeasible, never escalates (`q=0` in the
+    // fixture sweep) and gives presolve nothing to prove.
     let run = solve(
-        "issue_372_infeasible_bounds.nl",
+        "infeasible_equalities.nl",
         &["infeasibility_presolve_retry=no"],
     );
     let lines = ladder_lines(&run.out);

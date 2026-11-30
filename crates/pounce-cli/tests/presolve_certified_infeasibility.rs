@@ -193,17 +193,34 @@ fn presolve_proves_the_contradiction_and_says_so() {
     );
 }
 
-/// With presolve off the numerical path is unchanged — still infeasible, but
-/// the honest weaker verdict and the original 200. Guards against the
-/// certified path quietly becoming the only one.
+/// With presolve off the solve runs, and the second-opinion ladder asks
+/// presolve for a proof before its first rung (gh#1277). On this model
+/// presolve has one, so the run reports it exactly as `presolve=yes` does:
+/// `201`, naming bound propagation. Before gh#1277 this test asserted `200`
+/// here, and the ladder spent four re-solves (27 more iterations) confirming
+/// a verdict that was already proved.
 #[test]
-fn without_presolve_the_numerical_verdict_is_unchanged() {
+fn without_presolve_the_ladder_finds_the_same_proof() {
     let text = solve("off", &["presolve=no"]);
-    let srn = solve_result_num(&text);
+    assert_eq!(solve_result_num(&text), 201, "{text}");
+    assert!(
+        text.contains("detected by presolve: bound propagation"),
+        "{text}"
+    );
+}
 
+/// The uncertified path stays live: a model presolve cannot prove infeasible
+/// keeps the IPM's local verdict and the original `200`.
+/// `circle_parabola_t1p5` is infeasible through a nonlinear row, which bound
+/// propagation does not read and FBBT (off by default) is not asked to.
+/// Guards against the certified path quietly becoming the only one.
+#[test]
+fn without_a_proof_the_numerical_verdict_is_unchanged() {
+    let text = solve_fixture("circle_parabola_t1p5.nl", "no_proof", &["presolve=no"]);
     assert_eq!(
-        srn, 200,
-        "without presolve the verdict is the numerical local one (200):\n{text}"
+        solve_result_num(&text),
+        200,
+        "without a proof the verdict is the numerical local one (200):\n{text}"
     );
     assert!(
         !text.contains("detected by presolve"),
