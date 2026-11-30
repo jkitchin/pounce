@@ -390,40 +390,6 @@ def user_row_names(session):
     return [back.get(nm, nm) for nm in session.con_names]
 
 
-class NlBridge:
-    """cyipopt-style callback object backed by `read_nl` evaluators.
-
-    `pounce.Problem` wants an object with the cyipopt callback names;
-    an `NlProblem` from :func:`pounce.read_nl` or
-    :func:`pounce.build_nl_problem` spells two of them differently.
-    This is the adapter, and it is the same one `pyomo_pounce` uses.
-    """
-
-    def __init__(self, nl):
-        self._nl = nl
-
-    def objective(self, x):
-        return self._nl.objective(x)
-
-    def gradient(self, x):
-        return self._nl.gradient(x)
-
-    def constraints(self, x):
-        return self._nl.constraints(x)
-
-    def jacobianstructure(self):
-        return self._nl.jacobian_structure()
-
-    def jacobian(self, x):
-        return self._nl.jacobian(x)
-
-    def hessianstructure(self):
-        return self._nl.hessian_structure()
-
-    def hessian(self, x, lam, obj_factor):
-        return self._nl.hessian(x, lam, obj_factor)
-
-
 def solve_for_sensitivity(nl, x0=None, options=None, var_names=None,
                           con_names=None, **session_kwargs):
     """Solve `nl` and return a :class:`SensSession` over the held factor.
@@ -448,8 +414,7 @@ def solve_for_sensitivity(nl, x0=None, options=None, var_names=None,
     """
     import pounce
 
-    prob = pounce.Problem(nl.n, nl.m, NlBridge(nl), lb=nl.x_l, ub=nl.x_u,
-                          cl=nl.g_l, cu=nl.g_u)
+    prob = pounce.Problem(nl)
     prob.add_option("bound_relax_factor", 0.0)
     for key, val in (options or {}).items():
         prob.add_option(key, val)

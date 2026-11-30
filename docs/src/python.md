@@ -342,8 +342,29 @@ the same machinery without a file:
 
 Both return the same `NlProblem` class `read_nl` does, with the same
 surface: `objective`, `gradient`, `constraints`, `jacobian` /
-`jacobian_structure`, `hessian` / `hessian_structure`,
+`jacobianstructure`, `hessian` / `hessianstructure`,
 `hessian_vector_product`, and `variant`. They also feed `solve_nlp_batch`.
+
+**Solving one.** `pounce.Problem` takes an `NlProblem` directly and solves
+it on the model's own evaluator, with no Python callbacks. That is the same
+evaluator the CLI and `solve_nlp_batch` use, so it also gets what the model
+knows about itself: linearity, constant derivatives, `.nl` scaling suffixes
+and names. Dimensions, bounds, starting point and complementarity pairs
+come from the model:
+
+```python
+nl = pounce.read_nl("model.nl")
+x, info = pounce.Problem(nl).solve()
+```
+
+The full form `pounce.Problem(n, m, nl, lb=..., ub=..., cl=..., cu=...)`
+also works and is solved natively. Any bound you pass overrides the
+model's, any you leave out is the model's, and `n` and `m` must match it.
+To get per-iteration callbacks, attach a cyipopt `intermediate` callable to
+the model (`nl.intermediate = f`). The method names follow the cyipopt
+protocol `Problem` takes, so an `NlProblem` can also be one block of a
+Python callback object that combines several sources (see
+`notebooks/42_mixing_equations_and_jax.ipynb`).
 
 ```python
 import pounce
@@ -361,7 +382,7 @@ p = pounce.build_nl_problem(
 
 p.objective(p.x0)          # float
 p.gradient(p.x0)           # ndarray[n]
-(x_star, info), = pounce.solve_nlp_batch([p])
+x_star, info = pounce.Problem(p).solve()
 ```
 
 **Linear parts, passed as coefficients.** `con_linear=(indptr, indices,
@@ -586,11 +607,11 @@ per-direction.
 **The result is always dense**, including for sparse input. `∇²L · v` is
 dense in general even when both `∇²L` and `v` are sparse, so a sparse
 return type would advertise an economy the product does not have. When you
-want the sparse Hessian itself, `hessian_structure()` + `hessian(x)` give
+want the sparse Hessian itself, `hessianstructure()` + `hessian(x)` give
 it directly as a COO lower triangle:
 
 ```python
-hr, hc = p.hessian_structure()
+hr, hc = p.hessianstructure()
 lower = sp.coo_matrix((p.hessian(x), (hr, hc)), shape=(p.n, p.n)).tocsr()
 H = lower + lower.T - sp.diags(lower.diagonal())    # full symmetric matrix
 ```

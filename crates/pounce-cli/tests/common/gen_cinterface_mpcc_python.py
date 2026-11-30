@@ -75,13 +75,13 @@ class NlCallbacks:
         return self.nl.constraints(x)
 
     def jacobianstructure(self):
-        return self.nl.jacobian_structure()
+        return self.nl.jacobianstructure()
 
     def jacobian(self, x):
         return self.nl.jacobian(x)
 
     def hessianstructure(self):
-        return self.nl.hessian_structure()
+        return self.nl.hessianstructure()
 
     def hessian(self, x, lagrange, obj_factor):
         return self.nl.hessian(x, lagrange, obj_factor)

@@ -111,9 +111,9 @@ NESTED = textwrap.dedent(
         def jacobian(self, x):
             return self.t.jacobian(x)
         def jacobianstructure(self):
-            return self.t.jacobian_structure()
+            return self.t.jacobianstructure()
         def hessianstructure(self):
-            return self.t.hessian_structure()
+            return self.t.hessianstructure()
         def hessian(self, x, lagrange, obj_factor):
             return self.t.hessian(x, lam=lagrange, obj_factor=obj_factor)
 

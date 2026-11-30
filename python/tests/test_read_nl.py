@@ -41,7 +41,7 @@ def test_read_nl_unconstrained_objective_gradient_hessian():
         assert abs(g[j] - fd) <= 1e-4 * (1 + abs(g[j]))
 
     # Hessian structure and values align in length.
-    hr, hc = p.hessian_structure()
+    hr, hc = p.hessianstructure()
     assert hr.shape == hc.shape == (p.nnz_hess,)
     hv = p.hessian(x)
     assert hv.shape == (p.nnz_hess,)
@@ -66,7 +66,7 @@ def test_read_nl_constrained_jacobian():
     assert c.shape == (p.m,)
     assert np.all(np.isfinite(c))
 
-    jr, jc = p.jacobian_structure()
+    jr, jc = p.jacobianstructure()
     assert jr.shape == jc.shape == (p.nnz_jac,)
     # Indices are within bounds (0-based COO).
     assert jr.min() >= 0 and jr.max() < p.m

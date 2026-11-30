@@ -680,7 +680,7 @@ def covariance(session, params=None, rows=None, sigma_sq=None,
 
     Same scale-and-invert-the-reduced-Hessian recipe as
     ``pounce.curve_fit``, with one difference for NONLINEAR models: this
-    feeds the exact Lagrangian Hessian (via the .nl bridge) and so reports
+    feeds the exact Lagrangian Hessian (the .nl model's own) and so reports
     the OBSERVED-information covariance (the full reduced Hessian),
     whereas ``curve_fit`` factors the Gauss-Newton Hessian and reports
     ``2 sigma^2 (J^T J)^-1`` (the expected-information / scipy convention,

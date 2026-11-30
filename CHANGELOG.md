@@ -9,7 +9,50 @@ changes.
 
 ## [Unreleased]
 
+### Changed
+- **`pounce.Problem` solves a `pounce.NlProblem` natively (gh#1273).**
+  Breaking, with no deprecation aliases:
+  - `NlProblem.jacobian_structure()` / `hessian_structure()` are renamed
+    `jacobianstructure()` / `hessianstructure()`, the cyipopt names
+    `Problem` reads.
+  - `pounce.sensitivity.NlBridge` is removed.
+
+  Before, an `NlProblem` passed as `problem_obj` was taken to have a dense
+  Jacobian and no Hessian. Every `jacobian()` call then failed its length
+  check, and the solve ended in `Invalid_Number_Detected` with the cause only
+  in the log. `NlBridge` and the per-notebook adapters existed to rename the
+  two methods, and still paid a Python round trip per evaluation.
+
+  `Problem` now recognizes an `NlProblem` and solves it on the model's own
+  evaluator, with no Python callbacks and the GIL released. That is the
+  evaluator the CLI and `solve_nlp_batch` use, including its linearity,
+  derivative-constancy proofs, `.nl` scaling suffixes and names; on the
+  issue's model the solve takes the same iterates as `solve_nlp_batch`.
+  Two forms are accepted:
+  - `pounce.Problem(nl).solve()` takes dimensions, bounds, starting point
+    and the `.nl` complementarity pairs from the model, so a model with
+    pairs goes through the complementarity driver with no extra arguments.
+  - The full form `Problem(n, m, nl, lb=..., ...)` overrides whatever it
+    passes, and `n`, `m` must match the model.
+
+  `solve()` and `Solver.solve()` make `x0` optional for an `NlProblem`. A
+  cyipopt `intermediate` callable attached to the model
+  (`nl.intermediate = f`) fires on the native path. `pounce.sensitivity`
+  and `pyomo_pounce` now solve this way, so their solves no longer go
+  through `NlProblem` callbacks. Migration: rename the two method calls,
+  and replace `Problem(nl.n, nl.m, NlBridge(nl), lb=nl.x_l, ...)` with
+  `Problem(nl)`. `pyomo-pounce` needs the `pounce-solver` release this
+  lands in.
+
 ### Fixed
+- **A callback object whose sparse `jacobian` meets the dense fallback is
+  refused up front (gh#1273).** With no `jacobianstructure()`, `jacobian(x)`
+  must return all `m*n` entries (gh#765). One that returned only its
+  nonzeros failed every evaluation and ended in `Invalid_Number_Detected`,
+  with the cause only in the log. `solve()` now evaluates `jacobian` once at
+  `x0` on that path and raises `ValueError` naming the mismatch, and names
+  the old `jacobian_structure` spelling when the object has it. A genuinely
+  dense Jacobian is unaffected.
 - **`solve_nlp_batch` no longer deadlocks when its callbacks evaluate a
   large `NlProblem` (gh#1271).** `NlProblem.constraints`, `jacobian` and
   `hessian` hold the GIL while they evaluate, and on a model above the

@@ -1090,8 +1090,8 @@ def _solve_with_warm_start(
                     f"Problem.solve(): {name}= describes how to replay a warm "
                     "start and means nothing without warm_start="
                 )
-        if x0 is None:
-            raise TypeError("Problem.solve() missing required argument: 'x0'")
+        # x0=None is the native solve's to judge: an NlProblem carries its
+        # own starting point (gh#1273), anything else is refused there.
         return _native_solve(
             self,
             x0=x0,
