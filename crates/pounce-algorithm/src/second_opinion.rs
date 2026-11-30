@@ -1828,8 +1828,7 @@ mod master_switch_tests {
             widest(&one_rung, SecondOpinionTrigger::LocalInfeasibility),
             ["mu_strategy=adaptive"],
         );
-        let auto_minus_one =
-            registered(&[("infeasibility_mu_strategy_retry", "no")]);
+        let auto_minus_one = registered(&[("infeasibility_mu_strategy_retry", "no")]);
         assert!(
             !widest(&auto_minus_one, SecondOpinionTrigger::LocalInfeasibility)
                 .contains(&"mu_strategy=adaptive")
@@ -1882,6 +1881,9 @@ mod master_switch_tests {
     #[test]
     fn the_master_rejects_an_unknown_value() {
         let mut o = registered(&[]);
-        assert!(o.set_string_value("second_opinion", "no", true, false).is_err());
+        assert!(
+            o.set_string_value("second_opinion", "no", true, false)
+                .is_err()
+        );
     }
 }

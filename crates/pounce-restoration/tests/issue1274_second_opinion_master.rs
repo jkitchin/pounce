@@ -264,7 +264,10 @@ fn the_iteration_budget_caps_the_rungs_and_restores_the_options() {
     let (o, _, _) = run(&mut app, Duration::ZERO);
     let (budget, _) = o.budget.expect("a finite factor is a bound");
     assert_eq!(budget, o.base_iteration_count);
-    assert!(!o.tried.is_empty(), "a budget of the base solve's size ran nothing");
+    assert!(
+        !o.tried.is_empty(),
+        "a budget of the base solve's size ran nothing"
+    );
     assert!(
         rung_iterations(&o) <= budget,
         "rungs {:?} spent {} against a budget of {budget}",
@@ -306,7 +309,10 @@ fn the_budget_never_raises_the_callers_max_iter() {
     assert!(!o.tried.is_empty());
     for (rung, &it) in o.tried.iter().zip(&o.rung_iteration_counts) {
         // A rung's own mu fallback may spend a second `max_iter`.
-        assert!(it <= 2 * CAP as usize, "{rung} spent {it} under max_iter={CAP}");
+        assert!(
+            it <= 2 * CAP as usize,
+            "{rung} spent {it} under max_iter={CAP}"
+        );
     }
     assert_eq!(
         app.options().get_integer_value("max_iter", "").unwrap(),
@@ -350,4 +356,3 @@ fn the_time_budget_bounds_the_ladder_relative_to_the_base_solve() {
     );
     assert!(!is_set(&app, "max_wall_time"));
 }
-
