@@ -57,14 +57,21 @@ fn qp_active_set_reports_the_sliver_infeasible_at_any_budget() {
 }
 
 /// The oracles: the other two arms already agree on this file.
+///
+/// The NLP arm reports the *certified* `201` since gh#1277: the two rows are
+/// parallel, `x₀ + 2x₁` in `(-∞, 2]` and `[2 + 1e-5, ∞)`, and presolve's
+/// pairwise check proves them contradictory (a gap of `5e-6` in units of the
+/// row's largest coefficient, far above `tol`). The second-opinion ladder asks
+/// presolve before re-solving and reports that proof. Both codes are in
+/// AMPL's infeasible band; the `qp-ipm` arm, which runs no ladder, keeps 200.
 #[test]
 fn the_ipm_and_nlp_arms_agree() {
-    for sel in ["qp-ipm", "nlp"] {
+    for (sel, srn) in [("qp-ipm", 200), ("nlp", 201)] {
         let s = solve(sel, "3000");
         assert_eq!(
             s["status_upstream"], "Infeasible_Problem_Detected",
             "{sel}: {s}"
         );
-        assert_eq!(s["solve_result_num"], 200, "{sel}: {s}");
+        assert_eq!(s["solve_result_num"], srn, "{sel}: {s}");
     }
 }
