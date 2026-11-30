@@ -490,6 +490,59 @@ pub fn narration_is_wanted(options: &OptionsList) -> bool {
         .unwrap_or(true)
 }
 
+/// Is `second_opinion=off` (gh#1274)?
+///
+/// An unregistered or unreadable option reads as `auto`, so an options list
+/// built without the registry behaves as it did before the option existed.
+pub fn second_opinion_off(options: &OptionsList) -> bool {
+    options
+        .get_string_value("second_opinion", "")
+        .map(|(v, _found)| v.eq_ignore_ascii_case("off"))
+        .unwrap_or(false)
+}
+
+/// Resolve one default-on re-solve switch against the `second_opinion`
+/// master (gh#1274).
+///
+/// `read` is that switch's own `get_bool_value` result. A value the caller
+/// set wins in either direction; an unset switch is on under `auto` and off
+/// under `off`. The caller passes the read rather than the tag so that every
+/// switch is still read as a literal `get_bool_value("<tag>"` -- the
+/// `init_options_wiring` scan proves an option is consumed by finding exactly
+/// that, and a helper taking the tag would hide every switch from it.
+///
+/// **Every default-on re-solve must read its switch through this.** That is
+/// what makes `second_opinion=off` cover a rung added later: gh#1274 was filed
+/// because switching the ladder off meant naming six options, and the seventh
+/// would have come back on the next release. `scaling_retry_tests::
+/// second_opinion_off_opens_no_rung_on_any_trigger` asserts it for the
+/// ladder's rungs.
+pub fn re_solve_switch(
+    options: &OptionsList,
+    read: Result<(bool, bool), pounce_common::exception::SolverException>,
+) -> bool {
+    match read {
+        Ok((v, true)) => v,
+        _ => !second_opinion_off(options),
+    }
+}
+
+/// The ladder's spending bound from `second_opinion_budget_factor`
+/// (gh#1274): `None` while the factor is at or above `1e19` (the default
+/// `1e20` is "unbounded"), so the default path computes and writes nothing.
+///
+/// Read only when the caller *set* it. The registered default is unbounded
+/// anyway, and an options list built without the registry reads an unset
+/// number as `0.0` -- which taken at face value is a bound that runs no rung.
+pub fn second_opinion_budget_factor(options: &OptionsList) -> Option<f64> {
+    options
+        .get_numeric_value("second_opinion_budget_factor", "")
+        .ok()
+        .and_then(|(v, found)| found.then_some(v))
+        .filter(|v| v.is_finite() && *v < 1e19)
+        .map(|v| v.max(0.0))
+}
+
 /// Did a second-opinion re-solve converge well enough to overturn the original
 /// local-infeasibility verdict? Only a clean or acceptable-level solve
 /// promotes; everything else (including a second infeasibility verdict) leaves
@@ -694,28 +747,28 @@ impl SecondOpinionAvailability {
         let already_adaptive = crate::application::mu_strategy_resolves_to_adaptive(options);
         Self {
             trigger,
-            scaling_retry_enabled: options
-                .get_bool_value("feral_infeasibility_scaling_retry", "")
-                .map(|(v, _found)| v)
-                .unwrap_or(true),
-            mu_retry_enabled: options
-                .get_bool_value("infeasibility_mu_strategy_retry", "")
-                .map(|(v, _found)| v)
-                .unwrap_or(true),
-            perturbed_start_retry_enabled: options
-                .get_bool_value("infeasibility_perturbed_start_retry", "")
-                .map(|(v, _found)| v)
-                .unwrap_or(true),
+            scaling_retry_enabled: re_solve_switch(
+                options,
+                options.get_bool_value("feral_infeasibility_scaling_retry", ""),
+            ),
+            mu_retry_enabled: re_solve_switch(
+                options,
+                options.get_bool_value("infeasibility_mu_strategy_retry", ""),
+            ),
+            perturbed_start_retry_enabled: re_solve_switch(
+                options,
+                options.get_bool_value("infeasibility_perturbed_start_retry", ""),
+            ),
             already_mc64: matches!(scaling, pounce_feral::ScalingStrategy::Mc64Symmetric),
             already_adaptive,
             already_perturbed: options
                 .get_numeric_value("start_point_perturbation", "")
                 .map(|(v, _found)| v > 0.0)
                 .unwrap_or(false),
-            increase_quality_retry_enabled: options
-                .get_bool_value("feral_increase_quality_retry", "")
-                .map(|(v, _found)| v)
-                .unwrap_or(true),
+            increase_quality_retry_enabled: re_solve_switch(
+                options,
+                options.get_bool_value("feral_increase_quality_retry", ""),
+            ),
             // The rung would set `feral_increase_quality` to the value the
             // failing solve already ran under, so it is a no-op re-solve.
             // Read as a *value*, not as set-ness: the default is `yes`, so
@@ -725,15 +778,15 @@ impl SecondOpinionAvailability {
                 .map(|(v, _found)| !v)
                 .unwrap_or(false),
             baseline_quality_escalations,
-            saddle_escape_retry_enabled: options
-                .get_bool_value("infeasibility_saddle_escape_retry", "")
-                .map(|(v, _found)| v)
-                .unwrap_or(true),
+            saddle_escape_retry_enabled: re_solve_switch(
+                options,
+                options.get_bool_value("infeasibility_saddle_escape_retry", ""),
+            ),
             baseline_saddle_escape_found: false,
-            presolve_retry_enabled: options
-                .get_bool_value("infeasibility_presolve_retry", "")
-                .map(|(v, _found)| v)
-                .unwrap_or(true),
+            presolve_retry_enabled: re_solve_switch(
+                options,
+                options.get_bool_value("infeasibility_presolve_retry", ""),
+            ),
             already_presolved: options
                 .get_bool_value("presolve", "")
                 .map(|(v, _found)| v)
@@ -1684,5 +1737,151 @@ mod scaling_retry_tests {
             );
             assert_eq!(stats.final_objective, 42.0);
         }
+    }
+}
+
+/// gh#1274: `second_opinion` is one switch for every re-solve, and
+/// `second_opinion_budget_factor` one bound on the ladder.
+#[cfg(test)]
+mod master_switch_tests {
+    use super::{
+        SecondOpinionAvailability, SecondOpinionTrigger, second_opinion_budget_factor,
+        second_opinion_off, second_opinion_rungs,
+    };
+    use pounce_common::options_list::OptionsList;
+
+    const ALL_TRIGGERS: [SecondOpinionTrigger; 6] = [
+        SecondOpinionTrigger::LocalInfeasibility,
+        SecondOpinionTrigger::InvalidNumber,
+        SecondOpinionTrigger::RestorationFailure,
+        SecondOpinionTrigger::UnreleasedHandback,
+        SecondOpinionTrigger::StepComputationError,
+        SecondOpinionTrigger::IterationLimit,
+    ];
+
+    fn registered(assignments: &[(&str, &str)]) -> OptionsList {
+        let reg = pounce_common::reg_options::RegisteredOptions::default();
+        crate::upstream_options::register_all_upstream_options(&reg).unwrap();
+        pounce_presolve::register_options(&reg).unwrap();
+        let mut opts = OptionsList::with_registered(std::rc::Rc::new(reg));
+        for (k, v) in assignments {
+            opts.set_string_value(k, v, true, false).unwrap();
+        }
+        opts
+    }
+
+    /// Every gate a rung can have, opened as wide as the measurements allow:
+    /// escalated, and with the saddle probe reporting an escape. Whatever
+    /// rungs exist, this is the availability that opens the most of them.
+    fn widest(opts: &OptionsList, trigger: SecondOpinionTrigger) -> Vec<&'static str> {
+        let mut a = SecondOpinionAvailability::from_options(opts, trigger, 5);
+        a.baseline_saddle_escape_found = true;
+        second_opinion_rungs(a).iter().map(|r| r.label).collect()
+    }
+
+    /// The guarantee the issue asked for. A rung added later that reads its
+    /// switch without `re_solve_switch` opens here under `off` and fails this
+    /// test, so `off` cannot silently stop covering the ladder.
+    #[test]
+    fn second_opinion_off_opens_no_rung_on_any_trigger() {
+        let off = registered(&[("second_opinion", "off")]);
+        assert!(second_opinion_off(&off));
+        for t in ALL_TRIGGERS {
+            assert_eq!(widest(&off, t), Vec::<&str>::new(), "{t:?}");
+        }
+    }
+
+    /// The other branch: the same availability under `auto` opens rungs, or
+    /// the test above would pass on a fixture that opens none. Every rung the
+    /// ladder has today is reached by at least one trigger here.
+    #[test]
+    fn second_opinion_auto_opens_every_rung_somewhere() {
+        let auto = registered(&[]);
+        assert!(!second_opinion_off(&auto));
+        let mut seen: Vec<&str> = ALL_TRIGGERS
+            .iter()
+            .flat_map(|&t| widest(&auto, t))
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(
+            seen,
+            [
+                "feral_increase_quality=no",
+                "feral_scaling=mc64",
+                "mu_strategy=adaptive",
+                "presolve=yes",
+                "restart_from_infeasibility_saddle",
+                "start_point_perturbation=1e-2",
+            ],
+        );
+    }
+
+    /// A switch set explicitly wins over the master in both directions.
+    #[test]
+    fn an_explicit_switch_wins_over_the_master() {
+        let one_rung = registered(&[
+            ("second_opinion", "off"),
+            ("infeasibility_mu_strategy_retry", "yes"),
+        ]);
+        assert_eq!(
+            widest(&one_rung, SecondOpinionTrigger::LocalInfeasibility),
+            ["mu_strategy=adaptive"],
+        );
+        let auto_minus_one =
+            registered(&[("infeasibility_mu_strategy_retry", "no")]);
+        assert!(
+            !widest(&auto_minus_one, SecondOpinionTrigger::LocalInfeasibility)
+                .contains(&"mu_strategy=adaptive")
+        );
+    }
+
+    /// The square-system stage is part of the ladder and follows the master.
+    #[test]
+    fn the_square_stage_follows_the_master() {
+        use crate::square_system::is_enabled;
+        assert!(is_enabled(&registered(&[])));
+        assert!(!is_enabled(&registered(&[("second_opinion", "off")])));
+        assert!(is_enabled(&registered(&[
+            ("second_opinion", "off"),
+            ("square_system_recovery", "yes"),
+        ])));
+        assert!(!is_enabled(&registered(&[(
+            "square_system_recovery",
+            "no"
+        )])));
+    }
+
+    /// An options list built without the registry reads as `auto`, so a
+    /// caller that never heard of the option keeps the old behaviour.
+    #[test]
+    fn an_unregistered_master_reads_as_auto() {
+        assert!(!second_opinion_off(&OptionsList::new()));
+        assert_eq!(second_opinion_budget_factor(&OptionsList::new()), None);
+    }
+
+    /// The default factor is "unbounded", and only a finite factor below
+    /// 1e19 is a bound; 0 is a bound that runs nothing.
+    #[test]
+    fn the_budget_factor_is_unbounded_by_default() {
+        assert_eq!(second_opinion_budget_factor(&registered(&[])), None);
+        let mut o = registered(&[]);
+        o.set_numeric_value("second_opinion_budget_factor", 2.0, true, false)
+            .unwrap();
+        assert_eq!(second_opinion_budget_factor(&o), Some(2.0));
+        o.set_numeric_value("second_opinion_budget_factor", 0.0, true, false)
+            .unwrap();
+        assert_eq!(second_opinion_budget_factor(&o), Some(0.0));
+        o.set_numeric_value("second_opinion_budget_factor", 1e19, true, false)
+            .unwrap();
+        assert_eq!(second_opinion_budget_factor(&o), None);
+    }
+
+    /// `off` is a registered value and anything else is rejected, so a typo
+    /// fails loudly instead of leaving the ladder on.
+    #[test]
+    fn the_master_rejects_an_unknown_value() {
+        let mut o = registered(&[]);
+        assert!(o.set_string_value("second_opinion", "no", true, false).is_err());
     }
 }

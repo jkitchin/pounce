@@ -495,26 +495,36 @@ that need one — the sIPOPT step (`sens_sol_state_1`) and
 so and records it in the report's `statistics.warnings` as
 `square_system_no_postopt`.
 
-**To switch the ladder off entirely you must name all five options** — there
-is no single master switch, and each option's own text says "set to no to keep
-behaviour bit-for-bit faithful to upstream IPOPT", which is true of that rung
-and not of the solver:
+**To switch the ladder off entirely, set `second_opinion=off`**
+([pounce#1274](https://github.com/jkitchin/pounce/issues/1274)). It turns off
+every rung, the square-system stage, the probes the ladder takes before its
+rungs, and the default-on `mu_strategy_fallback`, so a failing verdict ships
+as the base solve produced it, as upstream IPOPT ships it. It also covers any
+rung added in a later release: every rung's switch is read through it, and a
+test fails if a rung's switch is not.
 
-```
-feral_infeasibility_scaling_retry no
-infeasibility_mu_strategy_retry   no
-infeasibility_perturbed_start_retry no
-feral_increase_quality_retry      no
-square_system_recovery            no
-```
+Before this option existed, switching the ladder off meant naming every rung's
+option, and the list grew. This page asked for five when there were seven, and
+four of POUNCE's own regression tests once used a subset as shorthand for "no
+ladder" and silently kept the rest. The per-rung options remain, and one you
+set explicitly wins over `second_opinion` in either direction, so
+`second_opinion=off` with `infeasibility_mu_strategy_retry=yes` runs that one
+rung.
 
-The fifth only ever matters on a square, constant-objective model.
+To keep the ladder but bound what it costs, set
+`second_opinion_budget_factor`. At `2`, a solve that declared infeasibility in
+81 iterations and 0.1 s lets the ladder spend at most 162 more iterations and
+0.2 s. The rungs that do not fit are skipped, named in a `pounce: the
+second-opinion budget is spent` line, and listed in the report as
+`second_opinion.skipped_for_budget`.
 
-Naming a subset leaves the remaining rungs live. This bit four of POUNCE's
-own regression tests when rung 4 was added — three Rust ones that had used
-`infeasibility_perturbed_start_retry=no` as shorthand for "no ladder", and
-the Python `test_turning_the_whole_ladder_off_restores_upstream_behaviour`,
-whose "whole ladder" was a dict of the other three.
+Which to use depends on how often the verdict is right. When you solve many
+subproblems and most of the infeasible ones are infeasible by construction (a
+MINLP or GDP search, an enumeration of fixed schedules), `off` is the honest
+setting: the ladder there pays several solves per subproblem to confirm a
+verdict that was right, which in gh#1274's lyophilization study made the
+search 3-4x slower end to end than the base solver alone. A budget keeps the
+cheap rungs for the occasional subproblem where the verdict is wrong.
 
 The first rung is evidence only when the trajectory is
 hypersensitive — two equally backward-stable scalings staying
@@ -598,8 +608,8 @@ Things worth knowing:
   with one line giving the whole run's wall time, split into the base solve,
   the ladder's setup between it and the first rung, and the re-solves, and the solve report carries the same split
   (`second_opinion.total_wallclock_secs`).
-- All four rungs are on by default; set all four `*_retry` options to
-  `no` for upstream IPOPT's behaviour of shipping the first verdict.
+- Every rung is on by default; `second_opinion=off` turns them all off for
+  upstream IPOPT's behaviour of shipping the first verdict.
 - If a rung recovers the problem, that is a signal about your model as
   well as about the solver: the verdict was trajectory-dependent, so
   the starting point or the scaling of the formulation is worth a look.

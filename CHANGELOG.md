@@ -9,6 +9,27 @@ changes.
 
 ## [Unreleased]
 
+### Added
+- **`second_opinion=off` switches the second-opinion ladder off with one
+  option (gh#1274).** Before this, opting out meant setting all six
+  `*_retry` options plus `square_system_recovery` to `no`, and each new rung
+  came back on by default in the next release. `off` covers every rung, the
+  square-system stage, the ladder's probes and the default-on
+  `mu_strategy_fallback`, and it covers rungs added later, because each of
+  those switches is now read through it. A switch you set explicitly still
+  wins in either direction. The default, `auto`, changes nothing. Intended for
+  MINLP and GDP drivers, where most infeasible subproblems are infeasible by
+  construction and the ladder spent several solves confirming each verdict.
+- **`second_opinion_budget_factor` bounds the ladder relative to the base
+  solve (gh#1274).** At `k`, the rungs together may spend at most `k` times
+  the failing solve's iterations and wall time. Rungs that do not fit are
+  skipped and listed in the solve report as
+  `second_opinion.skipped_for_budget`, with the bound in `budget_iterations`
+  and `budget_wallclock_secs`. Unbounded by default.
+- The solve report's `second_opinion` block is now also written when the
+  ladder opened but every rung was skipped for time or budget, with `tried`
+  empty. Before, such a run left no record that the ladder had opened.
+
 ### Fixed
 - **`solve_nlp_batch` no longer deadlocks when its callbacks evaluate a
   large `NlProblem` (gh#1271).** `NlProblem.constraints`, `jacobian` and

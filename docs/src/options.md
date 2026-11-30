@@ -1619,6 +1619,17 @@ multipliers are reconciled with the slacks, not in a lower default barrier:
 lowering `mu` for every warm start is a trajectory change for points that are
 stale or distant, where a larger start `mu` is the safer choice.
 
+## Second-opinion controls
+
+Two options govern the [second-opinion ladder](troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are)
+as a whole ([pounce#1274](https://github.com/jkitchin/pounce/issues/1274)),
+instead of one rung at a time.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `second_opinion` | `auto` | `off` turns every re-solve of a failing verdict off with one option: the six ladder rungs, the square-system stage, the ladder's probes and the default-on `mu_strategy_fallback`, plus any rung added later, because each of those switches is read through this one. A switch you set explicitly still wins, in either direction: `second_opinion=off infeasibility_mu_strategy_retry=yes` runs that rung alone. Not covered, because they repair a defect detected in an answer rather than second-guess a failure: `dual_divergence_retry` and the success-verdict scale audit. Use `off` when you solve many subproblems of which many are genuinely infeasible (MINLP, GDP, enumeration): the base solve's `Infeasible_Problem_Detected` is then usually right, and by default the ladder spends several solves confirming it. |
+| `second_opinion_budget_factor` | `1e20` (unbounded) | Bound the ladder instead of switching it off. At `k`, the rungs and the square-system stage together may spend at most `ceil(k · base iterations)` iterations and `k · base wall time` seconds, where "base" is the failing solve's own spend. Each rung runs with `max_iter` and `max_wall_time` lowered to what is left, never raised above what you set. A rung whose `max_iter` was lowered runs without its own `mu_strategy_fallback`, unless you set that option yourself. Rungs left when either budget is spent are skipped, named in the log, and listed in the report as `second_opinion.skipped_for_budget`. The time half is a hard limit; the iteration half is charged by what each rung actually spent, so another internal re-solve inside a rung can overrun it once. A rung stopped by the budget is not promoted, so a bound can cost a recovery that an unbounded ladder would have made. `0` runs no rung. `max_wall_time` / `max_cpu_time` still cover the whole run either way. |
+
 ## Starting-point conditioning
 
 Three options displace the starting point before the barrier solve, and
