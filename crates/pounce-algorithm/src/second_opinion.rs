@@ -507,7 +507,7 @@ pub fn second_opinion_off(options: &OptionsList) -> bool {
 /// `read` is that switch's own `get_bool_value` result. A value the caller
 /// set wins in either direction; an unset switch is on under `auto` and off
 /// under `off`. The caller passes the read rather than the tag so that every
-/// switch is still read as a literal `get_bool_value("<tag>"` -- the
+/// switch is still read as a literal `get_bool_value` call naming the tag -- the
 /// `init_options_wiring` scan proves an option is consumed by finding exactly
 /// that, and a helper taking the tag would hide every switch from it.
 ///
