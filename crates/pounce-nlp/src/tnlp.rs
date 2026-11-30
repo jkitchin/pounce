@@ -435,6 +435,19 @@ pub enum InfeasibilityProof {
         /// Index of the constraint whose range was proved empty.
         witness: usize,
     },
+    /// Two linear constraints, `first` and `second`, are parallel (one is a
+    /// multiple of the other, up to a residual bounded over the box) and
+    /// their ranges, brought to one scale, do not intersect (gh#1277). Bound
+    /// propagation cannot see this, because each row alone is satisfiable.
+    /// The gap is measured in units of the row's largest coefficient and must
+    /// exceed what the solver accepts as feasible, so the verdict does not
+    /// depend on how either row is scaled.
+    ParallelRows {
+        /// Index of the first constraint of the contradictory pair.
+        first: usize,
+        /// Index of the second constraint of the contradictory pair.
+        second: usize,
+    },
 }
 
 #[cfg(test)]

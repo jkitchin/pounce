@@ -2646,6 +2646,9 @@ impl IpoptApplication {
                 pounce_nlp::tnlp::InfeasibilityProof::IntervalArithmetic { witness } => {
                     format!("interval arithmetic emptied constraint {witness}'s range")
                 }
+                pounce_nlp::tnlp::InfeasibilityProof::ParallelRows { first, second } => {
+                    format!("linear constraints {first} and {second} are parallel and contradict")
+                }
             };
             self.journalist.print(
                 JournalLevel::J_SUMMARY,

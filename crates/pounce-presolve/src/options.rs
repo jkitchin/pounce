@@ -244,7 +244,9 @@ pub fn register_options(reg: &RegisteredOptions) -> Result<(), SolverException> 
         true,
         "When presolve is enabled, iteratively propagates each linear \
          constraint into implied bounds on its variables (Andersen's \
-         LP presolve §2 adapted to NLP).",
+         LP presolve §2 adapted to NLP), and compares linear constraints \
+         with the same sparsity pattern to prove infeasible a parallel pair \
+         whose ranges do not intersect.",
     )?;
 
     reg.add_bool_option(

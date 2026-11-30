@@ -111,6 +111,10 @@ pub struct SecondOpinionOutcome {
     /// The rungs that were not run because the caller's `max_wall_time` /
     /// `max_cpu_time` was spent (gh#1176), in ladder order.
     pub skipped_for_time: Vec<&'static str>,
+    /// Presolve's proof that the model has no feasible point, when it has one
+    /// (gh#1277). Set only when the proof is why no rung ran: a re-solve can
+    /// promote only by converging to a feasible point, and there is none.
+    pub proved_infeasible: Option<InfeasibilityProof>,
 }
 
 impl SecondOpinionOutcome {
@@ -169,6 +173,7 @@ impl SecondOpinionOutcome {
             probe_wallclock_secs: 0.0,
             rung_wallclock_secs: Vec::new(),
             skipped_for_time: Vec::new(),
+            proved_infeasible: None,
         }
     }
 
@@ -227,6 +232,32 @@ pub fn run_second_opinion_ladder(
     let Some(trigger) = SecondOpinionTrigger::for_solve(status, &statistics) else {
         finish!(status, SecondOpinionOutcome::unchanged(status, statistics));
     };
+    // gh#1277: a model presolve can prove infeasible opens no ladder. Every
+    // rung promotes only a re-solve that converged, so on a model with no
+    // feasible point none can, and each would spend a whole solve finding
+    // that out: 5,035 iterations over five rungs on the issue's two
+    // contradictory parallel rows, after a 249-iteration base solve.
+    //
+    // The probe is rung 6's own first step moved ahead of the rungs: presolve
+    // is wrapped and initialized exactly as that rung would, and a proof there
+    // is what makes that rung's solve return `Infeasible_Problem_Detected`
+    // without running. Initialization is bound tightening and the pairwise
+    // linear-row check, linear in the Jacobian's nonzeros; no solve runs. The
+    // proof carries presolve's certification margin and witness gate, which
+    // withdraw it whenever a point of the declared box is feasible at the
+    // solver's own acceptance, so a model a rung could solve is never
+    // proved infeasible here.
+    if let Some(proof) = presolve_proof(app, &tnlp) {
+        report(&format!(
+            "pounce: {} — presolve proves the model infeasible ({}); no re-solve can \
+             converge, so the second-opinion ladder is not run.",
+            trigger.describe(),
+            describe_proof(proof),
+        ));
+        let mut outcome = SecondOpinionOutcome::unchanged(status, statistics);
+        outcome.proved_infeasible = Some(proof);
+        finish!(status, outcome);
+    }
     let mut avail = SecondOpinionAvailability::from_options(
         app.options(),
         trigger,
@@ -561,6 +592,44 @@ pub fn run_second_opinion_ladder(
         probe_wallclock_secs,
         rung_wallclock_secs,
         skipped_for_time,
+        proved_infeasible: None,
+    }
+}
+
+/// Presolve's infeasibility proof for `tnlp`, if it has one: the model's own
+/// when it already sits behind presolve, otherwise from a presolve layer
+/// built and initialized as rung 6 builds it (gh#1277). Initialization runs
+/// no solve and never calls `finalize_solution`.
+fn presolve_proof(
+    app: &IpoptApplication,
+    tnlp: &Rc<RefCell<dyn TNLP>>,
+) -> Option<InfeasibilityProof> {
+    if let Some(proof) = tnlp.borrow().presolve_infeasibility_proof() {
+        return Some(proof);
+    }
+    if tnlp.borrow().is_presolve_wrapper() {
+        // Already presolved and nothing proved: a second layer would see the
+        // same rows.
+        return None;
+    }
+    let probe = presolve_wrapper(app, Rc::clone(tnlp))?;
+    probe.borrow_mut().get_nlp_info()?;
+    let proof = probe.borrow().presolve_infeasibility_proof();
+    proof
+}
+
+/// One phrase for the proof, matching the application's `EXIT:` wording.
+fn describe_proof(proof: InfeasibilityProof) -> String {
+    match proof {
+        InfeasibilityProof::BoundPropagation => {
+            "bound propagation crossed a variable's bounds".to_string()
+        }
+        InfeasibilityProof::IntervalArithmetic { witness } => {
+            format!("interval arithmetic emptied constraint {witness}'s range")
+        }
+        InfeasibilityProof::ParallelRows { first, second } => {
+            format!("linear constraints {first} and {second} are parallel and contradict")
+        }
     }
 }
 

@@ -454,6 +454,18 @@ only after the base solve and rungs 1–4 have spent their time — minutes, the
 If you already suspect that kind of model, run with `presolve=yes` from the
 start. Turn the rung off with `infeasibility_presolve_retry=no`.
 
+Before any rung runs, the ladder asks presolve whether it can *prove* the model
+infeasible ([pounce#1277](https://github.com/jkitchin/pounce/issues/1277)). It
+builds the same presolve layer the last rung would and initializes it, which
+runs no solve. If presolve finds a proof (bound propagation crossing a
+variable's bounds, or two parallel linear constraints whose ranges do not
+intersect), no rung runs: each promotes only a re-solve that converges, and a
+model with no feasible point has nothing to converge to. The log says so in one
+line naming the proof, and the CLI reports it as a `presolve=yes` run would
+(`solve_result_num` 201). On #1277's `x0 + x1 = 1`, `x0 + x1 = 2` that saves
+the five rungs' 5,035 iterations. Run with `presolve=yes` to skip the base
+solve as well.
+
 After the rungs comes one more stage, and it is not a rung: it does not
 re-run the interior-point method under a different option, it replaces it. On a
 **square** model — as many free variables (after removing fixed ones) as

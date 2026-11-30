@@ -117,8 +117,13 @@ POUNCE 0.9.0: InfeasibleProblemDetected (detected by presolve: bound propagation
 objno 0 201
 ```
 
-`201` requires [presolve](auxiliary-presolve.md) to be enabled (`presolve=yes`);
-it is off by default. A presolve-derived infeasibility is only reported when the
+`201` comes from [presolve](auxiliary-presolve.md), which is off by default.
+With `presolve=yes` the proof skips the solve; without it, the solve runs and
+the second-opinion ladder checks for the same proof before re-solving, so a
+failing solve on a model presolve can prove infeasible also reports `201`.
+The detail names the proof: `bound propagation`, `interval arithmetic,
+constraint i`, or `parallel linear constraints i and j` (two constraints that
+are multiples of each other with ranges that do not meet). A presolve-derived infeasibility is only reported when the
 contradiction holds on the *original* box — one produced by presolve's own
 auxiliary elimination is re-checked after rollback and never certified.
 

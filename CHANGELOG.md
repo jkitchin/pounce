@@ -10,6 +10,29 @@ changes.
 ## [Unreleased]
 
 ### Fixed
+- **Two contradictory parallel linear constraints are proved infeasible
+  before any re-solve (gh#1277).** On `x0 + x1 = 1`, `x0 + x1 = 2` the
+  default solve took 249 iterations to report infeasibility and the
+  second-opinion ladder 5,035 more confirming it, because presolve's checks
+  look at one row at a time and each row alone is satisfiable. Presolve
+  bound tightening now also compares linear rows that share a sparsity
+  pattern and certifies a parallel pair whose ranges, brought to one scale,
+  do not intersect (new proof `InfeasibilityProof::ParallelRows`). With
+  `presolve=yes` such a model ends before the first iteration; without it,
+  the base solve still runs, but the ladder checks for a presolve proof
+  before its first rung and runs none when there is one, since no re-solve
+  can converge on a model with no feasible point. The CLI reports that
+  proof as a `presolve=yes` run does (`solve_result_num` 201). The check is
+  scale-relative, needs no box when the rows are exactly proportional, and
+  does not certify a gap smaller than the solver's `tol`. Consistent
+  parallel rows are left in place, so a model it does not prove infeasible
+  presolves exactly as before.
+- **Presolve keeps the constant term of a linear constraint.** A row marked
+  linear was read as `a·x` against its bounds, dropping any constant, so
+  `x + 1.7 == 2` over `x ∈ [0, 1]` (feasible at `x = 0.3`) was certified
+  infeasible. The constant is now read off one evaluation at the starting
+  point. `.nl` models were not affected: the reader folds constants into the
+  bounds.
 - **`solve_nlp_batch` no longer deadlocks when its callbacks evaluate a
   large `NlProblem` (gh#1271).** `NlProblem.constraints`, `jacobian` and
   `hessian` hold the GIL while they evaluate, and on a model above the
