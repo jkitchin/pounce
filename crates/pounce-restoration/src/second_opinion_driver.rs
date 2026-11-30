@@ -242,11 +242,12 @@ pub fn run_second_opinion_ladder(
     // is wrapped and initialized exactly as that rung would, and a proof there
     // is what makes that rung's solve return `Infeasible_Problem_Detected`
     // without running. Initialization is bound tightening and the pairwise
-    // linear-row check, linear in the Jacobian's nonzeros; no solve runs. The
-    // proof carries presolve's certification margin and witness gate, which
-    // withdraw it whenever a point of the declared box is feasible at the
-    // solver's own acceptance, so a model a rung could solve is never
-    // proved infeasible here.
+    // linear-row check over the Jacobian's linear rows; no solve runs. A
+    // proof is only certified with a gap above the solver's own `tol`, so a
+    // model a rung could solve is not one presolve calls proved infeasible
+    // (#380), and the witness gate withdraws it besides if any of its sample
+    // points (the start, the box's midpoint, its lower and upper corners)
+    // is feasible.
     if let Some(proof) = presolve_proof(app, &tnlp) {
         report(&format!(
             "pounce: {} — presolve proves the model infeasible ({}); no re-solve can \

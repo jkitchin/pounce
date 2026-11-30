@@ -458,3 +458,28 @@ fn user_declared_crossed_box_is_still_rejected() {
         );
     }
 }
+
+/// **gh#1277.** Two parallel linear equalities that contradict each other,
+/// `x0 + x1 = 1` and `x0 + x1 = 2`, with a cubic term so the model routes to
+/// the NLP arm. Each row alone is satisfiable over the box, so bound
+/// propagation alone cannot see it; the pairwise check proves it.
+///
+/// Both ways to that proof report it identically: with `presolve=yes` the
+/// solve is skipped, and without it the second-opinion ladder finds the same
+/// proof before its first rung and runs none (on `06b014f` the ladder spent
+/// 5,035 iterations there, after a 249-iteration base solve, on the issue's
+/// own model).
+#[test]
+fn contradictory_parallel_rows_are_certified_with_and_without_presolve() {
+    for (tag, opts) in [
+        ("p1277_presolve", vec!["presolve=yes"]),
+        ("p1277_plain", vec!["presolve=no"]),
+    ] {
+        let text = solve_fixture("issue_1277_parallel_rows.nl", tag, &opts);
+        assert_eq!(solve_result_num(&text), 201, "{opts:?}:\n{text}");
+        assert!(
+            text.contains("detected by presolve: parallel linear constraints 0 and 1"),
+            "{opts:?}:\n{text}"
+        );
+    }
+}
