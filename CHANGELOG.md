@@ -45,6 +45,19 @@ changes.
   lands in.
 
 ### Fixed
+- **The sensitivity corrector no longer stalls on a bound the base solve
+  held (found under gh#1273).** `corrector_iter` stopped after one useful
+  iteration, reporting `converged`, whenever the Newton step carried a held
+  bound a roundoff-sized distance past its limit. That one coordinate cut
+  every primal coordinate's step while the multipliers took the full one,
+  and the residual rose. It became common with gh#928, which brought
+  constraint-row limits into the corrector. On notebook 41's process model
+  at -2 MW of cooling, two iterations now reach the re-solve to $0.013/h
+  (was $0.71/h) and five to $0.00003/h (was: stopped at two). The median
+  corrected error across the notebook's sweep is back to $0.02/h from
+  $0.82/h. On `corrector_ceiling.rs`'s gh#737 fixture pounce now matches
+  the outside reference engine at every budget, where it stopped 7.7x
+  short. A bound the step newly reaches still cuts the step as before.
 - **A callback object whose sparse `jacobian` meets the dense fallback is
   refused up front (gh#1273).** With no `jacobianstructure()`, `jacobian(x)`
   must return all `m*n` entries (gh#765). One that returned only its
