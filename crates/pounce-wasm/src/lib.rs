@@ -912,7 +912,7 @@ fn solve_loaded_with(
     });
     // gh #850: what the ladder did, for the solve report — the same block
     // the CLI writes, taken before `statistics` moves out of the outcome.
-    let second_opinion = ladder.ran().then(|| ladder.report_info());
+    let second_opinion = ladder.reportable().then(|| ladder.report_info());
     let status = ladder.status;
     let stats = ladder.statistics;
     let presolve_report = presolve.as_ref().map(|p| {

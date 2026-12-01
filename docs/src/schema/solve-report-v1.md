@@ -67,7 +67,7 @@ even while the rest of the solver is under churn.
   "statistics":    { ... },
   "iterations":    [ ... ],  // optional, omitted when empty
   "linear_solver": { ... },  // optional, omitted when backend did not report
-  "second_opinion": { ... }, // optional, omitted when no ladder ran
+  "second_opinion": { ... }, // optional, omitted when no rung ran or was skipped
   "complementarity": { ... }, // optional, omitted without declared pairs
   "convex_fallback": { ... }  // optional, omitted unless the LP/QP → NLP fallback ran
 }
@@ -386,7 +386,9 @@ Omitted from JSON when no backend reported.
 ### `second_opinion` (object, optional)
 
 What the second-opinion ladder did (gh#850). Present only when a failing
-verdict opened the ladder; omitted from every ordinary solve. On a promotion,
+verdict opened the ladder and at least one rung ran or was skipped for time or
+budget (gh#1274); omitted from every ordinary solve, and from a run with
+`second_opinion=off`. On a promotion,
 `solution.status` and `statistics.iteration_count` are the promoted rung's, so
 this block is the only record that the base solve failed and of what the run
 cost. Written by the CLI's `--json-output`, by Python's
@@ -407,6 +409,9 @@ pairs, whose driver replaces the ladder.
 | `rung_wallclock_secs` | array of float \| omitted | Wall-clock seconds each rung in `tried` took, in the same order. |
 | `total_wallclock_secs` | float \| omitted | Base, probes and every rung. `statistics.total_wallclock_time_secs` is the reported solve's alone, so on a laddered run this is the number that answers "how long did it take". |
 | `skipped_for_time` | array of string \| omitted | Rungs not run because the caller's `max_wall_time` / `max_cpu_time` was already spent. Omitted when none were. |
+| `skipped_for_budget` | array of string \| omitted | Rungs not run because the `second_opinion_budget_factor` bound was already spent (gh#1274). Omitted when none were. When every rung was skipped this way (or for time), the `second_opinion` block is still written, with `tried` empty. |
+| `budget_iterations` | integer \| omitted | The ladder's iteration bound under `second_opinion_budget_factor`. Omitted when the ladder is unbounded. |
+| `budget_wallclock_secs` | number \| omitted | The ladder's wall-clock bound in seconds under `second_opinion_budget_factor`. Omitted when the ladder is unbounded. |
 
 ### `complementarity` (object, optional)
 

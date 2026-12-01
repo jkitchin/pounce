@@ -3150,7 +3150,7 @@ fn real_main() -> ExitCode {
         // promoted rung's iteration count as though it were the solve's, and
         // without this nothing in the report says the base solver failed --
         // which turns a lost solve into a recorded speed-up.
-        if second_opinion.ran() {
+        if second_opinion.reportable() {
             builder.set_second_opinion(second_opinion.report_info());
         }
         // Declared complementarity: `ingest_stats` wrote the reported lowered

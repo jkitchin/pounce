@@ -1728,7 +1728,7 @@ fn write_solve_report(
     // conversions: what the second-opinion ladder did (gh #850) and what the
     // complementarity driver did. Without them a Python-written report showed
     // a rescued or multi-stage solve as the reported solve alone.
-    if second_opinion.ran() {
+    if second_opinion.reportable() {
         builder.set_second_opinion(second_opinion.report_info());
     }
     if let Some(out) = mpcc {
