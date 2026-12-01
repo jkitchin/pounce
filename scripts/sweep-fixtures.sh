@@ -72,8 +72,10 @@
 # THE SECOND-OPINION COLUMN (gh#850). Each line records what the
 # second-opinion ladder did: `-` for the ordinary case where the verdict
 # opened no ladder, `kept(n),tot=N` when n rungs ran and the original verdict
-# survived them all, and `<rung>@<base status>/<base iters>,tot=N` when a rung
-# was promoted. `tot` is always the whole cost -- base solve plus every rung.
+# survived them all, `<rung>@<base status>/<base iters>,tot=N` when a rung
+# was promoted, and `proved(<how>)` when presolve proved the model infeasible
+# and no rung ran (gh#1277). A sweep against a binary older than that shows
+# `-` where this one shows `proved(...)`, for that reason alone. `tot` is always the whole cost -- base solve plus every rung.
 #
 # It is here because without it a *lost* solve reads as a large speed-up.
 # When the base solve fails and a rung recovers it, the JSON's `status` and
@@ -242,6 +244,10 @@ obj = s.get("objective")
 so = d.get("second_opinion")
 if not so:
     second = "-"
+elif so.get("proved_infeasible"):
+    # gh#1277: presolve proved the model infeasible, so no rung ran. Spaces
+    # become `_` to keep the line's columns.
+    second = "proved(%s)" % so["proved_infeasible"].replace(" ", "_")
 elif so.get("promoted_by"):
     # `<rung>@<what the base solve said>/<what it cost>,tot=<true total>`.
     # `it=` above is the promoted rung's alone, so both other numbers are

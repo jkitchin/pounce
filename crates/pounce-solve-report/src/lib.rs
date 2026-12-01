@@ -382,6 +382,12 @@ pub struct SecondOpinionInfo {
     /// was already spent.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub skipped_for_time: Vec<String>,
+    /// How presolve proved the model infeasible, when that proof is why no
+    /// rung ran (gh#1277): the phrase the `.sol` message carries after
+    /// "detected by presolve: ", e.g. `parallel linear constraints 0 and 1`.
+    /// `tried` is then empty. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proved_infeasible: Option<String>,
 }
 
 /// Serializable mirror of [`pounce_linsol::summary::LinearSolverSummary`].

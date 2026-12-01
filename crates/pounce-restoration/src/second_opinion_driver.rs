@@ -137,7 +137,16 @@ impl SecondOpinionOutcome {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            proved_infeasible: self.proved_infeasible.map(|p| p.summary()),
         }
+    }
+
+    /// Whether the solve report should carry a `second_opinion` block: a rung
+    /// ran, or a presolve proof is the reason none did (gh#1277). Without the
+    /// second case a report could not tell a ladder skipped by a proof from
+    /// one that never opened.
+    pub fn reportable(&self) -> bool {
+        self.ran() || self.proved_infeasible.is_some()
     }
 
     /// Wall-clock seconds of the whole run: the base solve, the ladder's
@@ -248,15 +257,19 @@ pub fn run_second_opinion_ladder(
     // (#380), and the witness gate withdraws it besides if any of its sample
     // points (the start, the box's midpoint, its lower and upper corners)
     // is feasible.
+    let probe_wall0 = pounce_common::utils::wallclock_time();
     if let Some(proof) = presolve_proof(app, &tnlp) {
         report(&format!(
             "pounce: {} — presolve proves the model infeasible ({}); no re-solve can \
              converge, so the second-opinion ladder is not run.",
             trigger.describe(),
-            describe_proof(proof),
+            proof.explanation(),
         ));
         let mut outcome = SecondOpinionOutcome::unchanged(status, statistics);
         outcome.proved_infeasible = Some(proof);
+        // The probe is the whole of what the ladder spent here; report it
+        // where the other probes' time goes.
+        outcome.probe_wallclock_secs = pounce_common::utils::wallclock_time() - probe_wall0;
         finish!(status, outcome);
     }
     let mut avail = SecondOpinionAvailability::from_options(
@@ -617,21 +630,6 @@ fn presolve_proof(
     probe.borrow_mut().get_nlp_info()?;
     let proof = probe.borrow().presolve_infeasibility_proof();
     proof
-}
-
-/// One phrase for the proof, matching the application's `EXIT:` wording.
-fn describe_proof(proof: InfeasibilityProof) -> String {
-    match proof {
-        InfeasibilityProof::BoundPropagation => {
-            "bound propagation crossed a variable's bounds".to_string()
-        }
-        InfeasibilityProof::IntervalArithmetic { witness } => {
-            format!("interval arithmetic emptied constraint {witness}'s range")
-        }
-        InfeasibilityProof::ParallelRows { first, second } => {
-            format!("linear constraints {first} and {second} are parallel and contradict")
-        }
-    }
 }
 
 /// Rung 6's model: `tnlp` behind the presolve layer, configured from the

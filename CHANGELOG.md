@@ -9,6 +9,14 @@ changes.
 
 ## [Unreleased]
 
+### Changed
+- **`InfeasibilityProof` is `#[non_exhaustive]` and has a third variant,
+  `ParallelRows { first, second }` (gh#1277).** Code outside POUNCE that
+  matches it needs a wildcard arm. To print a proof, use the new
+  `InfeasibilityProof::summary()` (the `.sol` phrase) or `explanation()`
+  (the `EXIT:` phrase) instead of matching. `SecondOpinionOutcome` has a new
+  public field, `proved_infeasible`.
+
 ### Fixed
 - **Two contradictory parallel linear constraints are proved infeasible
   before any re-solve (gh#1277).** On `x0 + x1 = 1`, `x0 + x1 = 2` the
@@ -22,9 +30,11 @@ changes.
   the base solve still runs, but the ladder checks for a presolve proof
   before its first rung and runs none when there is one, since no re-solve
   can converge on a model with no feasible point. The CLI reports that
-  proof as a `presolve=yes` run does (`solve_result_num` 201). The check is
-  scale-relative, needs no box when the rows are exactly proportional, and
-  does not certify a gap smaller than the solver's `tol`. Consistent
+  proof as a `presolve=yes` run does (`solve_result_num` 201). The check
+  needs no box when the rows are exactly proportional, and certifies a gap
+  only when no point violating each row by up to `constr_viol_tol` closes it,
+  so a model the solver would accept (even at `Solved_To_Acceptable_Level`)
+  is never called proved infeasible. Consistent
   parallel rows are left in place, so a model it does not prove infeasible
   presolves exactly as before.
 - **Presolve keeps the constant term of a linear constraint.** A row marked

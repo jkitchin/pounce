@@ -500,3 +500,35 @@ fn contradictory_parallel_rows_are_certified_with_and_without_presolve() {
         );
     }
 }
+
+/// gh#1277: when the ladder runs no rung because presolve proved the model
+/// infeasible, the JSON report's `second_opinion` block says so. Without the
+/// block a report could not tell a ladder skipped by a proof from one that
+/// never opened.
+#[test]
+fn the_json_report_names_the_proof_that_skipped_the_ladder() {
+    let json = std::env::temp_dir().join("pounce_p1277_report.json");
+    let sol = std::env::temp_dir().join("pounce_p1277_report.sol");
+    let _ = std::fs::remove_file(&json);
+    let out = Command::new(pounce_exe())
+        .arg(fixture("issue_1277_parallel_rows.nl"))
+        .arg("-AMPL")
+        .arg("--sol-output")
+        .arg(&sol)
+        .arg("--json-output")
+        .arg(&json)
+        .arg("print_level=0")
+        .arg("presolve=no")
+        .output()
+        .expect("spawn pounce");
+    assert_eq!(out.status.code(), Some(0), "-AMPL must exit 0: {out:?}");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).expect("read json")).unwrap();
+    let so = &report["second_opinion"];
+    assert_eq!(
+        so["proved_infeasible"], "parallel linear constraints 0 and 1",
+        "{report:#}"
+    );
+    assert_eq!(so["tried"], serde_json::json!([]), "{report:#}");
+    assert_eq!(report["solution"]["solve_result_num"], 201, "{report:#}");
+}

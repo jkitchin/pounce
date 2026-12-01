@@ -69,15 +69,7 @@ fn presolve_verdict(
     // could reconcile. If they ever disagree, trust the engine that ran.
     match certified.filter(|_| status == ApplicationReturnStatus::InfeasibleProblemDetected) {
         Some(proof) => {
-            let detail = match proof {
-                InfeasibilityProof::BoundPropagation => "bound propagation".to_string(),
-                InfeasibilityProof::IntervalArithmetic { witness } => {
-                    format!("interval arithmetic, constraint {witness}")
-                }
-                InfeasibilityProof::ParallelRows { first, second } => {
-                    format!("parallel linear constraints {first} and {second}")
-                }
-            };
+            let detail = proof.summary();
             (
                 format!(
                     "POUNCE {}: InfeasibleProblemDetected (detected by presolve: {detail})",
@@ -3158,7 +3150,7 @@ fn real_main() -> ExitCode {
         // promoted rung's iteration count as though it were the solve's, and
         // without this nothing in the report says the base solver failed --
         // which turns a lost solve into a recorded speed-up.
-        if second_opinion.ran() {
+        if second_opinion.reportable() {
             builder.set_second_opinion(second_opinion.report_info());
         }
         // Declared complementarity: `ingest_stats` wrote the reported lowered

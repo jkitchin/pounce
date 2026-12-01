@@ -480,6 +480,7 @@ pub fn compute_fingerprint(
 fn hash_presolve_options(mut h: u64, opts: &PresolveOptions) -> u64 {
     h = hash_usize(h, opts.enabled as usize);
     h = hash_f64(h, opts.certify_tol);
+    h = hash_f64(h, opts.certify_viol_tol);
     h = hash_usize(h, opts.bound_tightening as usize);
     h = hash_usize(h, opts.redundant_constraint_removal as usize);
     h = hash_usize(h, opts.linear_eq_reduction as usize);

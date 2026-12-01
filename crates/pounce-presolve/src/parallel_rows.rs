@@ -49,20 +49,44 @@
 //!   candidate with `r_k != 0` on a variable with no finite bound has
 //!   `R = ∞` and proves nothing, which is right: `x0 + x1 = 1` and
 //!   `x0 + (1 + 1e-15) x1 = 2` intersect at `x1 = 1e15`.
-//! * **"Empty"** is tested on the gap in units of row `j`'s largest
-//!   coefficient, so multiplying either row by any `s > 0` leaves the verdict
-//!   unchanged (the scale-relative requirement gh#1197 set for
-//!   `redundant.rs`). The gap must not be negligible under
-//!   [`is_negligible`] at the solver's own `tol`, the same accepting form
-//!   `crossing_is_certifiable` uses for bound crossings: a pair whose
-//!   right-hand sides differ by less than the solver accepts as feasible is a
-//!   model the solver may call solved, and must not be called proved
-//!   infeasible (#380). The rounding in `s`, `P`, `Q` is a few ulps of the
-//!   row's magnitude, nine orders below that margin at the default `tol`.
+//! * **"Empty"** means empty at the solver's own acceptance, not merely in
+//!   exact arithmetic (#380: a model POUNCE would call solved must never be
+//!   called proved infeasible). The solver accepts a point that violates each
+//!   row by up to `constr_viol_tol` (`v`, an absolute quantity in the row's
+//!   own units). Two parallel rows `a . x` and `s a . x` both satisfied to
+//!   within `v` need the gap, in row `j`'s units, to be at most `v (1 + |s|)`
+//!   (`v` from row `j` itself, `|s| v` from row `i` carried into row `j`'s
+//!   units). So the pair is certified only when
+//!
+//!   ```text
+//!     gap - R > v (1 + |s|) .
+//!   ```
+//!
+//!   A first version certified above `tol` (`1e-8`, row-relative). Measured:
+//!   with the issue's rows at `x0 + x1 = 1` and `= 1 + 1e-6` (or `1e-7`),
+//!   the solve without presolve ends `Solved_To_Acceptable_Level`, and that
+//!   version reported the same model with `presolve=yes` as proved
+//!   infeasible (`201`). At `v = 1e-4` it is not certified, and the two
+//!   agree. The price is that the verdict is no longer invariant under row
+//!   scaling, and that is the point: `1e-15 (x0 + x1) = 2e-15` is violated
+//!   by `1e-15` at any point of `x0 + x1 = 1`, which the solver accepts, so
+//!   no proof may be issued for it. A second, relative test at `tol` guards
+//!   the rounding in `s`, `P`, `Q` (a few ulps of the row's magnitude): at a
+//!   right-hand side near `1e12`, an absolute gap of `1e-3` is float noise.
 //!
 //! The verdict then goes through presolve's witness gate like every other
-//! certified one, which withdraws it if a point of the declared box satisfies
-//! every constraint at the solver's acceptance.
+//! certified one, which withdraws it if one of its sample points (the start,
+//! the box's midpoint and its two corners) satisfies every constraint at the
+//! solver's acceptance.
+//!
+//! Bound propagation's crossing margin stays at `tol`. Variable bounds are
+//! hard for the interior point (relaxed only by `bound_relax_factor`), so a
+//! crossing above `tol` is not one the solver can accept: measured on
+//! `x0 >= 1 + 1e-7` with `x0 <= 1`, and on `x0 + x1 >= 2 + 1e-7` with both
+//! `<= 1`, the solve without presolve fails (`Restoration_Failed`) rather than
+//! accepting a point. Two soft rows are what the solver can split a gap
+//! across, which is why this pass needs the wider margin and that one does
+//! not.
 //!
 //! # What this pass does not do
 //!
@@ -186,7 +210,14 @@ fn same_product(a: Number, b: Number, c: Number, d: Number) -> bool {
 }
 
 /// Whether rows `i` and `j` (same pattern) contradict each other over the box.
-fn pair_contradicts(i: &Canon, j: &Canon, x_l: &[Number], x_u: &[Number], tol: Number) -> bool {
+fn pair_contradicts(
+    i: &Canon,
+    j: &Canon,
+    x_l: &[Number],
+    x_u: &[Number],
+    tol: Number,
+    viol_tol: Number,
+) -> bool {
     // Pivot at row i's largest coefficient: the ratio is then as well
     // conditioned as the pair allows.
     let p = (0..i.vals.len())
@@ -232,7 +263,10 @@ fn pair_contradicts(i: &Canon, j: &Canon, x_l: &[Number], x_u: &[Number], tol: N
     if gap.is_nan() || gap <= 0.0 {
         return false;
     }
-    let gap = gap - r_bound;
+    // What the solver accepts: each row violated by up to `viol_tol` in its
+    // own units, row i's share carried into row j's units by `|s|`.
+    let accept = viol_tol * (1.0 + s.abs());
+    let gap = gap - r_bound - accept;
     if !gap.is_finite() || gap <= 0.0 {
         return false;
     }
@@ -251,12 +285,15 @@ fn pair_contradicts(i: &Canon, j: &Canon, x_l: &[Number], x_u: &[Number], tol: N
 ///
 /// `rows` pairs each candidate row with its inner row index. `x_l`/`x_u` are
 /// the *declared* box (only consulted for pairs that are not exactly
-/// parallel). `tol` is the certification margin, as for bound crossings.
+/// parallel). `viol_tol` is the solver's `constr_viol_tol`: a gap the solver
+/// could close by violating each row that much is not certified. `tol` is the
+/// relative rounding guard (see the module docs).
 pub fn find_parallel_contradiction(
     rows: &[(usize, &LinearRow)],
     x_l: &[Number],
     x_u: &[Number],
     tol: Number,
+    viol_tol: Number,
 ) -> Option<ParallelContradiction> {
     let mut groups: HashMap<Vec<Index>, Vec<Canon>> = HashMap::new();
     for &(row, lr) in rows {
@@ -278,7 +315,7 @@ pub fn find_parallel_contradiction(
                     break 'groups;
                 }
                 let (ri, rj) = (&group[a], &group[b]);
-                if pair_contradicts(ri, rj, x_l, x_u, tol) {
+                if pair_contradicts(ri, rj, x_l, x_u, tol, viol_tol) {
                     let found = ParallelContradiction {
                         first: ri.row.min(rj.row),
                         second: ri.row.max(rj.row),
@@ -311,8 +348,11 @@ mod tests {
 
     fn find(rows: &[LinearRow], x_l: &[Number], x_u: &[Number]) -> Option<ParallelContradiction> {
         let indexed: Vec<(usize, &LinearRow)> = rows.iter().enumerate().collect();
-        find_parallel_contradiction(&indexed, x_l, x_u, 1e-8)
+        find_parallel_contradiction(&indexed, x_l, x_u, 1e-8, VIOL)
     }
+
+    /// The registered default of `constr_viol_tol`.
+    const VIOL: Number = 1e-4;
 
     /// gh#1277's pair, on the box and on free variables: exact parallelism
     /// needs no box.
@@ -357,24 +397,30 @@ mod tests {
         assert_eq!(find(&rows, &FREE_L, &FREE_U), None);
     }
 
-    /// Scale-relative: `s·x0 + s·x1 = 2s` against `x0 + x1 = 1` is proved at
-    /// every `s` across thirty orders, in either order and either sign.
+    /// `s·x0 + s·x1 = 2s` against `x0 + x1 = 1`, for `s` across thirty orders,
+    /// either sign and either order. Any point of `x0 + x1 = 1` violates the
+    /// scaled row by exactly `|s|`, so the solver accepts the pair whenever
+    /// `|s| <= v (1 + |s|)`, i.e. `|s| <= v / (1 - v)`: a proof is issued
+    /// exactly above that, and the verdict depends on `s` only through it.
     #[test]
-    fn verdict_does_not_depend_on_row_scale() {
+    fn verdict_follows_what_the_solver_accepts_at_every_row_scale() {
+        let threshold = VIOL / (1.0 - VIOL);
         for k in -15..=15 {
             for sign in [1.0, -1.0] {
                 let s = sign * 10.0_f64.powi(k);
+                let proved = s.abs() > threshold;
                 let rows = [
                     row(&[(0, 1.0), (1, 1.0)], 1.0, 1.0),
                     row(&[(0, s), (1, s)], 2.0 * s, 2.0 * s),
                 ];
-                assert!(find(&rows, &FREE_L, &FREE_U).is_some(), "s = {s:e}");
+                assert_eq!(find(&rows, &FREE_L, &FREE_U).is_some(), proved, "s = {s:e}");
                 let rows = [rows[1].clone(), rows[0].clone()];
-                assert!(
+                assert_eq!(
                     find(&rows, &FREE_L, &FREE_U).is_some(),
+                    proved,
                     "s = {s:e}, swapped"
                 );
-                // And the consistent copy stays unproved at the same scale.
+                // The consistent copy is never proved.
                 let rows = [
                     row(&[(0, 1.0), (1, 1.0)], 1.0, 1.0),
                     row(&[(0, s), (1, s)], s, s),
@@ -384,14 +430,48 @@ mod tests {
         }
     }
 
-    /// A gap the solver would accept as feasible is not a proof (#380).
+    /// #380, measured: with the second row at `1 + 1e-6` or `1 + 1e-7`, the
+    /// solve without presolve ends `Solved_To_Acceptable_Level`, so neither
+    /// gap may be certified. A gap beyond what the solver splits across two
+    /// rows (`2e-4` at the default) is.
     #[test]
-    fn sub_tolerance_gap_is_not_proved() {
+    fn a_gap_the_solver_accepts_is_not_proved() {
+        let pair = |gap: Number| {
+            [
+                row(&[(0, 1.0), (1, 1.0)], 1.0, 1.0),
+                row(&[(0, 1.0), (1, 1.0)], 1.0 + gap, 1.0 + gap),
+            ]
+        };
+        for gap in [1e-10, 1e-7, 1e-6, 1e-4, 1.9e-4] {
+            assert_eq!(find(&pair(gap), &FREE_L, &FREE_U), None, "gap {gap:e}");
+        }
+        for gap in [2.1e-4, 1e-3, 1.0] {
+            assert!(find(&pair(gap), &FREE_L, &FREE_U).is_some(), "gap {gap:e}");
+        }
+        // A looser `constr_viol_tol` widens what is accepted.
+        let rows = pair(1e-3);
+        let indexed: Vec<(usize, &LinearRow)> = rows.iter().enumerate().collect();
+        assert_eq!(
+            find_parallel_contradiction(&indexed, &FREE_L, &FREE_U, 1e-8, 1e-3),
+            None
+        );
+    }
+
+    /// The relative guard: at right-hand sides near `1e12`, a gap of `1e-2`
+    /// clears the absolute margin but sits fourteen digits down, the rounding
+    /// level of the data, so it is not a contradiction.
+    #[test]
+    fn a_gap_at_the_rounding_level_of_the_bounds_is_not_proved() {
         let rows = [
-            row(&[(0, 1.0), (1, 1.0)], 1.0, 1.0),
-            row(&[(0, 1.0), (1, 1.0)], 1.0 + 1e-10, 1.0 + 1e-10),
+            row(&[(0, 1.0), (1, 1.0)], 1e12, 1e12),
+            row(&[(0, 1.0), (1, 1.0)], 1e12 + 1e-2, 1e12 + 1e-2),
         ];
         assert_eq!(find(&rows, &FREE_L, &FREE_U), None);
+        let rows = [
+            row(&[(0, 1.0), (1, 1.0)], 1e12, 1e12),
+            row(&[(0, 1.0), (1, 1.0)], 1e12 + 1e5, 1e12 + 1e5),
+        ];
+        assert!(find(&rows, &FREE_L, &FREE_U).is_some());
     }
 
     /// Nearly parallel rows meet somewhere: on free variables nothing is

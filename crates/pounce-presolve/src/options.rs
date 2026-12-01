@@ -31,6 +31,11 @@ pub struct PresolveOptions {
     /// solve to `Solve_Succeeded`. Tracking the live `tol` keeps the two in
     /// step when a user loosens it.
     pub certify_tol: Number,
+    /// The solver's `constr_viol_tol`: the absolute violation per row it
+    /// accepts as feasible. The parallel-row proof (gh#1277) certifies a gap
+    /// only when no point violating each of the two rows by this much closes
+    /// it, because two soft rows are what the solver can split a gap across.
+    pub certify_viol_tol: Number,
     /// `presolve_bound_tightening` — Phase 1.
     pub bound_tightening: bool,
     /// `presolve_redundant_constraint_removal` — Phase 2.
@@ -135,6 +140,7 @@ impl PresolveOptions {
             fbbt_max_iter: 10,
             fbbt_max_constraints: 0,
             certify_tol: 1e-8,
+            certify_viol_tol: 1e-4,
         }
     }
 
@@ -148,6 +154,10 @@ impl PresolveOptions {
             .get_numeric_value("tol", "")
             .map(|v| v.0)
             .unwrap_or(1e-8);
+        let certify_viol_tol = opts
+            .get_numeric_value("constr_viol_tol", "")
+            .map(|v| v.0)
+            .unwrap_or(1e-4);
         let bound_tightening = opts.get_bool_value("presolve_bound_tightening", "")?.0;
         let redundant_constraint_removal = opts
             .get_bool_value("presolve_redundant_constraint_removal", "")?
@@ -214,6 +224,7 @@ impl PresolveOptions {
             fbbt_max_iter,
             fbbt_max_constraints,
             certify_tol,
+            certify_viol_tol,
         })
     }
 }

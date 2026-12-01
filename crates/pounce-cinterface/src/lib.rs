@@ -3947,7 +3947,7 @@ pub unsafe extern "C" fn IpoptWriteSolveReport(
         // Absent when no rung ran, and on a driver solve, which does not run
         // the ladder (the CLI and Python skip it there too).
         if let Some(so) = &last.second_opinion
-            && so.ran()
+            && so.reportable()
         {
             builder.set_second_opinion(so.report_info());
         }

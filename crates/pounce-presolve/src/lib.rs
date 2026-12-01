@@ -1902,6 +1902,7 @@ impl PresolveTnlp {
                 &inner_x_l,
                 &inner_x_u,
                 certify_margin(self.opts.certify_tol),
+                self.opts.certify_viol_tol,
             ) {
                 certified_infeasible = Some(InfeasibilityProof::ParallelRows {
                     first: pair.first,

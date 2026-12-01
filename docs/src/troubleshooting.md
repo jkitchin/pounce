@@ -651,6 +651,7 @@ so = info["second_opinion"]          # None if the ladder never ran
 if so:
     print(so["tried"])               # e.g. ['feral_scaling=mc64', 'mu_strategy=adaptive']
     print(so["promoted_by"])         # the rung that was adopted, or None
+    print(so["proved_infeasible"])   # presolve's proof, when it is why no rung ran
     print("\n".join(so["log"]))     # the narration the CLI prints to stderr
 ```
 
@@ -659,6 +660,11 @@ the solve did not fail in a way the ladder second-guesses, and nothing
 extra was spent. When it is not `None` and `promoted_by` is `None`, the
 original verdict survived every rung, which is a much stronger statement
 about your model than a single failed solve.
+When `proved_infeasible` is set (gh#1277), `tried` is empty: presolve
+proved the model has no feasible point, so no rung was run. It names the
+proof, e.g. `parallel linear constraints 0 and 1`. The same field appears in
+the JSON report's `second_opinion` block and on `pounce-rs`'s
+`Solution::second_opinion`.
 
 The narration is collected rather than printed for the library callers,
 so an embedded solve does not write to someone else's stderr; the C

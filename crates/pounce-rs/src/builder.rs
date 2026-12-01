@@ -126,6 +126,9 @@ pub struct SecondOpinion {
     /// rather than printed: a library caller has not asked for a running
     /// commentary on its own stderr.
     pub log: Vec<String>,
+    /// Presolve's proof that the model is infeasible, when that proof is why
+    /// no rung ran (gh#1277); `tried` is then empty.
+    pub proved_infeasible: Option<pounce_nlp::tnlp::InfeasibilityProof>,
 }
 
 #[derive(Debug, Clone)]
@@ -529,10 +532,11 @@ impl<P: Problem + 'static> Nlp<P> {
             stats,
             &mut |line| ladder_log.push(line.to_string()),
         );
-        let second_opinion = ladder.ran().then(|| SecondOpinion {
+        let second_opinion = ladder.reportable().then(|| SecondOpinion {
             tried: ladder.tried.clone(),
             promoted_by: ladder.promoted_by,
             log: ladder_log,
+            proved_infeasible: ladder.proved_infeasible,
         });
         let status = ladder.status;
         // `ladder.statistics` is the shipped solve's — the original's when

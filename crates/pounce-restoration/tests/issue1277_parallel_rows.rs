@@ -15,8 +15,9 @@
 //! The rule branches three ways (parallel and inconsistent, parallel and
 //! consistent, not parallel), and the inconsistent branch is reached two ways
 //! (through `presolve=yes`, and through the ladder's probe on a run without
-//! presolve). One test per branch, and the inconsistent ones at more than one
-//! row scale.
+//! presolve). One test per branch, the inconsistent ones at more than one
+//! row scale, and one for a gap small enough that the solver accepts a point
+//! (#380: that must not be called proved infeasible).
 
 // Test code: a panicking unwrap/expect is the test failing, as intended.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -197,8 +198,10 @@ fn without_presolve_the_ladder_runs_no_rung_on_a_proved_model() {
     );
 }
 
-/// With presolve on, the proof ends the run before any iteration, at every
-/// row scale and either sign.
+/// With presolve on, the proof ends the run before any iteration, at row
+/// scales across six orders and either sign. (Below `|s| ≈ constr_viol_tol`
+/// the scaled row's gap is one the solver accepts, and no proof is issued;
+/// `pounce_presolve::parallel_rows` tests that boundary.)
 #[test]
 fn with_presolve_the_proof_ends_the_run_before_any_iteration() {
     for s in [1.0, 1e-3, 1e3, -7.5] {
@@ -256,4 +259,28 @@ fn non_parallel_rows_on_one_pattern_are_not_proved() {
             "{x:?}"
         );
     }
+}
+
+/// #380, measured while fixing gh#1277: at `x0 + x1 = 1 + 1e-6` the solve
+/// without presolve ends `Solved_To_Acceptable_Level`. A first version of the
+/// pairwise proof certified the gap at `tol` and reported the same model
+/// proved infeasible with `presolve=yes`. Certified only past
+/// `constr_viol_tol` across the pair, it now gets one answer either way.
+#[test]
+fn a_gap_the_solver_accepts_gets_the_same_answer_with_and_without_presolve() {
+    let model = || TwoRows {
+        a: [1.0, 1.0],
+        rhs: 1.0 + 1e-6,
+        x: None,
+    };
+    let (_, _, plain, _, _) = solve(model(), false);
+    let (_, _, presolved, _, _) = solve(model(), true);
+    assert_eq!(plain.proved_infeasible, None);
+    assert_eq!(presolved.proved_infeasible, None);
+    assert_ne!(
+        plain.status,
+        ApplicationReturnStatus::InfeasibleProblemDetected,
+        "the solver accepts a point here; the fixture no longer tests #380"
+    );
+    assert_eq!(plain.status, presolved.status);
 }
