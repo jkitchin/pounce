@@ -125,6 +125,15 @@ impl TNLP for CaptureTnlp {
     fn get_list_of_nonlinear_variables(&mut self, pos: &mut [Index]) -> bool {
         self.inner.borrow_mut().get_list_of_nonlinear_variables(pos)
     }
+    // A decorator that forwards `intermediate_callback` must forward these
+    // too: the defaults say "fire every iteration" and "no live iterate",
+    // whatever the inner model asked for.
+    fn wants_intermediate_callback(&self) -> bool {
+        self.inner.borrow().wants_intermediate_callback()
+    }
+    fn wants_current_iterate(&self) -> bool {
+        self.inner.borrow().wants_current_iterate()
+    }
     fn intermediate_callback(
         &mut self,
         stats: IterStats,

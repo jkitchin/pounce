@@ -568,6 +568,15 @@ point is feasible and not certified S:
   branches are solved (no MILP: the LPs go to POUNCE's convex LP solver).
   Above that, one heuristic branch, picked from the relaxed LP's direction,
   is solved; it can find a descent but never certify B.
+- **Its budget.** Each LP is over the whole model, so on a large one the
+  check is not cheap: one branch LP took 105 s on a 54 728-variable network
+  model. The check may take as long as the run has taken so far, and never
+  less than 10 s: every LP gets what is left of that, and when the first
+  LP's time says enumerating the rest would overrun it, the heuristic branch
+  decides instead (the console says "too slow to enumerate"). A check the
+  budget, or the run's `max_wall_time` / `max_cpu_time`, ends early reads
+  `not_checked` with the reason. The MacMPEC checks below take about a
+  second and are unaffected.
 - **The escape.** When a branch descends, the driver re-solves that branch as
   an ordinary NLP — each pair's held side pinned, warm-started at the point —
   and keeps the result if it is feasible and strictly lower, then checks
@@ -643,6 +652,16 @@ Read it from `info["complementarity"]`, the console line (`tee=True`), the
   live inspectors (`GetIpoptCurrentIterate`, `GetIpoptCurrentViolations`)
   report no data during a driver solve. The Fortran shim has no way to
   declare pairs.
+- **Time limits and stopping.** `max_wall_time` and `max_cpu_time` cover
+  the whole run, every lowered solve and the B-stationarity check together,
+  not each solve. A solve that runs out ends the run: an answer an earlier
+  stage already accepted is still reported, and otherwise the solve that ran
+  out is, with its status. A `false` from the intermediate callback ends
+  the run the same way, at once, whichever stage is running, the ℓ₁ penalty
+  included. Between lowered solves the driver's own work (the
+  B-stationarity check, the certificate) fires no callback, so a deadline
+  kept only in the callback waits for it; `max_wall_time` bounds it
+  (`dev-notes/known-limitations.md`).
 - The certificate is sparse above 2.5·10⁵ entries in its stationarity
   system, so a model with unique multipliers is certified at any size (a
   3 000-pair chain, `n = 9 000`, in 2.3 s for the whole solve). Where the

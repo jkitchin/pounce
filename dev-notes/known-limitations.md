@@ -1991,3 +1991,71 @@ serial walk, or a nested `par_iter` steals batch instances.
 leg deadlocks if a parallel walk runs under the GIL while a callback batch is in
 flight). Then time `hessian` on a tape of 200 000 rows from a second Python
 thread while a callback batch runs, and expect the parallel column.
+
+---
+
+## MPCC: work between lowered solves runs without the intermediate callback (gh#1279)
+
+*Recorded 2026-12-01 with the gh#1279 fix. Measured single-threaded
+(`RAYON_NUM_THREADS=1`, `FERAL_PARALLEL=0`) on a synthetic planar network
+model shaped like gh#1279's (as many rows as variables, three entries a row,
+178 pairs), not on the reporter's model, which we do not have.*
+
+**What is wrong.** A caller stops `solve_mpcc` from `intermediate_callback`,
+which fires once per interior-point iteration of a lowered solve. Between those
+solves the driver does work of its own that fires no callback, because there
+is no iterate to fire it with: the B-stationarity check
+(`pounce_algorithm::mpcc::check_b_stationarity_until`, after the ladder and
+inside the polish), the stationarity certificate (one sparse least-squares
+solve per point), and model evaluations. A deadline enforced only in the
+callback, as gh#1279's reporter does, cannot stop those stretches.
+
+**How big.** The B-check dominates. Each branch LP is a convex interior-point
+solve over the whole model, about 50 iterations:
+
+| `n` | one branch LP |
+|---|---|
+| 5 000 | 2.8 s |
+| 20 000 | 6.7 s |
+| 54 728 | 105 s |
+
+Before gh#1279 the check enumerated all `2^b` branches up to ten biactive
+pairs: about 30 hours at `n = 54 728`. It now has a budget, `max(10 s, the
+run's wall time so far)` (`b_check_budget`, `B_CHECK_BUDGET_FLOOR_SECS`).
+Every LP is given what is left of it (or of the run's wall limit, if
+nearer), and when the first LP's time says the enumeration would overrun
+that, the heuristic branch decides instead, the path already taken above ten
+biactive pairs; never for one biactive pair, where one more LP finishes the
+enumeration and the heuristic would solve two. Measured at `n = 54 728`, 10
+biactive: 11.1 s, `NotChecked("the check's time budget was spent")`. So the
+check can at most double a run's wall time, and that stretch is still
+callback-free. `max_wall_time` bounds it: it covers the whole `solve_mpcc`
+run, and every branch LP gets what is left of it. `max_cpu_time` is checked
+only between LPs, since CPU time outruns wall time by an unknown factor under
+a multithreaded factorization, so one LP can overrun it.
+
+**What the budget costs.** A check cut short reads `NotChecked` where
+enumeration would have read `B`, or takes the heuristic's branch where
+enumeration would have found a steeper descent for the B-escape. The 10 s
+floor keeps every model whose check finishes in seconds unchanged, which is
+every fixture in the corpus, including the `cc:` lines of
+`scripts/sweep-fixtures.sh`. Not measured: MacMPEC and the other declared-pair
+suites in `$POUNCE_BENCH_DATA` (see CLAUDE.md's list), where a model with
+several thousand variables and many biactive pairs could cross the floor.
+
+**What would lift it.** A way for the driver to ask the caller whether to go
+on outside an iteration: a stop flag the caller can set, or an iterate-free
+callback (`TNLP::intermediate_callback` takes `IpoptData` and `IpoptCq`,
+which exist only inside a solve). A cheaper branch LP would shrink the stretch without
+closing it: the check solves a fresh LP per branch where the branches differ
+only in which side of each biactive pair is held, so a warm-started or
+active-set solve should cost a fraction of the cold one.
+
+**How to tell whether a fix works.** A callback that returns `false` must end
+a B-check in progress within one branch LP. The tests to extend are
+`a_stop_anywhere_in_the_ladder_ends_it` and
+`the_penalty_stage_calls_the_callers_callback_and_honours_a_stop` in
+`crates/pounce-restoration/tests/mpcc_driver.rs`; neither model reaches a
+B-check today, so a fixture that does (feasible, not certified S, with a
+biactive pair) is the first step. For the cost, time one branch LP at
+`n = 54 728` on a planar model and compare with 105 s.

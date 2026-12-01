@@ -45,9 +45,10 @@ use std::rc::Rc;
 
 use pounce_common::types::{Index, Number};
 use pounce_nlp::alg_types::SolverReturn;
+use pounce_nlp::live_iterate::{self, UserIterate, UserIterateGuard};
 use pounce_nlp::tnlp::{
-    BoundsInfo, IndexStyle, IpoptCq, IpoptData, MetaData, NlpInfo, ScalingRequest, Solution,
-    SparsityRequest, StartingPoint, TNLP,
+    BoundsInfo, IndexStyle, IpoptCq, IpoptData, IterStats, MetaData, NlpInfo, ScalingRequest,
+    Solution, SparsityRequest, StartingPoint, TNLP,
 };
 
 /// TNLP wrapper that turns `min f(x) s.t. c(x) = g_target, x ∈ [x_L, x_U]`
@@ -584,6 +585,81 @@ impl TNLP for L1PenaltyBarrierTnlp {
         req.g_scaling_given.fill(true);
         true
     }
+
+    // The callback hooks (gh#1279). Without them the trait defaults answered
+    // for the user's model on every ℓ₁ solve: its `intermediate_callback`
+    // was never called, so a stop it would have returned could not happen.
+    // `solve_mpcc`'s penalty stage runs here, and on a large model it ran
+    // for minutes past a caller's deadline with no callback at all.
+
+    fn wants_intermediate_callback(&self) -> bool {
+        self.inner.borrow().wants_intermediate_callback()
+    }
+
+    fn wants_current_iterate(&self) -> bool {
+        self.inner.borrow().wants_current_iterate()
+    }
+
+    /// The stats are the augmented solve's (its objective carries the
+    /// penalty term `ρ·Σ(p + n)`, as the console's iteration table does).
+    /// The live iterate arrives in the augmented space and leaves in the
+    /// inner model's, by `finalize_solution`'s rule ([`Self::lift_iterate`]).
+    fn intermediate_callback(
+        &mut self,
+        stats: IterStats,
+        ip_data: &IpoptData,
+        ip_cq: &IpoptCq,
+    ) -> bool {
+        let lifted = live_iterate::current_user_iterate().map(|it| self.lift_iterate(it));
+        let _lifted = lifted.map(UserIterateGuard::install);
+        self.inner
+            .borrow_mut()
+            .intermediate_callback(stats, ip_data, ip_cq)
+    }
+}
+
+impl L1PenaltyBarrierTnlp {
+    /// An augmented-space iterate in the inner model's space: the slack
+    /// columns `(p, n)` dropped from every per-variable quantity, and each
+    /// equality row's value `c_i(x) − p_k + n_k` given back its slacks, so
+    /// `g` is `c(x)`. The rows, and so `λ`, are the inner model's already.
+    /// `∂L/∂x` on the first `n_orig` columns is unchanged by the slacks,
+    /// which enter neither `f` nor any row's dependence on `x`. A field
+    /// whose length does not match the augmented shape is left as it came.
+    fn lift_iterate(&self, mut it: UserIterate) -> UserIterate {
+        let n = self.n_orig;
+        let m_eq = self.m_eq;
+        let aug = n + 2 * m_eq;
+        let slacks = (it.x.len() == aug).then(|| it.x[n..].to_vec());
+        for v in [
+            &mut it.x,
+            &mut it.z_l,
+            &mut it.z_u,
+            &mut it.x_l_alg,
+            &mut it.x_u_alg,
+            &mut it.grad_lag_x,
+        ] {
+            if v.len() == aug {
+                v.truncate(n);
+            }
+        }
+        if let Some(s) = slacks
+            && it.g.len() == self.m
+        {
+            for (k, &row) in self.eq_rows.iter().enumerate() {
+                it.g[row] += s[k] - s[m_eq + k];
+            }
+        }
+        if let Some(s) = it.scaling.as_mut() {
+            if s.x.len() == aug {
+                s.x.truncate(n);
+            }
+            if s.x_in_alg.len() == aug {
+                s.x_in_alg.truncate(n);
+            }
+        }
+        it
+    }
 }
 
 #[cfg(test)]
@@ -774,6 +850,35 @@ mod tests {
     fn wrap(rho: Number) -> L1PenaltyBarrierTnlp {
         let inner: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(EqOnly));
         L1PenaltyBarrierTnlp::new(inner, rho).expect("wrapper construction")
+    }
+
+    /// The live iterate a callback reads is the inner model's (gh#1279):
+    /// the slack columns dropped, and `g` the inner rows `c(x)`, not the
+    /// augmented `c(x) − p + n` the algorithm holds.
+    #[test]
+    fn the_live_iterate_is_lifted_to_the_inner_model() {
+        let mut w = wrap(10.0);
+        let x_aug = [0.3, 0.4, 0.25, 0.05];
+        let mut g_aug = [0.0];
+        assert!(w.eval_g(&x_aug, true, &mut g_aug));
+        let it = UserIterate {
+            x: x_aug.to_vec(),
+            z_l: vec![1.0, 2.0, 3.0, 4.0],
+            z_u: vec![0.0; 4],
+            g: g_aug.to_vec(),
+            lambda: vec![7.0],
+            grad_lag_x: vec![0.1, 0.2, 0.3, 0.4],
+            ..Default::default()
+        };
+        let lifted = w.lift_iterate(it);
+        assert_eq!(lifted.x, vec![0.3, 0.4]);
+        assert_eq!(lifted.z_l, vec![1.0, 2.0]);
+        assert_eq!(lifted.z_u, vec![0.0, 0.0]);
+        assert_eq!(lifted.grad_lag_x, vec![0.1, 0.2]);
+        assert_eq!(lifted.lambda, vec![7.0]);
+        let mut g_inner = [0.0];
+        assert!(EqOnly.eval_g(&[0.3, 0.4], true, &mut g_inner));
+        assert!((lifted.g[0] - g_inner[0]).abs() < 1e-15, "{:?}", lifted.g);
     }
 
     #[test]
