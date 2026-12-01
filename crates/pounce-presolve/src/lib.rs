@@ -510,11 +510,16 @@ fn certificate_data_is_admissible(
 /// makes presolve do less on it and nothing wrong. A linear row's value is
 /// finite wherever its coefficients are, so in practice that is a model
 /// whose `eval_g` fails at both points.
+///
+/// `g_at_probe` is `g(x_probe)` when the caller has it (`None` when that
+/// evaluation failed): presolve evaluates it once, for this and for Phase 0,
+/// so an expensive callback is not run twice at the same point.
 fn linear_row_constants(
     inner: &Rc<RefCell<dyn TNLP>>,
     by_row: &[Vec<(Index, Number)>],
     linearity: &[Linearity],
     x_probe: &[Number],
+    g_at_probe: Option<&[Number]>,
     x_l: &[Number],
     x_u: &[Number],
 ) -> Vec<Option<Number>> {
@@ -543,12 +548,18 @@ fn linear_row_constants(
         .collect();
     let mut out: Vec<Option<Number>> = vec![None; m];
     let mut g = vec![0.0; m];
-    for x in [x_probe, mid.as_slice()] {
+    for (k, x) in [x_probe, mid.as_slice()].into_iter().enumerate() {
         let pending = (0..m).any(|i| out[i].is_none() && matches!(linearity[i], Linearity::Linear));
         if !pending || !x.iter().all(|v| v.is_finite()) {
             continue;
         }
-        if !inner.borrow_mut().eval_g(x, true, &mut g) {
+        if k == 0 {
+            // The start point's values come from the caller.
+            match g_at_probe {
+                Some(v) => g.copy_from_slice(v),
+                None => continue,
+            }
+        } else if !inner.borrow_mut().eval_g(x, true, &mut g) {
             continue;
         }
         for i in 0..m {
@@ -1621,12 +1632,32 @@ impl PresolveTnlp {
             }
         }
         // Constant terms of the linear rows; see `linear_row_constants`.
-        let row_const: Vec<Option<Number>> =
-            if have_linearity && linearity.iter().any(|l| matches!(l, Linearity::Linear)) {
-                linear_row_constants(&self.inner, &by_row, &linearity, &x_probe, &x_l, &x_u)
-            } else {
-                vec![None; m_in]
-            };
+        // `g` at the start point, evaluated once for both consumers: the
+        // linear rows' constants and Phase 0's probe. `None` when neither needs
+        // it, or when the evaluation fails.
+        let any_linear = have_linearity && linearity.iter().any(|l| matches!(l, Linearity::Linear));
+        let g_at_probe: Option<Vec<Number>> = if m_in > 0 && (any_linear || self.opts.auxiliary) {
+            let mut g = vec![0.0; m_in];
+            self.inner
+                .borrow_mut()
+                .eval_g(&x_probe, true, &mut g)
+                .then_some(g)
+        } else {
+            None
+        };
+        let row_const: Vec<Option<Number>> = if any_linear {
+            linear_row_constants(
+                &self.inner,
+                &by_row,
+                &linearity,
+                &x_probe,
+                g_at_probe.as_deref(),
+                &x_l,
+                &x_u,
+            )
+        } else {
+            vec![None; m_in]
+        };
         let shift = |b: Number, c: Number| {
             if b.abs() >= crate::bound_tighten::INF_BOUND || c == 0.0 {
                 b
@@ -1669,15 +1700,12 @@ impl PresolveTnlp {
         let mut row_kept_inner: Vec<bool> = vec![true; m_in];
         let mut reduction_stack = ReductionStack::default();
         let aux_diagnostics = if self.opts.auxiliary && m_in > 0 {
-            // Probe extra quantities Phase 0 needs.
-            let mut g_at_probe = vec![0.0; m_in];
-            let g_ok = self
-                .inner
-                .borrow_mut()
-                .eval_g(&x_probe, true, &mut g_at_probe);
-            if !g_ok {
+            // Probe extra quantities Phase 0 needs. `g` at the start point
+            // was evaluated once above; a failed evaluation still fails the
+            // initialization here, as it did when Phase 0 evaluated it itself.
+            let Some(g_at_probe) = g_at_probe.as_deref() else {
                 return None;
-            }
+            };
             let mut grad_f_probe = vec![0.0; n];
             let grad_ok = self
                 .inner
@@ -1700,7 +1728,7 @@ impl PresolveTnlp {
                 jac_values: &jac_values_inner,
                 g_l: &g_l_inner,
                 g_u: &g_u_inner,
-                g_at_probe: &g_at_probe,
+                g_at_probe,
                 linearity: &linearity_for_phase0,
                 one_based,
                 eq_tol: 1e-12,

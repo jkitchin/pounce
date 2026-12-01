@@ -126,7 +126,7 @@ impl TNLP for TwoRows {
     }
 }
 
-fn quiet_app(presolve: bool) -> IpoptApplication {
+fn quiet_app(presolve: bool, extra: &[(&str, &str)]) -> IpoptApplication {
     let mut app = IpoptApplication::new();
     let opts = app.options_mut();
     opts.set_integer_value("print_level", 0, true, false)
@@ -134,6 +134,9 @@ fn quiet_app(presolve: bool) -> IpoptApplication {
     opts.set_string_value("sb", "yes", true, false).unwrap();
     opts.set_string_value("presolve", if presolve { "yes" } else { "no" }, true, false)
         .unwrap();
+    for (k, v) in extra {
+        opts.set_string_value(k, v, true, false).unwrap();
+    }
     app.initialize().unwrap();
     app
 }
@@ -150,7 +153,21 @@ fn solve(
     Vec<String>,
     Rc<RefCell<TwoRows>>,
 ) {
-    let mut app = quiet_app(presolve);
+    solve_with(model, presolve, &[])
+}
+
+fn solve_with(
+    model: TwoRows,
+    presolve: bool,
+    extra: &[(&str, &str)],
+) -> (
+    ApplicationReturnStatus,
+    i32,
+    SecondOpinionOutcome,
+    Vec<String>,
+    Rc<RefCell<TwoRows>>,
+) {
+    let mut app = quiet_app(presolve, extra);
     let user = Rc::new(RefCell::new(model));
     let inner: Rc<RefCell<dyn TNLP>> = user.clone();
     let tnlp = pounce_presolve::wrap_from_options(inner, app.options()).unwrap();
@@ -170,24 +187,32 @@ const PROOF: Option<InfeasibilityProof> = Some(InfeasibilityProof::ParallelRows 
 });
 
 /// The issue's run: no presolve. The base solve still runs, but the ladder
-/// sees the proof before its first rung and runs none of them.
+/// sees the proof before its first rung and runs none of them, and the proof
+/// settles the verdict: the run ships `Infeasible_Problem_Detected` whatever
+/// the base solve ended on.
 #[test]
 fn without_presolve_the_ladder_runs_no_rung_on_a_proved_model() {
     let (status, _, outcome, lines, _) = solve(TwoRows::parallel(1.0, 2.0), false);
-    // Which failure the base solve ends on depends on how restoration is
-    // wired (the issue's probe wired it as the frontends do and saw
-    // `Infeasible_Problem_Detected`; this bare application reaches
-    // `Restoration_Failed`). Both open the ladder, and the proof closes it.
-    assert!(
-        matches!(
-            status,
-            ApplicationReturnStatus::InfeasibleProblemDetected
-                | ApplicationReturnStatus::RestorationFailed
-        ),
-        "{status:?}"
+    // This bare application (no restoration provider wired, unlike the
+    // frontends and the issue's probe, which saw `Infeasible_Problem_Detected`)
+    // ends the base solve `Restoration_Failed`. That is the branch this test
+    // needs: a proof must promote a verdict that is not already infeasible
+    // (review of gh#1278: the `.sol` reported 500 under a proved model).
+    assert_eq!(
+        status,
+        ApplicationReturnStatus::RestorationFailed,
+        "the fixture no longer reaches the promotion branch"
     );
     assert!(outcome.tried.is_empty(), "ran {:?}", outcome.tried);
-    assert_eq!(outcome.status, status, "the verdict is unchanged");
+    assert_eq!(
+        outcome.status,
+        ApplicationReturnStatus::InfeasibleProblemDetected,
+        "a proof settles the verdict"
+    );
+    assert_eq!(
+        outcome.base_status, status,
+        "the base solve's own verdict is kept"
+    );
     assert_eq!(outcome.proved_infeasible, PROOF);
     assert!(
         lines
@@ -199,12 +224,13 @@ fn without_presolve_the_ladder_runs_no_rung_on_a_proved_model() {
 }
 
 /// With presolve on, the proof ends the run before any iteration, at row
-/// scales across six orders and either sign. (Below `|s| ≈ constr_viol_tol`
-/// the scaled row's gap is one the solver accepts, and no proof is issued;
+/// scales across four orders and either sign. (Below `|s| ≈ 1e-2`, the
+/// default `acceptable_constr_viol_tol`, the scaled row's gap is one the
+/// solver's acceptable exit could close, and no proof is issued;
 /// `pounce_presolve::parallel_rows` tests that boundary.)
 #[test]
 fn with_presolve_the_proof_ends_the_run_before_any_iteration() {
-    for s in [1.0, 1e-3, 1e3, -7.5] {
+    for s in [1.0, 0.1, 1e3, -7.5] {
         let (status, base_iters, outcome, _, _) = solve(TwoRows::parallel(s, 2.0), true);
         assert_eq!(
             status,
@@ -265,7 +291,8 @@ fn non_parallel_rows_on_one_pattern_are_not_proved() {
 /// without presolve ends `Solved_To_Acceptable_Level`. A first version of the
 /// pairwise proof certified the gap at `tol` and reported the same model
 /// proved infeasible with `presolve=yes`. Certified only past
-/// `constr_viol_tol` across the pair, it now gets one answer either way.
+/// `acceptable_constr_viol_tol` across the pair, it now gets one answer
+/// either way.
 #[test]
 fn a_gap_the_solver_accepts_gets_the_same_answer_with_and_without_presolve() {
     let model = || TwoRows {
@@ -309,6 +336,31 @@ fn second_opinion_off_runs_no_probe() {
     assert_eq!(outcome.proved_infeasible, None, "{lines:#?}");
     assert!(outcome.tried.is_empty());
     assert!(!outcome.reportable());
+    assert!(
+        !lines.iter().any(|l| l.contains("presolve proves")),
+        "{lines:#?}"
+    );
+}
+
+/// `infeasibility_presolve_retry=no` keeps presolve off the run, probe
+/// included (review of gh#1278): the probe is rung 6's presolve, and a
+/// caller who disabled that rung may have done it because presolve
+/// misbehaves on their model. The ladder then runs its other rungs as it did
+/// before gh#1277, and nothing is proved.
+#[test]
+fn infeasibility_presolve_retry_no_runs_no_probe() {
+    let (_, _, outcome, lines, _) = solve_with(
+        TwoRows::parallel(1.0, 2.0),
+        false,
+        &[("infeasibility_presolve_retry", "no")],
+    );
+    assert_eq!(outcome.proved_infeasible, None, "{lines:#?}");
+    assert!(!outcome.tried.is_empty(), "the other rungs still run");
+    assert!(
+        !outcome.tried.contains(&"presolve=yes"),
+        "{:?}",
+        outcome.tried
+    );
     assert!(
         !lines.iter().any(|l| l.contains("presolve proves")),
         "{lines:#?}"

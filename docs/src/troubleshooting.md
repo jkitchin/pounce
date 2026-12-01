@@ -452,7 +452,9 @@ re-solve converges, and the duals it reports are presolve's postsolved ones, for
 the model as you wrote it. Because it comes last, on a model like #1176 it runs
 only after the base solve and rungs 1–4 have spent their time — minutes, there.
 If you already suspect that kind of model, run with `presolve=yes` from the
-start. Turn the rung off with `infeasibility_presolve_retry=no`.
+start. Turn the rung off with `infeasibility_presolve_retry=no`; that also
+turns off the proof check described next, which is this rung's presolve, so
+the option keeps presolve off the run entirely.
 
 Before any rung runs, the ladder asks presolve whether it can *prove* the model
 infeasible ([pounce#1277](https://github.com/jkitchin/pounce/issues/1277)). It
@@ -460,9 +462,14 @@ builds the same presolve layer the last rung would and initializes it, which
 runs no solve. If presolve finds a proof (bound propagation crossing a
 variable's bounds, or two parallel linear constraints whose ranges do not
 intersect), no rung runs: each promotes only a re-solve that converges, and a
-model with no feasible point has nothing to converge to. The log says so in one
-line naming the proof, and the CLI reports it as a `presolve=yes` run would
-(`solve_result_num` 201). On #1277's `x0 + x1 = 1`, `x0 + x1 = 2` that saves
+model with no feasible point has nothing to converge to. The proof settles the
+verdict too: whatever the base solve ended on (`Restoration_Failed` and
+`Maximum_Iterations_Exceeded` open the ladder as well), the run reports
+`Infeasible_Problem_Detected`, and `second_opinion.base_status` keeps what the
+base solve said. The log says so in one line naming the proof, and the CLI
+reports it as a `presolve=yes` run would (`solve_result_num` 201). The check
+runs only when the ladder has a rung to run, so `second_opinion=off` skips it,
+and it is bounded by what is left of `max_wall_time` / `max_cpu_time`. On #1277's `x0 + x1 = 1`, `x0 + x1 = 2` that saves
 the five rungs' 5,035 iterations. Run with `presolve=yes` to skip the base
 solve as well.
 

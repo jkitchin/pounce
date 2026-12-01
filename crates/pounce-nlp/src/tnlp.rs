@@ -446,8 +446,8 @@ pub enum InfeasibilityProof {
     /// their ranges, brought to one scale, do not intersect (gh#1277). Bound
     /// propagation cannot see this, because each row alone is satisfiable.
     /// The gap must exceed what the solver accepts by violating each row up
-    /// to `constr_viol_tol`, so a model POUNCE could call solved is never
-    /// reported here.
+    /// to `max(constr_viol_tol, acceptable_constr_viol_tol)`, so a model
+    /// POUNCE could call solved on any exit is never reported here.
     ParallelRows {
         /// Index of the first constraint of the contradictory pair.
         first: usize,

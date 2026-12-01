@@ -29,20 +29,25 @@ changes.
   `presolve=yes` such a model ends before the first iteration; without it,
   the base solve still runs, but the ladder checks for a presolve proof
   before its first rung and runs none when there is one, since no re-solve
-  can converge on a model with no feasible point. The CLI reports that
-  proof as a `presolve=yes` run does (`solve_result_num` 201). The check
-  needs no box when the rows are exactly proportional, and certifies a gap
-  only when no point violating each row by up to `constr_viol_tol` closes it,
-  so a model the solver would accept (even at `Solved_To_Acceptable_Level`)
-  is never called proved infeasible. Consistent
+  can converge on a model with no feasible point. The proof also settles the
+  verdict: whatever the base solve ended on (`Restoration_Failed`,
+  `Maximum_Iterations_Exceeded`), the run reports `Infeasible_Problem_Detected`,
+  and the CLI labels it as a `presolve=yes` run does (`solve_result_num`
+  201). The probe follows `infeasibility_presolve_retry`: with that rung off,
+  presolve stays off the run. The check needs no box when the rows are
+  exactly proportional, and certifies a gap only when no point violating
+  each row by up to `max(constr_viol_tol, acceptable_constr_viol_tol)`
+  closes it, so a model the solver would accept on any exit is never called
+  proved infeasible. Consistent
   parallel rows are left in place, so a model it does not prove infeasible
   presolves exactly as before.
 - **Presolve keeps the constant term of a linear constraint.** A row marked
   linear was read as `a·x` against its bounds, dropping any constant, so
   `x + 1.7 == 2` over `x ∈ [0, 1]` (feasible at `x = 0.3`) was certified
-  infeasible. The constant is now read off one evaluation at the starting
-  point. `.nl` models were not affected: the reader folds constants into the
-  bounds.
+  infeasible. The constant is now read off an evaluation at the starting
+  point (the box's midpoint if that fails), the same evaluation Phase 0
+  uses, so `g` is still evaluated once there. `.nl` models were not
+  affected: the reader folds constants into the bounds.
 - **`pounce.Problem` solves a `pounce.NlProblem` natively (gh#1273).**
   Breaking, with no deprecation aliases:
   - `NlProblem.jacobian_structure()` / `hessian_structure()` are renamed

@@ -120,7 +120,10 @@ objno 0 201
 `201` comes from [presolve](auxiliary-presolve.md), which is off by default.
 With `presolve=yes` the proof skips the solve; without it, the solve runs and
 the second-opinion ladder checks for the same proof before re-solving, so a
-failing solve on a model presolve can prove infeasible also reports `201`.
+failing solve on a model presolve can prove infeasible also reports `201`,
+whichever failure the solve itself ended on (unless
+`infeasibility_presolve_retry=no` or `second_opinion=off`, which keep
+presolve off the run).
 The detail names the proof: `bound propagation`, `interval arithmetic,
 constraint i`, or `parallel linear constraints i and j` (two constraints that
 are multiples of each other with ranges that do not meet). A presolve-derived infeasibility is only reported when the

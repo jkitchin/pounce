@@ -51,9 +51,11 @@
 //!   `x0 + (1 + 1e-15) x1 = 2` intersect at `x1 = 1e15`.
 //! * **"Empty"** means empty at the solver's own acceptance, not merely in
 //!   exact arithmetic (#380: a model POUNCE would call solved must never be
-//!   called proved infeasible). The solver accepts a point that violates each
-//!   row by up to `constr_viol_tol` (`v`, an absolute quantity in the row's
-//!   own units). Two parallel rows `a . x` and `s a . x` both satisfied to
+//!   called proved infeasible). The loosest exit, `Solved_To_Acceptable_Level`,
+//!   accepts a point that violates each row by up to
+//!   `acceptable_constr_viol_tol` (`1e-2` by default; the strict exit uses
+//!   `constr_viol_tol`, `1e-4`), so `v` is the larger of the two, an absolute
+//!   quantity in the row's own units. Two parallel rows `a . x` and `s a . x` both satisfied to
 //!   within `v` need the gap, in row `j`'s units, to be at most `v (1 + |s|)`
 //!   (`v` from row `j` itself, `|s| v` from row `i` carried into row `j`'s
 //!   units). So the pair is certified only when
@@ -66,8 +68,11 @@
 //!   with the issue's rows at `x0 + x1 = 1` and `= 1 + 1e-6` (or `1e-7`),
 //!   the solve without presolve ends `Solved_To_Acceptable_Level`, and that
 //!   version reported the same model with `presolve=yes` as proved
-//!   infeasible (`201`). At `v = 1e-4` it is not certified, and the two
-//!   agree. The price is that the verdict is no longer invariant under row
+//!   infeasible (`201`). Review of gh#1278 then pointed out that a margin at
+//!   `constr_viol_tol` alone leaves a window up to `2e-2` where the
+//!   acceptable exit could still be reached; it was not reached on the
+//!   issue's model at any gap from `2e-4` to `3e-2` (all ended locally
+//!   infeasible), but one model is not a bound, so the margin covers it. The price is that the verdict is no longer invariant under row
 //!   scaling, and that is the point: `1e-15 (x0 + x1) = 2e-15` is violated
 //!   by `1e-15` at any point of `x0 + x1 = 1`, which the solver accepts, so
 //!   no proof may be issued for it. A second, relative test at `tol` guards
@@ -288,8 +293,9 @@ fn pair_contradicts(
 ///
 /// `rows` pairs each candidate row with its inner row index. `x_l`/`x_u` are
 /// the *declared* box (only consulted for pairs that are not exactly
-/// parallel). `viol_tol` is the solver's `constr_viol_tol`: a gap the solver
-/// could close by violating each row that much is not certified. `tol` is the
+/// parallel). `viol_tol` is the largest per-row violation the solver accepts
+/// on any exit (`max(constr_viol_tol, acceptable_constr_viol_tol)`): a gap
+/// it could close by violating each row that much is not certified. `tol` is the
 /// relative rounding guard (see the module docs).
 pub fn find_parallel_contradiction(
     rows: &[(usize, &LinearRow)],
@@ -323,10 +329,13 @@ pub fn find_parallel_contradiction(
                         first: ri.row.min(rj.row),
                         second: ri.row.max(rj.row),
                     };
+                    // Every pair of the group is examined, not just up to the
+                    // first hit: scanning in `(b, a)` order finds the pair
+                    // with the lowest `second` first, which is not the
+                    // lowest pair (review of gh#1278).
                     if best.is_none_or(|b| (found.first, found.second) < (b.first, b.second)) {
                         best = Some(found);
                     }
-                    continue 'groups;
                 }
             }
         }
@@ -354,8 +363,8 @@ mod tests {
         find_parallel_contradiction(&indexed, x_l, x_u, 1e-8, VIOL)
     }
 
-    /// The registered default of `constr_viol_tol`.
-    const VIOL: Number = 1e-4;
+    /// The registered defaults' `max(constr_viol_tol, acceptable_constr_viol_tol)`.
+    const VIOL: Number = 1e-2;
 
     /// gh#1277's pair, on the box and on free variables: exact parallelism
     /// needs no box.
@@ -435,8 +444,8 @@ mod tests {
 
     /// #380, measured: with the second row at `1 + 1e-6` or `1 + 1e-7`, the
     /// solve without presolve ends `Solved_To_Acceptable_Level`, so neither
-    /// gap may be certified. A gap beyond what the solver splits across two
-    /// rows (`2e-4` at the default) is.
+    /// gap may be certified, nor any the acceptable exit could close
+    /// (`2e-2` across two rows at the default). A gap beyond that is.
     #[test]
     fn a_gap_the_solver_accepts_is_not_proved() {
         let pair = |gap: Number| {
@@ -445,29 +454,29 @@ mod tests {
                 row(&[(0, 1.0), (1, 1.0)], 1.0 + gap, 1.0 + gap),
             ]
         };
-        for gap in [1e-10, 1e-7, 1e-6, 1e-4, 1.9e-4] {
+        for gap in [1e-10, 1e-7, 1e-6, 1e-3, 1e-2, 1.9e-2] {
             assert_eq!(find(&pair(gap), &FREE_L, &FREE_U), None, "gap {gap:e}");
         }
-        for gap in [2.1e-4, 1e-3, 1.0] {
+        for gap in [2.1e-2, 0.1, 1.0] {
             assert!(find(&pair(gap), &FREE_L, &FREE_U).is_some(), "gap {gap:e}");
         }
-        // A looser `constr_viol_tol` widens what is accepted.
-        let rows = pair(1e-3);
+        // A looser tolerance widens what is accepted.
+        let rows = pair(0.1);
         let indexed: Vec<(usize, &LinearRow)> = rows.iter().enumerate().collect();
         assert_eq!(
-            find_parallel_contradiction(&indexed, &FREE_L, &FREE_U, 1e-8, 1e-3),
+            find_parallel_contradiction(&indexed, &FREE_L, &FREE_U, 1e-8, 1e-1),
             None
         );
     }
 
-    /// The relative guard: at right-hand sides near `1e12`, a gap of `1e-2`
-    /// clears the absolute margin but sits fourteen digits down, the rounding
-    /// level of the data, so it is not a contradiction.
+    /// The relative guard: at right-hand sides near `1e12`, a gap of `1`
+    /// clears the absolute margin but sits twelve digits down, below `tol`
+    /// relative to the data, so it is not a contradiction.
     #[test]
     fn a_gap_at_the_rounding_level_of_the_bounds_is_not_proved() {
         let rows = [
             row(&[(0, 1.0), (1, 1.0)], 1e12, 1e12),
-            row(&[(0, 1.0), (1, 1.0)], 1e12 + 1e-2, 1e12 + 1e-2),
+            row(&[(0, 1.0), (1, 1.0)], 1e12 + 1.0, 1e12 + 1.0),
         ];
         assert_eq!(find(&rows, &FREE_L, &FREE_U), None);
         let rows = [
@@ -518,6 +527,26 @@ mod tests {
             row(&[(0, 1.0), (1, 1.0)], 2.0, 2.0),
         ];
         assert!(find(&rows, &FREE_L, &FREE_U).is_some());
+    }
+
+    /// Within one group too: rows `0 ∈ [0, 1]`, `1 = 0`, `2 = 1`, `3 = 5`
+    /// on one pattern contradict as `(1, 2)`, `(0, 3)`, `(1, 3)` and `(2, 3)`;
+    /// the first found in scan order is `(1, 2)`, the lowest is `(0, 3)`.
+    #[test]
+    fn reports_the_lowest_pair_within_a_group() {
+        let rows = [
+            row(&[(0, 1.0)], 0.0, 1.0),
+            row(&[(0, 1.0)], 0.0, 0.0),
+            row(&[(0, 1.0)], 1.0, 1.0),
+            row(&[(0, 1.0)], 5.0, 5.0),
+        ];
+        assert_eq!(
+            find(&rows, &FREE_L, &FREE_U),
+            Some(ParallelContradiction {
+                first: 0,
+                second: 3
+            })
+        );
     }
 
     /// The lowest pair is reported, whatever the group order.
