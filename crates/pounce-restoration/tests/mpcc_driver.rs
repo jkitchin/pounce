@@ -1018,6 +1018,52 @@ fn an_answer_in_hand_survives_a_later_stage_running_out_of_time() {
     assert_eq!(out.certificate.unwrap().class, StationarityClass::S);
 }
 
+/// A panic inside a lowered solve leaves the application as the caller set
+/// it (review of #1280): each lowered solve is charged what is left of the
+/// run as its own `max_wall_time` / `max_cpu_time`, and a restore made only
+/// after `optimize_tnlp` returned never ran when the solve panicked. The CLI's
+/// FFI guard and the Python frontend keep the application after catching a
+/// panic, so every later solve on it ran under the shrunken limit. The model
+/// panics on its 20th objective evaluation, inside the first lowered solve.
+#[test]
+fn a_panicking_solve_leaves_the_callers_time_limits_and_clock() {
+    let mut model = infeasible_pair(Rc::new(RefCell::new(Vec::new())));
+    let evals = std::cell::Cell::new(0usize);
+    model.f = Box::new(move |x| {
+        evals.set(evals.get() + 1);
+        assert!(evals.get() < 20, "deliberate panic for the test");
+        x[0] * x[0] + x[1] * x[1]
+    });
+    let mut app = app();
+    app.options_mut()
+        .set_numeric_value("max_wall_time", 1000.0, true, false)
+        .unwrap();
+    let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
+    let pairs = vec![ComplementarityPair { row: 1, var: 0 }];
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        solve_mpcc(&mut app, tnlp, pairs, &mut |_| {})
+    }));
+    assert!(
+        caught.is_err(),
+        "the model's panic did not reach the caller"
+    );
+    assert_eq!(
+        app.options()
+            .get_numeric_value("max_wall_time", "")
+            .unwrap(),
+        (1000.0, true)
+    );
+    // Not set by the caller, so unset again, not left at the run's remainder.
+    assert_eq!(
+        app.options()
+            .get_numeric_value("max_cpu_time", "")
+            .unwrap()
+            .1,
+        false
+    );
+    assert!(!app.run_clock_held());
+}
+
 /// No stage can succeed: the driver reports the exact-product stage's
 /// verdict — what a plain solve of the lowered model says — forwards that
 /// one point to the model, and has run every stage.

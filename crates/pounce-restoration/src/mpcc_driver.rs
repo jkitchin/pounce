@@ -354,9 +354,22 @@ pub fn solve_mpcc(
         app.set_run_clock((wall0, pounce_common::utils::cpu_time()));
         app.hold_run_clock(true);
     }
+    // Each lowered solve is charged what is left of the run as its own
+    // `max_wall_time` / `max_cpu_time` and restarts the clock's origin; the
+    // caller's entries and this run's origin are put back here too, on every
+    // exit, so a panicking solve cannot leave them shrunk (review of #1280).
+    let saved = (
+        app.options().snapshot_entry("max_wall_time"),
+        app.options().snapshot_entry("max_cpu_time"),
+        app.run_clock(),
+    );
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         solve_mpcc_on_run_clock(app, inner, pairs, report)
     }));
+    let (wall, cpu, origin) = saved;
+    app.options_mut().restore_entry("max_wall_time", wall);
+    app.options_mut().restore_entry("max_cpu_time", cpu);
+    app.set_run_clock(origin);
     app.hold_run_clock(outer_hold);
     let mut out = result.unwrap_or_else(|p| std::panic::resume_unwind(p));
     if let Ok(o) = out.as_mut()
