@@ -120,11 +120,11 @@ impl PySolver {
     /// multiplier-seed semantics: under `warm_start_init_point=yes` a
     /// NaN entry in `lagrange`/`zl`/`zu` means "unseeded" and takes
     /// the initializer's own resolved default.
-    #[pyo3(signature = (x0, lagrange=None, zl=None, zu=None))]
+    #[pyo3(signature = (x0=None, lagrange=None, zl=None, zu=None))]
     fn solve<'py>(
         &mut self,
         py: Python<'py>,
-        x0: Py<PyAny>,
+        x0: Option<Py<PyAny>>,
         lagrange: Option<Py<PyAny>>,
         zl: Option<Py<PyAny>>,
         zu: Option<Py<PyAny>>,

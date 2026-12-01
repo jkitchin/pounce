@@ -3944,8 +3944,9 @@ pub unsafe extern "C" fn IpoptWriteSolveReport(
         // through the same `report_info()`. `ingest_stats` above wrote the
         // promoted rung's iteration count as though it were the solve's;
         // without this block a rescued solve reads as a clean, fast one.
-        // Absent when no rung ran, and on a driver solve, which does not run
-        // the ladder (the CLI and Python skip it there too).
+        // Absent when the ladder neither ran nor skipped a rung (gh#1274),
+        // and on a driver solve, which does not run the ladder (the CLI and
+        // Python skip it there too).
         if let Some(so) = &last.second_opinion
             && so.reportable()
         {

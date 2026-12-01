@@ -167,7 +167,7 @@ pub fn find_minima<'py>(
              with Problem.solve()",
         ));
     }
-    let (mut app, bridge) = pb.prepare(py, x0, None, None, None)?;
+    let (mut app, bridge) = pb.prepare(py, Some(x0), None, None, None)?;
     drop(pb);
     let base: Rc<RefCell<dyn TNLP>> = bridge;
 

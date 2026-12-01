@@ -515,9 +515,10 @@ impl<P: Problem + 'static> Nlp<P> {
         // `Invalid_Number_Detected` is re-solved along up to three
         // deliberately different trajectories, and a re-solve is promoted only
         // if it converges. A converged solve pays nothing — the ladder reads
-        // the status and returns without touching the application. The three
-        // `*_retry` options turn individual rungs off; `.string("…_retry",
-        // "no")` on this builder disables one.
+        // the status and returns without touching the application.
+        // `.option_str("second_opinion", "off")` on this builder turns the whole
+        // ladder off, `.option_num("second_opinion_budget_factor", k)` bounds it
+        // (gh#1274), and `.option_str("…_retry", "no")` disables one rung.
         //
         // Narration is collected rather than printed: a library caller has
         // not asked for a running commentary on its own stderr. It comes back

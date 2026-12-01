@@ -83,7 +83,8 @@ info["complementarity"]["certificate"]["class"]   # 'S'
 ```
 
 `pounce.read_nl(path).complementarity` lists the pairs of a `.nl` file as
-`(row, var, flags)`.
+`(row, var, flags)`. `pounce.Problem(pounce.read_nl(path))` declares them
+for you, so the model is solved through the driver with no extra arguments.
 
 ### C API
 

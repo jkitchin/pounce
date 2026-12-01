@@ -425,7 +425,7 @@ pub fn solve_nlp_batch<'py>(
             return Err(PyValueError::new_err(format!(
                 "solve_nlp_batch: problem {k} declares {n} complementarity pair(s), which the \
                  batch path does not support; solve it with \
-                 pounce.Problem(..., complementarity=...).solve()"
+                 pounce.Problem(nl).solve(), which declares the pairs"
             )));
         }
     }

@@ -21,7 +21,7 @@
 //! ```text
 //!                                  plain err   c1        c8
 //!  ceiling engaged, frozen copy    1.48e-1     1.48e-1   1.48e-1   improved: false
-//!  ceiling engaged, rebuilt        1.48e-1     1.05e-2   1.05e-2   improved: true
+//!  ceiling engaged, rebuilt        1.48e-1     1.05e-2   1.36e-3   improved: true
 //!  bound removed (control)         1.48e-1     1.04e-2   5.0e-8    improved: true
 //! ```
 //!
@@ -30,11 +30,19 @@
 //! reduce the residual against the mixed operator and the
 //! no-improvement rule keeps the handed step at every budget. The
 //! rebuilt row's first iteration matches the control's, and the
-//! plateau past it belongs to the degenerate rows themselves: the
-//! trial residual at the non-unique multiplier split stops falling,
-//! measured identically under a forced raw uncapped diagonal
-//! (`6.9e27` on this geometry), so no diagonal choice moves it. The
-//! control, with nothing degenerate, continues to the floor.
+//! plateau past it, at `1.36e-3`, belongs to the degenerate rows
+//! themselves: the crossover solve, which no ceiling touches, and the
+//! outside engine both stop there too. The control, with nothing
+//! degenerate, continues to the floor.
+//!
+//! The rebuilt row's `c8` read `1.05e-2` until gh#1273, the same as its
+//! `c1`, which this header put down to the degenerate rows, measured
+//! identically under a forced raw uncapped diagonal. It was the
+//! fraction-to-boundary rule instead: `x0` sits on its bound, the second
+//! Newton step carried it a roundoff-sized distance past, and that one
+//! coordinate cut every primal coordinate's step while the duals took the
+//! full one. No diagonal choice could move that. A bound the step only
+//! grazes no longer cuts the step (`corrector::grazes`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -731,11 +739,16 @@ fn both_classifications(
 ///
 /// After one iteration the two corrected steps agree to `1e-6`, and both
 /// land `1.048e-2` from the re-solved truth, from a plain step `1.478e-1`
-/// away. After that they part. pounce's second iteration fails to improve on
-/// its first, so it stops there at `1.048e-2`. The outside engine goes on to
-/// `1.356e-3` by its third iteration, the point the crossover solve below
-/// reaches with no cap, and its residual falls to `5.1e-9` by the eighth.
-/// The ceiling costs pounce a factor of `7.7` in the answer here.
+/// away. From there both reach `1.356e-3` by their third iteration, the point
+/// the crossover solve below reaches with no cap, and both residuals fall to
+/// `5.1e-9` by the eighth. The ceiling costs pounce nothing in the answer.
+///
+/// Until gh#1273 pounce stopped after its second iteration at `1.048e-2`, a
+/// factor of `7.7` short, and this test pinned that as the ceiling's cost.
+/// It was the corrector's fraction-to-boundary rule: `x0`'s slack is on its
+/// bound and the second step grazed it by a roundoff-sized amount, which cut
+/// the whole primal step. The test now pins that pounce matches the outside
+/// engine, so the stall cannot come back unnoticed.
 ///
 /// `Frame::Scaled` leaves the residuals out of the budget-1 comparison,
 /// since the cap moves them by a few parts in a hundred thousand.
@@ -762,7 +775,7 @@ fn a_ceiling_solve_corrects_at_the_predicted_point_over_an_outside_engine() {
     let b = correct_outside(&eng, &[3], &[DELTA], &step, 8).expect("outside corrector");
     assert_eq!(
         (a.1.iterations, a.1.converged, b.1.iterations, b.1.converged),
-        (2, true, 8, false),
+        (8, false, 8, false),
         "the iterations end where the doc above measured them",
     );
     let (da, db) = (
@@ -770,9 +783,13 @@ fn a_ceiling_solve_corrects_at_the_predicted_point_over_an_outside_engine() {
         dist(&add(&base, &b.0[..n]), &want),
     );
     assert!(
-        da > 5.0 * db,
-        "the ceiling no longer costs pounce the measured factor of 7.7: pounce lands {da:e} \
-         from the truth and the outside engine {db:e}",
+        (da - db).abs() <= 1e-9 * db,
+        "pounce lands {da:e} from the truth and the outside engine {db:e}: they agreed to \
+         roundoff once a grazed bound stopped cutting the step (gh#1273)",
+    );
+    assert!(
+        (db - 1.356e-3).abs() < 1e-6,
+        "the outside engine lands {db:e} from the truth, not the measured 1.356e-3",
     );
 }
 
@@ -789,13 +806,13 @@ fn the_same_workload_without_the_ceiling_corrects_over_an_outside_engine() {
 /// it there with no relaxation, so the diagonal pounce factors is the
 /// declared frame's (gh#654) and the ceiling does not bind. The second
 /// iteration lands `x0` exactly on the bound, since `1 - 5e-17` rounds to
-/// `1.0`. From there its slack is zero, and the fraction-to-boundary rule
-/// cuts the whole primal step to zero whenever `x0`'s direction is positive.
-/// That direction is zero in exact arithmetic and roundoff-sized in practice,
-/// so the two engines continue alike only while their solves give it the
-/// same sign. With iterative refinement in the outside engine's solve they
-/// do, and both run all eight iterations to the same point, `1.356e-3` from
-/// the re-solved truth.
+/// `1.0`. From there its slack is zero, and `x0`'s direction is zero in exact
+/// arithmetic and roundoff-sized in practice. Until gh#1273 a positive one
+/// cut the whole primal step to zero through the fraction-to-boundary rule,
+/// so the two engines continued alike only while their solves gave it the
+/// same sign. A bound the step only grazes no longer cuts it, so the sign no
+/// longer matters, and both run all eight iterations to the same point,
+/// `1.356e-3` from the re-solved truth.
 #[test]
 fn a_crossover_solve_corrects_at_the_predicted_point_over_an_outside_engine() {
     let (solver, model) = solved_recorded(true, true, 0.0, None);

@@ -382,6 +382,18 @@ pub struct SecondOpinionInfo {
     /// was already spent.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub skipped_for_time: Vec<String>,
+    /// Rungs not run because the `second_opinion_budget_factor` bound was
+    /// already spent (gh#1274).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub skipped_for_budget: Vec<String>,
+    /// The ladder's iteration bound under `second_opinion_budget_factor`;
+    /// omitted when the ladder is unbounded (gh#1274).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub budget_iterations: Option<usize>,
+    /// The ladder's wall-clock bound in seconds under
+    /// `second_opinion_budget_factor`; omitted when unbounded (gh#1274).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub budget_wallclock_secs: Option<f64>,
     /// How presolve proved the model infeasible, when that proof is why no
     /// rung ran (gh#1277): the phrase the `.sol` message carries after
     /// "detected by presolve: ", e.g. `parallel linear constraints 0 and 1`.

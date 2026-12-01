@@ -284,3 +284,33 @@ fn a_gap_the_solver_accepts_gets_the_same_answer_with_and_without_presolve() {
     );
     assert_eq!(plain.status, presolved.status);
 }
+
+/// `second_opinion=off` (gh#1274) turns the ladder off, and the probe with
+/// it: with no rung to run there is nothing for a proof to save, so the run
+/// reports exactly what it did before gh#1277, with no proof and no
+/// `second_opinion` block.
+#[test]
+fn second_opinion_off_runs_no_probe() {
+    let mut app = IpoptApplication::new();
+    let opts = app.options_mut();
+    opts.set_integer_value("print_level", 0, true, false)
+        .unwrap();
+    opts.set_string_value("sb", "yes", true, false).unwrap();
+    opts.set_string_value("second_opinion", "off", true, false)
+        .unwrap();
+    app.initialize().unwrap();
+    let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(TwoRows::parallel(1.0, 2.0)));
+    let status = app.optimize_tnlp(Rc::clone(&tnlp));
+    let stats = app.statistics();
+    let mut lines = Vec::new();
+    let outcome = run_second_opinion_ladder(&mut app, tnlp, status, stats, &mut |l| {
+        lines.push(l.to_string())
+    });
+    assert_eq!(outcome.proved_infeasible, None, "{lines:#?}");
+    assert!(outcome.tried.is_empty());
+    assert!(!outcome.reportable());
+    assert!(
+        !lines.iter().any(|l| l.contains("presolve proves")),
+        "{lines:#?}"
+    );
+}

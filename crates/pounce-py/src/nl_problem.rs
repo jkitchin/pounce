@@ -15,9 +15,9 @@
 //! f  = p.objective(x)              # float
 //! g  = p.gradient(x)               # ndarray[n]
 //! c  = p.constraints(x)            # ndarray[m]
-//! Jr, Jc = p.jacobian_structure()  # COO rows / cols (0-based)
+//! Jr, Jc = p.jacobianstructure()   # COO rows / cols (0-based)
 //! Jv = p.jacobian(x)               # ndarray[nnz_jac], aligned to (Jr, Jc)
-//! Hr, Hc = p.hessian_structure()   # lower-triangle rows / cols
+//! Hr, Hc = p.hessianstructure()    # lower-triangle rows / cols
 //! Hv = p.hessian(x)                # ndarray[nnz_h] of the Lagrangian Hessian
 //! ```
 //!
@@ -25,6 +25,12 @@
 //! original sense is `maximize`, the objective/gradient/Hessian are negated
 //! so that minimizing them solves the model. The original sense is exposed
 //! as [`PyNlProblem::minimize`].
+//!
+//! The method names are the cyipopt callback protocol `pounce.Problem`
+//! takes (`jacobianstructure`, `hessianstructure`, ...), so an
+//! `NlProblem` is a valid `problem_obj`. `Problem` recognizes one and
+//! solves it on this evaluator directly, with no Python callbacks
+//! (gh#1273): `pounce.Problem(p).solve()`.
 
 use std::cell::{RefCell, RefMut};
 
@@ -67,7 +73,10 @@ use crate::nl_expr::{INLINE_DEPTH, MAX_DEPTH, expr_depth, on_deep_stack, on_work
 // an evaluation must first take the `NlTnlp`
 // out of the `RefCell` (as `clone_tnlp` does for the batch path) rather
 // than hold a borrow across the release.
-#[pyclass(module = "pounce", name = "NlProblem")]
+// `dict`: an instance takes attributes, so a caller can attach the
+// cyipopt `intermediate` callback (`nl.intermediate = f`) and keep the
+// native solve, as `pyomo_pounce` does (gh#1273).
+#[pyclass(module = "pounce", name = "NlProblem", dict)]
 pub struct PyNlProblem {
     tnlp: RefCell<NlTnlp>,
     n: usize,
@@ -312,9 +321,9 @@ impl PyNlProblem {
 
     /// Complementarity rows (AMPL `complements`, `.nl` kind 5) as
     /// `(row, var, flags)`, 0-based; `flags` is which of the variable's bounds
-    /// are finite (1 lower, 2 upper, 3 both). Pass `[(row, var), ...]` to
-    /// `Problem(..., complementarity=...)` to solve with them; the batch path
-    /// refuses a model that has any.
+    /// are finite (1 lower, 2 upper, 3 both). `Problem(nl)` declares them
+    /// and solves through the complementarity driver; the batch path refuses
+    /// a model that has any.
     #[getter]
     fn complementarity(&self) -> Vec<(usize, usize, u8)> {
         self.complementarity.clone()
@@ -357,8 +366,9 @@ impl PyNlProblem {
     }
 
     /// Jacobian sparsity as 0-based COO `(rows, cols)`, each length
-    /// `nnz_jac`. Aligns entry-for-entry with [`Self::jacobian`].
-    fn jacobian_structure<'py>(
+    /// `nnz_jac`. Aligns entry-for-entry with [`Self::jacobian`]. Named
+    /// for the cyipopt protocol `pounce.Problem` takes (gh#1273).
+    fn jacobianstructure<'py>(
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyArray1<Index>>, Bound<'py, PyArray1<Index>>)> {
@@ -379,7 +389,7 @@ impl PyNlProblem {
     }
 
     /// Jacobian values at `x` (length `nnz_jac`), aligned to
-    /// [`Self::jacobian_structure`].
+    /// [`Self::jacobianstructure`].
     fn jacobian<'py>(
         &self,
         py: Python<'py>,
@@ -402,8 +412,8 @@ impl PyNlProblem {
 
     /// Lower-triangle Lagrangian-Hessian sparsity as 0-based COO
     /// `(rows, cols)`, each length `nnz_hess`. Aligns with
-    /// [`Self::hessian`].
-    fn hessian_structure<'py>(
+    /// [`Self::hessian`]. Named for the cyipopt protocol (gh#1273).
+    fn hessianstructure<'py>(
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyArray1<Index>>, Bound<'py, PyArray1<Index>>)> {
@@ -428,7 +438,7 @@ impl PyNlProblem {
 
     /// Lower-triangle of the Lagrangian Hessian
     /// `obj_factor·∇²f + Σ_i lam_i·∇²g_i` at `x` (length `nnz_hess`),
-    /// aligned to [`Self::hessian_structure`].
+    /// aligned to [`Self::hessianstructure`].
     ///
     /// `lam` defaults to zeros (the objective Hessian alone); `obj_factor`
     /// defaults to 1.0.
@@ -499,7 +509,7 @@ impl PyNlProblem {
     /// both `∇²L` and `v` are sparse — a sparse return type would promise
     /// an economy this product does not have. Callers who want the sparse
     /// Hessian itself already have [`Self::hessian`] +
-    /// [`Self::hessian_structure`].
+    /// [`Self::hessianstructure`].
     ///
     /// `lam` defaults to zeros (the objective Hessian alone); `obj_factor`
     /// defaults to 1.0. Sign convention matches [`Self::hessian`].
@@ -690,6 +700,35 @@ impl PyNlProblem {
             .map(|(l, u)| l == u)
             .collect()
     }
+
+    /// An owned evaluator for a `pounce.Problem` solve (gh#1273).
+    pub(crate) fn native(&self) -> NativeTnlp {
+        NativeTnlp {
+            tnlp: self.clone_tnlp(),
+            depth: self.expr_depth,
+        }
+    }
+
+    /// The model's own bounds `(x_l, x_u, g_l, g_u)`, the defaults a
+    /// `pounce.Problem` built over this model takes.
+    pub(crate) fn bounds(&self) -> [&[Number]; 4] {
+        [&self.x_l, &self.x_u, &self.g_l, &self.g_u]
+    }
+
+    /// The model's starting point, `solve()`'s default `x0`.
+    pub(crate) fn start(&self) -> &[Number] {
+        &self.x0
+    }
+
+    /// The `.nl` complementarity rows as `(row, var)` pairs. The flags
+    /// byte is dropped, as the CLI drops it: the driver reads the side
+    /// of each pair from the bounds.
+    pub(crate) fn complementarity_pairs(&self) -> Vec<(usize, usize)> {
+        self.complementarity
+            .iter()
+            .map(|&(row, var, _)| (row, var))
+            .collect()
+    }
 }
 
 /// Tear the expression trees down on a stack sized for them, for a
@@ -698,19 +737,41 @@ impl PyNlProblem {
 /// use are flat `Vec`s and drop normally.
 impl Drop for PyNlProblem {
     fn drop(&mut self) {
-        if self.expr_depth <= INLINE_DEPTH {
-            return;
-        }
-        let prob = self.tnlp.get_mut().problem_mut();
-        let mut doomed = Vec::with_capacity(prob.con_nonlinear.len() + 1);
-        doomed.push(std::mem::replace(
-            &mut prob.obj_nonlinear,
-            NlBody::Tree(Expr::Const(0.0)),
-        ));
-        for c in &mut prob.con_nonlinear {
-            doomed.push(std::mem::replace(c, NlBody::Tree(Expr::Const(0.0))));
-        }
-        on_deep_stack(self.expr_depth, move || drop(doomed));
+        teardown_deep(self.tnlp.get_mut(), self.expr_depth);
+    }
+}
+
+/// Move the expression trees out of `tnlp` and drop them on a stack sized
+/// for `depth`, leaving constant stubs behind. A no-op for a shallow model.
+fn teardown_deep(tnlp: &mut NlTnlp, depth: u32) {
+    if depth <= INLINE_DEPTH {
+        return;
+    }
+    let prob = tnlp.problem_mut();
+    let mut doomed = Vec::with_capacity(prob.con_nonlinear.len() + 1);
+    doomed.push(std::mem::replace(
+        &mut prob.obj_nonlinear,
+        NlBody::Tree(Expr::Const(0.0)),
+    ));
+    for c in &mut prob.con_nonlinear {
+        doomed.push(std::mem::replace(c, NlBody::Tree(Expr::Const(0.0))));
+    }
+    on_deep_stack(depth, move || drop(doomed));
+}
+
+/// An owned evaluator for one `pounce.Problem` solve of an `NlProblem`
+/// (gh#1273). The solve releases the GIL, so it cannot hold a borrow of
+/// the pyclass's `RefCell`; it owns a clone instead, as the batch path
+/// does. The clone carries the `Expr` trees too, so it is torn down on a
+/// deep stack like the pyclass itself (pounce#472).
+pub(crate) struct NativeTnlp {
+    pub(crate) tnlp: NlTnlp,
+    depth: u32,
+}
+
+impl Drop for NativeTnlp {
+    fn drop(&mut self) {
+        teardown_deep(&mut self.tnlp, self.depth);
     }
 }
 

@@ -2945,6 +2945,9 @@ impl IpoptApplication {
     pub fn is_mu_strategy_fallback_enabled(&self) -> bool {
         match self.options.get_bool_value("mu_strategy_fallback", "") {
             Ok((v, true)) => v,
+            // gh#1274: `second_opinion=off` covers this re-solve too. Checked
+            // after the explicit value, which wins in either direction.
+            _ if crate::second_opinion::second_opinion_off(&self.options) => false,
             _ => !self.mu_strategy_was_set() || self.mu_strategy_pounce_chosen,
         }
     }
@@ -5280,11 +5283,14 @@ impl IpoptApplication {
             first_status,
             ApplicationReturnStatus::MaximumIterationsExceeded
         ) && self.quality_escalations.get() >= 1
-            && self
-                .options
-                .get_bool_value("feral_increase_quality_retry", "")
-                .map(|(v, _found)| v)
-                .unwrap_or(true)
+            // Stand down only for a rung 4 that will actually run, so read
+            // through the `second_opinion` master like the ladder reads it
+            // (gh#1274): under `off` an explicit `mu_strategy_fallback=yes`
+            // must not decline in favour of a rung that is switched off.
+            && crate::second_opinion::re_solve_switch(
+                &self.options,
+                self.options.get_bool_value("feral_increase_quality_retry", ""),
+            )
             && self
                 .options
                 .get_bool_value("feral_increase_quality", "")
