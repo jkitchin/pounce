@@ -44,6 +44,30 @@ changes.
   `Problem(nl)`. `pyomo-pounce` needs the `pounce-solver` release this
   lands in.
 ### Added
+- **`feral_infnorm_reuse` reuses FERAL's Knight–Ruiz scaling across
+  factorizations (gh#965).** Opt-in; the default is unchanged, and with it
+  off the fixture sweep is identical to `main` on all 304 fixture-legs. It
+  wires feral's `Solver::with_infnorm_reuse` (feral#202), tuned by
+  `feral_infnorm_reuse_max_age` (default 5) and
+  `feral_infnorm_reuse_max_row_ratio` (default 2), or the matching
+  `POUNCE_FERAL_INFNORM_REUSE*` variables. A zero pivot read under a reused
+  vector is refactored under a fresh one, as gh#1076 does for the MC64
+  cache. `linear_solver.n_scaling_reuse` counts the reuses.
+
+  On gh#965's `case1354_pegase` the equilibration is 7.0% of all
+  instructions (2.25 G of 32.1 G, one thread). With the default guard only
+  6 of 55 factorizations pass it, because the barrier diagonal moves row
+  norms by more than 2× per iteration, and the guard checks cost more than
+  they save. With the guard off (`max_row_ratio=1e300`) 54 of 55 reuse and
+  the run retires 6.9% fewer instructions, the same 53 iterations and
+  objective.
+
+  It stays opt-in because it moves the trajectory. Against `main`, the
+  default policy moves 50 of 304 fixture-legs and the unguarded one 61,
+  including status changes in both directions. With `max_age=1000` and no
+  guard, `cc:design_cent_3` (L-BFGS leg) turns from `SolveSucceeded` into a
+  false `InfeasibleProblemDetected`, so a long-lived unguarded vector is
+  not safe.
 - **`second_opinion=off` switches the second-opinion ladder off with one
   option (gh#1274).** Before this, opting out meant setting all six
   `*_retry` options plus `square_system_recovery` to `no`, and each new rung
