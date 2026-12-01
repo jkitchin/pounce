@@ -200,6 +200,62 @@ pub(crate) fn residual_at<E: BarrierIterate + ?Sized>(
 /// a positive quantity: `-TAU * 0 / d` is exactly zero, so leaving one
 /// in with a negative direction sets the step length to zero and
 /// freezes every other entry with it.
+/// How far inside its bound the corrector holds a coordinate it puts
+/// back, scaled to the coordinate's base value. A coordinate this close
+/// to its bound is on it, as far as the corrector is concerned: the
+/// predicted start is put back to it, and a step that would carry a
+/// coordinate past its bound by no more than this is a roundoff-scale
+/// crossing, not a change of the active set.
+fn put_back_margin(base_value: Number) -> Number {
+    1e-10 * (1.0 + base_value.abs())
+}
+
+/// Whether the base solve held this bound: its slack at the base point is
+/// gone, or its multiplier outweighs it. The same test [`pinned_rows`]
+/// reads to leave a bound the solve already held alone.
+fn held_at_base(
+    b: &crate::backsolver::BoundRow,
+    base: &[Number],
+    lo: &[Number],
+    hi: &[Number],
+) -> bool {
+    let i = b.var_row;
+    let s_base = if b.lower {
+        base[i] - lo[i]
+    } else {
+        hi[i] - base[i]
+    };
+    s_base <= 0.0 || base[b.row] / s_base > 1.0
+}
+
+/// Whether the full step `x + dx` carries a bound the base solve held past
+/// it by no more than [`put_back_margin`]. The iterate sits on such a
+/// bound, and the Newton step lands it a hair past because it linearizes
+/// `s · z = mu` around a slack of order `mu / z`.
+///
+/// Only a held bound qualifies. A bound the step newly brings onto its
+/// limit keeps cutting the step: where the predictor hands over several
+/// such crossings the operator is the wrong system, and a full step on it
+/// moves the answer away from the re-solve while the residual falls
+/// (notebook 36, case B: `mode="linear"` went from 0.564 uncorrected to
+/// 0.72 after one iteration when those bounds were exempted too).
+fn grazes(
+    b: &crate::backsolver::BoundRow,
+    x: Number,
+    dx: Number,
+    base: &[Number],
+    lo: &[Number],
+    hi: &[Number],
+) -> bool {
+    let i = b.var_row;
+    let over = if b.lower {
+        lo[i] - (x + dx)
+    } else {
+        (x + dx) - hi[i]
+    };
+    over > 0.0 && over <= put_back_margin(base[i]) && held_at_base(b, base, lo, hi)
+}
+
 fn fraction_to_boundary(val: &[Number], dir: &[Number], skip: &[usize]) -> Number {
     let mut a = 1.0;
     for (k, (&v, &d)) in val.iter().zip(dir).enumerate() {
@@ -477,7 +533,7 @@ pub fn run<E: BarrierIterate + ?Sized>(
     let mut iterate: Vec<Number> = base.iter().zip(start).map(|(&b, &s)| b + s).collect();
     for b in &rows {
         let i = b.var_row;
-        let margin = 1e-10 * (1.0 + base[i].abs());
+        let margin = put_back_margin(base[i]);
         if b.lower {
             iterate[i] = iterate[i].max(lo[i] + margin);
         } else {
@@ -588,8 +644,42 @@ pub fn run<E: BarrierIterate + ?Sized>(
         // written as a constraint row, and `lo`/`hi` from
         // `bound_context` span the same (x, s) prefix (gh#928).
         // Truncating at `n_x` would index past the end for those rows.
-        let (sl, dsl) = slacks_and_directions(&rows, &iterate[..n_p], &dir[..n_p], lo, hi, true);
-        let (su, dsu) = slacks_and_directions(&rows, &iterate[..n_p], &dir[..n_p], lo, hi, false);
+        //
+        // A bound the base solve held, which the full step only grazes --
+        // carries past by no more than the put-back margin -- does not cut
+        // the step. The iterate sits on it, with a slack of order `mu / z`
+        // that the linearized `s · z = mu` lands a hair past zero. Letting it set `alpha_p` shortens EVERY primal
+        // coordinate while the duals take the full step, and the mismatch
+        // lands in stationarity: on notebook 41's process model a held
+        // row cut the second step to 0.953, stationarity rose 1.04 ->
+        // 2.21, and the loop stopped there with the plan $0.71/h off a
+        // re-solve it otherwise reaches to $0.013/h. That surfaced when
+        // gh#928 brought constraint-row limits into `rows`, and a held
+        // variable bound reaches the same branch (`corrector_ceiling.rs`).
+        // The grazing coordinate is held back on its own, by its own
+        // fraction to the boundary, below. Any other bound the step
+        // reaches still cuts the whole step, so no limit is walked past.
+        let grazing: Vec<(usize, bool, Number)> = rows
+            .iter()
+            .filter(|b| grazes(b, iterate[b.var_row], dir[b.var_row], base, lo, hi))
+            .map(|b| {
+                let i = b.var_row;
+                let slack = if b.lower {
+                    iterate[i] - lo[i]
+                } else {
+                    hi[i] - iterate[i]
+                };
+                (i, b.lower, slack)
+            })
+            .collect();
+        let cutting: Vec<crate::backsolver::BoundRow> = rows
+            .iter()
+            .filter(|b| !grazes(b, iterate[b.var_row], dir[b.var_row], base, lo, hi))
+            .copied()
+            .collect();
+        let (sl, dsl) = slacks_and_directions(&cutting, &iterate[..n_p], &dir[..n_p], lo, hi, true);
+        let (su, dsu) =
+            slacks_and_directions(&cutting, &iterate[..n_p], &dir[..n_p], lo, hi, false);
         let alpha_p =
             fraction_to_boundary(&sl, &dsl, &[]).min(fraction_to_boundary(&su, &dsu, &[]));
         let alpha_d = fraction_to_boundary(
@@ -600,6 +690,16 @@ pub fn run<E: BarrierIterate + ?Sized>(
 
         for i in 0..off[4] {
             iterate[i] += alpha_p * dir[i];
+        }
+        // Each grazing coordinate keeps the fraction of its own slack the
+        // global rule would have kept, and no more is cut.
+        for &(i, lower, slack) in &grazing {
+            let floor = (1.0 - TAU) * slack;
+            if lower {
+                iterate[i] = iterate[i].max(lo[i] + floor);
+            } else {
+                iterate[i] = iterate[i].min(hi[i] - floor);
+            }
         }
         for i in off[4]..off[8] {
             iterate[i] = (iterate[i] + alpha_d * dir[i]).max(1e-14);

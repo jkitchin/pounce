@@ -190,7 +190,8 @@ def _warn_step_findings(session, findings, who, mode, predictor_iter,
             else:
                 n_changes = changes
                 did = f"applied {n_changes} active-set change(s)"
-                why = ("the limit of %d was reached, so raising "
+                why = ("the limit of %d (plus one for each bound the box "
+                       "repair watched) was reached, so raising "
                        "predictor_iter may finish it" % predictor_iter
                        if n_changes >= predictor_iter else
                        "the path settled the active set here")
@@ -272,7 +273,10 @@ def solution(session, pin_rows, deltas, clamp=True, mode="linear",
     safety limit there rather than a budget, since the loop ends when
     nothing is left outside a bound. Under "path" it caps the number of
     active-set changes applied, and past the cap the rest of the
-    perturbation is taken in one step under the active set reached.
+    perturbation is taken in one step under the active set reached. A
+    bound the walk watches only because its first pass leaked past it
+    (the box repair) adds one to the cap, since its breakpoint is not a
+    change the caller could have budgeted for.
 
     degeneracy selects what happens when the base point itself sits at
     an active-set kink: a bound the classifier can call neither active
@@ -806,8 +810,12 @@ def active_set_changes(session, pin_rows, deltas, predictor_iter=16,
     list as a whole says which bounds the re-optimized solution enters
     and leaves between the predicted state and the measured one.
 
-    A list of length `predictor_iter` means the cap stopped the path before
-    the target, the same condition `solution()` warns about.
+    A list at least `predictor_iter` long can mean the cap stopped the path
+    before the target, the condition `solution()` warns about. It can also
+    be longer without that: a bound the walk watches only because its first
+    pass leaked past it (the box repair) records a change of its own and
+    adds one to the cap, so a finished walk can return more entries than
+    `predictor_iter`. The warning, not the length, says the cap was hit.
 
     degeneracy and degeneracy_iter match `solution()`'s arguments of the
     same names. Under "directional" (the default), a weakly active bound

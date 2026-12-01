@@ -2,6 +2,10 @@
 //!
 //! Construction mirrors cyipopt: pass dims, bounds, and a `problem_obj`
 //! with `objective`/`gradient`/`constraints`/`jacobian`/... methods.
+//! A `pounce.NlProblem` is also accepted, either alone (`Problem(nl)`,
+//! dims, bounds, starting point and complementarity taken from the
+//! model) or in the full form with any of those overridden; either way
+//! it is solved on its native evaluator, not through callbacks (gh#1273).
 //! Options are set with `add_option(name, value)`. `solve(x0)` returns
 //! `(x_opt, info)` where `info` is a dict (status, status_msg, obj_val,
 //! mult_g, mult_x_L, mult_x_U, iter_count, ...).
@@ -31,7 +35,9 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::nl_problem::PyNlProblem;
 use crate::tnlp_bridge::{PyTnlp, PyTnlpInit, call0, decode_structure};
+use pounce_nlp::tnlp::SparsityRequest;
 
 /// One pounce problem instance. Holds the user object and bound
 /// vectors; the underlying `IpoptApplication` is rebuilt per `solve()`
@@ -47,6 +53,9 @@ pub struct PyProblem {
     g_u: Vec<Number>,
     /// Held until `solve` mints the bridge state.
     problem_obj: Py<PyAny>,
+    /// `problem_obj` when it is a `pounce.NlProblem`: solved on its own
+    /// evaluator, with no Python callbacks (gh#1273).
+    native: Option<Py<PyNlProblem>>,
     /// Pending options, applied to the freshly-built application at
     /// every `solve()`. We store them as a sequence of typed setters
     /// because `OptionsList` distinguishes string / number / integer.
@@ -106,19 +115,93 @@ pub(crate) struct UserScaling {
 
 #[pymethods]
 impl PyProblem {
+    /// `Problem(n, m, problem_obj, lb, ub, cl, cu, *, complementarity)`,
+    /// or `Problem(nl)` for a `pounce.NlProblem` `nl`.
+    ///
+    /// An `NlProblem` (alone, or as `problem_obj` in the full form) is
+    /// solved on its native evaluator. Whatever the full form leaves out
+    /// is taken from the model: bounds, and the `.nl` complementarity
+    /// pairs; `n` and `m` must match it when given.
     #[new]
-    #[pyo3(signature = (n, m, problem_obj, lb=None, ub=None, cl=None, cu=None, *, complementarity=None))]
+    #[pyo3(signature = (n=None, m=None, problem_obj=None, lb=None, ub=None, cl=None, cu=None, *, complementarity=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
-        n: i64,
-        m: i64,
-        problem_obj: Py<PyAny>,
+        py: Python<'_>,
+        n: Option<Py<PyAny>>,
+        m: Option<i64>,
+        problem_obj: Option<Py<PyAny>>,
         lb: Option<Py<PyAny>>,
         ub: Option<Py<PyAny>>,
         cl: Option<Py<PyAny>>,
         cu: Option<Py<PyAny>>,
         complementarity: Option<Vec<(usize, usize)>>,
     ) -> PyResult<Self> {
+        // Resolve the two forms. `Problem(nl)` puts the model where `n`
+        // goes; every other call is the cyipopt form.
+        let model_first = n
+            .as_ref()
+            .filter(|v| v.bind(py).is_instance_of::<PyNlProblem>())
+            .map(|v| v.clone_ref(py));
+        let (n, problem_obj): (Option<i64>, Py<PyAny>) = if let Some(model) = model_first {
+            if m.is_some() || problem_obj.is_some() {
+                return Err(PyValueError::new_err(
+                    "Problem(nl): with an NlProblem as the first argument, m and \
+                     problem_obj are taken from it; use the full form \
+                     Problem(n, m, nl, ...) to pass them",
+                ));
+            }
+            (None, model)
+        } else {
+            let n = n.map(|v| v.bind(py).extract::<i64>()).transpose()?;
+            let obj = problem_obj.ok_or_else(|| {
+                PyValueError::new_err(
+                    "Problem needs a problem_obj: Problem(n, m, problem_obj, ...) \
+                     or Problem(nl) for a pounce.NlProblem",
+                )
+            })?;
+            (n, obj)
+        };
+        let native: Option<Py<PyNlProblem>> = problem_obj
+            .bind(py)
+            .downcast::<PyNlProblem>()
+            .ok()
+            .map(|b| b.clone().unbind());
+        let (n, m, lb, ub, cl, cu, complementarity) = match &native {
+            Some(nl) => {
+                let nl = nl.bind(py).borrow();
+                let (nn, nm) = nl.dims();
+                if n.is_some_and(|v| v != nn as i64) || m.is_some_and(|v| v != nm as i64) {
+                    return Err(PyValueError::new_err(format!(
+                        "Problem: n = {}, m = {} do not match the NlProblem's \
+                         n = {nn}, m = {nm}",
+                        n.map_or("-".into(), |v| v.to_string()),
+                        m.map_or("-".into(), |v| v.to_string()),
+                    )));
+                }
+                let [xl, xu, gl, gu] = nl.bounds();
+                let or_model = |v: Option<Py<PyAny>>, d: &[Number]| {
+                    v.unwrap_or_else(|| d.to_vec().into_pyarray_bound(py).into_any().unbind())
+                };
+                (
+                    nn as i64,
+                    nm as i64,
+                    Some(or_model(lb, xl)),
+                    Some(or_model(ub, xu)),
+                    Some(or_model(cl, gl)),
+                    Some(or_model(cu, gu)),
+                    complementarity.or_else(|| Some(nl.complementarity_pairs())),
+                )
+            }
+            None => {
+                let (Some(n), Some(m)) = (n, m) else {
+                    return Err(PyValueError::new_err(
+                        "Problem: n and m are required unless problem_obj is a \
+                         pounce.NlProblem",
+                    ));
+                };
+                (n, m, lb, ub, cl, cu, complementarity)
+            }
+        };
         if n < 0 {
             return Err(PyValueError::new_err("n must be non-negative"));
         }
@@ -147,12 +230,13 @@ impl PyProblem {
         }
         let g_l = decode_bounds(cl, m_i as usize, f64::NEG_INFINITY)?;
         let g_u = decode_bounds(cu, m_i as usize, f64::INFINITY)?;
-        let has_hessian = Python::with_gil(|py| {
+        let has_hessian = native.is_some() || {
             let bound = problem_obj.bind(py);
             bound.hasattr("hessian").unwrap_or(false)
                 && bound.hasattr("hessianstructure").unwrap_or(false)
-        });
+        };
         Ok(Self {
+            native,
             n: n_i,
             m: m_i,
             x_l,
@@ -300,11 +384,11 @@ impl PyProblem {
         .transpose()
     }
 
-    #[pyo3(signature = (x0, lagrange=None, zl=None, zu=None, working_set=None, report_path=None, report_detail=None))]
+    #[pyo3(signature = (x0=None, lagrange=None, zl=None, zu=None, working_set=None, report_path=None, report_detail=None))]
     fn solve<'py>(
         &mut self,
         py: Python<'py>,
-        x0: Py<PyAny>,
+        x0: Option<Py<PyAny>>,
         lagrange: Option<Py<PyAny>>,
         zl: Option<Py<PyAny>>,
         zu: Option<Py<PyAny>>,
@@ -1242,7 +1326,7 @@ impl PyProblem {
             ));
         }
 
-        let (mut app, bridge) = self.prepare(py, x0, lagrange, zl, zu)?;
+        let (mut app, bridge) = self.prepare(py, Some(x0), lagrange, zl, zu)?;
         let bridge_for_solve: Rc<RefCell<dyn TNLP>> = bridge.clone();
 
         let mut builder = SensSolve::new(pins).with_obj_scal(obj_scal);
@@ -1362,14 +1446,24 @@ impl PyProblem {
     pub(crate) fn prepare(
         &self,
         py: Python<'_>,
-        x0: Py<PyAny>,
+        x0: Option<Py<PyAny>>,
         lagrange: Option<Py<PyAny>>,
         zl: Option<Py<PyAny>>,
         zu: Option<Py<PyAny>>,
     ) -> PyResult<(IpoptApplication, Rc<RefCell<PyTnlp>>)> {
         let n = self.n as usize;
         let m = self.m as usize;
-        let x0_vec = extract_f64_vec(&x0, n, "x0")?;
+        let x0_vec = match (x0, &self.native) {
+            (Some(x0), _) => extract_f64_vec(&x0, n, "x0")?,
+            // An `NlProblem` carries its own starting point.
+            (None, Some(nl)) => nl.bind(py).borrow().start().to_vec(),
+            (None, None) => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "solve() missing required argument: 'x0' (it is optional only \
+                     when the problem is a pounce.NlProblem, which carries its own)",
+                ));
+            }
+        };
         let lam0 = lagrange
             .map(|v| extract_f64_vec(&v, m, "lagrange"))
             .transpose()?;
@@ -1548,6 +1642,9 @@ impl PyProblem {
     ) -> PyResult<PyTnlpInit> {
         let n = self.n as usize;
         let m = self.m as usize;
+        if let Some(nl) = &self.native {
+            return self.build_native_init(py, nl, x0_vec, lam0, z_l0, z_u0);
+        }
         // Jacobian sparsity. `jacobianstructure` is *optional* in the
         // cyipopt interface we advertise: an object that omits it declares a
         // dense `(m, n)` Jacobian, whose `jacobian(x)` returns all `m * n`
@@ -1570,7 +1667,9 @@ impl PyProblem {
                 let nnz = rows.len() as Index;
                 (rows, cols, nnz)
             } else {
-                dense_jacobian_structure(m, n)?
+                let dense = dense_jacobian_structure(m, n)?;
+                check_dense_jacobian_length(&self.problem_obj, &x0_vec, m, n)?;
+                dense
             }
         } else {
             (Vec::new(), Vec::new(), 0)
@@ -1625,6 +1724,7 @@ impl PyProblem {
             hess_rows,
             hess_cols,
             has_hessian: self.has_hessian,
+            native: None,
             user_scaling: self.user_scaling.clone(),
             final_x: vec![0.0; n],
             final_z_l: vec![0.0; n],
@@ -1638,6 +1738,86 @@ impl PyProblem {
             // cannot signal "never computed". Matches the NaN the batch path
             // already reports for its failure case (`nlp_batch.rs`) and the
             // `SolveStatistics` residual/objective defaults.
+            final_obj: Number::NAN,
+            final_status_code: 0,
+            callback_error: None,
+            callback_error_sink: None,
+            intermediate_positional: None,
+        })
+    }
+
+    /// [`Self::build_tnlp_init`] for an `NlProblem` (gh#1273): the
+    /// structure comes from the model's own evaluator, which the bridge
+    /// then owns, so nothing in the solve calls back into Python.
+    fn build_native_init(
+        &self,
+        py: Python<'_>,
+        nl: &Py<PyNlProblem>,
+        x0_vec: Vec<Number>,
+        lam0: Option<Vec<Number>>,
+        z_l0: Option<Vec<Number>>,
+        z_u0: Option<Vec<Number>>,
+    ) -> PyResult<PyTnlpInit> {
+        let n = self.n as usize;
+        let m = self.m as usize;
+        let mut native = nl.bind(py).borrow().native();
+        let info = native
+            .tnlp
+            .get_nlp_info()
+            .ok_or_else(|| PyRuntimeError::new_err("NlProblem: get_nlp_info failed"))?;
+        let mut jac_rows = vec![0 as Index; info.nnz_jac_g as usize];
+        let mut jac_cols = vec![0 as Index; info.nnz_jac_g as usize];
+        let mut hess_rows = vec![0 as Index; info.nnz_h_lag as usize];
+        let mut hess_cols = vec![0 as Index; info.nnz_h_lag as usize];
+        let ok = native.tnlp.eval_jac_g(
+            None,
+            false,
+            SparsityRequest::Structure {
+                irow: &mut jac_rows,
+                jcol: &mut jac_cols,
+            },
+        ) && native.tnlp.eval_h(
+            None,
+            false,
+            1.0,
+            None,
+            false,
+            SparsityRequest::Structure {
+                irow: &mut hess_rows,
+                jcol: &mut hess_cols,
+            },
+        );
+        if !ok {
+            return Err(PyRuntimeError::new_err(
+                "NlProblem: structure evaluation failed",
+            ));
+        }
+        Ok(PyTnlpInit {
+            n: self.n,
+            m: self.m,
+            nele_jac: info.nnz_jac_g,
+            nele_hess: info.nnz_h_lag,
+            x_l: self.x_l.clone(),
+            x_u: self.x_u.clone(),
+            g_l: self.g_l.clone(),
+            g_u: self.g_u.clone(),
+            x0: x0_vec,
+            lam0,
+            z_l0,
+            z_u0,
+            py_obj: self.problem_obj.clone_ref(py),
+            jac_rows,
+            jac_cols,
+            hess_rows,
+            hess_cols,
+            has_hessian: true,
+            native: Some(native),
+            user_scaling: self.user_scaling.clone(),
+            final_x: vec![0.0; n],
+            final_z_l: vec![0.0; n],
+            final_z_u: vec![0.0; n],
+            final_g: vec![0.0; m],
+            final_lambda: vec![0.0; m],
             final_obj: Number::NAN,
             final_status_code: 0,
             callback_error: None,
@@ -2104,6 +2284,38 @@ fn dense_jacobian_structure(m: usize, n: usize) -> PyResult<(Vec<Index>, Vec<Ind
         }
     }
     Ok((rows, cols, nnz as Index))
+}
+
+/// With no `jacobianstructure()`, `jacobian(x)` must return all `m * n`
+/// entries. One that returns its sparse values instead (a misspelled
+/// structure method, gh#1273) used to fail every evaluation and end in
+/// `Invalid_Number_Detected` with the cause only in the log. Ask once, at
+/// `x0`, and refuse the solve with the cause. A `jacobian` that raises or
+/// returns something without a length is left to the solve to report.
+fn check_dense_jacobian_length(obj: &Py<PyAny>, x0: &[Number], m: usize, n: usize) -> PyResult<()> {
+    Python::with_gil(|py| {
+        let bound = obj.bind(py);
+        let x = PyArray1::<Number>::from_slice_bound(py, x0);
+        let Ok(len) = bound.call_method1("jacobian", (x,)).and_then(|v| v.len()) else {
+            return Ok(());
+        };
+        if len == m * n {
+            return Ok(());
+        }
+        let hint = if bound.hasattr("jacobian_structure").unwrap_or(false) {
+            " It has a jacobian_structure() method: the name pounce reads is \
+             jacobianstructure(), without the underscore."
+        } else {
+            ""
+        };
+        Err(PyValueError::new_err(format!(
+            "problem_obj has no jacobianstructure(), so the Jacobian is taken to \
+             be dense and jacobian(x) must return m*n = {m}*{n} = {} values, but \
+             it returned {len} at x0. Add a jacobianstructure() method returning \
+             the (rows, cols) of the sparse pattern.{hint}",
+            m * n
+        )))
+    })
 }
 
 /// Variant of `decode_structure` that infers `nnz` from the input

@@ -25,6 +25,17 @@
 //! Bounds (`lb`, `ub`, `cl`, `cu`) and starting point come through
 //! [`PyTnlpInit`], populated by the `Problem.solve` wrapper.
 //!
+//! **Native backend (gh#1273).** When the `problem_obj` is a
+//! `pounce.NlProblem`, there is nothing to call back into: the model is
+//! already a Rust [`NlTnlp`]. [`PyTnlpInit::native`] then holds an owned
+//! clone of it, and every evaluation, together with what the model can
+//! say about itself (linearity, nonlinear variables, derivative proofs,
+//! `.nl` scaling suffixes, names), goes to that clone with no Python and
+//! no GIL. That is the evaluator the CLI and `solve_nlp_batch` solve the
+//! same model with. The bridge keeps everything else (bounds, starting
+//! point, final-iterate capture), so `Problem`, `Solver` and the
+//! sensitivity layer see one type either way.
+//!
 //! All NumPy ↔ Rust transfers use zero-copy views where the alignment
 //! and dtype permit, with a copy fallback. Buffers handed back to the
 //! solver (gradient, jacobian values, hessian values) are written into
@@ -39,7 +50,10 @@ use pounce_nlp::tnlp::{
     SparsityRequest, StartingPoint, TNLP,
 };
 
+use crate::nl_problem::NativeTnlp;
 use crate::problem::UserScaling;
+use pounce_nlp::constant_derivatives::DerivativeProofs;
+use pounce_nlp::tnlp::{Linearity, MetaData};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -74,6 +88,9 @@ pub(crate) struct PyTnlpInit {
     /// `true` when the user provided an `hessian` method; otherwise the
     /// solver falls back to L-BFGS.
     pub has_hessian: bool,
+    /// The `NlProblem` evaluator, when `py_obj` is one (gh#1273). `Some`
+    /// routes every evaluation here instead of to Python.
+    pub native: Option<NativeTnlp>,
     /// User-supplied NLP scaling installed via
     /// `Problem.set_problem_scaling`. Consulted by
     /// [`TNLP::get_scaling_parameters`] only; the IPM picks it up when
@@ -277,7 +294,12 @@ impl TNLP for PyTnlp {
 
     fn get_scaling_parameters(&mut self, req: ScalingRequest<'_>) -> bool {
         let Some(s) = self.state.user_scaling.as_ref() else {
-            return false;
+            // No `set_problem_scaling`: an `NlProblem` may still carry
+            // `.nl` scaling suffixes, which the CLI honours too.
+            return match self.state.native.as_mut() {
+                Some(nt) => nt.tnlp.get_scaling_parameters(req),
+                None => false,
+            };
         };
         *req.obj_scaling = s.obj;
         if let Some(x) = s.x_scaling.as_ref() {
@@ -308,7 +330,10 @@ impl TNLP for PyTnlp {
         true
     }
 
-    fn eval_f(&mut self, x: &[Number], _new_x: bool) -> Option<Number> {
+    fn eval_f(&mut self, x: &[Number], new_x: bool) -> Option<Number> {
+        if let Some(nt) = self.state.native.as_mut() {
+            return nt.tnlp.eval_f(x, new_x);
+        }
         match call1(&self.state.py_obj, "objective", x) {
             Ok(v) => Python::with_gil(|py| v.bind(py).extract::<Number>().ok()),
             Err(e) => {
@@ -318,7 +343,10 @@ impl TNLP for PyTnlp {
         }
     }
 
-    fn eval_grad_f(&mut self, x: &[Number], _new_x: bool, grad_f: &mut [Number]) -> bool {
+    fn eval_grad_f(&mut self, x: &[Number], new_x: bool, grad_f: &mut [Number]) -> bool {
+        if let Some(nt) = self.state.native.as_mut() {
+            return nt.tnlp.eval_grad_f(x, new_x, grad_f);
+        }
         let res = match call1(&self.state.py_obj, "gradient", x) {
             Ok(v) => v,
             Err(e) => {
@@ -329,9 +357,12 @@ impl TNLP for PyTnlp {
         copy_pyarray_into(&res, grad_f, "gradient").is_ok()
     }
 
-    fn eval_g(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+    fn eval_g(&mut self, x: &[Number], new_x: bool, g: &mut [Number]) -> bool {
         if g.is_empty() {
             return true;
+        }
+        if let Some(nt) = self.state.native.as_mut() {
+            return nt.tnlp.eval_g(x, new_x, g);
         }
         let res = match call1(&self.state.py_obj, "constraints", x) {
             Ok(v) => v,
@@ -343,12 +374,10 @@ impl TNLP for PyTnlp {
         copy_pyarray_into(&res, g, "constraints").is_ok()
     }
 
-    fn eval_jac_g(
-        &mut self,
-        x: Option<&[Number]>,
-        _new_x: bool,
-        mode: SparsityRequest<'_>,
-    ) -> bool {
+    fn eval_jac_g(&mut self, x: Option<&[Number]>, new_x: bool, mode: SparsityRequest<'_>) -> bool {
+        if let Some(nt) = self.state.native.as_mut() {
+            return nt.tnlp.eval_jac_g(x, new_x, mode);
+        }
         match mode {
             SparsityRequest::Structure { irow, jcol } => {
                 if irow.len() != self.state.jac_rows.len() {
@@ -393,12 +422,17 @@ impl TNLP for PyTnlp {
     fn eval_h(
         &mut self,
         x: Option<&[Number]>,
-        _new_x: bool,
+        new_x: bool,
         obj_factor: Number,
         lambda: Option<&[Number]>,
-        _new_lambda: bool,
+        new_lambda: bool,
         mode: SparsityRequest<'_>,
     ) -> bool {
+        if let Some(nt) = self.state.native.as_mut() {
+            return nt
+                .tnlp
+                .eval_h(x, new_x, obj_factor, lambda, new_lambda, mode);
+        }
         match mode {
             SparsityRequest::Structure { irow, jcol } => {
                 if irow.len() != self.state.hess_rows.len() {
@@ -438,6 +472,68 @@ impl TNLP for PyTnlp {
                 copy_pyarray_into(&res, values, "hessian").is_ok()
             }
         }
+    }
+
+    // What the model can say about itself. A callback object cannot say
+    // any of it, so these keep the trait's declining defaults unless the
+    // backend is an `NlProblem` (gh#1273), whose answers are the CLI's.
+    fn get_var_con_metadata(&mut self, var: &mut MetaData, con: &mut MetaData) -> bool {
+        match self.state.native.as_mut() {
+            Some(nt) => nt.tnlp.get_var_con_metadata(var, con),
+            None => false,
+        }
+    }
+
+    fn get_variables_linearity(&mut self, types: &mut [Linearity]) -> bool {
+        match self.state.native.as_mut() {
+            Some(nt) => nt.tnlp.get_variables_linearity(types),
+            None => false,
+        }
+    }
+
+    fn get_objective_variables_linearity(&mut self, types: &mut [Linearity]) -> bool {
+        match self.state.native.as_mut() {
+            Some(nt) => nt.tnlp.get_objective_variables_linearity(types),
+            None => false,
+        }
+    }
+
+    fn get_constraints_linearity(&mut self, types: &mut [Linearity]) -> bool {
+        match self.state.native.as_mut() {
+            Some(nt) => nt.tnlp.get_constraints_linearity(types),
+            None => false,
+        }
+    }
+
+    fn get_number_of_nonlinear_variables(&mut self) -> Index {
+        match self.state.native.as_mut() {
+            Some(nt) => nt.tnlp.get_number_of_nonlinear_variables(),
+            None => -1,
+        }
+    }
+
+    fn get_list_of_nonlinear_variables(&mut self, pos_nonlin_vars: &mut [Index]) -> bool {
+        match self.state.native.as_mut() {
+            Some(nt) => nt.tnlp.get_list_of_nonlinear_variables(pos_nonlin_vars),
+            None => false,
+        }
+    }
+
+    // Derivative constancy is a property of the algebra, not of the bounds
+    // or starting point this bridge may override, so forwarding it is the
+    // transparent-decorator case `TNLP::derivative_proofs` allows.
+    fn derivative_proofs(&mut self) -> DerivativeProofs {
+        match self.state.native.as_mut() {
+            Some(nt) => nt.tnlp.derivative_proofs(),
+            None => DerivativeProofs::default(),
+        }
+    }
+
+    // An `NlProblem` fires only an `intermediate` attached to it; without
+    // one there is nothing to fire, and the stats build is skipped as the
+    // CLI skips it (gh#965).
+    fn wants_intermediate_callback(&self) -> bool {
+        self.state.native.is_none() || self.wants_current_iterate()
     }
 
     /// An `intermediate` method may call `Problem.get_current_iterate()`,

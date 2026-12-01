@@ -84,7 +84,6 @@ from pounce.sensitivity import (
     ActiveSetChange,          # noqa: F401
     Covariance,               # noqa: F401
     Information,              # noqa: F401
-    NlBridge as _NlBridge,
     SensSession,
     SolutionReport,           # noqa: F401
     active_set_changes as _core_active_set_changes,
@@ -588,8 +587,6 @@ def has_declarations(model):
     return bool(reg and (reg.params or reg.fitted or reg.residuals
                          or reg.retain))
 
-
-# ── the read_nl -> callback-Problem bridge ────────────────────────────────────
 
 # ── session ───────────────────────────────────────────────────────────────────
 
@@ -1189,7 +1186,7 @@ class Iteration:
 
 
 def _iteration_callback(fn, prob, model, var_names, sign):
-    """The `intermediate` method the bridge's Problem calls: `fn` with an
+    """The `intermediate` callback the solve fires: `fn` with an
     `Iteration`, its return passed back (False stops the solve). The map
     from columns to variable data is built at the first call."""
     columns = []
@@ -1322,11 +1319,9 @@ def sens_solve(model, tee=False, sens_params=None, fitted=None,
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    bridge = _NlBridge(nl)
-    prob = pounce.Problem(nl.n, nl.m, bridge,
-                          lb=nl.x_l, ub=nl.x_u, cl=nl.g_l, cu=nl.g_u)
+    prob = pounce.Problem(nl)
     if intermediate is not None:
-        bridge.intermediate = _iteration_callback(
+        nl.intermediate = _iteration_callback(
             intermediate, prob, model, var_names, _objective_sign(nl))
     if not tee:
         # Pyomo convention is silence unless tee=True; print_level 0 makes
@@ -1511,7 +1506,7 @@ def sens_solve(model, tee=False, sens_params=None, fitted=None,
                        con_alias, var_row=var_row, con_row=con_row)
     session.base_x = np.asarray(x)
     # the engine always reports obj_val (NaN when it evaluated nothing),
-    # and it is eval_f on this model's own bridge at the final iterate --
+    # and it is eval_f on this model's own evaluator at the final iterate --
     # unscaled, in the model's objective units. `read_nl` negates a
     # `maximize` objective, so the sign is what makes this equal to
     # pyo.value(objective) an instant after the solve on BOTH senses.

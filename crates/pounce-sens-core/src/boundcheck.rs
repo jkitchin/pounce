@@ -1269,8 +1269,10 @@ struct PathHold {
 /// `max_iter` segments are used before the target is reached, the
 /// remainder is taken in one step under the active set reached, since
 /// stopping short would answer a perturbation the caller did not ask
-/// for. A returned segment count equal to `max_iter` is what says that
-/// happened.
+/// for. A returned segment count of at least `max_iter` is what says that
+/// happened. The count can exceed `max_iter` without the walk having been
+/// capped: a bound the box repair below adds to the watch list brings a
+/// breakpoint the caller did not budget for, and extends the cap by one.
 #[allow(clippy::too_many_arguments)]
 pub fn step_along_path<B>(
     backsolver: &B,
@@ -1432,7 +1434,7 @@ where
     // most likely -- and not the one this loop claims to fix. Erroring
     // there would change behaviour on a condition the fix has no
     // evidence about.
-    let setup = WalkSetup {
+    let mut setup = WalkSetup {
         rhs_plain,
         x_curr,
         lo,
@@ -1450,6 +1452,21 @@ where
     let mut watch: Vec<usize> = weak_rows.to_vec();
     let budget = path_box_repair_budget(setup.base_active_rows.len());
     let mut best = walk_once(backsolver, &setup, &watch)?;
+    // The segments the caller's `max_iter` budgets are the path's own
+    // active-set changes. A row the repair adds to the watch list brings a
+    // breakpoint of its own -- the walk reaches that bound and holds it --
+    // which the caller never asked for and could not have counted. Charged
+    // to the caller's cap, those breakpoints cut the walk short, and a
+    // truncated walk takes the rest of the perturbation in one step past
+    // every bound it has not reached: notebook 36, case A, made 12 changes
+    // inside a cap of 16, the repair added 13 held bounds the answer had
+    // leaked past by 8.7e-9 to 2.8e-6, and the re-walk stopped at 16 with
+    // v1 at -0.128 against a minimum of 0.167, returned without an error
+    // because it was capped. With room it finishes at 25 segments, inside
+    // the box, on the pre-repair answer. So each added row extends the
+    // cap by one. `max_iter = 0` is the plain linear step by request and
+    // stays exactly that.
+    let caller_cap = max_iter;
     for _ in 0..budget {
         let mut grew = false;
         for (i, _, _) in bound_violations(
@@ -1473,6 +1490,9 @@ where
         }
         if !grew {
             break;
+        }
+        if caller_cap > 0 {
+            setup.max_iter = caller_cap + (watch.len() - weak_rows.len());
         }
         best = walk_once(backsolver, &setup, &watch).map_err(|e| {
             format!(
@@ -1501,8 +1521,11 @@ where
     // gh#928 LP reproducer `max_iter = 0` returns a point 1e-2 past
     // the bound, and turning that into an error would blame the
     // repair for the caller's own budget. A truncated walk keeps the
-    // old contract; only an untruncated one makes the promise.
-    if best.1.len() >= max_iter {
+    // old contract; only an untruncated one makes the promise. The cap
+    // read here is the extended one: a walk that ran out of segments only
+    // because the repair's own breakpoints used them was not capped by
+    // the caller.
+    if best.1.len() >= setup.max_iter {
         return Ok(best);
     }
     let left = bound_violations(
@@ -1522,11 +1545,12 @@ where
             "step_along_path: the walk ended outside primal row {i}'s bound \
              {bnd} by {past:e} and the repair could not reach it \
              (watched {} rows over at most {budget} passes, \
-             {} segments of a {max_iter} cap). Rows below the `x` block's \
+             {} segments of a {} cap). Rows below the `x` block's \
              length are variables; at or above it they are constraint \
              slacks, so read the row against `block_dims()`.",
             watch.len(),
-            best.1.len()
+            best.1.len(),
+            setup.max_iter
         ));
     }
     Ok(best)

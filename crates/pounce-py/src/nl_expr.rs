@@ -1599,7 +1599,7 @@ fn assemble_problem(
 ///
 /// The returned object is the same `NlProblem` class `read_nl` hands back
 /// and supports the same surface — `objective`, `gradient`, `constraints`,
-/// `jacobian` / `jacobian_structure`, `hessian` / `hessian_structure`,
+/// `jacobian` / `jacobianstructure`, `hessian` / `hessianstructure`,
 /// `hessian_vector_product`, and `variant`.
 ///
 /// Bound vectors default to unbounded (`±1e19`, the `.nl` sentinel) and

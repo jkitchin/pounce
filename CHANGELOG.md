@@ -9,6 +9,40 @@ changes.
 
 ## [Unreleased]
 
+### Changed
+- **`pounce.Problem` solves a `pounce.NlProblem` natively (gh#1273).**
+  Breaking, with no deprecation aliases:
+  - `NlProblem.jacobian_structure()` / `hessian_structure()` are renamed
+    `jacobianstructure()` / `hessianstructure()`, the cyipopt names
+    `Problem` reads.
+  - `pounce.sensitivity.NlBridge` is removed.
+
+  Before, an `NlProblem` passed as `problem_obj` was taken to have a dense
+  Jacobian and no Hessian. Every `jacobian()` call then failed its length
+  check, and the solve ended in `Invalid_Number_Detected` with the cause only
+  in the log. `NlBridge` and the per-notebook adapters existed to rename the
+  two methods, and still paid a Python round trip per evaluation.
+
+  `Problem` now recognizes an `NlProblem` and solves it on the model's own
+  evaluator, with no Python callbacks and the GIL released. That is the
+  evaluator the CLI and `solve_nlp_batch` use, including its linearity,
+  derivative-constancy proofs, `.nl` scaling suffixes and names; on the
+  issue's model the solve takes the same iterates as `solve_nlp_batch`.
+  Two forms are accepted:
+  - `pounce.Problem(nl).solve()` takes dimensions, bounds, starting point
+    and the `.nl` complementarity pairs from the model, so a model with
+    pairs goes through the complementarity driver with no extra arguments.
+  - The full form `Problem(n, m, nl, lb=..., ...)` overrides whatever it
+    passes, and `n`, `m` must match the model.
+
+  `solve()` and `Solver.solve()` make `x0` optional for an `NlProblem`. A
+  cyipopt `intermediate` callable attached to the model
+  (`nl.intermediate = f`) fires on the native path. `pounce.sensitivity`
+  and `pyomo_pounce` now solve this way, so their solves no longer go
+  through `NlProblem` callbacks. Migration: rename the two method calls,
+  and replace `Problem(nl.n, nl.m, NlBridge(nl), lb=nl.x_l, ...)` with
+  `Problem(nl)`. `pyomo-pounce` needs the `pounce-solver` release this
+  lands in.
 ### Added
 - **`second_opinion=off` switches the second-opinion ladder off with one
   option (gh#1274).** Before this, opting out meant setting all six
@@ -31,6 +65,42 @@ changes.
   empty. Before, such a run left no record that the ladder had opened.
 
 ### Fixed
+- **`mode="path"` no longer spends the caller's `predictor_iter` on the
+  box check's own breakpoints (found under gh#1273).** Since gh#928 the
+  path walk re-walks with a breakpoint at every base-active bound its
+  answer crossed, including bounds the factorization holds but leaks past
+  by a few parts in a million. Those breakpoints counted against
+  `predictor_iter`, so a walk well inside its budget could be truncated
+  and take the rest of the perturbation in one step past every bound it
+  had not reached. Notebook 36's CSTR at case A made 12 changes inside the
+  default cap of 16, gained 13 such breakpoints, and ended with the coolant
+  valve at -0.128 against its 0.167 minimum. Clamped, that was 0.855 from
+  the re-solve where `fix_relax` is 0.292. Each breakpoint the check adds
+  now extends the cap by one, and the walk lands on `fix_relax`'s answer
+  again. `active_set_changes()` can therefore return more entries than
+  `predictor_iter` on a walk that finished; the warning, not the length,
+  says the cap was hit. `predictor_iter=0` is still the plain linear step.
+- **The sensitivity corrector no longer stalls on a bound the base solve
+  held (found under gh#1273).** `corrector_iter` stopped after one useful
+  iteration, reporting `converged`, whenever the Newton step carried a held
+  bound a roundoff-sized distance past its limit. That one coordinate cut
+  every primal coordinate's step while the multipliers took the full one,
+  and the residual rose. It became common with gh#928, which brought
+  constraint-row limits into the corrector. On notebook 41's process model
+  at -2 MW of cooling, two iterations now reach the re-solve to $0.013/h
+  (was $0.71/h) and five to $0.00003/h (was: stopped at two). The median
+  corrected error across the notebook's sweep is back to $0.02/h from
+  $0.82/h. On `corrector_ceiling.rs`'s gh#737 fixture pounce now matches
+  the outside reference engine at every budget, where it stopped 7.7x
+  short. A bound the step newly reaches still cuts the step as before.
+- **A callback object whose sparse `jacobian` meets the dense fallback is
+  refused up front (gh#1273).** With no `jacobianstructure()`, `jacobian(x)`
+  must return all `m*n` entries (gh#765). One that returned only its
+  nonzeros failed every evaluation and ended in `Invalid_Number_Detected`,
+  with the cause only in the log. `solve()` now evaluates `jacobian` once at
+  `x0` on that path and raises `ValueError` naming the mismatch, and names
+  the old `jacobian_structure` spelling when the object has it. A genuinely
+  dense Jacobian is unaffected.
 - **`solve_nlp_batch` no longer deadlocks when its callbacks evaluate a
   large `NlProblem` (gh#1271).** `NlProblem.constraints`, `jacobian` and
   `hessian` hold the GIL while they evaluate, and on a model above the

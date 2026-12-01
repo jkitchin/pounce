@@ -140,14 +140,14 @@ def test_build_nl_problem_constraints_and_structures():
     pt = [2.0, 3.0, -1.0]
     np.testing.assert_allclose(p.constraints(pt), [6.0, 2.0])
 
-    jr, jc = p.jacobian_structure()
+    jr, jc = p.jacobianstructure()
     jv = p.jacobian(pt)
     assert jr.shape == jc.shape == jv.shape == (p.nnz_jac,)
     dense = np.zeros((p.m, p.n))
     dense[jr, jc] = jv
     np.testing.assert_allclose(dense, [[3.0, 2.0, 0.0], [0.0, 1.0, 1.0]])
 
-    hr, hc = p.hessian_structure()
+    hr, hc = p.hessianstructure()
     assert np.all(hr >= hc), "Hessian structure must be the lower triangle"
     assert p.hessian(pt).shape == (p.nnz_hess,)
 
@@ -351,7 +351,7 @@ def test_min_max_require_operands():
 
 
 def _dense_hessian(p, x, lam=None, obj_factor=1.0):
-    hr, hc = p.hessian_structure()
+    hr, hc = p.hessianstructure()
     hv = p.hessian(x, lam, obj_factor)
     dense = np.zeros((p.n, p.n))
     for i, j, v in zip(hr, hc, hv):
@@ -444,7 +444,7 @@ def test_sparse_hessian_model_structure_is_actually_sparse():
     # far short of the n(n+1)/2 a dense Hessian would store.
     assert p.nnz_hess == 2 * n - 1 < n * (n + 1) // 2
 
-    hr, hc = p.hessian_structure()
+    hr, hc = p.hessianstructure()
     assert set(zip(hr.tolist(), hc.tolist())) == (
         {(i, i) for i in range(n)} | {(i + 1, i) for i in range(n - 1)}
     )
@@ -466,7 +466,7 @@ def test_hvp_matches_both_sparse_and_dense_hessian_forms(make):
     pt = rng.normal(0.0, 0.3, n)
 
     # Reference 1: the sparse triangle, applied as a sparse matrix.
-    hr, hc = p.hessian_structure()
+    hr, hc = p.hessianstructure()
     hv = p.hessian(pt)
     lower = sp.coo_matrix((hv, (hr, hc)), shape=(n, n)).tocsr()
     diag = sp.diags(lower.diagonal())
@@ -557,7 +557,7 @@ def test_hvp_block_form_dense_and_sparse(make):
     np.testing.assert_allclose(sparse_block, block, rtol=1e-11, atol=1e-13)
 
     # And against the assembled Hessian.
-    hr, hc = p.hessian_structure()
+    hr, hc = p.hessianstructure()
     lower = sp.coo_matrix((p.hessian(pt), (hr, hc)), shape=(n, n)).tocsr()
     H = lower + lower.T - sp.diags(lower.diagonal())
     np.testing.assert_allclose(block, H @ V, rtol=1e-9, atol=1e-11)
@@ -575,7 +575,7 @@ def test_hvp_block_of_unit_seeds_reconstructs_the_hessian(make):
     assert dense_from_hvp.shape == (n, n)
     np.testing.assert_allclose(dense_from_hvp, dense_from_hvp.T, rtol=1e-9, atol=1e-11)
 
-    hr, hc = p.hessian_structure()
+    hr, hc = p.hessianstructure()
     hv = p.hessian(pt)
     for i, j, val in zip(hr, hc, hv):
         assert dense_from_hvp[i, j] == pytest.approx(val, rel=1e-9, abs=1e-11)
@@ -792,9 +792,9 @@ def test_a_reused_subexpression_evaluates_like_a_written_out_copy():
     np.testing.assert_allclose(shared.gradient(pt), copied.gradient(pt), rtol=1e-14)
     np.testing.assert_allclose(shared.jacobian(pt), copied.jacobian(pt), rtol=1e-14)
 
-    rows, cols = shared.hessian_structure()
-    np.testing.assert_array_equal(rows, copied.hessian_structure()[0])
-    np.testing.assert_array_equal(cols, copied.hessian_structure()[1])
+    rows, cols = shared.hessianstructure()
+    np.testing.assert_array_equal(rows, copied.hessianstructure()[0])
+    np.testing.assert_array_equal(cols, copied.hessianstructure()[1])
     lam = np.array([0.6])
     np.testing.assert_allclose(
         shared.hessian(pt, lam), copied.hessian(pt, lam), rtol=1e-14
@@ -835,7 +835,7 @@ def test_a_loop_built_objective_still_tapes_per_term():
 
     pt = np.linspace(0.1, 1.0, n)
     assert by_loop.objective(pt) == pytest.approx(by_sum.objective(pt))
-    for got, want in zip(by_loop.hessian_structure(), by_sum.hessian_structure()):
+    for got, want in zip(by_loop.hessianstructure(), by_sum.hessianstructure()):
         np.testing.assert_array_equal(got, want)
     np.testing.assert_allclose(by_loop.hessian(pt), by_sum.hessian(pt), rtol=1e-14)
 
@@ -1119,9 +1119,9 @@ def test_rows_sharing_a_subexpression_evaluate_as_if_each_had_its_own_copy():
     # contributions before propagating them through the body, so it agrees to
     # rounding.
     shared, fresh = _rate_model(True), _rate_model(False)
-    assert shared.jacobian_structure()[0].tolist() == fresh.jacobian_structure()[0].tolist()
-    assert shared.jacobian_structure()[1].tolist() == fresh.jacobian_structure()[1].tolist()
-    for a, b in zip(shared.hessian_structure(), fresh.hessian_structure()):
+    assert shared.jacobianstructure()[0].tolist() == fresh.jacobianstructure()[0].tolist()
+    assert shared.jacobianstructure()[1].tolist() == fresh.jacobianstructure()[1].tolist()
+    for a, b in zip(shared.hessianstructure(), fresh.hessianstructure()):
         assert np.array_equal(a, b)
 
     rng = np.random.default_rng(1232)
@@ -1176,7 +1176,7 @@ def _linear_split_pair():
 
 
 def _dense_jac(p, x):
-    r, c = p.jacobian_structure()
+    r, c = p.jacobianstructure()
     out = np.zeros((p.m, p.n))
     np.add.at(out, (np.asarray(r), np.asarray(c)), p.jacobian(x))
     return out
@@ -1308,8 +1308,8 @@ def test_keep_expressions_false_evaluates_bit_for_bit():
     kept, dropped = _keep_expressions_pair()
     assert (dropped.nnz_jac, dropped.nnz_hess) == (kept.nnz_jac, kept.nnz_hess)
     for a, b in [
-        (kept.jacobian_structure(), dropped.jacobian_structure()),
-        (kept.hessian_structure(), dropped.hessian_structure()),
+        (kept.jacobianstructure(), dropped.jacobianstructure()),
+        (kept.hessianstructure(), dropped.hessianstructure()),
     ]:
         assert all(np.array_equal(u, v) for u, v in zip(a, b))
     rng = np.random.default_rng(1261)
@@ -1400,8 +1400,8 @@ def _assert_bit_for_bit(a, b, m):
     assert (a.n, a.m, a.nnz_jac, a.nnz_hess) == (b.n, b.m, b.nnz_jac, b.nnz_hess)
     assert a.con_names == b.con_names
     for u, v in [
-        (a.jacobian_structure(), b.jacobian_structure()),
-        (a.hessian_structure(), b.hessian_structure()),
+        (a.jacobianstructure(), b.jacobianstructure()),
+        (a.hessianstructure(), b.hessianstructure()),
     ]:
         assert all(np.array_equal(s, t) for s, t in zip(u, v))
     rng = np.random.default_rng(1261)

@@ -36,14 +36,14 @@ class _ALSubproblem:
     def __init__(self, nl, eq, lam, rho):
         self.nl, self.eq, self.lam, self.rho = nl, eq, lam, rho
         self.ineq = ~eq
-        jr, jc = (np.asarray(a) for a in nl.jacobian_structure())
+        jr, jc = (np.asarray(a) for a in nl.jacobianstructure())
         self.jr, self.jc = jr, jc
         keep = self.ineq[jr]
         rows_I = np.cumsum(self.ineq) - 1
         self.jkeep = keep
         self.sub_jr, self.sub_jc = rows_I[jr[keep]], jc[keep]
         self.eq_entries = ~keep
-        hr, hc = (np.asarray(a) for a in nl.hessian_structure())
+        hr, hc = (np.asarray(a) for a in nl.hessianstructure())
         # Gauss-Newton term rho J_E^T J_E: its pattern joins the Hessian's.
         n = nl.n
         pat = set(zip(hr.tolist(), hc.tolist()))
@@ -134,13 +134,13 @@ class _Cy:
         return self.nl.constraints(x)
 
     def jacobianstructure(self):
-        return self.nl.jacobian_structure()
+        return self.nl.jacobianstructure()
 
     def jacobian(self, x):
         return self.nl.jacobian(x)
 
     def hessianstructure(self):
-        return self.nl.hessian_structure()
+        return self.nl.hessianstructure()
 
     def hessian(self, x, lagrange, obj_factor):
         return self.nl.hessian(x, lagrange, obj_factor)
@@ -237,13 +237,13 @@ class NlpAdapter:
     def constraints(self, x):
         return np.asarray(self._c(x))
 
-    def jacobian_structure(self):
+    def jacobianstructure(self):
         return self._jr, self._jc
 
     def jacobian(self, x):
         return np.asarray(self._J(x)).ravel()
 
-    def hessian_structure(self):
+    def hessianstructure(self):
         return self._hr, self._hc
 
     def hessian(self, x, lam, obj_factor=1.0):

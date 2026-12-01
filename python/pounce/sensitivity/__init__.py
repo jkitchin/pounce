@@ -24,7 +24,6 @@ Pyomo components.
 See `docs/src/sensitivity.md`.
 """
 from ._session import (
-    NlBridge,
     SensSession,
     objective_sign,
     row_index,
@@ -52,7 +51,6 @@ from ._step import (
 __all__ = [
     "SensSession",
     "solve_for_sensitivity",
-    "NlBridge",
     "row_index",
     "objective_sign",
     "user_row_names",

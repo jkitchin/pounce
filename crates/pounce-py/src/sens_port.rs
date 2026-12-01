@@ -346,7 +346,7 @@ pub fn _correlation<'py>(
 
 /// The model functions of a `read_nl` problem, or any object with its
 /// attributes: `x_l`, `x_u`, `g_l`, `g_u`, `constraints`,
-/// `jacobian_structure`, `jacobian` and `gradient`. A callback that raises
+/// `jacobianstructure`, `jacobian` and `gradient`. A callback that raises
 /// keeps its exception, which the binding raises again unchanged.
 struct PyModel<'py> {
     nl: Bound<'py, PyAny>,
@@ -397,7 +397,7 @@ impl ModelFunctions for PyModel<'_> {
 
     fn jacobian(&mut self, x: &[Number]) -> Result<Vec<(usize, usize, Number)>, String> {
         let r = (|| -> PyResult<Vec<(usize, usize, Number)>> {
-            let st = self.nl.call_method0("jacobian_structure")?;
+            let st = self.nl.call_method0("jacobianstructure")?;
             let (rows, cols): (Bound<'_, PyAny>, Bound<'_, PyAny>) = st.extract()?;
             let rows = indices("Jacobian rows", &floats(&rows)?)?;
             let cols = indices("Jacobian columns", &floats(&cols)?)?;
