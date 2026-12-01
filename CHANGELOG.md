@@ -45,6 +45,21 @@ changes.
   lands in.
 
 ### Fixed
+- **`mode="path"` no longer spends the caller's `predictor_iter` on the
+  box check's own breakpoints (found under gh#1273).** Since gh#928 the
+  path walk re-walks with a breakpoint at every base-active bound its
+  answer crossed, including bounds the factorization holds but leaks past
+  by a few parts in a million. Those breakpoints counted against
+  `predictor_iter`, so a walk well inside its budget could be truncated
+  and take the rest of the perturbation in one step past every bound it
+  had not reached. Notebook 36's CSTR at case A made 12 changes inside the
+  default cap of 16, gained 13 such breakpoints, and ended with the coolant
+  valve at -0.128 against its 0.167 minimum. Clamped, that was 0.855 from
+  the re-solve where `fix_relax` is 0.292. Each breakpoint the check adds
+  now extends the cap by one, and the walk lands on `fix_relax`'s answer
+  again. `active_set_changes()` can therefore return more entries than
+  `predictor_iter` on a walk that finished; the warning, not the length,
+  says the cap was hit. `predictor_iter=0` is still the plain linear step.
 - **The sensitivity corrector no longer stalls on a bound the base solve
   held (found under gh#1273).** `corrector_iter` stopped after one useful
   iteration, reporting `converged`, whenever the Newton step carried a held

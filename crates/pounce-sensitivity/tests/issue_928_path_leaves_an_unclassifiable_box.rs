@@ -492,16 +492,29 @@ fn a_capped_walk_keeps_the_old_contract() {
         base[0] + dx[0],
     );
 
-    // One segment is enough to reach the bound, so the cap stops
-    // binding and the answer comes back inside.
+    // A cap of one is enough. The repair adds the bound to the watch list
+    // and its breakpoint does not count against the caller's cap
+    // (gh#1273), so the re-walk has room for both of the walk's
+    // breakpoints -- reaching the bound, then row 1 -- and finishes on the
+    // uncapped answer. Before that, the repair's breakpoint used the whole
+    // cap, the walk stopped after one segment, and it landed on the same
+    // point only because the second breakpoint is 1e-10 further along.
     let (dx, segs) = solver
         .parametric_step_path(&[1], &[dp], 1)
         .expect("parametric_step_path");
-    assert_eq!(segs.len(), 1);
+    let (dx_free, segs_free) = solver
+        .parametric_step_path(&[1], &[dp], 8)
+        .expect("parametric_step_path");
+    assert_eq!(segs.len(), 2, "the repair's breakpoint and the walk's own");
+    assert_eq!(segs_free.len(), 2, "the walk needs two at any cap");
     assert!(
         base[0] + dx[0] <= 1.0 + TOL,
-        "one segment is enough: {}",
+        "a cap of one finishes inside the box: {}",
         base[0] + dx[0],
+    );
+    assert!(
+        dx.iter().zip(&dx_free).all(|(a, b)| (a - b).abs() <= TOL),
+        "a cap of one lands where an uncapped walk does",
     );
 }
 

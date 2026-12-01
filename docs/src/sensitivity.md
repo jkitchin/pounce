@@ -810,6 +810,20 @@ complementary rather than redundant: the classifier's list catches a
 stale barrier diagonal that damps a coordinate at a later breakpoint
 without ever pushing it out of its box, which a box check cannot see.
 
+The check also fires on a bound the factorization *does* hold: a bound
+driven harder against its limit leaks a little past it through the
+barrier's finite stiffness, and the re-walk then records that bound
+reaching its limit. Each such breakpoint extends the `predictor_iter` cap
+by one, because it is not a change the caller could have budgeted for.
+On the CSTR at case A (notebook 36) the walk makes 12 changes and the
+check adds 13 held bounds the first pass leaked past by at most 2.8e-6.
+Charged to a cap of 16, those breakpoints truncated the walk, and the
+rest of the perturbation carried the valve to -0.128 against a minimum
+of 0.167. With the cap extended, the walk finishes at 25 segments on the
+same answer as `fix_relax`. So a record can run longer than
+`predictor_iter` without the cap having been hit; the warning says when
+it was.
+
 `"one_sided"` takes the single-sided value the thresholds produce,
 bit-identical to the behavior without the argument. On the CSTR held
 at the record's first breakpoint, a 2% step toward the steady state
