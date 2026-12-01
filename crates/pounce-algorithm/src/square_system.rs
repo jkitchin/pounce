@@ -841,12 +841,14 @@ fn opt_num(options: &OptionsList, tag: &str, default: Number) -> Number {
 }
 
 /// Is the stage switched on? Read as a literal tag so the option-wiring
-/// scans see it.
+/// scans see it, and resolved against `second_opinion`.
 pub fn is_enabled(options: &OptionsList) -> bool {
-    options
-        .get_bool_value("square_system_recovery", "")
-        .map(|(v, _found)| v)
-        .unwrap_or(true)
+    // Through the `second_opinion` master (gh#1274): this stage is part of
+    // the ladder, so `second_opinion=off` turns it off unless set explicitly.
+    crate::second_opinion::re_solve_switch(
+        options,
+        options.get_bool_value("square_system_recovery", ""),
+    )
 }
 
 /// Decide whether the model the ladder was handed is in this stage's class.

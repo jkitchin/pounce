@@ -41,7 +41,8 @@ use pounce_algorithm::application::{
 use pounce_algorithm::infeasibility_saddle::SADDLE_ESCAPE_RUNG_LABEL;
 use pounce_algorithm::second_opinion::{
     PRESOLVE_RUNG_LABEL, SecondOpinionAvailability, SecondOpinionTrigger,
-    resolve_scaling_retry_outcome, scaling_retry_promoted, second_opinion_rungs,
+    resolve_scaling_retry_outcome, scaling_retry_promoted, second_opinion_budget_factor,
+    second_opinion_rungs,
 };
 use pounce_algorithm::square_system;
 use pounce_common::types::{Index, Number};
@@ -111,6 +112,12 @@ pub struct SecondOpinionOutcome {
     /// The rungs that were not run because the caller's `max_wall_time` /
     /// `max_cpu_time` was spent (gh#1176), in ladder order.
     pub skipped_for_time: Vec<&'static str>,
+    /// The rungs that were not run because `second_opinion_budget_factor`'s
+    /// bound was spent (gh#1274), in ladder order.
+    pub skipped_for_budget: Vec<&'static str>,
+    /// The ladder's bound under `second_opinion_budget_factor`, as
+    /// `(iterations, wall-clock seconds)`; `None` when unbounded (gh#1274).
+    pub budget: Option<(usize, f64)>,
 }
 
 impl SecondOpinionOutcome {
@@ -133,6 +140,13 @@ impl SecondOpinionOutcome {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            skipped_for_budget: self
+                .skipped_for_budget
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            budget_iterations: self.budget.map(|(it, _)| it),
+            budget_wallclock_secs: self.budget.map(|(_, w)| w),
         }
     }
 
@@ -169,12 +183,23 @@ impl SecondOpinionOutcome {
             probe_wallclock_secs: 0.0,
             rung_wallclock_secs: Vec::new(),
             skipped_for_time: Vec::new(),
+            skipped_for_budget: Vec::new(),
+            budget: None,
         }
     }
 
     /// Did the ladder actually run anything?
     pub fn ran(&self) -> bool {
         !self.tried.is_empty()
+    }
+
+    /// Is there anything for the solve report's `second_opinion` block?
+    /// True when a rung ran, and also when the ladder opened and every rung
+    /// was skipped for time or budget: a skipped ladder is a fact about the
+    /// run the caller needs to see, and with `ran()` alone it left no trace
+    /// in the report.
+    pub fn reportable(&self) -> bool {
+        self.ran() || !self.skipped_for_time.is_empty() || !self.skipped_for_budget.is_empty()
     }
 }
 
@@ -269,13 +294,24 @@ pub fn run_second_opinion_ladder(
     // application), so a panic in any rung still puts the limits, the run
     // clock and its hold back: `ffi_guard` and the Python frontend keep the
     // application after catching one.
-    let mut app = RunBudget::take(app);
     let base_wallclock_secs = base_run_wallclock_secs(&statistics);
+    let base_iteration_count = statistics.spent_iteration_count().max(0) as usize;
+    // gh#1274: the ladder's own bound, relative to the base solve. Measured
+    // from the base solve's end, so the probes above are charged to it.
+    let ladder_budget = second_opinion_budget_factor(app.options()).map(|k| LadderBudget {
+        iterations: (k * base_iteration_count as f64).ceil().min(1e15) as usize,
+        wall_secs: k * base_wallclock_secs,
+        origin: app.run_clock().0 + base_wallclock_secs,
+    });
+    let mut app = RunBudget::take(app, ladder_budget);
     let probe_wallclock_secs =
         (pounce_common::utils::wallclock_time() - app.run_origin.0 - base_wallclock_secs).max(0.0);
     let mut rung_wallclock_secs: Vec<f64> = Vec::new();
     let mut skipped_for_time: Vec<&'static str> = Vec::new();
-    let mut out_of_time = false;
+    let mut skipped_for_budget: Vec<&'static str> = Vec::new();
+    // Set when the run's time limit or the ladder's budget ran out: no
+    // further rung, and no square-system stage, runs.
+    let mut stopped = false;
     // The linear-solver summary follows the same rule as the statistics:
     // every rung's `optimize_tnlp` resets and refills it, so without this the
     // caller kept the original verdict beside the last *rejected* rung's
@@ -307,7 +343,6 @@ pub fn run_second_opinion_ladder(
     let mut rung_iteration_counts: Vec<usize> = Vec::new();
     let mut promoted_by = None;
     let base_status = status;
-    let base_iteration_count = statistics.spent_iteration_count().max(0) as usize;
     // Every rung below is a fresh `optimize_tnlp` on the SAME problem, so the
     // application must not treat each one as a new run and reprint the
     // Ipopt-style problem-statistics header: a four-rung ladder emitted five
@@ -324,19 +359,36 @@ pub fn run_second_opinion_ladder(
         // `mu_strategy` is unset. The snapshot restores set-ness, so this is
         // the true baseline; the rung then sets only its own knob.
         restore.apply(&mut app);
-        if !app.charge_rung() {
-            out_of_time = true;
-            skipped_for_time.extend(rungs[tried.len()..].iter().map(|r| r.label));
-            if square.is_some() {
-                skipped_for_time.push(square_system::SQUARE_SYSTEM_RUNG_LABEL);
+        let spent: usize = rung_iteration_counts.iter().sum();
+        match app.charge_rung(spent) {
+            Charge::Run => {}
+            Charge::OutOfTime => {
+                stopped = true;
+                skipped_for_time.extend(rungs[tried.len()..].iter().map(|r| r.label));
+                if square.is_some() {
+                    skipped_for_time.push(square_system::SQUARE_SYSTEM_RUNG_LABEL);
+                }
+                report(&format!(
+                    "pounce: the run's time limit is spent; not running {} \
+                     (max_wall_time / max_cpu_time cover the whole run, ladder \
+                     included).",
+                    skipped_for_time.join(", "),
+                ));
+                break;
             }
-            report(&format!(
-                "pounce: the run's time limit is spent; not running {} \
-                 (max_wall_time / max_cpu_time cover the whole run, ladder \
-                 included).",
-                skipped_for_time.join(", "),
-            ));
-            break;
+            Charge::OutOfBudget => {
+                stopped = true;
+                skipped_for_budget.extend(rungs[tried.len()..].iter().map(|r| r.label));
+                if square.is_some() {
+                    skipped_for_budget.push(square_system::SQUARE_SYSTEM_RUNG_LABEL);
+                }
+                report(&describe_budget_spent(
+                    app.ladder,
+                    spent,
+                    &skipped_for_budget,
+                ));
+                break;
+            }
         }
         report(&format!(
             "pounce: second opinion — re-solving with {}…",
@@ -444,16 +496,28 @@ pub fn run_second_opinion_ladder(
     let mut square_promoted = false;
     // Charged like a rung. Already listed as skipped if the option rungs ran
     // the budget out.
-    let square_runs = square.is_some() && promoted_by.is_none() && !out_of_time && {
-        let has_time = app.charge_rung();
-        if !has_time {
-            skipped_for_time.push(square_system::SQUARE_SYSTEM_RUNG_LABEL);
-            report(&format!(
-                "pounce: the run's time limit is spent; not running {}.",
-                square_system::SQUARE_SYSTEM_RUNG_LABEL
-            ));
+    let square_runs = square.is_some() && promoted_by.is_none() && !stopped && {
+        let spent: usize = rung_iteration_counts.iter().sum();
+        match app.charge_rung(spent) {
+            Charge::Run => true,
+            Charge::OutOfTime => {
+                skipped_for_time.push(square_system::SQUARE_SYSTEM_RUNG_LABEL);
+                report(&format!(
+                    "pounce: the run's time limit is spent; not running {}.",
+                    square_system::SQUARE_SYSTEM_RUNG_LABEL
+                ));
+                false
+            }
+            Charge::OutOfBudget => {
+                skipped_for_budget.push(square_system::SQUARE_SYSTEM_RUNG_LABEL);
+                report(&describe_budget_spent(
+                    app.ladder,
+                    spent,
+                    &skipped_for_budget,
+                ));
+                false
+            }
         }
-        has_time
     };
     if let (None, Some(plan), true) = (promoted_by, square.as_ref(), square_runs) {
         let label = square_system::SQUARE_SYSTEM_RUNG_LABEL;
@@ -561,7 +625,29 @@ pub fn run_second_opinion_ladder(
         probe_wallclock_secs,
         rung_wallclock_secs,
         skipped_for_time,
+        skipped_for_budget,
+        budget: ladder_budget.map(|b| (b.iterations, b.wall_secs)),
     }
+}
+
+/// The console line for a ladder whose `second_opinion_budget_factor` bound
+/// is spent (gh#1274).
+fn describe_budget_spent(
+    budget: Option<LadderBudget>,
+    spent: usize,
+    skipped: &[&'static str],
+) -> String {
+    let bound = budget.map_or_else(String::new, |b| {
+        format!(
+            " ({spent} of {} iteration(s), {:.3} s of wall time allowed)",
+            b.iterations, b.wall_secs
+        )
+    });
+    format!(
+        "pounce: the second-opinion budget is spent{bound}; not running {} \
+         (second_opinion_budget_factor bounds the ladder relative to the base solve).",
+        skipped.join(", "),
+    )
 }
 
 /// Rung 6's model: `tnlp` behind the presolve layer, configured from the
@@ -631,16 +717,43 @@ struct RunBudget<'a> {
     app: &'a mut IpoptApplication,
     wall: pounce_common::options_list::OptionEntrySnapshot,
     cpu: pounce_common::options_list::OptionEntrySnapshot,
+    /// `max_iter` and `mu_strategy_fallback` as the caller left them: a rung
+    /// the ladder budget caps runs with both rewritten (gh#1274).
+    max_iter: pounce_common::options_list::OptionEntrySnapshot,
+    mu_strategy_fallback: pounce_common::options_list::OptionEntrySnapshot,
     run_origin: (f64, f64),
+    /// `second_opinion_budget_factor`'s bound, if one is set.
+    ladder: Option<LadderBudget>,
+}
+
+/// The ladder's own spending bound (gh#1274): what the rungs together may
+/// spend, and when the ladder's clock started (the base solve's end).
+#[derive(Debug, Clone, Copy)]
+struct LadderBudget {
+    iterations: usize,
+    wall_secs: f64,
+    origin: f64,
+}
+
+/// Whether the next rung may run, and if not, which limit stopped it.
+enum Charge {
+    Run,
+    /// The caller's `max_wall_time` / `max_cpu_time` is spent (gh#1176).
+    OutOfTime,
+    /// `second_opinion_budget_factor`'s bound is spent (gh#1274).
+    OutOfBudget,
 }
 
 impl<'a> RunBudget<'a> {
-    fn take(app: &'a mut IpoptApplication) -> Self {
+    fn take(app: &'a mut IpoptApplication, ladder: Option<LadderBudget>) -> Self {
         app.hold_run_clock(true);
         Self {
             wall: app.options().snapshot_entry("max_wall_time"),
             cpu: app.options().snapshot_entry("max_cpu_time"),
+            max_iter: app.options().snapshot_entry("max_iter"),
+            mu_strategy_fallback: app.options().snapshot_entry("mu_strategy_fallback"),
             run_origin: app.run_clock(),
+            ladder,
             app,
         }
     }
@@ -653,14 +766,53 @@ impl<'a> RunBudget<'a> {
     /// `max_wall_time` from their own start, so the remainder is written as
     /// the limit and the clock restarted with it, which reads the same to
     /// both.
-    fn charge_rung(&mut self) -> bool {
+    ///
+    /// Under a ladder budget (gh#1274) the next solve also gets at most what
+    /// is left of it: `max_wall_time` lowered to the ladder's remaining time
+    /// (written even when the caller set no limit, and put back unset), and
+    /// `max_iter` lowered to the remaining iterations, never raised above the
+    /// caller's. A solve whose `max_iter` was lowered also runs without
+    /// `mu_strategy_fallback` -- unless the caller set it, when it is theirs
+    /// -- because the fallback would read the budget's cap as a stall and
+    /// spend the budget a second time. `pounce_restoration::mpcc_driver`
+    /// budgets its solves by the same rule. `spent` is what the rungs have
+    /// spent so far.
+    fn charge_rung(&mut self, spent: usize) -> Charge {
         self.put_back(true);
         let (wall_left, cpu_left) = self.app.run_time_left();
         if wall_left.is_some_and(|t| t <= 0.0) || cpu_left.is_some_and(|t| t <= 0.0) {
-            return false;
+            return Charge::OutOfTime;
         }
-        self.app.charge_next_solve_to_run(wall_left, cpu_left);
-        true
+        let mut wall = wall_left;
+        if let Some(b) = self.ladder {
+            let iters_left = b.iterations.saturating_sub(spent);
+            let ladder_wall_left =
+                b.wall_secs - (pounce_common::utils::wallclock_time() - b.origin);
+            if iters_left == 0 || ladder_wall_left <= 0.0 {
+                return Charge::OutOfBudget;
+            }
+            wall = Some(wall.map_or(ladder_wall_left, |w| w.min(ladder_wall_left)));
+            let caller_max_iter = self
+                .app
+                .options()
+                .get_integer_value("max_iter", "")
+                .map_or(3000, |(v, _)| v.max(0) as usize);
+            if iters_left < caller_max_iter {
+                let caller_set_fallback = matches!(
+                    self.app
+                        .options()
+                        .get_bool_value("mu_strategy_fallback", ""),
+                    Ok((_, true))
+                );
+                let opts = self.app.options_mut();
+                let _ = opts.read_from_str(&format!("max_iter {iters_left}\n"), true);
+                if !caller_set_fallback {
+                    let _ = opts.read_from_str("mu_strategy_fallback no\n", true);
+                }
+            }
+        }
+        self.app.charge_next_solve_to_run(wall, cpu_left);
+        Charge::Run
     }
 
     /// The caller's limits and run origin back; the hold kept only while
@@ -669,6 +821,8 @@ impl<'a> RunBudget<'a> {
         let opts = self.app.options_mut();
         opts.restore_entry("max_wall_time", self.wall.clone());
         opts.restore_entry("max_cpu_time", self.cpu.clone());
+        opts.restore_entry("max_iter", self.max_iter.clone());
+        opts.restore_entry("mu_strategy_fallback", self.mu_strategy_fallback.clone());
         self.app.set_run_clock(self.run_origin);
         self.app.hold_run_clock(keep_hold);
     }

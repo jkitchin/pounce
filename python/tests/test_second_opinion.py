@@ -159,6 +159,46 @@ def test_turning_the_whole_ladder_off_restores_upstream_behaviour():
     assert info["second_opinion"] is None
 
 
+def test_second_opinion_off_matches_naming_every_rung():
+    """gh#1274: one option does what `LADDER_OFF` spells out rung by rung,
+    and keeps doing it when a rung is added -- `LADDER_OFF` would not."""
+    _, named = _solve(NoRealSolution(), **LADDER_OFF)
+    _, master = _solve(NoRealSolution(), second_opinion="off")
+    assert master["status_msg"] == "Infeasible_Problem_Detected"
+    assert master["second_opinion"] is None
+    assert master["iter_count"] == named["iter_count"]
+
+
+def test_an_explicit_rung_wins_over_second_opinion_off():
+    _, info = _solve(
+        NoRealSolution(),
+        second_opinion="off",
+        infeasibility_perturbed_start_retry="yes",
+    )
+    assert info["second_opinion"]["tried"] == ["start_point_perturbation=1e-2"]
+
+
+def test_a_zero_budget_runs_no_rung_and_the_report_lists_them(tmp_path):
+    """gh#1274: the bound skips every rung, and the solve report says which
+    -- the block is written although no rung ran."""
+    import json
+
+    report = tmp_path / "report.json"
+    prob = pounce.Problem(
+        n=1, m=1, problem_obj=NoRealSolution(), lb=[-10.0], ub=[10.0],
+        cl=[0.0], cu=[0.0],
+    )
+    prob.add_option("print_level", 0)
+    prob.add_option("sb", "yes")
+    prob.add_option("second_opinion_budget_factor", 0.0)
+    _, info = prob.solve([0.5], report_path=str(report))
+    assert info["status_msg"] == "Infeasible_Problem_Detected"
+    block = json.loads(report.read_text())["second_opinion"]
+    assert block["tried"] == []
+    assert block["skipped_for_budget"] == _expected_rungs()
+    assert block["budget_iterations"] == 0
+
+
 def test_a_ladder_run_does_not_leak_its_options_into_the_next_solve():
     """Each rung writes `feral_scaling` / `mu_strategy` /
     `start_point_perturbation` into the live options list. The CLI could
