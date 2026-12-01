@@ -156,8 +156,10 @@ fn canonicalize(row: usize, lr: &LinearRow) -> Option<Canon> {
         if !a.is_finite() {
             return None;
         }
-        if cols.last() == Some(&j) {
-            *vals.last_mut().expect("paired with cols") += a;
+        if let (Some(&last), Some(v)) = (cols.last(), vals.last_mut())
+            && last == j
+        {
+            *v += a;
         } else {
             cols.push(j);
             vals.push(a);
@@ -220,9 +222,10 @@ fn pair_contradicts(
 ) -> bool {
     // Pivot at row i's largest coefficient: the ratio is then as well
     // conditioned as the pair allows.
-    let p = (0..i.vals.len())
-        .max_by(|&a, &b| i.vals[a].abs().total_cmp(&i.vals[b].abs()))
-        .expect("canonical rows are non-empty");
+    let Some(p) = (0..i.vals.len()).max_by(|&a, &b| i.vals[a].abs().total_cmp(&i.vals[b].abs()))
+    else {
+        return false;
+    };
     let s = j.vals[p] / i.vals[p];
     if !s.is_finite() || s == 0.0 {
         return false;
