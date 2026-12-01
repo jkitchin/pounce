@@ -410,6 +410,10 @@ pub struct LinearSolverSummaryInfo {
     pub n_factors: u64,
     pub n_pattern_reuse: u64,
     pub n_pattern_changes: u64,
+    /// Factorizations that reused an earlier scaling vector (gh#965).
+    /// Omitted when zero, so reports with reuse off are unchanged.
+    #[serde(skip_serializing_if = "is_zero_u64", default)]
+    pub n_scaling_reuse: u64,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub max_fill_ratio: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -492,6 +496,10 @@ pub struct SchurSummaryInfo {
     pub schur_factor_secs: f64,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 impl From<LinearSolverSummary> for LinearSolverSummaryInfo {
     fn from(s: LinearSolverSummary) -> Self {
         Self {
@@ -500,6 +508,7 @@ impl From<LinearSolverSummary> for LinearSolverSummaryInfo {
             n_factors: s.n_factors,
             n_pattern_reuse: s.n_pattern_reuse,
             n_pattern_changes: s.n_pattern_changes,
+            n_scaling_reuse: s.n_scaling_reuse,
             max_fill_ratio: s.max_fill_ratio,
             min_abs_pivot: s.min_abs_pivot,
             max_abs_pivot: s.max_abs_pivot,

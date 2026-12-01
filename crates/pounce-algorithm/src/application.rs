@@ -9652,6 +9652,27 @@ pub fn feral_config_from_options_scoped(
             cfg.scaling = s;
         }
     }
+    // gh#965: opt-in InfNorm scaling reuse (feral#202). An explicit
+    // `feral_infnorm_reuse` decides on/off; otherwise `from_env`'s choice
+    // stands. The two tuning options refine whichever policy is on, and
+    // only when set explicitly, so an env-configured policy keeps its
+    // env-configured values.
+    if let Ok((on, true)) = options.get_bool_value("feral_infnorm_reuse", "") {
+        cfg.infnorm_reuse = if on {
+            cfg.infnorm_reuse
+                .or_else(|| pounce_feral::infnorm_reuse_policy(true, None, None))
+        } else {
+            None
+        };
+    }
+    if let Some(policy) = cfg.infnorm_reuse.as_mut() {
+        if let Ok((v, true)) = options.get_integer_value("feral_infnorm_reuse_max_age", "") {
+            policy.max_age = v.max(0) as usize;
+        }
+        if let Ok((v, true)) = options.get_numeric_value("feral_infnorm_reuse_max_row_ratio", "") {
+            policy.max_row_ratio = v.max(1.0);
+        }
+    }
     cfg
 }
 
@@ -11283,6 +11304,41 @@ mod tests {
             feral_config_from_options(app.options()).min_par_flops,
             Some(500_000_000)
         );
+    }
+
+    #[test]
+    fn feral_infnorm_reuse_options_reach_config() {
+        // A fresh application per case: options set by
+        // `initialize_with_options_str` accumulate.
+        let reuse = |opts: &str| {
+            let mut app = IpoptApplication::new();
+            app.initialize().unwrap();
+            if !opts.is_empty() {
+                app.initialize_with_options_str(opts).unwrap();
+            }
+            feral_config_from_options(app.options()).infnorm_reuse
+        };
+        // Unset: off (POUNCE_FERAL_INFNORM_REUSE is not set under test).
+        assert_eq!(reuse(""), None);
+        // On alone: feral's own default policy.
+        assert_eq!(
+            reuse("feral_infnorm_reuse yes\n"),
+            Some(pounce_feral::InfNormReuse::default())
+        );
+        // The tuning options refine it.
+        assert_eq!(
+            reuse(
+                "feral_infnorm_reuse yes\nferal_infnorm_reuse_max_age 12\n\
+                 feral_infnorm_reuse_max_row_ratio 4\n"
+            ),
+            Some(pounce_feral::InfNormReuse {
+                max_age: 12,
+                max_row_ratio: 4.0
+            })
+        );
+        // Without the switch the tuning options do nothing.
+        assert_eq!(reuse("feral_infnorm_reuse_max_age 12\n"), None);
+        assert_eq!(reuse("feral_infnorm_reuse no\n"), None);
     }
 
     #[test]

@@ -29,6 +29,10 @@ pub struct LinearSolverSummary {
     /// (sparsity pattern changed). Inverse of `n_pattern_reuse` modulo
     /// the very first factor.
     pub n_pattern_changes: u64,
+    /// Of `n_factors`, how many reused an earlier factorization's diagonal
+    /// scaling vector instead of computing one (FERAL's opt-in InfNorm
+    /// reuse, `feral_infnorm_reuse`, gh#965). `0` when reuse is off.
+    pub n_scaling_reuse: u64,
     /// Maximum `nnz(L) / nnz(A)` observed across factors. Values much
     /// greater than ~10 on KKT-style systems indicate ordering trouble.
     pub max_fill_ratio: Option<f64>,
@@ -204,6 +208,8 @@ pub struct FactorRecord {
     pub ordering: Option<String>,
     /// Ordering preprocessing actually applied (`none` / `ldlt_compress`).
     pub ordering_preprocess: Option<String>,
+    /// Whether this factor reused an earlier factorization's scaling vector.
+    pub scaling_reused: bool,
 }
 
 impl LinearSolverSummary {
@@ -229,6 +235,9 @@ impl LinearSolverSummary {
             self.n_pattern_reuse += 1;
         } else {
             self.n_pattern_changes += 1;
+        }
+        if r.scaling_reused {
+            self.n_scaling_reuse += 1;
         }
         self.max_fill_ratio = Some(
             self.max_fill_ratio

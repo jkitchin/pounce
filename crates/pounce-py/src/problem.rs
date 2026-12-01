@@ -1994,6 +1994,7 @@ fn linear_solver_dict<'py>(
     d.set_item("n_factors", s.n_factors)?;
     d.set_item("n_pattern_reuse", s.n_pattern_reuse)?;
     d.set_item("n_pattern_changes", s.n_pattern_changes)?;
+    d.set_item("n_scaling_reuse", s.n_scaling_reuse)?;
     d.set_item("max_fill_ratio", s.max_fill_ratio)?;
     d.set_item("min_abs_pivot", s.min_abs_pivot)?;
     d.set_item("max_abs_pivot", s.max_abs_pivot)?;

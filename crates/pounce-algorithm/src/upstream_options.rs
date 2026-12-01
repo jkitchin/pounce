@@ -1935,6 +1935,27 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
         ],
         "Factors are bit-identical under either setting, and FERAL bounds wide_parents' peak live heap at off's plus bookkeeping; its cost is time, 2.6-4.1% of the factorization on small fronts with 1,000-2,600 tiny children. FERAL's parallel task-graph driver ignores it. Pounce reads this option only when set explicitly. Falls back to the POUNCE_FERAL_EARLY_ASSEMBLY environment variable.",
     )?;
+    r.add_bool_option(
+        "feral_infnorm_reuse",
+        "Whether FERAL reuses a computed InfNorm scaling vector across factorizations of the same pattern.",
+        false,
+        "When yes and the scaling resolves to InfNorm (feral_scaling=infnorm, or auto resolved to it), the Knight-Ruiz vector computed by one factorization serves up to feral_infnorm_reuse_max_age following ones, as long as one equilibration pass (about a tenth of a fresh computation) shows it keeps every row of the scaled matrix within feral_infnorm_reuse_max_row_ratio of unit norm; otherwise it is recomputed. A pattern change drops it. Inertia is unchanged in exact arithmetic, but pivot choices and the residual before refinement can move, so this changes the iterate trajectory and is off by default. A zero pivot read under a reused vector is rechecked under a fresh one before it is reported. Has no effect when the scaling resolves to MC64 or identity. Linear_solver.n_scaling_reuse counts the factorizations that reused. Pounce reads this option only when set explicitly; unset it falls back to the POUNCE_FERAL_INFNORM_REUSE environment variable. FERAL feature feral#202; see gh#965.",
+    )?;
+    r.add_lower_bounded_integer_option(
+        "feral_infnorm_reuse_max_age",
+        "Most consecutive factorizations that may reuse one InfNorm scaling vector.",
+        0,
+        5,
+        "Only read when feral_infnorm_reuse is on. After this many reuses a fresh vector is computed. 0 never reuses. Falls back to the POUNCE_FERAL_INFNORM_REUSE_MAX_AGE environment variable.",
+    )?;
+    r.add_lower_bounded_number_option(
+        "feral_infnorm_reuse_max_row_ratio",
+        "Guard on a reused InfNorm scaling vector.",
+        1.0,
+        false,
+        2.0,
+        "Only read when feral_infnorm_reuse is on. A cached vector is reused only if every nonzero row of the scaled matrix has infinity-norm within [1/ratio, ratio]. Falls back to the POUNCE_FERAL_INFNORM_REUSE_MAX_ROW_RATIO environment variable.",
+    )?;
     r.add_string_option(
         "feral_scaling",
         "Diagonal scaling strategy for the FERAL backend.",

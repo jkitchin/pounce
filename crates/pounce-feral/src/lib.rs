@@ -33,6 +33,7 @@ use feral::{
 /// Re-export so option-aware callers can construct a
 /// [`FeralConfig`] without taking a direct dependency on `feral`.
 pub use feral::EarlyAssembly;
+pub use feral::InfNormReuse;
 pub use feral::scaling::ScalingStrategy;
 pub use feral::symbolic::OrderingMethod;
 pub use feral::symbolic::OrderingPreprocess;
@@ -158,6 +159,13 @@ pub struct FeralSolverInterface {
     /// off. See
     /// [`SparseSymLinearSolverInterface::set_reused_scaling_zero_pivot_recheck`].
     reused_scaling_zero_pivot_recheck: bool,
+
+    /// [`FeralConfig::infnorm_reuse`], kept so the gh#1076 recheck can drop
+    /// the cached InfNorm vector (toggle the policy off and back on).
+    infnorm_reuse: Option<InfNormReuse>,
+    /// `Solver::infnorm_reuse_hit_count` as of the last recorded
+    /// factorization, so each record can say whether it reused (gh#965).
+    infnorm_hits_recorded: usize,
 
     /// Fill-reducing ordering configured at construction; surfaced on
     /// the `linear_solve` tracing span after each factorization
@@ -702,6 +710,21 @@ pub struct FeralConfig {
     /// regression testing). See `feral/src/scaling/mod.rs::
     /// ScalingStrategy` for the per-variant rationale.
     pub scaling: ScalingStrategy,
+    /// Reuse a computed `InfNorm` (Knight-Ruiz) scaling vector across
+    /// factorizations of the same pattern ([`feral::Solver::with_infnorm_reuse`],
+    /// feral#202 / #237). `None` (the default) recomputes the scaling on every
+    /// factorization. With `Some(policy)`, when the scaling resolves to
+    /// `InfNorm` (explicitly, or `Auto` pinned to it), one computed vector
+    /// serves up to `policy.max_age` following factorizations while one
+    /// equilibration pass shows it keeps every row of the scaled matrix
+    /// within `policy.max_row_ratio` of unit norm. Inertia is unchanged in
+    /// exact arithmetic; pivot choices and the residual before refinement can
+    /// move, so this is a trajectory change and stays opt-in. A zero pivot
+    /// read under a reused vector is rechecked under a fresh one, as gh#1076
+    /// does for the MC64 cache. Motivated by gh#965: the sweeps cost ~0.125 s
+    /// of ~0.65 s of factorization on `case1354_pegase`. Override via the
+    /// `feral_infnorm_reuse*` options or `POUNCE_FERAL_INFNORM_REUSE*`.
+    pub infnorm_reuse: Option<InfNormReuse>,
     /// Per-backend internal-parallelism toggle (tri-state). `None` (the
     /// default) leaves feral's `Solver` at its own default and lets the
     /// legacy `FERAL_PARALLEL` env var force it either way (`1|on|true|yes`
@@ -800,6 +823,7 @@ impl Default for FeralConfig {
             ordering_preprocess: OrderingPreprocess::Auto,
             early_assembly: EarlyAssembly::Off,
             scaling: ScalingStrategy::Auto,
+            infnorm_reuse: None,
             parallel: None,
             min_par_flops: None,
             static_pivoting: None,
@@ -907,6 +931,7 @@ impl FeralConfig {
                 .as_deref()
                 .and_then(parse_scaling_strategy)
                 .unwrap_or(ScalingStrategy::Auto),
+            infnorm_reuse: infnorm_reuse_from_env(),
             // Left `None` so the legacy `FERAL_PARALLEL` env var still acts
             // as the fallback on/off switch in `with_config`; callers that
             // want an explicit per-backend setting use `FeralConfig.parallel`
@@ -951,6 +976,37 @@ impl FeralConfig {
             max_factor_bytes: feral::env::u64_var("POUNCE_FERAL_MAX_FACTOR_BYTES"),
         }
     }
+}
+
+/// [`FeralConfig::infnorm_reuse`] from `POUNCE_FERAL_INFNORM_REUSE` (the
+/// shared boolean grammar) and, when that is on,
+/// `POUNCE_FERAL_INFNORM_REUSE_MAX_AGE` / `POUNCE_FERAL_INFNORM_REUSE_MAX_ROW_RATIO`
+/// over feral's [`InfNormReuse::default`]. Off unless explicitly turned on.
+fn infnorm_reuse_from_env() -> Option<InfNormReuse> {
+    let on = parse_bool_env(std::env::var("POUNCE_FERAL_INFNORM_REUSE").ok().as_deref());
+    infnorm_reuse_policy(
+        on.unwrap_or(false),
+        feral::env::usize_var("POUNCE_FERAL_INFNORM_REUSE_MAX_AGE"),
+        feral::env::f64_var_where("POUNCE_FERAL_INFNORM_REUSE_MAX_ROW_RATIO", ">= 1", |v| {
+            v >= 1.0
+        }),
+    )
+}
+
+/// The reuse policy for an on/off switch and optional overrides of feral's
+/// defaults (`max_age = 5`, `max_row_ratio = 2`). `None` when off.
+pub fn infnorm_reuse_policy(
+    on: bool,
+    max_age: Option<usize>,
+    max_row_ratio: Option<f64>,
+) -> Option<InfNormReuse> {
+    on.then(|| {
+        let d = InfNormReuse::default();
+        InfNormReuse {
+            max_age: max_age.unwrap_or(d.max_age),
+            max_row_ratio: max_row_ratio.unwrap_or(d.max_row_ratio),
+        }
+    })
 }
 
 /// Parse a case-insensitive ordering tag (the values accepted by the
@@ -1076,6 +1132,9 @@ pub(crate) fn factor_record(
             }
             .to_string(),
         ),
+        // Set by the caller, which knows the solver's reuse count before
+        // this factorization (gh#965).
+        scaling_reused: false,
     }
 }
 
@@ -1197,6 +1256,9 @@ pub(crate) fn configure_solver(cfg: &FeralConfig) -> Solver {
     // carry heap `External` variants and are no longer `Copy`.
     solver = solver.with_ordering(cfg.ordering.clone());
     solver = solver.with_scaling(cfg.scaling.clone());
+    // gh#965: opt-in InfNorm scaling reuse (feral#202); `None` is feral's
+    // per-call default.
+    solver = solver.with_infnorm_reuse(cfg.infnorm_reuse);
     solver
 }
 
@@ -1368,6 +1430,8 @@ impl FeralSolverInterface {
             negevals: 0,
             last_singular_certified: false,
             reused_scaling_zero_pivot_recheck: true,
+            infnorm_reuse: cfg.infnorm_reuse,
+            infnorm_hits_recorded: 0,
             ordering: cfg.ordering,
             singular_pivot_floor: cfg.singular_pivot_floor,
             inertia_pivot_floor: cfg.inertia_pivot_floor,
@@ -1483,7 +1547,12 @@ impl FeralSolverInterface {
     /// this instance's summary, is what keeps the totals right when two
     /// backends share one sink (see [`LinearSolverSummary::record`]).
     fn record_factor_stats(&mut self, stats: FactorStats, factor_secs: f64) {
-        let record = factor_record(&self.solver, &stats, factor_secs);
+        let mut record = factor_record(&self.solver, &stats, factor_secs);
+        // `infnorm_reuse_hit_count` is cumulative over this solver; a record
+        // reused iff it moved since the last one (gh#965).
+        let hits = self.solver.infnorm_reuse_hit_count();
+        record.scaling_reused = hits > self.infnorm_hits_recorded;
+        self.infnorm_hits_recorded = hits;
         self.summary.record(&record);
         if let Some(sink) = self.sink.as_ref() {
             if let Ok(mut guard) = sink.lock() {
@@ -1659,6 +1728,7 @@ impl FeralSolverInterface {
 
         let t0 = std::time::Instant::now();
         let hits_before = self.solver.mc64_cache_hit_count();
+        let infnorm_hits_before = self.solver.infnorm_reuse_hit_count();
         let mut status = self.solver.factor(matrix, None);
         // gh#1076: a zero pivot read under a *reused* MC64 scaling is
         // confirmed under the matrix's own scaling before it is reported.
@@ -1689,22 +1759,40 @@ impl FeralSolverInterface {
         // only on a zero pivot that came from a cache hit; timed
         // sequentially, `brainpc0..2`, `cresc132` and the `fletch*` models
         // run within 1% of before.
+        //
+        // gh#965: the opt-in InfNorm reuse (feral#202) is the same kind of
+        // history dependence, and the singular-pivot floor is absolute on the
+        // *scaled* matrix, so a zero pivot read under a reused InfNorm vector
+        // gets the same recheck.
+        let mc64_hit = self.solver.mc64_cache_hit_count() > hits_before;
+        let infnorm_hit = self.solver.infnorm_reuse_hit_count() > infnorm_hits_before;
         if self.reused_scaling_zero_pivot_recheck
-            && self.solver.mc64_cache_hit_count() > hits_before
+            && (mc64_hit || infnorm_hit)
             && matches!(status, FactorStatus::Success)
             && self.solver.inertia().is_some_and(|i| i.zero > 0)
         {
             tracing::debug!(
                 target: "pounce::linsol",
                 zero = self.solver.inertia().map_or(0, |i| i.zero), dim = self.dim,
-                "zero pivot under a reused MC64 scaling; refactoring with a fresh one"
+                which = if mc64_hit { "MC64" } else { "InfNorm" },
+                "zero pivot under a reused scaling; refactoring with a fresh one"
             );
-            // Toggling the cache off drops the cached vector (and nothing
+            // Toggling a cache off drops the cached vector (and nothing
             // else); back on, the refactor below recomputes and re-caches.
-            self.solver = std::mem::take(&mut self.solver)
-                .with_mc64_cache(false)
-                .with_mc64_cache(true);
+            let solver = std::mem::take(&mut self.solver);
+            self.solver = if mc64_hit {
+                solver.with_mc64_cache(false).with_mc64_cache(true)
+            } else {
+                solver
+                    .with_infnorm_reuse(None)
+                    .with_infnorm_reuse(self.infnorm_reuse)
+            };
             status = self.solver.factor(matrix, None);
+            // The refactor computed its scaling afresh: don't count the
+            // discarded attempt as a reuse in the record.
+            if infnorm_hit {
+                self.infnorm_hits_recorded = self.solver.infnorm_reuse_hit_count();
+            }
         }
         let factor_secs = t0.elapsed().as_secs_f64();
         match status {
@@ -2628,6 +2716,59 @@ mod tests {
         assert_eq!(
             shared.total_two_by_two,
             a.summary().total_two_by_two + b.summary().total_two_by_two
+        );
+    }
+
+    /// gh#965: with InfNorm reuse on, a second factorization of the same
+    /// pattern reuses the first's scaling, the summary counts it, and the
+    /// solve and inertia are unchanged. With reuse off nothing is counted.
+    #[test]
+    fn infnorm_reuse_is_counted_and_solves() {
+        let run = |reuse: Option<InfNormReuse>| {
+            let mut s = FeralSolverInterface::with_config(FeralConfig {
+                scaling: ScalingStrategy::InfNorm,
+                infnorm_reuse: reuse,
+                ..FeralConfig::default()
+            });
+            let irn: [Index; 3] = [1, 2, 2];
+            let jcn: [Index; 3] = [1, 1, 2];
+            assert_eq!(
+                s.initialize_structure(2, 3, &irn, &jcn),
+                ESymSolverStatus::Success
+            );
+            // [[4,2],[2,-3]] then a small drift of it: same pattern, one
+            // negative eigenvalue each, x = (1, 1) both times.
+            for vals in [[4.0, 2.0, -3.0], [4.1, 2.0, -3.1]] {
+                s.values_array_mut().copy_from_slice(&vals);
+                let mut rhs = [vals[0] + vals[1], vals[1] + vals[2]];
+                assert_eq!(
+                    s.multi_solve(true, &irn, &jcn, 1, &mut rhs, true, 1),
+                    ESymSolverStatus::Success
+                );
+                assert_eq!(s.number_of_neg_evals(), 1);
+                assert!((rhs[0] - 1.0).abs() < 1e-12 && (rhs[1] - 1.0).abs() < 1e-12);
+            }
+            s.summary()
+        };
+        let off = run(None);
+        assert_eq!((off.n_factors, off.n_scaling_reuse), (2, 0));
+        let on = run(infnorm_reuse_policy(true, None, Some(f64::INFINITY)));
+        assert_eq!((on.n_factors, on.n_scaling_reuse), (2, 1));
+    }
+
+    #[test]
+    fn infnorm_reuse_policy_overrides_feral_defaults() {
+        assert_eq!(infnorm_reuse_policy(false, Some(3), Some(4.0)), None);
+        assert_eq!(
+            infnorm_reuse_policy(true, None, None),
+            Some(InfNormReuse::default())
+        );
+        assert_eq!(
+            infnorm_reuse_policy(true, Some(3), Some(4.0)),
+            Some(InfNormReuse {
+                max_age: 3,
+                max_row_ratio: 4.0
+            })
         );
     }
 
