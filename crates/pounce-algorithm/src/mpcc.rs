@@ -1581,6 +1581,26 @@ pub const MAX_ENUMERATED_BIACTIVE: usize = 10;
 /// certificate did not call S. The point must be feasible and every pair
 /// complementary.
 pub fn check_b_stationarity(inp: &CertificateInput<'_>) -> BCheck {
+    check_b_stationarity_until(inp, None)
+}
+
+/// The reason [`check_b_stationarity_until`] gives when its deadline ends
+/// the check.
+pub const B_CHECK_OUT_OF_TIME: &str = "the run's time limit was spent";
+
+/// [`check_b_stationarity`], bounded by `deadline` (gh#1279): no branch LP
+/// starts once it is spent, each is given what is left of it, and a check it
+/// ends is [`BVerdict::NotChecked`] with [`B_CHECK_OUT_OF_TIME`]. Up to
+/// `2^`[`MAX_ENUMERATED_BIACTIVE`] LPs over the whole model, so on a large
+/// one this is not a negligible stretch, and it runs outside any solve's
+/// time check.
+pub fn check_b_stationarity_until(
+    inp: &CertificateInput<'_>,
+    deadline: Option<&pounce_common::timing::Deadline>,
+) -> BCheck {
+    let spent = || deadline.is_some_and(|d| d.exceeded().is_some());
+    let failed =
+        |what: &'static str| -> &'static str { if spent() { B_CHECK_OUT_OF_TIME } else { what } };
     let corner = inp.solver_tol.max(0.0).sqrt();
     let act = pair_activity(inp, corner);
     let np = inp.pairs.len();
@@ -1615,6 +1635,10 @@ pub fn check_b_stationarity(inp: &CertificateInput<'_>) -> BCheck {
         out.enumerated = true;
         let mut best: Option<(Number, Vec<HeldSide>)> = None;
         for mask in 0..(1usize << biactive.len()) {
+            if spent() {
+                out.verdict = BVerdict::NotChecked(B_CHECK_OUT_OF_TIME);
+                return out;
+            }
             let held = held_of(&|k| {
                 let bit = biactive.iter().position(|&b| b == k).unwrap();
                 Some(if mask >> bit & 1 == 0 {
@@ -1623,8 +1647,8 @@ pub fn check_b_stationarity(inp: &CertificateInput<'_>) -> BCheck {
                     HeldSide::H
                 })
             });
-            let Some((v, _)) = branch_lp(inp, &act, &held) else {
-                out.verdict = BVerdict::NotChecked("a branch LP did not solve");
+            let Some((v, _)) = branch_lp(inp, &act, &held, deadline) else {
+                out.verdict = BVerdict::NotChecked(failed("a branch LP did not solve"));
                 return out;
             };
             out.branches_solved += 1;
@@ -1641,8 +1665,8 @@ pub fn check_b_stationarity(inp: &CertificateInput<'_>) -> BCheck {
 
     // Too many to enumerate: the relaxed cone's direction names a branch.
     let relaxed = held_of(&|_| None);
-    let Some((_, d)) = branch_lp(inp, &act, &relaxed) else {
-        out.verdict = BVerdict::NotChecked("the relaxed LP did not solve");
+    let Some((_, d)) = branch_lp(inp, &act, &relaxed, deadline) else {
+        out.verdict = BVerdict::NotChecked(failed("the relaxed LP did not solve"));
         return out;
     };
     out.branches_solved += 1;
@@ -1664,8 +1688,8 @@ pub fn check_b_stationarity(inp: &CertificateInput<'_>) -> BCheck {
             HeldSide::H
         })
     });
-    let Some((v, _)) = branch_lp(inp, &act, &held) else {
-        out.verdict = BVerdict::NotChecked("a branch LP did not solve");
+    let Some((v, _)) = branch_lp(inp, &act, &held, deadline) else {
+        out.verdict = BVerdict::NotChecked(failed("a branch LP did not solve"));
         return out;
     };
     out.branches_solved += 1;
@@ -1689,6 +1713,7 @@ fn branch_lp(
     inp: &CertificateInput<'_>,
     act: &PairActivity,
     held: &[Option<HeldSide>],
+    deadline: Option<&pounce_common::timing::Deadline>,
 ) -> Option<(Number, Vec<Number>)> {
     use pounce_convex::{QpOptions, QpProblem, QpStatus, Triplet, solve_qp_ipm};
     let n = inp.x.len();
@@ -1798,7 +1823,13 @@ fn branch_lp(
         lb,
         ub,
     };
-    let opts = QpOptions::default();
+    let mut opts = QpOptions::default();
+    if let Some(d) = deadline {
+        let left = d.remaining_wall().min(d.remaining_cpu());
+        if left.is_finite() {
+            opts.time_limit = Some(std::time::Duration::from_secs_f64(left.max(0.0)));
+        }
+    }
     let sol = solve_qp_ipm(&prob, &opts, || {
         Box::new(pounce_feral::FeralSolverInterface::new())
             as Box<dyn pounce_linsol::SparseSymLinearSolverInterface>
@@ -2475,6 +2506,32 @@ mod tests {
         assert_eq!(
             (b.n_biactive, b.branches_solved, b.enumerated),
             (1, 2, true)
+        );
+    }
+
+    /// The B-check is bounded by the run's deadline (gh#1279): one already
+    /// spent starts no branch LP and says why, and one with time left changes
+    /// nothing. Same corner as the next test, which descends.
+    #[test]
+    fn a_spent_deadline_ends_the_b_check_before_any_branch() {
+        let m = Model {
+            x_l: vec![0.0, NI],
+            x_u: vec![PI, PI],
+            g_l: vec![0.0],
+            g_u: vec![PI],
+            pairs: vec![ComplementarityPair { row: 0, var: 0 }],
+            jac: vec![(0, 1, 1.0)],
+        };
+        let (x, gf, g) = ([0.0, 0.0], [-2.0, -2.0], [0.0]);
+        let inp = input(&m, &x, &gf, &g);
+        let spent = pounce_common::timing::Deadline::new(0.0, Number::INFINITY);
+        let b = check_b_stationarity_until(&inp, Some(&spent));
+        assert_eq!(b.verdict, BVerdict::NotChecked(B_CHECK_OUT_OF_TIME), "{b:?}");
+        assert_eq!(b.branches_solved, 0, "{b:?}");
+        let ample = pounce_common::timing::Deadline::new(1e6, 1e6);
+        assert_eq!(
+            check_b_stationarity_until(&inp, Some(&ample)).verdict,
+            check_b_stationarity(&inp).verdict
         );
     }
 

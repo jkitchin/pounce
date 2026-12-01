@@ -595,6 +595,11 @@ struct Stopping {
     /// `false` on the `stop_at`-th call only (a stop button), rather than
     /// on every call from there on.
     once: bool,
+    /// Sleep this many milliseconds in the given call, to spend a wall-time
+    /// limit at a chosen point of the run.
+    nap: Option<(usize, u64)>,
+    /// The call numbers that saw iteration 0: one per interior-point pass.
+    starts: Rc<RefCell<Vec<usize>>>,
 }
 
 impl TNLP for Stopping {
@@ -636,9 +641,17 @@ impl TNLP for Stopping {
     fn wants_intermediate_callback(&self) -> bool {
         true
     }
-    fn intermediate_callback(&mut self, _: IterStats, _: &IpoptData, _: &IpoptCq) -> bool {
+    fn intermediate_callback(&mut self, st: IterStats, _: &IpoptData, _: &IpoptCq) -> bool {
         *self.calls.borrow_mut() += 1;
         let k = *self.calls.borrow();
+        if st.iter == 0 {
+            self.starts.borrow_mut().push(k);
+        }
+        if let Some((at, ms)) = self.nap
+            && at == k
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         if self.once {
             k != self.stop_at
         } else {
@@ -659,6 +672,8 @@ fn the_callers_intermediate_callback_is_called_and_can_stop_the_solve() {
         calls: Rc::clone(&calls),
         stop_at: 3,
         once: false,
+        nap: None,
+        starts: Rc::default(),
     };
     let mut app = app();
     let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
@@ -686,6 +701,8 @@ fn a_stop_anywhere_in_the_ladder_ends_it() {
             calls: Rc::clone(&calls),
             stop_at,
             once,
+            nap: None,
+            starts: Rc::default(),
         };
         let mut app = app();
         let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
@@ -807,6 +824,8 @@ fn the_penalty_stage_calls_the_callers_callback_and_honours_a_stop() {
             calls: Rc::clone(&calls),
             stop_at,
             once: true,
+            nap: None,
+            starts: Rc::default(),
         };
         let mut app = app();
         let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
@@ -849,6 +868,142 @@ fn the_penalty_stage_calls_the_callers_callback_and_honours_a_stop() {
             assert_eq!(last.stage, MpccStage::Penalty, "{ctx}");
         }
     }
+}
+
+/// `max_wall_time` / `max_cpu_time` bound the whole run, not each lowered
+/// solve (gh#1279, the gh#1176 rule the second-opinion ladder follows). The
+/// driver never held the application's run clock, so every lowered solve
+/// restarted it and was given the caller's whole limit afresh. On
+/// `infeasible_pair` with each objective evaluation slowed to 5 ms, every
+/// stage runs; `max_wall_time = 0.15` must end the run near 0.15 s, reporting
+/// the solve the limit stopped, and start no solve after it.
+#[test]
+fn the_wall_time_limit_covers_the_whole_run() {
+    let pairs = || vec![ComplementarityPair { row: 1, var: 0 }];
+    let solve = |limit: Option<Number>| {
+        let mut model = infeasible_pair(Rc::new(RefCell::new(Vec::new())));
+        model.f = Box::new(|x| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            x[0] * x[0] + x[1] * x[1]
+        });
+        let mut app = app();
+        if let Some(t) = limit {
+            app.options_mut()
+                .set_numeric_value("max_wall_time", t, true, false)
+                .unwrap();
+        }
+        let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
+        let t0 = std::time::Instant::now();
+        let out = solve_mpcc(&mut app, tnlp, pairs(), &mut |_| {}).unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        let still_set = app
+            .options()
+            .get_numeric_value("max_wall_time", "")
+            .unwrap();
+        (out, secs, still_set)
+    };
+    // Unlimited, the run takes several times the limit, over several solves.
+    let (free, free_secs, _) = solve(None);
+    assert!(
+        free_secs > 0.6 && free.solves.len() > 3,
+        "{free_secs} s: {:?}",
+        free.solves
+    );
+    let (out, secs, still_set) = solve(Some(0.15));
+    assert!(
+        secs < 0.45,
+        "{secs} s under max_wall_time = 0.15: {:?}",
+        out.solves
+    );
+    assert_eq!(
+        out.status,
+        ApplicationReturnStatus::MaximumWallTimeExceeded,
+        "{:?}",
+        out.solves
+    );
+    assert_eq!(
+        out.solves.last().map(|s| s.status),
+        Some(ApplicationReturnStatus::MaximumWallTimeExceeded),
+        "a solve started after the limit was spent: {:?}",
+        out.solves
+    );
+    // The caller's option is the caller's again.
+    assert_eq!(still_set, (0.15, true));
+}
+
+/// The other arm of the time limit: a stage that runs out of time after an
+/// earlier one answered does not take the answer back (gh#1279). On
+/// `two_branch` the continuation answers and the exact stage runs to compare;
+/// a callback that sleeps past `max_wall_time` a few iterations into the
+/// exact stage spends the limit there. The continuation's answer is
+/// reported, certified S, and no solve starts after the one that ran out.
+#[test]
+fn an_answer_in_hand_survives_a_later_stage_running_out_of_time() {
+    let solve = |nap: Option<(usize, u64)>, limit: Option<Number>| {
+        let starts = Rc::new(RefCell::new(Vec::new()));
+        let model = Stopping {
+            inner: two_branch([0.9, 0.01]),
+            calls: Rc::new(RefCell::new(0)),
+            stop_at: usize::MAX,
+            once: false,
+            nap,
+            starts: Rc::clone(&starts),
+        };
+        let mut app = app();
+        if let Some(t) = limit {
+            app.options_mut()
+                .set_numeric_value("max_wall_time", t, true, false)
+                .unwrap();
+        }
+        let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
+        let out = solve_mpcc(
+            &mut app,
+            tnlp,
+            vec![ComplementarityPair { row: 0, var: 0 }],
+            &mut |_| {},
+        )
+        .unwrap();
+        let starts = starts.borrow().clone();
+        (out, starts)
+    };
+    let (free, starts) = solve(None, None);
+    assert_eq!(
+        free.accepted_by,
+        Some(MpccStage::Continuation),
+        "{:?}",
+        free.solves
+    );
+    // One pass per solve record on this model, so the first exact record's
+    // iteration 0 is that solve's first callback.
+    assert_eq!(
+        starts.len(),
+        free.solves.len(),
+        "{starts:?} {:?}",
+        free.solves
+    );
+    let first_exact = free
+        .solves
+        .iter()
+        .position(|s| s.stage == MpccStage::Exact)
+        .unwrap_or_else(|| panic!("no exact stage: {:?}", free.solves));
+    let (out, _) = solve(Some((starts[first_exact] + 2, 400)), Some(0.3));
+    let last = out.solves.last().unwrap();
+    assert_eq!(last.stage, MpccStage::Exact, "{:?}", out.solves);
+    assert_eq!(
+        last.status,
+        ApplicationReturnStatus::MaximumWallTimeExceeded,
+        "{:?}",
+        out.solves
+    );
+    assert_eq!(
+        out.accepted_by,
+        Some(MpccStage::Continuation),
+        "{:?}",
+        out.solves
+    );
+    assert_eq!(out.status, free.status, "{:?}", out.solves);
+    assert_eq!(out.x, free.x);
+    assert_eq!(out.certificate.unwrap().class, StationarityClass::S);
 }
 
 /// No stage can succeed: the driver reports the exact-product stage's

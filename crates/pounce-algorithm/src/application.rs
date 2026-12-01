@@ -4709,6 +4709,12 @@ impl IpoptApplication {
         self.run_clock_held.set(held);
     }
 
+    /// Whether the run clock is held ([`Self::hold_run_clock`]), so a driver
+    /// that holds it can put back the hold an outer driver set.
+    pub fn run_clock_held(&self) -> bool {
+        self.run_clock_held.get()
+    }
+
     /// What the caller's `max_wall_time` / `max_cpu_time` leave of the run
     /// that started at the last unheld `optimize_tnlp`, as `(wall, cpu)`
     /// seconds; `None` for a limit the caller did not set (gh#1176).
