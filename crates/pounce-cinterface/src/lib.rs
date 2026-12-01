@@ -5617,6 +5617,7 @@ mod tests {
                 n_biactive: 12,
                 branches_solved: 1,
                 enumerated: false,
+                enumeration_too_slow: false,
             });
             let s = complementarity_stats(&out);
             assert_eq!(s.b_verdict, code);

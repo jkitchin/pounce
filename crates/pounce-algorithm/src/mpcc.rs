@@ -1556,6 +1556,50 @@ pub struct BCheck {
     /// [`MAX_ENUMERATED_BIACTIVE`], which can find a descent but never
     /// certify B).
     pub enumerated: bool,
+    /// The branches were few enough to enumerate, but timing the first one
+    /// said the rest would exceed what is left of [`BCheckLimits::budget_secs`],
+    /// so the heuristic ran instead (gh#1279).
+    pub enumeration_too_slow: bool,
+}
+
+/// What bounds a [`check_b_stationarity_until`].
+#[derive(Clone, Copy, Debug)]
+pub struct BCheckLimits<'a> {
+    /// The run's time limit: no branch LP starts once it is spent, and each
+    /// is given what is left of it.
+    pub deadline: Option<&'a pounce_common::timing::Deadline>,
+    /// Wall seconds the whole check may take ([`b_check_budget`]): every
+    /// branch LP is given what is left of it, and an enumeration the first
+    /// LP's time says would overrun it hands the decision to the heuristic
+    /// branch.
+    pub budget_secs: Number,
+}
+
+impl BCheckLimits<'_> {
+    /// No deadline and no budget: [`check_b_stationarity`].
+    pub const NONE: BCheckLimits<'static> = BCheckLimits {
+        deadline: None,
+        budget_secs: Number::INFINITY,
+    };
+}
+
+/// The B-check may take as long as the run has taken so far, and never less
+/// than this (gh#1279), so it can at most double a run. Each branch LP is a
+/// convex solve over the whole model, with no intermediate callback: measured
+/// single-threaded on a planar network model, 2.8 s per LP at `n = 5000`,
+/// 6.7 s at `n = 20000` and 105 s at `n = 54728` (gh#1279's size), so the
+/// 1024 LPs ten biactive pairs enumerate would take about 30 hours there.
+/// The floor keeps every model whose check finishes in seconds -- the whole
+/// fixture corpus -- exactly as it was.
+pub const B_CHECK_BUDGET_FLOOR_SECS: Number = 10.0;
+
+/// The B-check's budget for a run that has spent `run_secs` so far.
+pub fn b_check_budget(run_secs: Number) -> Number {
+    if run_secs.is_finite() {
+        run_secs.max(B_CHECK_BUDGET_FLOOR_SECS)
+    } else {
+        B_CHECK_BUDGET_FLOOR_SECS
+    }
 }
 
 /// Up to this many biactive pairs every one of the `2^b` branches is
@@ -1581,26 +1625,66 @@ pub const MAX_ENUMERATED_BIACTIVE: usize = 10;
 /// certificate did not call S. The point must be feasible and every pair
 /// complementary.
 pub fn check_b_stationarity(inp: &CertificateInput<'_>) -> BCheck {
-    check_b_stationarity_until(inp, None)
+    check_b_stationarity_until(inp, BCheckLimits::NONE)
 }
 
-/// The reason [`check_b_stationarity_until`] gives when its deadline ends
-/// the check.
+/// Wall-clock seconds, wasm-safe (`std::time::Instant` panics there). Under
+/// test, plus the virtual seconds [`charge_branch_lp`] has charged, so the
+/// B-check's budget can be tested without slow LPs.
+fn mpcc_wallclock() -> Number {
+    #[cfg(test)]
+    let virtual_secs = tests::VIRTUAL_SECS.with(|v| v.get());
+    #[cfg(not(test))]
+    let virtual_secs = 0.0;
+    pounce_common::utils::wallclock_time() + virtual_secs
+}
+
+/// Under test, charge one branch LP its virtual cost; nothing otherwise.
+fn charge_branch_lp() {
+    #[cfg(test)]
+    tests::VIRTUAL_SECS.with(|v| v.set(v.get() + tests::VIRTUAL_LP_SECS.with(|c| c.get())));
+}
+
+/// The reason [`check_b_stationarity_until`] gives when the run's time limit
+/// ends the check.
 pub const B_CHECK_OUT_OF_TIME: &str = "the run's time limit was spent";
 
-/// [`check_b_stationarity`], bounded by `deadline` (gh#1279): no branch LP
-/// starts once it is spent, each is given what is left of it, and a check it
-/// ends is [`BVerdict::NotChecked`] with [`B_CHECK_OUT_OF_TIME`]. Up to
-/// `2^`[`MAX_ENUMERATED_BIACTIVE`] LPs over the whole model, so on a large
-/// one this is not a negligible stretch, and it runs outside any solve's
-/// time check.
-pub fn check_b_stationarity_until(
-    inp: &CertificateInput<'_>,
-    deadline: Option<&pounce_common::timing::Deadline>,
-) -> BCheck {
-    let spent = || deadline.is_some_and(|d| d.exceeded().is_some());
-    let failed =
-        |what: &'static str| -> &'static str { if spent() { B_CHECK_OUT_OF_TIME } else { what } };
+/// The reason [`check_b_stationarity_until`] gives when its own budget
+/// ([`BCheckLimits::budget_secs`]) ends the check.
+pub const B_CHECK_OVER_BUDGET: &str = "the check's time budget was spent";
+
+/// [`check_b_stationarity`], bounded by `limits` (gh#1279). Up to
+/// `2^`[`MAX_ENUMERATED_BIACTIVE`] LPs over the whole model run here, outside
+/// any solve's time check and any intermediate callback, so:
+///
+/// * no branch LP starts once the run's deadline or the check's budget is
+///   spent, each is given what is left of the nearer one, and a check either
+///   ends is [`BVerdict::NotChecked`] with [`B_CHECK_OUT_OF_TIME`] or
+///   [`B_CHECK_OVER_BUDGET`];
+/// * the first branch LP is timed, and when the rest of the enumeration would
+///   take longer than the budget has left, the heuristic branch (the path
+///   above [`MAX_ENUMERATED_BIACTIVE`]) decides instead: it can find a
+///   descent but never certify B ([`BCheck::enumeration_too_slow`]).
+pub fn check_b_stationarity_until(inp: &CertificateInput<'_>, limits: BCheckLimits<'_>) -> BCheck {
+    let check0 = mpcc_wallclock();
+    let budget_left = || limits.budget_secs - (mpcc_wallclock() - check0);
+    let run_spent = || limits.deadline.is_some_and(|d| d.exceeded().is_some());
+    let spent = || run_spent() || budget_left() <= 0.0;
+    let why_spent = || {
+        if run_spent() {
+            B_CHECK_OUT_OF_TIME
+        } else {
+            B_CHECK_OVER_BUDGET
+        }
+    };
+    let failed = |what: &'static str| -> &'static str { if spent() { why_spent() } else { what } };
+    // What the next branch LP may take: the nearer of the two limits.
+    let time_left = || {
+        let run = limits.deadline.map_or(Number::INFINITY, |d| {
+            d.remaining_wall().min(d.remaining_cpu())
+        });
+        run.min(budget_left())
+    };
     let corner = inp.solver_tol.max(0.0).sqrt();
     let act = pair_activity(inp, corner);
     let np = inp.pairs.len();
@@ -1610,6 +1694,7 @@ pub fn check_b_stationarity_until(
         n_biactive: biactive.len(),
         branches_solved: 0,
         enumerated: false,
+        enumeration_too_slow: false,
     };
     if (0..np).any(|k| !act.g_act[k] && !act.h_act[k]) {
         out.verdict = BVerdict::NotChecked("a pair is not complementary at the point");
@@ -1631,14 +1716,19 @@ pub fn check_b_stationarity_until(
         h.iter().map(|s| s.unwrap_or(HeldSide::G)).collect()
     };
 
+    // The best enumerated branch so far; `None` when enumeration was not
+    // tried or was given up for time.
+    let mut enumerated_best: Option<Option<(Number, Vec<HeldSide>)>> = None;
     if biactive.len() <= MAX_ENUMERATED_BIACTIVE {
-        out.enumerated = true;
+        let n_branches = 1usize << biactive.len();
         let mut best: Option<(Number, Vec<HeldSide>)> = None;
-        for mask in 0..(1usize << biactive.len()) {
+        let mut finished = true;
+        for mask in 0..n_branches {
             if spent() {
-                out.verdict = BVerdict::NotChecked(B_CHECK_OUT_OF_TIME);
+                out.verdict = BVerdict::NotChecked(why_spent());
                 return out;
             }
+            let t0 = mpcc_wallclock();
             let held = held_of(&|k| {
                 let bit = biactive.iter().position(|&b| b == k).unwrap();
                 Some(if mask >> bit & 1 == 0 {
@@ -1647,7 +1737,7 @@ pub fn check_b_stationarity_until(
                     HeldSide::H
                 })
             });
-            let Some((v, _)) = branch_lp(inp, &act, &held, deadline) else {
+            let Some((v, _)) = branch_lp(inp, &act, &held, time_left()) else {
                 out.verdict = BVerdict::NotChecked(failed("a branch LP did not solve"));
                 return out;
             };
@@ -1655,17 +1745,43 @@ pub fn check_b_stationarity_until(
             if best.as_ref().is_none_or(|(b, _)| v < *b) {
                 best = Some((v, full(&held)));
             }
+            // A descent already found is the answer to the question the
+            // budget guards; only a still-undecided enumeration is cut.
+            if mask == 0 && n_branches > 1 {
+                let per_lp = mpcc_wallclock() - t0;
+                let rest = per_lp * (n_branches - 1) as Number;
+                if rest > budget_left() {
+                    out.enumeration_too_slow = true;
+                    if let Some((v, held)) = best.take().filter(|(v, _)| *v < -band) {
+                        out.verdict = BVerdict::NotB { held, decrease: v };
+                        return out;
+                    }
+                    finished = false;
+                    break;
+                }
+            }
         }
+        if finished {
+            enumerated_best = Some(best);
+        }
+    }
+    if let Some(best) = enumerated_best {
+        out.enumerated = true;
         out.verdict = match best {
             Some((v, held)) if v < -band => BVerdict::NotB { held, decrease: v },
             _ => BVerdict::B,
         };
         return out;
     }
+    if spent() {
+        out.verdict = BVerdict::NotChecked(why_spent());
+        return out;
+    }
 
-    // Too many to enumerate: the relaxed cone's direction names a branch.
+    // Too many to enumerate (or too slow): the relaxed cone's direction
+    // names a branch.
     let relaxed = held_of(&|_| None);
-    let Some((_, d)) = branch_lp(inp, &act, &relaxed, deadline) else {
+    let Some((_, d)) = branch_lp(inp, &act, &relaxed, time_left()) else {
         out.verdict = BVerdict::NotChecked(failed("the relaxed LP did not solve"));
         return out;
     };
@@ -1688,7 +1804,11 @@ pub fn check_b_stationarity_until(
             HeldSide::H
         })
     });
-    let Some((v, _)) = branch_lp(inp, &act, &held, deadline) else {
+    if spent() {
+        out.verdict = BVerdict::NotChecked(why_spent());
+        return out;
+    }
+    let Some((v, _)) = branch_lp(inp, &act, &held, time_left()) else {
         out.verdict = BVerdict::NotChecked(failed("a branch LP did not solve"));
         return out;
     };
@@ -1698,6 +1818,11 @@ pub fn check_b_stationarity_until(
             held: full(&held),
             decrease: v,
         }
+    } else if out.enumeration_too_slow {
+        BVerdict::NotChecked(
+            "enumerating every branch would exceed the check's time budget; the heuristic \
+             branch does not descend",
+        )
     } else {
         BVerdict::NotChecked(
             "too many biactive pairs to enumerate; the heuristic branch does not descend",
@@ -1713,7 +1838,7 @@ fn branch_lp(
     inp: &CertificateInput<'_>,
     act: &PairActivity,
     held: &[Option<HeldSide>],
-    deadline: Option<&pounce_common::timing::Deadline>,
+    time_left: Number,
 ) -> Option<(Number, Vec<Number>)> {
     use pounce_convex::{QpOptions, QpProblem, QpStatus, Triplet, solve_qp_ipm};
     let n = inp.x.len();
@@ -1824,16 +1949,14 @@ fn branch_lp(
         ub,
     };
     let mut opts = QpOptions::default();
-    if let Some(d) = deadline {
-        let left = d.remaining_wall().min(d.remaining_cpu());
-        if left.is_finite() {
-            opts.time_limit = Some(std::time::Duration::from_secs_f64(left.max(0.0)));
-        }
+    if time_left.is_finite() {
+        opts.time_limit = Some(std::time::Duration::from_secs_f64(time_left.max(0.0)));
     }
     let sol = solve_qp_ipm(&prob, &opts, || {
         Box::new(pounce_feral::FeralSolverInterface::new())
             as Box<dyn pounce_linsol::SparseSymLinearSolverInterface>
     });
+    charge_branch_lp();
     matches!(sol.status, QpStatus::Optimal).then_some((sol.obj, sol.x))
 }
 
@@ -1973,6 +2096,21 @@ pub fn branch_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Virtual seconds added to the B-check's clock ([`mpcc_wallclock`]).
+        pub(super) static VIRTUAL_SECS: std::cell::Cell<Number> = const { std::cell::Cell::new(0.0) };
+        /// What [`charge_branch_lp`] charges per branch LP.
+        pub(super) static VIRTUAL_LP_SECS: std::cell::Cell<Number> = const { std::cell::Cell::new(0.0) };
+    }
+
+    /// Run `f` with every branch LP costing `lp_secs` virtual seconds.
+    fn with_lp_cost<R>(lp_secs: Number, f: impl FnOnce() -> R) -> R {
+        VIRTUAL_LP_SECS.with(|c| c.set(lp_secs));
+        let r = f();
+        VIRTUAL_LP_SECS.with(|c| c.set(0.0));
+        r
+    }
 
     /// Near-dependent columns, one of them pointing away from `b`: the
     /// least-squares solve on the passive set gives a non-positive
@@ -2525,14 +2663,75 @@ mod tests {
         let (x, gf, g) = ([0.0, 0.0], [-2.0, -2.0], [0.0]);
         let inp = input(&m, &x, &gf, &g);
         let spent = pounce_common::timing::Deadline::new(0.0, Number::INFINITY);
-        let b = check_b_stationarity_until(&inp, Some(&spent));
-        assert_eq!(b.verdict, BVerdict::NotChecked(B_CHECK_OUT_OF_TIME), "{b:?}");
+        let limits = |d| BCheckLimits {
+            deadline: Some(d),
+            budget_secs: Number::INFINITY,
+        };
+        let b = check_b_stationarity_until(&inp, limits(&spent));
+        assert_eq!(
+            b.verdict,
+            BVerdict::NotChecked(B_CHECK_OUT_OF_TIME),
+            "{b:?}"
+        );
         assert_eq!(b.branches_solved, 0, "{b:?}");
         let ample = pounce_common::timing::Deadline::new(1e6, 1e6);
         assert_eq!(
-            check_b_stationarity_until(&inp, Some(&ample)).verdict,
+            check_b_stationarity_until(&inp, limits(&ample)).verdict,
             check_b_stationarity(&inp).verdict
         );
+    }
+
+    /// The check is bounded by its budget (gh#1279), with each branch LP
+    /// charged 100 virtual seconds against 150. The first LP is timed: the
+    /// one more an enumeration of a single biactive pair needs would overrun
+    /// what is left, so the heuristic branch decides instead, and it can find
+    /// a descent but never certify B. A first branch that already descends is
+    /// the answer. A budget the enumeration fits in changes nothing.
+    #[test]
+    fn a_b_check_too_slow_for_its_budget_falls_back_to_the_heuristic() {
+        let tight = BCheckLimits {
+            deadline: None,
+            budget_secs: 150.0,
+        };
+        let m = Model {
+            x_l: vec![0.0, NI],
+            x_u: vec![PI, PI],
+            g_l: vec![0.0],
+            g_u: vec![PI],
+            pairs: vec![ComplementarityPair { row: 0, var: 0 }],
+            jac: vec![(0, 1, 1.0)],
+        };
+        // The descending corner (next test): either branch descends, so the
+        // first one decides it.
+        let (x, gf, g) = ([0.0, 0.0], [-2.0, -2.0], [0.0]);
+        let b = with_lp_cost(100.0, || {
+            check_b_stationarity_until(&input(&m, &x, &gf, &g), tight)
+        });
+        assert!(matches!(b.verdict, BVerdict::NotB { .. }), "{b:?}");
+        assert!(b.enumeration_too_slow && !b.enumerated, "{b:?}");
+        assert_eq!(b.branches_solved, 1, "{b:?}");
+        // A B-stationary corner (`∇f = (1, 1)`: neither branch descends).
+        // Enumerated it reads B; too slow, the heuristic's relaxed LP spends
+        // the rest of the budget and the check stops undecided.
+        let (x, gf, g) = ([0.0, 0.0], [1.0, 1.0], [0.0]);
+        let inp = input(&m, &x, &gf, &g);
+        assert_eq!(check_b_stationarity(&inp).verdict, BVerdict::B);
+        let b = with_lp_cost(100.0, || check_b_stationarity_until(&inp, tight));
+        assert!(b.enumeration_too_slow && !b.enumerated, "{b:?}");
+        assert_eq!(
+            b.verdict,
+            BVerdict::NotChecked(B_CHECK_OVER_BUDGET),
+            "{b:?}"
+        );
+        assert_eq!(b.branches_solved, 2, "{b:?}");
+        // Room for both branches: enumerated, B, as without a budget.
+        let ample = BCheckLimits {
+            deadline: None,
+            budget_secs: 250.0,
+        };
+        let b = with_lp_cost(100.0, || check_b_stationarity_until(&inp, ample));
+        assert_eq!(b.verdict, BVerdict::B, "{b:?}");
+        assert!(b.enumerated && !b.enumeration_too_slow, "{b:?}");
     }
 
     /// `min (x - 1)² + (y - 1)²`, `0 <= x ⟂ y >= 0` at the origin: biactive,

@@ -31,13 +31,14 @@ use std::rc::Rc;
 
 use pounce_algorithm::application::IpoptApplication;
 use pounce_algorithm::mpcc::{
-    BCheck, BVerdict, Certificate, CertificateInput, EXACT_STAGE_TAU, FINISH_BUDGET_FLOOR,
-    MpccStage, POLISH_TRIGGER, RUNG_RETRY_FLOOR, Reported, SAFE_DEFAULTS, SCHOLTES_SCHEDULE,
-    STAGES, StationarityClass, Strategy, TOUCHED_OPTIONS, accepts, answers, answers_agree,
-    branch_bounds, budgeted_max_iter, certify, check_b_stationarity_until, compared,
-    complementarity_gap, converged, exact_stage_budget, finish_budget, finish_drifted,
-    kept_if_nothing_better, natural_residual, polish_class, polish_objective_ok, polish_tightened,
-    relaxation_slack, skips_cold_solve, warm_rung_max_iter, warm_start_assignments,
+    BCheck, BCheckLimits, BVerdict, Certificate, CertificateInput, EXACT_STAGE_TAU,
+    FINISH_BUDGET_FLOOR, MpccStage, POLISH_TRIGGER, RUNG_RETRY_FLOOR, Reported, SAFE_DEFAULTS,
+    SCHOLTES_SCHEDULE, STAGES, StationarityClass, Strategy, TOUCHED_OPTIONS, accepts, answers,
+    answers_agree, b_check_budget, branch_bounds, budgeted_max_iter, certify,
+    check_b_stationarity_until, compared, complementarity_gap, converged, exact_stage_budget,
+    finish_budget, finish_drifted, kept_if_nothing_better, natural_residual, polish_class,
+    polish_objective_ok, polish_tightened, relaxation_slack, skips_cold_solve, warm_rung_max_iter,
+    warm_start_assignments,
 };
 use pounce_common::types::{Index, Number};
 use pounce_nlp::SolveStatistics;
@@ -1456,10 +1457,7 @@ fn solve_mpcc_on_run_clock(
                 } else {
                     match stage {
                         Some(s) => polish_class(was_answer, class, || {
-                            let deadline = b_check_deadline(app);
-                            let bc = inp
-                                .as_ref()
-                                .map(|i| check_b_stationarity_until(i, deadline.as_ref()));
+                            let bc = inp.as_ref().map(|i| bounded_b_check(app, i));
                             let b = bc
                                 .as_ref()
                                 .is_some_and(|bc| matches!(bc.verdict, BVerdict::B));
@@ -1532,7 +1530,7 @@ fn solve_mpcc_on_run_clock(
                 break;
             };
             let inp = mp.input(&pairs, solver_tol, tol);
-            let bc = check_b_stationarity_until(&inp, b_check_deadline(app).as_ref());
+            let bc = bounded_b_check(app, &inp);
             report(&describe_b_check(&bc));
             let BVerdict::NotB { held, .. } = &bc.verdict else {
                 b_check = Some(bc);
@@ -1703,6 +1701,21 @@ fn b_check_deadline(app: &IpoptApplication) -> Option<pounce_common::timing::Dea
     })
 }
 
+/// A B-check bounded by the run's time limit and by
+/// [`b_check_budget`] of the run's wall time so far, measured
+/// from the run clock `solve_mpcc` holds.
+fn bounded_b_check(app: &IpoptApplication, inp: &CertificateInput<'_>) -> BCheck {
+    let deadline = b_check_deadline(app);
+    let run_secs = pounce_common::utils::wallclock_time() - app.run_clock().0;
+    check_b_stationarity_until(
+        inp,
+        BCheckLimits {
+            deadline: deadline.as_ref(),
+            budget_secs: b_check_budget(run_secs),
+        },
+    )
+}
+
 fn iterations_of(solves: &[MpccSolveRecord], stage: MpccStage) -> usize {
     solves
         .iter()
@@ -1733,6 +1746,13 @@ fn describe_b_check(bc: &BCheck) -> String {
             if bc.n_biactive == 1 { "" } else { "s" },
             bc.branches_solved,
             if bc.branches_solved == 1 { "" } else { "s" }
+        )
+    } else if bc.enumeration_too_slow {
+        format!(
+            "{} biactive pair{}, too slow to enumerate (first branch LP timed); heuristic \
+             branch",
+            bc.n_biactive,
+            if bc.n_biactive == 1 { "" } else { "s" },
         )
     } else {
         format!(
