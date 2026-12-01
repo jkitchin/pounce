@@ -1645,6 +1645,10 @@ fn charge_branch_lp() {
     tests::VIRTUAL_SECS.with(|v| v.set(v.get() + tests::VIRTUAL_LP_SECS.with(|c| c.get())));
 }
 
+/// Branch LPs the heuristic above [`MAX_ENUMERATED_BIACTIVE`] solves: the
+/// relaxed LP and the branch its direction names.
+const HEURISTIC_LPS: usize = 2;
+
 /// The reason [`check_b_stationarity_until`] gives when the run's time limit
 /// ends the check.
 pub const B_CHECK_OUT_OF_TIME: &str = "the run's time limit was spent";
@@ -1658,17 +1662,33 @@ pub const B_CHECK_OVER_BUDGET: &str = "the check's time budget was spent";
 /// any solve's time check and any intermediate callback, so:
 ///
 /// * no branch LP starts once the run's deadline or the check's budget is
-///   spent, each is given what is left of the nearer one, and a check either
-///   ends is [`BVerdict::NotChecked`] with [`B_CHECK_OUT_OF_TIME`] or
-///   [`B_CHECK_OVER_BUDGET`];
+///   spent, each is given what is left of the nearer of the run's wall limit
+///   and the budget, and a check either ends is [`BVerdict::NotChecked`]
+///   with [`B_CHECK_OUT_OF_TIME`] or [`B_CHECK_OVER_BUDGET`]. The run's
+///   `max_cpu_time` is checked between LPs only: one LP can overrun it;
 /// * the first branch LP is timed, and when the rest of the enumeration would
-///   take longer than the budget has left, the heuristic branch (the path
-///   above [`MAX_ENUMERATED_BIACTIVE`]) decides instead: it can find a
-///   descent but never certify B ([`BCheck::enumeration_too_slow`]).
+///   take longer than the time left and the heuristic branch (the path above
+///   [`MAX_ENUMERATED_BIACTIVE`], two LPs) is cheaper, the heuristic decides
+///   instead: it can find a descent but never certify B
+///   ([`BCheck::enumeration_too_slow`]).
 pub fn check_b_stationarity_until(inp: &CertificateInput<'_>, limits: BCheckLimits<'_>) -> BCheck {
     let check0 = mpcc_wallclock();
+    // Seconds charged since the check began on top of the deadline's own
+    // clock: under test, the virtual cost of the LPs solved so far
+    // ([`charge_branch_lp`]); otherwise 0.
+    let virtual0 = mpcc_wallclock() - pounce_common::utils::wallclock_time();
+    let charged = || mpcc_wallclock() - pounce_common::utils::wallclock_time() - virtual0;
     let budget_left = || limits.budget_secs - (mpcc_wallclock() - check0);
-    let run_spent = || limits.deadline.is_some_and(|d| d.exceeded().is_some());
+    let run_wall_left = || {
+        limits
+            .deadline
+            .map_or(Number::INFINITY, |d| d.remaining_wall() - charged())
+    };
+    let run_spent = || {
+        limits
+            .deadline
+            .is_some_and(|d| d.exceeded().is_some() || run_wall_left() <= 0.0)
+    };
     let spent = || run_spent() || budget_left() <= 0.0;
     let why_spent = || {
         if run_spent() {
@@ -1678,13 +1698,12 @@ pub fn check_b_stationarity_until(inp: &CertificateInput<'_>, limits: BCheckLimi
         }
     };
     let failed = |what: &'static str| -> &'static str { if spent() { why_spent() } else { what } };
-    // What the next branch LP may take: the nearer of the two limits.
-    let time_left = || {
-        let run = limits.deadline.map_or(Number::INFINITY, |d| {
-            d.remaining_wall().min(d.remaining_cpu())
-        });
-        run.min(budget_left())
-    };
+    // What the next branch LP may take, in wall seconds: the nearer of the
+    // run's wall limit and the check's budget. The run's CPU limit is not
+    // converted (review of #1280): under a multithreaded factorization CPU
+    // time outruns wall time by an unknown factor, so `max_cpu_time` is
+    // checked between LPs only, and one LP can overrun it.
+    let time_left = || run_wall_left().min(budget_left());
     let corner = inp.solver_tol.max(0.0).sqrt();
     let act = pair_activity(inp, corner);
     let np = inp.pairs.len();
@@ -1745,12 +1764,16 @@ pub fn check_b_stationarity_until(inp: &CertificateInput<'_>, limits: BCheckLimi
             if best.as_ref().is_none_or(|(b, _)| v < *b) {
                 best = Some((v, full(&held)));
             }
-            // A descent already found is the answer to the question the
-            // budget guards; only a still-undecided enumeration is cut.
-            if mask == 0 && n_branches > 1 {
+            // After the first LP, switch to the heuristic when finishing the
+            // enumeration would overrun the time left (the budget's or the
+            // run's, whichever is nearer), and only where the heuristic is
+            // the cheaper way: it solves two LPs, so with one biactive pair
+            // (one LP to go) enumerating is never worse (review of #1280).
+            // A descent the first branch already found is kept as the answer.
+            if mask == 0 && n_branches - 1 > HEURISTIC_LPS {
                 let per_lp = mpcc_wallclock() - t0;
                 let rest = per_lp * (n_branches - 1) as Number;
-                if rest > budget_left() {
+                if rest > time_left() {
                     out.enumeration_too_slow = true;
                     if let Some((v, held)) = best.take().filter(|(v, _)| *v < -band) {
                         out.verdict = BVerdict::NotB { held, decrease: v };
@@ -1820,8 +1843,8 @@ pub fn check_b_stationarity_until(inp: &CertificateInput<'_>, limits: BCheckLimi
         }
     } else if out.enumeration_too_slow {
         BVerdict::NotChecked(
-            "enumerating every branch would exceed the check's time budget; the heuristic \
-             branch does not descend",
+            "enumerating every branch would exceed the time left; the heuristic branch does \
+             not descend",
         )
     } else {
         BVerdict::NotChecked(
@@ -2681,39 +2704,50 @@ mod tests {
         );
     }
 
+    /// Two independent copies of the corner below: `0 <= x0 ⟂ x1 >= 0` and
+    /// `0 <= x2 ⟂ x3 >= 0`, both biactive at the origin, so four branches.
+    fn two_corners() -> Model {
+        Model {
+            x_l: vec![0.0, NI, 0.0, NI],
+            x_u: vec![PI; 4],
+            g_l: vec![0.0, 0.0],
+            g_u: vec![PI, PI],
+            pairs: vec![
+                ComplementarityPair { row: 0, var: 0 },
+                ComplementarityPair { row: 1, var: 2 },
+            ],
+            jac: vec![(0, 1, 1.0), (1, 3, 1.0)],
+        }
+    }
+
     /// The check is bounded by its budget (gh#1279), with each branch LP
     /// charged 100 virtual seconds against 150. The first LP is timed: the
-    /// one more an enumeration of a single biactive pair needs would overrun
-    /// what is left, so the heuristic branch decides instead, and it can find
-    /// a descent but never certify B. A first branch that already descends is
-    /// the answer. A budget the enumeration fits in changes nothing.
+    /// three more an enumeration of two biactive pairs needs would overrun
+    /// what is left, and the heuristic's two LPs are fewer, so the heuristic
+    /// decides instead; it can find a descent but never certify B. A first
+    /// branch that already descends is the answer. A budget the enumeration
+    /// fits in changes nothing.
     #[test]
     fn a_b_check_too_slow_for_its_budget_falls_back_to_the_heuristic() {
         let tight = BCheckLimits {
             deadline: None,
             budget_secs: 150.0,
         };
-        let m = Model {
-            x_l: vec![0.0, NI],
-            x_u: vec![PI, PI],
-            g_l: vec![0.0],
-            g_u: vec![PI],
-            pairs: vec![ComplementarityPair { row: 0, var: 0 }],
-            jac: vec![(0, 1, 1.0)],
-        };
-        // The descending corner (next test): either branch descends, so the
-        // first one decides it.
-        let (x, gf, g) = ([0.0, 0.0], [-2.0, -2.0], [0.0]);
+        let m = two_corners();
+        let x = [0.0; 4];
+        let g = [0.0, 0.0];
+        // Every branch descends, so the first one decides it.
+        let gf = [-2.0; 4];
         let b = with_lp_cost(100.0, || {
             check_b_stationarity_until(&input(&m, &x, &gf, &g), tight)
         });
         assert!(matches!(b.verdict, BVerdict::NotB { .. }), "{b:?}");
         assert!(b.enumeration_too_slow && !b.enumerated, "{b:?}");
         assert_eq!(b.branches_solved, 1, "{b:?}");
-        // A B-stationary corner (`∇f = (1, 1)`: neither branch descends).
-        // Enumerated it reads B; too slow, the heuristic's relaxed LP spends
-        // the rest of the budget and the check stops undecided.
-        let (x, gf, g) = ([0.0, 0.0], [1.0, 1.0], [0.0]);
+        // B-stationary (`∇f = 1`: no branch descends). Enumerated it reads B;
+        // too slow, the heuristic's relaxed LP spends the rest of the budget
+        // and the check stops undecided.
+        let gf = [1.0; 4];
         let inp = input(&m, &x, &gf, &g);
         assert_eq!(check_b_stationarity(&inp).verdict, BVerdict::B);
         let b = with_lp_cost(100.0, || check_b_stationarity_until(&inp, tight));
@@ -2724,14 +2758,67 @@ mod tests {
             "{b:?}"
         );
         assert_eq!(b.branches_solved, 2, "{b:?}");
-        // Room for both branches: enumerated, B, as without a budget.
+        // Room for all four branches: enumerated, B, as without a budget.
         let ample = BCheckLimits {
             deadline: None,
-            budget_secs: 250.0,
+            budget_secs: 450.0,
         };
         let b = with_lp_cost(100.0, || check_b_stationarity_until(&inp, ample));
         assert_eq!(b.verdict, BVerdict::B, "{b:?}");
         assert!(b.enumerated && !b.enumeration_too_slow, "{b:?}");
+    }
+
+    /// One biactive pair is never handed to the heuristic (review of #1280):
+    /// one more LP finishes the enumeration, and the heuristic solves two.
+    /// Same 100-against-150 budget as above, which cut two pairs short; here
+    /// the second branch starts with 50 s left, and the check reads B.
+    #[test]
+    fn one_biactive_pair_is_always_enumerated() {
+        let m = Model {
+            x_l: vec![0.0, NI],
+            x_u: vec![PI, PI],
+            g_l: vec![0.0],
+            g_u: vec![PI],
+            pairs: vec![ComplementarityPair { row: 0, var: 0 }],
+            jac: vec![(0, 1, 1.0)],
+        };
+        let (x, gf, g) = ([0.0, 0.0], [1.0, 1.0], [0.0]);
+        let tight = BCheckLimits {
+            deadline: None,
+            budget_secs: 150.0,
+        };
+        let b = with_lp_cost(100.0, || {
+            check_b_stationarity_until(&input(&m, &x, &gf, &g), tight)
+        });
+        assert_eq!(b.verdict, BVerdict::B, "{b:?}");
+        assert!(b.enumerated && !b.enumeration_too_slow, "{b:?}");
+        assert_eq!(b.branches_solved, 2, "{b:?}");
+    }
+
+    /// The switch reads the time left, the run's deadline included, not the
+    /// budget alone (review of #1280). A deadline 30 s out, a budget of
+    /// 1000 s, 10 s per LP and two biactive pairs: the three LPs left would
+    /// take 30 s against 20 s of run, so the heuristic's two (20 s) run
+    /// instead and the check finishes. Measured against the budget alone it
+    /// enumerated on, and the deadline cut the fourth branch: `NotChecked`.
+    #[test]
+    fn the_switch_to_the_heuristic_reads_the_runs_deadline() {
+        let m = two_corners();
+        let (x, g) = ([0.0; 4], [0.0, 0.0]);
+        let gf = [1.0; 4];
+        let inp = input(&m, &x, &gf, &g);
+        let deadline = pounce_common::timing::Deadline::new(30.0, Number::INFINITY);
+        let limits = BCheckLimits {
+            deadline: Some(&deadline),
+            budget_secs: 1000.0,
+        };
+        let b = with_lp_cost(10.0, || check_b_stationarity_until(&inp, limits));
+        assert!(b.enumeration_too_slow && !b.enumerated, "{b:?}");
+        assert_eq!(b.branches_solved, 3, "{b:?}");
+        assert!(
+            matches!(b.verdict, BVerdict::NotChecked(r) if r.starts_with("enumerating every")),
+            "{b:?}"
+        );
     }
 
     /// `min (x - 1)² + (y - 1)²`, `0 <= x ⟂ y >= 0` at the origin: biactive,

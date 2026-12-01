@@ -873,20 +873,30 @@ fn the_penalty_stage_calls_the_callers_callback_and_honours_a_stop() {
 /// `max_wall_time` / `max_cpu_time` bound the whole run, not each lowered
 /// solve (gh#1279, the gh#1176 rule the second-opinion ladder follows). The
 /// driver never held the application's run clock, so every lowered solve
-/// restarted it and was given the caller's whole limit afresh. On
-/// `infeasible_pair` with each objective evaluation slowed to 5 ms, every
-/// stage runs; `max_wall_time = 0.15` must end the run near 0.15 s, reporting
-/// the solve the limit stopped, and start no solve after it.
+/// restarted it and was given the caller's whole limit afresh.
+///
+/// On `infeasible_pair` with each objective evaluation slowed to 5 ms, every
+/// stage runs and no one solve takes 55% of the run, so a limit of 60% of the
+/// unlimited run's time is one no solve reaches on a fresh clock: without the
+/// hold the run finishes, unlimited. With it, the run ends at the limit with
+/// the time-limit status and starts no solve after the one that ran out.
+/// Timed against the unlimited run on the same machine, not in fixed seconds,
+/// so a slow or instrumented build (`make coverage`) moves both together
+/// (review of #1280). Both arms the driver runs: the interior point, and the
+/// active-set SQP (`algorithm = active-set-sqp`).
 #[test]
 fn the_wall_time_limit_covers_the_whole_run() {
     let pairs = || vec![ComplementarityPair { row: 1, var: 0 }];
-    let solve = |limit: Option<Number>| {
+    let solve = |algorithm: &str, limit: Option<Number>| {
         let mut model = infeasible_pair(Rc::new(RefCell::new(Vec::new())));
         model.f = Box::new(|x| {
             std::thread::sleep(std::time::Duration::from_millis(5));
             x[0] * x[0] + x[1] * x[1]
         });
         let mut app = app();
+        app.options_mut()
+            .read_from_str(&format!("algorithm {algorithm}\n"), true)
+            .unwrap();
         if let Some(t) = limit {
             app.options_mut()
                 .set_numeric_value("max_wall_time", t, true, false)
@@ -902,33 +912,35 @@ fn the_wall_time_limit_covers_the_whole_run() {
             .unwrap();
         (out, secs, still_set)
     };
-    // Unlimited, the run takes several times the limit, over several solves.
-    let (free, free_secs, _) = solve(None);
-    assert!(
-        free_secs > 0.6 && free.solves.len() > 3,
-        "{free_secs} s: {:?}",
-        free.solves
-    );
-    let (out, secs, still_set) = solve(Some(0.15));
-    assert!(
-        secs < 0.45,
-        "{secs} s under max_wall_time = 0.15: {:?}",
-        out.solves
-    );
-    assert_eq!(
-        out.status,
-        ApplicationReturnStatus::MaximumWallTimeExceeded,
-        "{:?}",
-        out.solves
-    );
-    assert_eq!(
-        out.solves.last().map(|s| s.status),
-        Some(ApplicationReturnStatus::MaximumWallTimeExceeded),
-        "a solve started after the limit was spent: {:?}",
-        out.solves
-    );
-    // The caller's option is the caller's again.
-    assert_eq!(still_set, (0.15, true));
+    for algorithm in ["interior-point", "active-set-sqp"] {
+        let (free, free_secs, _) = solve(algorithm, None);
+        let ctx = format!("{algorithm}: unlimited {free_secs:.3} s, {:?}", free.solves);
+        assert!(free.solves.len() > 3, "{ctx}");
+        let longest = free.solves.iter().map(|s| s.seconds).fold(0.0, Number::max);
+        assert!(
+            longest < 0.55 * free_secs,
+            "no solve may reach the limit alone; {ctx}"
+        );
+        let limit = 0.6 * free_secs;
+        let (out, secs, still_set) = solve(algorithm, Some(limit));
+        let ctx = format!(
+            "{ctx}\nlimited to {limit:.3} s: {secs:.3} s, {:?}",
+            out.solves
+        );
+        assert_eq!(
+            out.status,
+            ApplicationReturnStatus::MaximumWallTimeExceeded,
+            "{ctx}"
+        );
+        assert_eq!(
+            out.solves.last().map(|s| s.status),
+            Some(ApplicationReturnStatus::MaximumWallTimeExceeded),
+            "a solve started after the limit was spent; {ctx}"
+        );
+        assert!(secs < 0.9 * free_secs, "{ctx}");
+        // The caller's option is the caller's again.
+        assert_eq!(still_set, (limit, true), "{ctx}");
+    }
 }
 
 /// The other arm of the time limit: a stage that runs out of time after an

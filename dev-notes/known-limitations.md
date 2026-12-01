@@ -2022,13 +2022,17 @@ solve over the whole model, about 50 iterations:
 Before gh#1279 the check enumerated all `2^b` branches up to ten biactive
 pairs: about 30 hours at `n = 54 728`. It now has a budget, `max(10 s, the
 run's wall time so far)` (`b_check_budget`, `B_CHECK_BUDGET_FLOOR_SECS`).
-Every LP is given what is left of it, and when the first LP's time says the
-enumeration would overrun the budget, the heuristic branch decides instead,
-the path already taken above ten biactive pairs. Measured at `n = 54 728`, 10
+Every LP is given what is left of it (or of the run's wall limit, if
+nearer), and when the first LP's time says the enumeration would overrun
+that, the heuristic branch decides instead, the path already taken above ten
+biactive pairs; never for one biactive pair, where one more LP finishes the
+enumeration and the heuristic would solve two. Measured at `n = 54 728`, 10
 biactive: 11.1 s, `NotChecked("the check's time budget was spent")`. So the
 check can at most double a run's wall time, and that stretch is still
-callback-free. `max_wall_time` / `max_cpu_time` do bound it: they cover the
-whole `solve_mpcc` run, and every branch LP gets what is left of them.
+callback-free. `max_wall_time` bounds it: it covers the whole `solve_mpcc`
+run, and every branch LP gets what is left of it. `max_cpu_time` is checked
+only between LPs, since CPU time outruns wall time by an unknown factor under
+a multithreaded factorization, so one LP can overrun it.
 
 **What the budget costs.** A check cut short reads `NotChecked` where
 enumeration would have read `B`, or takes the heuristic's branch where

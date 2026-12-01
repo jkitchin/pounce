@@ -271,10 +271,6 @@ impl Captured {
     }
 }
 
-/// Solve `inner` with `pairs` declared complementary; see the module docs.
-/// `report` receives one line per stage transition (what the console shows
-/// at `print_level > 0`). Errors only if the pairs cannot be lowered — the
-/// reason is the [`MpccTnlp::new`] refusal.
 /// The coupled continuation's law, `τ = max(floor, COUPLED_TAU_PER_MU · μ)`,
 /// never cut by more than a factor [`COUPLED_MAX_CUT`] per `μ` update.
 /// CCOpt's proportional relaxation update uses the same ratio; the cap keeps a
@@ -330,12 +326,17 @@ const COUPLED_FINISH_STARTS: [FinishStart; 3] = [
 /// runs to its limit.
 const COUPLED_FINISH_BUDGET: usize = 100;
 
+/// Solve `inner` with `pairs` declared complementary; see the module docs.
+/// `report` receives one line per stage transition (what the console shows
+/// at `print_level > 0`). Errors only if the pairs cannot be lowered — the
+/// reason is the [`MpccTnlp::new`] refusal.
 ///
 /// The caller's `max_wall_time` / `max_cpu_time` bound the whole run, not
 /// each lowered solve (gh#1279, the rule gh#1176 set for the second-opinion
 /// ladder): the run clock starts here and is held until the driver returns,
-/// so every lowered solve spends what is left of it. A solve that runs out
-/// ends the ladder, as a stop from the intermediate callback does.
+/// so every lowered solve spends what is left of it, written as that solve's
+/// own limit too, for an arm that measures from its own start. A solve that
+/// runs out ends the ladder, as a stop from the intermediate callback does.
 pub fn solve_mpcc(
     app: &mut IpoptApplication,
     inner: Rc<RefCell<dyn TNLP>>,
@@ -568,9 +569,37 @@ fn solve_mpcc_on_run_clock(
         // describes the last attempt inside it, and a retry or second
         // opinion within the call resets it (ieee300_reserve_q98: 2.9 s of
         // 20 s by the statistics).
+        // What is left of the run, written as this solve's own limit as
+        // well (review of #1280): the interior point and the active-set SQP
+        // measure their deadline from the held run clock, but an arm that
+        // reads `max_wall_time` from its own start would otherwise get the
+        // caller's whole limit again. `RunBudget::charge_rung` does the same
+        // for the second-opinion ladder. The caller's entries and the run's
+        // origin are put back after the solve.
+        let charged = {
+            let (wall_left, cpu_left) = app.run_time_left();
+            (wall_left.is_some() || cpu_left.is_some()).then(|| {
+                let saved = (
+                    app.options().snapshot_entry("max_wall_time"),
+                    app.options().snapshot_entry("max_cpu_time"),
+                    app.run_clock(),
+                );
+                // Both options are bounded below by 0, exclusive: a spent
+                // limit is written as the smallest one, so the solve stops
+                // at its first check with the time-limit status.
+                let floor = |t: Number| t.max(1e-9);
+                app.charge_next_solve_to_run(wall_left.map(floor), cpu_left.map(floor));
+                saved
+            })
+        };
         let t0 = std::time::Instant::now();
         let status = app.optimize_tnlp(Rc::clone(&lowered));
         let seconds = t0.elapsed().as_secs_f64();
+        if let Some((wall, cpu, origin)) = charged {
+            app.options_mut().restore_entry("max_wall_time", wall);
+            app.options_mut().restore_entry("max_cpu_time", cpu);
+            app.set_run_clock(origin);
+        }
         let statistics = app.statistics();
         let w = wrapper.borrow();
         // Complementarity violation: `|G·H|` for one-sided pairs, the positive
@@ -1686,7 +1715,6 @@ fn solve_mpcc_on_run_clock(
     })
 }
 
-/// Iterations the solves of `stage` have spent so far.
 /// What the run has left for a B-stationarity check (gh#1279): up to
 /// `2^MAX_ENUMERATED_BIACTIVE` branch LPs over the whole model, outside any
 /// solve's own time check, so it spends the caller's `max_wall_time` /
@@ -1716,6 +1744,7 @@ fn bounded_b_check(app: &IpoptApplication, inp: &CertificateInput<'_>) -> BCheck
     )
 }
 
+/// Iterations the solves of `stage` have spent so far.
 fn iterations_of(solves: &[MpccSolveRecord], stage: MpccStage) -> usize {
     solves
         .iter()
