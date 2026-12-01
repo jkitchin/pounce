@@ -789,6 +789,68 @@ fn the_penalty_stage_runs_unlifted() {
     assert_eq!(penalty("yes"), penalty("no"));
 }
 
+/// The ℓ₁ penalty stage calls the caller's intermediate callback and honours
+/// a stop from it (gh#1279). `L1PenaltyBarrierTnlp` forwarded no callback
+/// hook, so once the ladder reached the penalty no callback fired at all: a
+/// caller's deadline went unseen for minutes on a 54k-variable model.
+/// [`a_stop_anywhere_in_the_ladder_ends_it`] could not see it, because its
+/// model is answered before the penalty runs; this one is infeasible, so
+/// every stage runs. Swept over every callback of the unstopped run, as
+/// there, with the last one asserted to land in the penalty.
+#[test]
+fn the_penalty_stage_calls_the_callers_callback_and_honours_a_stop() {
+    let pairs = || vec![ComplementarityPair { row: 1, var: 0 }];
+    let solve = |stop_at: usize| {
+        let calls = Rc::new(RefCell::new(0));
+        let model = Stopping {
+            inner: infeasible_pair(Rc::new(RefCell::new(Vec::new()))),
+            calls: Rc::clone(&calls),
+            stop_at,
+            once: true,
+        };
+        let mut app = app();
+        let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
+        let out = solve_mpcc(&mut app, tnlp, pairs(), &mut |_| {}).unwrap();
+        let n = *calls.borrow();
+        (out, n)
+    };
+    let (free, total) = solve(usize::MAX);
+    let penalty: Vec<_> = free
+        .solves
+        .iter()
+        .filter(|s| s.stage == MpccStage::Penalty)
+        .collect();
+    assert_eq!(penalty.len(), 1, "{:?}", free.solves);
+    assert!(penalty[0].iterations > 0, "{:?}", free.solves);
+    // Every iteration of every solve fires at least once (iteration 0
+    // included), the penalty's among them.
+    let iterations: usize = free.solves.iter().map(|s| s.iterations).sum();
+    assert!(
+        total > iterations,
+        "{total} callbacks for {iterations} iterations: {:?}",
+        free.solves
+    );
+    for stop_at in 1..=total {
+        let (out, n) = solve(stop_at);
+        let ctx = format!("stop at call {stop_at} of {total}: {:?}", out.solves);
+        assert_eq!(
+            out.status,
+            ApplicationReturnStatus::UserRequestedStop,
+            "{ctx}"
+        );
+        assert_eq!(n, stop_at, "callbacks after the stop; {ctx}");
+        let last = out.solves.last().unwrap();
+        assert_eq!(
+            last.status,
+            ApplicationReturnStatus::UserRequestedStop,
+            "{ctx}"
+        );
+        if stop_at == total {
+            assert_eq!(last.stage, MpccStage::Penalty, "{ctx}");
+        }
+    }
+}
+
 /// No stage can succeed: the driver reports the exact-product stage's
 /// verdict — what a plain solve of the lowered model says — forwards that
 /// one point to the model, and has run every stage.
@@ -1885,16 +1947,27 @@ fn a_failed_warm_rung_is_retried_from_its_primal_point_at_its_barrier() {
         &[("mu_strategy_fallback", "no")],
     );
     let mu0 = mu0.borrow();
-    // One iteration 0 per solve, the polish's included. A B-escape's branch
-    // pins every variable of this model and never reaches iteration 0; the
-    // escapes run last, so `mu0` stays indexed by solve position.
-    assert_eq!(
-        mu0.len(),
-        out.solves
+    // One iteration 0 per solve up to the ℓ₁ penalty, so `mu0` is indexed by
+    // solve position there. The penalty fires one per ρ pass, several within
+    // its one record, and the stages after it run last. (This read "one per
+    // solve" over the whole run while the penalty fired no callback at all,
+    // gh#1279: a B-escape's iteration 0 made the count come out even.)
+    let before_penalty = out
+        .solves
+        .iter()
+        .position(|s| s.stage == MpccStage::Penalty)
+        .unwrap_or(out.solves.len());
+    assert!(
+        out.solves[..before_penalty]
             .iter()
-            .filter(|s| s.stage != MpccStage::Branch)
-            .count(),
-        "one iteration 0 per solve: {:?}",
+            .all(|s| s.stage != MpccStage::Branch),
+        "{:?}",
+        out.solves
+    );
+    assert!(
+        mu0.len() > before_penalty,
+        "one iteration 0 per solve before the penalty, and the penalty's: {} for {:?}",
+        mu0.len(),
         out.solves
     );
     let cont: Vec<(usize, &_)> = out
