@@ -697,8 +697,9 @@ fn presolve_proof(
     }
     let probe = presolve_wrapper(app, Rc::clone(tnlp))?;
     probe.borrow_mut().get_nlp_info()?;
-    let proof = probe.borrow().presolve_infeasibility_proof();
-    proof
+    // `return` drops the `borrow()` guard at the end of this statement, before
+    // `probe` itself; as a block tail it would outlive it.
+    return probe.borrow().presolve_infeasibility_proof();
 }
 
 /// The console line for a ladder whose `second_opinion_budget_factor` bound

@@ -506,6 +506,7 @@ fn contradictory_parallel_rows_are_certified_with_and_without_presolve() {
 /// block a report could not tell a ladder skipped by a proof from one that
 /// never opened.
 #[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // a panic is the test failing
 fn the_json_report_names_the_proof_that_skipped_the_ladder() {
     let json = std::env::temp_dir().join("pounce_p1277_report.json");
     let sol = std::env::temp_dir().join("pounce_p1277_report.sol");
