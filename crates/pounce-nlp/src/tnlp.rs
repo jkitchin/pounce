@@ -419,7 +419,13 @@ pub trait TNLP {
 /// why each is sound in floating point. Anything less than a proof must not be
 /// reported here; the numerical "converged to a locally infeasible point"
 /// verdict has its own path.
+///
+/// `#[non_exhaustive]` (since gh#1277 added a third kind): a match outside
+/// this crate needs a wildcard arm. To print a proof, use [`Self::summary`] or
+/// [`Self::explanation`] rather than matching, so a new kind reads correctly
+/// everywhere without touching every frontend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InfeasibilityProof {
     /// Linear bound propagation drove some variable's bounds past each other
     /// (`x_l[j] > x_u[j]`). Over a box, propagating a linear row is exact, and
@@ -435,6 +441,50 @@ pub enum InfeasibilityProof {
         /// Index of the constraint whose range was proved empty.
         witness: usize,
     },
+    /// Two linear constraints, `first` and `second`, are parallel (one is a
+    /// multiple of the other, up to a residual bounded over the box) and
+    /// their ranges, brought to one scale, do not intersect (gh#1277). Bound
+    /// propagation cannot see this, because each row alone is satisfiable.
+    /// The gap must exceed what the solver accepts by violating each row up
+    /// to `max(constr_viol_tol, acceptable_constr_viol_tol)`, so a model
+    /// POUNCE could call solved on any exit is never reported here.
+    ParallelRows {
+        /// Index of the first constraint of the contradictory pair.
+        first: usize,
+        /// Index of the second constraint of the contradictory pair.
+        second: usize,
+    },
+}
+
+impl InfeasibilityProof {
+    /// How the proof was found, as a noun phrase: the form the `.sol` message
+    /// carries after "detected by presolve: " (e.g. `bound propagation`,
+    /// `parallel linear constraints 0 and 1`).
+    pub fn summary(&self) -> String {
+        match *self {
+            Self::BoundPropagation => "bound propagation".to_string(),
+            Self::IntervalArithmetic { witness } => {
+                format!("interval arithmetic, constraint {witness}")
+            }
+            Self::ParallelRows { first, second } => {
+                format!("parallel linear constraints {first} and {second}")
+            }
+        }
+    }
+
+    /// What the proof established, as a clause: the form the `EXIT:` line and
+    /// the second-opinion ladder's narration carry.
+    pub fn explanation(&self) -> String {
+        match *self {
+            Self::BoundPropagation => "bound propagation crossed a variable's bounds".to_string(),
+            Self::IntervalArithmetic { witness } => {
+                format!("interval arithmetic emptied constraint {witness}'s range")
+            }
+            Self::ParallelRows { first, second } => {
+                format!("linear constraints {first} and {second} are parallel and contradict")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

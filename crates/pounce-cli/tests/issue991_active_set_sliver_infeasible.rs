@@ -57,6 +57,12 @@ fn qp_active_set_reports_the_sliver_infeasible_at_any_budget() {
 }
 
 /// The oracles: the other two arms already agree on this file.
+///
+/// The two rows are parallel (`x₀ + 2x₁` in `(-∞, 2]` and `[2 + 1e-5, ∞)`),
+/// but gh#1277's pairwise proof does not fire: a gap of `1e-5` is within what
+/// the solver's acceptable exit accepts by violating each row up to
+/// `acceptable_constr_viol_tol` (`2e-2` across the pair), so it is not
+/// certified and the NLP arm keeps the numerical `200`.
 #[test]
 fn the_ipm_and_nlp_arms_agree() {
     for sel in ["qp-ipm", "nlp"] {

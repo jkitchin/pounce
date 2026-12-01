@@ -394,6 +394,12 @@ pub struct SecondOpinionInfo {
     /// `second_opinion_budget_factor`; omitted when unbounded (gh#1274).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub budget_wallclock_secs: Option<f64>,
+    /// How presolve proved the model infeasible, when that proof is why no
+    /// rung ran (gh#1277): the phrase the `.sol` message carries after
+    /// "detected by presolve: ", e.g. `parallel linear constraints 0 and 1`.
+    /// `tried` is then empty. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proved_infeasible: Option<String>,
 }
 
 /// Serializable mirror of [`pounce_linsol::summary::LinearSolverSummary`].

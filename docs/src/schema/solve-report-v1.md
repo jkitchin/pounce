@@ -387,8 +387,9 @@ Omitted from JSON when no backend reported.
 
 What the second-opinion ladder did (gh#850). Present only when a failing
 verdict opened the ladder and at least one rung ran or was skipped for time or
-budget (gh#1274); omitted from every ordinary solve, and from a run with
-`second_opinion=off`. On a promotion,
+budget (gh#1274), or when presolve proved the model infeasible and the ladder
+ran no rung for that reason (gh#1277, `proved_infeasible`); omitted from every
+ordinary solve, and from a run with `second_opinion=off`. On a promotion,
 `solution.status` and `statistics.iteration_count` are the promoted rung's, so
 this block is the only record that the base solve failed and of what the run
 cost. Written by the CLI's `--json-output`, by Python's
@@ -412,6 +413,7 @@ pairs, whose driver replaces the ladder.
 | `skipped_for_budget` | array of string \| omitted | Rungs not run because the `second_opinion_budget_factor` bound was already spent (gh#1274). Omitted when none were. When every rung was skipped this way (or for time), the `second_opinion` block is still written, with `tried` empty. |
 | `budget_iterations` | integer \| omitted | The ladder's iteration bound under `second_opinion_budget_factor`. Omitted when the ladder is unbounded. |
 | `budget_wallclock_secs` | number \| omitted | The ladder's wall-clock bound in seconds under `second_opinion_budget_factor`. Omitted when the ladder is unbounded. |
+| `proved_infeasible` | string \| omitted | How presolve proved the model infeasible, when that is why no rung ran (gh#1277): the phrase `solution`'s `.sol` message carries after "detected by presolve: ", e.g. `parallel linear constraints 0 and 1`. `tried` is then empty and `probe_wallclock_secs` is the time the proof took. Omitted otherwise. |
 
 ### `complementarity` (object, optional)
 

@@ -193,17 +193,34 @@ fn presolve_proves_the_contradiction_and_says_so() {
     );
 }
 
-/// With presolve off the numerical path is unchanged — still infeasible, but
-/// the honest weaker verdict and the original 200. Guards against the
-/// certified path quietly becoming the only one.
+/// With presolve off the solve runs, and the second-opinion ladder asks
+/// presolve for a proof before its first rung (gh#1277). On this model
+/// presolve has one, so the run reports it exactly as `presolve=yes` does:
+/// `201`, naming bound propagation. Before gh#1277 this test asserted `200`
+/// here, and the ladder spent four re-solves (27 more iterations) confirming
+/// a verdict that was already proved.
 #[test]
-fn without_presolve_the_numerical_verdict_is_unchanged() {
+fn without_presolve_the_ladder_finds_the_same_proof() {
     let text = solve("off", &["presolve=no"]);
-    let srn = solve_result_num(&text);
+    assert_eq!(solve_result_num(&text), 201, "{text}");
+    assert!(
+        text.contains("detected by presolve: bound propagation"),
+        "{text}"
+    );
+}
 
+/// The uncertified path stays live: a model presolve cannot prove infeasible
+/// keeps the IPM's local verdict and the original `200`.
+/// `circle_parabola_t1p5` is infeasible through a nonlinear row, which bound
+/// propagation does not read and FBBT (off by default) is not asked to.
+/// Guards against the certified path quietly becoming the only one.
+#[test]
+fn without_a_proof_the_numerical_verdict_is_unchanged() {
+    let text = solve_fixture("circle_parabola_t1p5.nl", "no_proof", &["presolve=no"]);
     assert_eq!(
-        srn, 200,
-        "without presolve the verdict is the numerical local one (200):\n{text}"
+        solve_result_num(&text),
+        200,
+        "without a proof the verdict is the numerical local one (200):\n{text}"
     );
     assert!(
         !text.contains("detected by presolve"),
@@ -457,4 +474,62 @@ fn user_declared_crossed_box_is_still_rejected() {
              verdict the presolve=no route gives:\n{text}"
         );
     }
+}
+
+/// **gh#1277.** Two parallel linear equalities that contradict each other,
+/// `x0 + x1 = 1` and `x0 + x1 = 2`, with a cubic term so the model routes to
+/// the NLP arm. Each row alone is satisfiable over the box, so bound
+/// propagation alone cannot see it; the pairwise check proves it.
+///
+/// Both ways to that proof report it identically: with `presolve=yes` the
+/// solve is skipped, and without it the second-opinion ladder finds the same
+/// proof before its first rung and runs none (on `06b014f` the ladder spent
+/// 5,035 iterations there, after a 249-iteration base solve, on the issue's
+/// own model).
+#[test]
+fn contradictory_parallel_rows_are_certified_with_and_without_presolve() {
+    for (tag, opts) in [
+        ("p1277_presolve", vec!["presolve=yes"]),
+        ("p1277_plain", vec!["presolve=no"]),
+    ] {
+        let text = solve_fixture("issue_1277_parallel_rows.nl", tag, &opts);
+        assert_eq!(solve_result_num(&text), 201, "{opts:?}:\n{text}");
+        assert!(
+            text.contains("detected by presolve: parallel linear constraints 0 and 1"),
+            "{opts:?}:\n{text}"
+        );
+    }
+}
+
+/// gh#1277: when the ladder runs no rung because presolve proved the model
+/// infeasible, the JSON report's `second_opinion` block says so. Without the
+/// block a report could not tell a ladder skipped by a proof from one that
+/// never opened.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // a panic is the test failing
+fn the_json_report_names_the_proof_that_skipped_the_ladder() {
+    let json = std::env::temp_dir().join("pounce_p1277_report.json");
+    let sol = std::env::temp_dir().join("pounce_p1277_report.sol");
+    let _ = std::fs::remove_file(&json);
+    let out = Command::new(pounce_exe())
+        .arg(fixture("issue_1277_parallel_rows.nl"))
+        .arg("-AMPL")
+        .arg("--sol-output")
+        .arg(&sol)
+        .arg("--json-output")
+        .arg(&json)
+        .arg("print_level=0")
+        .arg("presolve=no")
+        .output()
+        .expect("spawn pounce");
+    assert_eq!(out.status.code(), Some(0), "-AMPL must exit 0: {out:?}");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).expect("read json")).unwrap();
+    let so = &report["second_opinion"];
+    assert_eq!(
+        so["proved_infeasible"], "parallel linear constraints 0 and 1",
+        "{report:#}"
+    );
+    assert_eq!(so["tried"], serde_json::json!([]), "{report:#}");
+    assert_eq!(report["solution"]["solve_result_num"], 201, "{report:#}");
 }

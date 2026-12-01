@@ -31,6 +31,13 @@ pub struct PresolveOptions {
     /// solve to `Solve_Succeeded`. Tracking the live `tol` keeps the two in
     /// step when a user loosens it.
     pub certify_tol: Number,
+    /// The largest absolute violation per row any exit of the solver accepts
+    /// as feasible: `max(constr_viol_tol, acceptable_constr_viol_tol)`, the
+    /// second for `Solved_To_Acceptable_Level`. The parallel-row proof
+    /// (gh#1277) certifies a gap only when no point violating each of the two
+    /// rows by this much closes it, because two soft rows are what the solver
+    /// can split a gap across.
+    pub certify_viol_tol: Number,
     /// `presolve_bound_tightening` — Phase 1.
     pub bound_tightening: bool,
     /// `presolve_redundant_constraint_removal` — Phase 2.
@@ -135,6 +142,7 @@ impl PresolveOptions {
             fbbt_max_iter: 10,
             fbbt_max_constraints: 0,
             certify_tol: 1e-8,
+            certify_viol_tol: 1e-2,
         }
     }
 
@@ -148,6 +156,14 @@ impl PresolveOptions {
             .get_numeric_value("tol", "")
             .map(|v| v.0)
             .unwrap_or(1e-8);
+        let certify_viol_tol = {
+            let read = |name: &str, fallback: Number| {
+                opts.get_numeric_value(name, "")
+                    .map(|v| v.0)
+                    .unwrap_or(fallback)
+            };
+            read("constr_viol_tol", 1e-4).max(read("acceptable_constr_viol_tol", 1e-2))
+        };
         let bound_tightening = opts.get_bool_value("presolve_bound_tightening", "")?.0;
         let redundant_constraint_removal = opts
             .get_bool_value("presolve_redundant_constraint_removal", "")?
@@ -214,6 +230,7 @@ impl PresolveOptions {
             fbbt_max_iter,
             fbbt_max_constraints,
             certify_tol,
+            certify_viol_tol,
         })
     }
 }
@@ -244,7 +261,9 @@ pub fn register_options(reg: &RegisteredOptions) -> Result<(), SolverException> 
         true,
         "When presolve is enabled, iteratively propagates each linear \
          constraint into implied bounds on its variables (Andersen's \
-         LP presolve §2 adapted to NLP).",
+         LP presolve §2 adapted to NLP), and compares linear constraints \
+         with the same sparsity pattern to prove infeasible a parallel pair \
+         whose ranges do not intersect.",
     )?;
 
     reg.add_bool_option(

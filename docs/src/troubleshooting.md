@@ -452,7 +452,26 @@ re-solve converges, and the duals it reports are presolve's postsolved ones, for
 the model as you wrote it. Because it comes last, on a model like #1176 it runs
 only after the base solve and rungs 1–4 have spent their time — minutes, there.
 If you already suspect that kind of model, run with `presolve=yes` from the
-start. Turn the rung off with `infeasibility_presolve_retry=no`.
+start. Turn the rung off with `infeasibility_presolve_retry=no`; that also
+turns off the proof check described next, which is this rung's presolve, so
+the option keeps presolve off the run entirely.
+
+Before any rung runs, the ladder asks presolve whether it can *prove* the model
+infeasible ([pounce#1277](https://github.com/jkitchin/pounce/issues/1277)). It
+builds the same presolve layer the last rung would and initializes it, which
+runs no solve. If presolve finds a proof (bound propagation crossing a
+variable's bounds, or two parallel linear constraints whose ranges do not
+intersect), no rung runs: each promotes only a re-solve that converges, and a
+model with no feasible point has nothing to converge to. The proof settles the
+verdict too: whatever the base solve ended on (`Restoration_Failed` and
+`Maximum_Iterations_Exceeded` open the ladder as well), the run reports
+`Infeasible_Problem_Detected`, and `second_opinion.base_status` keeps what the
+base solve said. The log says so in one line naming the proof, and the CLI
+reports it as a `presolve=yes` run would (`solve_result_num` 201). The check
+runs only when the ladder has a rung to run, so `second_opinion=off` skips it,
+and it is bounded by what is left of `max_wall_time` / `max_cpu_time`. On #1277's `x0 + x1 = 1`, `x0 + x1 = 2` that saves
+the five rungs' 5,035 iterations. Run with `presolve=yes` to skip the base
+solve as well.
 
 After the rungs comes one more stage, and it is not a rung: it does not
 re-run the interior-point method under a different option, it replaces it. On a
@@ -664,6 +683,7 @@ so = info["second_opinion"]          # None if the ladder never ran
 if so:
     print(so["tried"])               # e.g. ['feral_scaling=mc64', 'mu_strategy=adaptive']
     print(so["promoted_by"])         # the rung that was adopted, or None
+    print(so["proved_infeasible"])   # presolve's proof, when it is why no rung ran
     print("\n".join(so["log"]))     # the narration the CLI prints to stderr
 ```
 
@@ -672,6 +692,11 @@ the solve did not fail in a way the ladder second-guesses, and nothing
 extra was spent. When it is not `None` and `promoted_by` is `None`, the
 original verdict survived every rung, which is a much stronger statement
 about your model than a single failed solve.
+When `proved_infeasible` is set (gh#1277), `tried` is empty: presolve
+proved the model has no feasible point, so no rung was run. It names the
+proof, e.g. `parallel linear constraints 0 and 1`. The same field appears in
+the JSON report's `second_opinion` block and on `pounce-rs`'s
+`Solution::second_opinion`.
 
 The narration is collected rather than printed for the library callers,
 so an embedded solve does not write to someone else's stderr; the C

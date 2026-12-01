@@ -109,6 +109,7 @@ pub mod linear_eq_plan;
 mod live_lift;
 pub mod matching;
 pub mod options;
+pub mod parallel_rows;
 pub mod reduction_frame;
 pub mod redundant;
 pub mod trivial_elim;
@@ -487,6 +488,97 @@ fn certificate_data_is_admissible(
         !v.is_nan() && (v.is_infinite() || v.abs() < crate::bound_tighten::INF_BOUND)
     };
     x_l.iter().all(sane) && x_u.iter().all(sane) && g_l.iter().all(sane) && g_u.iter().all(sane)
+}
+
+/// Each linear row's constant term `c_i` in `g_i(x) = a_i . x + c_i`, read off
+/// an evaluation of `g`. `None` for a row that is not linear, or whose
+/// constant could not be read.
+///
+/// Every consumer of `LinearRow` reads a row as `lo <= a_i . x <= hi`, so the
+/// constant has to come out of the bounds. Taking `c_i = 0` silently shifted
+/// every row that keeps one: `x + 1.7 == 2` over `x ∈ [0, 1]`, feasible at
+/// `x = 0.3`, was read as `x == 2` and certified infeasible by bound
+/// propagation. The `.nl` reader folds constants into the bounds, so the rows
+/// it marks linear are homogeneous; a residual at the level of the
+/// evaluation's own rounding is taken as zero so that their bounds stay
+/// bit-for-bit what they were.
+///
+/// The model's starting point is evaluated first, then the declared box's
+/// midpoint (with `0` for an absent side) for any row the first left
+/// unread: a model may fail to evaluate at its own start. A row with no
+/// finite reading at either point is left out of the linear passes, which
+/// makes presolve do less on it and nothing wrong. A linear row's value is
+/// finite wherever its coefficients are, so in practice that is a model
+/// whose `eval_g` fails at both points.
+///
+/// `g_at_probe` is `g(x_probe)` when the caller has it (`None` when that
+/// evaluation failed): presolve evaluates it once, for this and for Phase 0,
+/// so an expensive callback is not run twice at the same point.
+fn linear_row_constants(
+    inner: &Rc<RefCell<dyn TNLP>>,
+    by_row: &[Vec<(Index, Number)>],
+    linearity: &[Linearity],
+    x_probe: &[Number],
+    g_at_probe: Option<&[Number]>,
+    x_l: &[Number],
+    x_u: &[Number],
+) -> Vec<Option<Number>> {
+    let m = by_row.len();
+    let mid: Vec<Number> = x_l
+        .iter()
+        .zip(x_u)
+        .map(|(&l, &u)| {
+            let l = if lower_bound_present(l) && l.is_finite() {
+                Some(l)
+            } else {
+                None
+            };
+            let u = if upper_bound_present(u) && u.is_finite() {
+                Some(u)
+            } else {
+                None
+            };
+            match (l, u) {
+                (Some(l), Some(u)) => 0.5 * (l + u),
+                (Some(l), None) => l.max(0.0),
+                (None, Some(u)) => u.min(0.0),
+                (None, None) => 0.0,
+            }
+        })
+        .collect();
+    let mut out: Vec<Option<Number>> = vec![None; m];
+    let mut g = vec![0.0; m];
+    for (k, x) in [x_probe, mid.as_slice()].into_iter().enumerate() {
+        let pending = (0..m).any(|i| out[i].is_none() && matches!(linearity[i], Linearity::Linear));
+        if !pending || !x.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        if k == 0 {
+            // The start point's values come from the caller.
+            match g_at_probe {
+                Some(v) => g.copy_from_slice(v),
+                None => continue,
+            }
+        } else if !inner.borrow_mut().eval_g(x, true, &mut g) {
+            continue;
+        }
+        for i in 0..m {
+            if out[i].is_some() || !matches!(linearity[i], Linearity::Linear) {
+                continue;
+            }
+            let (lin, mag) = by_row[i].iter().fold((0.0, 0.0), |(s, m), &(j, a)| {
+                let t = a * x[j as usize];
+                (s + t, m + t.abs())
+            });
+            let c = g[i] - lin;
+            if !c.is_finite() || !lin.is_finite() {
+                continue;
+            }
+            let noise = 64.0 * Number::EPSILON * (mag + g[i].abs());
+            out[i] = Some(if c.abs() <= noise { 0.0 } else { c });
+        }
+    }
+    out
 }
 
 fn certify_margin(tol: Number) -> Number {
@@ -1539,13 +1631,48 @@ impl PresolveTnlp {
                 by_row[i].push((j, jac_values_inner[k]));
             }
         }
+        // Constant terms of the linear rows; see `linear_row_constants`.
+        // `g` at the start point, evaluated once for both consumers: the
+        // linear rows' constants and Phase 0's probe. `None` when neither needs
+        // it, or when the evaluation fails.
+        let any_linear = have_linearity && linearity.iter().any(|l| matches!(l, Linearity::Linear));
+        let g_at_probe: Option<Vec<Number>> = if m_in > 0 && (any_linear || self.opts.auxiliary) {
+            let mut g = vec![0.0; m_in];
+            self.inner
+                .borrow_mut()
+                .eval_g(&x_probe, true, &mut g)
+                .then_some(g)
+        } else {
+            None
+        };
+        let row_const: Vec<Option<Number>> = if any_linear {
+            linear_row_constants(
+                &self.inner,
+                &by_row,
+                &linearity,
+                &x_probe,
+                g_at_probe.as_deref(),
+                &x_l,
+                &x_u,
+            )
+        } else {
+            vec![None; m_in]
+        };
+        let shift = |b: Number, c: Number| {
+            if b.abs() >= crate::bound_tighten::INF_BOUND || c == 0.0 {
+                b
+            } else {
+                b - c
+            }
+        };
         let linear_row_map: Vec<Option<LinearRow>> = (0..m_in)
             .map(|i| {
+                let c = row_const[i]?;
                 if have_linearity && matches!(linearity[i], Linearity::Linear) {
                     Some(LinearRow {
                         entries: by_row[i].clone(),
-                        lo: g_l_inner[i],
-                        hi: g_u_inner[i],
+                        lo: shift(g_l_inner[i], c),
+                        hi: shift(g_u_inner[i], c),
                     })
                 } else {
                     None
@@ -1573,15 +1700,12 @@ impl PresolveTnlp {
         let mut row_kept_inner: Vec<bool> = vec![true; m_in];
         let mut reduction_stack = ReductionStack::default();
         let aux_diagnostics = if self.opts.auxiliary && m_in > 0 {
-            // Probe extra quantities Phase 0 needs.
-            let mut g_at_probe = vec![0.0; m_in];
-            let g_ok = self
-                .inner
-                .borrow_mut()
-                .eval_g(&x_probe, true, &mut g_at_probe);
-            if !g_ok {
+            // Probe extra quantities Phase 0 needs. `g` at the start point
+            // was evaluated once above; a failed evaluation still fails the
+            // initialization here, as it did when Phase 0 evaluated it itself.
+            let Some(g_at_probe) = g_at_probe.as_deref() else {
                 return None;
-            }
+            };
             let mut grad_f_probe = vec![0.0; n];
             let grad_ok = self
                 .inner
@@ -1604,7 +1728,7 @@ impl PresolveTnlp {
                 jac_values: &jac_values_inner,
                 g_l: &g_l_inner,
                 g_u: &g_u_inner,
-                g_at_probe: &g_at_probe,
+                g_at_probe,
                 linearity: &linearity_for_phase0,
                 one_based,
                 eq_tol: 1e-12,
@@ -1827,6 +1951,47 @@ impl PresolveTnlp {
                     .min(inner_x_u[j]);
                 x_l[j] = mid;
                 x_u[j] = mid;
+            }
+        }
+
+        // Phase 1a — contradictory parallel linear rows (gh#1277). Bound
+        // propagation is per row, so `x0 + x1 = 1` with `x0 + x1 = 2` passes
+        // it: each row alone is satisfiable over the box. This compares rows
+        // that share a sparsity pattern and certifies a pair that no point
+        // satisfies together. Read-only: it changes no row and no bound, so a
+        // model it does not prove infeasible presolves exactly as before.
+        //
+        // It reads the full linear rows and the *declared* box, never Phase
+        // 0's clamps or Phase 1's tightened bounds, so a verdict cannot be an
+        // artifact of an auxiliary elimination (the #53 hazard the rollbacks
+        // above guard against). Gated on `presolve_bound_tightening`: it is
+        // the two-row case of the same propagation.
+        if certified_infeasible.is_none() && self.opts.bound_tightening {
+            let candidates: Vec<(usize, &LinearRow)> = linear_row_map
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| r.as_ref().map(|r| (i, r)))
+                .collect();
+            if let Some(pair) = crate::parallel_rows::find_parallel_contradiction(
+                &candidates,
+                &inner_x_l,
+                &inner_x_u,
+                certify_margin(self.opts.certify_tol),
+                self.opts.certify_viol_tol,
+            ) {
+                certified_infeasible = Some(InfeasibilityProof::ParallelRows {
+                    first: pair.first,
+                    second: pair.second,
+                });
+                tracing::warn!(
+                    target: "pounce::presolve",
+                    first = pair.first,
+                    second = pair.second,
+                    "linear constraints {} and {} are parallel and no point \
+                     satisfies both; the feasible region is empty.",
+                    pair.first,
+                    pair.second,
+                );
             }
         }
 
@@ -5609,5 +5774,139 @@ mod tests {
             "gh#391: with no solve to contradict, the scale-free crossing is a \
              proof at every row scale"
         );
+    }
+
+    /// `x + offset` on `x ∈ [0, 1]`, linear, whose `eval_g` refuses the start
+    /// point (`fail_at_start`) or every point (`fail_always`).
+    struct FlakyAffine {
+        offset: Number,
+        rhs: Number,
+        fail_at_start: bool,
+        fail_always: bool,
+    }
+
+    impl TNLP for FlakyAffine {
+        fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+            Some(NlpInfo {
+                n: 1,
+                m: 1,
+                nnz_jac_g: 1,
+                nnz_h_lag: 0,
+                index_style: IndexStyle::C,
+            })
+        }
+        fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+            b.x_l[0] = 0.0;
+            b.x_u[0] = 1.0;
+            b.g_l[0] = self.rhs;
+            b.g_u[0] = self.rhs;
+            true
+        }
+        fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+            if sp.init_x {
+                sp.x[0] = 0.9;
+            }
+            true
+        }
+        fn eval_f(&mut self, _x: &[Number], _new_x: bool) -> Option<Number> {
+            Some(0.0)
+        }
+        fn eval_grad_f(&mut self, _x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+            g[0] = 0.0;
+            true
+        }
+        fn eval_g(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+            if self.fail_always || (self.fail_at_start && x[0] == 0.9) {
+                return false;
+            }
+            g[0] = x[0] + self.offset;
+            true
+        }
+        fn eval_jac_g(
+            &mut self,
+            _x: Option<&[Number]>,
+            _new_x: bool,
+            mode: SparsityRequest<'_>,
+        ) -> bool {
+            match mode {
+                SparsityRequest::Structure { irow, jcol } => {
+                    irow[0] = 0;
+                    jcol[0] = 0;
+                }
+                SparsityRequest::Values { values } => values[0] = 1.0,
+            }
+            true
+        }
+        fn get_constraints_linearity(&mut self, types: &mut [Linearity]) -> bool {
+            types.fill(Linearity::Linear);
+            true
+        }
+        fn finalize_solution(&mut self, _sol: Solution<'_>, _d: &IpoptData, _q: &IpoptCq) {}
+    }
+
+    /// A model that cannot be evaluated at its own start still has its rows'
+    /// constants read, from the box's midpoint: `x + 1.7 == 3` (needs
+    /// `x = 1.3`) is proved infeasible, and `x + 1.7 == 2` (`x = 0.3`) is
+    /// not. One that cannot be evaluated anywhere gets no linear pass, so
+    /// nothing at all is proved.
+    #[test]
+    fn row_constants_fall_back_to_the_box_midpoint() {
+        let opts = PresolveOptions {
+            enabled: true,
+            bound_tightening: true,
+            auxiliary: false,
+            ..PresolveOptions::defaults()
+        };
+        let run = |rhs: Number, fail_at_start: bool, fail_always: bool| {
+            let model = FlakyAffine {
+                offset: 1.7,
+                rhs,
+                fail_at_start,
+                fail_always,
+            };
+            let inner: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
+            let mut p = PresolveTnlp::new(inner, opts);
+            p.get_nlp_info().expect("init ok");
+            (p.certified_infeasible(), p.tighten_report().infeasible)
+        };
+        assert_eq!(run(2.0, true, false), (None, false));
+        assert_eq!(
+            run(3.0, true, false),
+            (Some(InfeasibilityProof::BoundPropagation), true)
+        );
+        assert_eq!(run(3.0, true, true), (None, false));
+    }
+
+    /// A linear row's constant term is part of the row. `x + 1.7 == 2` over
+    /// `x ∈ [0, 1]` is feasible at `x = 0.3`, and none of the witness gate's
+    /// sample points (the start `0.9`, `0.5`, `0`, `1`) is that point, so
+    /// only reading the constant keeps presolve from certifying it
+    /// infeasible. Found while fixing gh#1277, whose ladder probe runs
+    /// presolve on default-option solves. The other branch: the constant
+    /// still counts when the row is infeasible.
+    #[test]
+    fn affine_linear_rows_keep_their_constant() {
+        let opts = PresolveOptions {
+            enabled: true,
+            bound_tightening: true,
+            auxiliary: false,
+            ..PresolveOptions::defaults()
+        };
+        let run = |rhs: Number| {
+            let model = WitnessProbeRows {
+                coeff: vec![1.0],
+                offset: vec![1.7],
+                g_l: vec![rhs],
+                g_u: vec![rhs],
+                x0: 0.9,
+            };
+            let inner: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
+            let mut p = PresolveTnlp::new(inner, opts);
+            p.get_nlp_info().expect("init ok");
+            (p.certified_infeasible(), p.tighten_report().infeasible)
+        };
+        assert_eq!(run(2.0), (None, false), "x = 0.3 is feasible");
+        // x + 1.7 == 3 needs x = 1.3, outside [0, 1].
+        assert_eq!(run(3.0), (Some(InfeasibilityProof::BoundPropagation), true));
     }
 }

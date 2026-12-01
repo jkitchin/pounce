@@ -371,7 +371,10 @@ def test_step_controller_signals_the_floor():
 def test_step_controller_is_what_the_jax_follower_uses():
     """The reuse claim in the module docstring, asserted rather than
     left as a comment: pounce#90's follower must import this class."""
-    jax_path = pytest.importorskip("pounce.jax._path")
+    # `pounce.jax` re-raises a missing JAX as a plain `ImportError` with an
+    # install hint, and pytest >= 8.2 skips only `ModuleNotFoundError` unless
+    # told otherwise, so without `exc_type` this errors where JAX is absent.
+    jax_path = pytest.importorskip("pounce.jax._path", exc_type=ImportError)
     assert jax_path.StepController is pounce.StepController
 
 

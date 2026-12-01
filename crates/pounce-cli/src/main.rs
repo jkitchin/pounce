@@ -69,12 +69,7 @@ fn presolve_verdict(
     // could reconcile. If they ever disagree, trust the engine that ran.
     match certified.filter(|_| status == ApplicationReturnStatus::InfeasibleProblemDetected) {
         Some(proof) => {
-            let detail = match proof {
-                InfeasibilityProof::BoundPropagation => "bound propagation".to_string(),
-                InfeasibilityProof::IntervalArithmetic { witness } => {
-                    format!("interval arithmetic, constraint {witness}")
-                }
-            };
+            let detail = proof.summary();
             (
                 format!(
                     "POUNCE {}: InfeasibleProblemDetected (detected by presolve: {detail})",
@@ -2291,6 +2286,11 @@ fn real_main() -> ExitCode {
             }
             SecondOpinionOutcome::unchanged(status, solve_stats.clone())
         };
+    // gh#1277: the ladder probes presolve before running any rung, so on a
+    // run without `presolve` it can be the one that proves the model
+    // infeasible. Report that proof exactly as a `presolve=yes` run would
+    // (`201`, "detected by presolve"): it is the same proof.
+    let presolve_certified = presolve_certified.or(second_opinion.proved_infeasible);
     // Put back the captures of the firing whose attempt is being reported
     // (see `filed_captures`). The ladder only runs on statuses no converged
     // attempt reports, and a converged rung promotes, so the application's

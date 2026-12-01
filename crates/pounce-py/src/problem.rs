@@ -629,10 +629,16 @@ impl PyProblem {
         // (`None` if the original verdict survived every rung). `log` is the
         // progress narration the CLI prints to stderr, collected rather than
         // printed so an embedder is not spammed on someone else's stream.
-        let so_obj: PyObject = if second_opinion.ran() {
+        // `proved_infeasible` (gh#1277) names presolve's proof when that proof
+        // is why no rung ran (`tried` is then empty), and is `None` otherwise.
+        let so_obj: PyObject = if second_opinion.reportable() {
             let d = PyDict::new_bound(py);
             d.set_item("tried", PyList::new_bound(py, &second_opinion.tried))?;
             d.set_item("promoted_by", second_opinion.promoted_by)?;
+            d.set_item(
+                "proved_infeasible",
+                second_opinion.proved_infeasible.map(|p| p.summary()),
+            )?;
             d.set_item("log", PyList::new_bound(py, &second_opinion_log))?;
             d.into_any().unbind()
         } else {

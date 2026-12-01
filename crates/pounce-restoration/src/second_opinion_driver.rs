@@ -59,7 +59,10 @@ use std::rc::Rc;
 /// What a ladder run reports back.
 #[derive(Debug, Clone)]
 pub struct SecondOpinionOutcome {
-    /// The verdict that ships: the promoted rung's, or the original.
+    /// The verdict that ships: the promoted rung's, or the original, or
+    /// `Infeasible_Problem_Detected` when presolve proved the model
+    /// infeasible ([`Self::proved_infeasible`], gh#1277), whatever the base
+    /// solve said ([`Self::base_status`] keeps that).
     pub status: ApplicationReturnStatus,
     /// Statistics kept in lockstep with `status` — the promoted rung's on
     /// promotion, otherwise the *original* solve's. Pairing the original
@@ -118,6 +121,10 @@ pub struct SecondOpinionOutcome {
     /// The ladder's bound under `second_opinion_budget_factor`, as
     /// `(iterations, wall-clock seconds)`; `None` when unbounded (gh#1274).
     pub budget: Option<(usize, f64)>,
+    /// Presolve's proof that the model has no feasible point, when it has one
+    /// (gh#1277). Set only when the proof is why no rung ran: a re-solve can
+    /// promote only by converging to a feasible point, and there is none.
+    pub proved_infeasible: Option<InfeasibilityProof>,
 }
 
 impl SecondOpinionOutcome {
@@ -147,6 +154,7 @@ impl SecondOpinionOutcome {
                 .collect(),
             budget_iterations: self.budget.map(|(it, _)| it),
             budget_wallclock_secs: self.budget.map(|(_, w)| w),
+            proved_infeasible: self.proved_infeasible.map(|p| p.summary()),
         }
     }
 
@@ -185,6 +193,7 @@ impl SecondOpinionOutcome {
             skipped_for_time: Vec::new(),
             skipped_for_budget: Vec::new(),
             budget: None,
+            proved_infeasible: None,
         }
     }
 
@@ -197,9 +206,14 @@ impl SecondOpinionOutcome {
     /// True when a rung ran, and also when the ladder opened and every rung
     /// was skipped for time or budget: a skipped ladder is a fact about the
     /// run the caller needs to see, and with `ran()` alone it left no trace
-    /// in the report.
+    /// in the report. Also true when presolve proved the model infeasible and
+    /// that proof is why no rung ran (gh#1277): otherwise a report could not
+    /// tell a ladder skipped by a proof from one that never opened.
     pub fn reportable(&self) -> bool {
-        self.ran() || !self.skipped_for_time.is_empty() || !self.skipped_for_budget.is_empty()
+        self.ran()
+            || !self.skipped_for_time.is_empty()
+            || !self.skipped_for_budget.is_empty()
+            || self.proved_infeasible.is_some()
     }
 }
 
@@ -268,6 +282,9 @@ pub fn run_second_opinion_ladder(
         None
     };
     avail.baseline_saddle_escape_found = saddle_escape.is_some();
+    // Read before `avail` moves into the rung list: the presolve probe below
+    // is gated on rung 6's own switch.
+    let presolve_probe_enabled = avail.presolve_retry_enabled;
     let rungs = second_opinion_rungs(avail);
     // The last stage, for a square constant-objective model only: solve
     // `c(x) = 0` directly once every option rung has failed. Probed before
@@ -280,6 +297,55 @@ pub fn run_second_opinion_ladder(
     let square = square_system::probe(&tnlp, app.options()).ok();
     if rungs.is_empty() && square.is_none() {
         finish!(status, SecondOpinionOutcome::unchanged(status, statistics));
+    }
+    // gh#1277: a model presolve can prove infeasible runs no rung. Every
+    // rung promotes only a re-solve that converged, so on a model with no
+    // feasible point none can, and each would spend a whole solve finding
+    // that out: 5,035 iterations over five rungs on the issue's two
+    // contradictory parallel rows, after a 249-iteration base solve.
+    //
+    // Asked only here, once the ladder has something to run: with no rung
+    // and no square stage (`second_opinion=off` among the ways to get there,
+    // gh#1274) there is nothing for a proof to save, and the probe would
+    // only cost a presolve initialization and change what the run reports.
+    // And only while rung 6 is enabled: the probe *is* that rung's presolve,
+    // so `infeasibility_presolve_retry=no` (a model presolve misbehaves on,
+    // or one that must not be evaluated anywhere but its own start) keeps
+    // presolve off the run entirely, probe included.
+    //
+    // The probe is rung 6's own first step moved ahead of the rungs: presolve
+    // is wrapped and initialized exactly as that rung would, and a proof there
+    // is what makes that rung's solve return `Infeasible_Problem_Detected`
+    // without running. Initialization is bound tightening and the pairwise
+    // linear-row check over the Jacobian's linear rows; no solve runs. A
+    // proof is only certified past what the solver accepts (a bound crossing
+    // above `tol`; a parallel-row gap above `max(constr_viol_tol,
+    // acceptable_constr_viol_tol)` on each row),
+    // so a model a rung could solve is not one presolve calls proved
+    // infeasible (#380), and the witness gate withdraws it besides if any of
+    // its sample points (the start, the box's midpoint, its lower and upper
+    // corners) is feasible.
+    //
+    // A proof also settles the verdict: whatever the base solve ended on
+    // (`Restoration_Failed` and `Maximum_Iterations_Exceeded` open the ladder
+    // too), the model has no feasible point, so the run ships
+    // `Infeasible_Problem_Detected`, as `presolve=yes` would have from the
+    // start. `base_status` keeps what the base solve said.
+    let probe_wall0 = pounce_common::utils::wallclock_time();
+    if presolve_probe_enabled && let Some(proof) = presolve_proof(app, &tnlp) {
+        report(&format!(
+            "pounce: {} — presolve proves the model infeasible ({}); no re-solve can \
+             converge, so the second-opinion ladder is not run.",
+            trigger.describe(),
+            proof.explanation(),
+        ));
+        let mut outcome = SecondOpinionOutcome::unchanged(status, statistics);
+        outcome.proved_infeasible = Some(proof);
+        outcome.status = ApplicationReturnStatus::InfeasibleProblemDetected;
+        // The probe is the whole of what the ladder spent here; report it
+        // where the other probes' time goes.
+        outcome.probe_wallclock_secs = pounce_common::utils::wallclock_time() - probe_wall0;
+        finish!(outcome.status, outcome);
     }
     let restore = OptionSnapshot::take(app);
     // gh#1176: every rung -- and the square stage -- spends what the caller's
@@ -449,7 +515,14 @@ pub fn run_second_opinion_ladder(
         // application does not wrap a second time: the `presolve` option is
         // still the baseline's `no`, which is what opened the rung.
         let solve_tnlp: Rc<RefCell<dyn TNLP>> = if rung.label == PRESOLVE_RUNG_LABEL {
-            match presolve_wrapper(&app, Rc::clone(&gated)) {
+            // `charge_rung` has written the run's remainder into the options.
+            let limit = |name: &str| {
+                app.options()
+                    .get_numeric_value(name, "")
+                    .map_or(1e6, |(v, _)| v)
+            };
+            let limits = (limit("max_wall_time"), limit("max_cpu_time"));
+            match presolve_wrapper(&app, Rc::clone(&gated), limits) {
                 Some(w) => w,
                 None => {
                     report(&format!(
@@ -627,7 +700,44 @@ pub fn run_second_opinion_ladder(
         skipped_for_time,
         skipped_for_budget,
         budget: ladder_budget.map(|b| (b.iterations, b.wall_secs)),
+        proved_infeasible: None,
     }
+}
+
+/// Presolve's infeasibility proof for `tnlp`, if it has one: the model's own
+/// when it already sits behind presolve, otherwise from a presolve layer
+/// built and initialized as rung 6 builds it (gh#1277). Initialization runs
+/// no solve and never calls `finalize_solution`.
+fn presolve_proof(
+    app: &IpoptApplication,
+    tnlp: &Rc<RefCell<dyn TNLP>>,
+) -> Option<InfeasibilityProof> {
+    if let Some(proof) = tnlp.borrow().presolve_infeasibility_proof() {
+        return Some(proof);
+    }
+    if tnlp.borrow().is_presolve_wrapper() {
+        // Already presolved and nothing proved: a second layer would see the
+        // same rows.
+        return None;
+    }
+    // What the run has left, not the caller's whole limit: the probe runs
+    // after the base solve and before `RunBudget` writes the remainder into
+    // the options, so reading `max_wall_time` here would let a run whose base
+    // solve spent 9.9 s of `max_wall_time=10` overrun. A spent limit means no
+    // probe at all.
+    let (wall_left, cpu_left) = app.run_time_left();
+    if wall_left.is_some_and(|t| t <= 0.0) || cpu_left.is_some_and(|t| t <= 0.0) {
+        return None;
+    }
+    let probe = presolve_wrapper(
+        app,
+        Rc::clone(tnlp),
+        (wall_left.unwrap_or(1e6), cpu_left.unwrap_or(1e6)),
+    )?;
+    probe.borrow_mut().get_nlp_info()?;
+    // `return` drops the `borrow()` guard at the end of this statement, before
+    // `probe` itself; as a block tail it would outlive it.
+    return probe.borrow().presolve_infeasibility_proof();
 }
 
 /// The console line for a ladder whose `second_opinion_budget_factor` bound
@@ -651,25 +761,22 @@ fn describe_budget_spent(
 }
 
 /// Rung 6's model: `tnlp` behind the presolve layer, configured from the
-/// rung's options with presolve switched on, and with postsolve's dual
-/// recovery bounded by the rung's own time limit (`charge_rung` has already
-/// written the run's remainder there), as the CLI bounds its own presolve
-/// (gh#1196). `None` when the presolve options do not parse.
+/// rung's options with presolve switched on, and with presolve and
+/// postsolve's dual recovery bounded by `(wall, cpu)` seconds, what is left
+/// of the run, as the CLI bounds its own presolve (gh#1196). The rung passes
+/// the remainder `charge_rung` wrote into the options; the gh#1277 probe,
+/// which runs before that, passes `run_time_left` directly. `None` when the
+/// presolve options do not parse.
 fn presolve_wrapper(
     app: &IpoptApplication,
     tnlp: Rc<RefCell<dyn TNLP>>,
+    (wall_limit, cpu_limit): (Number, Number),
 ) -> Option<Rc<RefCell<dyn TNLP>>> {
     let mut opts = pounce_presolve::PresolveOptions::from_options_list(app.options()).ok()?;
     opts.enabled = true;
-    let limit = |name: &str| {
-        app.options()
-            .get_numeric_value(name, "")
-            .map_or(1e6, |(v, _)| v)
-    };
     let mut p = pounce_presolve::PresolveTnlp::new(tnlp, opts);
     p.set_deadline(Some(pounce_common::timing::Deadline::new(
-        limit("max_wall_time"),
-        limit("max_cpu_time"),
+        wall_limit, cpu_limit,
     )));
     Some(Rc::new(RefCell::new(p)))
 }

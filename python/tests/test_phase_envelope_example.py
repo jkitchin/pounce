@@ -3,7 +3,12 @@
 import numpy as np
 import pytest
 
-from pounce.examples.phase_envelope import (
+# The example is written against JAX, an optional extra (`pounce-solver[jax]`).
+# Without the guard a machine without it fails collection, which aborts the
+# whole pytest session rather than skipping this file.
+pytest.importorskip("jax")
+
+from pounce.examples.phase_envelope import (  # noqa: E402
     DEITERS_BELL_METHANE_PROPANE,
     NATURAL_GAS,
     _fold_equations,

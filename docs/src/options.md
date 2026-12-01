@@ -2244,7 +2244,7 @@ through `Problem::constraint_expression`.
 | Option                                  | Default | Meaning                                                                        |
 |-----------------------------------------|---------|--------------------------------------------------------------------------------|
 | `presolve`                              | `no`    | Master switch for the whole presolve layer. Off → wrapper is a no-op.          |
-| `presolve_bound_tightening`             | `yes`   | Phase 1 — Andersen-style bound propagation from linear rows.                   |
+| `presolve_bound_tightening`             | `yes`   | Phase 1 — Andersen-style bound propagation from linear rows, and the pairwise check that proves two parallel linear rows contradictory (gh#1277). |
 | `presolve_redundant_constraint_removal` | `yes`   | Phase 2 — drop linear constraints already implied by current bounds.           |
 | `presolve_linear_eq_reduction`          | `no`    | Phase 6 — eliminate variables determined by linear equality rows (see below).   |
 | `presolve_licq_check`                   | `yes`   | Phase 3 — detect rank-deficient equality blocks before the IPM starts.         |

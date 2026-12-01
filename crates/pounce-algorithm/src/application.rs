@@ -2639,14 +2639,7 @@ impl IpoptApplication {
         // before it is certified. See `PresolveState::certified_infeasible`.
         if let Some(proof) = tnlp.borrow().presolve_infeasibility_proof() {
             use pounce_common::journalist::JournalCategory;
-            let detail = match proof {
-                pounce_nlp::tnlp::InfeasibilityProof::BoundPropagation => {
-                    "bound propagation crossed a variable's bounds".to_string()
-                }
-                pounce_nlp::tnlp::InfeasibilityProof::IntervalArithmetic { witness } => {
-                    format!("interval arithmetic emptied constraint {witness}'s range")
-                }
-            };
+            let detail = proof.explanation();
             self.journalist.print(
                 JournalLevel::J_SUMMARY,
                 JournalCategory::J_MAIN,
