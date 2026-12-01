@@ -18,6 +18,15 @@ changes.
   public field, `proved_infeasible`.
 
 ### Fixed
+- **A complementarity solve can be stopped, and time-limited, through every
+  stage (gh#1279).** The ℓ₁ penalty stage never called the model's
+  intermediate callback, so once `solve_mpcc` reached it a caller's
+  deadline or stop button went unseen for minutes on a 54 728-variable
+  model. `max_wall_time` / `max_cpu_time` restarted on every lowered solve
+  (0.51 s under a 0.15 s limit on a test model) and now cover the whole run;
+  a solve that runs out ends it. The B-stationarity check is budgeted at
+  the run's time so far (at least 10 s): one branch LP took 105 s at that
+  size, and enumerating 1 024 of them would have taken about 30 hours.
 - **Two contradictory parallel linear constraints are proved infeasible
   before any re-solve (gh#1277).** On `x0 + x1 = 1`, `x0 + x1 = 2` the
   default solve took 249 iterations to report infeasibility and the
