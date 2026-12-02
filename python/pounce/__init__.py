@@ -16,6 +16,7 @@ in JAX when it is not installed.
 from ._pounce import (
     Problem, Solver, NlProblem, NlExpr, read_nl, parse_nl_text,
     build_nl_problem, NlProblemBuilder, classify_working_set, print_banner,
+    ResumableSolver, EvalRequest,
     __version__,
 )
 # Installs the Problem.solve(warm_start=...) wrapper as an import side
@@ -98,6 +99,7 @@ _LAZY = {
     "StepController": "_continuation",
     "kkt_residual_monitor": "_continuation",
     "minimize": "_minimize",
+    "solve_lockstep": "_resumable",
     "OptimizeResult": "_minimize",
     "solve_nlp_batch": "_nlp_batch",
     "curve_fit": "_curve_fit",
@@ -151,7 +153,7 @@ _LAZY = {
 # explicit `import pounce.qp`.
 _LAZY_SUBMODULES = frozenset(
     {"_continuation", "_minimize", "_nlp_batch", "_curve_fit", "_minima", "trf",
-     "_preflight", "_diagnose", "_starts", "_critical", "qp", "sos", "bvp", "ode"}
+     "_preflight", "_diagnose", "_starts", "_critical", "_resumable", "qp", "sos", "bvp", "ode"}
 )
 
 
@@ -176,6 +178,9 @@ __all__ = [
     # Nonlinear programming (cyipopt-compatible)
     "Problem",
     "Solver",
+    "ResumableSolver",
+    "EvalRequest",
+    "solve_lockstep",
     "NlProblem",
     "NlExpr",
     "read_nl",

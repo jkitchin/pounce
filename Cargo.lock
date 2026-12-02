@@ -133,6 +133,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
+name = "corosensei"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6886a0c0f263965933c438626e7179139a62b978a33aa18281cbf0cd5a975f34"
+dependencies = [
+ "autocfg",
+ "cfg-if",
+ "libc",
+ "scopeguard",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1128,6 +1141,7 @@ dependencies = [
  "pounce-observability",
  "pounce-qp",
  "pounce-restoration",
+ "pounce-resumable",
  "pounce-sensitivity",
  "pounce-solve-report",
  "pounce-studio-pyo3",
@@ -1160,6 +1174,19 @@ dependencies = [
  "pounce-presolve",
  "pounce-solve-report",
  "tracing",
+]
+
+[[package]]
+name = "pounce-resumable"
+version = "0.20.0"
+dependencies = [
+ "corosensei",
+ "pounce-algorithm",
+ "pounce-common",
+ "pounce-feral",
+ "pounce-linsol",
+ "pounce-nlp",
+ "pounce-restoration",
 ]
 
 [[package]]
@@ -1559,6 +1586,12 @@ checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
 ]
+
+[[package]]
+name = "scopeguard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seq-macro"

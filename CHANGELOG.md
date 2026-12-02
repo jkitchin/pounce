@@ -9,6 +9,24 @@ changes.
 
 ## [Unreleased]
 
+### Added
+- **`pounce.ResumableSolver`: an ask/tell interface to the interior-point
+  solve (gh#1284, prototype).** The solver hands back each evaluation it
+  needs (`f`, `grad_f`, `g`, `jac_g`, `hess`) and, optionally, each
+  iteration boundary, and waits for the answer, so the caller decides
+  when and how to evaluate. A solve answered this way is bitwise
+  identical to `Problem.solve` on the same model. `pounce.solve_lockstep`
+  steps many solves together and answers their requests in one batched
+  call per kind; values offered for other kinds at the same point are
+  used without a request (402 calls instead of 1,867 on a 50-start
+  constrained Rosenbrock). New Rust crate `pounce-resumable`, not
+  published.
+- **`race_starts(policy="halving", resume="native")` (gh#1284).** Paused
+  candidates are held as suspended solves and survivors continue them,
+  instead of restarting from a warm start. Same answers as `"fixed"` on
+  the racing test suite for 2,255 user evaluations, against 2,696 for
+  warm-start halving and 3,087 for fixed.
+
 ## [0.20.0] - 2026-12-02
 
 ### Added

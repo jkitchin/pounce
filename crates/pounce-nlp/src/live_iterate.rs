@@ -199,6 +199,16 @@ pub fn current_user_iterate() -> Option<UserIterate> {
     CURRENT.with(|c| c.borrow().clone())
 }
 
+/// Take the installed iterate out of this thread and install `v` in its
+/// place. For a driver that suspends a solve inside a callback window and
+/// runs another solve on the same thread (`pounce-resumable`): swapping each
+/// solve's window in on resume and out on suspension keeps the guards'
+/// restore-on-drop order per solve, where interleaving would otherwise
+/// cross them.
+pub fn swap_current(v: Option<UserIterate>) -> Option<UserIterate> {
+    CURRENT.with(|c| std::mem::replace(&mut *c.borrow_mut(), v))
+}
+
 /// Whether an iterate is installed.
 pub fn is_installed() -> bool {
     CURRENT.with(|c| c.borrow().is_some())

@@ -19,6 +19,7 @@ members = [
     "crates/pounce-solve-report",
     "crates/pounce-observability",
     "crates/pounce-minima",
+    "crates/pounce-resumable",
     "crates/pounce-cinterface",
     "crates/pounce-py",
     "crates/pounce-cli",
@@ -52,6 +53,7 @@ default-members = [
     "crates/pounce-solve-report",
     "crates/pounce-observability",
     "crates/pounce-minima",
+    "crates/pounce-resumable",
     "crates/pounce-cinterface",
     "crates/pounce-cli",
     "crates/pounce-rs",
@@ -80,6 +82,7 @@ pounce-hsl = { path = "crates/pounce-hsl", version = "0.20.0" }
 pounce-feral = { path = "crates/pounce-feral", version = "0.20.0" }
 pounce-algorithm = { path = "crates/pounce-algorithm", version = "0.20.0" }
 pounce-restoration = { path = "crates/pounce-restoration", version = "0.20.0" }
+pounce-resumable = { path = "crates/pounce-resumable" }
 pounce-presolve = { path = "crates/pounce-presolve", version = "0.20.0" }
 pounce-l1penalty = { path = "crates/pounce-l1penalty", version = "0.20.0" }
 pounce-qp = { path = "crates/pounce-qp", version = "0.20.0" }
