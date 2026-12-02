@@ -184,12 +184,43 @@ def _point_residual(w, h, drum: Drum):
     )
 
 
+#: Variables of one element block: its rate, its length, its three points.
+NE_VARS = 2 + 3 * NV
+#: Rows of one element block: its three points' rows.
+NE_ROWS = 3 * NR
+
+
+def _element_residual(e, drum: Drum):
+    """Nonlinear part of one element's 30 rows, from ``e = [u, h, w_1, w_2, w_3]``.
+
+    The element length ``h`` multiplies the right-hand side of every
+    collocation row, which is why it lives in the block: on a mesh whose
+    lengths are variables that product is the only place they enter
+    nonlinearly.
+    """
+    u, h = e[0], e[1]
+    rows = []
+    for i in range(3):
+        w = e[2 + i * NV : 2 + (i + 1) * NV]
+        r = _point_residual(w, h, drum)
+        rows.append(r.at[2].set(-h * u))
+    return jnp.concatenate(rows)
+
+
 @dataclasses.dataclass
 class Transcription:
-    """The discretized MPCC as a cyipopt-style callback object."""
+    """The discretized MPCC as a cyipopt-style callback object.
+
+    Variables, in order: the rates ``u`` (one per element), the element
+    lengths ``h`` (one per element), the point vectors (nine per collocation
+    point), and on a switch-aligned mesh two cross-complementarity
+    variables per element. See `transcribe`.
+    """
 
     drum: Drum
     n_elements: int
+    stages: Tuple[int, ...]
+    switch_aligned: bool
     n: int
     m: int
     lb: np.ndarray
@@ -199,6 +230,7 @@ class Transcription:
     complementarity: List[Tuple[int, int]]
     _lin: object = None  # constant linear part as (rows, cols, vals)
     _const: np.ndarray = None
+    _blk_cols: np.ndarray = None  # (n_elements, NE_VARS) global columns
     _jac_rows: np.ndarray = None
     _jac_cols: np.ndarray = None
     _hess_rows: np.ndarray = None
@@ -210,46 +242,78 @@ class Transcription:
     # -- layout ----------------------------------------------------
 
     @property
-    def h(self) -> float:
-        return self.drum.t_final_h / self.n_elements
+    def n_points(self) -> int:
+        return 3 * self.n_elements
 
     def u_index(self, k: int) -> int:
         return k
 
+    def h_index(self, k: int) -> int:
+        return self.n_elements + k
+
+    @property
+    def point_offset(self) -> int:
+        return 2 * self.n_elements
+
     def var_index(self, k: int, i: int, v: int) -> int:
         """Variable ``v`` at collocation point ``i`` (0..2) of element ``k``."""
-        return self.n_elements + (3 * k + i) * NV + v
+        return self.point_offset + (3 * k + i) * NV + v
+
+    def sigma_index(self, k: int, vapor: bool) -> int:
+        """Cross-complementarity variable of element ``k`` (switch-aligned only)."""
+        base = self.point_offset + self.n_points * NV
+        return base + 2 * k + (0 if vapor else 1)
 
     def row_index(self, k: int, i: int, r: int) -> int:
         return (3 * k + i) * NR + r
 
     @property
     def terminal_rows(self) -> Tuple[int, int]:
-        base = 3 * self.n_elements * NR
+        base = self.n_points * NR
         return base, base + 1  # (stability margin, ethane spec)
 
     def points(self, v) -> np.ndarray:
         """All point vectors, shape ``(3 * n_elements, 9)``."""
-        return np.asarray(v[self.n_elements :], dtype=float).reshape(-1, NV)
+        start = self.point_offset
+        return np.asarray(v[start : start + self.n_points * NV], dtype=float).reshape(-1, NV)
 
-    def times(self) -> np.ndarray:
-        k = np.repeat(np.arange(self.n_elements), 3)
-        return self.h * (k + np.tile(RADAU3, self.n_elements))
+    def lengths(self, v) -> np.ndarray:
+        """Element lengths [h]."""
+        return np.asarray(v[self.n_elements : 2 * self.n_elements], dtype=float)
+
+    def nominal_lengths(self, stage_durations: Optional[Sequence[float]] = None) -> np.ndarray:
+        """Element lengths for given stage durations (uniform stages by default)."""
+        if stage_durations is None:
+            stage_durations = [self.drum.t_final_h * s / self.n_elements for s in self.stages]
+        return np.concatenate(
+            [np.full(s, d / s) for s, d in zip(self.stages, stage_durations)]
+        )
+
+    def edges(self, v) -> np.ndarray:
+        """Element boundaries ``[0, t_1, ..., t_f]`` [h]."""
+        return np.concatenate([[0.0], np.cumsum(self.lengths(v))])
+
+    def times(self, v) -> np.ndarray:
+        """Collocation times [h]."""
+        edges, lengths = self.edges(v), self.lengths(v)
+        return (edges[:-1, None] + lengths[:, None] * RADAU3[None, :]).reshape(-1)
+
+    def _blocks(self, v) -> np.ndarray:
+        return np.asarray(v, dtype=float)[self._blk_cols]
 
     # -- callbacks -------------------------------------------------
 
     def objective(self, v):
         u = np.asarray(v[: self.n_elements])
         n_but_final = v[self.var_index(self.n_elements - 1, 2, I_N1)]
-        return (
-            self.drum.n0[1] - n_but_final + self.drum.u_weight * self.h * float(u @ u)
-        )
+        integral = float(np.dot(self.lengths(v), u * u))
+        return self.drum.n0[1] - n_but_final + self.drum.u_weight * integral
 
     def gradient(self, v):
         g = np.zeros(self.n)
-        g[: self.n_elements] = 2.0 * self.drum.u_weight * self.h * np.asarray(
-            v[: self.n_elements]
-        )
+        u, h = np.asarray(v[: self.n_elements]), self.lengths(v)
+        g[: self.n_elements] = 2.0 * self.drum.u_weight * h * u
+        g[self.n_elements : 2 * self.n_elements] = self.drum.u_weight * u * u
         g[self.var_index(self.n_elements - 1, 2, I_N1)] = -1.0
         return g
 
@@ -260,8 +324,7 @@ class Transcription:
         return out
 
     def constraints(self, v):
-        w = jnp.asarray(self.points(v))
-        nl = np.asarray(self._f(w), dtype=float).reshape(-1)
+        nl = np.asarray(self._f(jnp.asarray(self._blocks(v))), dtype=float).reshape(-1)
         c = self._lin_apply(v) + self._const
         c[: nl.size] += nl
         return c
@@ -270,8 +333,7 @@ class Transcription:
         return self._jac_rows, self._jac_cols
 
     def jacobian(self, v):
-        w = jnp.asarray(self.points(v))
-        blocks = np.asarray(self._jf(w), dtype=float)  # (P, NR, NV)
+        blocks = np.asarray(self._jf(jnp.asarray(self._blocks(v))), dtype=float)
         _, _, lin_vals = self._lin
         return np.concatenate([lin_vals, blocks.reshape(-1)])
 
@@ -279,33 +341,68 @@ class Transcription:
         return self._hess_rows, self._hess_cols
 
     def hessian(self, v, lagrange, obj_factor):
-        w = jnp.asarray(self.points(v))
-        lam = jnp.asarray(np.asarray(lagrange)[: 3 * self.n_elements * NR]).reshape(-1, NR)
-        blocks = np.asarray(self._hf(w, lam), dtype=float)  # (P, NV, NV)
-        r, c = np.tril_indices(NV)
-        u_diag = np.full(self.n_elements, 2.0 * obj_factor * self.drum.u_weight * self.h)
-        return np.concatenate([u_diag, blocks[:, r, c].reshape(-1)])
+        lam = np.asarray(lagrange)[: self.n_points * NR].reshape(self.n_elements, NE_ROWS)
+        sigma = np.full(self.n_elements, float(obj_factor))
+        blocks = np.asarray(
+            self._hf(jnp.asarray(self._blocks(v)), jnp.asarray(lam), jnp.asarray(sigma)),
+            dtype=float,
+        )
+        r, c = np.tril_indices(NE_VARS)
+        return blocks[:, r, c].reshape(-1)
 
 
-def transcribe(drum: Drum, n_elements: int) -> Transcription:
-    """Build the collocation MPCC for ``drum`` on ``n_elements`` uniform elements."""
+def transcribe(
+    drum: Drum, n_elements: int, stages: Optional[Sequence[int]] = None
+) -> Transcription:
+    """Build the collocation MPCC for ``drum``.
+
+    With ``stages=None`` the mesh is uniform: ``n_elements`` equal elements
+    of fixed total length. The element lengths are still variables, pinned
+    by linear rows, so the uniform and switch-aligned meshes share one code
+    path.
+
+    With ``stages`` -- element counts summing to ``n_elements`` -- the mesh
+    is **switch-aligned**. Each stage's duration is free (its elements stay
+    equal to one another, and the stages sum to ``t_f``), and every element
+    carries two cross-complementarity pairs over its three points and its
+    start point::
+
+        0 <= sum beta    _|_  sum (1 - Sy) >= 0
+        0 <= sum gamma   _|_  sum (1 - Sx) >= 0
+
+    Each pair says the element is either vapor-free at every point or at the
+    vapor's stability bound at every point, so a phase change can only
+    happen at an element boundary, and the free stage durations move the
+    boundaries onto the switches. This is the cross-complementarity of
+    finite elements with switch detection (Baumrucker and Biegler 2009;
+    Nurkanovic, Sperl, Albrecht and Diehl 2024), here on the flash's own
+    pairs. Three stages and a fixed ``t_f`` leave two free durations, one
+    per switch, so the mesh carries no spare degree of freedom.
+    """
     ne = n_elements
+    stages = (ne,) if stages is None else tuple(int(s) for s in stages)
+    if sum(stages) != ne or min(stages) < 1:
+        raise ValueError(f"stages {stages} must be positive and sum to {ne}")
+    aligned = len(stages) > 1
     npts = 3 * ne
-    n = ne + npts * NV
-    m = npts * NR + 2
-    h = drum.t_final_h / ne
+    n_sigma = 2 * ne if aligned else 0
+    n = 2 * ne + npts * NV + n_sigma
+    n_mesh = (ne - len(stages)) + 1
+    n_cross = 4 * ne if aligned else 0
+    m = npts * NR + 2 + n_mesh + n_cross
     d = collocation_matrix()
 
     tr = Transcription(
-        drum=drum, n_elements=ne, n=n, m=m,
+        drum=drum, n_elements=ne, stages=stages, switch_aligned=aligned, n=n, m=m,
         lb=np.zeros(n), ub=np.zeros(n), cl=np.zeros(m), cu=np.zeros(m),
         complementarity=[],
     )  # fmt: skip
+    off = tr.point_offset
 
     # Bounds.
-    lb = tr.lb
-    ub = tr.ub
+    lb, ub, cl, cu = tr.lb, tr.ub, tr.cl, tr.cu
     lb[:ne], ub[:ne] = -drum.u_max, drum.u_max
+    lb[ne : 2 * ne], ub[ne : 2 * ne] = 1e-3 * drum.t_final_h, drum.t_final_h
     point_lb = np.array(
         [1e-6, 1e-6, drum.t_bounds_k[0], 0.0, MOLE_FLOOR, MOLE_FLOOR, MOLE_FLOOR, MOLE_FLOOR, 0.0]
     )
@@ -313,90 +410,127 @@ def transcribe(drum: Drum, n_elements: int) -> Transcription:
         [1.0, 1.0, drum.t_bounds_k[1], 1.0, 1 / MOLE_FLOOR, 1 / MOLE_FLOOR,
          1 / MOLE_FLOOR, 1 / MOLE_FLOOR, 1.0]
     )  # fmt: skip
-    lb[ne:] = np.tile(point_lb, npts)
-    ub[ne:] = np.tile(point_ub, npts)
+    lb[off : off + npts * NV] = np.tile(point_lb, npts)
+    ub[off : off + npts * NV] = np.tile(point_ub, npts)
+    if aligned:
+        lb[off + npts * NV :] = 0.0
+        ub[off + npts * NV :] = 4.0  # at most four betas (or gammas) of 1
 
     # Row bounds: equalities except H_vapor, H_liquid (>= 0) and the terminal rows.
-    cu = tr.cu
     for p in range(npts):
         cu[p * NR + R_HV] = np.inf
         cu[p * NR + R_HL] = np.inf
     stab_row, spec_row = tr.terminal_rows
-    tr.cl[stab_row], cu[stab_row] = drum.delta, np.inf
-    tr.cl[spec_row], cu[spec_row] = -np.inf, 0.0
+    cl[stab_row], cu[stab_row] = drum.delta, np.inf
+    cl[spec_row], cu[spec_row] = -np.inf, 0.0
 
-    # Linear part: sum_j D[i, j] s_j for the three states, -h u for T, terminal rows.
     rows, cols, vals = [], [], []
     const = np.zeros(m)
+
+    def put(row, col, val):
+        rows.append(row)
+        cols.append(col)
+        vals.append(val)
+
+    # Collocation: sum_j D[i, j] s_j, the start being the previous element's end.
     for k in range(ne):
         for i in range(3):
             for s, (state, r_off) in enumerate(((I_N0, 0), (I_N1, 1), (I_T, 2))):
                 row = tr.row_index(k, i, r_off)
                 for j in range(4):
-                    coef = d[i, j]
-                    if j == 0:
-                        if k == 0:
-                            start = (drum.n0[0], drum.n0[1], drum.t0_k)[s]
-                            const[row] += coef * start
-                        else:
-                            rows.append(row)
-                            cols.append(tr.var_index(k - 1, 2, state))
-                            vals.append(coef)
+                    if j == 0 and k == 0:
+                        const[row] += d[i, 0] * (drum.n0[0], drum.n0[1], drum.t0_k)[s]
+                    elif j == 0:
+                        put(row, tr.var_index(k - 1, 2, state), d[i, 0])
                     else:
-                        rows.append(row)
-                        cols.append(tr.var_index(k, j - 1, state))
-                        vals.append(coef)
-            rows.append(tr.row_index(k, i, 2))
-            cols.append(tr.u_index(k))
-            vals.append(-h)
+                        put(row, tr.var_index(k, j - 1, state), d[i, j])
     last = ne - 1
-    # 1 - Sy at t_f, as the linear rows 1 - y_0 - y_1 >= delta.
+    # 1 - Sy(t_f) >= delta, and N_eth - x_spec (N_eth + N_but) <= 0 at t_f.
     const[stab_row] = 1.0
-    # N_eth - x_spec (N_eth + N_but) <= 0 at t_f.
     for row, v_idx, coef in (
         (stab_row, I_Y0, -1.0),
         (stab_row, I_Y1, -1.0),
         (spec_row, I_N0, 1.0 - drum.x_spec),
         (spec_row, I_N1, -drum.x_spec),
     ):
-        rows.append(row)
-        cols.append(tr.var_index(last, 2, v_idx))
-        vals.append(coef)
+        put(row, tr.var_index(last, 2, v_idx), coef)
+
+    # Mesh: equal lengths within a stage, and the lengths sum to t_f.
+    row = spec_row + 1
+    k = 0
+    for size in stages:
+        for _ in range(size - 1):
+            put(row, tr.h_index(k), 1.0)
+            put(row, tr.h_index(k + 1), -1.0)
+            row += 1
+            k += 1
+        k += 1
+    for k in range(ne):
+        put(row, tr.h_index(k), 1.0)
+    cl[row] = cu[row] = drum.t_final_h
+    row += 1
+
+    # Cross complementarity over each element's points and its start point.
+    cross_pairs = []
+    if aligned:
+        for k in range(ne):
+            members = [(k, i) for i in range(3)] + ([(k - 1, 2)] if k > 0 else [])
+            for vapor in (True, False):
+                link, bound = row, row + 1
+                share, sums = (I_BETA, (I_Y0, I_Y1)) if vapor else (I_GAMMA, (I_X0, I_X1))
+                put(link, tr.sigma_index(k, vapor), 1.0)
+                for kk, i in members:
+                    put(link, tr.var_index(kk, i, share), -1.0)
+                    for idx in sums:
+                        put(bound, tr.var_index(kk, i, idx), -1.0)
+                const[bound] = float(len(members))
+                cu[bound] = np.inf
+                cross_pairs.append((bound, tr.sigma_index(k, vapor)))
+                row += 2
+    assert row == m
+
     tr._lin = (np.array(rows), np.array(cols), np.array(vals, dtype=float))
     tr._const = const
 
-    # Point blocks: every (row, var) of a point is a structural entry. The dense
-    # 10 x 9 block over-reports a few zeros, which costs nothing and cannot
-    # drop a nonzero.
-    pr, pc = np.meshgrid(np.arange(NR), np.arange(NV), indexing="ij")
-    blk_r = np.concatenate([p * NR + pr.reshape(-1) for p in range(npts)])
-    blk_c = np.concatenate([ne + p * NV + pc.reshape(-1) for p in range(npts)])
+    # Element blocks: columns [u_k, h_k, its 27 point variables], rows its 30
+    # point rows. Dense 30 x 29 per element, which over-reports a few zeros
+    # and cannot drop a nonzero.
+    blk = np.zeros((ne, NE_VARS), dtype=int)
+    for k in range(ne):
+        blk[k, 0] = tr.u_index(k)
+        blk[k, 1] = tr.h_index(k)
+        blk[k, 2:] = off + 3 * k * NV + np.arange(3 * NV)
+    tr._blk_cols = blk
+    er, ec = np.meshgrid(np.arange(NE_ROWS), np.arange(NE_VARS), indexing="ij")
+    blk_r = np.concatenate([k * NE_ROWS + er.reshape(-1) for k in range(ne)])
+    blk_c = np.concatenate([blk[k][ec.reshape(-1)] for k in range(ne)])
     tr._jac_rows = np.concatenate([tr._lin[0], blk_r])
     tr._jac_cols = np.concatenate([tr._lin[1], blk_c])
 
-    hr, hc = np.tril_indices(NV)
-    tr._hess_rows = np.concatenate(
-        [np.arange(ne)] + [ne + p * NV + hr for p in range(npts)]
-    )
-    tr._hess_cols = np.concatenate(
-        [np.arange(ne)] + [ne + p * NV + hc for p in range(npts)]
-    )
+    # Local order u_k < h_k < points is also global order, so the block's
+    # lower triangle is the global lower triangle.
+    hr, hc = np.tril_indices(NE_VARS)
+    tr._hess_rows = np.concatenate([blk[k][hr] for k in range(ne)])
+    tr._hess_cols = np.concatenate([blk[k][hc] for k in range(ne)])
 
-    def point(w):
-        return _point_residual(w, h, drum)
+    def element(e):
+        return _element_residual(e, drum)
 
-    def point_lag(w, lam):
-        return jnp.dot(lam, point(w))
+    def element_lag(e, lam, sigma):
+        # The u**2 regularization is per element too: u_weight * h * u**2.
+        return sigma * drum.u_weight * e[1] * e[0] ** 2 + jnp.dot(lam, element(e))
 
-    tr._f = jax.jit(jax.vmap(point))
-    tr._jf = jax.jit(jax.vmap(jax.jacfwd(point)))
+    tr._f = jax.jit(jax.vmap(element))
+    tr._jf = jax.jit(jax.vmap(jax.jacfwd(element)))
     # Forward-over-forward, as in flash_mpcc: reverse mode loses this
     # model's Hessian near the cubic's discriminant boundary.
-    tr._hf = jax.jit(jax.vmap(jax.jacfwd(jax.jacfwd(point_lag, argnums=0), argnums=0)))
+    tr._hf = jax.jit(jax.vmap(jax.jacfwd(jax.jacfwd(element_lag, argnums=0), argnums=0)))
 
-    tr.complementarity = [
-        (p * NR + R_HV, ne + p * NV + I_BETA) for p in range(npts)
-    ] + [(p * NR + R_HL, ne + p * NV + I_GAMMA) for p in range(npts)]
+    tr.complementarity = (
+        [(p * NR + R_HV, off + p * NV + I_BETA) for p in range(npts)]
+        + [(p * NR + R_HL, off + p * NV + I_GAMMA) for p in range(npts)]
+        + cross_pairs
+    )
     return tr
 
 
@@ -412,15 +546,21 @@ def oracle_state(drum: Drum, n, t_k) -> Dict[str, object]:
     return {"regime": res.regime, "beta": beta, "y": y / y.sum(), "result": res}
 
 
-def temperature_profile(drum: Drum, u: Sequence[float]):
-    """``T(t)`` for a piecewise-constant rate ``u`` on a uniform mesh."""
+def _edges(drum: Drum, n_elements: int, lengths=None) -> np.ndarray:
+    if lengths is None:
+        lengths = np.full(n_elements, drum.t_final_h / n_elements)
+    return np.concatenate([[0.0], np.cumsum(np.asarray(lengths, dtype=float))])
+
+
+def temperature_profile(drum: Drum, u: Sequence[float], lengths=None):
+    """``T(t)`` for a piecewise-constant rate ``u`` (uniform elements by default)."""
     u = np.asarray(u, dtype=float)
-    h = drum.t_final_h / len(u)
-    knots = drum.t0_k + np.concatenate([[0.0], np.cumsum(u * h)])
+    edges = _edges(drum, len(u), lengths)
+    knots = drum.t0_k + np.concatenate([[0.0], np.cumsum(u * np.diff(edges))])
 
     def temp(t):
-        k = min(int(t // h), len(u) - 1)
-        return knots[k] + u[k] * (t - k * h)
+        k = int(np.clip(np.searchsorted(edges, t, side="right") - 1, 0, len(u) - 1))
+        return knots[k] + u[k] * (t - edges[k])
 
     return temp
 
@@ -431,6 +571,7 @@ def simulate(
     t_eval=None,
     rtol: float = 1e-10,
     energy: bool = False,
+    lengths=None,
 ):
     """Integrate the drum under ``u`` with the oracle flash; no complementarity anywhere.
 
@@ -439,12 +580,12 @@ def simulate(
     the enthalpy vented up to each time, ``integral h_V F dt`` [J], integrated
     alongside the holdups. Each element is integrated separately so the kinks
     in ``T(t)`` are mesh points of the integrator, not something it has to
-    find.
+    find. ``lengths`` gives the elements' lengths (uniform by default).
     """
     from scipy.integrate import solve_ivp
 
-    temp = temperature_profile(drum, u)
-    h = drum.t_final_h / len(u)
+    temp = temperature_profile(drum, u, lengths)
+    edges = _edges(drum, len(u), lengths)
 
     def f(t, state):
         n = state[:2]
@@ -463,9 +604,9 @@ def simulate(
     for k in range(len(u)):
         grid = None
         if t_eval is not None:
-            grid = [t for t in t_eval if k * h < t <= (k + 1) * h]
+            grid = [t for t in t_eval if edges[k] < t <= edges[k + 1]]
         sol = solve_ivp(
-            f, (k * h, (k + 1) * h), state, method="LSODA", rtol=rtol, atol=1e-12,
+            f, (edges[k], edges[k + 1]), state, method="LSODA", rtol=rtol, atol=1e-12,
             t_eval=grid if grid else None,
         )  # fmt: skip
         if not sol.success:
@@ -479,25 +620,29 @@ def simulate(
     return ts, ns, temp
 
 
-def initial_guess(tr: Transcription, u: Sequence[float]) -> np.ndarray:
+def initial_guess(tr: Transcription, u: Sequence[float], lengths=None) -> np.ndarray:
     """A start under rate ``u``: the oracle flash at every point, flash variables included.
 
     The states are marched point to point with explicit Euler, one oracle
     flash per collocation point. That is a crude integrator, but it puts
     every point on the right side of the bubble point with consistent
     ``x``, ``y`` and ``beta``, which is what the start is for, at a cost of
-    ``3 * n_elements`` flashes rather than an integration.
+    ``3 * n_elements`` flashes rather than an integration. ``lengths`` are
+    the element lengths to start from (`Transcription.nominal_lengths` by
+    default).
     """
     drum = tr.drum
     u = np.asarray(u, dtype=float)
-    temp = temperature_profile(drum, u)
+    lengths = tr.nominal_lengths() if lengths is None else np.asarray(lengths, float)
+    temp = temperature_profile(drum, u, lengths)
     v = np.zeros(tr.n)
     v[: tr.n_elements] = u
-    pts = v[tr.n_elements :].reshape(-1, NV)
+    v[tr.n_elements : 2 * tr.n_elements] = lengths
+    pts = v[tr.point_offset : tr.point_offset + tr.n_points * NV].reshape(-1, NV)
     n = np.asarray(drum.n0, dtype=float)
     t_prev = 0.0
     st = oracle_state(drum, n, temp(0.0))
-    for p, t in enumerate(tr.times()):
+    for p, t in enumerate(tr.times(v)):
         n = np.maximum(n + (t - t_prev) * drum.rhs(n, st["beta"], st["y"]), 1e-6)
         t_prev = t
         st = oracle_state(drum, n, temp(t))
@@ -507,27 +652,47 @@ def initial_guess(tr: Transcription, u: Sequence[float]) -> np.ndarray:
         beta = float(np.clip(st["beta"], 1e-8, 1 - 1e-8))
         x, y = np.asarray(res.x, float), np.asarray(res.y, float)
         pts[p] = [n[0], n[1], temp(t), beta, x[0], x[1], y[0], y[1], 1.0 - beta]
+    _fill_sigma(tr, v)
     return v
 
 
-def interpolate(tr_from: Transcription, v, tr_to: Transcription) -> np.ndarray:
-    """Carry a solution onto another mesh: a warm start for mesh refinement.
+def _fill_sigma(tr: Transcription, v) -> None:
+    """Set the cross-complementarity variables consistent with the points."""
+    if not tr.switch_aligned:
+        return
+    pts = tr.points(v)
+    for k in range(tr.n_elements):
+        members = [3 * k + i for i in range(3)] + ([3 * k - 1] if k > 0 else [])
+        v[tr.sigma_index(k, True)] = pts[members, I_BETA].sum()
+        v[tr.sigma_index(k, False)] = pts[members, I_GAMMA].sum()
+
+
+def interpolate(tr_from: Transcription, v, tr_to: Transcription, lengths=None) -> np.ndarray:
+    """Carry a solution onto another mesh: a warm start for refinement or alignment.
 
     Point variables are interpolated linearly in time (held constant before
     the first point); the rate ``u`` is read at each new element's midpoint.
+    ``lengths`` are the new mesh's element lengths (its nominal ones by
+    default).
     """
-    src_t = np.concatenate([[0.0], tr_from.times()])
+    src_t = np.concatenate([[0.0], tr_from.times(v)])
     src = tr_from.points(v)
     first = src[0].copy()
     first[[I_N0, I_N1, I_T]] = (*tr_from.drum.n0, tr_from.drum.t0_k)
     src = np.vstack([first, src])
     out = np.zeros(tr_to.n)
-    mids = tr_to.h * (np.arange(tr_to.n_elements) + 0.5)
-    k_from = np.minimum((mids // tr_from.h).astype(int), tr_from.n_elements - 1)
+    lengths = tr_to.nominal_lengths() if lengths is None else np.asarray(lengths, float)
+    out[tr_to.n_elements : 2 * tr_to.n_elements] = lengths
+    new_edges = np.concatenate([[0.0], np.cumsum(lengths)])
+    mids = 0.5 * (new_edges[:-1] + new_edges[1:])
+    old_edges = tr_from.edges(v)
+    k_from = np.clip(np.searchsorted(old_edges, mids, side="right") - 1, 0, tr_from.n_elements - 1)
     out[: tr_to.n_elements] = np.asarray(v[: tr_from.n_elements])[k_from]
-    dst = out[tr_to.n_elements :].reshape(-1, NV)
+    start = tr_to.point_offset
+    dst = out[start : start + tr_to.n_points * NV].reshape(-1, NV)
     for j in range(NV):
-        dst[:, j] = np.interp(tr_to.times(), src_t, src[:, j])
+        dst[:, j] = np.interp(tr_to.times(out), src_t, src[:, j])
+    _fill_sigma(tr_to, out)
     return out
 
 
@@ -653,7 +818,7 @@ def duty(tr: Transcription, v) -> Dict[str, np.ndarray]:
             vented[p] = flow * float(hv(wj[I_Y0 : I_Y1 + 1], wj[I_T]))
     q = dhdt + vented
     return {
-        "t": tr.times(),
+        "t": tr.times(v),
         "H": big_h,
         "dH_dt": dhdt,
         "vented": vented,
@@ -684,7 +849,7 @@ def energy_balance(tr: Transcription, v, q: Optional[Dict] = None) -> Dict[str, 
     between element ends. That is where a switch inside an element shows.
     """
     q = duty(tr, v) if q is None else q
-    ne, h = tr.n_elements, tr.h
+    ne, h = tr.n_elements, tr.lengths(v)
     b = radau_weights()
     h_ends = np.concatenate([[initial_enthalpy(tr.drum)], q["H"][2::3]])
     heat_in = h * (q["Q"].reshape(ne, 3) @ b)
@@ -713,7 +878,9 @@ def _oracle_enthalpy(drum: Drum, n, t_k) -> float:
     return float(np.sum(n)) * h
 
 
-def oracle_energy(drum: Drum, u: Sequence[float], rtol: float = 1e-8) -> Dict[str, np.ndarray]:
+def oracle_energy(
+    drum: Drum, u: Sequence[float], rtol: float = 1e-8, lengths=None
+) -> Dict[str, np.ndarray]:
     """Cumulative heat in at every element end, from the oracle simulation alone.
 
     ``H(t_k) - H(0) + integral_0^t_k h_V F dt`` with the holdups, phase split
@@ -721,9 +888,10 @@ def oracle_energy(drum: Drum, u: Sequence[float], rtol: float = 1e-8) -> Dict[st
     collocation, no complementarity, no duty profile.
     """
     u = np.asarray(u, dtype=float)
-    h = drum.t_final_h / len(u)
-    ends = h * np.arange(1, len(u) + 1)
-    ts, ns, temp, e_vent = simulate(drum, u, t_eval=ends, rtol=rtol, energy=True)
+    ends = _edges(drum, len(u), lengths)[1:]
+    ts, ns, temp, e_vent = simulate(
+        drum, u, t_eval=ends, rtol=rtol, energy=True, lengths=lengths
+    )
     h0 = initial_enthalpy(drum)
     big_h = np.array([_oracle_enthalpy(drum, n, temp(t)) for t, n in zip(ts[1:], ns[1:])])
     return {
@@ -741,10 +909,24 @@ def cumulative_heat(tr: Transcription, v, q: Optional[Dict] = None) -> np.ndarra
     return np.cumsum(eb["dH"] + eb["vented"])
 
 
+def switch_times(tr: Transcription, v) -> List[float]:
+    """Element boundaries where vapor appears or disappears, on a switch-aligned mesh.
+
+    An element is vapor-bearing when its points have ``beta > ABSENT``. On a
+    switch-aligned solution each element is one or the other throughout, so
+    the switches are exactly the boundaries between elements of different
+    kind. On a uniform mesh this returns the boundary of the element holding
+    the switch, which is only where the switch was detected, not where it is.
+    """
+    vapor = (tr.points(v)[:, I_BETA] > ABSENT).reshape(-1, 3).any(axis=1)
+    edges = tr.edges(v)
+    return [float(edges[k]) for k in range(1, tr.n_elements) if vapor[k] != vapor[k - 1]]
+
+
 def report(tr: Transcription, v) -> Dict[str, object]:
     """Read a solution back: trajectories, regimes, switch times, final state."""
     pts = tr.points(v)
-    t = tr.times()
+    t = tr.times(v)
     sy = pts[:, I_Y0] + pts[:, I_Y1]
     beta = pts[:, I_BETA]
     vapor = beta > 1e-6
@@ -759,6 +941,8 @@ def report(tr: Transcription, v) -> Dict[str, object]:
         "beta": beta,
         "sum_y": sy,
         "u": np.asarray(v[: tr.n_elements]),
+        "lengths": tr.lengths(v),
+        "edges": tr.edges(v),
         "switches_at_points": switches,
         "butane_lost": tr.drum.n0[1] - float(nf[1]),
         "final_ethane_fraction": float(nf[0] / nf.sum()),
@@ -789,6 +973,7 @@ __all__ = [
     "interpolate",
     "oracle_state",
     "report",
+    "switch_times",
     "simulate",
     "temperature_profile",
     "transcribe",

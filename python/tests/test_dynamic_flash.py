@@ -51,37 +51,23 @@ def _point_near_the_bubble_point():
     return jnp.array([0.42, 0.48, 275.0, 0.03, 0.40, 0.61, 0.88, 0.11, 0.97])
 
 
-def test_point_jacobian_matches_finite_differences():
-    tr = df.transcribe(DRUM, 2)
-    w = _point_near_the_bubble_point()
-    jac = np.asarray(tr._jf(w[None, :]))[0]
-    f = jax.jit(jax.vmap(lambda w: df._point_residual(w, tr.h, DRUM)))
-    fd = np.zeros_like(jac)
-    for j in range(df.NV):
-        step = 1e-6 * max(1.0, abs(float(w[j])))
-        e = jnp.zeros(df.NV).at[j].set(step)
-        fd[:, j] = (np.asarray(f((w + e)[None]))[0] - np.asarray(f((w - e)[None]))[0]) / (
-            2 * step
-        )
-    assert np.allclose(jac, fd, rtol=1e-6, atol=1e-7)
+MESHES = {"uniform": None, "switch_aligned": (1, 2, 1)}
 
 
-def test_point_hessian_matches_finite_differences_of_the_jacobian():
-    tr = df.transcribe(DRUM, 2)
-    w = _point_near_the_bubble_point()
-    lam = jnp.asarray(np.random.default_rng(0).normal(size=df.NR))
-    hess = np.asarray(tr._hf(w[None], lam[None]))[0]
-    assert np.allclose(hess, hess.T, atol=1e-10)
-
-    def grad(w):
-        return np.asarray(tr._jf(w[None]))[0].T @ np.asarray(lam)
-
-    fd = np.zeros_like(hess)
-    for j in range(df.NV):
-        step = 1e-6 * max(1.0, abs(float(w[j])))
-        e = jnp.zeros(df.NV).at[j].set(step)
-        fd[:, j] = (grad(w + e) - grad(w - e)) / (2 * step)
-    assert np.allclose(hess, fd, rtol=1e-5, atol=1e-6)
+def _trial_point(tr):
+    # Away from every bound, element lengths unequal: not a solution, just a
+    # place where every derivative, the h couplings included, is exercised.
+    v = np.zeros(tr.n)
+    v[: tr.n_elements] = np.linspace(40.0, -20.0, tr.n_elements)
+    v[tr.n_elements : 2 * tr.n_elements] = np.linspace(0.3, 0.6, tr.n_elements)
+    pts = tr.points(v).copy()
+    pts[:] = np.asarray(_point_near_the_bubble_point())
+    pts[:, df.I_T] += np.linspace(-3.0, 3.0, len(pts))
+    pts[:, df.I_BETA] += np.linspace(0.0, 0.01, len(pts))
+    v[tr.point_offset : tr.point_offset + pts.size] = pts.reshape(-1)
+    if tr.switch_aligned:
+        v[tr.point_offset + pts.size :] = 0.3
+    return v
 
 
 def _scatter(n_rows, n_cols, rows, cols, vals):
@@ -90,42 +76,58 @@ def _scatter(n_rows, n_cols, rows, cols, vals):
     return out
 
 
-def test_sparse_jacobian_matches_a_dense_finite_difference():
-    # Over the whole transcription, so the linear collocation part, the
-    # element-to-element continuity and the terminal rows are all covered.
-    tr = df.transcribe(DRUM, 2)
-    v = np.zeros(tr.n)
-    v[: tr.n_elements] = [40.0, -20.0]
-    pts = v[tr.n_elements :].reshape(-1, df.NV)
-    pts[:] = np.asarray(_point_near_the_bubble_point())
-    pts[:, df.I_T] += np.linspace(-3.0, 3.0, len(pts))
+def _dense_jacobian(tr, v):
     rows, cols = tr.jacobianstructure()
-    jac = _scatter(tr.m, tr.n, rows, cols, tr.jacobian(v))
-    fd = np.zeros((tr.m, tr.n))
-    for j in range(tr.n):
-        step = 1e-6 * max(1.0, abs(v[j]))
-        e = np.zeros(tr.n)
-        e[j] = step
-        fd[:, j] = (tr.constraints(v + e) - tr.constraints(v - e)) / (2 * step)
-    assert np.allclose(jac, fd, rtol=1e-6, atol=1e-7)
+    return _scatter(tr.m, tr.n, rows, cols, tr.jacobian(v))
 
 
-def test_objective_gradient_and_hessian_diagonal():
-    tr = df.transcribe(DRUM, 3)
-    v = np.zeros(tr.n)
-    v[:3] = [10.0, 0.0, -5.0]
-    v[tr.n_elements :] = np.tile(np.asarray(_point_near_the_bubble_point()), 3 * 3)
-    g = tr.gradient(v)
-    assert g[tr.var_index(2, 2, df.I_N1)] == -1.0
-    assert np.allclose(g[:3], 2 * DRUM.u_weight * tr.h * v[:3])
-    # With every constraint multiplier zero only the u**2 term remains.
-    h = tr.hessian(v, np.zeros(tr.m), 1.0)
-    assert np.allclose(h[:3], 2 * DRUM.u_weight * tr.h)
-    assert np.allclose(h[3:], 0.0)
+def _central(f, v, j):
+    step = 1e-6 * max(1.0, abs(v[j]))
+    e = np.zeros_like(v)
+    e[j] = step
+    return (f(v + e) - f(v - e)) / (2 * step)
+
+
+@pytest.mark.parametrize("mesh", MESHES)
+def test_sparse_jacobian_matches_a_dense_finite_difference(mesh):
+    # Over the whole transcription: the element blocks (the h * f products
+    # included), the collocation continuity, the terminal rows, the mesh
+    # rows and, on the aligned mesh, the cross-complementarity rows.
+    tr = df.transcribe(DRUM, 4, MESHES[mesh])
+    v = _trial_point(tr)
+    fd = np.stack([_central(tr.constraints, v, j) for j in range(tr.n)], axis=1)
+    assert np.allclose(_dense_jacobian(tr, v), fd, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("mesh", MESHES)
+def test_lagrangian_hessian_matches_finite_differences(mesh):
+    tr = df.transcribe(DRUM, 4, MESHES[mesh])
+    v = _trial_point(tr)
+    lam = np.random.default_rng(0).normal(size=tr.m)
+    sigma = 0.7
+    rows, cols = tr.hessianstructure()
+    assert np.all(rows >= cols)
+    hess = _scatter(tr.n, tr.n, rows, cols, tr.hessian(v, lam, sigma))
+    hess = hess + np.tril(hess, -1).T
+
+    def lagrangian_gradient(x):
+        return sigma * tr.gradient(x) + _dense_jacobian(tr, x).T @ lam
+
+    fd = np.stack([_central(lagrangian_gradient, v, j) for j in range(tr.n)], axis=1)
+    assert np.allclose(hess, fd, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("mesh", MESHES)
+def test_objective_gradient_matches_finite_differences(mesh):
+    tr = df.transcribe(DRUM, 4, MESHES[mesh])
+    v = _trial_point(tr)
+    fd = np.array([_central(tr.objective, v, j) for j in range(tr.n)])
+    assert np.allclose(tr.gradient(v), fd, atol=1e-9)
 
 
 def test_two_pairs_per_point_on_the_stability_rows():
     tr = df.transcribe(DRUM, 4)
+    assert not tr.switch_aligned
     assert len(tr.complementarity) == 2 * 3 * 4
     for row, var in tr.complementarity:
         assert tr.cl[row] == 0.0 and tr.cu[row] == np.inf
@@ -133,7 +135,55 @@ def test_two_pairs_per_point_on_the_stability_rows():
         point, r = divmod(row, df.NR)
         assert r in (df.R_HV, df.R_HL)
         expected = df.I_BETA if r == df.R_HV else df.I_GAMMA
-        assert var == tr.n_elements + point * df.NV + expected
+        assert var == tr.point_offset + point * df.NV + expected
+
+
+def test_the_uniform_mesh_pins_every_element_length():
+    # The lengths are variables on both meshes; on the uniform one the mesh
+    # rows leave exactly one solution, t_f / n_elements each.
+    tr = df.transcribe(DRUM, 5)
+    jac = _dense_jacobian(tr, _trial_point(tr))
+    mesh_rows = np.arange(tr.terminal_rows[1] + 1, tr.m)
+    h_cols = np.arange(tr.n_elements, 2 * tr.n_elements)
+    assert np.linalg.matrix_rank(jac[np.ix_(mesh_rows, h_cols)]) == tr.n_elements
+    assert np.allclose(tr.cl[mesh_rows], tr.cu[mesh_rows])
+
+
+def test_switch_aligned_stages_leave_one_free_length_per_switch():
+    tr = df.transcribe(DRUM, 6, (2, 3, 1))
+    jac = _dense_jacobian(tr, _trial_point(tr))
+    first_cross = tr.terminal_rows[1] + 1 + (6 - 3) + 1
+    mesh_rows = np.arange(tr.terminal_rows[1] + 1, first_cross)
+    h_cols = np.arange(tr.n_elements, 2 * tr.n_elements)
+    rank = np.linalg.matrix_rank(jac[np.ix_(mesh_rows, h_cols)])
+    assert tr.n_elements - rank == 2  # three stages, fixed t_f
+
+
+def test_cross_pairs_cover_each_element_and_its_start():
+    tr = df.transcribe(DRUM, 3, (1, 1, 1))
+    point_pairs = 2 * 3 * 3
+    cross = tr.complementarity[point_pairs:]
+    assert len(cross) == 2 * 3
+    jac = _dense_jacobian(tr, _trial_point(tr))
+    for k in range(3):
+        members = [(k, i) for i in range(3)] + ([(k - 1, 2)] if k > 0 else [])
+        for vapor, (row, var) in zip((True, False), cross[2 * k : 2 * k + 2]):
+            assert var == tr.sigma_index(k, vapor)
+            assert tr.cl[row] == 0.0 and tr.cu[row] == np.inf
+            sums = (df.I_Y0, df.I_Y1) if vapor else (df.I_X0, df.I_X1)
+            touched = set(np.flatnonzero(jac[row]))
+            assert touched == {tr.var_index(kk, i, s) for kk, i in members for s in sums}
+            # And sigma is tied to the betas (or gammas) of the same points.
+            link = row - 1
+            share = df.I_BETA if vapor else df.I_GAMMA
+            expected = {tr.var_index(kk, i, share) for kk, i in members} | {var}
+            assert set(np.flatnonzero(jac[link])) == expected
+
+
+@pytest.mark.parametrize("stages", [(2, 2), (0, 3), (1, 1)])
+def test_stages_must_partition_the_elements(stages):
+    with pytest.raises(ValueError, match="must be positive and sum to 3"):
+        df.transcribe(DRUM, 3, stages)
 
 
 def test_terminal_rows_are_the_margin_and_the_spec():
@@ -306,7 +356,8 @@ def test_component_balance_closes_under_the_quadrature(solved):
     pts = tr.points(v)
     n = pts[:, [df.I_N0, df.I_N1]]
     vent = DRUM.k_vent * n.sum(1, keepdims=True) * pts[:, [df.I_BETA]] * pts[:, [df.I_Y0, df.I_Y1]]
-    vented = tr.h * np.einsum("kip,i->p", vent.reshape(NE, 3, 2), weights)
+    lengths = tr.lengths(v)[:, None]
+    vented = (lengths * np.einsum("kip,i->kp", vent.reshape(NE, 3, 2), weights)).sum(0)
     assert np.allclose(np.asarray(DRUM.n0) - n[-1], vented, atol=1e-10)
 
 
