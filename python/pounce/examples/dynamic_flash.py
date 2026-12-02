@@ -66,6 +66,13 @@ the reason `flash_mpcc` documents. The complementarity pairs are declared
 to POUNCE, two per collocation point, so POUNCE's driver chooses the
 formulation and certifies the point.
 
+The heater duty
+---------------
+
+There is no energy balance in the model. `duty` computes the duty that
+realizes the optimal ``T(t)`` afterwards, ``Q = dH/dt + h_V F`` with a
+Peng-Robinson enthalpy, and `energy_balance` and `oracle_energy` check it.
+
 Checking it without the MPCC
 ----------------------------
 

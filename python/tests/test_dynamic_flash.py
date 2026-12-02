@@ -235,8 +235,10 @@ def test_root_selection_by_index_matches_the_extremum():
 # 12 elements, not 6: the oracle check below is about the transcription, and
 # on 6 elements the discretization error alone is 8e-4 mol of ethane at t_f.
 NE = 12
-#: Set from the measured gap; see test_heat_in_matches_the_oracle_at_every_element_end.
-ORACLE_HEAT_ATOL = None
+#: Cumulative heat in, MPCC against oracle, at element ends [J of about 9400].
+#: Measured 0.59 J on this mesh: it enters in the elements holding a switch
+#: and then stays constant (1.32 J on 24 elements, 0.26 J on 48).
+ORACLE_HEAT_ATOL = 1.0
 
 
 @pytest.fixture(scope="module")

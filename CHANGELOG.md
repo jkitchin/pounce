@@ -24,6 +24,17 @@ changes.
   bubble point, which fixes when vapor first appears. The objective converges
   at first order in the element length because both switches fall inside
   elements; `docs/src/dynamic-flash.md` records that limit.
+- **Heater duty and energy balance for the Gate 2 drum.** The drum's
+  temperature is the control, so the duty that realizes it is computed
+  afterwards: `Q = dH/dt + h_V F` with a Peng-Robinson enthalpy (ideal-gas
+  heat capacities plus the residual from `d ln phi/dT`) and implicit
+  derivatives of the flash rows. The enthalpy matches the closed-form PR
+  departure function and, for pure ethane's latent heat, Clapeyron. The
+  cumulative heat matches an oracle simulation that integrates the vented
+  enthalpy itself, within 1.3 J of 9400 J at every element end. The energy
+  balance closes to 1e-4 J in every element without a phase switch; in an
+  element holding one it misses by up to 2% of the total, because the
+  duty steps there and a 3-point rule cannot integrate the step.
 
 ### Fixed
 - **`phase_envelope.cubic_real_root` no longer returns a NaN derivative

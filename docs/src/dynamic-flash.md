@@ -10,7 +10,7 @@ a real one.
 The reusable implementation is `pounce.examples.dynamic_flash`.
 `python/tests/test_dynamic_flash.py` checks the transcription without solving
 it, and its `slow` tests solve the 12-element drum and check it against an
-independent simulation.
+independent simulation and an energy balance.
 
 ## The process
 
@@ -161,12 +161,81 @@ Placing the mesh on the switches (finite elements of variable length, in the
 style of Baumrucker and Biegler's switch-point formulation) would restore the
 high order. That is the next step for accuracy and is not done here.
 
+## Heater duty and energy
+
+The model has no energy balance: `T(t)` is the control. The duty that realizes
+it follows afterwards, from the drum's open-system balance at constant pressure:
+
+```text
+dH/dt = Q - h_V F            H = N [(1 - beta) h_L(x) + beta h_V(y)],  F = k_v N beta
+```
+
+`dynamic_flash.duty` evaluates `Q = dH/dt + h_V F` at every collocation point.
+
+* **Enthalpy.** Peng-Robinson: ideal-gas enthalpy from the Reid, Prausnitz
+  and Poling heat capacities (4th ed., Appendix A), plus the residual
+  enthalpy `-R T^2 sum_i w_i d(ln phi_i)/dT` from the same fugacity routine
+  the flash uses. The reference is each component as an ideal gas at
+  298.15 K. Components are conserved, so the reference cancels from every
+  balance. That is also why the vented enthalpy below is negative: the vapor
+  leaves below 298 K.
+* **dH/dt.** The chain rule. The states move by the model. The flash
+  variables move by implicit differentiation of the flash rows at
+  `(N, T)`, holding whichever side of each pair is active
+  (`dynamic_flash.point_rates`).
+
+On 12 elements the duty is about 1.7-1.8 W per mol of charge while the
+subcooled liquid is heated at 60 K/h. It steps to 6.7 W at the first point
+with vapor, because the same heating rate now also boils. It falls to about
+1 W through the slow stripping ramp, and is negative (-0.7 W) for the final
+cool-down. The total heat put in is 9432 J per mol of charge: an enthalpy
+rise of 10122 J and -690 J of enthalpy vented.
+
+### Checks
+
+* **The enthalpy model, on its own.** The residual enthalpy matches the
+  closed-form Peng-Robinson departure function, with `da/dT` written out by
+  hand, to 2e-14 relative. Pure ethane's latent heat at 10 bar
+  (`T_sat = 241.06 K`) is 11900.77 J/mol from the enthalpy difference and
+  from Clapeyron (`T dv dP_sat/dT`, using the PR saturation curve alone).
+  The two agree to 2e-9.
+* **The flash rates.** `point_rates` matches central differences of Gate 1's
+  oracle flash along the same `(dN/dt, dT/dt)` to 1e-10. This holds at a
+  two-phase point and at a subcooled one, where `beta` stays 0 and the
+  incipient vapor moves.
+* **Energy, element by element.** The Radau quadrature of the pointwise duty
+  is compared with the change in `H` between element ends plus the enthalpy
+  vented. In every element that holds no switch they agree to better than
+  1e-4 J out of 9400 J. In the elements that contain a switch they do not:
+  the residual is 12-38 J on 12 elements, 175 J on 24 and 142 J on 48
+  (0.1-1.9% of the total). The duty genuinely jumps at a switch (latent heat
+  turns on or off), and a 3-point rule cannot integrate a step inside an
+  element. The error is bounded by `h` times the jump, but where the switch
+  lands in its element sets the size, so it does not fall monotonically.
+  This is the same cause as the first-order objective, and the same remedy
+  would fix it.
+* **Energy against the oracle.** `oracle_energy` integrates the vented
+  enthalpy alongside the oracle simulation and takes `H` from the oracle's
+  own phase split. Its cumulative heat at every element end matches the
+  MPCC's `H(t_k) - H(0) + vented`:
+
+  | elements | total heat in [J] | oracle [J] | largest gap at an element end [J] |
+  | ---: | ---: | ---: | ---: |
+  | 12 | 9432.13 | 9431.77 | 0.59 |
+  | 24 | 9426.49 | 9427.81 | 1.32 |
+  | 48 | 9423.82 | 9423.56 | 0.26 |
+
+  Each gap enters in an element holding a switch and then stays constant, so
+  it is discretization error at the switch, not drift. The total heat
+  converges with the mesh: successive differences are 5.6 J and 2.7 J.
+
+Peak duty is a statement about the discretization as much as the process. The
+6.7 W is at a collocation point just past the bubble point, and the true
+trajectory steps there. A switch-aligned mesh would resolve both the step and
+the quadrature.
+
 ## What is not shown
 
-* **Energy.** There is no energy balance, by the choice above. The heater
-  duty `Q(t)` that realizes the optimal `T(t)`, and an energy-conservation
-  check on it, need a Peng-Robinson enthalpy (ideal-gas heat capacities
-  plus the departure function). That is the next step.
 * **A tray model.** This is one stage. A two-tray column adds vapor and
   liquid flows between stages and a second pair per tray.
 * **A global certificate.** The certificate is S-stationarity, a local
