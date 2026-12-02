@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyomo-pounce"
-version = "0.19.0"
+version = "0.20.0"
 description = "Pyomo solver plugin for the POUNCE interior-point NLP solver"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -17,11 +17,13 @@ authors = [{name = "John Kitchin", email = "jkitchin@andrew.cmu.edu"}]
 # API changes.
 dependencies = [
     "pyomo>=6.0",
-    # 0.11.0 is the first release carrying `pounce.sensitivity`, which
-    # holds every numeric this package's sens_* functions call. An older
-    # wheel imports but every sensitivity entry point raises ImportError,
-    # so the floor is a hard requirement, not a preference.
-    "pounce-solver>=0.11.0",
+    # 0.20.0 is the first release where `pounce.Problem(nl)` solves a
+    # `pounce.NlProblem` natively (gh#1273). `sens.py` builds every
+    # sensitivity solve that way and has no fallback, so an older wheel
+    # cannot run any sens_* function. (0.11.0, the previous floor, was the
+    # first release carrying `pounce.sensitivity` at all.) A hard
+    # requirement, not a preference.
+    "pounce-solver>=0.20.0",
     "numpy",
     "pandas",
 ]
@@ -39,7 +41,7 @@ classifiers = [
 # SolverFactory('pounce') plugin -- which is why the base stays where it
 # is and this is an extra: `pip install pyomo-pounce[pyomo-v2]`. The
 # `pyomo` floor is strictly tighter than the base one; the
-# `pounce-solver` one is now subsumed by the base `>=0.11.0` and is kept
+# `pounce-solver` one is now subsumed by the base `>=0.20.0` and is kept
 # because it records WHY the v2 route needs it, which stays true and
 # would be needed again if the base floor ever moved back.
 #
