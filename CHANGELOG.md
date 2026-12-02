@@ -9,6 +9,31 @@ changes.
 
 ## [Unreleased]
 
+### Added
+- **A vented flash drum as a dynamic MPCC, Gate 2 of gh#776
+  (`pounce.examples.dynamic_flash`).** Gate 1's flash, with its rows and
+  complementarity pairs unchanged, solved at every Radau collocation point of
+  a temperature-controlled drum that vents its vapor. The drum strips an
+  ethane/n-butane liquid to 25% ethane in 2 h losing as little butane as
+  possible, and must finish all liquid with a stability margin, so vapor
+  appears and then disappears along the optimum. Sparse point-block
+  derivatives, two declared pairs per point. On 6 to 48 elements every solve
+  is certified S-stationary with no biactive pair. The optimum is checked
+  against a forward simulation that uses Gate 1's oracle flash and no
+  complementarity (final holdups agree to 1e-4 mol), and against the feed's
+  bubble point, which fixes when vapor first appears. The objective converges
+  at first order in the element length because both switches fall inside
+  elements; `docs/src/dynamic-flash.md` records that limit.
+
+### Fixed
+- **`phase_envelope.cubic_real_root` no longer returns a NaN derivative
+  under `jit(vmap(jacfwd(.)))`.** It picked the Peng-Robinson root with
+  `jnp.min`/`jnp.max`, whose JVP divides by the count of entries equal to the
+  extremum; XLA's fused recomputation could match none of them, giving a
+  finite `Z` with a NaN `dZ/dx` on some points of a batch. The roots are
+  ordered by construction, so the root is now picked by index. Values are
+  bitwise unchanged.
+
 ## [0.20.0] - 2026-12-02
 
 ### Added

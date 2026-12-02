@@ -1,0 +1,171 @@
+# A Vented Flash Drum as a Dynamic MPCC
+
+This is Gate 2 of [gh#776](https://github.com/jkitchin/pounce/issues/776).
+[Gate 1](flash-mpcc.md) put one equilibrium stage at a fixed temperature into
+complementarity form. Gate 2 puts the same stage inside a dynamic optimization:
+the flash is solved at every collocation point of a simultaneous transcription,
+vapor appears and disappears along the optimal trajectory, and the objective is
+a real one.
+
+The reusable implementation is `pounce.examples.dynamic_flash`.
+`python/tests/test_dynamic_flash.py` checks the transcription without solving
+it, and its `slow` tests solve the 6-element drum and check it against an
+independent simulation.
+
+## The process
+
+A drum at 10 bar holds 1 mol of equimolar ethane/n-butane liquid (Gate 1's
+mixture, Peng-Robinson, `k_ij = 0`) at 250 K, 18.9 K below its bubble point. The
+drum temperature `T(t)` is the control, moved at a bounded rate. Vapor that
+forms is vented through a valve whose flow is proportional to the vapor held:
+
+```text
+dN_i/dt = -k_v N beta y_i          N = N_ethane + N_butane,  k_v = 10 /h
+dT/dt   =  u                       |u| <= 60 K/h,  250 <= T <= 320 K
+```
+
+`beta`, `x` and `y` come from Gate 1's flash of the drum contents at every
+instant, with Gate 1's rows and pairs unchanged:
+
+```text
+0 <= beta   _|_  1 - Sy >= 0
+0 <= gamma  _|_  1 - Sx >= 0       gamma = 1 - beta
+```
+
+While the drum is subcooled, `beta = 0` and `y` is the incipient vapor of
+Michelsen's stability test, so nothing is vented. Past the bubble point the
+vapor pair releases, `beta > 0`, and venting begins. Venting strips ethane,
+which raises the bubble point of what is left.
+
+## The optimization
+
+Within 2 h, strip the liquid to at most 25% ethane while losing as little
+n-butane as possible, and finish all liquid with a stability margin:
+
+```text
+minimize    N_butane(0) - N_butane(t_f)  +  1e-7 * integral u^2 dt
+subject to  N_ethane(t_f) <= 0.25 N(t_f)
+            1 - Sy(t_f) >= 0.02
+```
+
+The trade is physical. A hotter drum boils faster, but at lower relative
+volatility (`K_ethane / K_butane` falls from 14.9 at 270 K to 9.9 at 300 K;
+for a binary at fixed pressure it depends on `T` alone in the two-phase
+region), so more butane leaves with the ethane. The terminal margin forces the
+drum to be cooled below the final liquid's bubble point, so vapor must first
+appear and then disappear. The `u^2` term regularizes the control between the
+switches. At the optimum it contributes 1.8e-4 mol-equivalent, about 0.4% of
+the objective, so it is a small trade rather than a pure tie-break, and the
+tables below report butane lost on its own.
+
+### Why the temperature is the control
+
+With `T` a state driven by the control, the flash rows determine
+`beta, x, y, gamma` from `(N, T)` at every point, and the model is index 1.
+With the heater duty as the control and an energy balance, the bubble-point
+condition `Sy(N, T) = 1` would constrain the states only while boiling and the
+vent flow would be index 2 on that arc. That version is deliberately left for
+later. The duty this profile needs can be computed from it afterwards.
+
+## The transcription
+
+Radau IIA collocation, three points per element on a uniform mesh, with `u`
+piecewise constant per element. Each point carries nine variables
+`(N_ethane, N_butane, T, beta, x, y, gamma)` and ten rows (three collocation
+rows, Gate 1's seven flash rows). Two terminal rows complete it. On 12 elements
+that is 336 variables, 362 rows and 72 declared pairs.
+
+Every nonlinear term sits at one collocation point, so the Jacobian is a
+constant sparse part plus 10x9 point blocks, and the Lagrangian Hessian is
+block diagonal in 9x9 blocks. Both are evaluated batched with JAX. The point
+Hessian is forward-over-forward, for the accuracy reason
+[Gate 1](flash-mpcc.md) records. The pairs are passed as
+`Problem(..., complementarity=...)`, so POUNCE's driver picks the formulation
+and certifies the point.
+
+The start comes from `initial_guess`: the oracle flash at every collocation
+point under a guessed heat-hold-cool profile, with the states marched by
+explicit Euler. It costs one oracle flash per point (about 11 s on 12
+elements) and puts every point on the correct side of the bubble point.
+Finer meshes start from the coarser solution via `interpolate`.
+
+### One fix this needed in the Peng-Robinson root
+
+`phase_envelope.cubic_real_root` picked the liquid and vapor roots with
+`jnp.min`/`jnp.max`. Their JVP divides by the count of entries equal to the
+extremum. Under `jit(vmap(jacfwd(.)))`, XLA's fused recomputation of the three
+roots matched none of them bitwise, giving a finite `Z` with a NaN derivative
+at a few points of a batch that were each finite on their own. The first solve
+of this model stopped at iteration 0 on it. The trigonometric roots are ordered
+by construction (largest at `k = 0`, smallest at `k = 2`), so the root is now
+picked by index. Values are bitwise unchanged (checked on 20,000 random
+cubics), and the test file pins both the fix and a batch on which the old
+selection fails.
+
+## Results
+
+Every mesh solves to `Solve_Succeeded` with an S-stationarity certificate and
+no biactive pairs. Both terminal rows bind.
+
+| elements | butane lost [mol] | vapor appears in [h] | vapor gone in [h] | accepted by |
+| ---: | ---: | --- | --- | --- |
+| 6 | 0.051518 | (0.215, 0.333] | (1.718, 1.882] | Scholtes continuation |
+| 12 | 0.051059 | (0.274, 0.333] | (1.859, 1.941] | Scholtes continuation |
+| 24 | 0.050873 | (0.304, 0.333] | (1.930, 1.970] | Scholtes continuation |
+| 48 | 0.050786 | (0.298, 0.319] | (1.965, 1.985] | exact product |
+
+The brackets are the collocation points on either side of the switch.
+
+The heat-hold-cool start loses 0.089 mol. The optimal policy instead heats at
+the rate limit to the bubble point, then raises `T` at about 19 K/h. That rate
+is just fast enough to keep a small vapor fraction (`beta` falls from 0.047 to
+0.023) as the remaining liquid's bubble point climbs. Near `t_f` it cools at
+the rate limit to reach the stability margin.
+
+### Checked against evidence the MPCC did not produce
+
+* **Forward simulation with the oracle.** `simulate` integrates the drum
+  under the optimal `T(t)` with SciPy (LSODA, element by element), taking
+  `beta` and `y` from Gate 1's oracle flash: stability tests plus
+  Rachford-Rice, with no complementarity anywhere. On 12 elements the final
+  holdups agree to 4e-5 mol (ethane) and 2e-6 mol (butane). On 24 elements
+  they agree to 9e-5 and 2e-5. Both simulations end all liquid, with
+  `1 - Sy` of 0.0199 and 0.0203 and ethane fractions of 0.2500 and 0.2499.
+* **Switch times.** The oracle simulation's phase changes, located by
+  bisection on its regime, fall inside the collocation intervals where the
+  MPCC switches: 0.3148 h and 1.9238 h on 12 elements, and 0.3148 h and
+  1.9646 h on 24.
+* **The appearance time is known exactly.** Nothing is vented before vapor
+  forms, so the drum is still the feed and vapor first appears at the feed's
+  bubble point, 268.8896 K (Gate 1). Heating at 60 K/h from 250 K reaches it
+  at 0.3148 h, which every mesh brackets.
+* **Component balance.** The holdup lost equals the vent flow integrated
+  with the Radau weights, to 1e-12 mol.
+
+### Convergence, and where it is limited
+
+The objective converges at **first order** in the element length: successive
+differences 4.6e-4, 1.9e-4 and 0.9e-4 for 6, 12, 24 and 48 elements, against
+order 5 for Radau IIA on a smooth solution. The cause is that both switches
+fall inside elements. A trajectory with a kink in its derivative at a point
+that is not a mesh point is not polynomial on that element, and the
+collocation order drops to the order of the kink. The appearance switch has an
+analytic time, so it could be placed on an element boundary. The
+disappearance switch moves toward `t_f` as the mesh is refined, because the
+optimum vents as long as possible and then cools at the rate limit.
+
+Placing the mesh on the switches (finite elements of variable length, in the
+style of Baumrucker and Biegler's switch-point formulation) would restore the
+high order. That is the next step for accuracy and is not done here.
+
+## What is not shown
+
+* **Energy.** There is no energy balance, by the choice above. The heater
+  duty `Q(t)` that realizes the optimal `T(t)`, and an energy-conservation
+  check on it, need a Peng-Robinson enthalpy (ideal-gas heat capacities
+  plus the departure function). That is the next step.
+* **A tray model.** This is one stage. A two-tray column adds vapor and
+  liquid flows between stages and a second pair per tray.
+* **A global certificate.** The certificate is S-stationarity, a local
+  statement. A reduced DiscOpt GDP/SOS1 cross-check on a small mesh, with
+  nodes, bounds and gaps, is the planned check on it.
