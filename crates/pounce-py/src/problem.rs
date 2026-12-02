@@ -2326,7 +2326,7 @@ fn check_dense_jacobian_length(obj: &Py<PyAny>, x0: &[Number], m: usize, n: usiz
 
 /// Variant of `decode_structure` that infers `nnz` from the input
 /// instead of validating against a pre-computed count.
-fn decode_structure_inferred(val: &Py<PyAny>) -> PyResult<(Vec<Index>, Vec<Index>)> {
+pub(crate) fn decode_structure_inferred(val: &Py<PyAny>) -> PyResult<(Vec<Index>, Vec<Index>)> {
     Python::with_gil(|py| {
         let bound = val.bind(py);
         let rows_obj: Py<PyAny>;

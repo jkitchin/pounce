@@ -558,11 +558,14 @@ fn invalid_spec_and_option_fail_before_solving() {
     spec.jac_cols[0] = 9;
     let r = ResumableSolve::new(spec, ResumableConfig::default(), |_t| ());
     assert!(matches!(r, Err(ResumableError::InvalidSpec(_))));
+    // A valid value for another arm, so the refusal is the NLP-arm guard's
+    // and not the option registry's.
     let bad = vec![(
         "solver_selection".to_string(),
-        OptionValue::Str("convex".into()),
+        OptionValue::Str("qp-ipm".into()),
     )];
-    assert!(StandardPipeline::new(&bad, true).is_err());
+    let err = StandardPipeline::new(&bad, true).err().unwrap();
+    assert!(err.contains("NLP arm"), "{err}");
     let bad = vec![("no_such_option".to_string(), OptionValue::Num(1.0))];
     assert!(StandardPipeline::new(&bad, true).is_err());
 }

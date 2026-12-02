@@ -12,7 +12,7 @@
 //! The algorithm is **not** restructured. The solve pipeline (application,
 //! restoration, `mu_strategy_fallback`, the second-opinion ladder; see
 //! [`pipeline`]) runs unchanged on its own stack inside a stackful coroutine,
-//! against a [`TNLP`](pounce_nlp::tnlp::TNLP) whose evaluation methods
+//! against a [`TNLP`] whose evaluation methods
 //! suspend that coroutine with a request and return the reply they are
 //! resumed with. Everything the algorithm holds (filter history, line-search
 //! state, quasi-Newton memory, μ) stays live on the suspended stack, so a
@@ -31,6 +31,27 @@
 //!   caller's job for now (cache on `x`).
 //! * The solve stack is a fixed-size allocation ([`ResumableConfig::stack_size`]);
 //!   it is reserved, not committed, so the default is generous.
+//! * Interleaving many solves on one thread costs wall time per step,
+//!   growing with how many are live. Measured on 5-variable Rosenbrock from
+//!   Python: ~80 µs per step at 10 live solves, ~250 µs at 200, against
+//!   ~70 µs for the same 200 solves stepped one after another. Each solve
+//!   keeps ~0.8 MB resident, so 200 of them do not fit in cache; that is the
+//!   likely cause, not yet confirmed with a cache profile. It matters only
+//!   when the evaluation is cheap: at 200 starts the batched driver made
+//!   1 648 evaluation calls where solo solves make 76 622.
+//!
+//! # Thread-local state
+//!
+//! Solves interleaved on one thread share its thread-locals, so any one
+//! that is *held across an evaluation* would leak between them. None is on
+//! this path, as of writing: tag counters only need uniqueness; the FERAL /
+//! QP deadlines are scoped to one factorization (and set only on the convex
+//! and QP arms); `UserIterateGuard` and the intermediate context are
+//! installed around a callback fire only when the TNLP asks for the live
+//! iterate, which this one does not. A TNLP that did would have its guard
+//! open while suspended inside `intermediate_callback`, and a second solve's
+//! guard would then restore out of order. Re-check this list before adding
+//! thread-local state that spans a TNLP call.
 
 mod tnlp;
 
