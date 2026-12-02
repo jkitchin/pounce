@@ -1,7 +1,9 @@
 //! The TNLP that lives on the solve stack and turns every evaluation into a
 //! suspension of the coroutine.
 
-use crate::{IterationInfo, Reply, Request, Shared, TnlpSpec, is_restoration};
+use crate::{
+    EvalKind, IterateSnapshot, IterationInfo, Reply, Request, Shared, TnlpSpec, is_restoration,
+};
 use pounce_common::types::{Index, Number};
 use pounce_nlp::alg_types::SolverReturn;
 use pounce_nlp::tnlp::{
@@ -26,14 +28,42 @@ pub(crate) struct YieldingTnlp {
     spec: Rc<TnlpSpec>,
     shared: Rc<Shared>,
     yield_iterations: bool,
+    want_iterate: bool,
 }
 
 impl YieldingTnlp {
-    pub(crate) fn new(spec: Rc<TnlpSpec>, shared: Rc<Shared>, yield_iterations: bool) -> Self {
+    pub(crate) fn new(
+        spec: Rc<TnlpSpec>,
+        shared: Rc<Shared>,
+        yield_iterations: bool,
+        want_iterate: bool,
+    ) -> Self {
         Self {
             spec,
             shared,
             yield_iterations,
+            want_iterate,
+        }
+    }
+
+    /// The caller's offered value of `kind` at exactly `x`, if any.
+    fn offered(&self, kind: EvalKind, x: &[Number]) -> Option<Reply> {
+        let offers = self.shared.offers.borrow();
+        let (bits, value) = offers[kind as usize].as_ref()?;
+        let same = bits.len() == x.len() && bits.iter().zip(x).all(|(b, v)| *b == v.to_bits());
+        if !same {
+            return None;
+        }
+        self.shared.offer_hits.set(self.shared.offer_hits.get() + 1);
+        Some(value.clone())
+    }
+
+    /// An offered value if there is one, else suspend and ask.
+    fn get(&self, kind: EvalKind, req: Request) -> Option<Reply> {
+        let x = req.x().expect("evaluation requests carry x");
+        match self.offered(kind, x) {
+            Some(v) => Some(v),
+            None => self.ask(req),
         }
     }
 
@@ -54,8 +84,13 @@ impl YieldingTnlp {
         Some(unsafe { (*y).suspend(req) })
     }
 
-    fn ask_vector(&self, req: Request, out: &mut [Number]) -> bool {
-        match self.ask(req) {
+    /// `kind` is `None` for the Hessian, which is never offered.
+    fn ask_vector(&self, kind: Option<EvalKind>, req: Request, out: &mut [Number]) -> bool {
+        let reply = match kind {
+            Some(k) => self.get(k, req),
+            None => self.ask(req),
+        };
+        match reply {
             Some(Reply::Vector(v)) if v.len() == out.len() => {
                 out.copy_from_slice(&v);
                 true
@@ -97,21 +132,25 @@ impl TNLP for YieldingTnlp {
     }
 
     fn eval_f(&mut self, x: &[Number], _new_x: bool) -> Option<Number> {
-        match self.ask(Request::F { x: x.to_vec() }) {
+        match self.get(EvalKind::F, Request::F { x: x.to_vec() }) {
             Some(Reply::Scalar(v)) => Some(v),
             _ => None,
         }
     }
 
     fn eval_grad_f(&mut self, x: &[Number], _new_x: bool, grad_f: &mut [Number]) -> bool {
-        self.ask_vector(Request::GradF { x: x.to_vec() }, grad_f)
+        self.ask_vector(
+            Some(EvalKind::GradF),
+            Request::GradF { x: x.to_vec() },
+            grad_f,
+        )
     }
 
     fn eval_g(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
         if self.spec.m == 0 {
             return true;
         }
-        self.ask_vector(Request::G { x: x.to_vec() }, g)
+        self.ask_vector(Some(EvalKind::G), Request::G { x: x.to_vec() }, g)
     }
 
     fn eval_jac_g(
@@ -131,7 +170,11 @@ impl TNLP for YieldingTnlp {
                     return true;
                 }
                 let Some(x) = x else { return false };
-                self.ask_vector(Request::JacG { x: x.to_vec() }, values)
+                self.ask_vector(
+                    Some(EvalKind::JacG),
+                    Request::JacG { x: x.to_vec() },
+                    values,
+                )
             }
         }
     }
@@ -161,6 +204,7 @@ impl TNLP for YieldingTnlp {
                 let Some(x) = x else { return false };
                 let lambda = lambda.map_or_else(|| vec![0.0; self.spec.m], <[Number]>::to_vec);
                 self.ask_vector(
+                    None,
                     Request::Hess {
                         x: x.to_vec(),
                         obj_factor,
@@ -188,6 +232,10 @@ impl TNLP for YieldingTnlp {
         self.yield_iterations
     }
 
+    fn wants_current_iterate(&self) -> bool {
+        self.want_iterate
+    }
+
     fn intermediate_callback(
         &mut self,
         stats: IterStats,
@@ -197,15 +245,35 @@ impl TNLP for YieldingTnlp {
         if !self.yield_iterations {
             return true;
         }
+        let restoration = is_restoration(stats.mode);
+        // Read the iterate before suspending: the window it lives in is
+        // swapped out while this solve is suspended.
+        let iterate = (self.want_iterate && !restoration)
+            .then(|| {
+                let objective = pounce_nlp::live_iterate::unscaled_objective(stats.obj_value)
+                    .unwrap_or(stats.obj_value);
+                pounce_nlp::live_iterate::with_current_user_iterate(|it| {
+                    Box::new(IterateSnapshot {
+                        x: it.x.clone(),
+                        objective,
+                        g: it.g.clone(),
+                        lambda: it.lambda.clone(),
+                        z_l: it.z_l.clone(),
+                        z_u: it.z_u.clone(),
+                    })
+                })
+            })
+            .flatten();
         let info = IterationInfo {
             iter: stats.iter,
-            restoration: is_restoration(stats.mode),
+            restoration,
             obj_value: stats.obj_value,
             inf_pr: stats.inf_pr,
             inf_du: stats.inf_du,
             mu: stats.mu,
             alpha_pr: stats.alpha_pr,
             alpha_du: stats.alpha_du,
+            iterate,
         };
         // A solve whose body has ended has nobody to ask; let it run out.
         !matches!(

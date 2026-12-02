@@ -20,7 +20,10 @@ use pounce_nlp::tnlp::{
     StartingPoint, TNLP,
 };
 use pounce_resumable::pipeline::{OptionValue, PipelineOutcome, StandardPipeline};
-use pounce_resumable::{Reply, Request, ResumableConfig, ResumableError, ResumableSolve, TnlpSpec};
+use pounce_resumable::{
+    EvalKind, IterationInfo, Reply, Request, ResumableConfig, ResumableError, ResumableSolve,
+    TnlpSpec,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -657,4 +660,289 @@ fn lockstep_rounds_match_solo_solves() {
         );
     }
     assert!(rounds > 1);
+}
+
+// ── offered values and the live iterate ─────────────────────────────
+
+/// What a configurable resumable run observed.
+struct Observed {
+    out: PipelineOutcome,
+    final_x: Vec<u64>,
+    final_lambda: Vec<u64>,
+    /// Requests the driver had to answer (evaluations only).
+    eval_requests: usize,
+    offer_hits: usize,
+    /// One entry per regular-mode iteration request that carried an iterate.
+    snapshots: Vec<(Index, Vec<u64>)>,
+}
+
+/// Answer every evaluation kind the model has at `x`, as offers.
+fn offer_everything(model: &dyn Model, solve: &mut ResumableSolve<PipelineOutcome>, x: &[Number]) {
+    let m = solve.spec().m;
+    let as_reply = |v: Option<Vec<Number>>| v.map_or(Reply::Failed, Reply::Vector);
+    solve
+        .offer(
+            EvalKind::F,
+            x,
+            model.f(x).map_or(Reply::Failed, Reply::Scalar),
+        )
+        .unwrap();
+    solve
+        .offer(EvalKind::GradF, x, as_reply(model.grad(x)))
+        .unwrap();
+    if m > 0 {
+        solve
+            .offer(EvalKind::G, x, Reply::Vector(model.g(x)))
+            .unwrap();
+        solve
+            .offer(EvalKind::JacG, x, Reply::Vector(model.jac(x)))
+            .unwrap();
+    }
+}
+
+fn run_configured(
+    model: &'static dyn Model,
+    cfg: ResumableConfig,
+    offer_all: bool,
+    mut on_iteration: impl FnMut(&IterationInfo),
+) -> Observed {
+    let spec = model.spec();
+    let pipe = StandardPipeline::new(&quiet(), spec.hess.is_some()).unwrap();
+    let mut solve = ResumableSolve::new(spec, cfg, move |t| pipe.run(t)).unwrap();
+    let mut scratch = Trace::default();
+    let (mut eval_requests, mut snapshots) = (0, Vec::new());
+    let mut reply = None;
+    loop {
+        let req = match solve.advance(reply.take()).unwrap() {
+            Some(r) => r.clone(),
+            None => break,
+        };
+        // The caller sees no callback window while every solve is suspended.
+        assert!(
+            !pounce_algorithm::intermediate::is_active(),
+            "window leaked to the caller"
+        );
+        reply = Some(match &req {
+            Request::Iteration(info) => {
+                if let Some(it) = &info.iterate {
+                    snapshots.push((info.iter, bits(&it.x)));
+                }
+                on_iteration(info);
+                Reply::Continue(true)
+            }
+            other => {
+                eval_requests += 1;
+                if offer_all {
+                    offer_everything(model, &mut solve, other.x().unwrap());
+                }
+                answer(model, other, &mut scratch)
+            }
+        });
+    }
+    let sol = solve.solution().unwrap();
+    Observed {
+        final_x: bits(&sol.x),
+        final_lambda: bits(&sol.lambda),
+        eval_requests,
+        offer_hits: solve.offer_hits(),
+        snapshots,
+        out: solve.into_outcome().unwrap(),
+    }
+}
+
+fn models() -> Vec<(&'static str, &'static dyn Model)> {
+    vec![
+        ("hs071_exact", &Hs071 { exact: true }),
+        ("hs071_lbfgs", &Hs071 { exact: false }),
+        ("rosenbrock", &Rosenbrock),
+        ("infeasible", &Infeasible),
+        ("log_domain", &LogDomain),
+    ]
+}
+
+/// Offering every kind at every request changes nothing the solve computes
+/// and removes requests: whatever was served from an offer is exactly what a
+/// request would have returned.
+#[test]
+fn offers_change_requests_not_results() {
+    for (name, model) in models() {
+        let (direct, td) = run_direct(model, None);
+        let o = run_configured(model, ResumableConfig::default(), true, |_| {});
+        assert_eq!(o.out.status, direct.status, "{name}");
+        assert_eq!(
+            o.out.statistics.iteration_count, direct.statistics.iteration_count,
+            "{name}"
+        );
+        assert_eq!(o.final_x, td.final_x, "{name}");
+        assert_eq!(o.final_lambda, td.final_lambda, "{name}");
+        // Every evaluation the direct run made was either asked or served.
+        assert_eq!(o.eval_requests + o.offer_hits, td.evals.len(), "{name}");
+        assert!(o.offer_hits > 0, "{name}: offers must be taken");
+    }
+}
+
+/// An offer is used only at exactly its point.
+#[test]
+fn offer_at_another_point_is_ignored() {
+    let mut s = hs071_solve(ResumableConfig::default());
+    let model = Hs071 { exact: true };
+    let mut t = Trace::default();
+    let first = s.advance(None).unwrap().unwrap().clone();
+    let mut nudged = first.x().unwrap().to_vec();
+    nudged[0] = f64::from_bits(nudged[0].to_bits() + 1);
+    // A deliberately wrong value at a neighbouring point.
+    s.offer(EvalKind::F, &nudged, Reply::Scalar(-1e300))
+        .unwrap();
+    s.offer(EvalKind::G, &nudged, Reply::Vector(vec![0.0, 0.0]))
+        .unwrap();
+    let mut reply = Some(answer(&model, &first, &mut t));
+    while let Some(r) = s.advance(reply.take()).unwrap() {
+        let r = r.clone();
+        reply = Some(answer(&model, &r, &mut t));
+    }
+    assert_eq!(s.offer_hits(), 0);
+    assert_eq!(
+        s.outcome().unwrap().status,
+        ApplicationReturnStatus::SolveSucceeded
+    );
+    assert!(
+        s.offer(EvalKind::G, &[1.0], Reply::Vector(vec![0.0, 0.0]))
+            .is_err()
+    );
+    assert!(
+        s.offer(EvalKind::G, &nudged, Reply::Vector(vec![0.0]))
+            .is_err()
+    );
+}
+
+/// Asking for the live iterate costs no evaluation and moves nothing, and
+/// the last snapshot is the point the solve reports.
+#[test]
+fn iterate_snapshots_are_free_and_end_at_the_solution() {
+    let cfg = ResumableConfig {
+        yield_iterations: true,
+        iterate_in_iterations: true,
+        ..ResumableConfig::default()
+    };
+    for (name, model) in models() {
+        let (direct, td) = run_direct(model, None);
+        let o = run_configured(model, cfg.clone(), false, |_| {});
+        assert_eq!(o.out.status, direct.status, "{name}");
+        assert_eq!(
+            o.eval_requests,
+            td.evals.len(),
+            "{name}: no extra evaluations"
+        );
+        assert_eq!(o.final_x, td.final_x, "{name}");
+        assert!(!o.snapshots.is_empty(), "{name}");
+        if direct.status == ApplicationReturnStatus::SolveSucceeded {
+            assert_eq!(
+                o.snapshots.last().unwrap().1,
+                td.final_x,
+                "{name}: last snapshot"
+            );
+        }
+    }
+}
+
+/// Several solves suspended *inside* their iteration callbacks at once, on
+/// one thread: each sees its own iterate at every iteration (the snapshots
+/// match the solve run alone), and none leaks its callback window to the
+/// caller or to another solve.
+#[test]
+fn interleaved_callback_windows_stay_separate() {
+    let cfg = ResumableConfig {
+        yield_iterations: true,
+        iterate_in_iterations: true,
+        ..ResumableConfig::default()
+    };
+    let starts = [[-1.2, 1.0], [0.0, 0.0], [2.0, -1.0]];
+    let make = |x0: [Number; 2]| {
+        let mut spec = Rosenbrock.spec();
+        spec.x0 = x0.to_vec();
+        let pipe = StandardPipeline::new(&quiet(), true).unwrap();
+        ResumableSolve::new(spec, cfg.clone(), move |t| pipe.run(t)).unwrap()
+    };
+    let snapshots_of = |solve: &mut ResumableSolve<PipelineOutcome>,
+                        reply: &mut Option<Reply>,
+                        log: &mut Vec<(Index, Vec<u64>)>|
+     -> bool {
+        let mut t = Trace::default();
+        match solve.advance(reply.take()).unwrap() {
+            None => false,
+            Some(r) => {
+                let r = r.clone();
+                *reply = Some(match &r {
+                    Request::Iteration(info) => {
+                        if let Some(it) = &info.iterate {
+                            log.push((info.iter, bits(&it.x)));
+                        }
+                        Reply::Continue(true)
+                    }
+                    other => answer(&Rosenbrock, other, &mut t),
+                });
+                true
+            }
+        }
+    };
+    let mut solves: Vec<_> = starts.iter().map(|&x0| make(x0)).collect();
+    let mut replies = vec![None; solves.len()];
+    let mut logs = vec![Vec::new(); solves.len()];
+    let mut live = vec![true; solves.len()];
+    while live.iter().any(|&l| l) {
+        for i in 0..solves.len() {
+            if live[i] {
+                live[i] = snapshots_of(&mut solves[i], &mut replies[i], &mut logs[i]);
+                assert!(!pounce_algorithm::intermediate::is_active());
+                assert!(pounce_nlp::live_iterate::current_user_iterate().is_none());
+            }
+        }
+    }
+    for (k, &x0) in starts.iter().enumerate() {
+        let mut solo = make(x0);
+        let (mut reply, mut log) = (None, Vec::new());
+        while snapshots_of(&mut solo, &mut reply, &mut log) {}
+        assert_eq!(logs[k], log, "start {k}");
+        assert!(log.len() > 5);
+    }
+}
+
+/// Dropping a solve suspended inside its callback leaves the caller's
+/// window as it was.
+#[test]
+fn drop_inside_callback_keeps_the_callers_window_clean() {
+    let cfg = ResumableConfig {
+        yield_iterations: true,
+        iterate_in_iterations: true,
+        ..ResumableConfig::default()
+    };
+    let mut s = hs071_solve(cfg);
+    let model = Hs071 { exact: true };
+    let mut t = Trace::default();
+    let mut reply = None;
+    loop {
+        let r = s.advance(reply.take()).unwrap().unwrap().clone();
+        if let Request::Iteration(info) = &r
+            && info.iter == 2
+        {
+            break;
+        }
+        reply = Some(match &r {
+            Request::Iteration(_) => Reply::Continue(true),
+            other => answer(&model, other, &mut t),
+        });
+    }
+    drop(s);
+    assert!(!pounce_algorithm::intermediate::is_active());
+    assert!(pounce_nlp::live_iterate::current_user_iterate().is_none());
+}
+
+#[test]
+fn iterate_without_iterations_is_rejected() {
+    let cfg = ResumableConfig {
+        iterate_in_iterations: true,
+        ..ResumableConfig::default()
+    };
+    let r = ResumableSolve::new(Rosenbrock.spec(), cfg, |_t| ());
+    assert!(matches!(r, Err(ResumableError::InvalidSpec(_))));
 }

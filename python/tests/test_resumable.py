@@ -255,3 +255,79 @@ def solo_unconstrained(s):
         (v,) = rosen_batch(req.kind, np.array([0]), req.x[None, :])
         s.provide(v)
     return s.result()
+
+
+# ── offered values ──────────────────────────────────────────────────
+
+
+def rosen_all(kind, starts, X, **extra):
+    """Every kind at once, as a dict: the requested one is answered and the
+    rest are offered."""
+    return {k: rosen_batch(k, starts, X) for k in ("f", "grad_f", "g", "jac_g")}
+
+
+def test_offers_cut_requests_and_change_nothing():
+    specs = [(2, -1.0), (2, 3.0), (3, 0.0), (3, 4.0)]
+    x0s = [np.full(n, -1.0) + 0.3 * i for i, (n, _) in enumerate(specs)]
+    plain, ps = solve_lockstep([rosen_solver(n, c) for n, c in specs], x0s, rosen_batch)
+    offered, os_ = solve_lockstep([rosen_solver(n, c) for n, c in specs], x0s, rosen_all)
+    for (xa, ia), (xb, ib) in zip(plain, offered):
+        np.testing.assert_array_equal(xa, xb)
+        assert ia["iter_count"] == ib["iter_count"]
+        assert ia["num_obj_evals"] == ib["num_obj_evals"]
+    requested = sum(os_["points"].values())
+    assert os_["offer_hits"] > 0
+    assert requested + os_["offer_hits"] == sum(ps["points"].values())
+    assert os_["calls"] < ps["calls"]
+
+
+def test_offer_is_used_only_at_its_point():
+    s = rosen_solver(2, -1.0)
+    s.start([-1.0, 1.0])
+    req = s.step()
+    bumped = req.x.copy()
+    bumped[0] = np.nextafter(bumped[0], np.inf)
+    s.offer("g", bumped, [123.0])
+    s.offer("f", bumped, -1e300)
+    (v,) = rosen_batch(req.kind, np.array([0]), req.x[None, :])
+    s.provide(v)
+    x, info = solo_unconstrained(s)
+    assert info["offer_hits"] == 0
+    assert info["status"] == 0
+
+
+def test_offer_errors():
+    s = rosen_solver(2, -1.0)
+    s.start([-1.0, 1.0])
+    req = s.step()
+    with pytest.raises(ValueError, match="cannot offer"):
+        s.offer("hess", req.x, [0.0])
+    with pytest.raises(ValueError):
+        s.offer("g", req.x, [1.0, 2.0])
+    with pytest.raises(ValueError, match="cannot offer"):
+        s.provide(rosen_batch(req.kind, np.array([0]), req.x[None, :])[0],
+                  extras={"iteration": True})
+
+
+# ── the live iterate ────────────────────────────────────────────────
+
+
+def test_iterate_rides_on_iteration_requests():
+    s = ResumableSolver(2, 1, g_l=[-1.0], g_u=[INF], options=QUIET,
+                        yield_iterations=True, iterate_in_iterations=True)
+    s.start([-1.2, 1.0])
+    last = None
+    while (req := s.step()).kind != "done":
+        if req.kind == "iteration":
+            it = req.iteration["iterate"]
+            assert it is not None
+            np.testing.assert_allclose(it["g"], [it["x"].sum()])
+            last = it
+            continue
+        (v,) = rosen_batch(req.kind, np.array([0]), req.x[None, :])
+        s.provide(v)
+    x, info = s.result()
+    np.testing.assert_array_equal(last["x"], x)
+    assert last["obj_val"] == pytest.approx(info["obj_val"])
+    with pytest.raises(ValueError, match="yield_iterations"):
+        ResumableSolver(2, 0, iterate_in_iterations=True)

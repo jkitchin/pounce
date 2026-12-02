@@ -41,14 +41,24 @@ def solve_lockstep(
             ``(k, m)``). Return one result per row: a float for ``"f"``, a
             1-D array for the rest, or ``None`` for an evaluation that
             failed at that point.
+
+            Or return a dict keyed by kind, holding the requested kind and
+            any others computed at the same points: those are *offered*, so
+            when a solver next needs them at exactly that point it does not
+            ask. The pairs worth offering are the ones the solver asks for
+            back to back at one point: ``"f"`` with ``"g"`` (a trial point)
+            and ``"grad_f"`` with ``"jac_g"`` (an accepted one); offering
+            ``"grad_f"`` with ``"f"`` also pays when trial points are usually
+            accepted. Offers never change a solve's result.
         on_iteration: optional ``on_iteration(start, info) -> bool`` for
             solvers built with ``yield_iterations=True``; ``False`` stops
             that solve. Without it, iteration requests are continued.
 
     Returns:
         ``(results, stats)``: ``results[i]`` is solver ``i``'s ``(x, info)``;
-        ``stats`` counts ``rounds`` and ``calls`` (``evaluate`` invocations)
-        and, per kind, the points evaluated.
+        ``stats`` counts ``rounds`` and ``calls`` (``evaluate`` invocations),
+        per kind the points requested, and ``offer_hits``: evaluations a
+        solver took from an offer instead of requesting.
     """
     if len(solvers) != len(x0s):
         raise ValueError("one starting point per solver")
@@ -86,12 +96,23 @@ def solve_lockstep(
             out = evaluate(kind, starts, X, **extra)
             stats["calls"] += 1
             stats["points"][kind] += len(members)
-            if len(out) != len(members):
-                raise ValueError(
-                    f"evaluate({kind!r}) returned {len(out)} results for "
-                    f"{len(members)} points"
-                )
-            for (i, _), v in zip(members, out):
-                solvers[i].provide(None if v is None else v, kind=kind)
+            if isinstance(out, dict):
+                if kind not in out:
+                    raise ValueError(
+                        f"evaluate({kind!r}) returned a dict without {kind!r}")
+                others = {k: v for k, v in out.items() if k != kind}
+                out = out[kind]
+            else:
+                others = {}
+            for k, vals in [(kind, out), *others.items()]:
+                if len(vals) != len(members):
+                    raise ValueError(
+                        f"evaluate({kind!r}) returned {len(vals)} {k!r} results "
+                        f"for {len(members)} points"
+                    )
+            for j, (i, _) in enumerate(members):
+                extras = {k: vals[j] for k, vals in others.items()} or None
+                solvers[i].provide(out[j], kind=kind, extras=extras)
     stats["points"] = dict(stats["points"])
+    stats["offer_hits"] = sum(s.offer_hits for s in solvers)
     return [s.result() for s in solvers], stats

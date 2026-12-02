@@ -26,9 +26,10 @@
 //! # Limits of the prototype
 //!
 //! * Not available on wasm32 (corosensei has no backend there).
-//! * One request per suspension. A trial point asks for `f` and then `g` at
-//!   the same `x` in two requests; answering both from one evaluation is the
-//!   caller's job for now (cache on `x`).
+//! * One request per suspension, but a caller can answer ahead: a trial
+//!   point asks for `f` and then `g` at the same `x`, an accepted one for
+//!   `grad_f` and then `jac_g`, and [`ResumableSolve::offer`] hands over the
+//!   partner with the first reply so the second is never asked.
 //! * The solve stack is a fixed-size allocation ([`ResumableConfig::stack_size`]);
 //!   it is reserved, not committed, so the default is generous.
 //! * Interleaving many solves on one thread costs wall time per step,
@@ -42,16 +43,21 @@
 //!
 //! # Thread-local state
 //!
-//! Solves interleaved on one thread share its thread-locals, so any one
-//! that is *held across an evaluation* would leak between them. None is on
-//! this path, as of writing: tag counters only need uniqueness; the FERAL /
-//! QP deadlines are scoped to one factorization (and set only on the convex
-//! and QP arms); `UserIterateGuard` and the intermediate context are
-//! installed around a callback fire only when the TNLP asks for the live
-//! iterate, which this one does not. A TNLP that did would have its guard
-//! open while suspended inside `intermediate_callback`, and a second solve's
-//! guard would then restore out of order. Re-check this list before adding
-//! thread-local state that spans a TNLP call.
+//! Solves interleaved on one thread share its thread-locals. The ones held
+//! across a TNLP call are the callback window: the intermediate context the
+//! interior-point loop installs around *every* regular-mode
+//! `intermediate_callback`, and the user-space iterate it installs when the
+//! TNLP asks for it. A solve suspended inside its callback would leave both
+//! visible to the caller and to the next solve, and the next solve's guards
+//! would clear or restore them out of order. So each [`ResumableSolve`]
+//! owns its window ([`pounce_algorithm::intermediate::swap_callback_window`]):
+//! it is swapped in for every resume and back out at every suspension, and
+//! for the unwind when an unfinished solve is dropped.
+//! `tests/parity.rs::interleaved_callback_windows_stay_separate` fails
+//! without the swap. The other thread-locals on this path are not held
+//! across a TNLP call: tag counters only need uniqueness, and the FERAL / QP
+//! deadlines are scoped to one factorization on the convex and QP arms.
+//! Re-check this before adding thread-local state that spans a TNLP call.
 
 mod tnlp;
 
@@ -59,6 +65,7 @@ pub mod pipeline;
 
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
+use pounce_algorithm::intermediate::{CallbackWindow, swap_callback_window};
 use pounce_common::types::{Index, Number};
 use pounce_nlp::return_codes::AlgorithmMode;
 use pounce_nlp::tnlp::TNLP;
@@ -212,7 +219,7 @@ impl Request {
 }
 
 /// Per-iteration summary carried by [`Request::Iteration`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IterationInfo {
     pub iter: Index,
     /// `true` while the restoration phase is iterating.
@@ -223,6 +230,57 @@ pub struct IterationInfo {
     pub mu: Number,
     pub alpha_pr: Number,
     pub alpha_du: Number,
+    /// The current iterate in the model's own units, with
+    /// [`ResumableConfig::iterate_in_iterations`]; `None` otherwise and
+    /// during restoration (which has no user-space iterate to report).
+    pub iterate: Option<Box<IterateSnapshot>>,
+}
+
+/// The live iterate at an iteration boundary, in the model's own units.
+/// Everything a caller needs to rank, deduplicate or report a paused solve
+/// without evaluating anything.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IterateSnapshot {
+    pub x: Vec<Number>,
+    /// Unscaled objective at `x`.
+    pub objective: Number,
+    /// Constraint values at `x`.
+    pub g: Vec<Number>,
+    pub lambda: Vec<Number>,
+    pub z_l: Vec<Number>,
+    pub z_u: Vec<Number>,
+}
+
+/// The evaluation kinds a caller may answer ahead of being asked
+/// ([`ResumableSolve::offer`]). The Hessian is not one: it depends on the
+/// multipliers as well as `x`, so an offer would rarely match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalKind {
+    F = 0,
+    GradF = 1,
+    G = 2,
+    JacG = 3,
+}
+
+impl EvalKind {
+    pub fn parse(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "f" => EvalKind::F,
+            "grad_f" => EvalKind::GradF,
+            "g" => EvalKind::G,
+            "jac_g" => EvalKind::JacG,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EvalKind::F => "f",
+            EvalKind::GradF => "grad_f",
+            EvalKind::G => "g",
+            EvalKind::JacG => "jac_g",
+        }
+    }
 }
 
 /// The caller's answer to a [`Request`].
@@ -242,6 +300,12 @@ pub enum Reply {
 pub struct ResumableConfig {
     /// Issue a [`Request::Iteration`] after every iteration.
     pub yield_iterations: bool,
+    /// Attach the live iterate ([`IterateSnapshot`]) to every regular-mode
+    /// [`Request::Iteration`]. Needs `yield_iterations`. It is assembled
+    /// from quantities the iteration has already computed; on a model with
+    /// fixed variables under `fixed_variable_treatment=make_parameter` it
+    /// also recovers their bound multipliers.
+    pub iterate_in_iterations: bool,
     /// Bytes reserved for the solve's stack. Reserved, not committed: pages
     /// are touched only as deep as the solve actually recurses.
     pub stack_size: usize,
@@ -251,6 +315,7 @@ impl Default for ResumableConfig {
     fn default() -> Self {
         Self {
             yield_iterations: false,
+            iterate_in_iterations: false,
             stack_size: 64 << 20,
         }
     }
@@ -291,6 +356,15 @@ pub(crate) struct Shared {
     /// rather than trusting a borrowed lifetime.
     pub(crate) yielder: Cell<*const Yielder<Reply, Request>>,
     pub(crate) solution: RefCell<Option<FinalSolution>>,
+    /// Values the caller answered ahead of being asked, one slot per
+    /// [`EvalKind`], keyed on the bit pattern of `x`. An evaluation at
+    /// exactly that point is served from here without suspending.
+    pub(crate) offers: RefCell<[Option<(Vec<u64>, Reply)>; 4]>,
+    pub(crate) offer_hits: Cell<usize>,
+}
+
+pub(crate) fn x_bits(x: &[Number]) -> Vec<u64> {
+    x.iter().map(|v| v.to_bits()).collect()
 }
 
 /// One solve driven by reverse communication. `R` is whatever the pipeline
@@ -299,7 +373,14 @@ pub struct ResumableSolve<R> {
     // Closure and result are boxed: corosensei moves both across the stack
     // switch by value and refuses anything over 1 KiB, and an application
     // (or a `SolveStatistics`) is far larger.
-    co: Coroutine<Reply, Request, Box<R>, DefaultStack>,
+    //
+    // `Option` only so `Drop` can unwind it while this solve's callback
+    // window is swapped in; it is `Some` for the solve's whole life.
+    co: Option<Coroutine<Reply, Request, Box<R>, DefaultStack>>,
+    /// This solve's share of the thread's callback state (see
+    /// [`pounce_algorithm::intermediate::swap_callback_window`]): swapped in
+    /// for every resume, back out at every suspension.
+    window: CallbackWindow,
     spec: Rc<TnlpSpec>,
     shared: Rc<Shared>,
     pending: Option<Request>,
@@ -325,12 +406,20 @@ impl<R: 'static> ResumableSolve<R> {
         let shared = Rc::new(Shared {
             yielder: Cell::new(std::ptr::null()),
             solution: RefCell::new(None),
+            offers: RefCell::new(Default::default()),
+            offer_hits: Cell::new(0),
         });
+        if config.iterate_in_iterations && !config.yield_iterations {
+            return Err(ResumableError::InvalidSpec(
+                "iterate_in_iterations needs yield_iterations".into(),
+            ));
+        }
         let stack = DefaultStack::new(config.stack_size)
             .map_err(|e| ResumableError::Stack(e.to_string()))?;
         let body_spec = Rc::clone(&spec);
         let body_shared = Rc::clone(&shared);
         let yield_iterations = config.yield_iterations;
+        let want_iterate = config.iterate_in_iterations;
         let pipeline: BoxedPipeline<R> = Box::new(pipeline);
         let co = Coroutine::with_stack(
             stack,
@@ -343,12 +432,14 @@ impl<R: 'static> ResumableSolve<R> {
                 }
                 body_shared.yielder.set(yielder as *const _);
                 let _clear = Clear(Rc::clone(&body_shared));
-                let tnlp = tnlp::YieldingTnlp::new(body_spec, body_shared, yield_iterations);
+                let tnlp =
+                    tnlp::YieldingTnlp::new(body_spec, body_shared, yield_iterations, want_iterate);
                 Box::new(pipeline(Rc::new(RefCell::new(tnlp))))
             },
         );
         Ok(Self {
-            co,
+            co: Some(co),
+            window: CallbackWindow::default(),
             spec,
             shared,
             pending: None,
@@ -374,6 +465,48 @@ impl<R: 'static> ResumableSolve<R> {
         self.outcome.as_ref()
     }
 
+    /// Answer an evaluation before the solver asks for it: the value of
+    /// `kind` at `x`. When the solve next needs `kind` at exactly this `x`
+    /// (bit for bit) it takes the offered value instead of suspending.
+    ///
+    /// This is how a caller whose model computes several quantities in one
+    /// pass (`f` with `g`, or a gradient with the Jacobian) hands them all
+    /// over at once. A trial point is asked for `f` and then `g`; an
+    /// accepted one for `grad_f` and then `jac_g`; offering the partner with
+    /// each reply removes one suspension in each pair. One offer is held per
+    /// kind; a newer one replaces it. An offer never changes what the solve
+    /// computes, only whether it has to ask: the parity tests run with every
+    /// kind offered at every request.
+    pub fn offer(
+        &mut self,
+        kind: EvalKind,
+        x: &[Number],
+        value: Reply,
+    ) -> Result<(), ResumableError> {
+        if x.len() != self.spec.n {
+            return Err(ResumableError::BadReply(format!(
+                "offered `{}` at a point of length {}, expected {}",
+                kind.name(),
+                x.len(),
+                self.spec.n
+            )));
+        }
+        let probe = match kind {
+            EvalKind::F => Request::F { x: Vec::new() },
+            EvalKind::GradF => Request::GradF { x: Vec::new() },
+            EvalKind::G => Request::G { x: Vec::new() },
+            EvalKind::JacG => Request::JacG { x: Vec::new() },
+        };
+        check_reply(&self.spec, &probe, &value)?;
+        self.shared.offers.borrow_mut()[kind as usize] = Some((x_bits(x), value));
+        Ok(())
+    }
+
+    /// Evaluations served from offers instead of a suspension, so far.
+    pub fn offer_hits(&self) -> usize {
+        self.shared.offer_hits.get()
+    }
+
     /// The point the TNLP's `finalize_solution` last reported.
     pub fn solution(&self) -> Option<FinalSolution> {
         self.shared.solution.borrow().clone()
@@ -390,11 +523,12 @@ impl<R: 'static> ResumableSolve<R> {
     /// A panic inside the solve propagates out of this call and leaves the
     /// solve finished without an outcome.
     pub fn advance(&mut self, reply: Option<Reply>) -> Result<Option<&Request>, ResumableError> {
-        if self.outcome.is_some() || self.co.done() {
+        let co = self.co.as_mut().expect("coroutine lives until drop");
+        if self.outcome.is_some() || co.done() {
             return Err(ResumableError::Finished);
         }
         let input = match (&self.pending, reply) {
-            (None, None) if !self.co.started() => Reply::Continue(true),
+            (None, None) if !co.started() => Reply::Continue(true),
             (None, _) => {
                 return Err(ResumableError::BadReply(
                     "the solve has not started; the first advance takes no reply".into(),
@@ -413,7 +547,29 @@ impl<R: 'static> ResumableSolve<R> {
             }
         };
         self.pending = None;
-        match self.co.resume(input) {
+        // Give the solve its own callback window for the duration of the
+        // resume, and put the caller's back however the resume ends (a panic
+        // in the solve unwinds through here).
+        struct Restore<'a> {
+            outer: Option<CallbackWindow>,
+            into: &'a mut CallbackWindow,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(outer) = self.outer.take() {
+                    *self.into = swap_callback_window(outer);
+                }
+            }
+        }
+        let outer = swap_callback_window(std::mem::take(&mut self.window));
+        let restore = Restore {
+            outer: Some(outer),
+            into: &mut self.window,
+        };
+        let co = self.co.as_mut().expect("coroutine lives until drop");
+        let result = co.resume(input);
+        drop(restore);
+        match result {
             CoroutineResult::Yield(req) => {
                 self.pending = Some(req);
                 Ok(self.pending.as_ref())
@@ -428,8 +584,21 @@ impl<R: 'static> ResumableSolve<R> {
     /// Consume the solve, returning the pipeline's result if it finished.
     /// Dropping an unfinished solve unwinds its stack, running every
     /// destructor on it; no further requests are issued.
-    pub fn into_outcome(self) -> Option<R> {
-        self.outcome
+    pub fn into_outcome(mut self) -> Option<R> {
+        self.outcome.take()
+    }
+}
+
+impl<R> Drop for ResumableSolve<R> {
+    fn drop(&mut self) {
+        // Unwinding an unfinished solve runs the guards on its stack, and
+        // they write the callback window: let them write this solve's, not
+        // the caller's.
+        if let Some(co) = self.co.take() {
+            let outer = swap_callback_window(std::mem::take(&mut self.window));
+            drop(co);
+            self.window = swap_callback_window(outer);
+        }
     }
 }
 

@@ -5,7 +5,7 @@
 use numpy::{IntoPyArray, PyArray1};
 use pounce_common::types::{Index, Number};
 use pounce_resumable::pipeline::{OptionValue, PipelineOutcome, StandardPipeline};
-use pounce_resumable::{Reply, Request, ResumableConfig, ResumableSolve, TnlpSpec};
+use pounce_resumable::{EvalKind, Reply, Request, ResumableConfig, ResumableSolve, TnlpSpec};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString};
@@ -72,6 +72,20 @@ fn to_request(py: Python<'_>, req: Option<&Request>) -> PyResult<PyEvalRequest> 
             d.set_item("mu", i.mu)?;
             d.set_item("alpha_pr", i.alpha_pr)?;
             d.set_item("alpha_du", i.alpha_du)?;
+            let iterate = match &i.iterate {
+                None => py.None(),
+                Some(it) => {
+                    let e = PyDict::new_bound(py);
+                    e.set_item("x", it.x.clone().into_pyarray_bound(py))?;
+                    e.set_item("obj_val", it.objective)?;
+                    e.set_item("g", it.g.clone().into_pyarray_bound(py))?;
+                    e.set_item("mult_g", it.lambda.clone().into_pyarray_bound(py))?;
+                    e.set_item("mult_x_L", it.z_l.clone().into_pyarray_bound(py))?;
+                    e.set_item("mult_x_U", it.z_u.clone().into_pyarray_bound(py))?;
+                    e.into_any().unbind()
+                }
+            };
+            d.set_item("iterate", iterate)?;
             Some(d.unbind())
         }
         _ => None,
@@ -114,7 +128,43 @@ pub struct PyResumableSolver {
     spec: TnlpSpec,
     options: Vec<(String, OptionValue)>,
     yield_iterations: bool,
+    iterate_in_iterations: bool,
     running: Option<Running>,
+}
+
+/// A Python value as the reply to `kind`. `None` is a failed evaluation.
+fn reply_for(
+    py: Python<'_>,
+    kind: &str,
+    value: Option<&Py<PyAny>>,
+    spec: &TnlpSpec,
+) -> PyResult<Reply> {
+    let Some(v) = value else {
+        return Ok(if kind == "iteration" {
+            Reply::Continue(true)
+        } else {
+            Reply::Failed
+        });
+    };
+    let len = match kind {
+        "f" => return Ok(Reply::Scalar(v.bind(py).extract::<f64>()?)),
+        "iteration" => return Ok(Reply::Continue(v.bind(py).is_truthy()?)),
+        "grad_f" => spec.n,
+        "g" => spec.m,
+        "jac_g" => spec.nnz_jac(),
+        "hess" => spec.nnz_hess(),
+        other => return Err(PyValueError::new_err(format!("unknown kind {other:?}"))),
+    };
+    Ok(Reply::Vector(extract_f64_vec(v, len, kind)?))
+}
+
+fn offer_kind(kind: &str) -> PyResult<EvalKind> {
+    EvalKind::parse(kind).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "cannot offer {kind:?}: only \"f\", \"grad_f\", \"g\" and \"jac_g\" can be \
+             answered ahead of the request"
+        ))
+    })
 }
 
 fn option_value(v: &Bound<'_, PyAny>, key: &str) -> PyResult<OptionValue> {
@@ -169,10 +219,14 @@ impl PyResumableSolver {
     ///     options: solver options. `solver_selection` is pinned to `"nlp"`.
     ///     yield_iterations: also return an `"iteration"` request after every
     ///         iteration; `provide(False)` there stops the solve.
+    ///     iterate_in_iterations: put the live iterate on each iteration
+    ///         request, as `req.iteration["iterate"]` (`x`, `obj_val`, `g`,
+    ///         `mult_g`, `mult_x_L`, `mult_x_U`; `None` during restoration).
+    ///         Needs `yield_iterations`. Costs no evaluation.
     #[new]
     #[pyo3(signature = (n, m, x_l=None, x_u=None, g_l=None, g_u=None,
                         jac_structure=None, hess_structure=None, options=None,
-                        yield_iterations=false))]
+                        yield_iterations=false, iterate_in_iterations=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         n: usize,
@@ -185,7 +239,13 @@ impl PyResumableSolver {
         hess_structure: Option<Py<PyAny>>,
         options: Option<Bound<'_, PyDict>>,
         yield_iterations: bool,
+        iterate_in_iterations: bool,
     ) -> PyResult<Self> {
+        if iterate_in_iterations && !yield_iterations {
+            return Err(PyValueError::new_err(
+                "iterate_in_iterations=True needs yield_iterations=True",
+            ));
+        }
         let clamp =
             |v: Vec<Number>| -> Vec<Number> { v.into_iter().map(|b| b.clamp(-INF, INF)).collect() };
         let (jac_rows, jac_cols) = match jac_structure {
@@ -226,6 +286,7 @@ impl PyResumableSolver {
             spec,
             options: opts,
             yield_iterations,
+            iterate_in_iterations,
             running: None,
         })
     }
@@ -259,6 +320,7 @@ impl PyResumableSolver {
             .map_err(PyValueError::new_err)?;
         let cfg = ResumableConfig {
             yield_iterations: self.yield_iterations,
+            iterate_in_iterations: self.iterate_in_iterations,
             ..ResumableConfig::default()
         };
         let solve = ResumableSolve::new(spec, cfg, move |tnlp| pipe.run(tnlp))
@@ -315,14 +377,22 @@ impl PyResumableSolver {
     ///
     /// `kind`, when given, must match the pending request: a cheap guard for
     /// a driver that answers out of order.
-    #[pyo3(signature = (value, kind=None))]
-    fn provide(&mut self, value: Option<Py<PyAny>>, kind: Option<&str>) -> PyResult<()> {
-        let spec_n = self.spec.n;
-        let spec_m = self.spec.m;
-        let nnz_jac = self.spec.nnz_jac();
-        let nnz_hess = self.spec.nnz_hess();
+    ///
+    /// `extras` answers other kinds at the same point ahead of being asked,
+    /// e.g. `provide(f, extras={"g": g})` for a model that computes both in
+    /// one pass: when the solver then needs `g` at this exact `x` it takes
+    /// the value instead of returning a request. See `offer`.
+    #[pyo3(signature = (value, kind=None, extras=None))]
+    fn provide(
+        &mut self,
+        py: Python<'_>,
+        value: Option<Py<PyAny>>,
+        kind: Option<&str>,
+        extras: Option<Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        let spec = self.spec.clone();
         let run = self.running()?;
-        let Some(req) = run.solve.pending() else {
+        let Some(req) = run.solve.pending().cloned() else {
             return Err(PyRuntimeError::new_err("no request is pending"));
         };
         if let Some(k) = kind
@@ -333,25 +403,54 @@ impl PyResumableSolver {
                 req.kind()
             )));
         }
-        let reply = Python::with_gil(|py| -> PyResult<Reply> {
-            let Some(v) = value else {
-                if matches!(req, Request::Iteration(_)) {
-                    return Ok(Reply::Continue(true));
-                }
-                return Ok(Reply::Failed);
+        let reply = reply_for(py, req.kind(), value.as_ref(), &spec)?;
+        if let Some(extras) = extras {
+            let Some(x) = req.x() else {
+                return Err(PyValueError::new_err(
+                    "extras need an evaluation point; the pending request is an iteration",
+                ));
             };
-            let len = match req {
-                Request::F { .. } => return Ok(Reply::Scalar(v.bind(py).extract::<f64>()?)),
-                Request::Iteration(_) => return Ok(Reply::Continue(v.bind(py).is_truthy()?)),
-                Request::GradF { .. } => spec_n,
-                Request::G { .. } => spec_m,
-                Request::JacG { .. } => nnz_jac,
-                Request::Hess { .. } => nnz_hess,
-            };
-            Ok(Reply::Vector(extract_f64_vec(&v, len, req.kind())?))
-        })?;
+            for (k, v) in extras.iter() {
+                let k: String = k.extract()?;
+                let ek = offer_kind(&k)?;
+                let v: Option<Py<PyAny>> = (!v.is_none()).then(|| v.unbind());
+                let r = reply_for(py, &k, v.as_ref(), &spec)?;
+                run.solve
+                    .offer(ek, x, r)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            }
+        }
         run.reply = Some(reply);
         Ok(())
+    }
+
+    /// Answer `kind` at `x` before the solver asks. The next time the solve
+    /// needs `kind` at exactly this `x` (bit for bit) it uses `value` and
+    /// does not return a request. One offer is held per kind; a newer one
+    /// replaces it. `kind` is `"f"`, `"grad_f"`, `"g"` or `"jac_g"`;
+    /// `value=None` offers a failed evaluation.
+    #[pyo3(signature = (kind, x, value))]
+    fn offer(
+        &mut self,
+        py: Python<'_>,
+        kind: &str,
+        x: Py<PyAny>,
+        value: Option<Py<PyAny>>,
+    ) -> PyResult<()> {
+        let spec = self.spec.clone();
+        let ek = offer_kind(kind)?;
+        let x = extract_f64_vec(&x, spec.n, "x")?;
+        let r = reply_for(py, kind, value.as_ref(), &spec)?;
+        self.running()?
+            .solve
+            .offer(ek, &x, r)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Evaluations served from offers instead of a request, so far.
+    #[getter]
+    fn offer_hits(&self) -> usize {
+        self.running.as_ref().map_or(0, |r| r.solve.offer_hits())
     }
 
     /// The request the solve is suspended on (`None` before the first step;
@@ -414,6 +513,7 @@ impl PyResumableSolver {
         info.set_item("num_obj_grad_evals", s.num_obj_grad_evals)?;
         info.set_item("num_constr_jac_evals", s.num_constr_jac_evals)?;
         info.set_item("num_hess_evals", s.num_hess_evals)?;
+        info.set_item("offer_hits", run.solve.offer_hits())?;
         let so = PyDict::new_bound(py);
         so.set_item("tried", out.second_opinion_tried.clone())?;
         so.set_item("promoted_by", out.second_opinion_promoted_by)?;
