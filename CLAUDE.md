@@ -18,7 +18,9 @@ Topic-specific notes live where they load only when relevant:
 `make coverage`) and uploads to Codecov. It runs on **pushes to `main` only** —
 plus `workflow_dispatch` for an on-demand run against a branch. It was on
 `pull_request` too until the wait proved indefensible: 33–40 minutes against
-ci.yml's ~10, holding every PR visibly un-green long after the checks that can
+ci.yml's ~10 when that was decided (it is now ~45 or 80–90 minutes depending
+on the runner; see the `timeout-minutes` comment in `coverage.yml`),
+holding every PR visibly un-green long after the checks that can
 reject it had passed, for a number nothing blocks on. The cost of that choice
 is the per-PR patch-coverage status, which was `informational` anyway; the
 other cost is that a PR editing `coverage.yml` no longer exercises it, so
