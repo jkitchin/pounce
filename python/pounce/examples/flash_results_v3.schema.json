@@ -434,7 +434,7 @@
     "cold": {
      "type": "object",
      "additionalProperties": false,
-     "description": "The unseeded exact arm (jkitchin/discopt#2395), kept apart from records so one-cell-per-(temperature, method) holds within each arm. A cold cell that fails or times out is recorded as failed, not dropped.",
+     "description": "The unseeded exact arm (jkitchin/discopt#2395), kept apart from records so one-cell-per-(temperature, method) holds within each arm. Every cold cell was run: it is certified or failed (a timeout is failed, not dropped); an arm that did not run is state not_run with no records. Producer obligations Draft 7 cannot express: exactly one record per (temperatures_k, methods) pair, every record's temperature_k is in this arm's temperatures_k, and this arm's temperatures_k is a subset of the main comparison's temperatures_k.",
      "required": [
       "state",
       "discopt_issue",
@@ -495,7 +495,7 @@
        "items": {
         "$ref": "#/definitions/coldRecord"
        },
-       "description": "Flat temperature/method cells. Producers must enforce exactly one cell for every (temperatures_k, methods) pair; Draft 7 cannot express that join."
+       "description": "Flat temperature/method cells, each certified or failed. See this arm's description for the producer obligations on temperatures and coverage."
       },
       "reason": {
        "type": [
@@ -1342,9 +1342,16 @@
        },
        "oracle": {
         "type": "null"
+       },
+       "objective": {
+        "type": "null"
+       },
+       "gap": {
+        "type": "null"
        }
       }
-     }
+     },
+     "description": "A cell that did not run, or ran and failed (including a time limit), reports no objective, bound or gap, even when the solver held an uncertified incumbent: a consumer must never read a failed cell as solved."
     }
    ]
   },
@@ -1401,7 +1408,6 @@
       },
       "state": {
        "enum": [
-        "not_run",
         "failed",
         "certified"
        ]

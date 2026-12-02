@@ -131,22 +131,24 @@ def test_seeded_and_unseeded_records_both_validate_in_the_main_arm():
 def test_a_cold_record_cannot_be_seeded():
     artifact = _artifact()
     artifact["comparison"]["cold"]["records"][0]["start"] = "pounce"
-    assert _errors(artifact), "the cold arm accepted a seeded record"
+    assert "'pounce' is not of type 'null'" in _errors(artifact)
 
 
 def test_the_cold_arm_is_exact_methods_only():
+    # Append rather than replace: replacing the only GDP record would also break the
+    # "complete arm contains gdp" rule and pass for that reason instead.
     artifact = _artifact()
-    record = artifact["comparison"]["cold"]["records"][0]
-    record.update(
-        method="scholtes",
-        state="local",
-        status="local_optimal",
-        gap_certified=False,
-        bound=None,
-        gap=None,
-        node_count=None,
+    local = next(
+        row
+        for row in _V2._artifact()["comparison"]["records"]
+        if row["state"] == "local"
     )
-    assert _errors(artifact), "the cold arm accepted a local Scholtes record"
+    artifact["comparison"]["cold"]["records"].append(
+        {**copy.deepcopy(local), "start": None}
+    )
+    errors = _errors(artifact)
+    assert "'scholtes' is not one of ['gdp', 'sos1']" in errors
+    assert "'local' is not one of ['failed', 'certified']" in errors
 
 
 @pytest.mark.parametrize("method", ["gdp", "sos1"])
@@ -157,10 +159,7 @@ def test_a_complete_cold_arm_requires_both_exact_methods(method):
     assert _errors(artifact), f"complete cold arm accepted without {method}"
 
 
-def test_a_failed_cold_cell_is_recorded_not_dropped():
-    # A time-limited cold solve is evidence too; the arm must be able to say so.
-    artifact = _artifact()
-    record = artifact["comparison"]["cold"]["records"][0]
+def _fail(record: dict) -> None:
     record.update(
         state="failed",
         status="time_limit",
@@ -176,7 +175,38 @@ def test_a_failed_cold_cell_is_recorded_not_dropped():
         oracle=None,
         error="time limit with no feasible point",
     )
+
+
+def test_a_failed_cold_cell_is_recorded_not_dropped():
+    # A time-limited cold solve is evidence too; the arm must be able to say so.
+    artifact = _artifact()
+    _fail(artifact["comparison"]["cold"]["records"][0])
     assert _errors(artifact) == []
+
+
+@pytest.mark.parametrize("arm", ["records", "cold"])
+@pytest.mark.parametrize("field", ["gap", "objective"])
+def test_a_failed_cell_cannot_report_a_result(arm, field):
+    # A consumer reading gap == 0 would take a timed-out cell as solved.
+    artifact = _artifact()
+    rows = artifact["comparison"]["records" if arm == "records" else "cold"]
+    rows = rows if arm == "records" else rows["records"]
+    record = next(row for row in rows if row["method"] == "gdp")
+    _fail(record)
+    assert _errors(artifact) == []
+    record[field] = 0.0
+    assert "0.0 is not of type 'null'" in _errors(artifact)
+
+
+def test_a_complete_cold_arm_cannot_consist_of_unrun_cells():
+    # Otherwise an arm could claim a finished 60 s run on stated hardware when
+    # nothing was solved.
+    artifact = _artifact()
+    for record in artifact["comparison"]["cold"]["records"]:
+        _fail(record)
+        record.update(state="not_run", status="not_run", node_count=None, wall_s=None)
+    errors = _errors(artifact)
+    assert errors.count("'not_run' is not one of ['failed', 'certified']") == 2
 
 
 @pytest.mark.parametrize("field", ["time_limit_s", "hardware"])
@@ -248,3 +278,21 @@ def test_the_cold_arm_names_its_issue():
     artifact = _artifact()
     artifact["comparison"]["cold"]["discopt_issue"] = "jkitchin/discopt#1526"
     assert _errors(artifact)
+
+
+_DISCOPT_1598 = _HERE / "data/discopt_1598_gate1_smoke_v2.json"
+
+
+def test_the_real_discopt_1598_artifact_maps_onto_version_3():
+    # The jkitchin/discopt#1598 Gate 1 artifact (discopt_benchmarks/results/issue1526/
+    # pounce_gate1_smoke_v2.json at discopt cf4cd37), with its 168 kB of POUNCE leg
+    # records dropped. Its 15 exact and Scholtes records were all seeded from POUNCE.
+    artifact = json.loads(_DISCOPT_1598.read_text(encoding="utf-8"))
+    assert len(artifact["comparison"]["records"]) == 15
+    assert list(jsonschema.Draft7Validator(_schema(2)).iter_errors(artifact)) == []
+
+    artifact["schema"] = "pounce-flash-results/3"
+    for row in artifact["comparison"]["records"]:
+        row["start"] = "pounce"
+    artifact["comparison"]["cold"] = _not_run_cold()
+    assert _errors(artifact) == []

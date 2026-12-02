@@ -126,9 +126,14 @@ bound at the root on that point, so a seeded certificate is a feasibility and re
 check of POUNCE's answer, not an independent one. The unseeded exact arm
 ([DiscOpt #2395](https://github.com/jkitchin/discopt/issues/2395)) sits beside the
 seeded records as `comparison.cold`, so each arm keeps one cell per temperature and
-method. Its records must have `start: null` and an exact method (GDP or SOS1), a
-cell that fails or times out is recorded as `failed` rather than dropped, and a
-completed cold arm states the time limit and hardware its result is claimed for.
+method. Its records must have `start: null` and an exact method (GDP or SOS1), and
+every one of them was run: it is `certified` or `failed`, so a cell that times out is
+recorded rather than dropped, and an arm that did not run is `not_run` with no
+records. A completed cold arm states the time limit and hardware its result is
+claimed for. In both arms a `failed` or `not_run` cell reports no objective, bound
+or gap, so a timeout cannot be read as solved. Two obligations fall on the producer
+because Draft 7 cannot express them: every cold record's temperature is in the cold
+arm's `temperatures_k`, and those temperatures are a subset of the main comparison's.
 Even an unseeded certificate on a zero objective shows that a point in the oracle's
 regime was found, not that the regime is unique; uniqueness needs the other
 regimes refuted separately.
