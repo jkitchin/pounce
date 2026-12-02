@@ -508,6 +508,7 @@ jobs:
           python -m pip install python/dist/*.whl
           python -c "import pounce; print('import ok:', pounce.__file__)"
           python -c "from importlib.resources import files; assert files('pounce.examples').joinpath('flash_results_v2.schema.json').is_file()"
+          python -c "from importlib.resources import files; assert files('pounce.examples').joinpath('flash_results_v3.schema.json').is_file()"
           # The console-script entry should now exist on PATH and shim
           # to the bundled binary. `--help` exercises the full execve
           # round-trip without needing an actual .nl input file.

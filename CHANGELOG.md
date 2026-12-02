@@ -9,6 +9,20 @@ changes.
 
 ## [Unreleased]
 
+### Added
+- **`pounce-flash-results/3`, a Gate 1 flash result contract that records
+  seeding provenance (gh#776, jkitchin/discopt#2395).** Every comparison
+  record now says whether its solve started from POUNCE's point (`start:
+  "pounce"`) or from no supplied point (`start: null`). On the
+  zero-objective flash a seeded exact certificate closes at the root on
+  POUNCE's own point, so version 2 could not tell a feasibility check of
+  POUNCE's answer from an independent cross-validation. The unseeded
+  GDP/SOS1 arm goes in a new `comparison.cold` block with its time limit
+  and hardware; a cold cell that times out is recorded as `failed`, not
+  dropped. Ships as `pounce.examples/flash_results_v3.schema.json`;
+  versions 1 and 2 are unchanged. The #1598 DiscOpt artifact and fresh
+  cold records from jkitchin/discopt#2397 both validate against it.
+
 ### Changed
 - **`InfeasibilityProof` is `#[non_exhaustive]` and has a third variant,
   `ParallelRows { first, second }` (gh#1277).** Code outside POUNCE that

@@ -66,6 +66,12 @@ from importlib.resources import files
 schema_path = files("pounce.examples").joinpath("flash_results_v2.schema.json")
 ```
 
+`pounce-flash-results/3` (`flash_results_v3.schema.json`) is version 2 plus
+seeding provenance: a `start` field on every comparison record (`"pounce"` or
+`null`) and a separate `comparison.cold` arm for the unseeded GDP/SOS1 solves of
+[DiscOpt #2395](https://github.com/jkitchin/discopt/issues/2395), stamped with
+their time limit and hardware. Versions 1 and 2 are unchanged.
+
 ## The model
 
 Ethane / n-butane, equimolar feed, 10 bar, Peng--Robinson with classical

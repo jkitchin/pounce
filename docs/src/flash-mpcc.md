@@ -117,6 +117,22 @@ uses `present: false` and `comparison_run: false`; the commit may be omitted or
 null. An installed DiscOpt environment may also report `not_run`, retaining its
 known provenance.
 
+Version 3, `pounce-flash-results/3` (`pounce.examples/flash_results_v3.schema.json`),
+adds seeding provenance and leaves versions 1 and 2 unchanged. Every comparison
+record carries `start`: `"pounce"` when the solve was started from POUNCE's point,
+`null` when no point was supplied. The distinction matters because the fixture's
+objective is zero: an exact solve handed POUNCE's point as an incumbent closes its
+bound at the root on that point, so a seeded certificate is a feasibility and regime
+check of POUNCE's answer, not an independent one. The unseeded exact arm
+([DiscOpt #2395](https://github.com/jkitchin/discopt/issues/2395)) sits beside the
+seeded records as `comparison.cold`, so each arm keeps one cell per temperature and
+method. Its records must have `start: null` and an exact method (GDP or SOS1), a
+cell that fails or times out is recorded as `failed` rather than dropped, and a
+completed cold arm states the time limit and hardware its result is claimed for.
+Even an unseeded certificate on a zero objective shows that a point in the oracle's
+regime was found, not that the regime is unique; uniqueness needs the other
+regimes refuted separately.
+
 ## Two findings
 
 **The supported route's second half needs a fallback on a square flash.**
