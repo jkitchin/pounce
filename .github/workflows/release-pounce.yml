@@ -142,9 +142,19 @@ jobs:
              "python/pounce/bin/${{ matrix.binary_name }}"
           ls -l python/pounce/bin/
 
+      # Two attempts, the second only if the first failed. Inside the
+      # manylinux container maturin-action fetches maturin with a bare
+      # `curl -L <release url> | tar -xz` (no --fail, no retry), and rustup
+      # and uv the same way, so an error page from GitHub's release-asset
+      # host kills the build before it compiles anything (three pushes to
+      # main on 2026-12-01; see ci.yml). A genuine build error still fails
+      # the job, after the second attempt. `with:` is shared through a YAML
+      # anchor so the two copies cannot drift.
       - name: Build wheel (maturin)
+        id: wheel
+        continue-on-error: true
         uses: PyO3/maturin-action@v1
-        with:
+        with: &release-wheel
           working-directory: python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
@@ -206,6 +216,10 @@ jobs:
               cp target/release/pounce python/pounce/bin/pounce
               ls -l python/pounce/bin/
             )
+      - name: Build wheel (maturin, second attempt)
+        if: steps.wheel.outcome == 'failure'
+        uses: PyO3/maturin-action@v1
+        with: *release-wheel
 
       # The guard that was missing (#452). Every pre-existing check ran on
       # the host that built the binary — the one platform where a glibc floor
