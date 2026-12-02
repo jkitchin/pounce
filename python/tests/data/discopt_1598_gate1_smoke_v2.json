@@ -1,0 +1,2149 @@
+{
+ "schema": "pounce-flash-results/2",
+ "issue": "gh#776 Gate 1",
+ "stamp": {
+  "repositories": {
+   "pounce": {
+    "commit": "7c550f0192fde407e644c4f9f75898c79297f83f",
+    "short": "7c550f01",
+    "describe": "v0.10.0-1210-g7c550f01",
+    "dirty": false
+   },
+   "discopt": {
+    "present": true,
+    "commit": "fc6c85fff99b6941173f0fc8f8a1878fed9fa423",
+    "comparison_run": true,
+    "reason": "Gate-1 reduced comparison completed by jkitchin/discopt#1526.",
+    "version": "0.9.1.dev0"
+   }
+  },
+  "model_data_revision": "b42d24bebfac5487",
+  "environment": {
+   "python": "3.13.5",
+   "platform": "Linux-6.6.114.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+   "machine": "x86_64",
+   "numpy": "2.5.3",
+   "scipy": "1.18.1",
+   "jax": "0.11.2",
+   "pounce": "0.12.0"
+  },
+  "model": {
+   "case": "ethane_n_butane_10bar",
+   "components": [
+    "ethane",
+    "n-butane"
+   ],
+   "critical_temperature_k": [
+    305.3,
+    425.1
+   ],
+   "critical_pressure_pa": [
+    4872000.0,
+    3796000.0
+   ],
+   "acentric_factor": [
+    0.1,
+    0.2
+   ],
+   "binary_interaction": [
+    [
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0
+    ]
+   ],
+   "feed_composition": [
+    0.5,
+    0.5
+   ],
+   "pressure_pa": 1000000.0,
+   "temperatures_k": [
+    250.0,
+    268.0,
+    300.0,
+    324.0,
+    350.0
+   ],
+   "equation_of_state": "Peng-Robinson, classical one-fluid mixing",
+   "constants_source": "Ethane and n-butane rows of phase_envelope.NATURAL_GAS (notebook 34 natural-gas demonstration); k_ij = 0.",
+   "provenance": "gh#776 Gate 1. Peng--Robinson, classical mixing, k_ij = 0; constants from phase_envelope.NATURAL_GAS. The bubble and dew temperatures are not asserted from a handbook -- they are located by the independent oracle in oracle.py and recorded in the manifest."
+  },
+  "started_utc": "2026-09-28T15:58:50Z",
+  "wall_s": 21.16080617904663
+ },
+ "config": {
+  "base_options": {
+   "print_level": 0,
+   "tol": 1e-08,
+   "max_iter": 300,
+   "bound_relax_factor": 0.0,
+   "honor_original_bounds": "yes"
+  },
+  "supported_route": "scholtes_then_ncp",
+  "tau_schedule": [
+   1.0,
+   0.1,
+   0.01,
+   0.001,
+   0.0001,
+   1e-05,
+   1e-06,
+   1e-07,
+   1e-08
+  ],
+  "controls": [
+   "none"
+  ],
+  "routes": {
+   "direct": "Direct POUNCE NLP formulation: H >= 0 with G*H <= 0.",
+   "ncp_eq": "Exact product / NCP equality, ordinary POUNCE.",
+   "ncp_eq_l1": "NCP equality through the opt-in l1 exact penalty-barrier wrapper.",
+   "ncp_eq_l1_fallback": "NCP equality, ordinary solve, l1 wrapper only after a restoration failure.",
+   "scholtes_warm_full": "Scholtes continuation with full primal/dual/barrier warm starts.",
+   "scholtes_then_ineq": "Scholtes continuation with full warm starts, then one direct G*H <= 0 solve seeded from it. Same feasible set as the NCP equality finish, without adding an equality row.",
+   "scholtes_then_ncp": "Gate 0's supported route: Scholtes continuation with full warm starts to locate the branch, then one exact-product NCP-equality solve seeded from it."
+  },
+  "legs": [
+   "up_cold",
+   "down_cold",
+   "up_warm",
+   "down_warm"
+  ]
+ },
+ "oracle": {
+  "rows": [
+   {
+    "temperature_k": 250.0,
+    "regime": "liquid",
+    "beta": 0.0,
+    "sum_x": 1.0,
+    "sum_y": 0.6657095878871,
+    "k": [
+     1.9086802495152808,
+     0.09131975048471919
+    ],
+    "residual": 0.0,
+    "trivial": false,
+    "ambiguous": false,
+    "no_incipient_phase": false,
+    "vapor_trial_sum": 0.6657095878871,
+    "liquid_trial_sum": 7.679824095391424,
+    "vapor_trial_stationary_points": [
+     [
+      "wilson_vapor",
+      0.6657095878871,
+      0.33429041211290034
+     ],
+     [
+      "wilson_liquid",
+      0.6657095878870997,
+      0.33429041211290045
+     ],
+     [
+      "wilson_vapor_cbrt",
+      0.6657095878870993,
+      0.33429041211290034
+     ],
+     [
+      "wilson_liquid_cbrt",
+      0.6657095878870997,
+      0.33429041211290045
+     ],
+     [
+      "pure_ethane",
+      0.6657095878870996,
+      0.33429041211290056
+     ],
+     [
+      "pure_n-butane",
+      0.6657095878870997,
+      0.33429041211290045
+     ]
+    ],
+    "liquid_trial_stationary_points": [
+     [
+      "wilson_vapor",
+      7.67982409539139,
+      -6.679824095391377
+     ],
+     [
+      "wilson_liquid",
+      7.679824095391421,
+      -6.679824095391401
+     ],
+     [
+      "wilson_vapor_cbrt",
+      7.679824095391405,
+      -6.679824095391402
+     ],
+     [
+      "wilson_liquid_cbrt",
+      7.679824095391424,
+      -6.679824095391371
+     ],
+     [
+      "pure_ethane",
+      7.679824095391414,
+      -6.679824095391372
+     ],
+     [
+      "pure_n-butane",
+      7.679824095391376,
+      -6.679824095391371
+     ]
+    ]
+   },
+   {
+    "temperature_k": 268.0,
+    "regime": "liquid",
+    "beta": 0.0,
+    "sum_x": 1.0,
+    "sum_y": 0.982665461889053,
+    "k": [
+     1.8778451053762133,
+     0.12215489462378665
+    ],
+    "residual": 0.0,
+    "trivial": false,
+    "ambiguous": false,
+    "no_incipient_phase": false,
+    "vapor_trial_sum": 0.982665461889053,
+    "liquid_trial_sum": 4.1726981919095705,
+    "vapor_trial_stationary_points": [
+     [
+      "wilson_vapor",
+      0.9826654618890526,
+      0.017334538110947317
+     ],
+     [
+      "wilson_liquid",
+      0.9826654618890525,
+      0.017334538110946984
+     ],
+     [
+      "wilson_vapor_cbrt",
+      0.9826654618890529,
+      0.01733453811094765
+     ],
+     [
+      "wilson_liquid_cbrt",
+      0.9826654618890525,
+      0.017334538110946984
+     ],
+     [
+      "pure_ethane",
+      0.982665461889053,
+      0.017334538110947317
+     ],
+     [
+      "pure_n-butane",
+      0.9826654618890523,
+      0.017334538110947095
+     ]
+    ],
+    "liquid_trial_stationary_points": [
+     [
+      "wilson_vapor",
+      4.172698191909561,
+      -3.1726981919095554
+     ],
+     [
+      "wilson_liquid",
+      4.1726981919095545,
+      -3.1726981919095474
+     ],
+     [
+      "wilson_vapor_cbrt",
+      4.1726981919095705,
+      -3.1726981919095483
+     ],
+     [
+      "wilson_liquid_cbrt",
+      4.17269819190956,
+      -3.17269819190955
+     ],
+     [
+      "pure_ethane",
+      4.172698191909555,
+      -3.17269819190955
+     ],
+     [
+      "pure_n-butane",
+      4.1726981919095465,
+      -3.1726981919095536
+     ]
+    ]
+   },
+   {
+    "temperature_k": 300.0,
+    "regime": "two_phase",
+    "beta": 0.5032612565513974,
+    "sum_x": 1.0,
+    "sum_y": 1.0,
+    "k": [
+     3.160062128414887,
+     0.31948353490271103
+    ],
+    "residual": 1.1102230246251565e-15,
+    "trivial": false,
+    "ambiguous": false,
+    "no_incipient_phase": false,
+    "vapor_trial_sum": 1.6822646262199101,
+    "liquid_trial_sum": 1.6870554228698824,
+    "vapor_trial_stationary_points": [
+     [
+      "wilson_vapor",
+      1.68226462621991,
+      -0.6822646262199099
+     ],
+     [
+      "wilson_liquid",
+      1.68226462621991,
+      -0.6822646262199101
+     ],
+     [
+      "wilson_vapor_cbrt",
+      1.68226462621991,
+      -0.6822646262199106
+     ],
+     [
+      "wilson_liquid_cbrt",
+      1.68226462621991,
+      -0.6822646262199104
+     ],
+     [
+      "pure_ethane",
+      1.6822646262199101,
+      -0.6822646262199101
+     ],
+     [
+      "pure_n-butane",
+      1.6822646262199101,
+      -0.6822646262199101
+     ]
+    ],
+    "liquid_trial_stationary_points": [
+     [
+      "wilson_vapor",
+      1.6870554228698817,
+      -0.6870554228698773
+     ],
+     [
+      "wilson_liquid",
+      1.687055422869882,
+      -0.68705542286988
+     ],
+     [
+      "wilson_vapor_cbrt",
+      1.6870554228698824,
+      -0.6870554228698769
+     ],
+     [
+      "wilson_liquid_cbrt",
+      1.6870554228698755,
+      -0.6870554228698824
+     ],
+     [
+      "pure_ethane",
+      1.6870554228698802,
+      -0.6870554228698806
+     ],
+     [
+      "pure_n-butane",
+      1.6870554228698804,
+      -0.6870554228698786
+     ]
+    ]
+   },
+   {
+    "temperature_k": 324.0,
+    "regime": "vapor",
+    "beta": 1.0,
+    "sum_x": 0.9877264313676929,
+    "sum_y": 1.0,
+    "k": [
+     4.173129712694668,
+     0.568061849037342
+    ],
+    "residual": 0.0,
+    "trivial": false,
+    "ambiguous": false,
+    "no_incipient_phase": false,
+    "vapor_trial_sum": 2.2432179743876186,
+    "liquid_trial_sum": 0.9877264313676929,
+    "vapor_trial_stationary_points": [
+     [
+      "wilson_vapor",
+      2.243217974387618,
+      -1.2432179743876182
+     ],
+     [
+      "wilson_liquid",
+      2.2432179743876186,
+      -1.2432179743876182
+     ],
+     [
+      "wilson_vapor_cbrt",
+      2.243217974387618,
+      -1.2432179743876182
+     ],
+     [
+      "wilson_liquid_cbrt",
+      2.2432179743876186,
+      -1.2432179743876186
+     ],
+     [
+      "pure_ethane",
+      2.2432179743876186,
+      -1.2432179743876177
+     ],
+     [
+      "pure_n-butane",
+      2.2432179743876177,
+      -1.2432179743876182
+     ]
+    ],
+    "liquid_trial_stationary_points": [
+     [
+      "wilson_vapor",
+      0.9877264313676909,
+      0.01227356863230844
+     ],
+     [
+      "wilson_liquid",
+      0.9877264313676916,
+      0.012273568632309662
+     ],
+     [
+      "wilson_vapor_cbrt",
+      0.9877264313676911,
+      0.012273568632307663
+     ],
+     [
+      "wilson_liquid_cbrt",
+      0.9877264313676922,
+      0.012273568632307663
+     ],
+     [
+      "pure_ethane",
+      0.9877264313676929,
+      0.012273568632307663
+     ],
+     [
+      "pure_n-butane",
+      0.9877264313676912,
+      0.012273568632307774
+     ]
+    ]
+   },
+   {
+    "temperature_k": 350.0,
+    "regime": "vapor",
+    "beta": 1.0,
+    "sum_x": 0.6223513081089358,
+    "sum_y": 1.0,
+    "k": [
+     3.2374287876456074,
+     0.5913265766504262
+    ],
+    "residual": 0.0,
+    "trivial": false,
+    "ambiguous": false,
+    "no_incipient_phase": false,
+    "vapor_trial_sum": 1.0,
+    "liquid_trial_sum": 0.6223513081089358,
+    "vapor_trial_stationary_points": [
+     [
+      "wilson_vapor (trivial)",
+      1.0000000000000002,
+      0.0
+     ],
+     [
+      "wilson_liquid (trivial)",
+      1.0000000000000004,
+      0.0
+     ],
+     [
+      "wilson_vapor_cbrt (trivial)",
+      1.0000000000000004,
+      0.0
+     ],
+     [
+      "wilson_liquid_cbrt (trivial)",
+      1.0000000000000007,
+      0.0
+     ],
+     [
+      "pure_ethane (trivial)",
+      1.0000000000000004,
+      0.0
+     ],
+     [
+      "pure_n-butane (trivial)",
+      1.0000000000000002,
+      0.0
+     ]
+    ],
+    "liquid_trial_stationary_points": [
+     [
+      "wilson_vapor (trivial)",
+      1.0000000000000002,
+      0.0
+     ],
+     [
+      "wilson_liquid",
+      0.6223513081089358,
+      0.37764869189106487
+     ],
+     [
+      "wilson_vapor_cbrt (trivial)",
+      1.0000000000000004,
+      0.0
+     ],
+     [
+      "wilson_liquid_cbrt",
+      0.622351308108934,
+      0.37764869189106565
+     ],
+     [
+      "pure_ethane (trivial)",
+      1.0000000000000004,
+      0.0
+     ],
+     [
+      "pure_n-butane",
+      0.6223513081089347,
+      0.37764869189106476
+     ]
+    ]
+   }
+  ],
+  "switch_temperatures_k": {
+   "bubble_k": 268.88963103249023,
+   "dew_k": 323.38493379633
+  },
+  "method": "Michelsen tangent-plane stability with a multistart, per phase label; Rachford-Rice with a Newton polish for the two-phase solve. Shares only `log_fugacity_coefficients` with the model."
+ },
+ "hysteresis": {
+  "disagreements": {
+   "up_cold vs down_cold": [],
+   "up_cold vs up_warm": [],
+   "up_cold vs down_warm": [],
+   "down_cold vs up_warm": [],
+   "down_cold vs down_warm": [],
+   "up_warm vs down_warm": []
+  },
+  "iterations": {
+   "up_cold": 612,
+   "down_cold": 612,
+   "up_warm": 561,
+   "down_warm": 554
+  },
+  "failures": {
+   "up_cold": 0,
+   "down_cold": 0,
+   "up_warm": 0,
+   "down_warm": 0
+  },
+  "cold_legs_agree": true,
+  "path_dependent": false
+ },
+ "legs": [],
+ "comparison": {
+  "state": "complete",
+  "discopt_issue": "jkitchin/discopt#1526",
+  "temperatures_k": [
+   250.0,
+   268.0,
+   300.0,
+   324.0,
+   350.0
+  ],
+  "methods": [
+   "gdp",
+   "sos1",
+   "scholtes"
+  ],
+  "records": [
+   {
+    "temperature_k": 250.0,
+    "method": "gdp",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 7.918444920971524,
+    "point": {
+     "beta": 2.241065413033534e-12,
+     "x": [
+      0.49999999999914435,
+      0.5000000000004995
+     ],
+     "y": [
+      0.635313371172892,
+      0.030396216729746055
+     ],
+     "sum_x": 0.9999999999979803,
+     "sum_y": 0.6657095879026286,
+     "compressibility": {
+      "liquid": 0.03564187179430636,
+      "vapor": 0.8366324685837543
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_1_below",
+     "regime": "liquid",
+     "active_branches": {
+      "vapor": [
+       "amount_zero"
+      ],
+      "liquid": [
+       "slack_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 5.573319583618286e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 4.218847493575595e-15,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 1.4642800860720229e-13,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 8.999745393367675e-13,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 2.0197177263935583e-12,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 2.241065413033534e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 2.241065413033534e-12,
+     "x_error": 8.556488850786081e-13,
+     "y_error": 1.6359580357061532e-11,
+     "sum_x_error": 2.0197177263980848e-12,
+     "sum_y_error": 1.5528578423129602e-11,
+     "z_liquid_error": 8.798239914398209e-13,
+     "z_vapor_error": 7.007727731433988e-13,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 250.0,
+    "method": "sos1",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 6.372350894991541,
+    "point": {
+     "beta": 2.7048355465721335e-12,
+     "x": [
+      0.49999999999902867,
+      0.5000000000006647
+     ],
+     "y": [
+      0.6353133711707146,
+      0.03039621672985546
+     ],
+     "sum_x": 0.9999999999978727,
+     "sum_y": 0.6657095879005593,
+     "compressibility": {
+      "liquid": 0.03564187179441509,
+      "vapor": 0.8366324685836611
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_1_below",
+     "regime": "liquid",
+     "active_branches": {
+      "vapor": [
+       "amount_zero"
+      ],
+      "liquid": [
+       "slack_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 6.09734485124136e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 9.159339953157541e-16,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 1.292238885342023e-13,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 7.940800794692393e-13,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 2.1272983374785085e-12,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 2.7048355465721335e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 2.7048355465721335e-12,
+     "x_error": 9.713341242445495e-13,
+     "y_error": 1.4182210961166675e-11,
+     "sum_x_error": 2.1272983374842624e-12,
+     "sum_y_error": 1.3459344749833235e-11,
+     "z_liquid_error": 7.710984628594986e-13,
+     "z_vapor_error": 6.076250613773482e-13,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 250.0,
+    "method": "scholtes",
+    "state": "local",
+    "status": "local_optimal",
+    "gap_certified": false,
+    "objective": 0.0,
+    "bound": null,
+    "gap": null,
+    "node_count": 0,
+    "wall_s": 0.10709170298650861,
+    "point": {
+     "beta": 1.941311380471744e-08,
+     "x": [
+      0.4999999973731461,
+      0.5000000091164718
+     ],
+     "y": [
+      0.6353133680878188,
+      0.030396217279423675
+     ],
+     "sum_x": 1.000000006489618,
+     "sum_y": 0.6657095853672425,
+     "compressibility": {
+      "liquid": 0.03564187186882599,
+      "vapor": 0.8366324682861364
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_1_below",
+     "regime": "liquid",
+     "active_branches": {
+      "vapor": [
+       "amount_zero"
+      ],
+      "liquid": [
+       "slack_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 5.551115123125783e-17,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 7.216449660063518e-16,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 2.7755575615628914e-17,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 2.220446049250313e-16,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 6.489617954130722e-09,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 6.489617954130722e-09,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 6.489617863091903e-09,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": 0.00010000000000000002
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 6.489617954130722e-09,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 1.941311380471744e-08,
+     "x_error": 9.11647179968611e-09,
+     "y_error": 3.068713616549701e-09,
+     "sum_x_error": 6.489617954130722e-09,
+     "sum_y_error": 2.5198575448470706e-09,
+     "z_liquid_error": 7.363980258912051e-11,
+     "z_vapor_error": 2.9691715752733217e-10,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 268.0,
+    "method": "gdp",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 16.283300353970844,
+    "point": {
+     "beta": 1.8087442970729498e-12,
+     "x": [
+      0.4999999999988946,
+      0.5000000000004537
+     ],
+     "y": [
+      0.9226467639271589,
+      0.060018697972879786
+     ],
+     "sum_x": 0.9999999999983225,
+     "sum_y": 0.9826654619000409,
+     "compressibility": {
+      "liquid": 0.034861999849672726,
+      "vapor": 0.865275655045957
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_1_below",
+     "regime": "liquid",
+     "active_branches": {
+      "vapor": [
+       "amount_zero"
+      ],
+      "liquid": [
+       "slack_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 3.4217073618947325e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 9.048317650695026e-15,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 6.870198854258547e-14,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 5.513436929227566e-13,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 1.6775469902055773e-12,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 1.8087442970729498e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 1.8087442970729498e-12,
+     "x_error": 1.1053935544680371e-12,
+     "y_error": 1.1851852832478471e-11,
+     "sum_x_error": 1.6775469902086115e-12,
+     "sum_y_error": 1.0987877274715174e-11,
+     "z_liquid_error": 5.37778155340618e-13,
+     "z_vapor_error": 3.695932448977146e-13,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 268.0,
+    "method": "sos1",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 6.55980729899602,
+    "point": {
+     "beta": 2.2008365798484636e-12,
+     "x": [
+      0.4999999999986651,
+      0.5000000000005609
+     ],
+     "y": [
+      0.9226467639443471,
+      0.060018697971723246
+     ],
+     "sum_x": 0.9999999999980063,
+     "sum_y": 0.9826654619160768,
+     "compressibility": {
+      "liquid": 0.03486199984897138,
+      "vapor": 0.8652756550464732
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_1_below",
+     "regime": "liquid",
+     "active_branches": {
+      "vapor": [
+       "amount_zero"
+      ],
+      "liquid": [
+       "slack_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 4.073963388862012e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 6.800116025829084e-15,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 1.5642435263751864e-13,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 1.2554679518217426e-12,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 1.993738507617468e-12,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 2.2008365798484636e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 2.2008365798484636e-12,
+     "x_error": 1.334876653658057e-12,
+     "y_error": 2.9039992632817757e-11,
+     "sum_x_error": 1.993738507621856e-12,
+     "sum_y_error": 2.7023827620098473e-11,
+     "z_liquid_error": 1.2391268566780411e-12,
+     "z_vapor_error": 8.857359290459499e-13,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 268.0,
+    "method": "scholtes",
+    "state": "local",
+    "status": "local_optimal",
+    "gap_certified": false,
+    "objective": 0.0,
+    "bound": null,
+    "gap": null,
+    "node_count": 0,
+    "wall_s": 0.1206309319823049,
+    "point": {
+     "beta": 2.918831676805484e-07,
+     "x": [
+      0.4999998766365509,
+      0.5000001284231692
+     ],
+     "y": [
+      0.9226465475677119,
+      0.06001871295775506
+     ],
+     "sum_x": 1.0000000050597202,
+     "sum_y": 0.982665260525467,
+     "compressibility": {
+      "liquid": 0.03486200113428357,
+      "vapor": 0.8652756485317662
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_1_below",
+     "regime": "liquid",
+     "active_branches": {
+      "vapor": [
+       "amount_zero"
+      ],
+      "liquid": [
+       "slack_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 1.1102230246251565e-16,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 1.609823385706477e-15,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 2.7755575615628914e-17,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 1.1102230246251565e-16,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 5.059720198374862e-09,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 5.059720198374862e-09,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 5.059718721527703e-09,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": 0.00010000000000000002
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 5.059720198374862e-09,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 2.918831676805484e-07,
+     "x_error": 1.284231692100235e-07,
+     "y_error": 2.1634759517219493e-07,
+     "sum_x_error": 5.059720198374862e-09,
+     "sum_y_error": 2.0136358602762527e-07,
+     "z_liquid_error": 1.2840730631569208e-09,
+     "z_vapor_error": 6.51382126015676e-09,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 300.0,
+    "method": "gdp",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 9.064757393993204,
+    "point": {
+     "beta": 0.5032612565514706,
+     "x": [
+      0.23956966607114788,
+      0.7604303339279636
+     ],
+     "y": [
+      0.757055028868516,
+      0.24294497113055272
+     ],
+     "sum_x": 0.9999999999984333,
+     "sum_y": 0.9999999999983817,
+     "compressibility": {
+      "liquid": 0.03657244602141207,
+      "vapor": 0.872900776668674
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_0_above",
+     "regime": "two_phase",
+     "active_branches": {
+      "vapor": [
+       "slack_zero"
+      ],
+      "liquid": [
+       "slack_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 4.550804177938517e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 7.771561172376096e-16,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 4.440892098500626e-16,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 7.008282842946301e-16,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 8.14408104898216e-13,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 1.6182610806936282e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 7.316369732279782e-14,
+     "x_error": 6.329381463388017e-13,
+     "y_error": 7.271960811294775e-13,
+     "sum_x_error": 1.566746732351021e-12,
+     "sum_y_error": 1.6182610806936282e-12,
+     "z_liquid_error": 3.969047313034935e-15,
+     "z_vapor_error": 5.262457136723242e-14,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 300.0,
+    "method": "sos1",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 12.745340535009746,
+    "point": {
+     "beta": 0.5032612565547006,
+     "x": [
+      0.23956966606767843,
+      0.7604303339311627
+     ],
+     "y": [
+      0.7570550288683581,
+      0.24294497113045663
+     ],
+     "sum_x": 0.999999999997974,
+     "sum_y": 0.999999999997927,
+     "compressibility": {
+      "liquid": 0.03657244602101984,
+      "vapor": 0.8729007766688802
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_0_above",
+     "regime": "two_phase",
+     "active_branches": {
+      "vapor": [
+       "slack_zero"
+      ],
+      "liquid": [
+       "slack_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 5.864198016070077e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 1.887379141862766e-15,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 1.316316847188581e-13,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 4.2187087156975167e-13,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 1.0432648281254863e-12,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 1.5031359298163573e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 3.3031355428647657e-12,
+     "x_error": 3.7250758033735565e-12,
+     "y_error": 8.850697952311748e-13,
+     "sum_x_error": 2.026045997638448e-12,
+     "sum_y_error": 2.0730084315800923e-12,
+     "z_liquid_error": 3.8825886949922506e-13,
+     "z_vapor_error": 1.5354384430565915e-13,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 300.0,
+    "method": "scholtes",
+    "state": "local",
+    "status": "local_optimal",
+    "gap_certified": false,
+    "objective": 0.0,
+    "bound": null,
+    "gap": null,
+    "node_count": 0,
+    "wall_s": 0.10132568399421871,
+    "point": {
+     "beta": 0.503261256823647,
+     "x": [
+      0.23956966600195947,
+      0.7604303341414776
+     ],
+     "y": [
+      0.7570550286578427,
+      0.24294497120057917
+     ],
+     "sum_x": 1.000000000143437,
+     "sum_y": 0.9999999998584218,
+     "compressibility": {
+      "liquid": 0.0365724460222541,
+      "vapor": 0.8729007766483871
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_0_above",
+     "regime": "two_phase",
+     "active_branches": {
+      "vapor": [
+       "slack_zero"
+      ],
+      "liquid": [
+       "slack_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 2.7755575615628914e-17,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 2.3314683517128287e-15,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 2.7755575615628914e-17,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 6.661338147750939e-16,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 1.434370400232865e-10,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 1.434370400232865e-10,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 7.125081965657883e-11,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": 0.00010000000000000002
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 1.434370400232865e-10,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 2.7224955623239566e-10,
+     "x_error": 2.1288115714668265e-10,
+     "y_error": 2.1140045269874008e-10,
+     "sum_x_error": 1.434370400232865e-10,
+     "sum_y_error": 1.415781936131566e-10,
+     "z_liquid_error": 8.460038225521771e-13,
+     "z_vapor_error": 2.0339618878040255e-11,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 324.0,
+    "method": "gdp",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 16.095775847992627,
+    "point": {
+     "beta": 0.9999999999983322,
+     "x": [
+      0.11834360532003231,
+      0.8693828260462008
+     ],
+     "y": [
+      0.5000000000002979,
+      0.49999999999908806
+     ],
+     "sum_x": 0.9877264313663191,
+     "sum_y": 0.9999999999983528,
+     "compressibility": {
+      "liquid": 0.0373915038776333,
+      "vapor": 0.8564232770532704
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_0_above",
+     "regime": "vapor",
+     "active_branches": {
+      "vapor": [
+       "slack_zero"
+      ],
+      "liquid": [
+       "amount_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 3.486655408835304e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 2.711719737646945e-14,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 9.522330840505688e-14,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 9.767672781713088e-13,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 1.6472379016335975e-12,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 1.6677770275919102e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 1.6677770275919102e-12,
+     "x_error": 3.6923936130861534e-12,
+     "y_error": 9.119371924271036e-13,
+     "sum_x_error": 1.3737899706711687e-12,
+     "sum_y_error": 1.6472379016363448e-12,
+     "z_liquid_error": 9.566861192134013e-13,
+     "z_vapor_error": 1.2734258092450546e-13,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 324.0,
+    "method": "sos1",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 7.350555529992562,
+    "point": {
+     "beta": 0.9999999999976501,
+     "x": [
+      0.11834360532387221,
+      0.8693828260418759
+     ],
+     "y": [
+      0.500000000000566,
+      0.4999999999987963
+     ],
+     "sum_x": 0.9877264313657482,
+     "sum_y": 0.9999999999983716,
+     "compressibility": {
+      "liquid": 0.037391503878589895,
+      "vapor": 0.8564232770531982
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_0_above",
+     "regime": "vapor",
+     "active_branches": {
+      "vapor": [
+       "slack_zero"
+      ],
+      "liquid": [
+       "amount_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 3.3584246494910985e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 9.71445146547012e-16,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 2.7755575615628914e-16,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 2.1094237467877974e-15,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 1.6283641102138906e-12,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 1.415082240594143e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 2.3498980539216063e-12,
+     "x_error": 2.09232631220857e-12,
+     "y_error": 1.2037038032985947e-12,
+     "sum_x_error": 1.944666649933424e-12,
+     "sum_y_error": 1.628364110217717e-12,
+     "z_liquid_error": 9.020562075079397e-17,
+     "z_vapor_error": 5.517808432387028e-14,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 324.0,
+    "method": "scholtes",
+    "state": "local",
+    "status": "local_optimal",
+    "gap_certified": false,
+    "objective": 0.0,
+    "bound": null,
+    "gap": null,
+    "node_count": 0,
+    "wall_s": 0.1128878919989802,
+    "point": {
+     "beta": 0.9999995946829355,
+     "x": [
+      0.11834364211199663,
+      0.8693825731308054
+     ],
+     "y": [
+      0.5000001546918973,
+      0.49999985028287913
+     ],
+     "sum_x": 0.987726215242802,
+     "sum_y": 1.0000000049747766,
+     "compressibility": {
+      "liquid": 0.037391503513562546,
+      "vapor": 0.8564233065692217
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "three_real_roots"
+     },
+     "nontrivial_branch": "component_0_above",
+     "regime": "vapor",
+     "active_branches": {
+      "vapor": [
+       "slack_zero"
+      ],
+      "liquid": [
+       "amount_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 1.1102230246251565e-16,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 1.0547118733938987e-15,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 1.1102230246251565e-16,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 9.992007221626409e-16,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 4.974776590671581e-09,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 4.974776590671581e-09,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 4.974774574309737e-09,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": 0.00010000000000000002
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 4.974776590671581e-09,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 4.053170644668924e-07,
+     "x_error": 2.529131628570269e-07,
+     "y_error": 1.5469189729167e-07,
+     "sum_x_error": 2.1612489087274867e-07,
+     "sum_y_error": 4.974776590671581e-09,
+     "z_liquid_error": 3.6502743883115585e-10,
+     "z_vapor_error": 2.9516078692282122e-08,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 350.0,
+    "method": "gdp",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 11.614387544977944,
+    "point": {
+     "beta": 0.9999999999981862,
+     "x": [
+      0.09611814636229059,
+      0.5262331617461644
+     ],
+     "y": [
+      0.5000000000002784,
+      0.49999999999950256
+     ],
+     "sum_x": 0.6223513081084581,
+     "sum_y": 0.9999999999984177,
+     "compressibility": {
+      "liquid": 0.03869043219988475,
+      "vapor": 0.8882210450058381
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "one_real_root"
+     },
+     "nontrivial_branch": "component_0_above",
+     "regime": "vapor",
+     "active_branches": {
+      "vapor": [
+       "slack_zero"
+      ],
+      "liquid": [
+       "amount_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 4.587441537751147e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 9.992007221626409e-16,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 4.4529050585717656e-14,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 7.994646611386713e-13,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 1.5822898546929032e-12,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 1.8137713553301182e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 1.8137713553301182e-12,
+     "x_error": 1.8701429294054606e-12,
+     "y_error": 4.974354261833014e-13,
+     "sum_x_error": 4.777289674962049e-13,
+     "sum_y_error": 1.5822898546957731e-12,
+     "z_liquid_error": 8.089640068931203e-13,
+     "z_vapor_error": 6.794564910705958e-14,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 350.0,
+    "method": "sos1",
+    "state": "certified",
+    "status": "optimal",
+    "gap_certified": true,
+    "objective": 0.0,
+    "bound": 0.0,
+    "gap": 0.0,
+    "node_count": 1,
+    "wall_s": 6.878603471035603,
+    "point": {
+     "beta": 0.999999999996668,
+     "x": [
+      0.09611814636238998,
+      0.5262331617459298
+     ],
+     "y": [
+      0.5000000000007234,
+      0.4999999999992936
+     ],
+     "sum_x": 0.6223513081083217,
+     "sum_y": 0.9999999999981501,
+     "compressibility": {
+      "liquid": 0.03869043219988883,
+      "vapor": 0.8882210450058404
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "one_real_root"
+     },
+     "nontrivial_branch": "component_0_above",
+     "regime": "vapor",
+     "active_branches": {
+      "vapor": [
+       "slack_zero"
+      ],
+      "liquid": [
+       "amount_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 6.259437412836633e-13,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 4.08006961549745e-15,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 4.434994038682305e-14,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 7.959466419293904e-13,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 0.0,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 0.0,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 1.849853603624272e-12,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": null
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 2.558331010706911e-12,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 3.33200134150502e-12,
+     "x_error": 1.7707502131258934e-12,
+     "y_error": 7.23421322845752e-13,
+     "sum_x_error": 6.140643549201741e-13,
+     "sum_y_error": 1.849853603630436e-12,
+     "z_liquid_error": 8.048839372776229e-13,
+     "z_vapor_error": 6.561418075534675e-14,
+     "root_branches_match": true
+    },
+    "error": null
+   },
+   {
+    "temperature_k": 350.0,
+    "method": "scholtes",
+    "state": "local",
+    "status": "local_optimal",
+    "gap_certified": false,
+    "objective": 0.0,
+    "bound": null,
+    "gap": null,
+    "node_count": 0,
+    "wall_s": 0.11144028897979297,
+    "point": {
+     "beta": 0.9999999836379245,
+     "x": [
+      0.09611814767794982,
+      0.526233161323509
+     ],
+     "y": [
+      0.5000000066083454,
+      0.49999999957077096
+     ],
+     "sum_x": 0.6223513090014589,
+     "sum_y": 1.0000000061791163,
+     "compressibility": {
+      "liquid": 0.03869043220696627,
+      "vapor": 0.8882210455209791
+     },
+     "root_branches": {
+      "liquid": "three_real_roots",
+      "vapor": "one_real_root"
+     },
+     "nontrivial_branch": "component_0_above",
+     "regime": "vapor",
+     "active_branches": {
+      "vapor": [
+       "slack_zero"
+      ],
+      "liquid": [
+       "amount_zero"
+      ]
+     }
+    },
+    "source": {
+     "balance": {
+      "value": 1.1102230246251565e-16,
+      "definition": "max material-balance, x=sum_x*w_liquid, y=sum_y*w_vapor, and phase-simplex equality residual",
+      "admitted_scale": null
+     },
+     "isofugacity": {
+      "value": 8.743006318923108e-16,
+      "definition": "max_i |ln(x_i)+ln(phi_i^L(w_L))-ln(y_i)-ln(phi_i^V(w_V))|",
+      "admitted_scale": null
+     },
+     "eos": {
+      "value": 8.326672684688674e-17,
+      "definition": "max active Peng--Robinson source-row residual: cubic in the one-root branch; Vieta sum, pair, and product identities in the three-root branch",
+      "admitted_scale": null
+     },
+     "root_selection": {
+      "value": 2.220446049250313e-16,
+      "definition": "max root-count sign, ordering, selected-root identity, numeric extreme-root error, and root-branch selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "nontriviality": {
+      "value": 0.0,
+      "definition": "max violation of the selected signed log(K_i) >= 1e-4 row and, for the disjunctive model, its selector identity/integrality residual",
+      "admitted_scale": null
+     },
+     "bound": {
+      "value": 6.179116329718681e-09,
+      "definition": "max source-variable bound violation",
+      "admitted_scale": null
+     },
+     "sign": {
+      "value": 6.179116329718681e-09,
+      "definition": "max complementarity-operand sign violation",
+      "admitted_scale": null
+     },
+     "complementarity": {
+      "value": 6.179116384128551e-09,
+      "definition": "max(|beta*(1-sum_y)|, |(1-beta)*(1-sum_x)|)",
+      "admitted_scale": 0.00010000000000000002
+     }
+    },
+    "lowered": {
+     "row": {
+      "value": 6.179116329718681e-09,
+      "definition": "max violation of the rows the lowering GENERATED from these relations (e.g. f*g <= t for Scholtes). A property of the generated NLP, not of the source condition \u2014 reported so the two can be compared",
+      "admitted_scale": null
+     }
+    },
+    "oracle": {
+     "regime_match": true,
+     "biactive_branch_admissible": null,
+     "beta_error": 1.6362075472287074e-08,
+     "x_error": 1.3137890914061146e-09,
+     "y_error": 6.608345426428741e-09,
+     "sum_x_error": 8.925230554623909e-10,
+     "sum_y_error": 6.179116329718681e-09,
+     "z_liquid_error": 6.272551922315017e-12,
+     "z_vapor_error": 5.150730952863114e-10,
+     "root_branches_match": true
+    },
+    "error": null
+   }
+  ],
+  "reason": null
+ }
+}
