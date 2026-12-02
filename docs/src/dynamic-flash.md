@@ -129,14 +129,15 @@ the rate limit to reach the stability margin.
   `beta` and `y` from Gate 1's oracle flash: stability tests plus
   Rachford-Rice, with no complementarity anywhere. On 12 elements the final
   holdups agree to 4e-5 mol (ethane) and 2e-6 mol (butane). On 24 elements
-  they agree to 9e-5 and 2e-5. On 6 elements the gap is 8e-4 mol of ethane:
-  the coarse mesh's discretization error, not a disagreement about the
-  physics. Both simulations end all liquid, with
-  `1 - Sy` of 0.0199 and 0.0203 and ethane fractions of 0.2500 and 0.2499.
+  they agree to 9e-5 and 2e-5, and on 48 elements to 1.4e-5 and 5e-6. On
+  6 elements the gap is 8e-4 mol of ethane: the coarse mesh's
+  discretization error, not a disagreement about the physics. The 12-, 24- and 48-element simulations all end liquid, with
+  `1 - Sy` between 0.0199 and 0.0203 and ethane fractions between 0.2499
+  and 0.2500.
 * **Switch times.** The oracle simulation's phase changes, located by
   bisection on its regime, fall inside the collocation intervals where the
-  MPCC switches: 0.3148 h and 1.9238 h on 12 elements, and 0.3148 h and
-  1.9646 h on 24.
+  MPCC switches: 0.3148 h and 1.9238 h on 12 elements, 0.3148 h and
+  1.9646 h on 24, and 0.3148 h and 1.9800 h on 48.
 * **The appearance time is known exactly.** Nothing is vented before vapor
   forms, so the drum is still the feed and vapor first appears at the feed's
   bubble point, 268.8896 K (Gate 1). Heating at 60 K/h from 250 K reaches it
