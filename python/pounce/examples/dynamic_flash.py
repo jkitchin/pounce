@@ -78,7 +78,7 @@ optimum is verified against that simulation, not against itself.
 from __future__ import annotations
 
 import dataclasses
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -90,7 +90,7 @@ from pounce.examples.flash_mpcc import (
     flash,
     log_fugacity_coefficients,
 )
-from pounce.examples.phase_envelope import PengRobinsonMixture
+from pounce.examples.phase_envelope import R, PengRobinsonMixture
 
 jax.config.update("jax_enable_x64", True)
 
@@ -418,38 +418,58 @@ def temperature_profile(drum: Drum, u: Sequence[float]):
     return temp
 
 
-def simulate(drum: Drum, u: Sequence[float], t_eval=None, rtol: float = 1e-10):
+def simulate(
+    drum: Drum,
+    u: Sequence[float],
+    t_eval=None,
+    rtol: float = 1e-10,
+    energy: bool = False,
+):
     """Integrate the drum under ``u`` with the oracle flash; no complementarity anywhere.
 
-    Returns ``(sol, temp)``: SciPy's dense solution for ``N(t)`` and ``T(t)``.
-    Each element is integrated separately so the kinks in ``T(t)`` are mesh
-    points of the integrator, not something it has to find.
+    Returns ``(t, N, temp)``: the integrator's times, the holdups there, and
+    the ``T(t)`` callable. With ``energy=True`` a fourth array is returned,
+    the enthalpy vented up to each time, ``integral h_V F dt`` [J], integrated
+    alongside the holdups. Each element is integrated separately so the kinks
+    in ``T(t)`` are mesh points of the integrator, not something it has to
+    find.
     """
     from scipy.integrate import solve_ivp
 
     temp = temperature_profile(drum, u)
     h = drum.t_final_h / len(u)
 
-    def f(t, n):
+    def f(t, state):
+        n = state[:2]
         st = oracle_state(drum, n, temp(t))
-        return drum.rhs(n, st["beta"], st["y"])
+        dn = drum.rhs(n, st["beta"], st["y"])
+        if not energy:
+            return dn
+        flow = drum.k_vent * n.sum() * st["beta"]
+        h_v = phase_enthalpy(st["y"], temp(t), drum, vapor=True) if flow > 0 else 0.0
+        return np.concatenate([dn, [flow * h_v]])
 
-    n = np.asarray(drum.n0, dtype=float)
-    ts, ns = [0.0], [n.copy()]
+    state = np.asarray(drum.n0, dtype=float)
+    if energy:
+        state = np.concatenate([state, [0.0]])
+    ts, ns = [0.0], [state.copy()]
     for k in range(len(u)):
         grid = None
         if t_eval is not None:
             grid = [t for t in t_eval if k * h < t <= (k + 1) * h]
         sol = solve_ivp(
-            f, (k * h, (k + 1) * h), n, method="LSODA", rtol=rtol, atol=1e-12,
+            f, (k * h, (k + 1) * h), state, method="LSODA", rtol=rtol, atol=1e-12,
             t_eval=grid if grid else None,
         )  # fmt: skip
         if not sol.success:
             raise RuntimeError(f"forward simulation failed in element {k}: {sol.message}")
         ts.extend(sol.t[1:] if grid is None else sol.t)
         ns.extend(sol.y.T[1:] if grid is None else sol.y.T)
-        n = sol.y[:, -1]
-    return np.array(ts), np.array(ns), temp
+        state = sol.y[:, -1]
+    ts, ns = np.array(ts), np.array(ns)
+    if energy:
+        return ts, ns[:, :2], temp, ns[:, 2]
+    return ts, ns, temp
 
 
 def initial_guess(tr: Transcription, u: Sequence[float]) -> np.ndarray:
@@ -504,6 +524,216 @@ def interpolate(tr_from: Transcription, v, tr_to: Transcription) -> np.ndarray:
     return out
 
 
+# -- the heater duty -----------------------------------------------------------
+#
+# The model has no energy balance: T(t) is the control. The duty that realizes
+# a T(t) follows from it afterwards. At constant pressure the drum's open-system
+# balance is
+#
+#     dH/dt = Q - h_V F,        H = N [(1 - beta) h_L(x) + beta h_V(y)],
+#
+# with F = k_vent N beta the vent flow. H is Peng-Robinson: ideal-gas
+# enthalpy plus the residual enthalpy -R T^2 sum_i w_i d(ln phi_i)/dT, from
+# the same fugacity routine the flash uses, so the duty is consistent with the
+# phase equilibrium it is computed along.
+
+#: Ideal-gas heat capacity ``Cp = A + B T + C T^2 + D T^3`` [J mol^-1 K^-1],
+#: rows ethane and n-butane. Reid, Prausnitz and Poling, *The Properties of
+#: Gases and Liquids*, 4th ed. (1987), Appendix A. At 298.15 K these give
+#: 52.6 and 98.3 J/mol/K.
+CP_IDEAL_GAS = np.array(
+    [
+        [5.409, 1.781e-1, -6.938e-5, 8.713e-9],
+        [9.487, 3.313e-1, -1.108e-4, -2.822e-9],
+    ]
+)
+#: Enthalpy reference: each pure component as an ideal gas at 298.15 K.
+#: Components are conserved, so the reference cancels from every balance.
+T_REF_K = 298.15
+
+
+def ideal_gas_enthalpy(t_k):
+    """Pure-component ideal-gas enthalpies relative to ``T_REF_K`` [J/mol]."""
+    a, b, c, d = (jnp.asarray(col) for col in CP_IDEAL_GAS.T)
+
+    def integral(t):
+        return a * t + b * t**2 / 2 + c * t**3 / 3 + d * t**4 / 4
+
+    return integral(t_k) - integral(T_REF_K)
+
+
+def _phase_enthalpy(w, t_k, pressure_pa, mixture, vapor: bool):
+    wn = w / jnp.sum(w)
+    dlnphi_dt = jax.jacfwd(
+        lambda t: log_fugacity_coefficients(wn, t, pressure_pa, mixture, largest=vapor)
+    )(t_k)
+    h_res = -R * t_k**2 * jnp.dot(wn, dlnphi_dt)
+    return jnp.dot(wn, ideal_gas_enthalpy(t_k)) + h_res
+
+
+def phase_enthalpy(w, t_k, drum: Drum, vapor: bool) -> float:
+    """Molar enthalpy [J/mol] of a phase of composition ``w`` (normalized here)."""
+    return float(
+        _phase_enthalpy(
+            jnp.asarray(w, dtype=float), t_k, drum.pressure_pa, drum.mixture, vapor
+        )
+    )
+
+
+def _holdup_enthalpy(w, drum: Drum):
+    """``H`` [J] of one collocation point vector ``w``."""
+    n = w[I_N0] + w[I_N1]
+    t = w[I_T]
+    beta = w[I_BETA]
+    h_l = _phase_enthalpy(w[I_X0 : I_X1 + 1], t, drum.pressure_pa, drum.mixture, False)
+    h_v = _phase_enthalpy(w[I_Y0 : I_Y1 + 1], t, drum.pressure_pa, drum.mixture, True)
+    return n * ((1.0 - beta) * h_l + beta * h_v)
+
+
+#: ``beta`` (or ``gamma``) at or below this is a phase that is absent.
+ABSENT = 1e-7
+
+
+def point_rates(w, u: float, drum: Drum) -> np.ndarray:
+    """``dw/dt`` at one point on the continuous trajectory through it.
+
+    The states move by the model. The flash variables follow from the flash
+    rows held at ``(N, T)``: balance, isofugacity, the link, and from each
+    pair whichever side is active -- ``1 - Sy = 0`` with vapor present,
+    ``beta = 0`` without it, and the same for the liquid. That system is
+    differentiated implicitly. It is square but for the balance rows' sum,
+    which repeats ``Sx = Sy = 1`` in two-phase, so it is solved in least
+    squares; it is consistent, and the residual is checked.
+    """
+    w = np.asarray(w, dtype=float)
+    jac = np.asarray(jax.jacfwd(lambda q: _point_residual(q, 1.0, drum))(jnp.asarray(w)))
+    rows = jac[3:].copy()  # balance(2), isofug(2), H_vapor, H_liquid, link
+    if w[I_BETA] <= ABSENT:
+        rows[R_HV - 3] = np.eye(NV)[I_BETA]
+    if w[I_GAMMA] <= ABSENT:
+        rows[R_HL - 3] = np.eye(NV)[I_GAMMA]
+    n = w[[I_N0, I_N1]]
+    dp = np.concatenate([drum.rhs(n, w[I_BETA], w[[I_Y0, I_Y1]]), [u]])
+    alg = slice(I_BETA, NV)
+    rhs = -rows[:, :I_BETA] @ dp
+    da, *_ = np.linalg.lstsq(rows[:, alg], rhs, rcond=None)
+    if np.linalg.norm(rows[:, alg] @ da - rhs) > 1e-8 * (1.0 + np.linalg.norm(rhs)):
+        raise RuntimeError("flash rows are inconsistent at this point")
+    return np.concatenate([dp, da])
+
+
+def duty(tr: Transcription, v) -> Dict[str, np.ndarray]:
+    """Heater duty at every collocation point of a solution.
+
+    Returns times [h], ``H`` [J], ``dH/dt`` and ``h_V F`` [J/h], and the duty
+    ``Q = dH/dt + h_V F`` both in J/h and in W (per mol of initial charge).
+    """
+    drum = tr.drum
+    pts = tr.points(v)
+    u = np.repeat(np.asarray(v[: tr.n_elements], dtype=float), 3)
+    grad_h = jax.jit(jax.grad(lambda w: _holdup_enthalpy(w, drum)))
+    enth = jax.jit(lambda w: _holdup_enthalpy(w, drum))
+    hv = jax.jit(
+        lambda y, t: _phase_enthalpy(y, t, drum.pressure_pa, drum.mixture, True)
+    )
+    big_h, dhdt, vented = (np.zeros(len(pts)) for _ in range(3))
+    for p, w in enumerate(pts):
+        wj = jnp.asarray(w)
+        big_h[p] = float(enth(wj))
+        dhdt[p] = float(np.dot(np.asarray(grad_h(wj)), point_rates(w, u[p], drum)))
+        flow = drum.k_vent * (w[I_N0] + w[I_N1]) * w[I_BETA]
+        if w[I_BETA] > ABSENT:
+            vented[p] = flow * float(hv(wj[I_Y0 : I_Y1 + 1], wj[I_T]))
+    q = dhdt + vented
+    return {
+        "t": tr.times(),
+        "H": big_h,
+        "dH_dt": dhdt,
+        "vented": vented,
+        "Q": q,
+        "Q_W": q / 3600.0,
+    }
+
+
+def initial_enthalpy(drum: Drum) -> float:
+    """``H(0)`` [J]: the subcooled feed, all liquid."""
+    n0 = np.asarray(drum.n0, dtype=float)
+    return n0.sum() * phase_enthalpy(n0, drum.t0_k, drum, vapor=False)
+
+
+def radau_weights() -> np.ndarray:
+    """Radau IIA quadrature weights on ``(0, 1]``, exact for degree 4."""
+    vand = np.vander(RADAU3, 3, increasing=True)
+    return np.linalg.solve(vand.T, 1.0 / np.arange(1, 4))
+
+
+def energy_balance(tr: Transcription, v, q: Optional[Dict] = None) -> Dict[str, object]:
+    """Close the energy balance element by element on a solution.
+
+    The heat in, by quadrature of the pointwise duty, against the enthalpy
+    change plus the enthalpy vented. Both sides use the same quadrature for
+    the vent term, so the residual measures one thing: how well the
+    quadrature of the chain-rule ``dH/dt`` reproduces the change in ``H``
+    between element ends. That is where a switch inside an element shows.
+    """
+    q = duty(tr, v) if q is None else q
+    ne, h = tr.n_elements, tr.h
+    b = radau_weights()
+    h_ends = np.concatenate([[initial_enthalpy(tr.drum)], q["H"][2::3]])
+    heat_in = h * (q["Q"].reshape(ne, 3) @ b)
+    vented = h * (q["vented"].reshape(ne, 3) @ b)
+    residual = heat_in - (np.diff(h_ends) + vented)
+    return {
+        "heat_in": heat_in,
+        "vented": vented,
+        "dH": np.diff(h_ends),
+        "residual": residual,
+        "total_heat_in": float(heat_in.sum()),
+        "total_vented": float(vented.sum()),
+        "total_dH": float(h_ends[-1] - h_ends[0]),
+        "total_residual": float(residual.sum()),
+    }
+
+
+def _oracle_enthalpy(drum: Drum, n, t_k) -> float:
+    st = oracle_state(drum, n, t_k)
+    res = st["result"]
+    if st["beta"] > 0:
+        h = (1.0 - st["beta"]) * phase_enthalpy(res.x, t_k, drum, False)
+        h += st["beta"] * phase_enthalpy(res.y, t_k, drum, True)
+    else:
+        h = phase_enthalpy(n, t_k, drum, vapor=False)
+    return float(np.sum(n)) * h
+
+
+def oracle_energy(drum: Drum, u: Sequence[float], rtol: float = 1e-8) -> Dict[str, np.ndarray]:
+    """Cumulative heat in at every element end, from the oracle simulation alone.
+
+    ``H(t_k) - H(0) + integral_0^t_k h_V F dt`` with the holdups, phase split
+    and enthalpies all from the oracle flash along SciPy's trajectory: no
+    collocation, no complementarity, no duty profile.
+    """
+    u = np.asarray(u, dtype=float)
+    h = drum.t_final_h / len(u)
+    ends = h * np.arange(1, len(u) + 1)
+    ts, ns, temp, e_vent = simulate(drum, u, t_eval=ends, rtol=rtol, energy=True)
+    h0 = initial_enthalpy(drum)
+    big_h = np.array([_oracle_enthalpy(drum, n, temp(t)) for t, n in zip(ts[1:], ns[1:])])
+    return {
+        "t": ts[1:],
+        "N": ns[1:],
+        "dH": big_h - h0,
+        "vented": e_vent[1:],
+        "heat_in": big_h - h0 + e_vent[1:],
+    }
+
+
+def cumulative_heat(tr: Transcription, v, q: Optional[Dict] = None) -> np.ndarray:
+    """The MPCC's cumulative heat in at element ends, ``H(t_k) - H(0) + vented``."""
+    eb = energy_balance(tr, v, q)
+    return np.cumsum(eb["dH"] + eb["vented"])
+
+
 def report(tr: Transcription, v) -> Dict[str, object]:
     """Read a solution back: trajectories, regimes, switch times, final state."""
     pts = tr.points(v)
@@ -530,6 +760,18 @@ def report(tr: Transcription, v) -> Dict[str, object]:
 
 
 __all__ = [
+    "ABSENT",
+    "CP_IDEAL_GAS",
+    "T_REF_K",
+    "duty",
+    "cumulative_heat",
+    "energy_balance",
+    "ideal_gas_enthalpy",
+    "initial_enthalpy",
+    "oracle_energy",
+    "phase_enthalpy",
+    "point_rates",
+    "radau_weights",
     "Drum",
     "POINT_ROWS",
     "POINT_VARS",

@@ -235,6 +235,8 @@ def test_root_selection_by_index_matches_the_extremum():
 # 12 elements, not 6: the oracle check below is about the transcription, and
 # on 6 elements the discretization error alone is 8e-4 mol of ethane at t_f.
 NE = 12
+#: Set from the measured gap; see test_heat_in_matches_the_oracle_at_every_element_end.
+ORACLE_HEAT_ATOL = None
 
 
 @pytest.fixture(scope="module")
@@ -319,17 +321,150 @@ def test_the_optimum_beats_its_start_and_matches_the_refined_mesh(solved):
     assert rep["butane_lost"] > 0.050786
 
 
+@pytest.fixture(scope="module")
+def oracle(solved):
+    # Gate 1's oracle flash integrated under the optimal T(t), with the
+    # vented enthalpy alongside: no complementarity and no collocation.
+    tr, v, info, _ = solved
+    return df.oracle_energy(DRUM, df.report(tr, v)["u"], rtol=1e-7)
+
+
 @pytest.mark.slow
-def test_the_oracle_simulation_reproduces_the_optimum(solved):
-    # Integrate the same drum under the optimal T(t) with Gate 1's oracle
-    # flash and no complementarity anywhere.
+def test_the_oracle_simulation_reproduces_the_optimum(solved, oracle):
     tr, v, info, _ = solved
     rep = df.report(tr, v)
-    _, ns, temp = df.simulate(DRUM, rep["u"], rtol=1e-7)
+    n_f = oracle["N"][-1]
     # Measured 4e-5 (ethane) and 2e-6 (butane) on this mesh.
-    assert np.allclose(ns[-1], rep["N"][-1], atol=1e-4)
-    final = df.oracle_state(DRUM, ns[-1], temp(DRUM.t_final_h))
+    assert np.allclose(n_f, rep["N"][-1], atol=1e-4)
+    final = df.oracle_state(DRUM, n_f, rep["T"][-1])
     assert final["regime"] == "liquid"
     assert 1.0 - final["result"].sum_y > 0.9 * DRUM.delta
-    assert ns[-1][0] / ns[-1].sum() == pytest.approx(DRUM.x_spec, abs=1e-3)
+    assert n_f[0] / n_f.sum() == pytest.approx(DRUM.x_spec, abs=1e-3)
 
+
+# -- the heater duty -------------------------------------------------------------
+
+
+def _closed_form_residual_enthalpy(w, t, vapor):
+    # Peng-Robinson's departure enthalpy written out, with da/dT by hand:
+    # nothing shared with the ln(phi) route but the cubic's root.
+    mix, p, r = ETHANE_N_BUTANE, DRUM.pressure_pa, pe.R
+    tc, pc, om = mix.critical_temperature, mix.critical_pressure, mix.acentric_factor
+    kappa = 0.37464 + 1.54226 * om - 0.26992 * om**2
+    sq = 1 + kappa * (1 - np.sqrt(t / tc))
+    a_c = 0.45724 * r**2 * tc**2 / pc
+    a_i, da_i = a_c * sq**2, a_c * 2 * sq * (-kappa / (2 * np.sqrt(t * tc)))
+    b_i = 0.07780 * r * tc / pc
+    a_ij = np.sqrt(np.outer(a_i, a_i))
+    da_ij = 0.5 * a_ij * np.add.outer(da_i / a_i, da_i / a_i)
+    a, da, b = w @ a_ij @ w, w @ da_ij @ w, w @ b_i
+    big_b = b * p / (r * t)
+    z = float(pe.compressibility(w, t, p, mix, largest=vapor))
+    s2 = np.sqrt(2.0)
+    log_term = np.log((z + (1 + s2) * big_b) / (z + (1 - s2) * big_b))
+    return r * t * (z - 1) + (t * da - a) / (2 * s2 * b) * log_term
+
+
+@pytest.mark.parametrize("vapor", [False, True])
+@pytest.mark.parametrize("t", [250.0, 285.0, 320.0])
+@pytest.mark.parametrize("x_ethane", [0.1, 0.5, 0.9])
+def test_residual_enthalpy_matches_the_closed_form(x_ethane, t, vapor):
+    w = np.array([x_ethane, 1.0 - x_ethane])
+    ideal = float(np.dot(w, df.ideal_gas_enthalpy(t)))
+    mine = df.phase_enthalpy(w, t, DRUM, vapor) - ideal
+    assert mine == pytest.approx(_closed_form_residual_enthalpy(w, t, vapor), rel=1e-10)
+
+
+def test_ethane_latent_heat_matches_clapeyron():
+    # The enthalpy difference across pure ethane's saturation at 10 bar,
+    # against T dv dP/dT from the PR saturation curve alone. Measured
+    # 11900.77 J/mol both ways, relative difference 2e-9.
+    from scipy.optimize import brentq
+
+    pure, mix, r = np.array([1.0, 0.0]), ETHANE_N_BUTANE, pe.R
+
+    def t_sat(p):
+        def gap(t):
+            ln_l = pe.log_fugacity_coefficients(pure, t, p, mix, largest=False)
+            ln_v = pe.log_fugacity_coefficients(pure, t, p, mix, largest=True)
+            return float(ln_l[0] - ln_v[0])
+
+        return brentq(gap, 220.0, 280.0, xtol=1e-13)
+
+    p = DRUM.pressure_pa
+    t = t_sat(p)
+    dp = 1e-4 * p
+    dp_dt = 2 * dp / (t_sat(p + dp) - t_sat(p - dp))
+    z_l = float(pe.compressibility(pure, t, p, mix, largest=False))
+    z_v = float(pe.compressibility(pure, t, p, mix, largest=True))
+    clapeyron = t * (z_v - z_l) * r * t / p * dp_dt
+    latent = df.phase_enthalpy(pure, t, DRUM, True) - df.phase_enthalpy(pure, t, DRUM, False)
+    assert latent == pytest.approx(clapeyron, rel=1e-6)
+
+
+def _oracle_point(n, t):
+    st = df.oracle_state(DRUM, n, t)
+    res, beta = st["result"], st["beta"]
+    point = [n[0], n[1], t, beta, res.x[0], res.x[1], res.y[0], res.y[1], 1 - beta]
+    return np.array(point), st["regime"]
+
+
+@pytest.mark.parametrize(
+    "n, t, u, regime",
+    [
+        ((0.42, 0.48), 285.0, 20.0, "two_phase"),
+        # Subcooled: beta stays 0 and the incipient vapor moves with T.
+        ((0.5, 0.5), 255.0, 60.0, "liquid"),
+    ],
+)
+def test_flash_rates_match_finite_differences_of_the_oracle(n, t, u, regime):
+    n = np.asarray(n)
+    w, found = _oracle_point(n, t)
+    assert found == regime
+    rates = df.point_rates(w, u, DRUM)
+    step = 1e-5
+    ahead, _ = _oracle_point(n + step * rates[:2], t + step * u)
+    behind, _ = _oracle_point(n - step * rates[:2], t - step * u)
+    fd = (ahead - behind) / (2 * step)
+    assert np.allclose(rates, fd, rtol=1e-7, atol=1e-8 * np.abs(fd).max())
+
+
+@pytest.fixture(scope="module")
+def duty(solved):
+    tr, v, info, _ = solved
+    q = df.duty(tr, v)
+    return q, df.energy_balance(tr, v, q)
+
+
+@pytest.mark.slow
+def test_energy_closes_in_every_element_without_a_switch(solved, duty):
+    tr, v, info, _ = solved
+    q, balance = duty
+    vapor = (tr.points(v)[:, df.I_BETA] > df.ABSENT).reshape(-1, 3)
+    starts = np.concatenate([[False], vapor[:-1, -1]])
+    smooth = np.all(vapor, axis=1) & starts | ~np.any(vapor, axis=1) & ~starts
+    assert smooth.sum() >= tr.n_elements - 2
+    scale = abs(balance["total_heat_in"])
+    assert np.all(np.abs(balance["residual"][smooth]) < 1e-8 * scale)
+
+
+@pytest.mark.slow
+def test_the_duty_steps_up_when_vapor_appears(solved, duty):
+    # Latent heat: past the bubble point the same heating rate needs more
+    # duty. Before it, the drum is a subcooled liquid heated at 60 K/h.
+    tr, v, info, _ = solved
+    q, _ = duty
+    beta = tr.points(v)[:, df.I_BETA]
+    first = int(np.argmax(beta > df.ABSENT))
+    assert q["Q_W"][first] > 2.0 * q["Q_W"][first - 1]
+    assert np.all(q["Q_W"][:first] > 0)
+    # The cool-down at the end takes heat out.
+    assert q["Q_W"][-1] < 0
+
+
+@pytest.mark.slow
+def test_heat_in_matches_the_oracle_at_every_element_end(solved, duty, oracle):
+    tr, v, info, _ = solved
+    q, _ = duty
+    mpcc = df.cumulative_heat(tr, v, q)
+    assert np.allclose(mpcc, oracle["heat_in"], atol=ORACLE_HEAT_ATOL)
