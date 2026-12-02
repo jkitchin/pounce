@@ -9,7 +9,7 @@ a real one.
 
 The reusable implementation is `pounce.examples.dynamic_flash`.
 `python/tests/test_dynamic_flash.py` checks the transcription without solving
-it, and its `slow` tests solve the 6-element drum and check it against an
+it, and its `slow` tests solve the 12-element drum and check it against an
 independent simulation.
 
 ## The process
@@ -129,7 +129,9 @@ the rate limit to reach the stability margin.
   `beta` and `y` from Gate 1's oracle flash: stability tests plus
   Rachford-Rice, with no complementarity anywhere. On 12 elements the final
   holdups agree to 4e-5 mol (ethane) and 2e-6 mol (butane). On 24 elements
-  they agree to 9e-5 and 2e-5. Both simulations end all liquid, with
+  they agree to 9e-5 and 2e-5. On 6 elements the gap is 8e-4 mol of ethane:
+  the coarse mesh's discretization error, not a disagreement about the
+  physics. Both simulations end all liquid, with
   `1 - Sy` of 0.0199 and 0.0203 and ethane fractions of 0.2500 and 0.2499.
 * **Switch times.** The oracle simulation's phase changes, located by
   bisection on its regime, fall inside the collocation intervals where the

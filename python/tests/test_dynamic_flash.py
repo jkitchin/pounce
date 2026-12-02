@@ -6,7 +6,7 @@ pattern, and the declared pairs. They also pin the batched derivative of the
 Peng-Robinson cubic root, which was NaN under ``jit(vmap(.))`` before this
 model needed it.
 
-The ``slow`` tests solve the 6-element drum and check the answer against
+The ``slow`` tests solve the 12-element drum and check the answer against
 evidence the MPCC did not produce: Gate 1's oracle flash, integrated forward
 under the optimal temperature profile, and the feed's bubble point, which
 fixes when vapor first appears.
@@ -232,13 +232,15 @@ def test_root_selection_by_index_matches_the_extremum():
 
 # -- the optimum ---------------------------------------------------------------
 
-NE = 6
+# 12 elements, not 6: the oracle check below is about the transcription, and
+# on 6 elements the discretization error alone is 8e-4 mol of ethane at t_f.
+NE = 12
 
 
 @pytest.fixture(scope="module")
 def solved():
     tr = df.transcribe(DRUM, NE)
-    guess_u = np.array([60.0] * 3 + [0.0] + [-60.0] * 2)
+    guess_u = np.array([60.0] * 6 + [0.0] * 3 + [-60.0] * 3)
     v0 = df.initial_guess(tr, guess_u)
     prob = pounce.Problem(
         n=tr.n,
@@ -310,9 +312,10 @@ def test_the_optimum_beats_its_start_and_matches_the_refined_mesh(solved):
     rep = df.report(tr, v)
     # Butane lost on 6/12/24/48 elements: 0.051518, 0.051059, 0.050873,
     # 0.050786 -- first order in h, because the switches fall inside
-    # elements (docs/src/dynamic-flash.md). The coarse mesh is within
-    # 1e-3 of the finest.
-    assert rep["butane_lost"] == pytest.approx(0.050786, abs=1e-3)
+    # elements (docs/src/dynamic-flash.md). This mesh is within 3e-4 of
+    # the finest.
+    assert rep["butane_lost"] == pytest.approx(0.051059, abs=1e-5)
+    assert rep["butane_lost"] == pytest.approx(0.050786, abs=3e-4)
     assert rep["butane_lost"] > 0.050786
 
 
@@ -323,7 +326,8 @@ def test_the_oracle_simulation_reproduces_the_optimum(solved):
     tr, v, info, _ = solved
     rep = df.report(tr, v)
     _, ns, temp = df.simulate(DRUM, rep["u"], rtol=1e-7)
-    assert np.allclose(ns[-1], rep["N"][-1], atol=5e-4)
+    # Measured 4e-5 (ethane) and 2e-6 (butane) on this mesh.
+    assert np.allclose(ns[-1], rep["N"][-1], atol=1e-4)
     final = df.oracle_state(DRUM, ns[-1], temp(DRUM.t_final_h))
     assert final["regime"] == "liquid"
     assert 1.0 - final["result"].sum_y > 0.9 * DRUM.delta
