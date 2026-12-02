@@ -32,7 +32,8 @@ changes.
   departure function and, for pure ethane's latent heat, Clapeyron. The
   cumulative heat matches an oracle simulation that integrates the vented
   enthalpy itself, within 1.3 J of 9400 J at every element end. The energy
-  balance closes to 1e-4 J in every element without a phase switch; in an
+  balance closes to 1.3e-4 J or better in every element without a phase
+  switch; in an
   element holding one it misses by up to 2% of the total, because the
   duty steps there and a 3-point rule cannot integrate the step.
 

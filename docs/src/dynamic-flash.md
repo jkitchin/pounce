@@ -205,10 +205,17 @@ rise of 10122 J and -690 J of enthalpy vented.
   incipient vapor moves.
 * **Energy, element by element.** The Radau quadrature of the pointwise duty
   is compared with the change in `H` between element ends plus the enthalpy
-  vented. In every element that holds no switch they agree to better than
-  1e-4 J out of 9400 J. In the elements that contain a switch they do not:
-  the residual is 12-38 J on 12 elements, 175 J on 24 and 142 J on 48
-  (0.1-1.9% of the total). The duty genuinely jumps at a switch (latent heat
+  vented. In every element that holds no switch they agree, to 1.3e-4 J
+  out of 9400 J on 12 elements, 1.4e-5 J on 24 and 6e-6 J on 48. In the two
+  elements that contain a switch they do not:
+
+  | elements | appearance element [J] | disappearance element [J] |
+  | ---: | ---: | ---: |
+  | 12 | 12 | 38 |
+  | 24 | 175 | 52 |
+  | 48 | 142 | 31 |
+
+  That is up to 1.9% of the total. The duty genuinely jumps at a switch (latent heat
   turns on or off), and a 3-point rule cannot integrate a step inside an
   element. The error is bounded by `h` times the jump, but where the switch
   lands in its element sets the size, so it does not fall monotonically.
