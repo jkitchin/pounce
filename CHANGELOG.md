@@ -9,6 +9,8 @@ changes.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-02
+
 ### Added
 - **`pounce-flash-results/3`, a Gate 1 flash result contract that records
   seeding provenance (gh#776, jkitchin/discopt#2395).** Every comparison
@@ -24,6 +26,25 @@ changes.
   `pounce.examples/flash_results_v3.schema.json`; versions 1 and 2 are
   unchanged. A trimmed copy of the jkitchin/discopt#1598 artifact is a
   test fixture, and validates as v2 and, with its seeding recorded, as v3.
+- **`second_opinion=off` switches the second-opinion ladder off with one
+  option (gh#1274).** Before this, opting out meant setting all six
+  `*_retry` options plus `square_system_recovery` to `no`, and each new rung
+  came back on by default in the next release. `off` covers every rung, the
+  square-system stage, the ladder's probes and the default-on
+  `mu_strategy_fallback`, and it covers rungs added later, because each of
+  those switches is now read through it. A switch you set explicitly still
+  wins in either direction. The default, `auto`, changes nothing. Intended for
+  MINLP and GDP drivers, where most infeasible subproblems are infeasible by
+  construction and the ladder spent several solves confirming each verdict.
+- **`second_opinion_budget_factor` bounds the ladder relative to the base
+  solve (gh#1274).** At `k`, the rungs together may spend at most `k` times
+  the failing solve's iterations and wall time. Rungs that do not fit are
+  skipped and listed in the solve report as
+  `second_opinion.skipped_for_budget`, with the bound in `budget_iterations`
+  and `budget_wallclock_secs`. Unbounded by default.
+- The solve report's `second_opinion` block is now also written when the
+  ladder opened but every rung was skipped for time or budget, with `tried`
+  empty. Before, such a run left no record that the ladder had opened.
 
 ### Changed
 - **`InfeasibilityProof` is `#[non_exhaustive]` and has a third variant,
@@ -32,6 +53,10 @@ changes.
   `InfeasibilityProof::summary()` (the `.sol` phrase) or `explanation()`
   (the `EXIT:` phrase) instead of matching. `SecondOpinionOutcome` has a new
   public field, `proved_infeasible`.
+- **`pyomo-pounce` requires `pounce-solver>=0.20.0`.** `pyomo_pounce.sens`
+  solves through `pounce.Problem(nl)` (gh#1273, below) with no fallback, so
+  the previous floor, `>=0.11.0`, let it install against a `pounce-solver`
+  that cannot run any `sens_*` function.
 
 ### Fixed
 - **A complementarity solve can be stopped, and time-limited, through every
@@ -106,28 +131,6 @@ changes.
   and replace `Problem(nl.n, nl.m, NlBridge(nl), lb=nl.x_l, ...)` with
   `Problem(nl)`. `pyomo-pounce` needs the `pounce-solver` release this
   lands in.
-### Added
-- **`second_opinion=off` switches the second-opinion ladder off with one
-  option (gh#1274).** Before this, opting out meant setting all six
-  `*_retry` options plus `square_system_recovery` to `no`, and each new rung
-  came back on by default in the next release. `off` covers every rung, the
-  square-system stage, the ladder's probes and the default-on
-  `mu_strategy_fallback`, and it covers rungs added later, because each of
-  those switches is now read through it. A switch you set explicitly still
-  wins in either direction. The default, `auto`, changes nothing. Intended for
-  MINLP and GDP drivers, where most infeasible subproblems are infeasible by
-  construction and the ladder spent several solves confirming each verdict.
-- **`second_opinion_budget_factor` bounds the ladder relative to the base
-  solve (gh#1274).** At `k`, the rungs together may spend at most `k` times
-  the failing solve's iterations and wall time. Rungs that do not fit are
-  skipped and listed in the solve report as
-  `second_opinion.skipped_for_budget`, with the bound in `budget_iterations`
-  and `budget_wallclock_secs`. Unbounded by default.
-- The solve report's `second_opinion` block is now also written when the
-  ladder opened but every rung was skipped for time or budget, with `tried`
-  empty. Before, such a run left no record that the ladder had opened.
-
-### Fixed
 - **`mode="path"` no longer spends the caller's `predictor_iter` on the
   box check's own breakpoints (found under gh#1273).** Since gh#928 the
   path walk re-walks with a breakpoint at every base-active bound its
@@ -27396,7 +27399,8 @@ release.
 - Zenodo metadata (`.zenodo.json`) and `CITATION.cff` for
   archival on every GitHub Release.
 
-[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/jkitchin/pounce/releases/tag/v0.20.0
 [0.19.0]: https://github.com/jkitchin/pounce/releases/tag/v0.19.0
 [0.18.0]: https://github.com/jkitchin/pounce/releases/tag/v0.18.0
 [0.17.0]: https://github.com/jkitchin/pounce/releases/tag/v0.17.0
