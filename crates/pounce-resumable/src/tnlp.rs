@@ -1,0 +1,216 @@
+//! The TNLP that lives on the solve stack and turns every evaluation into a
+//! suspension of the coroutine.
+
+use crate::{IterationInfo, Reply, Request, Shared, TnlpSpec, is_restoration};
+use pounce_common::types::{Index, Number};
+use pounce_nlp::alg_types::SolverReturn;
+use pounce_nlp::tnlp::{
+    BoundsInfo, IndexStyle, IpoptCq, IpoptData, IterStats, NlpInfo, Solution, SparsityRequest,
+    StartingPoint, TNLP,
+};
+use std::rc::Rc;
+
+/// What `finalize_solution` last reported.
+#[derive(Debug, Clone)]
+pub struct FinalSolution {
+    pub status: SolverReturn,
+    pub x: Vec<Number>,
+    pub obj_value: Number,
+    pub g: Vec<Number>,
+    pub lambda: Vec<Number>,
+    pub z_l: Vec<Number>,
+    pub z_u: Vec<Number>,
+}
+
+pub(crate) struct YieldingTnlp {
+    spec: Rc<TnlpSpec>,
+    shared: Rc<Shared>,
+    yield_iterations: bool,
+}
+
+impl YieldingTnlp {
+    pub(crate) fn new(spec: Rc<TnlpSpec>, shared: Rc<Shared>, yield_iterations: bool) -> Self {
+        Self {
+            spec,
+            shared,
+            yield_iterations,
+        }
+    }
+
+    /// Suspend the solve with `req` and return the caller's reply. `None`
+    /// when the solve body is no longer running (the pipeline kept the TNLP
+    /// past its return), which every caller maps to an evaluation failure.
+    fn ask(&self, req: Request) -> Option<Reply> {
+        let y = self.shared.yielder.get();
+        if y.is_null() {
+            return None;
+        }
+        // SAFETY: `yielder` is set at the top of the coroutine body to the
+        // body's own `&Yielder`, which lives until the body returns, and is
+        // cleared by a drop guard before that (also on unwind). A non-null
+        // value therefore points at a live yielder, and we are running on
+        // the coroutine stack it belongs to: every TNLP call comes from the
+        // pipeline, which runs only inside the body.
+        Some(unsafe { (*y).suspend(req) })
+    }
+
+    fn ask_vector(&self, req: Request, out: &mut [Number]) -> bool {
+        match self.ask(req) {
+            Some(Reply::Vector(v)) if v.len() == out.len() => {
+                out.copy_from_slice(&v);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn copy_index(dst: &mut [Index], src: &[Index]) {
+    dst.copy_from_slice(src);
+}
+
+impl TNLP for YieldingTnlp {
+    fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        Some(NlpInfo {
+            n: self.spec.n as Index,
+            m: self.spec.m as Index,
+            nnz_jac_g: self.spec.nnz_jac() as Index,
+            nnz_h_lag: self.spec.nnz_hess() as Index,
+            index_style: IndexStyle::C,
+        })
+    }
+
+    fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+        b.x_l.copy_from_slice(&self.spec.x_l);
+        b.x_u.copy_from_slice(&self.spec.x_u);
+        b.g_l.copy_from_slice(&self.spec.g_l);
+        b.g_u.copy_from_slice(&self.spec.g_u);
+        true
+    }
+
+    fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+        if sp.init_x {
+            sp.x.copy_from_slice(&self.spec.x0);
+        }
+        // Primal-only start, as the frontends do without a warm start.
+        !(sp.init_z || sp.init_lambda)
+    }
+
+    fn eval_f(&mut self, x: &[Number], _new_x: bool) -> Option<Number> {
+        match self.ask(Request::F { x: x.to_vec() }) {
+            Some(Reply::Scalar(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn eval_grad_f(&mut self, x: &[Number], _new_x: bool, grad_f: &mut [Number]) -> bool {
+        self.ask_vector(Request::GradF { x: x.to_vec() }, grad_f)
+    }
+
+    fn eval_g(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+        if self.spec.m == 0 {
+            return true;
+        }
+        self.ask_vector(Request::G { x: x.to_vec() }, g)
+    }
+
+    fn eval_jac_g(
+        &mut self,
+        x: Option<&[Number]>,
+        _new_x: bool,
+        mode: SparsityRequest<'_>,
+    ) -> bool {
+        match mode {
+            SparsityRequest::Structure { irow, jcol } => {
+                copy_index(irow, &self.spec.jac_rows);
+                copy_index(jcol, &self.spec.jac_cols);
+                true
+            }
+            SparsityRequest::Values { values } => {
+                if values.is_empty() {
+                    return true;
+                }
+                let Some(x) = x else { return false };
+                self.ask_vector(Request::JacG { x: x.to_vec() }, values)
+            }
+        }
+    }
+
+    fn eval_h(
+        &mut self,
+        x: Option<&[Number]>,
+        _new_x: bool,
+        obj_factor: Number,
+        lambda: Option<&[Number]>,
+        _new_lambda: bool,
+        mode: SparsityRequest<'_>,
+    ) -> bool {
+        let Some((rows, cols)) = self.spec.hess.as_ref() else {
+            return false;
+        };
+        match mode {
+            SparsityRequest::Structure { irow, jcol } => {
+                copy_index(irow, rows);
+                copy_index(jcol, cols);
+                true
+            }
+            SparsityRequest::Values { values } => {
+                if values.is_empty() {
+                    return true;
+                }
+                let Some(x) = x else { return false };
+                let lambda = lambda.map_or_else(|| vec![0.0; self.spec.m], <[Number]>::to_vec);
+                self.ask_vector(
+                    Request::Hess {
+                        x: x.to_vec(),
+                        obj_factor,
+                        lambda,
+                    },
+                    values,
+                )
+            }
+        }
+    }
+
+    fn finalize_solution(&mut self, sol: Solution<'_>, _ip_data: &IpoptData, _ip_cq: &IpoptCq) {
+        *self.shared.solution.borrow_mut() = Some(FinalSolution {
+            status: sol.status,
+            x: sol.x.to_vec(),
+            obj_value: sol.obj_value,
+            g: sol.g.to_vec(),
+            lambda: sol.lambda.to_vec(),
+            z_l: sol.z_l.to_vec(),
+            z_u: sol.z_u.to_vec(),
+        });
+    }
+
+    fn wants_intermediate_callback(&self) -> bool {
+        self.yield_iterations
+    }
+
+    fn intermediate_callback(
+        &mut self,
+        stats: IterStats,
+        _ip_data: &IpoptData,
+        _ip_cq: &IpoptCq,
+    ) -> bool {
+        if !self.yield_iterations {
+            return true;
+        }
+        let info = IterationInfo {
+            iter: stats.iter,
+            restoration: is_restoration(stats.mode),
+            obj_value: stats.obj_value,
+            inf_pr: stats.inf_pr,
+            inf_du: stats.inf_du,
+            mu: stats.mu,
+            alpha_pr: stats.alpha_pr,
+            alpha_du: stats.alpha_du,
+        };
+        // A solve whose body has ended has nobody to ask; let it run out.
+        !matches!(
+            self.ask(Request::Iteration(info)),
+            Some(Reply::Continue(false))
+        )
+    }
+}

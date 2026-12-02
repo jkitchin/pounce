@@ -1,0 +1,22 @@
+[package]
+name = "pounce-resumable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Reverse-communication (ask/tell) driver for the POUNCE interior-point solve: the solver suspends at every evaluation and is resumed with the caller's answer (gh#1284 prototype)."
+# Prototype (gh#1284): not published until the request schema settles.
+publish = false
+
+[dependencies]
+pounce-common.workspace = true
+pounce-nlp.workspace = true
+pounce-algorithm.workspace = true
+pounce-restoration.workspace = true
+pounce-feral.workspace = true
+pounce-linsol.workspace = true
+# Stackful coroutines: the solve runs unchanged on its own stack and is
+# suspended inside the TNLP evaluation callbacks. No backend for wasm32,
+# which is why this is a separate crate pounce-wasm does not reach.
+corosensei = "0.3"
