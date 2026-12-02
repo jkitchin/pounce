@@ -766,7 +766,13 @@ def _holdup_enthalpy(w, drum: Drum):
 ABSENT = 1e-7
 
 
-def point_rates(w, u: float, drum: Drum) -> np.ndarray:
+def point_rates(
+    w,
+    u: float,
+    drum: Drum,
+    vapor_present: Optional[bool] = None,
+    liquid_present: Optional[bool] = None,
+) -> np.ndarray:
     """``dw/dt`` at one point on the continuous trajectory through it.
 
     The states move by the model. The flash variables follow from the flash
@@ -776,13 +782,22 @@ def point_rates(w, u: float, drum: Drum) -> np.ndarray:
     differentiated implicitly. It is square but for the balance rows' sum,
     which repeats ``Sx = Sy = 1`` in two-phase, so it is solved in least
     squares; it is consistent, and the residual is checked.
+
+    Which side is active is read from ``beta`` and ``gamma`` unless given.
+    At a switch point both sides are active and the rate is one-sided; the
+    caller then says which side it wants (`duty` takes the side of the
+    element the point closes).
     """
     w = np.asarray(w, dtype=float)
     jac = np.asarray(jax.jacfwd(lambda q: _point_residual(q, 1.0, drum))(jnp.asarray(w)))
     rows = jac[3:].copy()  # balance(2), isofug(2), H_vapor, H_liquid, link
-    if w[I_BETA] <= ABSENT:
+    if vapor_present is None:
+        vapor_present = w[I_BETA] > ABSENT
+    if liquid_present is None:
+        liquid_present = w[I_GAMMA] > ABSENT
+    if not vapor_present:
         rows[R_HV - 3] = np.eye(NV)[I_BETA]
-    if w[I_GAMMA] <= ABSENT:
+    if not liquid_present:
         rows[R_HL - 3] = np.eye(NV)[I_GAMMA]
     n = w[[I_N0, I_N1]]
     dp = np.concatenate([drum.rhs(n, w[I_BETA], w[[I_Y0, I_Y1]]), [u]])
@@ -809,10 +824,17 @@ def duty(tr: Transcription, v) -> Dict[str, np.ndarray]:
         lambda y, t: _phase_enthalpy(y, t, drum.pressure_pa, drum.mixture, True)
     )
     big_h, dhdt, vented = (np.zeros(len(pts)) for _ in range(3))
+    # On a switch-aligned mesh an element is one regime throughout, and the
+    # point that closes it -- biactive at a switch -- takes that regime's
+    # one-sided rate. On a uniform mesh each point is read on its own.
+    vapor_el = (pts[:, I_BETA] > ABSENT).reshape(-1, 3).any(axis=1)
+    liquid_el = (pts[:, I_GAMMA] > ABSENT).reshape(-1, 3).any(axis=1)
     for p, w in enumerate(pts):
         wj = jnp.asarray(w)
         big_h[p] = float(enth(wj))
-        dhdt[p] = float(np.dot(np.asarray(grad_h(wj)), point_rates(w, u[p], drum)))
+        sides = (vapor_el[p // 3], liquid_el[p // 3]) if tr.switch_aligned else (None, None)
+        rates = point_rates(w, u[p], drum, *sides)
+        dhdt[p] = float(np.dot(np.asarray(grad_h(wj)), rates))
         flow = drum.k_vent * (w[I_N0] + w[I_N1]) * w[I_BETA]
         if w[I_BETA] > ABSENT:
             vented[p] = flow * float(hv(wj[I_Y0 : I_Y1 + 1], wj[I_T]))
@@ -915,9 +937,12 @@ def switch_times(tr: Transcription, v) -> List[float]:
     An element is vapor-bearing when its points have ``beta > ABSENT``. On a
     switch-aligned solution each element is one or the other throughout, so
     the switches are exactly the boundaries between elements of different
-    kind. On a uniform mesh this returns the boundary of the element holding
-    the switch, which is only where the switch was detected, not where it is.
+    kind. A uniform mesh has no such boundaries -- its switches fall inside
+    elements -- so it is refused; `report`'s ``switches_at_points`` brackets
+    them there.
     """
+    if not tr.switch_aligned:
+        raise ValueError("switch_times needs a switch-aligned mesh (transcribe(..., stages=...))")
     vapor = (tr.points(v)[:, I_BETA] > ABSENT).reshape(-1, 3).any(axis=1)
     edges = tr.edges(v)
     return [float(edges[k]) for k in range(1, tr.n_elements) if vapor[k] != vapor[k - 1]]

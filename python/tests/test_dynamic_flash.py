@@ -523,3 +523,86 @@ def test_heat_in_matches_the_oracle_at_every_element_end(solved, duty, oracle):
     q, _ = duty
     mpcc = df.cumulative_heat(tr, v, q)
     assert np.allclose(mpcc, oracle["heat_in"], atol=ORACLE_HEAT_ATOL)
+
+
+# -- the switch-aligned mesh ----------------------------------------------------
+
+#: Stage element counts for the aligned solve: heat, strip, cool.
+ALIGNED_STAGES = (2, 9, 1)
+
+
+@pytest.fixture(scope="module")
+def aligned(solved):
+    # Warm-started from the uniform solution, with stage durations that are
+    # deliberately only roughly at the switches: the mesh has to move.
+    tr_u, v_u, _, _ = solved
+    tr = df.transcribe(DRUM, NE, ALIGNED_STAGES)
+    v0 = df.interpolate(tr_u, v_u, tr, tr.nominal_lengths([0.31, 1.66, 0.03]))
+    prob = pounce.Problem(
+        n=tr.n,
+        m=tr.m,
+        problem_obj=tr,
+        lb=tr.lb,
+        ub=tr.ub,
+        cl=tr.cl,
+        cu=np.where(np.isfinite(tr.cu), tr.cu, 1e20),
+        complementarity=tr.complementarity,
+    )
+    prob.add_option("print_level", 0)
+    prob.add_option("tol", 1e-8)
+    prob.add_option("max_iter", 3000)
+    v, info = prob.solve(x0=v0)
+    return tr, v, info
+
+
+def test_switch_times_refuses_a_uniform_mesh():
+    with pytest.raises(ValueError, match="switch-aligned"):
+        df.switch_times(df.transcribe(DRUM, 2), np.zeros(df.transcribe(DRUM, 2).n))
+
+
+@pytest.mark.slow
+def test_aligned_mesh_is_certified_with_biactive_points_only_at_the_switches(aligned):
+    tr, v, info = aligned
+    assert info["status"] == 0
+    cert = info["complementarity"]["certificate"]
+    assert cert["class"] == "S" and cert["feasible"]
+    # The two element boundaries that carry a switch, and nothing else.
+    assert cert["n_biactive"] == 2
+
+
+@pytest.mark.slow
+def test_aligned_switches_sit_on_element_boundaries(aligned):
+    tr, v, info = aligned
+    pts = tr.points(v)
+    vapor = (pts[:, df.I_BETA] > df.ABSENT).reshape(-1, 3)
+    at_bound = (1.0 - pts[:, df.I_Y0] - pts[:, df.I_Y1] < 1e-7).reshape(-1, 3)
+    # Every element is one regime throughout: no vapor anywhere, or the
+    # vapor at its stability bound everywhere.
+    assert np.all(~vapor.any(axis=1) | at_bound.all(axis=1))
+    switches = df.switch_times(tr, v)
+    assert len(switches) == 2
+    # Vapor appears where heating at the rate limit meets the feed's bubble
+    # point, now to the integrator's accuracy rather than within an element.
+    bubble = bubble_and_dew(GATE1_FLASH)["bubble_k"]
+    assert switches[0] == pytest.approx((bubble - DRUM.t0_k) / DRUM.u_max, abs=1e-6)
+
+
+@pytest.mark.slow
+def test_aligned_energy_closes_in_every_element(aligned):
+    # Measured 4.7e-3 J of 9432 J, worst element; the uniform mesh misses by
+    # 12-38 J in the two elements that hold its switches.
+    tr, v, info = aligned
+    balance = df.energy_balance(tr, v)
+    assert np.all(np.abs(balance["residual"]) < 2e-6 * abs(balance["total_heat_in"]))
+
+
+@pytest.mark.slow
+def test_aligned_states_match_the_oracle_ten_times_closer(aligned):
+    # Measured 4.6e-6 mol (ethane) against 4.3e-5 on the uniform mesh of the
+    # same size, and 0.19 J against 0.59 J of cumulative heat.
+    tr, v, info = aligned
+    rep = df.report(tr, v)
+    oracle = df.oracle_energy(DRUM, rep["u"], rtol=1e-9, lengths=tr.lengths(v))
+    assert np.allclose(oracle["N"][-1], rep["N"][-1], atol=1e-5)
+    heat = df.cumulative_heat(tr, v)
+    assert np.allclose(heat, oracle["heat_in"], atol=0.3)

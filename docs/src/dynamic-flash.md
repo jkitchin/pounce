@@ -145,21 +145,24 @@ the rate limit to reach the stability margin.
 * **Component balance.** The holdup lost equals the vent flow integrated
   with the Radau weights, to 1e-12 mol.
 
-### Convergence, and where it is limited
+### Convergence, and what it measures
 
-The objective converges at **first order** in the element length: successive
-differences 4.6e-4, 1.9e-4 and 0.9e-4 for 6, 12, 24 and 48 elements, against
-order 5 for Radau IIA on a smooth solution. The cause is that both switches
-fall inside elements. A trajectory with a kink in its derivative at a point
-that is not a mesh point is not polynomial on that element, and the
-collocation order drops to the order of the kink. The appearance switch has an
-analytic time, so it could be placed on an element boundary. The
-disappearance switch moves toward `t_f` as the mesh is refined, because the
-optimum vents as long as possible and then cools at the rate limit.
+On the uniform mesh the butane lost falls by 4.6e-4, 1.9e-4 and 0.9e-4 from 6
+to 12, 24 and 48 elements: first order in the element length. An earlier
+version of this page put that down to the switches falling inside elements.
+**That was wrong, and is retracted.** The oracle simulation separates the two
+effects. It integrates each mesh's optimal control without collocation, and
+the controls really do lose 0.051057, 0.050895 and 0.050780 mol. Against
+that, the collocation's own error in the butane lost is 2e-6 to 2e-5. So the
+first-order decrease is the **control** converging: `u` is constant per
+element, and a finer mesh is also a finer control. The state discretization is
+an order of magnitude below it on every mesh. The switches inside elements do
+cost accuracy, as the [switch-aligned mesh](#the-switch-aligned-mesh) below
+measures, but not at the size of the objective's movement.
 
-Placing the mesh on the switches (finite elements of variable length, in the
-style of Baumrucker and Biegler's switch-point formulation) would restore the
-high order. That is the next step for accuracy and is not done here.
+The problem also has more than one S-stationary point. Started from its own
+certified 12-element optimum, a re-solve ended at another certified point
+that loses 0.05110 mol instead of 0.05106.
 
 ## Heater duty and energy
 
@@ -215,12 +218,11 @@ rise of 10122 J and -690 J of enthalpy vented.
   | 24 | 175 | 52 |
   | 48 | 142 | 31 |
 
-  That is up to 1.9% of the total. The duty genuinely jumps at a switch (latent heat
-  turns on or off), and a 3-point rule cannot integrate a step inside an
-  element. The error is bounded by `h` times the jump, but where the switch
-  lands in its element sets the size, so it does not fall monotonically.
-  This is the same cause as the first-order objective, and the same remedy
-  would fix it.
+  That is up to 1.9% of the total. The duty genuinely jumps at a switch
+  (latent heat turns on or off), and a 3-point rule cannot integrate a step
+  inside an element. The error is bounded by `h` times the jump, but where
+  the switch lands in its element sets the size, so it does not fall
+  monotonically. The switch-aligned mesh removes it.
 * **Energy against the oracle.** `oracle_energy` integrates the vented
   enthalpy alongside the oracle simulation and takes `H` from the oracle's
   own phase split. Its cumulative heat at every element end matches the
@@ -236,10 +238,62 @@ rise of 10122 J and -690 J of enthalpy vented.
   it is discretization error at the switch, not drift. The total heat
   converges with the mesh: successive differences are 5.6 J and 2.7 J.
 
-Peak duty is a statement about the discretization as much as the process. The
-6.7 W is at a collocation point just past the bubble point, and the true
-trajectory steps there. A switch-aligned mesh would resolve both the step and
-the quadrature.
+The 6.7 W peak sits at a collocation point just past the bubble point, where
+the true duty steps. Its size is set by the point, not by the process.
+
+## The switch-aligned mesh
+
+`transcribe(drum, n_elements, stages=(2, 9, 1))` makes the element lengths
+variables. Elements within a stage stay equal, the stages sum to `t_f`, and
+every element carries two cross-complementarity pairs over its three points
+and its start point:
+
+```text
+0 <= sum beta   _|_  sum (1 - Sy) >= 0
+0 <= sum gamma  _|_  sum (1 - Sx) >= 0
+```
+
+The first says an element is either free of vapor at every point or at the
+vapor's stability bound at every point. So a phase change can only happen at
+an element boundary, and the stage durations move to put one there. This is
+the cross-complementarity of finite elements with switch detection (Baumrucker
+and Biegler 2009; Nurkanovic, Sperl, Albrecht and Diehl 2024), applied to the
+flash's own pairs. The pointwise pairs still decide which phases exist. The
+point at each switch is biactive (`beta = 0` and `Sy = 1`), and POUNCE still
+certifies S-stationarity with exactly those two biactive points. The uniform
+mesh is the one-stage case of the same code.
+
+Warm-started from the uniform solution, with stage durations only roughly at
+the switches, the 12-element mesh moves its boundaries to 0.314828 h and
+1.979930 h. The first is the bubble-point time, 0.31483 h, now located to the
+integrator's accuracy instead of within an element.
+
+| elements | butane lost [mol] | N(t_f) error vs oracle [mol] | heat in vs oracle [J] | worst element energy residual [J] |
+| ---: | ---: | ---: | ---: | ---: |
+| 12 uniform | 0.051059 | 4.3e-5 | 0.59 | 38 |
+| 12 aligned | 0.051059 | 4.6e-6 | 0.19 | 0.005 |
+| 24 uniform | 0.050873 | 9.2e-5 | 1.32 | 175 |
+| 24 aligned | 0.050848 | 1.7e-7 | 0.020 | 0.0004 |
+| 48 uniform | 0.050786 | 1.4e-5 | 0.26 | 142 |
+| 48 aligned | 0.050843 | ALIGNED48_N | ALIGNED48_Q | 0.0004 |
+
+What alignment buys is **accuracy, not objective**. The states match the
+oracle 9 to 500 times more closely at the same element count, the cumulative
+heat matches to 0.02 J of 9426 J on 24 elements, and the energy balance
+closes in every element, including the ones on either side of a switch. On
+the aligned mesh the point that closes a vapor-bearing element is biactive,
+and its rate is taken one-sided, from the element it closes; without that
+the balance missed by 11 J in that element.
+
+The objective does not improve, and at 48 elements it is worse than uniform:
+0.050843 against 0.050786. Each switch only has to land on *some* boundary,
+so which boundary is a local choice. Both refined meshes put the appearance
+switch on an interior boundary of a long first stage. At 48 elements that
+left 8 elements of 0.157 h covering the start of the stripping ramp, where
+the uniform mesh has about 22 of 0.042 h, and the coarser control there costs more
+than the accuracy gains. Fixing which boundary carries each switch, or
+equilibrating the steps as FESD does, would remove that freedom. Neither is
+done here.
 
 ## What is not shown
 
