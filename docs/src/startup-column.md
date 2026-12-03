@@ -129,17 +129,17 @@ threshold, and its onset falls inside an element.
 
 ### Results
 
-| elements | POUNCE iterations | reboiler onset [min] | tray onset [min] | max gap to oracle, N [mol] | U [kJ] |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 20 | 74 | 5.153259 | 5.846709 | 5.0e-4 | 0.032 |
-| 40 | 53 | 5.153259 | 5.846712 | 1.9e-4 | 0.028 |
-| 80 | 10 | 5.153259 | 5.846712 | 5.9e-4 | 0.033 |
+| elements | exit status | POUNCE iterations | reboiler onset [min] | tray onset [min] | max gap to oracle, N [mol] | U [kJ] |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 1 | 70 | 5.153259 | 5.846709 | 5.0e-4 | 0.032 |
+| 40 | 0 | 11 | 5.153259 | 5.846712 | 1.9e-4 | 0.028 |
+| 80 | 0 | 379 | 5.153259 | 5.846712 | 5.9e-4 | 0.033 |
 
-* **The MPCC is the simulation.** Every solve ends feasible to 1e-11 with
+* **The MPCC is the simulation.** Every solve ends feasible with
   every pair complementary, and both onsets land inside the oracle's
   0.002 min brackets. The regimes are the oracle's at every point. Each run
   has exactly two biactive points, the onsets.
-* **Conservation.** Total moles stay at their initial value to 1e-11 through
+* **Conservation.** Total moles stay at their initial value to 3e-10 through
   every regime.
 * **The gap to the oracle is a boundary layer.** It does not shrink with
   refinement, and it is largest in the minute after the reboiler starts
