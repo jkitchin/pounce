@@ -1181,11 +1181,18 @@ def simulate_collocation(
                     _march_element(tr, v, k, pinned=pinned, **opts)
                 return float(tr.constraints(v)[end_row])  # 1 - Sy at the stage's end
 
+            # Bracket the onset close to the guess (the oracle's onset is good
+            # to well under 1%) and widen slowly: far from the onset a just-dry
+            # stage can sit at a state the element's Newton does not reach.
             d0 = float(v[ne + first[j] : ne + first[j + 1]].sum())
-            a, b = 0.8 * d0, 1.2 * d0
+            delta = 0.01
+            a, b = (1 - delta) * d0, (1 + delta) * d0
             fa, fb = margin(a), margin(b)
             while fa * fb > 0:
-                a, b = (0.5 * a, b) if fa < 0 else (a, 1.5 * b)
+                delta *= 2
+                if delta >= 1:
+                    raise RuntimeError(f"collocation simulation: no onset bracket in mesh stage {j}")
+                a, b = (1 - delta) * d0, (1 + delta) * d0
                 fa, fb = margin(a), margin(b)
             margin(brentq(margin, a, b, xtol=1e-12, rtol=1e-12))
     np.clip(v, tr.lb, tr.ub, out=v)
