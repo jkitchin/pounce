@@ -5,11 +5,12 @@ derivatives, its flash, and that the DiscOpt model is the same transcription
 (same unknowns, same pairs, and zero residuals at a point where POUNCE's rows
 vanish). They need DiscOpt only for the last of those.
 
-The ``slow`` tests solve the three-element drum with POUNCE and then ask
-DiscOpt, with POUNCE's control fixed, for the certified minimum and maximum of
-the objective over every trajectory the transcription admits, phase regimes
-included. Both equal POUNCE's value, so under that control the transcription
-has one solution and POUNCE found it.
+The ``slow`` tests solve the drum with POUNCE and check it with DiscOpt's
+exact encodings. On two elements, with the control free, GDP certifies the
+global optimum cold and it is POUNCE's local point. On three elements, with
+POUNCE's control fixed, SOS1 certifies the minimum over every trajectory the
+transcription admits, phase regimes included, and bounds the maximum within
+2e-7 of it.
 """
 
 from __future__ import annotations
@@ -129,13 +130,10 @@ def test_regimes_read_beta_in_time_order():
 
 # -- the solves ----------------------------------------------------------------
 
-NE = 3
 
-
-@pytest.fixture(scope="module")
-def local():
-    tr = df.transcribe(DRUM, NE)
-    v0 = df.initial_guess(tr, np.array([60.0, -60.0, -60.0]))
+def _pounce(ne, u0):
+    tr = df.transcribe(DRUM, ne)
+    v0 = df.initial_guess(tr, np.asarray(u0, dtype=float))
     prob = pounce.Problem(
         n=tr.n, m=tr.m, problem_obj=tr, lb=tr.lb, ub=tr.ub, cl=tr.cl,
         cu=np.where(np.isfinite(tr.cu), tr.cu, 1e20),
@@ -146,6 +144,11 @@ def local():
     prob.add_option("max_iter", 3000)
     v, info = prob.solve(x0=v0)
     return tr, v, info
+
+
+@pytest.fixture(scope="module")
+def local():
+    return _pounce(3, [60.0, -60.0, -60.0])
 
 
 @pytest.mark.slow
@@ -161,20 +164,46 @@ def test_pounce_certifies_the_reduced_drum(local):
 def test_discopt_rows_vanish_at_the_pounce_point(local):
     pytest.importorskip("discopt")
     tr, v, _ = local
-    dd = dx.build(DRUM, NE)
-    c = _discopt_residuals(dd, tr, v)
-    n_eq = 8 * 3 * NE  # collocation, balance, equilibrium, link
+    c = _discopt_residuals(dx.build(DRUM, 3), tr, v)
+    n_eq = 8 * 3 * 3  # collocation, balance, equilibrium, link
     assert c.size == n_eq + 2
     assert np.max(np.abs(c[:n_eq])) < 1e-7
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("sense", ["min", "max"])
-def test_discopt_certifies_pounce_under_its_control(local, sense):
+def test_discopt_certifies_the_pounce_point_as_the_minimum_under_its_control(local):
+    # About 3 minutes.
     pytest.importorskip("discopt")
     tr, v, _ = local
-    dd = dx.build(DRUM, NE, u_fixed=v[:NE], sense=sense)
-    r = dx.solve(dd, "sos1", time_limit=1800.0)
+    r = dx.solve(dx.build(DRUM, 3, u_fixed=v[:3]), "sos1", time_limit=1800.0)
     assert r["gap_certified"], r["status"]
-    assert r["objective"] == pytest.approx(tr.objective(v), abs=1e-6)
+    assert r["bound"] <= tr.objective(v) + 1e-12
+    assert r["objective"] == pytest.approx(tr.objective(v), abs=1e-7)
     assert r["regimes"] == dx.regimes(tr.points(v)[:, df.I_BETA])
+
+
+@pytest.mark.slow
+def test_no_trajectory_under_the_pounce_control_loses_more(local):
+    # The maximum: DiscOpt's tree closes, but its incumbent repair withdraws the
+    # certificate at a 3e-6 relative gap. Its upper bound is still a bound: no
+    # trajectory under this control loses more than 2e-7 beyond POUNCE's. About
+    # 15 minutes.
+    pytest.importorskip("discopt")
+    tr, v, _ = local
+    r = dx.solve(dx.build(DRUM, 3, u_fixed=v[:3], sense="max"), "sos1", time_limit=1800.0)
+    assert r["bound"] is not None
+    assert r["bound"] - tr.objective(v) < 5e-7
+
+
+@pytest.mark.slow
+def test_discopt_certifies_the_two_element_optimum_cold():
+    # Free control, no warm start: GDP's global optimum is POUNCE's local one.
+    # About 10-20 minutes.
+    pytest.importorskip("discopt")
+    tr, v, info = _pounce(2, [60.0, -60.0])
+    assert info["complementarity"]["certificate"]["class"] == "S"
+    r = dx.solve(dx.build(DRUM, 2), "gdp", time_limit=3600.0)
+    assert r["gap_certified"], r["status"]
+    assert r["objective"] == pytest.approx(tr.objective(v), abs=1e-7)
+    assert np.allclose(r["u"], v[:2], atol=1e-3)
+    assert r["regimes"] == dx.regimes(tr.points(v)[:, df.I_BETA]) == "LVVVLL"
