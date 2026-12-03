@@ -38,6 +38,7 @@ from typing import Dict, Optional
 import numpy as np
 
 from pounce.examples.dynamic_flash import (
+    ABSENT,
     I_BETA,
     I_GAMMA,
     I_N0,
@@ -58,8 +59,9 @@ from pounce.examples.dynamic_flash import (
 #: The reduced drum both solvers see.
 REDUCED_DRUM = Drum(k_values=REDUCED_K)
 
-#: A point has vapor when ``beta`` exceeds this, else it is liquid-only.
-REGIME_TOL = 1e-6
+#: A point has vapor when ``beta`` exceeds this, else it is liquid-only: the
+#: same threshold as `pounce.examples.dynamic_flash.ABSENT`.
+REGIME_TOL = ABSENT
 
 
 @dataclasses.dataclass

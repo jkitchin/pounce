@@ -2,8 +2,9 @@
 
 The unmarked tests check the reduced model without solving it: its
 derivatives, its flash, and that the DiscOpt model is the same transcription
-(same unknowns, same pairs, and zero residuals at a point where POUNCE's rows
-vanish). They need DiscOpt only for the last of those.
+(same unknowns, same pairs, and residuals that map row for row onto POUNCE's
+at an arbitrary point). They need DiscOpt only for the last of those. The
+``slow`` tests add that DiscOpt's rows vanish at POUNCE's solution.
 
 The ``slow`` tests solve the drum with POUNCE and check it with DiscOpt's
 exact encodings. On two elements, with the control free, GDP certifies the
@@ -122,6 +123,33 @@ def test_discopt_model_has_the_same_unknowns_and_pairs():
     # u, then nine variables at nine points; POUNCE also carries the fixed h.
     assert n_flat == tr.n - tr.n_elements
     assert len(dd.pairs) == len(tr.complementarity) == 18
+
+
+def test_discopt_rows_map_onto_pounce_rows_at_any_point():
+    # Not a solution: every row is nonzero. Each DiscOpt row is the POUNCE
+    # row it came from under the module docstring's rewrites, so the two
+    # transcriptions agree away from their solutions too, not just at one.
+    pytest.importorskip("discopt")
+    tr = df.transcribe(DRUM, 3)
+    v = _trial_point(tr)
+    dd = dx.build(DRUM, 3)
+    got = _discopt_residuals(dd, tr, v)
+    c = tr.constraints(v)
+    pts = tr.points(v)
+    expect = []
+    for p, w in enumerate(pts):
+        k, i = divmod(p, 3)
+        row = c[[tr.row_index(k, i, r) for r in range(df.NR)]]
+        total = w[df.I_N0] + w[df.I_N1]
+        y = w[[df.I_Y0, df.I_Y1]]
+        expect.extend(row[0:3])  # collocation
+        expect.extend(row[3:5] * total)  # balance times sum(N)
+        expect.extend(y * np.expm1(row[5:7]))  # ln x + ln K - ln y  ->  K x - y
+        expect.append(row[9])  # beta + gamma - 1
+    n_eq = len(expect)
+    assert n_eq == 8 * 3 * 3
+    assert np.max(np.abs(np.asarray(expect))) > 1e-2  # a point off the solution
+    assert np.allclose(np.abs(got[:n_eq]), np.abs(expect), rtol=1e-9, atol=1e-12)
 
 
 def test_regimes_read_beta_in_time_order():

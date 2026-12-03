@@ -197,9 +197,36 @@ def test_stage_pairs_cover_each_stage_and_the_point_before_it():
     assert [tr.ub[col] for _, col in cross] == [3.0, 3.0, 10.0, 10.0, 4.0, 4.0]
 
 
-def test_cross_must_name_a_grouping():
+@pytest.mark.parametrize("stages", [None, (4,), (1, 2, 1)])
+def test_cross_must_name_a_grouping(stages):
+    # Checked on every mesh, not only where the pairs are built.
     with pytest.raises(ValueError, match="cross"):
-        df.transcribe(DRUM, 4, (1, 2, 1), cross="tray")
+        df.transcribe(DRUM, 4, stages, cross="stages")
+
+
+def test_simulate_returns_only_the_requested_times():
+    # Two times on a twelve-element mesh: the ten elements holding neither
+    # contribute nothing, not their integrator steps.
+    u = np.full(12, 30.0)
+    ts, ns, _ = df.simulate(DRUM, u, t_eval=[1.0, 2.0], rtol=1e-6)
+    assert np.allclose(ts, [0.0, 1.0, 2.0])
+    assert ns.shape == (3, 2)
+
+
+def test_the_energy_side_refuses_a_reduced_drum():
+    reduced = df.Drum(k_values=df.REDUCED_K)
+    tr = df.transcribe(reduced, 3)
+    v = df.initial_guess(tr, np.zeros(3))
+    for call in (
+        lambda: df.duty(tr, v),
+        lambda: df.energy_balance(tr, v),
+        lambda: df.initial_enthalpy(reduced),
+        lambda: df.phase_enthalpy([0.5, 0.5], 280.0, reduced, vapor=False),
+        lambda: df.oracle_energy(reduced, np.zeros(3)),
+        lambda: df.simulate(reduced, np.zeros(3), energy=True),
+    ):
+        with pytest.raises(ValueError, match="Peng-Robinson"):
+            call()
 
 
 @pytest.mark.parametrize("stages", [(2, 2), (0, 3), (1, 1)])
@@ -348,7 +375,7 @@ def test_the_drum_solves_to_a_certified_point(solved):
 def test_vapor_appears_and_disappears_and_both_terminal_rows_bind(solved):
     tr, v, info, _ = solved
     rep = df.report(tr, v)
-    vapor = rep["beta"] > 1e-6
+    vapor = rep["beta"] > df.ABSENT
     assert not vapor[0] and not vapor[-1] and vapor.any()
     # One vapor interval, not a chatter of them.
     assert np.count_nonzero(np.diff(vapor.astype(int))) == 2
@@ -365,7 +392,7 @@ def test_vapor_appears_at_the_feed_bubble_point(solved):
     bubble = bubble_and_dew(GATE1_FLASH)["bubble_k"]
     t_bubble = (bubble - DRUM.t0_k) / DRUM.u_max
     rep = df.report(tr, v)
-    first = int(np.argmax(rep["beta"] > 1e-6))
+    first = int(np.argmax(rep["beta"] > df.ABSENT))
     assert rep["t"][first - 1] < t_bubble <= rep["t"][first]
     assert rep["T"][first - 1] < bubble <= rep["T"][first]
 

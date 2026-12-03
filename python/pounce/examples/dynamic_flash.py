@@ -433,6 +433,8 @@ def transcribe(
     solver free to put a switch on any element boundary, including one that
     stretches a stage's elements far from nominal.
     """
+    if cross not in ("element", "stage"):
+        raise ValueError(f"cross must be 'element' or 'stage', not {cross!r}")
     ne = n_elements
     stages = (ne,) if stages is None else tuple(int(s) for s in stages)
     if sum(stages) != ne or min(stages) < 1:
@@ -670,6 +672,8 @@ def simulate(
     """
     from scipy.integrate import solve_ivp
 
+    if energy:
+        _require_peng_robinson(drum, "simulate(energy=True)")
     temp = temperature_profile(drum, u, lengths)
     edges = _edges(drum, len(u), lengths)
 
@@ -697,8 +701,13 @@ def simulate(
         )  # fmt: skip
         if not sol.success:
             raise RuntimeError(f"forward simulation failed in element {k}: {sol.message}")
-        ts.extend(sol.t[1:] if grid is None else sol.t)
-        ns.extend(sol.y.T[1:] if grid is None else sol.y.T)
+        if grid is None:
+            ts.extend(sol.t[1:])
+            ns.extend(sol.y.T[1:])
+        elif grid:
+            ts.extend(sol.t)
+            ns.extend(sol.y.T)
+        # An element holding none of the requested times contributes nothing.
         state = sol.y[:, -1]
     ts, ns = np.array(ts), np.array(ns)
     if energy:
@@ -820,6 +829,19 @@ def ideal_gas_enthalpy(t_k):
     return integral(t_k) - integral(T_REF_K)
 
 
+def _require_peng_robinson(drum: Drum, what: str) -> None:
+    """Refuse the energy side on a reduced drum: its enthalpy is Peng-Robinson only.
+
+    A K-value drum has no enthalpy model of its own, and Peng-Robinson
+    enthalpies at its compositions would give plausible numbers that mean
+    nothing.
+    """
+    if drum.k_values is not None:
+        raise ValueError(
+            f"{what} needs the Peng-Robinson drum; a reduced Drum(k_values=...) has no enthalpy"
+        )
+
+
 def _phase_enthalpy(w, t_k, pressure_pa, mixture, vapor: bool):
     wn = w / jnp.sum(w)
     dlnphi_dt = jax.jacfwd(
@@ -831,6 +853,7 @@ def _phase_enthalpy(w, t_k, pressure_pa, mixture, vapor: bool):
 
 def phase_enthalpy(w, t_k, drum: Drum, vapor: bool) -> float:
     """Molar enthalpy [J/mol] of a phase of composition ``w`` (normalized here)."""
+    _require_peng_robinson(drum, "phase_enthalpy")
     return float(
         _phase_enthalpy(
             jnp.asarray(w, dtype=float), t_k, drum.pressure_pa, drum.mixture, vapor
@@ -902,6 +925,7 @@ def duty(tr: Transcription, v) -> Dict[str, np.ndarray]:
     ``Q = dH/dt + h_V F`` both in J/h and in W (per mol of initial charge).
     """
     drum = tr.drum
+    _require_peng_robinson(drum, "duty")
     pts = tr.points(v)
     u = np.repeat(np.asarray(v[: tr.n_elements], dtype=float), 3)
     grad_h = jax.jit(jax.grad(lambda w: _holdup_enthalpy(w, drum)))
@@ -995,6 +1019,7 @@ def oracle_energy(
     and enthalpies all from the oracle flash along SciPy's trajectory: no
     collocation, no complementarity, no duty profile.
     """
+    _require_peng_robinson(drum, "oracle_energy")
     u = np.asarray(u, dtype=float)
     ends = _edges(drum, len(u), lengths)[1:]
     ts, ns, temp, e_vent = simulate(
@@ -1040,7 +1065,7 @@ def report(tr: Transcription, v) -> Dict[str, object]:
     t = tr.times(v)
     sy = pts[:, I_Y0] + pts[:, I_Y1]
     beta = pts[:, I_BETA]
-    vapor = beta > 1e-6
+    vapor = beta > ABSENT
     switches = [
         float(t[i]) for i in range(1, len(t)) if vapor[i] != vapor[i - 1]
     ]
