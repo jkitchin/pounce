@@ -937,3 +937,80 @@ def simulate_collocation(
     np.clip(v, lb, ub, out=v)
     fill_sigma(tr, v)
     return v
+
+
+def solve_startup(
+    col: Column,
+    stages: Sequence[int],
+    durations: Sequence[float],
+    t_final_min: float,
+    q: float,
+    tol: float = 1e-8,
+    print_level: int = 0,
+):
+    """Simulate the startup under a constant duty by solving the aligned MPCC.
+
+    ``durations`` are first guesses at the mesh stages' lengths (the oracle's
+    switch times will do). The oracle guess on that mesh is marched to a
+    feasible point by `simulate_collocation`, and POUNCE then solves the
+    switch-aligned transcription with the durations free, so the boundaries
+    move onto the transcription's own switches. Returns ``(tr, v, info)``.
+    """
+    import pounce
+
+    fixed = transcribe(col, sum(stages), t_final_min, q_fixed=q, stages=stages,
+                       lengths=transcribe(col, sum(stages), t_final_min, stages=stages)
+                       .nominal_lengths(durations))  # fmt: skip
+    start = simulate_collocation(fixed, initial_guess(fixed, q))
+    tr = transcribe(col, sum(stages), t_final_min, q_fixed=q, stages=stages)
+    prob = pounce.Problem(
+        n=tr.n, m=tr.m, problem_obj=tr, lb=tr.lb, ub=tr.ub, cl=tr.cl,
+        cu=np.where(np.isfinite(tr.cu), tr.cu, 1e20), complementarity=tr.complementarity,
+    )  # fmt: skip
+    prob.add_option("print_level", print_level)
+    prob.add_option("tol", tol)
+    prob.add_option("max_iter", 1000)
+    v, info = prob.solve(x0=start)
+    return tr, np.asarray(v, dtype=float), info
+
+
+def boundary_switches(tr: Transcription, v, tol: float = 1e-7) -> Dict[str, List[float]]:
+    """Element boundaries where each column stage starts or stops boiling."""
+    edges = tr.edges(v)
+    out = {}
+    for s in range(tr.col.n_stages):
+        boil = (tr.stage_series(v, s, I_BETA) > tol).reshape(-1, 3).any(axis=1)
+        out[f"stage_{s}"] = [float(edges[k]) for k in range(1, tr.n_elements) if boil[k] != boil[k - 1]]
+    return out
+
+
+def energy_check(tr: Transcription, v) -> Dict[str, object]:
+    """Close the whole unit's energy balance element by element.
+
+    ``sum_s U_s`` changes by the duty in less the condenser duty out. Both are
+    integrated with the Radau weights from the collocation points, so the
+    residual measures the quadrature of the pointwise condenser duty against
+    the change in the collocated energies.
+    """
+    vand = np.vander(RADAU3, 3, increasing=True)
+    b = np.linalg.solve(vand.T, 1.0 / np.arange(1, 4))
+    pts = tr.points(v)
+    col = tr.col
+    q = np.repeat(tr.duties(v), 3)
+    qc = np.array([condenser_duty(col, _unpack(col, w)[-1]) for w in pts])
+    slices = _stage_slices(col)[0]
+    u_tot = np.array([sum(w[sl[0] + I_U] for sl in slices) for w in pts])
+    u_ends = np.concatenate([[float(np.sum(col.initial_energies()))], u_tot[2::3]])
+    h = tr.lengths(v)
+    heat_in = h * (q.reshape(-1, 3) @ b)
+    heat_out = h * (qc.reshape(-1, 3) @ b)
+    residual = np.diff(u_ends) - (heat_in - heat_out)
+    return {
+        "heat_in": heat_in,
+        "condenser": heat_out,
+        "dU": np.diff(u_ends),
+        "residual": residual,
+        "total_heat_in": float(heat_in.sum()),
+        "total_condenser": float(heat_out.sum()),
+        "total_dU": float(u_ends[-1] - u_ends[0]),
+    }
