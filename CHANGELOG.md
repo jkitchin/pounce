@@ -9,36 +9,6 @@ changes.
 
 ## [Unreleased]
 
-### Changed
-- **The active-set SQP's step QPs reuse their inertia shift.** When the
-  reduced Hessian is indefinite, each active-set step of a step QP
-  factors its KKT, fails, and retries with `H + δI` for growing δ. Every
-  step used to climb that ladder from `δ = 1e-8`. On `eigena2` under
-  `algorithm=active-set-sqp` that meant 30 370 climbs in one solve, each
-  failing five rungs before factoring at the sixth: about 214 000
-  factorizations for a 110-variable model, and 29 s of solve time. A
-  step QP now starts one rung below the shift that last worked in the same
-  solve. The same solve takes 14 s and ends identically.
-  - **What it remembers.** The rung that last worked, and only until a
-    step factors without a shift: then the next indefinite step starts
-    from `δ = 1e-8` again. A rung is reused only by a ladder with the same
-    `inertia_shift_initial` and `inertia_shift_factor`, and never after an
-    unshifted factor that was singular. That case keeps the rank check at
-    the second rung (gh#1206).
-  - **Same answers.** The unshifted factorization is still tried first, so
-    a matrix that factors without a shift never gets one. Skipped rungs'
-    shifts are still added one by one, so a step that lands on the same
-    rung factors the same matrix, bit for bit. The fixture sweep moves no
-    line on either leg, on arm64 or x86_64.
-  - **Where it differs.** When the needed shift falls between steps that
-    all need one, the start comes down one rung per step. So the shift can
-    be larger than the cold ladder's for one step per rung of the drop.
-  - **SQP only.** It is the new `QpOptions::inertia_warm_start`, on in
-    `QpOptions::sqp_subproblem()` and off by default. The convex
-    `qp-active-set` engine keeps the cold ladder. There, starting high
-    moved Maros-Meszaros trajectories with no gain: QBANDM went from 3 859
-    to 8 252 iterations, and QSCFXM1 went past a 30 s limit it had met in
-    23 s.
 ### Added
 - **A vented flash drum as a dynamic MPCC, Gate 2 of gh#776
   (`pounce.examples.dynamic_flash`).** Gate 1's flash, with its rows and
@@ -98,6 +68,37 @@ changes.
   1.4e-7 mol of it. With three free controls neither encoding certifies in
   an hour, cold or seeded with POUNCE's point, so that is the failure
   boundary.
+
+### Changed
+- **The active-set SQP's step QPs reuse their inertia shift.** When the
+  reduced Hessian is indefinite, each active-set step of a step QP
+  factors its KKT, fails, and retries with `H + δI` for growing δ. Every
+  step used to climb that ladder from `δ = 1e-8`. On `eigena2` under
+  `algorithm=active-set-sqp` that meant 30 370 climbs in one solve, each
+  failing five rungs before factoring at the sixth: about 214 000
+  factorizations for a 110-variable model, and 29 s of solve time. A
+  step QP now starts one rung below the shift that last worked in the same
+  solve. The same solve takes 14 s and ends identically.
+  - **What it remembers.** The rung that last worked, and only until a
+    step factors without a shift: then the next indefinite step starts
+    from `δ = 1e-8` again. A rung is reused only by a ladder with the same
+    `inertia_shift_initial` and `inertia_shift_factor`, and never after an
+    unshifted factor that was singular. That case keeps the rank check at
+    the second rung (gh#1206).
+  - **Same answers.** The unshifted factorization is still tried first, so
+    a matrix that factors without a shift never gets one. Skipped rungs'
+    shifts are still added one by one, so a step that lands on the same
+    rung factors the same matrix, bit for bit. The fixture sweep moves no
+    line on either leg, on arm64 or x86_64.
+  - **Where it differs.** When the needed shift falls between steps that
+    all need one, the start comes down one rung per step. So the shift can
+    be larger than the cold ladder's for one step per rung of the drop.
+  - **SQP only.** It is the new `QpOptions::inertia_warm_start`, on in
+    `QpOptions::sqp_subproblem()` and off by default. The convex
+    `qp-active-set` engine keeps the cold ladder. There, starting high
+    moved Maros-Meszaros trajectories with no gain: QBANDM went from 3 859
+    to 8 252 iterations, and QSCFXM1 went past a 30 s limit it had met in
+    23 s.
 
 ### Fixed
 - **`phase_envelope.cubic_real_root` no longer returns a NaN derivative
