@@ -21,9 +21,9 @@ changes.
   is certified S-stationary with no biactive pair. The optimum is checked
   against a forward simulation that uses Gate 1's oracle flash and no
   complementarity (final holdups agree to 1e-4 mol), and against the feed's
-  bubble point, which fixes when vapor first appears. The objective converges
-  at first order in the element length because both switches fall inside
-  elements; `docs/src/dynamic-flash.md` records that limit.
+  bubble point, which fixes when vapor first appears. The objective falls at
+  first order in the element length, and the oracle shows that is the
+  piecewise-constant control converging, not discretization error.
 - **Heater duty and energy balance for the Gate 2 drum.** The drum's
   temperature is the control, so the duty that realizes it is computed
   afterwards: `Q = dH/dt + h_V F` with a Peng-Robinson enthalpy (ideal-gas
@@ -33,9 +33,22 @@ changes.
   cumulative heat matches an oracle simulation that integrates the vented
   enthalpy itself, within 1.3 J of 9400 J at every element end. The energy
   balance closes to 1.3e-4 J or better in every element without a phase
-  switch; in an
-  element holding one it misses by up to 2% of the total, because the
-  duty steps there and a 3-point rule cannot integrate the step.
+  switch; in an element holding one it misses by up to 2% of the total,
+  because the duty steps there and a 3-point rule cannot integrate the step.
+- **A switch-aligned mesh for the Gate 2 drum
+  (`transcribe(..., stages=...)`).** Element lengths become variables, equal
+  within a stage and summing to `t_f`, and every element carries
+  cross-complementarity pairs over its points and its start point, so vapor
+  can appear or disappear only at an element boundary (finite elements with
+  switch detection, after Baumrucker and Biegler). The boundaries move onto
+  both switches, the appearance one to the bubble-point time within 1e-6 h,
+  and POUNCE certifies S-stationarity with biactive points only there.
+  Against the oracle simulation the final holdups agree 9 to 500 times more
+  closely than on a uniform mesh of the same size (1.7e-7 mol on 24
+  elements) and the energy balance closes in every element, to 0.005 J of
+  9400 J or better. The objective does not improve: which boundary carries
+  a switch is a local choice, and at 48 elements the one found costs
+  control resolution.
 
 ### Fixed
 - **`phase_envelope.cubic_real_root` no longer returns a NaN derivative

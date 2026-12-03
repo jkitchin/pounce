@@ -275,7 +275,7 @@ integrator's accuracy instead of within an element.
 | 24 uniform | 0.050873 | 9.2e-5 | 1.32 | 175 |
 | 24 aligned | 0.050848 | 1.7e-7 | 0.020 | 0.0004 |
 | 48 uniform | 0.050786 | 1.4e-5 | 0.26 | 142 |
-| 48 aligned | 0.050843 | ALIGNED48_N | ALIGNED48_Q | 0.0004 |
+| 48 aligned | 0.050843 | 1.8e-7 | 0.020 | 0.0004 |
 
 What alignment buys is **accuracy, not objective**. The states match the
 oracle 9 to 500 times more closely at the same element count, the cumulative
