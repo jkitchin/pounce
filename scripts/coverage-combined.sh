@@ -124,10 +124,14 @@ for line in sys.stdin:
 # instrumentation overhead rather than at the tests themselves.
 python3 - "$RUST_TEST_LOG" <<'PY' | sed 's/^/    /'
 import re, sys
+# CI sets CARGO_TERM_COLOR=always, so cargo's status words arrive wrapped in
+# ANSI escapes ("\x1b[1m\x1b[92m     Running\x1b[0m ..."); without stripping them
+# no line matches and the first CI run printed "no test binaries found".
+ansi = re.compile(r"\x1b\[[0-9;]*m")
 starts, finished = [], {}
 for line in open(sys.argv[1], errors="replace"):
     ts, _, text = line.partition(" ")
-    text = text.strip()
+    text = ansi.sub("", text).strip()
     m = re.match(r"(Running|Doc-tests) (.*)", text)
     if m:
         starts.append((float(ts), m.group(2)))
