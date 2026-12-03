@@ -146,13 +146,16 @@ MOLE_FLOOR = 1e-10
 STAGE_VARS = ("N_0", "N_1", "U", "T", "beta", "gamma", "x_0", "x_1", "y_0", "y_1")
 I_N0, I_N1, I_U, I_T, I_BETA, I_GAMMA, I_X0, I_X1, I_Y0, I_Y1 = range(10)
 I_W = 10
-#: Rows of a stage at one point. Trays add the weir row.
+#: Rows of a stage at one point. Trays add the weir row. There is one phase
+#: balance, methanol's: water's is the sum of the two summation rows that are
+#: active in every regime, and a redundant row makes the Jacobian
+#: rank-deficient at every point.
 STAGE_ROWS = (
-    "colloc_N0", "colloc_N1", "colloc_U", "balance_0", "balance_1",
+    "colloc_N0", "colloc_N1", "colloc_U", "balance_0",
     "isofug_0", "isofug_1", "H_vapor", "H_liquid", "link", "energy",
 )  # fmt: skip
-R_HV, R_HL = 7, 8
-R_WEIR = 11
+R_HV, R_HL = 6, 7
+R_WEIR = 10
 
 
 def log_psat(t):
@@ -562,7 +565,7 @@ def _stage_slices(col: Column):
     """``(var_offset, n_vars, row_offset, n_rows)`` of every stage in a point."""
     out, v, r = [], 0, 0
     for s in range(col.n_stages):
-        nv, nr = (10, 11) if s == 0 else (11, 12)
+        nv, nr = (10, 10) if s == 0 else (11, 11)
         out.append((v, nv, r, nr))
         v, r = v + nv, r + nr
     return out, v, r
@@ -598,7 +601,7 @@ def _point_residual(w, q, h, col: Column):
         rows = [
             -h * dn[s],
             jnp.reshape(-h * du[s], (1,)),
-            (1.0 - beta) * x + beta * y - n / total,
+            jnp.reshape((1.0 - beta) * x[0] + beta * y[0] - n[0] / total, (1,)),
             jnp.log(x) + log_gamma(x, t) + log_psat(t) - jnp.log(y),
             jnp.stack([
                 1.0 - jnp.sum(y),
@@ -717,6 +720,11 @@ class Transcription:
         by that stage's reference holdup ``n_ref`` (the charge, or the weir
         holdup at the charge's composition) and reference energy ``u_ref``
         (``n_ref`` mol and the stage's metal heated by 60 K).
+
+        ``beta`` is scaled by its boiling magnitude ``V_ref / (k_v n_ref)``,
+        with ``V_ref`` the vapor rate the largest duty raises: about 1e-4 in
+        the reboiler and 1e-2 on a tray. Unscaled, the interior point's push
+        of ``beta`` off zero is a vapor flow that dwarfs the real one.
         """
         col = self.col
         z = np.array([col.z_methanol, 1.0 - col.z_methanol])
@@ -724,8 +732,12 @@ class Transcription:
         for s in range(col.n_stages):
             n_ref = col.charge_mol if s == 0 else float(weir(col, z)[0])
             u_ref = 60.0 * (n_ref * float(z @ CP_L) + col.metal(s))
+            beta_ref = min(1.0, col.q_max / float(DH_VAP.mean()) / (col.k_v * n_ref))
             for k in range(self.n_elements):
+                if self.switch_aligned:
+                    xs[self.sigma_index(k, s)] = 1.0 / beta_ref
                 for i in range(3):
+                    xs[self.var_index(k, i, s, I_BETA)] = 1.0 / beta_ref
                     for var in (I_N0, I_N1):
                         xs[self.var_index(k, i, s, var)] = 1.0 / n_ref
                         gs[self.row_index(k, i, s, var)] = 1.0 / n_ref
@@ -1015,9 +1027,9 @@ def simulate_collocation(
     side it currently holds: ``var = 0`` (phase absent, weir dry) or ``row =
     0`` (phase present, liquid over the weir). A side whose other half turns
     the wrong sign is flipped and the element re-solved, until every pair is
-    consistent. The rows are one more than the unknowns at every point (the
-    phase balance repeats the active summation rows), and consistent, so each
-    Newton step is a least-squares solve.
+    consistent. With each pair counted as the one side it holds, a point has
+    as many equations as unknowns; the Newton step is taken by least squares,
+    which stays defined if a step lands on a singular point.
 
     The result satisfies the MPCC exactly, with every pair complementary: a
     simulation by the transcription's own equations, regimes chosen by sign
