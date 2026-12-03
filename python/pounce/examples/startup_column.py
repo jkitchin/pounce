@@ -1018,77 +1018,137 @@ def fill_sigma(tr: Transcription, v) -> None:
             v[tr.sigma_index(k, s)] = sum(v[tr.var_index(kk, i, s, I_BETA)] for kk, i in members)
 
 
+def _march_element(tr: Transcription, v, k: int, pinned=(), tol=1e-11, max_newton=60, max_flips=20):
+    """Solve element ``k``'s rows in place, each pair on the side it holds.
+
+    A pair holds ``var = 0`` (phase absent, weir dry) or ``row = 0`` (phase
+    present, liquid over the weir). A side whose other half turns the wrong
+    sign is flipped and the element re-solved, until every pair is
+    consistent. Rows in ``pinned`` hold ``var = 0`` and never flip. With each
+    pair counted as the one side it holds, a point has as many equations as
+    unknowns; the Newton step is taken by least squares, which stays defined
+    if a step lands on a singular point.
+    """
+    rows_all, cols_all = tr.jacobianstructure()
+    pair_of_row = {r: c for r, c in tr.complementarity}
+    lb = tr.lb
+    row_lo, row_hi = 3 * k * tr.nr, 3 * (k + 1) * tr.nr
+    col_lo = tr.point_offset + 3 * k * tr.nv
+    col_hi = col_lo + 3 * tr.nv
+    rows_k = np.arange(row_lo, row_hi)
+    mask = (rows_all >= row_lo) & (rows_all < row_hi) & (cols_all >= col_lo) & (cols_all < col_hi)
+    held = {r: (r in pinned) or v[c] <= 1e-9 for r, c in pair_of_row.items() if row_lo <= r < row_hi}
+    cols = np.arange(col_lo, col_hi)
+    for _ in range(max_flips):
+        for _it in range(max_newton):
+            c = tr.constraints(v)[rows_k] - tr.cl[rows_k]
+            jac = np.zeros((len(rows_k), col_hi - col_lo))
+            np.add.at(
+                jac, (rows_all[mask] - row_lo, cols_all[mask] - col_lo), tr.jacobian(v)[mask]
+            )
+            for r, at_zero in held.items():
+                if at_zero:
+                    var = pair_of_row[r]
+                    c[r - row_lo] = v[var]
+                    jac[r - row_lo] = 0.0
+                    jac[r - row_lo, var - col_lo] = 1.0
+            if np.max(np.abs(c)) < tol:
+                break
+            dx, *_ = np.linalg.lstsq(jac, -c, rcond=None)
+            # Keep strictly positive mole fractions; damp a step that would not.
+            step = 1.0
+            lo_gap = v[cols] + dx - lb[cols]
+            bad = (dx < 0) & (lo_gap < 0) & (lb[cols] > 0)
+            if bad.any():
+                step = min(1.0, 0.9 * np.min((v[cols][bad] - lb[cols][bad]) / -dx[bad]))
+            v[cols] += step * dx
+        else:
+            raise RuntimeError(f"collocation simulation: Newton did not converge in element {k}")
+        flipped = False
+        c = tr.constraints(v)
+        for r, at_zero in held.items():
+            if r in pinned:
+                continue
+            var = pair_of_row[r]
+            if at_zero and c[r] < -tol:
+                held[r], flipped = False, True
+            elif not at_zero and v[var] < -tol:
+                held[r], flipped = True, True
+        if not flipped:
+            return
+    raise RuntimeError(f"collocation simulation: active set cycles in element {k}")
+
+
 def simulate_collocation(
-    tr: Transcription, v0, tol: float = 1e-11, max_newton: int = 60, max_flips: int = 20
+    tr: Transcription,
+    v0,
+    switches: Optional[Sequence[Optional[int]]] = None,
+    tol: float = 1e-11,
+    max_newton: int = 60,
+    max_flips: int = 20,
 ) -> np.ndarray:
     """March the transcription element by element with an active set: a feasible point.
 
-    Each element's rows are solved by Newton with every pair replaced by the
-    side it currently holds: ``var = 0`` (phase absent, weir dry) or ``row =
-    0`` (phase present, liquid over the weir). A side whose other half turns
-    the wrong sign is flipped and the element re-solved, until every pair is
-    consistent. With each pair counted as the one side it holds, a point has
-    as many equations as unknowns; the Newton step is taken by least squares,
-    which stays defined if a step lands on a singular point.
+    Each element is solved by `_march_element`, regimes chosen by sign alone:
+    a simulation by the transcription's own equations. ``v0`` supplies the
+    duties, lengths and the starting iterate (the oracle guess).
 
-    The result satisfies the MPCC exactly, with every pair complementary: a
-    simulation by the transcription's own equations, regimes chosen by sign
-    alone. ``v0`` supplies the duties, lengths and the starting iterate (the
-    oracle guess).
+    With ``switches`` (one entry per mesh stage of a switch-aligned
+    transcription) the march also **locates the events**. Entry ``j`` names
+    the column stage that starts boiling at the end of mesh stage ``j``, or
+    is None. For such a stage the column stage is held subcooled at every
+    point and the stage's duration is found by root-finding so that its
+    incipient vapor sums to one exactly at the stage's end: the bubble point
+    falls on the boundary. The last mesh stage takes what remains of the
+    horizon; a stage marked None keeps its length from ``v0``. The result
+    then satisfies every pair, the cross pairs included: an exact solution
+    of the switch-aligned MPCC.
     """
+    from scipy.optimize import brentq
+
     v = np.asarray(v0, dtype=float).copy()
-    rows_all, cols_all = tr.jacobianstructure()
-    pair_of_row = {r: c for r, c in tr.complementarity}
-    lb, ub = tr.lb, tr.ub
-    for k in range(tr.n_elements):
-        row_lo, row_hi = 3 * k * tr.nr, 3 * (k + 1) * tr.nr
-        col_lo = tr.point_offset + 3 * k * tr.nv
-        col_hi = col_lo + 3 * tr.nv
-        rows_k = np.arange(row_lo, row_hi)
-        mask = (rows_all >= row_lo) & (rows_all < row_hi) & (cols_all >= col_lo) & (cols_all < col_hi)
-        # Pair side: True means the variable is held at zero.
-        held = {r: v[c] <= 1e-9 for r, c in pair_of_row.items() if row_lo <= r < row_hi}
-        for _ in range(max_flips):
-            for _it in range(max_newton):
-                c = tr.constraints(v)[rows_k] - tr.cl[rows_k]
-                jac = np.zeros((len(rows_k), col_hi - col_lo))
-                np.add.at(
-                    jac,
-                    (rows_all[mask] - row_lo, cols_all[mask] - col_lo),
-                    tr.jacobian(v)[mask],
-                )
-                for r, at_zero in held.items():
-                    if at_zero:
-                        var = pair_of_row[r]
-                        c[r - row_lo] = v[var]
-                        jac[r - row_lo] = 0.0
-                        jac[r - row_lo, var - col_lo] = 1.0
-                if np.max(np.abs(c)) < tol:
-                    break
-                dx, *_ = np.linalg.lstsq(jac, -c, rcond=None)
-                # Keep strictly positive mole fractions; damp a step that would not.
-                cols = np.arange(col_lo, col_hi)
-                step = 1.0
-                lo_gap = v[cols] + dx - lb[cols]
-                bad = (dx < 0) & (lo_gap < 0) & (lb[cols] > 0)
-                if bad.any():
-                    step = min(1.0, 0.9 * np.min((v[cols][bad] - lb[cols][bad]) / -dx[bad]))
-                v[cols] += step * dx
-            else:
-                raise RuntimeError(f"collocation simulation: Newton did not converge in element {k}")
-            flipped = False
-            c = tr.constraints(v)
-            for r, at_zero in held.items():
-                var = pair_of_row[r]
-                if at_zero and c[r] < -tol:
-                    held[r], flipped = False, True
-                elif not at_zero and v[var] < -tol:
-                    held[r], flipped = True, True
-            if not flipped:
-                break
-        else:
-            raise RuntimeError(f"collocation simulation: active set cycles in element {k}")
-    np.clip(v, lb, ub, out=v)
+    opts = dict(tol=tol, max_newton=max_newton, max_flips=max_flips)
+    ne = tr.n_elements
+    if switches is None:
+        for k in range(ne):
+            _march_element(tr, v, k, **opts)
+    else:
+        if not tr.switch_aligned or len(switches) != len(tr.stages):
+            raise ValueError("switches needs one entry per mesh stage of an aligned transcription")
+        first = np.concatenate([[0], np.cumsum(tr.stages)])
+        guess = v.copy()
+        for j, size in enumerate(tr.stages):
+            ks = range(first[j], first[j + 1])
+            if j == len(tr.stages) - 1:
+                used = v[ne : ne + first[j]].sum()
+                v[ne + first[j] : ne + ne] = (tr.t_final_min - used) / size
+                for k in ks:
+                    _march_element(tr, v, k, **opts)
+                continue
+            s = switches[j]
+            if s is None:
+                for k in ks:
+                    _march_element(tr, v, k, **opts)
+                continue
+            pinned = {tr.row_index(k, i, s, R_HV) for k in ks for i in range(3)}
+            end_row = tr.row_index(first[j + 1] - 1, 2, s, R_HV)
+
+            def margin(d):
+                v[ne + first[j] : ne + first[j + 1]] = d / size
+                lo, hi = tr.point_offset + 3 * first[j] * tr.nv, tr.point_offset + 3 * first[j + 1] * tr.nv
+                v[lo:hi] = guess[lo:hi]
+                for k in ks:
+                    _march_element(tr, v, k, pinned=pinned, **opts)
+                return float(tr.constraints(v)[end_row])  # 1 - Sy at the stage's end
+
+            d0 = float(guess[ne + first[j] : ne + first[j + 1]].sum())
+            a, b = 0.8 * d0, 1.2 * d0
+            fa, fb = margin(a), margin(b)
+            while fa * fb > 0:
+                a, b = (0.5 * a, b) if fa < 0 else (a, 1.5 * b)
+                fa, fb = margin(a), margin(b)
+            margin(brentq(margin, a, b, xtol=1e-12, rtol=1e-12))
+    np.clip(v, tr.lb, tr.ub, out=v)
     fill_sigma(tr, v)
     return v
 
