@@ -1024,7 +1024,10 @@ def _march_element(tr: Transcription, v, k: int, pinned=(), tol=1e-11, max_newto
     A pair holds ``var = 0`` (phase absent, weir dry) or ``row = 0`` (phase
     present, liquid over the weir). A side whose other half turns the wrong
     sign is flipped and the element re-solved, until every pair is
-    consistent. Rows in ``pinned`` hold ``var = 0`` and never flip. With each
+    consistent. Rows in ``pinned`` hold ``var = 0`` and never flip.
+    The Newton step is solved, and convergence judged, in the variables and
+    rows scaled by `Transcription.scaling`: the reboiler's energy rows are of
+    order 1e4 kJ, where round-off alone is above an absolute 1e-11. With each
     pair counted as the one side it holds, a point has as many equations as
     unknowns; the Newton step is taken by least squares, which stays defined
     if a step lands on a singular point.
@@ -1039,6 +1042,8 @@ def _march_element(tr: Transcription, v, k: int, pinned=(), tol=1e-11, max_newto
     mask = (rows_all >= row_lo) & (rows_all < row_hi) & (cols_all >= col_lo) & (cols_all < col_hi)
     held = {r: (r in pinned) or v[c] <= 1e-9 for r, c in pair_of_row.items() if row_lo <= r < row_hi}
     cols = np.arange(col_lo, col_hi)
+    x_scale, g_scale = tr.scaling()
+    row_scale, col_scale = g_scale[rows_k], x_scale[cols]
     for _ in range(max_flips):
         for _it in range(max_newton):
             c = tr.constraints(v)[rows_k] - tr.cl[rows_k]
@@ -1052,9 +1057,18 @@ def _march_element(tr: Transcription, v, k: int, pinned=(), tol=1e-11, max_newto
                     c[r - row_lo] = v[var]
                     jac[r - row_lo] = 0.0
                     jac[r - row_lo, var - col_lo] = 1.0
-            if np.max(np.abs(c)) < tol:
+            held_rows = [r - row_lo for r, z in held.items() if z]
+            scaled = np.abs(c) * row_scale
+            scaled[held_rows] = np.abs(c[held_rows])
+            if np.max(scaled) < tol:
                 break
-            dx, *_ = np.linalg.lstsq(jac, -c, rcond=None)
+            # Solve in scaled variables and rows: unscaled, a 1760 mol reboiler
+            # beside a dry tray's 1e-3 mol leaves the tray's composition in
+            # directions lstsq truncates.
+            rs = row_scale.copy()
+            rs[held_rows] = 1.0
+            dxs, *_ = np.linalg.lstsq(rs[:, None] * jac / col_scale[None, :], -rs * c, rcond=None)
+            dx = dxs / col_scale
             # Keep strictly positive mole fractions; damp a step that would not.
             step = 1.0
             lo_gap = v[cols] + dx - lb[cols]
@@ -1116,7 +1130,6 @@ def simulate_collocation(
         if not tr.switch_aligned or len(switches) != len(tr.stages):
             raise ValueError("switches needs one entry per mesh stage of an aligned transcription")
         first = np.concatenate([[0], np.cumsum(tr.stages)])
-        guess = v.copy()
         for j, size in enumerate(tr.stages):
             ks = range(first[j], first[j + 1])
             if j == len(tr.stages) - 1:
@@ -1134,14 +1147,27 @@ def simulate_collocation(
             end_row = tr.row_index(first[j + 1] - 1, 2, s, R_HV)
 
             def margin(d):
-                v[ne + first[j] : ne + first[j + 1]] = d / size
-                lo, hi = tr.point_offset + 3 * first[j] * tr.nv, tr.point_offset + 3 * first[j + 1] * tr.nv
-                v[lo:hi] = guess[lo:hi]
+                v[ne : ne + ne][first[j] : first[j + 1]] = d / size
                 for k in ks:
+                    # Start each element from the state it starts at, as an
+                    # implicit integrator would: the guess's times have moved.
+                    if k == 0:
+                        start = point_from_oracle(tr.col, initial_state(tr.col))
+                    else:
+                        start = v[tr.var_index(k - 1, 2, 0, 0) : tr.var_index(k - 1, 2, 0, 0) + tr.nv]
+                    if k == first[j] and j > 0 and switches[j - 1] is not None:
+                        # The stage that boiled at the boundary boils from here on:
+                        # start it on the vapor side of its pair.
+                        start = start.copy()
+                        v0_s = _stage_slices(tr.col)[0][switches[j - 1]][0]
+                        start[v0_s + I_BETA] = max(start[v0_s + I_BETA], 1e-6)
+                        start[v0_s + I_GAMMA] = 1.0 - start[v0_s + I_BETA]
+                    off = tr.var_index(k, 0, 0, 0)
+                    v[off : off + 3 * tr.nv] = np.tile(start, 3)
                     _march_element(tr, v, k, pinned=pinned, **opts)
                 return float(tr.constraints(v)[end_row])  # 1 - Sy at the stage's end
 
-            d0 = float(guess[ne + first[j] : ne + first[j + 1]].sum())
+            d0 = float(v[ne + first[j] : ne + first[j + 1]].sum())
             a, b = 0.8 * d0, 1.2 * d0
             fa, fb = margin(a), margin(b)
             while fa * fb > 0:
