@@ -640,6 +640,8 @@ class Transcription:
     cu: np.ndarray
     complementarity: List[Tuple[int, int]]
     q_weight: float = 0.0
+    #: Weight on the total reboiler heat ``sum h q`` [kJ].
+    energy_weight: float = 0.0
     stages: Tuple[int, ...] = ()
     #: Number of cross-complementarity variables (two per element and column
     #: stage on a switch-aligned mesh, else none).
@@ -755,13 +757,13 @@ class Transcription:
 
     def objective(self, v):
         q, h = self.duties(v), self.lengths(v)
-        return self.q_weight * float(np.dot(h, q * q))
+        return float(np.dot(h, q * (self.energy_weight + self.q_weight * q)))
 
     def gradient(self, v):
         g = np.zeros(self.n)
         q, h = self.duties(v), self.lengths(v)
-        g[: self.n_elements] = 2.0 * self.q_weight * h * q
-        g[self.n_elements : 2 * self.n_elements] = self.q_weight * q * q
+        g[: self.n_elements] = h * (self.energy_weight + 2.0 * self.q_weight * q)
+        g[self.n_elements : 2 * self.n_elements] = q * (self.energy_weight + self.q_weight * q)
         return g
 
     def _lin_apply(self, v):
@@ -806,6 +808,8 @@ def transcribe(
     q_weight: float = 0.0,
     stages: Optional[Sequence[int]] = None,
     lengths: Optional[Sequence[float]] = None,
+    energy_weight: float = 0.0,
+    top_purity: Optional[float] = None,
 ) -> Transcription:
     """Build the collocation MPCC for the startup of ``col`` over ``[0, t_final_min]``.
 
@@ -833,6 +837,12 @@ def transcribe(
 
     ``lengths`` pins the element lengths (``lb = ub``); with ``q_fixed`` too
     the transcription is a simulation on a given mesh.
+
+    The objective is ``sum_k h_k q_k (energy_weight + q_weight q_k)``: the
+    total reboiler heat [kJ] plus an optional quadratic regularizer on the
+    duty. ``top_purity`` is a lower bound on the top stage's liquid methanol
+    fraction at the horizon, the separation spec an energy-optimal startup
+    must meet by ``t_final_min``.
     """
     ne = n_elements
     slices, nv, nr = _stage_slices(col)
@@ -851,6 +861,7 @@ def transcribe(
         col=col, n_elements=ne, t_final_min=float(t_final_min), nv=nv, nr=nr, n=n, m=m,
         lb=np.zeros(n), ub=np.zeros(n), cl=np.zeros(m), cu=np.zeros(m),
         complementarity=[], q_weight=float(q_weight), stages=stages, n_sigma=n_sigma,
+        energy_weight=float(energy_weight),
     )  # fmt: skip
     off = tr.point_offset
     lb, ub, cu = tr.lb, tr.ub, tr.cu
@@ -876,6 +887,8 @@ def transcribe(
     if aligned:
         lb[off + npts * nv :] = 0.0
         ub[off + npts * nv :] = 4.0  # at most one beta of 1 per member point
+    if top_purity is not None:
+        lb[tr.var_index(ne - 1, 2, col.n_stages - 1, I_X0)] = float(top_purity)
 
     for k in range(ne):
         for i in range(3):
@@ -963,7 +976,8 @@ def transcribe(
         )
 
     def element_lag(e, lam, sigma):
-        return sigma * tr.q_weight * e[1] * e[0] ** 2 + jnp.dot(lam, element(e))
+        obj = e[1] * e[0] * (tr.energy_weight + tr.q_weight * e[0])
+        return sigma * obj + jnp.dot(lam, element(e))
 
     tr._f = jax.jit(jax.vmap(element))
     tr._jf = jax.jit(jax.vmap(jax.jacfwd(element)))

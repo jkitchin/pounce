@@ -23,9 +23,11 @@ import jax.numpy as jnp  # noqa: E402
 from pounce.examples import startup_column as sc  # noqa: E402
 
 COL = sc.Column()
-#: The oracle's switch times under 30 kJ/min [min]: reboiler boils, liquid
-#: crosses the weir, tray boils (bisected to 0.002 min).
-ONSETS = (5.153, 5.559, 5.847)
+#: The anchored unit's switch times under ``Q_REF`` [min]: the reboiler boils
+#: after heating the 39 l charge to its bubble point, the dry tray boils about
+#: 4 s later on the first vapor, and only then does its weir start to pass
+#: liquid. The first two are event-located by `oracle_onsets`.
+ONSETS = (50.1509, 50.2246, 50.811)
 
 
 # -- thermodynamics and the oracle flash --------------------------------------
@@ -116,7 +118,7 @@ def test_jacobian_matches_finite_differences(stages):
 
 
 def test_hessian_matches_finite_differences_of_the_lagrangian_gradient():
-    tr = sc.transcribe(COL, 2, 2.0, q_weight=1e-3)
+    tr = sc.transcribe(COL, 2, 2.0, q_weight=1e-3, energy_weight=0.5)
     v = _trial_point(tr)
     lam = np.random.default_rng(2).standard_normal(tr.m)
     rows, cols = tr.jacobianstructure()
@@ -155,8 +157,12 @@ def test_stages_must_partition_the_elements(stages):
 
 @pytest.fixture(scope="module")
 def oracle_run():
-    grid = list(np.arange(5.10, 5.90, 0.002)) + [10.0]
-    return sc.simulate(COL, [30.0], 10.0, t_eval=grid, rtol=1e-9)
+    grid = list(np.arange(50.10, 51.10, 0.002)) + [60.0]
+    return sc.simulate(COL, [sc.Q_REF], 60.0, t_eval=grid, rtol=1e-9)
+
+
+def test_the_oracle_onsets_are_event_located():
+    assert sc.oracle_onsets(COL, sc.Q_REF, 60.0) == pytest.approx(ONSETS[:2], abs=1e-4)
 
 
 def test_the_oracle_starts_up_in_order_and_conserves_moles(oracle_run):
@@ -164,12 +170,12 @@ def test_the_oracle_starts_up_in_order_and_conserves_moles(oracle_run):
     regimes = []
     for x in xs:
         st = sc.oracle_states(COL, x)
-        regimes.append((st[0]["regime"], st[1]["w"] > 0, st[1]["regime"]))
+        regimes.append((st[0]["regime"], st[1]["regime"], st[1]["w"] > 0))
     onsets = []
     for i in range(3):
         j = next(j for j in range(1, len(ts)) if regimes[j][i] != regimes[j - 1][i])
         onsets.append(0.5 * (ts[j] + ts[j - 1]))
-    # Reboiler boils, then the tray overflows its weir, then the tray boils.
+    # Reboiler boils, then the dry tray boils, then it overflows its weir.
     assert onsets == pytest.approx(ONSETS, abs=2e-3)
     totals = xs[:, [0, 1, 3, 4]].sum(axis=1)
     assert np.allclose(totals, COL.charge_mol + COL.dry_mol, rtol=0, atol=1e-9)
