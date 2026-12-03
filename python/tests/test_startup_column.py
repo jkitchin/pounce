@@ -47,15 +47,27 @@ def test_numpy_and_jax_equilibrium_ratios_agree():
 
 
 def test_the_tie_line_reproduces_the_one_atmosphere_vle():
-    # Wilson + Antoine against the methanol-water data at 1 atm usually
-    # tabulated in textbooks: (x, y, T in C).
+    # NRTL (Elgue et al. 2004's parameters) + Antoine against the
+    # methanol-water data at 1 atm usually tabulated in textbooks:
+    # (x, y, T in C).
     for x1, y1, t_c in ((0.1, 0.418, 87.7), (0.4, 0.729, 75.3), (0.8, 0.915, 67.5)):
         from scipy.optimize import brentq
 
         t = brentq(lambda t: (sc._bubble_x(t) or 0.0) - x1, sc.T_BOIL[0] + 1e-6, sc.T_BOIL[1] - 1e-6)
         st = sc.tp_flash([x1 + 1e-3, 1.0 - x1 - 1e-3], t)
         assert st["y"][0] == pytest.approx(y1, abs=0.01)
-        assert t - 273.15 == pytest.approx(t_c, abs=0.7)
+        assert t - 273.15 == pytest.approx(t_c, abs=0.3)
+
+
+def test_the_francis_weir_holds_fewer_moles_of_a_lighter_liquid():
+    # The 100 mm Oldershaw tray: a 10 mm weir over 7.85e-3 m^2 holds 78.5 ml.
+    m_lo, k_lo = sc.weir(COL, np.array([0.18, 0.82]))
+    m_hi, k_hi = sc.weir(COL, np.array([0.95, 0.05]))
+    assert (m_lo, k_lo) == pytest.approx((3.54, 37.97), abs=0.01)
+    assert (m_hi, k_hi) == pytest.approx((1.98, 50.77), abs=0.01)
+    # M_min is the weir's volume over the molar volume.
+    v = (0.18 * sc.V_LIQ[0] + 0.82 * sc.V_LIQ[1]) * 1e-6
+    assert m_lo == pytest.approx(COL.tray_area_m2 * COL.weir_height_m / v, rel=1e-12)
 
 
 @pytest.mark.parametrize("t, regime", [(300.0, "liquid"), (350.0, "two_phase"), (380.0, "vapor")])
