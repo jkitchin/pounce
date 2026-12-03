@@ -1,0 +1,754 @@
+"""Cold startup of a methanol-water tray unit as a dynamic MPCC: gh#776 Gate 3.
+
+Gate 2 (`dynamic_flash`) is one vessel whose temperature is the control.
+Gate 3 asks for a batch column started from cold: holdups and energy
+balances on every stage, heat-up from a defined cold state, and trays that
+go from dry to wet without the transcription changing size. This module
+starts with the smallest unit that has every one of those mechanisms: a
+reboiler, ``n_trays`` trays above it (one by default) and a total condenser
+returning all of its liquid to the top tray (total reflux).
+
+The process
+-----------
+
+The reboiler holds a subcooled methanol-water charge at room temperature;
+the trays are dry and cold. Steam heats the reboiler at a duty ``Q``. Each
+stage ``s`` (the reboiler is stage 0) has component holdups ``N_s`` [mol]
+and an internal energy ``U_s`` [kJ] that counts its metal::
+
+    U_s = N_s [(1 - beta_s) h_L(x_s, T_s) + beta_s h_V(y_s, T_s)] + C_s (T_s - T_ref)
+
+and the flash of its contents at ``(T_s, P)`` with exactly Gate 1's rows and
+pairs. Vapor leaves a stage through a valve, ``V_s = k_v beta_s sum(N_s)``:
+a vapor holdup with a residence time ``1 / k_v`` (one second by default).
+Liquid leaves a tray over its weir only above a minimum holdup::
+
+    L_s = k_d max(0, M_s - M_min)^1.5        M_s = (1 - beta_s) sum(N_s)
+
+which is the relation of Raghunathan, Diaz and Biegler (2004, eq. 24-25),
+written with one pair instead of their two slacks::
+
+    0 <= w_s  _|_  w_s^2 - (M_s - M_min) >= 0,        L_s = k_d w_s^3
+
+Above the weir ``w_s = sqrt(M_s - M_min)``; below it ``w_s = 0``. The cube
+keeps ``L`` twice differentiable at the threshold, where ``(M_s - M_min)^1.5``
+is not.
+
+Vapor rises from stage ``s - 1`` into stage ``s``, liquid falls from ``s``
+into ``s - 1``, and the top tray's vapor is condensed and returned to it as
+reflux at ``T_reflux``::
+
+    dN_s/dt = V_{s-1} y_{s-1} + L_{s+1} x_{s+1} - V_s y_s - L_s x_s
+    dU_s/dt = V_{s-1} h_V(y_{s-1}, T_{s-1}) + L_{s+1} h_L(x_{s+1}, T_{s+1})
+              - V_s h_V(y_s, T_s) - L_s h_L(x_s, T_s)  [+ Q on the reboiler]
+
+The startup sequence the model has to produce, with no event logic: the
+reboiler heats to its bubble point and boils; the vapor condenses on the cold
+dry tray, heating its metal and filling it; the tray reaches its weir and
+liquid starts to fall back; the tray reaches its own bubble point and vapor
+reaches the condenser, which returns it as reflux.
+
+Why a vapor holdup
+------------------
+
+With no vapor holdup the vapor flow is the multiplier of the bubble-point
+condition and the model is index 2 while a stage boils, index 1 while it is
+subcooled. Raghunathan et al. reduce the index by differentiating the
+summation equation, and note that this route is "unnecessarily difficult"
+for a liquid-only stage approaching its bubble point, which is the cold
+tray's whole startup. Their full model is index 1 because it keeps a vapor
+holdup with a pressure-driven outflow. The valve law here is the simplest
+such holdup: index 1 throughout, and the no-holdup model in the limit
+``k_v -> infinity``. The validation measures how much ``k_v`` matters.
+
+Thermodynamics and enthalpy
+---------------------------
+
+Modified Raoult's law at 1 atm: NIST Antoine vapor pressures and Wilson
+activity coefficients (methanol-water, ``a12 = 107.38``, ``a21 = 469.55``
+cal/mol, molar volumes 40.73 and 18.07 cm3/mol). Against the 1 atm data
+usually tabulated for this system it reproduces the vapor composition to
+0.007 and the bubble point to 0.6 K. Enthalpies are ideal-solution with
+constant liquid and vapor heat capacities and the latent heat at the normal
+boiling point; the heat of mixing (a few hundred J/mol for this pair) is
+neglected. The reference model of the issue, Wang et al. (2003), is
+methanol-water; the formulation is Raghunathan et al.'s (benzene-toluene in
+their example).
+
+Units: mol, kJ, K, minutes.
+
+The dry tray
+------------
+
+Raghunathan et al. start their trays with zero holdup and the feed's
+composition. A composition needs a holdup here (``z = N / sum(N)``), so a dry
+tray starts with ``dry_mol`` of the charge (1e-3 mol by default, 0.3% of the
+weir holdup), cold. Nothing about the startup depends on that trace: the
+condensate swamps it within seconds.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+jax.config.update("jax_enable_x64", True)
+
+#: Pressure [Pa].
+P_ATM = 101325.0
+#: Gas constant [cal/mol/K], for the Wilson energies.
+R_CAL = 1.98721
+#: NIST Antoine, ``log10(P / bar) = A - B / (T + C)``: methanol, water.
+ANTOINE_A = np.array([5.20409, 4.6543])
+ANTOINE_B = np.array([1581.341, 1435.264])
+ANTOINE_C = np.array([-33.50, -64.848])
+#: Wilson: molar volumes [cm3/mol] and interaction energies [cal/mol].
+WILSON_V = np.array([40.73, 18.07])
+WILSON_A12, WILSON_A21 = 107.38, 469.55
+#: Heat capacities [kJ/mol/K], normal boiling points [K], latent heats there [kJ/mol].
+CP_L = np.array([81.1e-3, 75.3e-3])
+CP_V = np.array([44.1e-3, 33.6e-3])
+T_BOIL = np.array([337.85, 373.15])
+DH_VAP = np.array([35.21, 40.66])
+T_REF = 298.15
+#: The smallest mole fraction a phase may carry.
+MOLE_FLOOR = 1e-10
+
+#: Variables of a stage at one point. Trays add ``w`` (the weir variable).
+STAGE_VARS = ("N_0", "N_1", "U", "T", "beta", "gamma", "x_0", "x_1", "y_0", "y_1")
+I_N0, I_N1, I_U, I_T, I_BETA, I_GAMMA, I_X0, I_X1, I_Y0, I_Y1 = range(10)
+I_W = 10
+#: Rows of a stage at one point. Trays add the weir row.
+STAGE_ROWS = (
+    "colloc_N0", "colloc_N1", "colloc_U", "balance_0", "balance_1",
+    "isofug_0", "isofug_1", "H_vapor", "H_liquid", "link", "energy",
+)  # fmt: skip
+R_HV, R_HL = 7, 8
+R_WEIR = 11
+
+
+def log_psat(t):
+    """``ln(Psat_i / P)`` [-] for methanol and water."""
+    return jnp.log(10.0) * (ANTOINE_A - ANTOINE_B / (t + ANTOINE_C)) + jnp.log(1e5 / P_ATM)
+
+
+def log_gamma(x, t):
+    """Wilson ``ln gamma_i`` at composition ``x`` (normalized here)."""
+    x = x / jnp.sum(x)
+    l12 = WILSON_V[1] / WILSON_V[0] * jnp.exp(-WILSON_A12 / (R_CAL * t))
+    l21 = WILSON_V[0] / WILSON_V[1] * jnp.exp(-WILSON_A21 / (R_CAL * t))
+    s1 = x[0] + l12 * x[1]
+    s2 = x[1] + l21 * x[0]
+    d = l12 / s1 - l21 / s2
+    return jnp.stack([-jnp.log(s1) + x[1] * d, -jnp.log(s2) - x[0] * d])
+
+
+def h_liquid(t):
+    """Pure-component liquid enthalpies [kJ/mol] relative to liquid at ``T_REF``."""
+    return CP_L * (t - T_REF)
+
+
+def h_vapor(t):
+    """Pure-component vapor enthalpies [kJ/mol], same reference."""
+    return CP_L * (T_BOIL - T_REF) + DH_VAP + CP_V * (t - T_BOIL)
+
+
+@dataclasses.dataclass(frozen=True)
+class Column:
+    """A reboiler, ``n_trays`` trays and a total condenser at total reflux."""
+
+    n_trays: int = 1
+    #: Reboiler charge [mol] and its methanol fraction; everything starts at ``t0_k``.
+    charge_mol: float = 10.0
+    z_methanol: float = 0.4
+    t0_k: float = 293.15
+    #: Trace holdup of a dry tray [mol].
+    dry_mol: float = 1e-3
+    #: Metal heat capacities [kJ/K]: reboiler, each tray.
+    c_reboiler: float = 2.0
+    c_tray: float = 0.4
+    #: Vapor valve [1/min]: the vapor holdup's residence time is ``1 / k_v``.
+    k_v: float = 60.0
+    #: Weir: minimum holdup [mol] and coefficient [mol^-0.5/min].
+    m_min: float = 0.3
+    k_d: float = 50.0
+    #: Reflux temperature [K].
+    t_reflux_k: float = 303.15
+    #: Reboiler duty bound [kJ/min] (30 kJ/min = 500 W).
+    q_max: float = 30.0
+    t_bounds_k: Tuple[float, float] = (280.0, 400.0)
+
+    @property
+    def n_stages(self) -> int:
+        return 1 + self.n_trays
+
+    def metal(self, s: int) -> float:
+        return self.c_reboiler if s == 0 else self.c_tray
+
+    def initial_holdups(self) -> np.ndarray:
+        """``N_s(0)``, shape ``(n_stages, 2)``."""
+        z = np.array([self.z_methanol, 1.0 - self.z_methanol])
+        n = np.tile(self.dry_mol * z, (self.n_stages, 1))
+        n[0] = self.charge_mol * z
+        return n
+
+    def initial_energies(self) -> np.ndarray:
+        """``U_s(0)`` [kJ]: every stage liquid at ``t0_k``."""
+        n = self.initial_holdups()
+        return n @ h_liquid(self.t0_k) + np.array(
+            [self.metal(s) for s in range(self.n_stages)]
+        ) * (self.t0_k - T_REF)
+
+
+def stage_energy(n, t, beta, x, y, metal):
+    """``U`` [kJ] of a stage from its flash; works on numpy and jax arrays."""
+    total = n[0] + n[1]
+    hl = jnp.dot(x, h_liquid(t))
+    hv = jnp.dot(y, h_vapor(t))
+    return total * ((1.0 - beta) * hl + beta * hv) + metal * (t - T_REF)
+
+
+def flows(col: Column, stages):
+    """Vapor and liquid flows out of every stage, from per-stage dicts.
+
+    Each stage dict has ``N``, ``beta`` and, for a tray, ``w``.
+    Returns ``(V, L)`` lists; ``L[0]`` is zero (the reboiler has no weir).
+    """
+    v = [col.k_v * s["beta"] * (s["N"][0] + s["N"][1]) for s in stages]
+    l_out = [0.0] + [col.k_d * s["w"] ** 3 for s in stages[1:]]
+    return v, l_out
+
+
+def rates(col: Column, q, stages):
+    """``(dN/dt, dU/dt)`` per stage from per-stage dicts with ``N, T, beta, x, y, w``."""
+    v, l_out = flows(col, stages)
+    ns = col.n_stages
+    dn, du = [], []
+    for s in range(ns):
+        st = stages[s]
+        d_n = -v[s] * st["y"] - l_out[s] * st["x"]
+        d_u = -v[s] * jnp.dot(st["y"], h_vapor(st["T"])) - l_out[s] * jnp.dot(
+            st["x"], h_liquid(st["T"])
+        )
+        if s > 0:
+            below = stages[s - 1]
+            d_n = d_n + v[s - 1] * below["y"]
+            d_u = d_u + v[s - 1] * jnp.dot(below["y"], h_vapor(below["T"]))
+        if s < ns - 1:
+            above = stages[s + 1]
+            d_n = d_n + l_out[s + 1] * above["x"]
+            d_u = d_u + l_out[s + 1] * jnp.dot(above["x"], h_liquid(above["T"]))
+        else:
+            # Total condenser: the vapor comes back as reflux at T_reflux.
+            d_n = d_n + v[s] * st["y"]
+            d_u = d_u + v[s] * jnp.dot(st["y"], h_liquid(col.t_reflux_k))
+        if s == 0:
+            d_u = d_u + q
+        dn.append(d_n)
+        du.append(d_u)
+    return dn, du
+
+
+def condenser_duty(col: Column, top) -> float:
+    """Heat removed by the condenser [kJ/min] from the top stage dict."""
+    v = col.k_v * top["beta"] * (top["N"][0] + top["N"][1])
+    return v * (np.dot(top["y"], h_vapor(top["T"])) - np.dot(top["y"], h_liquid(col.t_reflux_k)))
+
+
+# -- the oracle: explicit phase logic, no complementarity ---------------------
+
+
+def _bubble_x(t_k: float) -> Optional[float]:
+    """Liquid methanol fraction in equilibrium at ``t_k`` and 1 atm, or None.
+
+    A binary at fixed ``T`` and ``P`` has one two-phase tie line, whatever its
+    feed: the root of ``sum x_i gamma_i Psat_i = P``. It exists between the
+    pure boiling points (the system has no azeotrope).
+    """
+    from scipy.optimize import brentq
+
+    def f(x1):
+        x = np.array([x1, 1.0 - x1])
+        return float(np.sum(x * np.exp(np.asarray(log_gamma(x, t_k) + log_psat(t_k))))) - 1.0
+
+    lo, hi = f(1e-12), f(1.0 - 1e-12)
+    if lo * hi > 0:
+        return None
+    return brentq(f, 1e-12, 1.0 - 1e-12, xtol=1e-15)
+
+
+def tp_flash(z, t_k: float) -> Dict[str, object]:
+    """The flash at ``(T, 1 atm)`` by the tie line: regime, ``beta``, ``x``, ``y``.
+
+    In a single-phase regime the absent phase's composition is the incipient
+    one Gate 1's rows give: ``y = K x`` for a liquid (``Sy < 1``), ``x = y / K``
+    for a vapor (``Sx < 1``).
+    """
+    z = np.asarray(z, dtype=float)
+    x1 = _bubble_x(t_k)
+    if x1 is not None:
+        x = np.array([x1, 1.0 - x1])
+        y = x * np.exp(np.asarray(log_gamma(x, t_k) + log_psat(t_k)))
+        beta = (z[0] - x[0]) / (y[0] - x[0])
+        if 0.0 < beta < 1.0:
+            return {"regime": "two_phase", "beta": float(beta), "x": x, "y": y}
+    k_l = np.exp(np.asarray(log_gamma(z, t_k) + log_psat(t_k)))
+    if np.sum(k_l * z) <= 1.0:
+        return {"regime": "liquid", "beta": 0.0, "x": z.copy(), "y": k_l * z}
+    # Vapor: x = y / K with K at the incipient liquid's own composition.
+    x = z / k_l
+    for _ in range(200):
+        k = np.exp(np.asarray(log_gamma(x, t_k) + log_psat(t_k)))
+        x_new = z / k
+        if np.max(np.abs(x_new - x)) < 1e-15:
+            break
+        x = x_new
+    return {"regime": "vapor", "beta": 1.0, "x": x_new, "y": z.copy()}
+
+
+def oracle_stage(col: Column, s: int, n, u_kj: float) -> Dict[str, object]:
+    """Temperature and flash of stage ``s`` from its holdups and energy.
+
+    Solves ``U = stage_energy(T)`` for ``T``. The energy is continuous and
+    increasing in ``T`` (latent heat enters through ``beta``), so the root is
+    unique.
+    """
+    from scipy.optimize import brentq
+
+    # Integrator trial states can carry a holdup a hair below zero.
+    n = np.maximum(np.asarray(n, dtype=float), 1e-300)
+    z = n / n.sum()
+    metal = col.metal(s)
+
+    def energy(t):
+        st = tp_flash(z, t)
+        return float(stage_energy(n, t, st["beta"], st["x"], st["y"], metal)) - u_kj
+
+    # A liquid stage's energy is linear in T: try that root first.
+    t = T_REF + u_kj / (n @ CP_L + metal)
+    st = tp_flash(z, t)
+    if st["regime"] != "liquid":
+        t = brentq(energy, 150.0, 700.0, xtol=1e-12)
+        st = tp_flash(z, t)
+    m_l = (1.0 - st["beta"]) * n.sum()
+    w = np.sqrt(max(0.0, m_l - col.m_min)) if s > 0 else 0.0
+    return {"N": n, "U": u_kj, "T": t, "w": w, "liquid_mol": m_l, **st}
+
+
+def oracle_rhs(col: Column, q: float, state: np.ndarray):
+    """The ODE right-hand side on ``[N_s (2), U_s] * n_stages`` with oracle flashes."""
+    ns = col.n_stages
+    st = [oracle_stage(col, s, state[3 * s : 3 * s + 2], state[3 * s + 2]) for s in range(ns)]
+    dn, du = rates(col, q, st)
+    out = np.zeros(3 * ns)
+    for s in range(ns):
+        out[3 * s : 3 * s + 2] = np.asarray(dn[s], dtype=float)
+        out[3 * s + 2] = float(du[s])
+    return out, st
+
+
+def initial_state(col: Column) -> np.ndarray:
+    n, u = col.initial_holdups(), col.initial_energies()
+    return np.concatenate([np.concatenate([n[s], [u[s]]]) for s in range(col.n_stages)])
+
+
+def simulate(
+    col: Column,
+    q: Sequence[float],
+    t_final_min: float,
+    t_eval=None,
+    rtol: float = 1e-9,
+    max_step: float = 0.02,
+):
+    """Integrate the startup under a piecewise-constant duty with the oracle flash.
+
+    ``q`` holds one duty [kJ/min] per uniform element of ``[0, t_final_min]``.
+    Each element is integrated on its own, so the duty's steps are mesh
+    points. ``max_step`` [min] keeps BDF from stepping across a stage's
+    bubble point on the strength of a long subcooled stretch. Returns ``(t, state)`` with ``state`` of shape ``(len(t), 3 *
+    n_stages)``: at ``t_eval`` if given, else at the integrator's steps.
+    """
+    from scipy.integrate import solve_ivp
+
+    q = np.asarray(q, dtype=float)
+    edges = np.linspace(0.0, t_final_min, len(q) + 1)
+    state = initial_state(col)
+    ts, xs = [0.0], [state.copy()]
+    for k in range(len(q)):
+        grid = None
+        if t_eval is not None:
+            grid = [t for t in t_eval if edges[k] < t <= edges[k + 1]]
+        sol = solve_ivp(
+            lambda t, y: oracle_rhs(col, q[k], y)[0], (edges[k], edges[k + 1]), state,
+            method="BDF", rtol=rtol, atol=1e-10, t_eval=grid if grid else None,
+            max_step=max_step,
+        )  # fmt: skip
+        if not sol.success:
+            raise RuntimeError(f"oracle simulation failed in element {k}: {sol.message}")
+        if grid is None:
+            ts.extend(sol.t[1:])
+            xs.extend(sol.y.T[1:])
+        elif grid:
+            ts.extend(sol.t)
+            xs.extend(sol.y.T)
+        state = sol.y[:, -1]
+    return np.array(ts), np.array(xs)
+
+
+def oracle_states(col: Column, state) -> List[Dict[str, object]]:
+    """Per-stage oracle dicts at one simulation state."""
+    return [
+        oracle_stage(col, s, state[3 * s : 3 * s + 2], state[3 * s + 2])
+        for s in range(col.n_stages)
+    ]
+
+
+# -- the MPCC transcription ----------------------------------------------------
+
+#: Radau IIA collocation points on (0, 1].
+RADAU3 = np.array([(4.0 - np.sqrt(6.0)) / 10.0, (4.0 + np.sqrt(6.0)) / 10.0, 1.0])
+
+
+def collocation_matrix(c: np.ndarray = RADAU3) -> np.ndarray:
+    """``D[i, j] = l_j'(c_i)`` over the nodes ``[0, c_1, c_2, c_3]``."""
+    nodes = np.concatenate([[0.0], c])
+    d = np.zeros((len(c), len(nodes)))
+    for j in range(len(nodes)):
+        others = np.delete(nodes, j)
+        coef = np.poly(others) / np.prod(nodes[j] - others)
+        d[:, j] = np.polyval(np.polyder(coef), c)
+    return d
+
+
+def _stage_slices(col: Column):
+    """``(var_offset, n_vars, row_offset, n_rows)`` of every stage in a point."""
+    out, v, r = [], 0, 0
+    for s in range(col.n_stages):
+        nv, nr = (10, 11) if s == 0 else (11, 12)
+        out.append((v, nv, r, nr))
+        v, r = v + nv, r + nr
+    return out, v, r
+
+
+def _unpack(col: Column, w):
+    """Per-stage dicts from one point vector (jax or numpy)."""
+    slices, _, _ = _stage_slices(col)
+    stages = []
+    for s, (v0, _, _, _) in enumerate(slices):
+        st = {
+            "N": w[v0 + I_N0 : v0 + I_N1 + 1],
+            "U": w[v0 + I_U],
+            "T": w[v0 + I_T],
+            "beta": w[v0 + I_BETA],
+            "gamma": w[v0 + I_GAMMA],
+            "x": w[v0 + I_X0 : v0 + I_X1 + 1],
+            "y": w[v0 + I_Y0 : v0 + I_Y1 + 1],
+            "w": w[v0 + I_W] if s > 0 else 0.0,
+        }
+        stages.append(st)
+    return stages
+
+
+def _point_residual(w, q, h, col: Column):
+    """Nonlinear part of a point's rows. Linear collocation terms are added outside."""
+    stages = _unpack(col, w)
+    dn, du = rates(col, q, stages)
+    out = []
+    for s, st in enumerate(stages):
+        n, beta, x, y, t = st["N"], st["beta"], st["x"], st["y"], st["T"]
+        total = n[0] + n[1]
+        rows = [
+            -h * dn[s],
+            jnp.reshape(-h * du[s], (1,)),
+            (1.0 - beta) * x + beta * y - n / total,
+            jnp.log(x) + log_gamma(x, t) + log_psat(t) - jnp.log(y),
+            jnp.stack([
+                1.0 - jnp.sum(y),
+                1.0 - jnp.sum(x),
+                beta + st["gamma"] - 1.0,
+                st["U"] - stage_energy(n, t, beta, x, y, col.metal(s)),
+            ]),
+        ]  # fmt: skip
+        if s > 0:
+            rows.append(jnp.reshape(st["w"] ** 2 - ((1.0 - beta) * total - col.m_min), (1,)))
+        out.extend(rows)
+    return jnp.concatenate(out)
+
+
+@dataclasses.dataclass
+class Transcription:
+    """The discretized startup MPCC as a cyipopt-style callback object.
+
+    Variables, in order: the duties ``q`` (one per element, kJ/min), the
+    element lengths ``h`` (min), and the point vectors. The lengths are
+    variables pinned by linear rows (equal, summing to ``t_final_min``), as in
+    `dynamic_flash`, so a free horizon is a change of bounds.
+    """
+
+    col: Column
+    n_elements: int
+    t_final_min: float
+    nv: int
+    nr: int
+    n: int
+    m: int
+    lb: np.ndarray
+    ub: np.ndarray
+    cl: np.ndarray
+    cu: np.ndarray
+    complementarity: List[Tuple[int, int]]
+    q_weight: float = 0.0
+    _lin: object = None
+    _const: np.ndarray = None
+    _blk_cols: np.ndarray = None
+    _jac_rows: np.ndarray = None
+    _jac_cols: np.ndarray = None
+    _hess_rows: np.ndarray = None
+    _hess_cols: np.ndarray = None
+    _f: object = None
+    _jf: object = None
+    _hf: object = None
+
+    @property
+    def n_points(self) -> int:
+        return 3 * self.n_elements
+
+    @property
+    def point_offset(self) -> int:
+        return 2 * self.n_elements
+
+    def var_index(self, k: int, i: int, s: int, v: int) -> int:
+        """Variable ``v`` of stage ``s`` at point ``i`` of element ``k``."""
+        v0 = _stage_slices(self.col)[0][s][0]
+        return self.point_offset + (3 * k + i) * self.nv + v0 + v
+
+    def row_index(self, k: int, i: int, s: int, r: int) -> int:
+        r0 = _stage_slices(self.col)[0][s][2]
+        return (3 * k + i) * self.nr + r0 + r
+
+    def points(self, v) -> np.ndarray:
+        """All point vectors, shape ``(3 * n_elements, nv)``."""
+        start = self.point_offset
+        return np.asarray(v[start : start + self.n_points * self.nv], dtype=float).reshape(
+            -1, self.nv
+        )
+
+    def duties(self, v) -> np.ndarray:
+        return np.asarray(v[: self.n_elements], dtype=float)
+
+    def lengths(self, v) -> np.ndarray:
+        return np.asarray(v[self.n_elements : 2 * self.n_elements], dtype=float)
+
+    def edges(self, v) -> np.ndarray:
+        return np.concatenate([[0.0], np.cumsum(self.lengths(v))])
+
+    def times(self, v) -> np.ndarray:
+        edges, lengths = self.edges(v), self.lengths(v)
+        return (edges[:-1, None] + lengths[:, None] * RADAU3[None, :]).reshape(-1)
+
+    def stage_series(self, v, s: int, var: int) -> np.ndarray:
+        """Variable ``var`` of stage ``s`` at every collocation point, in time order."""
+        v0 = _stage_slices(self.col)[0][s][0]
+        return self.points(v)[:, v0 + var]
+
+    def _blocks(self, v) -> np.ndarray:
+        return np.asarray(v, dtype=float)[self._blk_cols]
+
+    # -- callbacks -------------------------------------------------
+
+    def objective(self, v):
+        q, h = self.duties(v), self.lengths(v)
+        return self.q_weight * float(np.dot(h, q * q))
+
+    def gradient(self, v):
+        g = np.zeros(self.n)
+        q, h = self.duties(v), self.lengths(v)
+        g[: self.n_elements] = 2.0 * self.q_weight * h * q
+        g[self.n_elements : 2 * self.n_elements] = self.q_weight * q * q
+        return g
+
+    def _lin_apply(self, v):
+        rows, cols, vals = self._lin
+        out = np.zeros(self.m)
+        np.add.at(out, rows, vals * np.asarray(v)[cols])
+        return out
+
+    def constraints(self, v):
+        nl = np.asarray(self._f(jnp.asarray(self._blocks(v))), dtype=float).reshape(-1)
+        c = self._lin_apply(v) + self._const
+        c[: nl.size] += nl
+        return c
+
+    def jacobianstructure(self):
+        return self._jac_rows, self._jac_cols
+
+    def jacobian(self, v):
+        blocks = np.asarray(self._jf(jnp.asarray(self._blocks(v))), dtype=float)
+        return np.concatenate([self._lin[2], blocks.reshape(-1)])
+
+    def hessianstructure(self):
+        return self._hess_rows, self._hess_cols
+
+    def hessian(self, v, lagrange, obj_factor):
+        ne = self.n_elements
+        lam = np.asarray(lagrange)[: self.n_points * self.nr].reshape(ne, 3 * self.nr)
+        sigma = np.full(ne, float(obj_factor))
+        blocks = np.asarray(
+            self._hf(jnp.asarray(self._blocks(v)), jnp.asarray(lam), jnp.asarray(sigma)),
+            dtype=float,
+        )
+        r, c = np.tril_indices(2 + 3 * self.nv)
+        return blocks[:, r, c].reshape(-1)
+
+
+def transcribe(
+    col: Column,
+    n_elements: int,
+    t_final_min: float,
+    q_fixed: Optional[Sequence[float]] = None,
+    q_weight: float = 0.0,
+) -> Transcription:
+    """Build the collocation MPCC for the startup of ``col`` over ``[0, t_final_min]``.
+
+    Radau IIA, three points per element, a uniform mesh. With ``q_fixed``
+    the duty is pinned (``lb = ub``) and the transcription is a simulation:
+    its solution is the trajectory, with every regime decided by the pairs.
+    """
+    ne = n_elements
+    slices, nv, nr = _stage_slices(col)
+    npts = 3 * ne
+    n = 2 * ne + npts * nv
+    m = npts * nr + ne  # point rows, (ne - 1) equal-length rows, the horizon row
+    d = collocation_matrix()
+    tr = Transcription(
+        col=col, n_elements=ne, t_final_min=float(t_final_min), nv=nv, nr=nr, n=n, m=m,
+        lb=np.zeros(n), ub=np.zeros(n), cl=np.zeros(m), cu=np.zeros(m),
+        complementarity=[], q_weight=float(q_weight),
+    )  # fmt: skip
+    off = tr.point_offset
+    lb, ub, cu = tr.lb, tr.ub, tr.cu
+
+    if q_fixed is None:
+        lb[:ne], ub[:ne] = 0.0, col.q_max
+    else:
+        lb[:ne] = ub[:ne] = np.broadcast_to(np.asarray(q_fixed, dtype=float), (ne,))
+    lb[ne : 2 * ne], ub[ne : 2 * ne] = 1e-3 * t_final_min, t_final_min
+    lo_t, hi_t = col.t_bounds_k
+    point_lb, point_ub = [], []
+    for s in range(col.n_stages):
+        point_lb += [0.0, 0.0, -1e4, lo_t, 0.0, 0.0] + [MOLE_FLOOR] * 4
+        point_ub += [col.charge_mol * 2] * 2 + [1e4, hi_t, 1.0, 1.0] + [1e3] * 4
+        if s > 0:
+            point_lb.append(0.0)
+            point_ub.append(10.0)
+    lb[off:] = np.tile(point_lb, npts)
+    ub[off:] = np.tile(point_ub, npts)
+
+    for k in range(ne):
+        for i in range(3):
+            for s in range(col.n_stages):
+                cu[tr.row_index(k, i, s, R_HV)] = np.inf
+                cu[tr.row_index(k, i, s, R_HL)] = np.inf
+                if s > 0:
+                    cu[tr.row_index(k, i, s, R_WEIR)] = np.inf
+
+    rows, cols, vals = [], [], []
+    const = np.zeros(m)
+
+    def put(row, col_, val):
+        rows.append(row)
+        cols.append(col_)
+        vals.append(val)
+
+    n0, u0 = col.initial_holdups(), col.initial_energies()
+    for k in range(ne):
+        for i in range(3):
+            for s in range(col.n_stages):
+                for var, init in ((I_N0, n0[s, 0]), (I_N1, n0[s, 1]), (I_U, u0[s])):
+                    row = tr.row_index(k, i, s, var)  # colloc rows share the state's index
+                    for j in range(4):
+                        if j == 0 and k == 0:
+                            const[row] += d[i, 0] * init
+                        elif j == 0:
+                            put(row, tr.var_index(k - 1, 2, s, var), d[i, 0])
+                        else:
+                            put(row, tr.var_index(k, j - 1, s, var), d[i, j])
+    row = npts * nr
+    for k in range(ne - 1):
+        put(row, ne + k, 1.0)
+        put(row, ne + k + 1, -1.0)
+        row += 1
+    for k in range(ne):
+        put(row, ne + k, 1.0)
+    tr.cl[row] = cu[row] = t_final_min
+    row += 1
+    assert row == m
+
+    tr._lin = (np.array(rows), np.array(cols), np.array(vals, dtype=float))
+    tr._const = const
+
+    nb = 2 + 3 * nv
+    blk = np.zeros((ne, nb), dtype=int)
+    for k in range(ne):
+        blk[k, 0] = k
+        blk[k, 1] = ne + k
+        blk[k, 2:] = off + 3 * k * nv + np.arange(3 * nv)
+    tr._blk_cols = blk
+    er, ec = np.meshgrid(np.arange(3 * nr), np.arange(nb), indexing="ij")
+    tr._jac_rows = np.concatenate([tr._lin[0]] + [k * 3 * nr + er.reshape(-1) for k in range(ne)])
+    tr._jac_cols = np.concatenate([tr._lin[1]] + [blk[k][ec.reshape(-1)] for k in range(ne)])
+    hr, hc = np.tril_indices(nb)
+    tr._hess_rows = np.concatenate([blk[k][hr] for k in range(ne)])
+    tr._hess_cols = np.concatenate([blk[k][hc] for k in range(ne)])
+
+    def element(e):
+        q, h = e[0], e[1]
+        return jnp.concatenate(
+            [_point_residual(e[2 + i * nv : 2 + (i + 1) * nv], q, h, col) for i in range(3)]
+        )
+
+    def element_lag(e, lam, sigma):
+        return sigma * tr.q_weight * e[1] * e[0] ** 2 + jnp.dot(lam, element(e))
+
+    tr._f = jax.jit(jax.vmap(element))
+    tr._jf = jax.jit(jax.vmap(jax.jacfwd(element)))
+    tr._hf = jax.jit(jax.vmap(jax.jacfwd(jax.jacfwd(element_lag, argnums=0), argnums=0)))
+
+    pairs = []
+    for k in range(ne):
+        for i in range(3):
+            for s in range(col.n_stages):
+                pairs.append((tr.row_index(k, i, s, R_HV), tr.var_index(k, i, s, I_BETA)))
+                pairs.append((tr.row_index(k, i, s, R_HL), tr.var_index(k, i, s, I_GAMMA)))
+                if s > 0:
+                    pairs.append((tr.row_index(k, i, s, R_WEIR), tr.var_index(k, i, s, I_W)))
+    tr.complementarity = pairs
+    return tr
+
+
+def point_from_oracle(col: Column, state) -> np.ndarray:
+    """A point vector from an oracle state: holdups, energies and the oracle flash."""
+    out = []
+    for s, st in enumerate(oracle_states(col, state)):
+        out += [st["N"][0], st["N"][1], st["U"], st["T"], st["beta"], 1.0 - st["beta"]]
+        out += list(st["x"]) + list(st["y"])
+        if s > 0:
+            out.append(st["w"])
+    return np.array(out)
+
+
+def initial_guess(tr: Transcription, q: Sequence[float], **sim) -> np.ndarray:
+    """The oracle simulation under ``q``, sampled at the collocation points."""
+    q = np.broadcast_to(np.asarray(q, dtype=float), (tr.n_elements,))
+    v = np.zeros(tr.n)
+    v[: tr.n_elements] = q
+    v[tr.n_elements : 2 * tr.n_elements] = tr.t_final_min / tr.n_elements
+    times = tr.times(v)
+    ts, xs = simulate(tr.col, q, tr.t_final_min, t_eval=times, **sim)
+    pts = np.stack([point_from_oracle(tr.col, x) for x in xs[1:]])
+    v[tr.point_offset :] = pts.reshape(-1)
+    return v
