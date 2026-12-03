@@ -78,8 +78,19 @@ class DiscoptDrum:
     y: object
 
 
-def build(drum: Drum = REDUCED_DRUM, n_elements: int = 3) -> DiscoptDrum:
-    """The uniform-mesh transcription as a DiscOpt model with declared pairs."""
+def build(
+    drum: Drum = REDUCED_DRUM,
+    n_elements: int = 3,
+    u_fixed=None,
+    sense: str = "min",
+) -> DiscoptDrum:
+    """The uniform-mesh transcription as a DiscOpt model with declared pairs.
+
+    ``u_fixed`` pins the control (bounds ``lb = ub``), leaving the states and
+    the regimes the only unknowns. ``sense="max"`` maximizes the objective
+    instead; with ``u`` pinned, certified min and max that agree prove the
+    transcription has one solution under that control.
+    """
     import discopt.modeling as dm
     from discopt.mpec import complementarity
 
@@ -92,7 +103,11 @@ def build(drum: Drum = REDUCED_DRUM, n_elements: int = 3) -> DiscoptDrum:
     lo_t, hi_t = drum.t_bounds_k
 
     m = dm.Model(f"dynamic_drum_{ne}")
-    u = m.continuous("u", shape=ne, lb=-drum.u_max, ub=drum.u_max)
+    if u_fixed is None:
+        u = m.continuous("u", shape=ne, lb=-drum.u_max, ub=drum.u_max)
+    else:
+        u_fixed = np.asarray(u_fixed, dtype=float)
+        u = m.continuous("u", shape=ne, lb=u_fixed, ub=u_fixed)
     shape = (ne, 3)
     n0 = m.continuous("N_0", shape=shape, lb=1e-6, ub=1.0)
     n1 = m.continuous("N_1", shape=shape, lb=1e-6, ub=1.0)
@@ -132,7 +147,13 @@ def build(drum: Drum = REDUCED_DRUM, n_elements: int = 3) -> DiscoptDrum:
     last = ne - 1
     m.subject_to(1 - y0[last, 2] - y1[last, 2] >= drum.delta)
     m.subject_to((1 - drum.x_spec) * n0[last, 2] - drum.x_spec * n1[last, 2] <= 0)
-    m.minimize(drum.n0[1] - n1[last, 2] + drum.u_weight * h * dm.sum(u * u))
+    objective = drum.n0[1] - n1[last, 2] + drum.u_weight * h * dm.sum(u * u)
+    if sense == "min":
+        m.minimize(objective)
+    elif sense == "max":
+        m.maximize(objective)
+    else:
+        raise ValueError("sense must be 'min' or 'max'")
     return DiscoptDrum(m, pairs, drum, ne, u, (n0, n1), t, beta, (x0, x1), (y0, y1))
 
 
