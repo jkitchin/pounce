@@ -10,6 +10,18 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Cold startup of a reboiler and one tray as a dynamic MPCC, the first step
+  of Gate 3 of gh#776 (`pounce.examples.startup_column`).** Methanol-water
+  (Wilson, Antoine) under a total condenser at total reflux, started cold
+  with a dry tray, following Raghunathan, Diaz and Biegler (2004): phase
+  pairs on every stage, a weir pair on the tray, energy balances with metal
+  heat capacity, and a vapor holdup that keeps the model index 1. With the
+  duty fixed the MPCC is a simulation: on a switch-aligned mesh both boiling
+  onsets land within 0.002 min of an independent SciPy oracle with explicit
+  phase logic, moles are conserved through every regime, and the trajectory
+  matches the oracle to 5e-4 mol. `simulate_collocation` marches an oracle
+  guess to a feasible start, without which the solve does not converge.
+  Docs: `docs/src/startup-column.md`.
 - **A vented flash drum as a dynamic MPCC, Gate 2 of gh#776
   (`pounce.examples.dynamic_flash`).** Gate 1's flash, with its rows and
   complementarity pairs unchanged, solved at every Radau collocation point of
