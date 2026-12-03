@@ -39,6 +39,74 @@ changes.
     moved Maros-Meszaros trajectories with no gain: QBANDM went from 3 859
     to 8 252 iterations, and QSCFXM1 went past a 30 s limit it had met in
     23 s.
+### Added
+- **A vented flash drum as a dynamic MPCC, Gate 2 of gh#776
+  (`pounce.examples.dynamic_flash`).** Gate 1's flash, with its rows and
+  complementarity pairs unchanged, solved at every Radau collocation point of
+  a temperature-controlled drum that vents its vapor. The drum strips an
+  ethane/n-butane liquid to 25% ethane in 2 h losing as little butane as
+  possible, and must finish all liquid with a stability margin, so vapor
+  appears and then disappears along the optimum. Sparse point-block
+  derivatives, two declared pairs per point. On 6 to 48 elements every solve
+  is certified S-stationary with no biactive pair. The optimum is checked
+  against a forward simulation that uses Gate 1's oracle flash and no
+  complementarity (final holdups agree to 1e-4 mol), and against the feed's
+  bubble point, which fixes when vapor first appears. The objective falls at
+  first order in the element length, and the oracle shows that is the
+  piecewise-constant control converging, not discretization error.
+- **Heater duty and energy balance for the Gate 2 drum.** The drum's
+  temperature is the control, so the duty that realizes it is computed
+  afterwards: `Q = dH/dt + h_V F` with a Peng-Robinson enthalpy (ideal-gas
+  heat capacities plus the residual from `d ln phi/dT`) and implicit
+  derivatives of the flash rows. The enthalpy matches the closed-form PR
+  departure function and, for pure ethane's latent heat, Clapeyron. The
+  cumulative heat matches an oracle simulation that integrates the vented
+  enthalpy itself, within 1.3 J of 9400 J at every element end. The energy
+  balance closes to 1.3e-4 J or better in every element without a phase
+  switch; in an element holding one it misses by up to 2% of the total,
+  because the duty steps there and a 3-point rule cannot integrate the step.
+- **A switch-aligned mesh for the Gate 2 drum
+  (`transcribe(..., stages=...)`).** Element lengths become variables, equal
+  within a stage and summing to `t_f`, and every element carries
+  cross-complementarity pairs over its points and its start point, so vapor
+  can appear or disappear only at an element boundary (finite elements with
+  switch detection, after Baumrucker and Biegler). The boundaries move onto
+  both switches, the appearance one to the bubble-point time within 1e-6 h,
+  and POUNCE certifies S-stationarity with biactive points only there.
+  Against the oracle simulation the final holdups agree 9 to 500 times more
+  closely than on a uniform mesh of the same size (1.7e-7 mol on 24
+  elements) and the energy balance closes in every element, to 0.005 J of
+  9400 J or better. The objective does not reliably improve: which
+  boundary carries a switch is a local choice, and at 48 elements the one
+  found costs control resolution. `cross="stage"` sums the pairs over each
+  stage instead, so switches sit only on stage boundaries and elements stay
+  near nominal length (0.039 to 0.043 h at 48 elements, where element pairs
+  left 0.157 h). That recovers most of the 48-element loss (0.050798 mol
+  against 0.050842; uniform 0.050780). The remaining spread between meshes,
+  under 0.2%, comes from the control parametrization and local optima, not
+  discretization error.
+- **A DiscOpt GDP/SOS1 cross-check of the Gate 2 drum
+  (`pounce.examples.dynamic_flash_discopt`).** `Drum(k_values=...)` replaces
+  Peng-Robinson with composition-free K-values `ln K = A - B/T`
+  (`REDUCED_K`, fitted to Peng-Robinson along the drum's optimum). Both
+  solvers then see the same transcription, and DiscOpt builds it row for
+  row with declared pairs. On two uniform elements DiscOpt's GDP encoding
+  certifies, cold, that POUNCE's local point is the global optimum: same
+  control, same regime at every point. On three elements with POUNCE's
+  control fixed, both GDP and SOS1 certify the minimum over every
+  trajectory at POUNCE's value and regimes, and bound the maximum within
+  1.4e-7 mol of it. With three free controls neither encoding certifies in
+  an hour, cold or seeded with POUNCE's point, so that is the failure
+  boundary.
+
+### Fixed
+- **`phase_envelope.cubic_real_root` no longer returns a NaN derivative
+  under `jit(vmap(jacfwd(.)))`.** It picked the Peng-Robinson root with
+  `jnp.min`/`jnp.max`, whose JVP divides by the count of entries equal to the
+  extremum; XLA's fused recomputation could match none of them, giving a
+  finite `Z` with a NaN `dZ/dx` on some points of a batch. The roots are
+  ordered by construction, so the root is now picked by index. Values are
+  bitwise unchanged.
 
 ## [0.20.0] - 2026-12-02
 

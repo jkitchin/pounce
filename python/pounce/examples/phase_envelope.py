@@ -215,14 +215,17 @@ def cubic_real_root(c2, c1, c0, *, largest: bool):
     radius = 2.0 * jnp.sqrt(-p_safe / 3.0)
     argument = jnp.clip((3.0 * q) / (2.0 * p_safe) * jnp.sqrt(-3.0 / p_safe), -1.0, 1.0)
     phi = jnp.arccos(argument) / 3.0
-    roots = jnp.stack(
-        [
-            radius * jnp.cos(phi),
-            radius * jnp.cos(phi - 2.0 * jnp.pi / 3.0),
-            radius * jnp.cos(phi - 4.0 * jnp.pi / 3.0),
-        ]
+    # With phi in [0, pi/3] the trigonometric roots are ordered by
+    # construction: k = 0 is the largest and k = 2 the smallest. Pick by
+    # index, not with ``jnp.max``/``jnp.min``. Their JVP divides by the
+    # count of entries equal to the extremum, and under ``jit(vmap(.))``
+    # XLA fuses the reduction and can recompute the roots so that none
+    # matches bitwise: a 0/0 tangent at a finite value (gh#776 Gate 2,
+    # NaN liquid-Z derivatives on a batch of collocation points that were
+    # finite one point at a time).
+    three_root = radius * (
+        jnp.cos(phi) if largest else jnp.cos(phi - 4.0 * jnp.pi / 3.0)
     )
-    three_root = jnp.max(roots) if largest else jnp.min(roots)
     return jnp.where(three, three_root, one) - c2 / 3.0
 
 
