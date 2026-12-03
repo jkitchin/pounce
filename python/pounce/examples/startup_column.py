@@ -708,6 +708,34 @@ class Transcription:
         v0 = _stage_slices(self.col)[0][s][0]
         return self.points(v)[:, v0 + var]
 
+    def scaling(self) -> Tuple[np.ndarray, np.ndarray]:
+        """``(x_scaling, g_scaling)`` that bring every stage to order one.
+
+        The reboiler holds the charge and a tray little more than its weir
+        holdup, three orders of magnitude apart; a dry tray holds a trace.
+        Each stage's holdups, energy and the rows that carry them are divided
+        by that stage's reference holdup ``n_ref`` (the charge, or the weir
+        holdup at the charge's composition) and reference energy ``u_ref``
+        (``n_ref`` mol and the stage's metal heated by 60 K).
+        """
+        col = self.col
+        z = np.array([col.z_methanol, 1.0 - col.z_methanol])
+        xs, gs = np.ones(self.n), np.ones(self.m)
+        for s in range(col.n_stages):
+            n_ref = col.charge_mol if s == 0 else float(weir(col, z)[0])
+            u_ref = 60.0 * (n_ref * float(z @ CP_L) + col.metal(s))
+            for k in range(self.n_elements):
+                for i in range(3):
+                    for var in (I_N0, I_N1):
+                        xs[self.var_index(k, i, s, var)] = 1.0 / n_ref
+                        gs[self.row_index(k, i, s, var)] = 1.0 / n_ref
+                    xs[self.var_index(k, i, s, I_U)] = 1.0 / u_ref
+                    gs[self.row_index(k, i, s, I_U)] = 1.0 / u_ref
+                    gs[self.row_index(k, i, s, len(STAGE_ROWS) - 1)] = 1.0 / u_ref
+                    if s > 0:
+                        gs[self.row_index(k, i, s, R_WEIR)] = 1.0 / n_ref
+        return xs, gs
+
     def _blocks(self, v) -> np.ndarray:
         return np.asarray(v, dtype=float)[self._blk_cols]
 
@@ -1062,6 +1090,7 @@ def solve_startup(
     tol: float = 1e-8,
     print_level: int = 0,
     options: Optional[Dict[str, object]] = None,
+    scale: bool = True,
 ):
     """Simulate the startup under a constant duty by solving the aligned MPCC.
 
@@ -1074,6 +1103,7 @@ def solve_startup(
     The start is feasible with every phase pair exactly complementary, so the
     default push of the variables off their bounds is turned down: pushing a
     reboiler's ``beta`` from 0 to 0.01 is a vapor flow that does not exist.
+    With ``scale`` the problem is user-scaled by `Transcription.scaling`.
     ``options`` are passed to POUNCE after these. Returns ``(tr, v, info)``.
     """
     import pounce
@@ -1092,6 +1122,10 @@ def solve_startup(
     )  # fmt: skip
     opts = {"print_level": print_level, "tol": tol, "max_iter": 1000,
             "bound_push": 1e-10, "bound_frac": 1e-10, "mu_init": 1e-6}  # fmt: skip
+    if scale:
+        xs, gs = tr.scaling()
+        prob.set_problem_scaling(obj_scaling=1.0, x_scaling=xs, g_scaling=gs)
+        opts["nlp_scaling_method"] = "user-scaling"
     opts.update(options or {})
     for key, value in opts.items():
         prob.add_option(key, value)
