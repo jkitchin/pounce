@@ -19,14 +19,20 @@ changes.
   factorizations for a 110-variable model, and 29 s of solve time. A
   step QP now starts one rung below the shift that last worked in the same
   solve. The same solve takes 14 s and ends identically.
+  - **What it remembers.** The rung that last worked, and only until a
+    step factors without a shift: then the next indefinite step starts
+    from `δ = 1e-8` again. A rung is reused only by a ladder with the same
+    `inertia_shift_initial` and `inertia_shift_factor`, and never after an
+    unshifted factor that was singular. That case keeps the rank check at
+    the second rung (gh#1206).
   - **Same answers.** The unshifted factorization is still tried first, so
     a matrix that factors without a shift never gets one. Skipped rungs'
     shifts are still added one by one, so a step that lands on the same
     rung factors the same matrix, bit for bit. The fixture sweep moves no
     line on either leg, on arm64 or x86_64.
-  - **Where it differs.** When the needed shift falls, the start comes down
-    one rung per step, so for a step or two the shift can be larger than
-    the cold ladder's.
+  - **Where it differs.** When the needed shift falls between steps that
+    all need one, the start comes down one rung per step. So the shift can
+    be larger than the cold ladder's for one step per rung of the drop.
   - **SQP only.** It is the new `QpOptions::inertia_warm_start`, on in
     `QpOptions::sqp_subproblem()` and off by default. The convex
     `qp-active-set` engine keeps the cold ladder. There, starting high

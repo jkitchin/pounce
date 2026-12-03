@@ -534,6 +534,11 @@ impl SchurState {
         let mut last_err: Option<QpError>;
         match linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg)) {
             Ok(()) => {
+                crate::deadline::record_inertia_rung(
+                    None,
+                    opts.inertia_shift_initial,
+                    opts.inertia_shift_factor,
+                );
                 self.clear_updates();
                 self.base_kkt = Some(kkt.clone());
                 self.shift = 0.0;
@@ -556,7 +561,11 @@ impl SchurState {
         let start_rung = if singular_unshifted || !opts.inertia_warm_start {
             0
         } else {
-            crate::deadline::last_inertia_rung().map_or(0, |k| k.saturating_sub(1))
+            crate::deadline::last_inertia_rung(
+                opts.inertia_shift_initial,
+                opts.inertia_shift_factor,
+            )
+            .map_or(0, |k| k.saturating_sub(1))
         };
         let mut next = opts.inertia_shift_initial;
         for rung in 0..opts.inertia_max_shifts {
@@ -582,7 +591,11 @@ impl SchurState {
             let mut rhs_local = vec![0.0; self.dim];
             match linsol.factorize_and_solve(&kkt, &mut rhs_local, Some(expected_neg)) {
                 Ok(()) => {
-                    crate::deadline::record_inertia_rung(rung);
+                    crate::deadline::record_inertia_rung(
+                        Some(rung),
+                        opts.inertia_shift_initial,
+                        opts.inertia_shift_factor,
+                    );
                     self.clear_updates();
                     self.base_kkt = Some(kkt.clone());
                     self.shift = current;

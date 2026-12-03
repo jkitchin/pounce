@@ -123,7 +123,13 @@ pub struct QpOptions {
     /// in the same top-level solve, instead of at `inertia_shift_initial`
     /// (see `deadline::last_inertia_rung`). The unshifted attempt still runs
     /// first, and skipped rungs' shifts are replayed, so a call that would
-    /// stop at the same rung factors the same matrix bit for bit.
+    /// stop at the same rung factors the same matrix bit for bit. The memory
+    /// is cleared by an unshifted success, is read only by a ladder with the
+    /// same `inertia_shift_initial` and `inertia_shift_factor`, and is
+    /// ignored after a singular unshifted factor (the gh#1206 B6 probe needs
+    /// rung 1). When the needed shift falls between shifted calls, the start
+    /// comes down one rung per call, so the shift can exceed the cold
+    /// ladder's for one call per rung of the drop.
     ///
     /// On for [`Self::sqp_subproblem`], off by default. The SQP's step QPs
     /// are where an indefinite reduced Hessian makes every active-set step

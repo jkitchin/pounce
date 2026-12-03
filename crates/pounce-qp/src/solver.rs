@@ -255,6 +255,11 @@ impl ParametricActiveSetSolver {
         {
             Ok(()) => {
                 rhs.copy_from_slice(&rhs_local);
+                crate::deadline::record_inertia_rung(
+                    None,
+                    opts.inertia_shift_initial,
+                    opts.inertia_shift_factor,
+                );
                 return Ok(0.0);
             }
             Err(ref e) if e.is_recoverable_factorization_failure() => {}
@@ -270,13 +275,19 @@ impl ParametricActiveSetSolver {
         // factorizations but their shifts are still added one by one, so the
         // matrix factored at any rung is bit-for-bit the one the cold ladder
         // would factor there: when the ladder would have stopped at the same
-        // rung, nothing about the step changes. Not after a *singular*
+        // rung, nothing about the step changes. The memory holds only since
+        // the last unshifted success (recorded above as `None`) and only for
+        // a ladder with these parameters. Not after a *singular*
         // unshifted factor: that is the gh#1206 B6 rank-deficiency path below,
         // which needs rung 1 to be factored.
         let start_rung = if singular_unshifted || !opts.inertia_warm_start {
             0
         } else {
-            crate::deadline::last_inertia_rung().map_or(0, |k| k.saturating_sub(1))
+            crate::deadline::last_inertia_rung(
+                opts.inertia_shift_initial,
+                opts.inertia_shift_factor,
+            )
+            .map_or(0, |k| k.saturating_sub(1))
         };
 
         let mut current = 0.0;
@@ -327,7 +338,11 @@ impl ParametricActiveSetSolver {
             {
                 Ok(()) => {
                     rhs.copy_from_slice(&rhs_local);
-                    crate::deadline::record_inertia_rung(rung);
+                    crate::deadline::record_inertia_rung(
+                        Some(rung),
+                        opts.inertia_shift_initial,
+                        opts.inertia_shift_factor,
+                    );
                     return Ok(current);
                 }
                 Err(ref e) if e.is_recoverable_factorization_failure() => {
@@ -9164,7 +9179,8 @@ mod inertia_warm_start_tests {
     }
 
     /// A positive-definite matrix is factored unshifted whatever the memory
-    /// says: the unshifted attempt always runs first.
+    /// says: the unshifted attempt always runs first. And doing so clears
+    /// the memory, so the next indefinite matrix climbs from the bottom.
     #[test]
     fn memory_never_shifts_a_matrix_that_factors_unshifted() {
         let opts = QpOptions::default();
@@ -9172,6 +9188,8 @@ mod inertia_warm_start_tests {
         let mut s = solver();
         assert!(close(ladder(&mut s, 1.0).0, 100.0));
         assert_eq!(ladder(&mut s, -1.0).0, 0.0, "diag(1, 1) needs no shift");
+        let (d, n, _) = ladder(&mut s, 1e-5);
+        assert!(close(d, 1e-4) && n == 4, "cold again: {d} {n}");
     }
 
     /// Outside a top-level solve's scope nothing is remembered, and the
