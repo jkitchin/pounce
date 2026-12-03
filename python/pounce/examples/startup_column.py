@@ -1203,6 +1203,7 @@ def solve_startup(
     print_level: int = 0,
     options: Optional[Dict[str, object]] = None,
     scale: bool = True,
+    switches: Optional[Sequence[Optional[int]]] = None,
 ):
     """Simulate the startup under a constant duty by solving the aligned MPCC.
 
@@ -1216,7 +1217,13 @@ def solve_startup(
     default push of the variables off their bounds is turned down: pushing a
     reboiler's ``beta`` from 0 to 0.01 is a vapor flow that does not exist.
     With ``scale`` the problem is user-scaled by `Transcription.scaling`.
-    ``options`` are passed to POUNCE after these. Returns ``(tr, v, info)``.
+    With ``switches`` (see `simulate_collocation`) the march also locates the
+    boiling onsets, so the start is an exact solution of the aligned MPCC,
+    cross pairs included, and POUNCE is asked to keep the pairs exact
+    (``complementarity_strategy=exact``) rather than relax them first: a
+    relaxation from an exact start only gives the dry trays' weirs room to
+    open. ``options`` are passed to POUNCE after these. Returns
+    ``(tr, v, info)``.
     """
     import pounce
 
@@ -1227,13 +1234,16 @@ def solve_startup(
     lb, ub = tr.lb.copy(), tr.ub.copy()
     lb[ne : 2 * ne] = ub[ne : 2 * ne] = tr.nominal_lengths(durations)
     fixed = dataclasses.replace(tr, lb=lb, ub=ub)
-    start = simulate_collocation(fixed, initial_guess(fixed, q))
+    start = simulate_collocation(fixed if switches is None else tr, initial_guess(fixed, q),
+                                 switches=switches)  # fmt: skip
     prob = pounce.Problem(
         n=tr.n, m=tr.m, problem_obj=tr, lb=tr.lb, ub=tr.ub, cl=tr.cl,
         cu=np.where(np.isfinite(tr.cu), tr.cu, 1e20), complementarity=tr.complementarity,
     )  # fmt: skip
     opts = {"print_level": print_level, "tol": tol, "max_iter": 1000,
             "bound_push": 1e-10, "bound_frac": 1e-10, "mu_init": 1e-6}  # fmt: skip
+    if switches is not None:
+        opts["complementarity_strategy"] = "exact"
     if scale:
         xs, gs = tr.scaling()
         prob.set_problem_scaling(obj_scaling=1.0, x_scaling=xs, g_scaling=gs)
