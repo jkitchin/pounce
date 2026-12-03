@@ -119,6 +119,29 @@ pub struct QpOptions {
     pub inertia_shift_initial: Number,
     pub inertia_shift_factor: Number,
     pub inertia_max_shifts: u32,
+    /// Start the inertia ladder one rung below the rung that last succeeded
+    /// in the same top-level solve, instead of at `inertia_shift_initial`
+    /// (see `deadline::last_inertia_rung`). The unshifted attempt still runs
+    /// first, and skipped rungs' shifts are replayed, so a call that would
+    /// stop at the same rung factors the same matrix bit for bit. The memory
+    /// is cleared by an unshifted success, is read only by a ladder with the
+    /// same `inertia_shift_initial` and `inertia_shift_factor`, and is
+    /// ignored after a singular unshifted factor (the gh#1206 B6 probe needs
+    /// rung 1). When the needed shift falls between shifted calls, the start
+    /// comes down one rung per call, so the shift can exceed the cold
+    /// ladder's for one call per rung of the drop.
+    ///
+    /// On for [`Self::sqp_subproblem`], off by default. The SQP's step QPs
+    /// are where an indefinite reduced Hessian makes every active-set step
+    /// climb the same rungs: `eigena2` under `algorithm=active-set-sqp`
+    /// made 30 370 ladder calls in one solve, each failing rungs 0-4 before
+    /// factoring at rung 5, and halved its time with this on. On the convex
+    /// engine a shift is a near-singular repair whose needed rung falls as
+    /// often as it repeats, and starting high moves trajectories for nothing:
+    /// on Maros-Meszaros under `solver_selection=qp-active-set` it took
+    /// QBANDM from 3 859 to 8 252 iterations and QSCFXM1 past a 30 s limit
+    /// it had met in 23 s.
+    pub inertia_warm_start: bool,
 
     /// The `−δ_c·I` dual shift of the rank-deficiency probe (gh#1206 B6); 0
     /// turns the probe off.
@@ -428,6 +451,7 @@ impl Default for QpOptions {
             inertia_shift_initial: 1e-8,
             inertia_shift_factor: 100.0,
             inertia_max_shifts: 12,
+            inertia_warm_start: false,
             dual_shift_probe: 1e-8,
             dual_shift_probe_min_dim: usize::MAX,
             use_schur_updates: false,
@@ -453,8 +477,9 @@ impl QpOptions {
     /// as a question in its own right.
     ///
     /// Identical to [`QpOptions::default`] except that
-    /// [`certify_second_order`](Self::certify_second_order) is off, and the
-    /// reason is not caution — it is that the two callers are asking different
+    /// [`inertia_warm_start`](Self::inertia_warm_start) is on (see there) and
+    /// [`certify_second_order`](Self::certify_second_order) is off. For the
+    /// latter the reason is not caution — it is that the two callers are asking different
     /// questions of the same engine.
     ///
     /// A standalone `solve_qp` asks *where is this QP's minimum*, and a
@@ -486,6 +511,7 @@ impl QpOptions {
     pub fn sqp_subproblem() -> Self {
         Self {
             certify_second_order: false,
+            inertia_warm_start: true,
             ..Self::default()
         }
     }
