@@ -91,11 +91,11 @@ def build(
     instead; with ``u`` pinned, certified min and max that agree prove the
     transcription has one solution under that control.
     """
+    if drum.k_values is None:
+        raise ValueError("the cross-check needs the reduced model: Drum(k_values=...)")
     import discopt.modeling as dm
     from discopt.mpec import complementarity
 
-    if drum.k_values is None:
-        raise ValueError("the cross-check needs the reduced model: Drum(k_values=...)")
     ne = n_elements
     h = drum.t_final_h / ne
     d = collocation_matrix()
