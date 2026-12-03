@@ -1135,6 +1135,7 @@ def simulate_collocation(
     from scipy.optimize import brentq
 
     v = np.asarray(v0, dtype=float).copy()
+    guess = v.copy()
     opts = dict(tol=tol, max_newton=max_newton, max_flips=max_flips)
     ne = tr.n_elements
     if switches is None:
@@ -1178,7 +1179,15 @@ def simulate_collocation(
                         start[v0_s + I_GAMMA] = 1.0 - start[v0_s + I_BETA]
                     off = tr.var_index(k, 0, 0, 0)
                     v[off : off + 3 * tr.nv] = np.tile(start, 3)
-                    _march_element(tr, v, k, pinned=pinned, **opts)
+                    try:
+                        _march_element(tr, v, k, pinned=pinned, **opts)
+                    except RuntimeError:
+                        # A stage that heats through tens of kelvin inside one
+                        # element (a dry tray in the vapor of the one below) is
+                        # out of Newton's reach from its start state; the
+                        # oracle guess at these points usually is not.
+                        v[off : off + 3 * tr.nv] = guess[off : off + 3 * tr.nv]
+                        _march_element(tr, v, k, pinned=pinned, **opts)
                 return float(tr.constraints(v)[end_row])  # 1 - Sy at the stage's end
 
             # Bracket the onset close to the guess (the oracle's onset is good
