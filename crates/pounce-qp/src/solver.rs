@@ -262,6 +262,23 @@ impl ParametricActiveSetSolver {
         }
         let singular_unshifted = self.linsol.last_factor_singular();
 
+        // Warm start: begin one rung below the rung that last succeeded in this
+        // top-level solve, instead of at `inertia_shift_initial` (see
+        // `deadline::last_inertia_rung`). The unshifted attempt above still
+        // runs first, every time, so a reduced Hessian that has become PD is
+        // never shifted on memory alone. Rungs below the start are skipped as
+        // factorizations but their shifts are still added one by one, so the
+        // matrix factored at any rung is bit-for-bit the one the cold ladder
+        // would factor there: when the ladder would have stopped at the same
+        // rung, nothing about the step changes. Not after a *singular*
+        // unshifted factor: that is the gh#1206 B6 rank-deficiency path below,
+        // which needs rung 1 to be factored.
+        let start_rung = if singular_unshifted || !opts.inertia_warm_start {
+            0
+        } else {
+            crate::deadline::last_inertia_rung().map_or(0, |k| k.saturating_sub(1))
+        };
+
         let mut current = 0.0;
         let mut next = opts.inertia_shift_initial;
         for rung in 0..opts.inertia_max_shifts {
@@ -299,6 +316,10 @@ impl ParametricActiveSetSolver {
             }
             kkt.add_h_diagonal_shift(n_h_rows, next - current);
             current = next;
+            if rung < start_rung {
+                next *= opts.inertia_shift_factor;
+                continue;
+            }
             let mut rhs_local = rhs_snapshot.clone();
             match self
                 .linsol
@@ -306,6 +327,7 @@ impl ParametricActiveSetSolver {
             {
                 Ok(()) => {
                     rhs.copy_from_slice(&rhs_local);
+                    crate::deadline::record_inertia_rung(rung);
                     return Ok(current);
                 }
                 Err(ref e) if e.is_recoverable_factorization_failure() => {
@@ -9046,5 +9068,138 @@ mod row_scaled_feasibility_tests {
     fn a_real_miss_on_a_large_row_is_still_a_violation() {
         assert_eq!(check(10.0, false), Some((1, 0)));
         assert_eq!(check(10.0, true), None);
+    }
+}
+
+/// The inertia-shift warm start (`deadline::last_inertia_rung`). Every case
+/// factors `H = diag(1, −λ)` with no constraints, so `δ > λ` is exactly what
+/// the ladder needs and `λ` picks the rung it must reach: λ = 1 needs rung 5
+/// (δ = 100; δ = 1 leaves `H + δI` singular), λ = 1e-5 needs rung 2 (δ = 1e-4).
+#[cfg(test)]
+mod inertia_warm_start_tests {
+    use super::ParametricActiveSetSolver;
+    use crate::kkt::KktTriplet;
+    use crate::options::QpOptions;
+    use pounce_feral::FeralSolverInterface;
+
+    fn kkt(lambda: f64) -> KktTriplet {
+        KktTriplet {
+            dim: 2,
+            irn: vec![1, 2],
+            jcn: vec![1, 2],
+            vals: vec![1.0, -lambda],
+        }
+    }
+
+    /// One ladder call: the shift it settled on, the factorizations it spent,
+    /// and the solution bits it wrote into the right-hand side.
+    fn ladder_with(
+        s: &mut ParametricActiveSetSolver,
+        lambda: f64,
+        opts: &QpOptions,
+    ) -> (f64, u64, Vec<u64>) {
+        let before = s.linsol_time_split();
+        let mut rhs = vec![1.0, 1.0];
+        let delta = s
+            .factorize_with_inertia_control(kkt(lambda), &mut rhs, 0, 2, opts)
+            .expect("the ladder reaches a PD shift");
+        let spent = s.linsol_time_split().since(&before).n_factor;
+        (delta, spent, rhs.iter().map(|v| v.to_bits()).collect())
+    }
+
+    /// The SQP's step-QP options, which turn the warm start on.
+    fn ladder(s: &mut ParametricActiveSetSolver, lambda: f64) -> (f64, u64, Vec<u64>) {
+        ladder_with(s, lambda, &QpOptions::sqp_subproblem())
+    }
+
+    /// The ladder's δ is `1e-8 · 100^k` by repeated multiplication, so rung 5
+    /// is `99.99999999999999`, not `100`.
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-12 * b.abs().max(1.0)
+    }
+
+    fn solver() -> ParametricActiveSetSolver {
+        ParametricActiveSetSolver::new(Box::new(FeralSolverInterface::new()))
+    }
+
+    /// The case it exists for: the same indefinite KKT, factored again in the
+    /// same solve, costs the unshifted attempt, the rung below and the rung
+    /// that works (3) instead of the whole climb (7), and lands on the same
+    /// shift with a bit-identical solution, because the skipped rungs' shifts
+    /// are replayed rather than jumped over.
+    #[test]
+    fn a_repeat_starts_one_rung_below_and_matches_the_cold_ladder_bit_for_bit() {
+        let opts = QpOptions::default();
+        let _scope = crate::deadline::enter(&opts);
+        let mut s = solver();
+        let (d1, n1, x1) = ladder(&mut s, 1.0);
+        assert!(
+            close(d1, 100.0) && n1 == 7,
+            "cold: unshifted + rungs 0..=5: {d1} {n1}"
+        );
+        let (d2, n2, x2) = ladder(&mut s, 1.0);
+        assert!(
+            d2.to_bits() == d1.to_bits() && n2 == 3,
+            "warm: unshifted + rungs 4, 5: {d2} {n2}"
+        );
+        assert_eq!(x1, x2, "the warm factor must be the cold factor");
+    }
+
+    /// The other branch: when the needed shift falls, the start comes down one
+    /// rung per call. It can therefore return a larger shift than the cold
+    /// ladder would for a few calls (here δ = 1 and 0.01 where cold says
+    /// 1e-4), and never one that fails: each rung it returns factored with
+    /// the right inertia.
+    #[test]
+    fn a_falling_shift_is_tracked_down_one_rung_per_call() {
+        let opts = QpOptions::default();
+        let _scope = crate::deadline::enter(&opts);
+        let mut s = solver();
+        assert!(close(ladder(&mut s, 1.0).0, 100.0));
+        let walk: Vec<f64> = (0..4).map(|_| ladder(&mut s, 1e-5).0).collect();
+        let want = [1.0, 1e-2, 1e-4, 1e-4];
+        assert!(walk.iter().zip(want).all(|(&a, b)| close(a, b)), "{walk:?}");
+        let mut cold = solver();
+        assert!(close(ladder(&mut cold, 1e-5).0, 1e-4), "cold reference");
+    }
+
+    /// A positive-definite matrix is factored unshifted whatever the memory
+    /// says: the unshifted attempt always runs first.
+    #[test]
+    fn memory_never_shifts_a_matrix_that_factors_unshifted() {
+        let opts = QpOptions::default();
+        let _scope = crate::deadline::enter(&opts);
+        let mut s = solver();
+        assert!(close(ladder(&mut s, 1.0).0, 100.0));
+        assert_eq!(ladder(&mut s, -1.0).0, 0.0, "diag(1, 1) needs no shift");
+    }
+
+    /// Outside a top-level solve's scope nothing is remembered, and the
+    /// memory dies with the scope: a new solve starts cold.
+    #[test]
+    fn the_memory_lives_exactly_one_top_level_solve() {
+        let mut s = solver();
+        assert_eq!(ladder(&mut s, 1.0).1, 7);
+        assert_eq!(ladder(&mut s, 1.0).1, 7, "no scope, no memory");
+        let opts = QpOptions::default();
+        {
+            let _scope = crate::deadline::enter(&opts);
+            assert_eq!(ladder(&mut s, 1.0).1, 7);
+            assert_eq!(ladder(&mut s, 1.0).1, 3);
+        }
+        let _scope = crate::deadline::enter(&opts);
+        assert_eq!(ladder(&mut s, 1.0).1, 7, "a new solve starts cold");
+    }
+
+    /// Off by default, and so on the convex `qp-active-set` engine: every call
+    /// climbs from the bottom as it always did, in a scope or not.
+    #[test]
+    fn the_default_options_keep_the_cold_ladder() {
+        let opts = QpOptions::default();
+        assert!(!opts.inertia_warm_start && QpOptions::sqp_subproblem().inertia_warm_start);
+        let _scope = crate::deadline::enter(&opts);
+        let mut s = solver();
+        assert_eq!(ladder_with(&mut s, 1.0, &opts).1, 7);
+        assert_eq!(ladder_with(&mut s, 1.0, &opts).1, 7);
     }
 }
