@@ -624,7 +624,8 @@ def test_aligned_states_match_the_oracle_ten_times_closer(aligned):
     # same size, and 0.19 J against 0.59 J of cumulative heat.
     tr, v, info = aligned
     rep = df.report(tr, v)
-    oracle = df.oracle_energy(DRUM, rep["u"], rtol=1e-9, lengths=tr.lengths(v))
+    # rtol 1e-7: the holdups move 2e-8 from rtol 1e-9, at 60% of the time.
+    oracle = df.oracle_energy(DRUM, rep["u"], rtol=1e-7, lengths=tr.lengths(v))
     assert np.allclose(oracle["N"][-1], rep["N"][-1], atol=1e-5)
     heat = df.cumulative_heat(tr, v)
     assert np.allclose(heat, oracle["heat_in"], atol=0.3)
