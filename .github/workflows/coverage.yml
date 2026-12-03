@@ -54,12 +54,16 @@ jobs:
     # only thing standing between a fork sync and that email.
     if: github.repository == 'jkitchin/pounce'
     runs-on: ubuntu-latest
-    # 120 was a guess made before any run existed. Measured since: 33.2, 40.4
-    # and 33.3 minutes, the spread coming from how warm the cargo cache is. 90
-    # keeps better than 2x headroom over the slowest of those (and well over
-    # the cold-cache case, which none of the three was) while making a hung job
-    # fail in an hour and a half rather than burning the 6 h default.
-    timeout-minutes: 90
+    # 120 was a guess made before any run existed. Measured then: 33.2, 40.4
+    # and 33.3 minutes, so it came down to 90. It no longer fits. Since at
+    # least 2026-11-18 the run is bimodal by runner: the Rust-test phase takes
+    # ~5 min on some machines and 33-49 min on others (every Azure-hosted run,
+    # and some AWS ones), so the job takes ~45 or 80-90 min, and 15 of the 30
+    # runs on main up to 2026-12-02 were cancelled at this limit with nothing
+    # uploaded. 150 clears the slow mode with room while the cause is found
+    # (scripts/coverage-combined.sh now logs per-binary test times, and the
+    # step below the CPU); bring it back down once it is.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
         with:
@@ -155,6 +159,23 @@ jobs:
       # releases the GIL, and the counter overhead breaks the margin). ci.yml
       # is the test gate; this job is the measurement. What it does gate on is
       # the report being trustworthy — see the next step.
+      # What machine this run got. The Rust-test phase is ~7x slower on some
+      # runners than others (see timeout-minutes above), and the job logs
+      # otherwise record only the cloud and region, not the CPU, so there was
+      # nothing to tell the two kinds of machine apart by.
+      - name: Describe the runner
+        shell: bash
+        run: |
+          # Outside target/coverage-combined, which the script empties first.
+          mkdir -p target
+          {
+            echo "cpu: $(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+            echo "cores: $(nproc)"
+            echo "avx512f: $(grep -qw avx512f /proc/cpuinfo && echo yes || echo no)"
+            echo "memory: $(free -g | awk '/^Mem:/{print $2" GiB"}')"
+          } | tee target/coverage-runner.txt
+          sed 's/^/    /' target/coverage-runner.txt >> "$GITHUB_STEP_SUMMARY"
+
       - name: Measure combined Rust + Python coverage
         run: scripts/coverage-combined.sh
 
@@ -270,5 +291,7 @@ jobs:
             target/coverage-combined/lcov.info
             target/coverage-combined/objects.txt
             target/coverage-combined/pytest-*.log
+            target/coverage-combined/rust-tests.log
+            target/coverage-runner.txt
           if-no-files-found: warn
           retention-days: 14
