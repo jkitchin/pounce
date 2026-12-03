@@ -66,7 +66,8 @@ changes.
   control fixed, both GDP and SOS1 certify the minimum over every
   trajectory at POUNCE's value and regimes, and bound the maximum within
   1.4e-7 mol of it. With three free controls neither encoding certifies in
-  an hour, so that is the failure boundary.
+  an hour, cold or seeded with POUNCE's point, so that is the failure
+  boundary.
 
 ### Fixed
 - **`phase_envelope.cubic_real_root` no longer returns a NaN derivative

@@ -358,9 +358,11 @@ residual of 5.0e-9, the same as POUNCE's own.
 | 3 elements, control fixed, max | SOS1, not certified | 0.0552740586 | 0.0552742249 | 2093 | 878 s |
 | 3 elements, control fixed, max | GDP, not certified | 0.0552740586 | 0.0552741652 | 2009 | 1218 s |
 | 3 elements, control free, cold | SOS1, time limit | 0.0552740574 | 0.0076595 | 8089 | 3600 s |
+| 3 elements, control free, warm | SOS1, time limit | 0.0552740568 | 0.0078630 | 5725 | 3600 s |
+| 3 elements, control free, warm | GDP, time limit | 0.0552740568 | 0.0148520 | 30419 | 3600 s |
 
-Wall times are from six runs sharing four cores, so they are comparable
-between rows only roughly. The gap tolerances were 1e-6 relative and 1e-8
+Wall times are from up to six runs sharing four cores, so they are
+comparable between rows only roughly. The gap tolerances were 1e-6 relative and 1e-8
 absolute. The POUNCE values are 0.0548024674 (2 elements) and 0.0552740586
 (3 elements).
 
@@ -378,15 +380,19 @@ absolute. The POUNCE values are 0.0548024674 (2 elements) and 0.0552740586
   sequence with a materially different objective. It is not a proof of
   uniqueness.
 * **The failure boundary is three free controls.** With the control free on
-  three elements, SOS1's incumbent after an hour is POUNCE's point, and its
-  bound is 0.0077. GDP did better than SOS1 with the control free (2
+  three elements, neither encoding certifies in an hour, cold or warm. The
+  incumbent is POUNCE's point every time; the bound reaches 0.0077 to 0.0149
+  against an optimum of 0.0553. Seeding the incumbent from POUNCE does not
+  help, because the bound, not the incumbent, is what is missing. GDP did better than SOS1 with the control free (2
   elements) and worse with it fixed (3 elements), where it spent most of its
   time in the root LOA step.
 
-A warm start from POUNCE's point does not help at this size: DiscOpt's repair
-of the selector binaries runs out of budget above about 16 pairs and drops it
-([jkitchin/discopt#2417](https://github.com/jkitchin/discopt/issues/2417)).
-Every run in the table is cold.
+The warm rows seed DiscOpt with POUNCE's point. Before
+[jkitchin/discopt#2418](https://github.com/jkitchin/discopt/pull/2418), which
+fixed [jkitchin/discopt#2417](https://github.com/jkitchin/discopt/issues/2417),
+DiscOpt dropped that seed: its repair of the selector binaries ran out of
+budget above about 16 pairs. The warm rows were run on DiscOpt `2363990`, which
+includes the fix; the others on `bf153e9`.
 
 `python/tests/test_dynamic_flash_discopt.py` checks the reduced model's
 derivatives and flash, and that the DiscOpt model matches the transcription.
