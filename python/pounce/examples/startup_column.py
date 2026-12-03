@@ -147,6 +147,24 @@ def log_gamma(x, t):
     return jnp.stack([-jnp.log(s1) + x[1] * d, -jnp.log(s2) - x[0] * d])
 
 
+def _ln_k_np(x, t_k: float) -> np.ndarray:
+    """``ln K_i = ln gamma_i + ln(Psat_i / P)`` in plain numpy, for the oracle.
+
+    The same expressions as `log_gamma` and `log_psat`; the oracle calls them
+    thousands of times on scalars, where jax's dispatch would dominate.
+    """
+    x = np.asarray(x, dtype=float)
+    x = x / x.sum()
+    l12 = WILSON_V[1] / WILSON_V[0] * np.exp(-WILSON_A12 / (R_CAL * t_k))
+    l21 = WILSON_V[0] / WILSON_V[1] * np.exp(-WILSON_A21 / (R_CAL * t_k))
+    s1 = x[0] + l12 * x[1]
+    s2 = x[1] + l21 * x[0]
+    d = l12 / s1 - l21 / s2
+    ln_g = np.array([-np.log(s1) + x[1] * d, -np.log(s2) - x[0] * d])
+    ln_p = np.log(10.0) * (ANTOINE_A - ANTOINE_B / (t_k + ANTOINE_C)) + np.log(1e5 / P_ATM)
+    return ln_g + ln_p
+
+
 def h_liquid(t):
     """Pure-component liquid enthalpies [kJ/mol] relative to liquid at ``T_REF``."""
     return CP_L * (t - T_REF)
@@ -207,8 +225,8 @@ class Column:
 def stage_energy(n, t, beta, x, y, metal):
     """``U`` [kJ] of a stage from its flash; works on numpy and jax arrays."""
     total = n[0] + n[1]
-    hl = jnp.dot(x, h_liquid(t))
-    hv = jnp.dot(y, h_vapor(t))
+    hl = (x @ h_liquid(t))
+    hv = (y @ h_vapor(t))
     return total * ((1.0 - beta) * hl + beta * hv) + metal * (t - T_REF)
 
 
@@ -231,21 +249,19 @@ def rates(col: Column, q, stages):
     for s in range(ns):
         st = stages[s]
         d_n = -v[s] * st["y"] - l_out[s] * st["x"]
-        d_u = -v[s] * jnp.dot(st["y"], h_vapor(st["T"])) - l_out[s] * jnp.dot(
-            st["x"], h_liquid(st["T"])
-        )
+        d_u = -v[s] * (st["y"] @ h_vapor(st["T"])) - l_out[s] * (st["x"] @ h_liquid(st["T"]))
         if s > 0:
             below = stages[s - 1]
             d_n = d_n + v[s - 1] * below["y"]
-            d_u = d_u + v[s - 1] * jnp.dot(below["y"], h_vapor(below["T"]))
+            d_u = d_u + v[s - 1] * (below["y"] @ h_vapor(below["T"]))
         if s < ns - 1:
             above = stages[s + 1]
             d_n = d_n + l_out[s + 1] * above["x"]
-            d_u = d_u + l_out[s + 1] * jnp.dot(above["x"], h_liquid(above["T"]))
+            d_u = d_u + l_out[s + 1] * (above["x"] @ h_liquid(above["T"]))
         else:
             # Total condenser: the vapor comes back as reflux at T_reflux.
             d_n = d_n + v[s] * st["y"]
-            d_u = d_u + v[s] * jnp.dot(st["y"], h_liquid(col.t_reflux_k))
+            d_u = d_u + v[s] * (st["y"] @ h_liquid(col.t_reflux_k))
         if s == 0:
             d_u = d_u + q
         dn.append(d_n)
@@ -273,7 +289,7 @@ def _bubble_x(t_k: float) -> Optional[float]:
 
     def f(x1):
         x = np.array([x1, 1.0 - x1])
-        return float(np.sum(x * np.exp(np.asarray(log_gamma(x, t_k) + log_psat(t_k))))) - 1.0
+        return float(np.sum(x * np.exp(_ln_k_np(x, t_k)))) - 1.0
 
     lo, hi = f(1e-12), f(1.0 - 1e-12)
     if lo * hi > 0:
@@ -292,17 +308,17 @@ def tp_flash(z, t_k: float) -> Dict[str, object]:
     x1 = _bubble_x(t_k)
     if x1 is not None:
         x = np.array([x1, 1.0 - x1])
-        y = x * np.exp(np.asarray(log_gamma(x, t_k) + log_psat(t_k)))
+        y = x * np.exp(_ln_k_np(x, t_k))
         beta = (z[0] - x[0]) / (y[0] - x[0])
         if 0.0 < beta < 1.0:
             return {"regime": "two_phase", "beta": float(beta), "x": x, "y": y}
-    k_l = np.exp(np.asarray(log_gamma(z, t_k) + log_psat(t_k)))
+    k_l = np.exp(_ln_k_np(z, t_k))
     if np.sum(k_l * z) <= 1.0:
         return {"regime": "liquid", "beta": 0.0, "x": z.copy(), "y": k_l * z}
     # Vapor: x = y / K with K at the incipient liquid's own composition.
     x = z / k_l
     for _ in range(200):
-        k = np.exp(np.asarray(log_gamma(x, t_k) + log_psat(t_k)))
+        k = np.exp(_ln_k_np(x, t_k))
         x_new = z / k
         if np.max(np.abs(x_new - x)) < 1e-15:
             break
@@ -363,10 +379,12 @@ def simulate(
     t_eval=None,
     rtol: float = 1e-9,
     max_step: float = 0.02,
+    lengths=None,
 ):
     """Integrate the startup under a piecewise-constant duty with the oracle flash.
 
-    ``q`` holds one duty [kJ/min] per uniform element of ``[0, t_final_min]``.
+    ``q`` holds one duty [kJ/min] per element of ``[0, t_final_min]``, uniform
+    unless ``lengths`` are given.
     Each element is integrated on its own, so the duty's steps are mesh
     points. ``max_step`` [min] keeps BDF from stepping across a stage's
     bubble point on the strength of a long subcooled stretch. Returns ``(t, state)`` with ``state`` of shape ``(len(t), 3 *
@@ -375,7 +393,10 @@ def simulate(
     from scipy.integrate import solve_ivp
 
     q = np.asarray(q, dtype=float)
-    edges = np.linspace(0.0, t_final_min, len(q) + 1)
+    if lengths is None:
+        edges = np.linspace(0.0, t_final_min, len(q) + 1)
+    else:
+        edges = np.concatenate([[0.0], np.cumsum(lengths)])
     state = initial_state(col)
     ts, xs = [0.0], [state.copy()]
     for k in range(len(q)):
@@ -502,6 +523,10 @@ class Transcription:
     cu: np.ndarray
     complementarity: List[Tuple[int, int]]
     q_weight: float = 0.0
+    stages: Tuple[int, ...] = ()
+    #: Number of cross-complementarity variables (two per element and column
+    #: stage on a switch-aligned mesh, else none).
+    n_sigma: int = 0
     _lin: object = None
     _const: np.ndarray = None
     _blk_cols: np.ndarray = None
@@ -536,6 +561,20 @@ class Transcription:
         return np.asarray(v[start : start + self.n_points * self.nv], dtype=float).reshape(
             -1, self.nv
         )
+
+    @property
+    def switch_aligned(self) -> bool:
+        return len(self.stages) > 1
+
+    def sigma_index(self, k: int, s: int) -> int:
+        """Cross variable of element ``k`` and column stage ``s`` (sum of ``beta``)."""
+        return self.point_offset + self.n_points * self.nv + k * self.col.n_stages + s
+
+    def nominal_lengths(self, durations: Optional[Sequence[float]] = None) -> np.ndarray:
+        """Element lengths for given mesh-stage durations (uniform stages by default)."""
+        if durations is None:
+            durations = [self.t_final_min * n / self.n_elements for n in self.stages]
+        return np.concatenate([np.full(n, d / n) for n, d in zip(self.stages, durations)])
 
     def duties(self, v) -> np.ndarray:
         return np.asarray(v[: self.n_elements], dtype=float)
@@ -611,23 +650,53 @@ def transcribe(
     t_final_min: float,
     q_fixed: Optional[Sequence[float]] = None,
     q_weight: float = 0.0,
+    stages: Optional[Sequence[int]] = None,
+    lengths: Optional[Sequence[float]] = None,
 ) -> Transcription:
     """Build the collocation MPCC for the startup of ``col`` over ``[0, t_final_min]``.
 
-    Radau IIA, three points per element, a uniform mesh. With ``q_fixed``
-    the duty is pinned (``lb = ub``) and the transcription is a simulation:
-    its solution is the trajectory, with every regime decided by the pairs.
+    Radau IIA, three points per element. With ``q_fixed`` the duty is pinned
+    (``lb = ub``) and the transcription is a simulation: its solution is the
+    trajectory, with every regime decided by the pairs.
+
+    With ``stages=None`` the mesh is uniform. With ``stages`` (element counts
+    summing to ``n_elements``) it is **switch-aligned**, as in
+    `pounce.examples.dynamic_flash`: elements within a mesh stage stay equal,
+    the stage durations are free and sum to the horizon, and every element
+    carries one cross-complementarity pair per column stage over its three
+    points and its start point::
+
+        0 <= sum beta  _|_  sum (1 - Sy) >= 0
+
+    so a column stage boils at every point of an element or at none, and each
+    boiling onset lands on an element boundary. That matters more here than
+    in the drum: the onset in the reboiler is a near-step in the tray's
+    inflow, and a polynomial through a step inside an element dips, which
+    drives a dry tray's trace holdup negative. There are no cross pairs on
+    the liquid side, which is present on every stage throughout a startup
+    (the dry tray keeps its trace), nor on the weir, whose outflow
+    ``k_d w^3`` is twice differentiable across its threshold.
+
+    ``lengths`` pins the element lengths (``lb = ub``); with ``q_fixed`` too
+    the transcription is a simulation on a given mesh.
     """
     ne = n_elements
     slices, nv, nr = _stage_slices(col)
+    stages = (ne,) if stages is None else tuple(int(x) for x in stages)
+    if sum(stages) != ne or min(stages) < 1:
+        raise ValueError(f"stages {stages} must be positive and sum to {ne}")
+    aligned = len(stages) > 1
     npts = 3 * ne
-    n = 2 * ne + npts * nv
-    m = npts * nr + ne  # point rows, (ne - 1) equal-length rows, the horizon row
+    n_sigma = ne * col.n_stages if aligned else 0
+    n = 2 * ne + npts * nv + n_sigma
+    n_mesh = (ne - len(stages)) + 1
+    n_cross = 2 * n_sigma
+    m = npts * nr + n_mesh + n_cross
     d = collocation_matrix()
     tr = Transcription(
         col=col, n_elements=ne, t_final_min=float(t_final_min), nv=nv, nr=nr, n=n, m=m,
         lb=np.zeros(n), ub=np.zeros(n), cl=np.zeros(m), cu=np.zeros(m),
-        complementarity=[], q_weight=float(q_weight),
+        complementarity=[], q_weight=float(q_weight), stages=stages, n_sigma=n_sigma,
     )  # fmt: skip
     off = tr.point_offset
     lb, ub, cu = tr.lb, tr.ub, tr.cu
@@ -636,7 +705,10 @@ def transcribe(
         lb[:ne], ub[:ne] = 0.0, col.q_max
     else:
         lb[:ne] = ub[:ne] = np.broadcast_to(np.asarray(q_fixed, dtype=float), (ne,))
-    lb[ne : 2 * ne], ub[ne : 2 * ne] = 1e-3 * t_final_min, t_final_min
+    if lengths is None:
+        lb[ne : 2 * ne], ub[ne : 2 * ne] = 1e-3 * t_final_min, t_final_min
+    else:
+        lb[ne : 2 * ne] = ub[ne : 2 * ne] = np.asarray(lengths, dtype=float)
     lo_t, hi_t = col.t_bounds_k
     point_lb, point_ub = [], []
     for s in range(col.n_stages):
@@ -645,8 +717,11 @@ def transcribe(
         if s > 0:
             point_lb.append(0.0)
             point_ub.append(10.0)
-    lb[off:] = np.tile(point_lb, npts)
-    ub[off:] = np.tile(point_ub, npts)
+    lb[off : off + npts * nv] = np.tile(point_lb, npts)
+    ub[off : off + npts * nv] = np.tile(point_ub, npts)
+    if aligned:
+        lb[off + npts * nv :] = 0.0
+        ub[off + npts * nv :] = 4.0  # at most one beta of 1 per member point
 
     for k in range(ne):
         for i in range(3):
@@ -677,15 +752,37 @@ def transcribe(
                             put(row, tr.var_index(k - 1, 2, s, var), d[i, 0])
                         else:
                             put(row, tr.var_index(k, j - 1, s, var), d[i, j])
+    # Mesh: equal lengths within a mesh stage, and the lengths sum to the horizon.
     row = npts * nr
-    for k in range(ne - 1):
-        put(row, ne + k, 1.0)
-        put(row, ne + k + 1, -1.0)
-        row += 1
+    k = 0
+    for size in stages:
+        for _ in range(size - 1):
+            put(row, ne + k, 1.0)
+            put(row, ne + k + 1, -1.0)
+            row += 1
+            k += 1
+        k += 1
     for k in range(ne):
         put(row, ne + k, 1.0)
     tr.cl[row] = cu[row] = t_final_min
     row += 1
+
+    # Cross complementarity over each element's points and its start point.
+    cross_pairs = []
+    if aligned:
+        for k in range(ne):
+            members = [(k, i) for i in range(3)] + ([(k - 1, 2)] if k > 0 else [])
+            for s in range(col.n_stages):
+                link, bound = row, row + 1
+                put(link, tr.sigma_index(k, s), 1.0)
+                for kk, i in members:
+                    put(link, tr.var_index(kk, i, s, I_BETA), -1.0)
+                    put(bound, tr.var_index(kk, i, s, I_Y0), -1.0)
+                    put(bound, tr.var_index(kk, i, s, I_Y1), -1.0)
+                const[bound] = float(len(members))
+                cu[bound] = np.inf
+                cross_pairs.append((bound, tr.sigma_index(k, s)))
+                row += 2
     assert row == m
 
     tr._lin = (np.array(rows), np.array(cols), np.array(vals, dtype=float))
@@ -726,7 +823,7 @@ def transcribe(
                 pairs.append((tr.row_index(k, i, s, R_HL), tr.var_index(k, i, s, I_GAMMA)))
                 if s > 0:
                     pairs.append((tr.row_index(k, i, s, R_WEIR), tr.var_index(k, i, s, I_W)))
-    tr.complementarity = pairs
+    tr.complementarity = pairs + cross_pairs
     return tr
 
 
@@ -746,9 +843,97 @@ def initial_guess(tr: Transcription, q: Sequence[float], **sim) -> np.ndarray:
     q = np.broadcast_to(np.asarray(q, dtype=float), (tr.n_elements,))
     v = np.zeros(tr.n)
     v[: tr.n_elements] = q
-    v[tr.n_elements : 2 * tr.n_elements] = tr.t_final_min / tr.n_elements
+    v[tr.n_elements : 2 * tr.n_elements] = 0.5 * (tr.lb + tr.ub)[tr.n_elements : 2 * tr.n_elements]
+    if not np.allclose(tr.lb[tr.n_elements : 2 * tr.n_elements], tr.ub[tr.n_elements : 2 * tr.n_elements]):
+        v[tr.n_elements : 2 * tr.n_elements] = tr.nominal_lengths()
     times = tr.times(v)
-    ts, xs = simulate(tr.col, q, tr.t_final_min, t_eval=times, **sim)
+    ts, xs = simulate(tr.col, q, tr.t_final_min, t_eval=times, lengths=tr.lengths(v), **sim)
     pts = np.stack([point_from_oracle(tr.col, x) for x in xs[1:]])
-    v[tr.point_offset :] = pts.reshape(-1)
+    v[tr.point_offset : tr.point_offset + pts.size] = pts.reshape(-1)
+    fill_sigma(tr, v)
+    return v
+
+
+def fill_sigma(tr: Transcription, v) -> None:
+    """Set the cross variables to the sums they are linked to (in place)."""
+    if not tr.switch_aligned:
+        return
+    for k in range(tr.n_elements):
+        members = [(k, i) for i in range(3)] + ([(k - 1, 2)] if k > 0 else [])
+        for s in range(tr.col.n_stages):
+            v[tr.sigma_index(k, s)] = sum(v[tr.var_index(kk, i, s, I_BETA)] for kk, i in members)
+
+
+def simulate_collocation(
+    tr: Transcription, v0, tol: float = 1e-11, max_newton: int = 60, max_flips: int = 20
+) -> np.ndarray:
+    """March the transcription element by element with an active set: a feasible point.
+
+    Each element's rows are solved by Newton with every pair replaced by the
+    side it currently holds: ``var = 0`` (phase absent, weir dry) or ``row =
+    0`` (phase present, liquid over the weir). A side whose other half turns
+    the wrong sign is flipped and the element re-solved, until every pair is
+    consistent. The rows are one more than the unknowns at every point (the
+    phase balance repeats the active summation rows), and consistent, so each
+    Newton step is a least-squares solve.
+
+    The result satisfies the MPCC exactly, with every pair complementary: a
+    simulation by the transcription's own equations, regimes chosen by sign
+    alone. ``v0`` supplies the duties, lengths and the starting iterate (the
+    oracle guess).
+    """
+    v = np.asarray(v0, dtype=float).copy()
+    rows_all, cols_all = tr.jacobianstructure()
+    pair_of_row = {r: c for r, c in tr.complementarity}
+    lb, ub = tr.lb, tr.ub
+    for k in range(tr.n_elements):
+        row_lo, row_hi = 3 * k * tr.nr, 3 * (k + 1) * tr.nr
+        col_lo = tr.point_offset + 3 * k * tr.nv
+        col_hi = col_lo + 3 * tr.nv
+        rows_k = np.arange(row_lo, row_hi)
+        mask = (rows_all >= row_lo) & (rows_all < row_hi) & (cols_all >= col_lo) & (cols_all < col_hi)
+        # Pair side: True means the variable is held at zero.
+        held = {r: v[c] <= 1e-9 for r, c in pair_of_row.items() if row_lo <= r < row_hi}
+        for _ in range(max_flips):
+            for _it in range(max_newton):
+                c = tr.constraints(v)[rows_k] - tr.cl[rows_k]
+                jac = np.zeros((len(rows_k), col_hi - col_lo))
+                np.add.at(
+                    jac,
+                    (rows_all[mask] - row_lo, cols_all[mask] - col_lo),
+                    tr.jacobian(v)[mask],
+                )
+                for r, at_zero in held.items():
+                    if at_zero:
+                        var = pair_of_row[r]
+                        c[r - row_lo] = v[var]
+                        jac[r - row_lo] = 0.0
+                        jac[r - row_lo, var - col_lo] = 1.0
+                if np.max(np.abs(c)) < tol:
+                    break
+                dx, *_ = np.linalg.lstsq(jac, -c, rcond=None)
+                # Keep strictly positive mole fractions; damp a step that would not.
+                cols = np.arange(col_lo, col_hi)
+                step = 1.0
+                lo_gap = v[cols] + dx - lb[cols]
+                bad = (dx < 0) & (lo_gap < 0) & (lb[cols] > 0)
+                if bad.any():
+                    step = min(1.0, 0.9 * np.min((v[cols][bad] - lb[cols][bad]) / -dx[bad]))
+                v[cols] += step * dx
+            else:
+                raise RuntimeError(f"collocation simulation: Newton did not converge in element {k}")
+            flipped = False
+            c = tr.constraints(v)
+            for r, at_zero in held.items():
+                var = pair_of_row[r]
+                if at_zero and c[r] < -tol:
+                    held[r], flipped = False, True
+                elif not at_zero and v[var] < -tol:
+                    held[r], flipped = True, True
+            if not flipped:
+                break
+        else:
+            raise RuntimeError(f"collocation simulation: active set cycles in element {k}")
+    np.clip(v, lb, ub, out=v)
+    fill_sigma(tr, v)
     return v
