@@ -26,7 +26,10 @@ Liquid leaves a tray over its weir only above a minimum holdup::
     L_s = k_d max(0, M_s - M_min)^1.5        M_s = (1 - beta_s) sum(N_s)
 
 which is the relation of Raghunathan, Diaz and Biegler (2004, eq. 24-25),
-written with one pair instead of their two slacks::
+and also the Francis weir formula of Elgue et al. (2004, eq. 17) solved for
+the outflow, which fixes ``M_min`` and ``k_d`` from the tray geometry (see
+`weir`). It is written with one pair instead of Raghunathan et al.'s two
+slacks::
 
     0 <= w_s  _|_  w_s^2 - (M_s - M_min) >= 0,        L_s = k_d w_s^3
 
@@ -61,19 +64,32 @@ holdup with a pressure-driven outflow. The valve law here is the simplest
 such holdup: index 1 throughout, and the no-holdup model in the limit
 ``k_v -> infinity``. The validation measures how much ``k_v`` matters.
 
-Thermodynamics and enthalpy
----------------------------
+The reference column
+--------------------
 
-Modified Raoult's law at 1 atm: NIST Antoine vapor pressures and Wilson
-activity coefficients (methanol-water, ``a12 = 107.38``, ``a21 = 469.55``
-cal/mol, molar volumes 40.73 and 18.07 cm3/mol). Against the 1 atm data
-usually tabulated for this system it reproduces the vapor composition to
-0.007 and the bubble point to 0.6 K. Enthalpies are ideal-solution with
-constant liquid and vapor heat capacities and the latent heat at the normal
-boiling point; the heat of mixing (a few hundred J/mol for this pair) is
-neglected. The reference model of the issue, Wang et al. (2003), is
-methanol-water; the formulation is Raghunathan et al.'s (benzene-toluene in
-their example).
+The formulation is Raghunathan et al.'s (benzene-toluene in their example).
+The physical parameters are anchored to Elgue, Prat, Cabassud, Le Lann and
+Cezerac, "Dynamic models for start-up operations of batch distillation
+columns with experimental validation" (Comput. Chem. Eng. 28, 2004), a
+methanol-water pilot column started cold at total reflux: 100 mm Oldershaw
+plates, a 50 l vessel charged with 39 l at about 18 mol% methanol at room
+temperature, NRTL from DECHEMA, and the Francis weir. Wang et al. (2003),
+the issue's other methanol-water reference, could not be obtained in full.
+
+What is taken from Elgue et al.: the charge, its composition and starting
+temperature, the column diameter, the NRTL parameters and the weir law. What
+is not given there and is estimated here: the weir height and length, and the
+glass heat capacities (they fit a wall mass and do not tabulate it). Their
+reboiler is a thermosiphon heated by oil, not a fixed duty; `Q_REF` is the
+constant duty that brings this charge to its bubble point at their measured
+time, about 50 min. The reduced instance has 5 trays where theirs has 20.
+
+Thermodynamics: modified Raoult's law at 1 atm with NIST Antoine vapor
+pressures and the NRTL activity coefficients. Against the 1 atm data usually
+tabulated for this system it reproduces the vapor composition to 0.009 and
+the bubble point to 0.2 K. Enthalpies are ideal-solution with constant
+liquid and vapor heat capacities and the latent heat at the normal boiling
+point; the heat of mixing (a few hundred J/mol for this pair) is neglected.
 
 Units: mol, kJ, K, minutes.
 
@@ -82,7 +98,7 @@ The dry tray
 
 Raghunathan et al. start their trays with zero holdup and the feed's
 composition. A composition needs a holdup here (``z = N / sum(N)``), so a dry
-tray starts with ``dry_mol`` of the charge (1e-3 mol by default, 0.3% of the
+tray starts with ``dry_mol`` of the charge (1e-3 mol by default, 0.03% of the
 weir holdup), cold. Nothing about the startup depends on that trace: the
 condensate swamps it within seconds.
 """
@@ -100,15 +116,17 @@ jax.config.update("jax_enable_x64", True)
 
 #: Pressure [Pa].
 P_ATM = 101325.0
-#: Gas constant [cal/mol/K], for the Wilson energies.
+#: Gas constant [cal/mol/K], for the NRTL energies.
 R_CAL = 1.98721
 #: NIST Antoine, ``log10(P / bar) = A - B / (T + C)``: methanol, water.
 ANTOINE_A = np.array([5.20409, 4.6543])
 ANTOINE_B = np.array([1581.341, 1435.264])
 ANTOINE_C = np.array([-33.50, -64.848])
-#: Wilson: molar volumes [cm3/mol] and interaction energies [cal/mol].
-WILSON_V = np.array([40.73, 18.07])
-WILSON_A12, WILSON_A21 = 107.38, 469.55
+#: NRTL (methanol, water) from DECHEMA, as tabulated by Elgue et al. (2004,
+#: Table 2): interaction energies [cal/mol] and the non-randomness.
+NRTL_A12, NRTL_A21, NRTL_ALPHA = -243.55, 872.81, 0.2994
+#: Liquid molar volumes [cm3/mol], for the weir holdup.
+V_LIQ = np.array([40.73, 18.07])
 #: Heat capacities [kJ/mol/K], and latent heats [kJ/mol] at the normal boiling points.
 CP_L = np.array([81.1e-3, 75.3e-3])
 CP_V = np.array([44.1e-3, 33.6e-3])
@@ -118,6 +136,9 @@ CP_V = np.array([44.1e-3, 33.6e-3])
 T_BOIL = ANTOINE_B / (ANTOINE_A - np.log10(P_ATM / 1e5)) - ANTOINE_C
 DH_VAP = np.array([35.21, 40.66])
 T_REF = 298.15
+#: The constant reboiler duty [kJ/min] (2.7 kW) that brings the default
+#: charge to its bubble point in 50 min, Elgue et al.'s measured time.
+Q_REF = 160.0
 #: The smallest mole fraction a phase may carry.
 MOLE_FLOOR = 1e-10
 
@@ -139,15 +160,20 @@ def log_psat(t):
     return jnp.log(10.0) * (ANTOINE_A - ANTOINE_B / (t + ANTOINE_C)) + jnp.log(1e5 / P_ATM)
 
 
+def _nrtl(xp, x, t):
+    """NRTL ``ln gamma_i`` of a binary, on the array module ``xp``."""
+    x = x / xp.sum(x)
+    t12, t21 = NRTL_A12 / (R_CAL * t), NRTL_A21 / (R_CAL * t)
+    g12, g21 = xp.exp(-NRTL_ALPHA * t12), xp.exp(-NRTL_ALPHA * t21)
+    d1, d2 = x[0] + x[1] * g21, x[1] + x[0] * g12
+    ln1 = x[1] ** 2 * (t21 * (g21 / d1) ** 2 + t12 * g12 / d2**2)
+    ln2 = x[0] ** 2 * (t12 * (g12 / d2) ** 2 + t21 * g21 / d1**2)
+    return xp.stack([ln1, ln2])
+
+
 def log_gamma(x, t):
-    """Wilson ``ln gamma_i`` at composition ``x`` (normalized here)."""
-    x = x / jnp.sum(x)
-    l12 = WILSON_V[1] / WILSON_V[0] * jnp.exp(-WILSON_A12 / (R_CAL * t))
-    l21 = WILSON_V[0] / WILSON_V[1] * jnp.exp(-WILSON_A21 / (R_CAL * t))
-    s1 = x[0] + l12 * x[1]
-    s2 = x[1] + l21 * x[0]
-    d = l12 / s1 - l21 / s2
-    return jnp.stack([-jnp.log(s1) + x[1] * d, -jnp.log(s2) - x[0] * d])
+    """NRTL ``ln gamma_i`` at composition ``x`` (normalized here)."""
+    return _nrtl(jnp, x, t)
 
 
 def _ln_k_np(x, t_k: float) -> np.ndarray:
@@ -156,14 +182,7 @@ def _ln_k_np(x, t_k: float) -> np.ndarray:
     The same expressions as `log_gamma` and `log_psat`; the oracle calls them
     thousands of times on scalars, where jax's dispatch would dominate.
     """
-    x = np.asarray(x, dtype=float)
-    x = x / x.sum()
-    l12 = WILSON_V[1] / WILSON_V[0] * np.exp(-WILSON_A12 / (R_CAL * t_k))
-    l21 = WILSON_V[0] / WILSON_V[1] * np.exp(-WILSON_A21 / (R_CAL * t_k))
-    s1 = x[0] + l12 * x[1]
-    s2 = x[1] + l21 * x[0]
-    d = l12 / s1 - l21 / s2
-    ln_g = np.array([-np.log(s1) + x[1] * d, -np.log(s2) - x[0] * d])
+    ln_g = _nrtl(np, np.asarray(x, dtype=float), t_k)
     ln_p = np.log(10.0) * (ANTOINE_A - ANTOINE_B / (t_k + ANTOINE_C)) + np.log(1e5 / P_ATM)
     return ln_g + ln_p
 
@@ -183,24 +202,30 @@ class Column:
     """A reboiler, ``n_trays`` trays and a total condenser at total reflux."""
 
     n_trays: int = 1
-    #: Reboiler charge [mol] and its methanol fraction; everything starts at ``t0_k``.
-    charge_mol: float = 10.0
-    z_methanol: float = 0.4
-    t0_k: float = 293.15
+    #: Reboiler charge [mol] and its methanol fraction; everything starts at
+    #: ``t0_k``. Elgue et al.'s run 1: 39.0 l at about 18 mol% methanol, 27 C.
+    charge_mol: float = 1760.0
+    z_methanol: float = 0.18
+    t0_k: float = 300.15
     #: Trace holdup of a dry tray [mol].
     dry_mol: float = 1e-3
-    #: Metal heat capacities [kJ/K]: reboiler, each tray.
-    c_reboiler: float = 2.0
-    c_tray: float = 0.4
+    #: Heat capacities [kJ/K] of the reboiler vessel and of one tray's glass
+    #: (Elgue et al. fit theirs and do not tabulate it; these are estimates
+    #: from a 50 l vessel and 0.1 m of 100 mm column per plate).
+    c_reboiler: float = 10.0
+    c_tray: float = 0.2
     #: Vapor valve [1/min]: the vapor holdup's residence time is ``1 / k_v``.
     k_v: float = 60.0
-    #: Weir: minimum holdup [mol] and coefficient [mol^-0.5/min].
-    m_min: float = 0.3
-    k_d: float = 50.0
+    #: Tray geometry [m] for the Francis weir: active area (100 mm column),
+    #: weir height and length. Elgue et al. give the diameter only; the
+    #: weir dimensions are estimates.
+    tray_area_m2: float = 7.85e-3
+    weir_height_m: float = 0.010
+    weir_length_m: float = 0.050
     #: Reflux temperature [K].
     t_reflux_k: float = 303.15
-    #: Reboiler duty bound [kJ/min] (30 kJ/min = 500 W).
-    q_max: float = 30.0
+    #: Reboiler duty bound [kJ/min].
+    q_max: float = 400.0
     t_bounds_k: Tuple[float, float] = (280.0, 400.0)
 
     @property
@@ -225,6 +250,26 @@ class Column:
         ) * (self.t0_k - T_REF)
 
 
+def weir(col: Column, x):
+    """``(M_min, k_d)`` of a tray at liquid composition ``x``, from the Francis weir.
+
+    Elgue et al. (2004, eq. 17) give a tray's liquid holdup as
+    ``M = (a / v) [h_w + 1.41 (L v / (sqrt(g) l_w))^(2/3)]`` with ``v`` the
+    liquid molar volume. Solved for the outflow it is the law used here::
+
+        L = k_d (M - M_min)^1.5,   M_min = a h_w / v,
+        k_d = sqrt(g) l_w sqrt(v) / (1.41 a)^1.5     [per second; x 60 here]
+
+    Both depend on composition through ``v``: a methanol-rich tray holds
+    fewer moles below its weir. Works on numpy and jax arrays.
+    """
+    v = (x[0] * V_LIQ[0] + x[1] * V_LIQ[1]) / (x[0] + x[1]) * 1e-6
+    a = col.tray_area_m2
+    m_min = a * col.weir_height_m / v
+    k_d = 60.0 * np.sqrt(9.80665) * col.weir_length_m * v**0.5 / (1.41 * a) ** 1.5
+    return m_min, k_d
+
+
 def stage_energy(n, t, beta, x, y, metal):
     """``U`` [kJ] of a stage from its flash; works on numpy and jax arrays."""
     total = n[0] + n[1]
@@ -240,7 +285,7 @@ def flows(col: Column, stages):
     Returns ``(V, L)`` lists; ``L[0]`` is zero (the reboiler has no weir).
     """
     v = [col.k_v * s["beta"] * (s["N"][0] + s["N"][1]) for s in stages]
-    l_out = [0.0] + [col.k_d * s["w"] ** 3 for s in stages[1:]]
+    l_out = [0.0] + [weir(col, s["x"])[1] * s["w"] ** 3 for s in stages[1:]]
     return v, l_out
 
 
@@ -351,10 +396,17 @@ def oracle_stage(col: Column, s: int, n, u_kj: float) -> Dict[str, object]:
     t = T_REF + u_kj / (n @ CP_L + metal)
     st = tp_flash(z, t)
     if st["regime"] != "liquid":
-        t = brentq(energy, 150.0, 700.0, xtol=1e-12)
+        # A BDF trial state can carry an energy far from any physical one; widen
+        # the bracket rather than fail, and let the integrator reject the step.
+        lo, hi = 150.0, 700.0
+        while energy(hi) < 0.0 and hi < 1e5:
+            hi *= 2.0
+        while energy(lo) > 0.0 and lo > 40.0:
+            lo = 0.5 * (lo + 34.0)
+        t = brentq(energy, lo, hi, xtol=1e-12)
         st = tp_flash(z, t)
     m_l = (1.0 - st["beta"]) * n.sum()
-    w = np.sqrt(max(0.0, m_l - col.m_min)) if s > 0 else 0.0
+    w = np.sqrt(max(0.0, m_l - weir(col, st["x"])[0])) if s > 0 else 0.0
     return {"N": n, "U": u_kj, "T": t, "w": w, "liquid_mol": m_l, **st}
 
 
@@ -421,6 +473,64 @@ def simulate(
             xs.extend(sol.y.T)
         state = sol.y[:, -1]
     return np.array(ts), np.array(xs)
+
+
+def _boiling_margin(st) -> float:
+    """Negative while a stage is subcooled, positive while it boils, zero at the onset.
+
+    ``Sy - 1`` of the incipient vapor below the bubble point, ``beta`` above
+    it: both vanish at the bubble point, so the margin is continuous.
+    """
+    if st["regime"] == "liquid":
+        return float(np.sum(st["y"])) - 1.0
+    return float(st["beta"])
+
+
+def oracle_onsets(col: Column, q: float, t_final_min: float, rtol: float = 1e-9) -> List[float]:
+    """The time each stage first boils under a constant duty, from the oracle.
+
+    Located by the integrator's event detection on `_boiling_margin`, so to
+    the integrator's tolerance rather than to a sampling grid. A stage that
+    has not boiled by ``t_final_min`` gets ``nan``.
+    """
+    from scipy.integrate import solve_ivp
+
+    ns = col.n_stages
+    out = [float("nan")] * ns
+    state, t0 = initial_state(col), 0.0
+    while t0 < t_final_min:
+        pending = [s for s in range(ns) if np.isnan(out[s])]
+        if not pending:
+            break
+
+        def event(t, y, s):
+            return _boiling_margin(oracle_stage(col, s, y[3 * s : 3 * s + 2], y[3 * s + 2]))
+
+        events = []
+        for s in pending:
+            ev = lambda t, y, s=s: event(t, y, s)  # noqa: E731
+            ev.terminal, ev.direction = True, 1.0
+            events.append(ev)
+        sol = solve_ivp(
+            lambda t, y: oracle_rhs(col, q, y)[0], (t0, t_final_min), state,
+            method="BDF", rtol=rtol, atol=1e-10, max_step=0.02, events=events,
+        )  # fmt: skip
+        if not sol.success:
+            raise RuntimeError(f"oracle onsets: {sol.message}")
+        hit = [(sol.t_events[i][0], s) for i, s in enumerate(pending) if sol.t_events[i].size]
+        if not hit:
+            break
+        t0, s = min(hit)
+        out[s] = float(t0)
+        state = sol.y_events[pending.index(s)][0]
+        # Step just past the onset so the event does not fire again at once.
+        t1 = min(t0 + 1e-6, t_final_min)
+        state = solve_ivp(
+            lambda t, y: oracle_rhs(col, q, y)[0], (t0, t1), state, method="BDF",
+            rtol=rtol, atol=1e-10,
+        ).y[:, -1]  # fmt: skip
+        t0 = t1
+    return out
 
 
 def oracle_states(col: Column, state) -> List[Dict[str, object]]:
@@ -498,7 +608,8 @@ def _point_residual(w, q, h, col: Column):
             ]),
         ]  # fmt: skip
         if s > 0:
-            rows.append(jnp.reshape(st["w"] ** 2 - ((1.0 - beta) * total - col.m_min), (1,)))
+            m_min = weir(col, x)[0]
+            rows.append(jnp.reshape(st["w"] ** 2 - ((1.0 - beta) * total - m_min), (1,)))
         out.extend(rows)
     return jnp.concatenate(out)
 
@@ -715,8 +826,8 @@ def transcribe(
     lo_t, hi_t = col.t_bounds_k
     point_lb, point_ub = [], []
     for s in range(col.n_stages):
-        point_lb += [0.0, 0.0, -1e4, lo_t, 0.0, 0.0] + [MOLE_FLOOR] * 4
-        point_ub += [col.charge_mol * 2] * 2 + [1e4, hi_t, 1.0, 1.0] + [1e3] * 4
+        point_lb += [0.0, 0.0, -1e6, lo_t, 0.0, 0.0] + [MOLE_FLOOR] * 4
+        point_ub += [col.charge_mol * 2] * 2 + [1e6, hi_t, 1.0, 1.0] + [1e3] * 4
         if s > 0:
             point_lb.append(0.0)
             point_ub.append(10.0)
@@ -950,6 +1061,7 @@ def solve_startup(
     q: float,
     tol: float = 1e-8,
     print_level: int = 0,
+    options: Optional[Dict[str, object]] = None,
 ):
     """Simulate the startup under a constant duty by solving the aligned MPCC.
 
@@ -957,22 +1069,32 @@ def solve_startup(
     switch times will do). The oracle guess on that mesh is marched to a
     feasible point by `simulate_collocation`, and POUNCE then solves the
     switch-aligned transcription with the durations free, so the boundaries
-    move onto the transcription's own switches. Returns ``(tr, v, info)``.
+    move onto the transcription's own switches.
+
+    The start is feasible with every phase pair exactly complementary, so the
+    default push of the variables off their bounds is turned down: pushing a
+    reboiler's ``beta`` from 0 to 0.01 is a vapor flow that does not exist.
+    ``options`` are passed to POUNCE after these. Returns ``(tr, v, info)``.
     """
     import pounce
 
-    fixed = transcribe(col, sum(stages), t_final_min, q_fixed=q, stages=stages,
-                       lengths=transcribe(col, sum(stages), t_final_min, stages=stages)
-                       .nominal_lengths(durations))  # fmt: skip
-    start = simulate_collocation(fixed, initial_guess(fixed, q))
     tr = transcribe(col, sum(stages), t_final_min, q_fixed=q, stages=stages)
+    # The same transcription with the lengths pinned: only the bounds differ,
+    # so the compiled derivatives are shared.
+    ne = tr.n_elements
+    lb, ub = tr.lb.copy(), tr.ub.copy()
+    lb[ne : 2 * ne] = ub[ne : 2 * ne] = tr.nominal_lengths(durations)
+    fixed = dataclasses.replace(tr, lb=lb, ub=ub)
+    start = simulate_collocation(fixed, initial_guess(fixed, q))
     prob = pounce.Problem(
         n=tr.n, m=tr.m, problem_obj=tr, lb=tr.lb, ub=tr.ub, cl=tr.cl,
         cu=np.where(np.isfinite(tr.cu), tr.cu, 1e20), complementarity=tr.complementarity,
     )  # fmt: skip
-    prob.add_option("print_level", print_level)
-    prob.add_option("tol", tol)
-    prob.add_option("max_iter", 1000)
+    opts = {"print_level": print_level, "tol": tol, "max_iter": 1000,
+            "bound_push": 1e-10, "bound_frac": 1e-10, "mu_init": 1e-6}  # fmt: skip
+    opts.update(options or {})
+    for key, value in opts.items():
+        prob.add_option(key, value)
     v, info = prob.solve(x0=start)
     return tr, np.asarray(v, dtype=float), info
 
