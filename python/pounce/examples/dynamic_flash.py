@@ -250,6 +250,9 @@ class Transcription:
     cl: np.ndarray
     cu: np.ndarray
     complementarity: List[Tuple[int, int]]
+    #: Point groups ``[(element, point), ...]`` of the cross pairs, one per
+    #: element (``cross="element"``) or per stage (``cross="stage"``).
+    cross_groups: List[List[Tuple[int, int]]] = dataclasses.field(default_factory=list)
     _lin: object = None  # constant linear part as (rows, cols, vals)
     _const: np.ndarray = None
     _blk_cols: np.ndarray = None  # (n_elements, NE_VARS) global columns
@@ -282,7 +285,9 @@ class Transcription:
         return self.point_offset + (3 * k + i) * NV + v
 
     def sigma_index(self, k: int, vapor: bool) -> int:
-        """Cross-complementarity variable of element ``k`` (switch-aligned only)."""
+        """Cross-complementarity variable of group ``k`` (switch-aligned only).
+
+        A group is an element, or a stage with ``cross="stage"``."""
         base = self.point_offset + self.n_points * NV
         return base + 2 * k + (0 if vapor else 1)
 
@@ -373,8 +378,27 @@ class Transcription:
         return blocks[:, r, c].reshape(-1)
 
 
+def _cross_groups(stages: Tuple[int, ...], cross: str) -> List[List[Tuple[int, int]]]:
+    """The points each cross pair sums over: a group's points and the point before it."""
+    if cross == "element":
+        spans = [(k, k + 1) for k in range(sum(stages))]
+    elif cross == "stage":
+        ends = np.cumsum((0,) + tuple(stages))
+        spans = list(zip(ends[:-1], ends[1:]))
+    else:
+        raise ValueError(f"cross must be 'element' or 'stage', not {cross!r}")
+    groups = []
+    for a, b in spans:
+        members = [(k, i) for k in range(int(a), int(b)) for i in range(3)]
+        groups.append(members + ([(int(a) - 1, 2)] if a > 0 else []))
+    return groups
+
+
 def transcribe(
-    drum: Drum, n_elements: int, stages: Optional[Sequence[int]] = None
+    drum: Drum,
+    n_elements: int,
+    stages: Optional[Sequence[int]] = None,
+    cross: str = "element",
 ) -> Transcription:
     """Build the collocation MPCC for ``drum``.
 
@@ -400,24 +424,33 @@ def transcribe(
     Nurkanovic, Sperl, Albrecht and Diehl 2024), here on the flash's own
     pairs. Three stages and a fixed ``t_f`` leave two free durations, one
     per switch, so the mesh carries no spare degree of freedom.
+
+    With ``cross="stage"`` the pairs sum over each *stage* (its points and the
+    point before it) instead of each element. A stage is then one regime
+    throughout, and a switch can happen only at a stage boundary, never at a
+    boundary inside a stage. Stages sized near the regime durations then keep
+    every element near its nominal length; the element pairs leave the
+    solver free to put a switch on any element boundary, including one that
+    stretches a stage's elements far from nominal.
     """
     ne = n_elements
     stages = (ne,) if stages is None else tuple(int(s) for s in stages)
     if sum(stages) != ne or min(stages) < 1:
         raise ValueError(f"stages {stages} must be positive and sum to {ne}")
     aligned = len(stages) > 1
+    groups = _cross_groups(stages, cross) if aligned else []
     npts = 3 * ne
-    n_sigma = 2 * ne if aligned else 0
+    n_sigma = 2 * len(groups)
     n = 2 * ne + npts * NV + n_sigma
     n_mesh = (ne - len(stages)) + 1
-    n_cross = 4 * ne if aligned else 0
+    n_cross = 4 * len(groups)
     m = npts * NR + 2 + n_mesh + n_cross
     d = collocation_matrix()
 
     tr = Transcription(
         drum=drum, n_elements=ne, stages=stages, switch_aligned=aligned, n=n, m=m,
         lb=np.zeros(n), ub=np.zeros(n), cl=np.zeros(m), cu=np.zeros(m),
-        complementarity=[],
+        complementarity=[], cross_groups=groups,
     )  # fmt: skip
     off = tr.point_offset
 
@@ -435,8 +468,11 @@ def transcribe(
     lb[off : off + npts * NV] = np.tile(point_lb, npts)
     ub[off : off + npts * NV] = np.tile(point_ub, npts)
     if aligned:
-        lb[off + npts * NV :] = 0.0
-        ub[off + npts * NV :] = 4.0  # at most four betas (or gammas) of 1
+        for g, members in enumerate(groups):
+            for vapor in (True, False):
+                # At most one beta (or gamma) of 1 per member point.
+                lb[tr.sigma_index(g, vapor)] = 0.0
+                ub[tr.sigma_index(g, vapor)] = float(len(members))
 
     # Row bounds: equalities except H_vapor, H_liquid (>= 0) and the terminal rows.
     for p in range(npts):
@@ -495,8 +531,7 @@ def transcribe(
     # Cross complementarity over each element's points and its start point.
     cross_pairs = []
     if aligned:
-        for k in range(ne):
-            members = [(k, i) for i in range(3)] + ([(k - 1, 2)] if k > 0 else [])
+        for k, members in enumerate(groups):
             for vapor in (True, False):
                 link, bound = row, row + 1
                 share, sums = (I_BETA, (I_Y0, I_Y1)) if vapor else (I_GAMMA, (I_X0, I_X1))
@@ -712,8 +747,8 @@ def _fill_sigma(tr: Transcription, v) -> None:
     if not tr.switch_aligned:
         return
     pts = tr.points(v)
-    for k in range(tr.n_elements):
-        members = [3 * k + i for i in range(3)] + ([3 * k - 1] if k > 0 else [])
+    for k, group in enumerate(tr.cross_groups):
+        members = [3 * e + i for e, i in group]
         v[tr.sigma_index(k, True)] = pts[members, I_BETA].sum()
         v[tr.sigma_index(k, False)] = pts[members, I_GAMMA].sum()
 

@@ -51,7 +51,11 @@ def _point_near_the_bubble_point():
     return jnp.array([0.42, 0.48, 275.0, 0.03, 0.40, 0.61, 0.88, 0.11, 0.97])
 
 
-MESHES = {"uniform": None, "switch_aligned": (1, 2, 1)}
+MESHES = {
+    "uniform": (None, "element"),
+    "switch_aligned": ((1, 2, 1), "element"),
+    "stage_pairs": ((1, 2, 1), "stage"),
+}
 
 
 def _trial_point(tr):
@@ -93,7 +97,7 @@ def test_sparse_jacobian_matches_a_dense_finite_difference(mesh):
     # Over the whole transcription: the element blocks (the h * f products
     # included), the collocation continuity, the terminal rows, the mesh
     # rows and, on the aligned mesh, the cross-complementarity rows.
-    tr = df.transcribe(DRUM, 4, MESHES[mesh])
+    tr = df.transcribe(DRUM, 4, *MESHES[mesh])
     v = _trial_point(tr)
     fd = np.stack([_central(tr.constraints, v, j) for j in range(tr.n)], axis=1)
     assert np.allclose(_dense_jacobian(tr, v), fd, rtol=1e-6, atol=1e-7)
@@ -101,7 +105,7 @@ def test_sparse_jacobian_matches_a_dense_finite_difference(mesh):
 
 @pytest.mark.parametrize("mesh", MESHES)
 def test_lagrangian_hessian_matches_finite_differences(mesh):
-    tr = df.transcribe(DRUM, 4, MESHES[mesh])
+    tr = df.transcribe(DRUM, 4, *MESHES[mesh])
     v = _trial_point(tr)
     lam = np.random.default_rng(0).normal(size=tr.m)
     sigma = 0.7
@@ -119,7 +123,7 @@ def test_lagrangian_hessian_matches_finite_differences(mesh):
 
 @pytest.mark.parametrize("mesh", MESHES)
 def test_objective_gradient_matches_finite_differences(mesh):
-    tr = df.transcribe(DRUM, 4, MESHES[mesh])
+    tr = df.transcribe(DRUM, 4, *MESHES[mesh])
     v = _trial_point(tr)
     fd = np.array([_central(tr.objective, v, j) for j in range(tr.n)])
     assert np.allclose(tr.gradient(v), fd, atol=1e-9)
@@ -178,6 +182,24 @@ def test_cross_pairs_cover_each_element_and_its_start():
             share = df.I_BETA if vapor else df.I_GAMMA
             expected = {tr.var_index(kk, i, share) for kk, i in members} | {var}
             assert set(np.flatnonzero(jac[link])) == expected
+
+
+def test_stage_pairs_cover_each_stage_and_the_point_before_it():
+    tr = df.transcribe(DRUM, 5, (1, 3, 1), cross="stage")
+    groups = tr.cross_groups
+    assert len(groups) == 3
+    assert groups[0] == [(0, 0), (0, 1), (0, 2)]
+    assert sorted(groups[1]) == sorted([(k, i) for k in (1, 2, 3) for i in range(3)] + [(0, 2)])
+    assert groups[2] == [(4, 0), (4, 1), (4, 2), (3, 2)]
+    # One vapor and one liquid pair per stage, each sigma bounded by its group size.
+    cross = tr.complementarity[2 * tr.n_points :]
+    assert len(cross) == 6
+    assert [tr.ub[col] for _, col in cross] == [3.0, 3.0, 10.0, 10.0, 4.0, 4.0]
+
+
+def test_cross_must_name_a_grouping():
+    with pytest.raises(ValueError, match="cross"):
+        df.transcribe(DRUM, 4, (1, 2, 1), cross="tray")
 
 
 @pytest.mark.parametrize("stages", [(2, 2), (0, 3), (1, 1)])

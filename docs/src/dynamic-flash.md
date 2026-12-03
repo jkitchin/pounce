@@ -288,15 +288,41 @@ the aligned mesh the point that closes a vapor-bearing element is biactive,
 and its rate is taken one-sided, from the element it closes; without that
 the balance missed by 11 J in that element.
 
-The objective does not improve, and at 48 elements it is worse than uniform:
-0.050843 against 0.050786. Each switch only has to land on *some* boundary,
-so which boundary is a local choice. Both refined meshes put the appearance
-switch on an interior boundary of a long first stage. At 48 elements that
-left 8 elements of 0.157 h covering the start of the stripping ramp, where
-the uniform mesh has about 22 of 0.042 h, and the coarser control there costs more
-than the accuracy gains. Fixing which boundary carries each switch, or
-equilibrating the steps as FESD does, would remove that freedom. Neither is
-done here.
+The objective does not reliably improve. At 48 elements the element pairs
+lose 0.050842 mol under the oracle, against 0.050780 for uniform. Each switch
+only has to land on *some* element boundary, so which boundary is a local
+choice, and the 48-element solve put
+the appearance switch inside a long first stage: 8 elements of 0.157 h over
+the start of the stripping ramp, where the uniform mesh has about 22 of
+0.042 h.
+
+`transcribe(..., stages, cross="stage")` removes that freedom. The two pairs
+then sum over each *stage* (its points and the point before it), so a stage is
+one regime throughout and a switch can only sit on a stage boundary. With
+stages sized from the switch times, every element stays near nominal length:
+`(8, 39, 1)` at 48 elements gives lengths of 0.039 to 0.043 h. The switches
+land at the same times, and only the two switch points are biactive.
+
+| elements | uniform | element pairs | stage pairs |
+| ---: | ---: | ---: | ---: |
+| 24 | 0.050895 | 0.050848 | 0.050884 |
+| 48 | 0.050780 | 0.050842 | 0.050798 |
+
+Each entry is butane lost in mol, from the oracle simulation under that
+mesh's control; the uniform values are the ones in the convergence section.
+The stage-pair solutions match the oracle's final holdups to 4.2e-7 mol (24
+elements) and 1.2e-8 mol (48).
+
+So stage pairs fix the lopsided mesh, but neither aligned mesh beats uniform
+consistently: both do at 24 elements, and neither does at 48. None should be
+expected to. The spread is at most 1e-4 mol
+(0.2%), and it is not discretization error: every aligned mesh matches the
+oracle to 4e-7 mol, and the uniform mesh's own objective error is 2e-6 to
+2e-5 mol. What differs is where a piecewise-constant control may change, and
+which local optimum the solve reaches. Element pairs at 24 elements found a
+better one than stage pairs did. The objective is set by the control
+parametrization; alignment buys the accuracy of the states, the switch times
+and the energy balance.
 
 ## A DiscOpt cross-check on a reduced model
 

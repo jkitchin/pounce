@@ -46,9 +46,15 @@ changes.
   Against the oracle simulation the final holdups agree 9 to 500 times more
   closely than on a uniform mesh of the same size (1.7e-7 mol on 24
   elements) and the energy balance closes in every element, to 0.005 J of
-  9400 J or better. The objective does not improve: which boundary carries
-  a switch is a local choice, and at 48 elements the one found costs
-  control resolution.
+  9400 J or better. The objective does not reliably improve: which
+  boundary carries a switch is a local choice, and at 48 elements the one
+  found costs control resolution. `cross="stage"` sums the pairs over each
+  stage instead, so switches sit only on stage boundaries and elements stay
+  near nominal length (0.039 to 0.043 h at 48 elements, where element pairs
+  left 0.157 h). That recovers most of the 48-element loss (0.050798 mol
+  against 0.050842; uniform 0.050780). The remaining spread between meshes,
+  under 0.2%, comes from the control parametrization and local optima, not
+  discretization error.
 - **A DiscOpt GDP/SOS1 cross-check of the Gate 2 drum
   (`pounce.examples.dynamic_flash_discopt`).** `Drum(k_values=...)` replaces
   Peng-Robinson with composition-free K-values `ln K = A - B/T`
