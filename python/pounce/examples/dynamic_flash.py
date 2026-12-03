@@ -132,10 +132,29 @@ class Drum:
     x_spec: float = 0.25  # final liquid ethane fraction, at most
     delta: float = 0.02  # terminal stability margin on 1 - Sy
     u_weight: float = 1.0e-7  # regularizes u; about 0.4% of the optimum
+    #: ``((A_0, B_0), (A_1, B_1))`` replaces Peng-Robinson with composition-free
+    #: K-values ``ln K_i = A_i - B_i / T``; ``None`` keeps Peng-Robinson. The
+    #: reduced model exists for the DiscOpt cross-check (`REDUCED_K`).
+    k_values: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None
+
+    def ln_k(self, t):
+        """``ln K_i(T)`` of the reduced model; only defined when ``k_values`` is set."""
+        a = jnp.array([c[0] for c in self.k_values])
+        b = jnp.array([c[1] for c in self.k_values])
+        return a - b / t
 
     def rhs(self, n, beta, y):
         """dN/dt: the vent takes ``k_vent * N * beta`` mol/h of vapor ``y``."""
         return -self.k_vent * (n[0] + n[1]) * beta * y
+
+
+#: ``ln K_i = A_i - B_i / T`` for the reduced model, least squares on the
+#: Peng-Robinson ``y_i / x_i`` at the 36 points of the 12-element optimum
+#: (250-300 K, 10 bar). The fit is within 0.7% (ethane) and 1.0% (n-butane) in
+#: K over those points. It is a different model, not an approximation whose
+#: answers should match Peng-Robinson's; it exists so that both POUNCE and
+#: DiscOpt can solve the same problem (see `pounce.examples.dynamic_flash_discopt`).
+REDUCED_K = ((5.7022, 1363.53), (7.1200, 2477.14))
 
 
 def collocation_matrix(c: np.ndarray = RADAU3) -> np.ndarray:
@@ -164,12 +183,15 @@ def _point_residual(w, h, drum: Drum):
     sy = jnp.sum(y)
     z = n / jnp.sum(n)
     f = drum.rhs(n, beta, y)
-    ln_phi_l = log_fugacity_coefficients(
-        x / sx, t, drum.pressure_pa, drum.mixture, largest=False
-    )
-    ln_phi_v = log_fugacity_coefficients(
-        y / sy, t, drum.pressure_pa, drum.mixture, largest=True
-    )
+    if drum.k_values is not None:
+        ln_phi_l, ln_phi_v = drum.ln_k(t), jnp.zeros(2)
+    else:
+        ln_phi_l = log_fugacity_coefficients(
+            x / sx, t, drum.pressure_pa, drum.mixture, largest=False
+        )
+        ln_phi_v = log_fugacity_coefficients(
+            y / sy, t, drum.pressure_pa, drum.mixture, largest=True
+        )
     # Gate 1's rows, with the normalization inside phi only.
     balance = (1.0 - beta) * x + beta * y - z
     isofug = jnp.log(x) + ln_phi_l - jnp.log(y) - ln_phi_v
@@ -540,10 +562,39 @@ def transcribe(
 def oracle_state(drum: Drum, n, t_k) -> Dict[str, object]:
     """Gate 1's oracle flash of the drum contents: regime, ``beta``, vapor ``y``."""
     n = np.asarray(n, dtype=float)
+    if drum.k_values is not None:
+        return k_value_flash(drum, n / n.sum(), t_k)
     res = flash(float(t_k), drum.pressure_pa, drum.mixture, z=n / n.sum())
     y = np.asarray(res.y, dtype=float)
     beta = float(res.beta) if res.regime in ("two_phase", "vapor") else 0.0
     return {"regime": res.regime, "beta": beta, "y": y / y.sum(), "result": res}
+
+
+def k_value_flash(drum: Drum, z, t_k) -> Dict[str, object]:
+    """The reduced model's flash: Rachford-Rice with ``K_i(T)``, in `oracle_state`'s form.
+
+    ``result.x`` and ``result.y`` follow the MPCC's convention: in a
+    single-phase regime the absent phase is the trial phase, ``K z`` or
+    ``z / K``, not normalized.
+    """
+    from types import SimpleNamespace
+
+    from scipy.optimize import brentq
+
+    z = np.asarray(z, dtype=float)
+    k = np.exp(np.asarray(drum.ln_k(float(t_k))))
+    if k @ z <= 1.0:
+        regime, beta, x, y = "liquid", 0.0, z, k * z
+    elif (z / k).sum() <= 1.0:
+        regime, beta, x, y = "vapor", 1.0, z / k, z
+    else:
+        rr = lambda b: np.sum(z * (k - 1.0) / (1.0 + b * (k - 1.0)))  # noqa: E731
+        beta = brentq(rr, 0.0, 1.0, xtol=1e-15, rtol=1e-15)
+        regime = "two_phase"
+        x = z / (1.0 + beta * (k - 1.0))
+        y = k * x
+    res = SimpleNamespace(regime=regime, beta=beta, x=x, y=y)
+    return {"regime": regime, "beta": beta, "y": y / y.sum(), "result": res}
 
 
 def _edges(drum: Drum, n_elements: int, lengths=None) -> np.ndarray:
