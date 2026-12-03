@@ -871,7 +871,9 @@ def transcribe(
     else:
         lb[:ne] = ub[:ne] = np.broadcast_to(np.asarray(q_fixed, dtype=float), (ne,))
     if lengths is None:
-        lb[ne : 2 * ne], ub[ne : 2 * ne] = 1e-3 * t_final_min, t_final_min
+        # Trays boil seconds apart (4.5 s under Q_REF), so a mesh stage between
+        # onsets can be under 1e-3 of an hour-long horizon.
+        lb[ne : 2 * ne], ub[ne : 2 * ne] = 1e-5 * t_final_min, t_final_min
     else:
         lb[ne : 2 * ne] = ub[ne : 2 * ne] = np.asarray(lengths, dtype=float)
     lo_t, hi_t = col.t_bounds_k
