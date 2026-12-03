@@ -109,10 +109,13 @@ ANTOINE_C = np.array([-33.50, -64.848])
 #: Wilson: molar volumes [cm3/mol] and interaction energies [cal/mol].
 WILSON_V = np.array([40.73, 18.07])
 WILSON_A12, WILSON_A21 = 107.38, 469.55
-#: Heat capacities [kJ/mol/K], normal boiling points [K], latent heats there [kJ/mol].
+#: Heat capacities [kJ/mol/K], and latent heats [kJ/mol] at the normal boiling points.
 CP_L = np.array([81.1e-3, 75.3e-3])
 CP_V = np.array([44.1e-3, 33.6e-3])
-T_BOIL = np.array([337.85, 373.15])
+#: The normal boiling points are Antoine's own roots at 1 atm, so the
+#: enthalpies' reference and the vapor pressures agree (the tabulated values
+#: are 337.85 K and 373.15 K).
+T_BOIL = ANTOINE_B / (ANTOINE_A - np.log10(P_ATM / 1e5)) - ANTOINE_C
 DH_VAP = np.array([35.21, 40.66])
 T_REF = 298.15
 #: The smallest mole fraction a phase may carry.
@@ -983,34 +986,3 @@ def boundary_switches(tr: Transcription, v, tol: float = 1e-7) -> Dict[str, List
         out[f"stage_{s}"] = [float(edges[k]) for k in range(1, tr.n_elements) if boil[k] != boil[k - 1]]
     return out
 
-
-def energy_check(tr: Transcription, v) -> Dict[str, object]:
-    """Close the whole unit's energy balance element by element.
-
-    ``sum_s U_s`` changes by the duty in less the condenser duty out. Both are
-    integrated with the Radau weights from the collocation points, so the
-    residual measures the quadrature of the pointwise condenser duty against
-    the change in the collocated energies.
-    """
-    vand = np.vander(RADAU3, 3, increasing=True)
-    b = np.linalg.solve(vand.T, 1.0 / np.arange(1, 4))
-    pts = tr.points(v)
-    col = tr.col
-    q = np.repeat(tr.duties(v), 3)
-    qc = np.array([condenser_duty(col, _unpack(col, w)[-1]) for w in pts])
-    slices = _stage_slices(col)[0]
-    u_tot = np.array([sum(w[sl[0] + I_U] for sl in slices) for w in pts])
-    u_ends = np.concatenate([[float(np.sum(col.initial_energies()))], u_tot[2::3]])
-    h = tr.lengths(v)
-    heat_in = h * (q.reshape(-1, 3) @ b)
-    heat_out = h * (qc.reshape(-1, 3) @ b)
-    residual = np.diff(u_ends) - (heat_in - heat_out)
-    return {
-        "heat_in": heat_in,
-        "condenser": heat_out,
-        "dU": np.diff(u_ends),
-        "residual": residual,
-        "total_heat_in": float(heat_in.sum()),
-        "total_condenser": float(heat_out.sum()),
-        "total_dU": float(u_ends[-1] - u_ends[0]),
-    }

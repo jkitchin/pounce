@@ -1,0 +1,222 @@
+"""The gh#776 Gate 3 tray unit: cold startup of a methanol-water reboiler and tray.
+
+The unmarked tests check the pieces without solving the MPCC: the
+thermodynamics, the oracle flash and its inverse, the transcription's
+derivatives and pairs, and the oracle's startup sequence with its
+conservation.
+
+The ``slow`` tests solve the 20-element switch-aligned transcription with the
+duty fixed (a simulation) and check it against the oracle, which integrates
+the same unit with explicit phase logic and no complementarity anywhere.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+pytest.importorskip("scipy")
+
+import jax.numpy as jnp  # noqa: E402
+
+from pounce.examples import startup_column as sc  # noqa: E402
+
+COL = sc.Column()
+#: The oracle's switch times under 30 kJ/min [min]: reboiler boils, liquid
+#: crosses the weir, tray boils (bisected to 0.002 min).
+ONSETS = (5.153, 5.559, 5.847)
+
+
+# -- thermodynamics and the oracle flash --------------------------------------
+
+
+def test_antoine_boils_each_pure_component_at_its_normal_boiling_point():
+    # Component-wise: methanol's Psat at its T_BOIL, water's at its own.
+    assert np.abs(np.asarray(sc.log_psat(sc.T_BOIL))).max() < 1e-12
+    assert sc.T_BOIL == pytest.approx([337.85, 373.15], abs=0.5)
+
+
+def test_numpy_and_jax_equilibrium_ratios_agree():
+    for x1, t in ((0.1, 360.0), (0.5, 345.0), (0.9, 339.0)):
+        x = np.array([x1, 1.0 - x1])
+        ref = np.asarray(sc.log_gamma(jnp.asarray(x), t) + sc.log_psat(t))
+        assert np.allclose(sc._ln_k_np(x, t), ref, rtol=0, atol=1e-13)
+
+
+def test_the_tie_line_reproduces_the_one_atmosphere_vle():
+    # Wilson + Antoine against the methanol-water data at 1 atm usually
+    # tabulated in textbooks: (x, y, T in C).
+    for x1, y1, t_c in ((0.1, 0.418, 87.7), (0.4, 0.729, 75.3), (0.8, 0.915, 67.5)):
+        from scipy.optimize import brentq
+
+        t = brentq(lambda t: (sc._bubble_x(t) or 0.0) - x1, sc.T_BOIL[0] + 1e-6, sc.T_BOIL[1] - 1e-6)
+        st = sc.tp_flash([x1 + 1e-3, 1.0 - x1 - 1e-3], t)
+        assert st["y"][0] == pytest.approx(y1, abs=0.01)
+        assert t - 273.15 == pytest.approx(t_c, abs=0.7)
+
+
+@pytest.mark.parametrize("t, regime", [(300.0, "liquid"), (350.0, "two_phase"), (380.0, "vapor")])
+def test_the_oracle_flash_satisfies_the_mpcc_rows(t, regime):
+    z = np.array([0.4, 0.6])
+    st = sc.tp_flash(z, t)
+    assert st["regime"] == regime
+    x, y, beta = st["x"], st["y"], st["beta"]
+    assert np.allclose((1 - beta) * x + beta * y, z, atol=1e-12)
+    assert np.allclose(np.log(x) + sc._ln_k_np(x, t) - np.log(y), 0.0, atol=1e-10)
+    assert y.sum() <= 1 + 1e-12 and x.sum() <= 1 + 1e-12
+    assert beta * (1 - y.sum()) == pytest.approx(0, abs=1e-12)
+    assert (1 - beta) * (1 - x.sum()) == pytest.approx(0, abs=1e-12)
+
+
+@pytest.mark.parametrize("t", [300.0, 349.0, 360.0])
+def test_oracle_stage_inverts_the_energy(t):
+    n = np.array([4.0, 6.0])
+    st = sc.tp_flash(n / n.sum(), t)
+    u = float(sc.stage_energy(n, t, st["beta"], st["x"], st["y"], COL.c_reboiler))
+    back = sc.oracle_stage(COL, 0, n, u)
+    assert back["T"] == pytest.approx(t, abs=1e-8)
+    assert back["regime"] == st["regime"]
+
+
+# -- the transcription, unsolved ----------------------------------------------
+
+
+def _trial_point(tr):
+    """A point off any solution, inside the bounds."""
+    rng = np.random.default_rng(1)
+    v = 0.5 * (tr.lb + np.minimum(tr.ub, tr.lb + 1.0))
+    v[: tr.n_elements] = 20.0
+    v[tr.n_elements : 2 * tr.n_elements] = tr.t_final_min / tr.n_elements
+    stage = [4.0, 6.0, 50.0, 345.0, 0.05, 0.95, 0.38, 0.61, 0.70, 0.29]
+    tray = [0.20, 0.15, 5.0, 340.0, 0.02, 0.98, 0.70, 0.29, 0.86, 0.13, 0.3]
+    pts = np.tile(stage + tray, (tr.n_points, 1))
+    pts *= 1.0 + 0.02 * rng.standard_normal(pts.shape)
+    v[tr.point_offset : tr.point_offset + pts.size] = pts.reshape(-1)
+    sc.fill_sigma(tr, v)
+    return v
+
+
+def _central(f, v, j):
+    step = 1e-6 * max(1.0, abs(v[j]))
+    e = np.zeros_like(v)
+    e[j] = step
+    return (f(v + e) - f(v - e)) / (2 * step)
+
+
+@pytest.mark.parametrize("stages", [None, (1, 1, 1)])
+def test_jacobian_matches_finite_differences(stages):
+    tr = sc.transcribe(COL, 3, 3.0, stages=stages)
+    v = _trial_point(tr)
+    rows, cols = tr.jacobianstructure()
+    jac = np.zeros((tr.m, tr.n))
+    np.add.at(jac, (rows, cols), tr.jacobian(v))
+    fd = np.stack([_central(tr.constraints, v, j) for j in range(tr.n)], axis=1)
+    assert np.allclose(jac, fd, rtol=1e-6, atol=1e-6)
+
+
+def test_hessian_matches_finite_differences_of_the_lagrangian_gradient():
+    tr = sc.transcribe(COL, 2, 2.0, q_weight=1e-3)
+    v = _trial_point(tr)
+    lam = np.random.default_rng(2).standard_normal(tr.m)
+    rows, cols = tr.jacobianstructure()
+
+    def grad_lag(x):
+        jac = np.zeros((tr.m, tr.n))
+        np.add.at(jac, (rows, cols), tr.jacobian(x))
+        return 0.7 * tr.gradient(x) + jac.T @ lam
+
+    hr, hc = tr.hessianstructure()
+    hess = np.zeros((tr.n, tr.n))
+    np.add.at(hess, (hr, hc), tr.hessian(v, lam, 0.7))
+    hess = hess + np.tril(hess, -1).T
+    fd = np.stack([_central(grad_lag, v, j) for j in range(tr.n)], axis=1)
+    assert np.allclose(hess, 0.5 * (fd + fd.T), rtol=1e-5, atol=1e-5)
+
+
+def test_pairs_are_declared_per_point_and_per_element():
+    tr = sc.transcribe(COL, 4, 4.0, stages=(1, 2, 1))
+    # Per point: two phase pairs per stage and the tray's weir pair.
+    per_point = 2 * COL.n_stages + COL.n_trays
+    assert len(tr.complementarity) == tr.n_points * per_point + tr.n_elements * COL.n_stages
+    rows = [r for r, _ in tr.complementarity]
+    assert len(set(rows)) == len(rows)
+    assert all(np.isinf(tr.cu[r]) for r in rows)
+
+
+@pytest.mark.parametrize("stages", [(2, 2), (0, 3)])
+def test_stages_must_partition_the_elements(stages):
+    with pytest.raises(ValueError, match="must be positive and sum to 3"):
+        sc.transcribe(COL, 3, 3.0, stages=stages)
+
+
+# -- the oracle startup --------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def oracle_run():
+    grid = list(np.arange(5.10, 5.90, 0.002)) + [10.0]
+    return sc.simulate(COL, [30.0], 10.0, t_eval=grid, rtol=1e-9)
+
+
+def test_the_oracle_starts_up_in_order_and_conserves_moles(oracle_run):
+    ts, xs = oracle_run
+    regimes = []
+    for x in xs:
+        st = sc.oracle_states(COL, x)
+        regimes.append((st[0]["regime"], st[1]["w"] > 0, st[1]["regime"]))
+    onsets = []
+    for i in range(3):
+        j = next(j for j in range(1, len(ts)) if regimes[j][i] != regimes[j - 1][i])
+        onsets.append(0.5 * (ts[j] + ts[j - 1]))
+    # Reboiler boils, then the tray overflows its weir, then the tray boils.
+    assert onsets == pytest.approx(ONSETS, abs=2e-3)
+    totals = xs[:, [0, 1, 3, 4]].sum(axis=1)
+    assert np.allclose(totals, COL.charge_mol + COL.dry_mol, rtol=0, atol=1e-9)
+
+
+# -- the MPCC simulation ---------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def solved():
+    durations = [ONSETS[0], ONSETS[2] - ONSETS[0], 10.0 - ONSETS[2]]
+    return sc.solve_startup(COL, (5, 4, 11), durations, 10.0, 30.0)
+
+
+@pytest.mark.slow
+def test_the_mpcc_simulation_is_feasible_and_complementary(solved):
+    tr, v, info = solved
+    assert info["status"] == 0
+    c = tr.constraints(v)
+    viol = np.maximum(tr.cl - c, 0) + np.maximum(c - tr.cu, 0)
+    assert viol.max() < 1e-9
+    assert max(abs(v[j] * c[r]) for r, j in tr.complementarity) < 1e-8
+    # Moles are conserved through every regime.
+    pts = tr.points(v)
+    assert np.allclose(pts[:, [0, 1, 10, 11]].sum(axis=1), COL.charge_mol + COL.dry_mol, atol=1e-9)
+
+
+@pytest.mark.slow
+def test_the_boiling_onsets_land_inside_the_oracle_brackets(solved):
+    tr, v, _ = solved
+    sw = sc.boundary_switches(tr, v)
+    assert sw["stage_0"] == [pytest.approx(ONSETS[0], abs=2e-3)]
+    assert sw["stage_1"] == [pytest.approx(ONSETS[2], abs=2e-3)]
+    # The weir is pointwise: it opens between the onsets.
+    w = tr.stage_series(v, 1, sc.I_W)
+    first = tr.times(v)[np.argmax(w > 1e-7)]
+    assert ONSETS[0] < first < ONSETS[2]
+
+
+@pytest.mark.slow
+def test_the_mpcc_trajectory_matches_the_oracle(solved):
+    tr, v, _ = solved
+    ends = tr.edges(v)[1:]
+    ts, xs = sc.simulate(COL, [30.0] * tr.n_elements, 10.0, t_eval=list(ends), lengths=tr.lengths(v))
+    pts = tr.points(v)[2::3]
+    for s, (off, _, _, _) in enumerate(sc._stage_slices(COL)[0]):
+        assert np.abs(pts[:, off : off + 2] - xs[1:, 3 * s : 3 * s + 2]).max() < 1e-3
+        assert np.abs(pts[:, off + sc.I_U] - xs[1:, 3 * s + 2]).max() < 0.05
+    # At total reflux the transient dies out: the final states agree closely.
+    assert np.abs(pts[-1, [0, 1, 10, 11]] - xs[-1, [0, 1, 3, 4]]).max() < 1e-8
