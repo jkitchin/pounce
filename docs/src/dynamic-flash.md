@@ -11,6 +11,9 @@ The reusable implementation is `pounce.examples.dynamic_flash`.
 `python/tests/test_dynamic_flash.py` checks the transcription without solving
 it, and its `slow` tests solve the 12-element drum and check it against an
 independent simulation and an energy balance.
+`pounce.examples.dynamic_flash_discopt` and
+`python/tests/test_dynamic_flash_discopt.py` cross-check a reduced version
+against DiscOpt's global solves.
 
 ## The process
 
@@ -295,10 +298,79 @@ than the accuracy gains. Fixing which boundary carries each switch, or
 equilibrating the steps as FESD does, would remove that freedom. Neither is
 done here.
 
+## A DiscOpt cross-check on a reduced model
+
+The certificate above is S-stationarity, a local statement, and the drum has
+more than one S-stationary point. [DiscOpt](https://github.com/jkitchin/discopt)
+can say more: it encodes each pair exactly, as a disjunction (`method="gdp"`)
+or a special ordered set (`method="sos1"`), and certifies a global optimum by
+spatial branch and bound. Global branch and bound through the Peng-Robinson
+roots at every collocation point is out of reach, so the cross-check uses a
+reduced model that both solvers see:
+
+* **Thermodynamics.** `Drum(k_values=REDUCED_K)` replaces Peng-Robinson with
+  composition-free K-values, `ln K_i = A_i - B_i / T`, fitted to the
+  Peng-Robinson `y_i / x_i` along the 12-element optimum (within 0.7% and
+  1.0% in K). It is a different model, not an approximation whose answers
+  should match Peng-Robinson's. Its behavior is the same: vapor appears, the
+  vent strips ethane, and the drum is cooled back below its bubble point.
+  On 12 elements it loses 0.05110 mol of butane, against 0.05106.
+* **Mesh.** Two or three uniform Radau elements.
+
+`pounce.examples.dynamic_flash_discopt` builds the same transcription in
+DiscOpt, row for row. It rewrites two families without changing the feasible
+set: the phase balance multiplied through by `sum(N)`, and `y_i = K_i x_i` for
+the log form. At POUNCE's solution DiscOpt's equality rows have a largest
+residual of 5.0e-9, the same as POUNCE's own.
+
+| case | DiscOpt | objective | bound | nodes | wall |
+|---|---|---|---|---|---|
+| 2 elements, control free, cold | GDP, certified | 0.0548024674 | 0.0548024146 | 239 | 1194 s |
+| 2 elements, control free, cold | SOS1, time limit | 0.0548024692 | 0.0544712 | 36337 | 3600 s |
+| 3 elements, control fixed, min | SOS1, certified | 0.0552740579 | 0.0552740214 | 447 | 177 s |
+| 3 elements, control fixed, min | GDP, certified | 0.0552740586 | 0.0552740205 | 451 | 2097 s |
+| 3 elements, control fixed, max | SOS1, not certified | 0.0552740586 | 0.0552742249 | 2093 | 878 s |
+| 3 elements, control fixed, max | GDP, not certified | 0.0552740586 | 0.0552741652 | 2009 | 1218 s |
+| 3 elements, control free, cold | SOS1, time limit | 0.0552740574 | 0.0076595 | 8089 | 3600 s |
+
+Wall times are from six runs sharing four cores, so they are comparable
+between rows only roughly. The gap tolerances were 1e-6 relative and 1e-8
+absolute. The POUNCE values are 0.0548024674 (2 elements) and 0.0552740586
+(3 elements).
+
+* **On two elements POUNCE's local point is the global optimum.** GDP
+  certifies it with no warm start and the same control, `u = [46.53, 0.43]`
+  K/h, and the same regime at every point (`LVVVLL`: liquid only, vapor at
+  three points, liquid only).
+* **On three elements, under POUNCE's control, the trajectory is pinned.**
+  Both encodings certify the minimum over every trajectory the transcription
+  admits, regimes free, at POUNCE's value and regimes (`LVVVVVVLL`). Both
+  maximizations close their trees but stop short of the 1e-6 gap: DiscOpt's
+  incumbent repair withdraws the certificate at a 3e-6 relative gap. Their
+  upper bounds are still bounds, so no trajectory under that control loses
+  more than 1.4e-7 mol beyond POUNCE's. This rules out a second regime
+  sequence with a materially different objective. It is not a proof of
+  uniqueness.
+* **The failure boundary is three free controls.** With the control free on
+  three elements, SOS1's incumbent after an hour is POUNCE's point, and its
+  bound is 0.0077. GDP did better than SOS1 with the control free (2
+  elements) and worse with it fixed (3 elements), where it spent most of its
+  time in the root LOA step.
+
+A warm start from POUNCE's point does not help at this size: DiscOpt's repair
+of the selector binaries runs out of budget above about 16 pairs and drops it
+([jkitchin/discopt#2417](https://github.com/jkitchin/discopt/issues/2417)).
+Every run in the table is cold.
+
+`python/tests/test_dynamic_flash_discopt.py` checks the reduced model's
+derivatives and flash, and that the DiscOpt model matches the transcription.
+Its `slow` tests repeat the two certifications and the bound on the maximum;
+they need DiscOpt and skip without it.
+
 ## What is not shown
 
 * **A tray model.** This is one stage. A two-tray column adds vapor and
   liquid flows between stages and a second pair per tray.
-* **A global certificate.** The certificate is S-stationarity, a local
-  statement. A reduced DiscOpt GDP/SOS1 cross-check on a small mesh, with
-  nodes, bounds and gaps, is the planned check on it.
+* **A global certificate for the Peng-Robinson drum.** The cross-check
+  certifies the reduced model on two and three elements. The Peng-Robinson
+  drum on 12 or more elements remains a local result.

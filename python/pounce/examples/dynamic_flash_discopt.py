@@ -16,7 +16,7 @@ Two reductions make that tractable, and both apply to both solvers:
   Peng-Robinson along the drum's own trajectory). POUNCE solves the reduced
   model through ``Drum(k_values=REDUCED_K)``, so the two solvers see the same
   problem; this is not a comparison against the Peng-Robinson optimum.
-* **Mesh.** Three or four uniform Radau IIA elements.
+* **Mesh.** Two or three uniform Radau IIA elements.
 
 The rows match `pounce.examples.dynamic_flash.transcribe` one for one, with
 two rewrites that leave the feasible set unchanged and give branch and bound

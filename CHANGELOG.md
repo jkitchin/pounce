@@ -49,6 +49,18 @@ changes.
   9400 J or better. The objective does not improve: which boundary carries
   a switch is a local choice, and at 48 elements the one found costs
   control resolution.
+- **A DiscOpt GDP/SOS1 cross-check of the Gate 2 drum
+  (`pounce.examples.dynamic_flash_discopt`).** `Drum(k_values=...)` replaces
+  Peng-Robinson with composition-free K-values `ln K = A - B/T`
+  (`REDUCED_K`, fitted to Peng-Robinson along the drum's optimum). Both
+  solvers then see the same transcription, and DiscOpt builds it row for
+  row with declared pairs. On two uniform elements DiscOpt's GDP encoding
+  certifies, cold, that POUNCE's local point is the global optimum: same
+  control, same regime at every point. On three elements with POUNCE's
+  control fixed, both GDP and SOS1 certify the minimum over every
+  trajectory at POUNCE's value and regimes, and bound the maximum within
+  1.4e-7 mol of it. With three free controls neither encoding certifies in
+  an hour, so that is the failure boundary.
 
 ### Fixed
 - **`phase_envelope.cubic_real_root` no longer returns a NaN derivative
