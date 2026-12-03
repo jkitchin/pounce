@@ -167,6 +167,13 @@ threshold, and its onset falls inside an element.
 With the duty fixed the objective is zero, so any feasible point is
 stationary with zero multipliers. The class POUNCE reports, S on 20 elements
 and `not_searched` above that, is therefore not evidence of anything here.
+
+The same goes for the exit status. On 20 elements the primal settles to
+1e-13 while the multipliers at the two biactive onsets run away, and POUNCE's
+gh#884 check downgrades the exit to "Solved To Acceptable Level". It reports
+the divergence correctly: MPCC multipliers need not exist at a biactive
+point. Two runs of that solve took 70 and 147 iterations to reach the same
+trajectory, so the iteration counts in the table are indicative.
 It reads `not_searched` above 20 elements because the multiplier set is not
 unique (the phase-balance rows repeat the active summation rows) and is too
 large to search. For a simulation the evidence is feasibility plus

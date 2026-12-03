@@ -187,7 +187,11 @@ def solved():
 @pytest.mark.slow
 def test_the_mpcc_simulation_is_feasible_and_complementary(solved):
     tr, v, info = solved
-    assert info["status"] == 0
+    # 0 or 1: with the duty fixed the objective is zero, and at the biactive
+    # onsets the multipliers need not exist, so POUNCE's gh#884 check may
+    # downgrade a converged primal to "acceptable". The evidence for a
+    # simulation is feasibility and complementarity, asserted below.
+    assert info["status"] in (0, 1)
     c = tr.constraints(v)
     viol = np.maximum(tr.cl - c, 0) + np.maximum(c - tr.cu, 0)
     assert viol.max() < 1e-9
