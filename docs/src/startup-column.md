@@ -1,27 +1,61 @@
-# Cold Startup of a Tray Unit as a Dynamic MPCC
+# Cold Startup of a Tray Column as a Dynamic MPCC
 
 Gate 3 of [gh#776](https://github.com/jkitchin/pounce/issues/776) is a
 methanol-water batch column started from cold. Its trays go from dry to wet
 and from subcooled to boiling, and the transcription must not change size
-while they do. This page is the first step: the smallest unit with every one
-of those mechanisms, a reboiler and one tray under a total condenser, at
-total reflux. Here it is simulated, not yet optimized. The duty is fixed and
-the transcription's solution is the trajectory, with every regime chosen by
-its complementarity pairs. The model is in
-`pounce.examples.startup_column` and accepts any number of trays; the tests
-are in `python/tests/test_startup_column.py`.
+while they do. This page builds that column in two steps, one tray and then
+five, under a total condenser at total reflux, and checks each against an
+independent simulation. It then poses the startup objective: the least
+reboiler heat that puts the top tray on specification by a deadline. The
+model is in `pounce.examples.startup_column`; the tests are in
+`python/tests/test_startup_column.py`.
 
 The formulation follows Raghunathan, Diaz and Biegler,
 ["An MPEC formulation for dynamic optimization of distillation operations"](https://doi.org/10.1016/j.compchemeng.2004.03.015)
 (2004): phase pairs on every stage, a weir pair on every tray, and trays that
-start dry.
+start dry. The physical parameters follow Elgue, Prat, Cabassud, Le Lann and
+Cezerac, "Dynamic models for start-up operations of batch distillation
+columns with experimental validation" (Comput. Chem. Eng. 28:2735, 2004;
+[HAL hal-03602711](https://hal.science/hal-03602711)), a methanol-water pilot column started cold at total reflux.
 
-## The unit
+## The reference column
 
-A reboiler holds 10 mol of 40% methanol at 293.15 K. The tray above it is dry
-and at the same temperature. The reboiler is heated at 30 kJ/min (500 W).
-Every stage carries component holdups `N`, an internal energy `U` that counts
-its metal, and Gate 1's flash rows and pairs at its own temperature:
+| quantity | value | source |
+| --- | --- | --- |
+| charge | 1760 mol (39 l), 18 mol% methanol, 27 C | Elgue et al., run 1 |
+| column | 100 mm Oldershaw plates | Elgue et al. |
+| VLE | NRTL, `A12 = -243.55`, `A21 = 872.81` cal/mol, `alpha = 0.2994` | Elgue et al., Table 2 (DECHEMA) |
+| weir law | Francis: `M = (a / v) [h_w + 1.41 (L v / (sqrt(g) l_w))^(2/3)]` | Elgue et al., eq. 17 |
+| weir height, length | 10 mm, 50 mm | estimated |
+| glass heat capacity | 10 kJ/K (vessel), 0.2 kJ/K per plate | estimated |
+| reboiler duty `Q_REF` | 160 kJ/min (2.7 kW) | chosen to match their 50 min heat-up |
+| trays | 5 (theirs: 20) | reduced instance |
+
+Elgue et al. give the diameter and not the weir, and they fit their wall
+mass rather than tabulate it, so those are estimates. Their reboiler is a
+thermosiphon heated by oil, not a fixed duty. `Q_REF` is the constant duty
+that heats this charge to its 82.6 C bubble point in their measured time,
+about 50 min (8024 kJ).
+
+Against the 1 atm data usually tabulated for this system, the NRTL
+parameters reproduce the vapor composition to 0.009 and the bubble point to
+0.18 K. Taken in the wrong component order they give 0.032 and 1.9 K, which
+is how the order was settled. Wilson, used before the anchoring, gave 0.007
+and 0.6 K.
+
+The Francis law, solved for the outflow, is the weir law here:
+
+```text
+L = k_d (M - M_min)^1.5,   M_min = a h_w / v,   k_d = 60 sqrt(g) l_w sqrt(v) / (1.41 a)^1.5
+```
+
+Both constants depend on composition through the liquid molar volume `v`.
+At 18% methanol a tray holds 3.54 mol below its weir; at 95% it holds 1.98.
+
+## The model
+
+Every stage carries component holdups `N`, an internal energy `U` that
+counts its glass, and Gate 1's flash rows and pairs at its own temperature:
 
 ```text
 U = sum(N) [(1 - beta) h_L(x, T) + beta h_V(y, T)] + C (T - T_ref)
@@ -30,23 +64,22 @@ U = sum(N) [(1 - beta) h_L(x, T) + beta h_V(y, T)] + C (T - T_ref)
 ```
 
 Vapor leaves a stage through a valve, `V = k_v beta sum(N)`, so the vapor
-holdup has a residence time of `1 / k_v` (1 s). Liquid leaves the tray over
-its weir only above a minimum holdup, as in Raghunathan et al.'s eq. 24-25.
-Their pair of slacks `M+ _|_ M-` becomes one pair here:
+holdup has a residence time of `1 / k_v` (1 s). Liquid leaves a tray over
+its weir only above `M_min`. Raghunathan et al.'s two slacks `M+ _|_ M-`
+become one pair:
 
 ```text
 0 <= w  _|_  w^2 - (M_L - M_min) >= 0,        L = k_d w^3
 ```
 
-Above the weir `w = sqrt(M_L - M_min)`, so `L = k_d (M_L - M_min)^1.5`, their
-law; below it `w = 0`. The cube keeps `L` twice differentiable at the
-threshold, where the 1.5 power is not. Vapor rising from the tray is
-condensed and returned to it as liquid at 303 K.
+Above the weir `w = sqrt(M_L - M_min)`, so `L = k_d (M_L - M_min)^1.5`, the
+Francis law; below it `w = 0`. The cube keeps `L` twice differentiable at
+the threshold, where the 1.5 power is not. The top tray's vapor is condensed
+and returned to it as liquid at 30 C.
 
-Thermodynamics is modified Raoult's law at 1 atm, with NIST Antoine vapor
-pressures and Wilson activity coefficients. Enthalpies are ideal-solution,
-with constant heat capacities and the latent heat at Antoine's own normal
-boiling points.
+Enthalpies are ideal-solution, with constant heat capacities and the latent
+heat at Antoine's own normal boiling points. The heat of mixing, a few
+hundred J/mol for this pair, is neglected.
 
 ### Why the model keeps a vapor holdup
 
@@ -54,140 +87,174 @@ With no vapor holdup the vapor flow is the multiplier of the bubble-point
 condition, so the model is index 2 while a stage boils and index 1 while it
 is subcooled. Raghunathan et al. reduce the index by differentiating the
 summation equation, and say that route is "unnecessarily difficult" for a
-liquid-only stage approaching its bubble point. That is the cold tray's
+liquid-only stage approaching its bubble point. That is a cold tray's
 entire startup. Their full model is index 1 because it keeps a vapor holdup
 with a pressure-driven outflow. The valve law is the simplest such holdup,
 and the no-holdup model is its limit `k_v -> infinity`.
 
 ### The dry tray
 
-A composition needs a holdup (`z = N / sum(N)`), so the dry tray starts with
-a trace of the charge, 1e-3 mol, 0.3% of its weir holdup. Raghunathan et al.
-start theirs at zero holdup with the feed's composition. Changing the trace
-tenfold either way moves the weir onset by at most 0.012 min and the tray's
-boiling onset by at most 0.002 min, and leaves the final state unchanged.
+A composition needs a holdup (`z = N / sum(N)`), so a dry tray starts with a
+trace of the charge, 1e-3 mol, 0.03% of its weir holdup. Raghunathan et al.
+start theirs at zero holdup with the feed's composition. The condensate
+swamps the trace within seconds.
 
 ## What happens
 
-Nothing in the model schedules these events. The oracle (below) and the
-MPCC both produce them:
+Nothing in the model schedules these events. Under `Q_REF`, with five trays:
 
 | event | oracle [min] |
 | --- | ---: |
-| reboiler reaches its bubble point and boils | 5.153 |
-| condensate on the tray reaches the weir; liquid falls back | 5.559 |
-| tray reaches its bubble point; vapor reaches the condenser | 5.847 |
+| reboiler reaches its bubble point and boils | 50.151 |
+| trays 1 to 5 boil, bottom to top | 50.225, 50.299, 50.374, 50.449, 50.524 |
+| top tray reaches its weir; liquid falls back | 51.18 |
+| bottom tray reaches its weir | 53.67 |
 
-For 5 minutes the reboiler only heats, by sensible heat. Once it boils, its
-vapor condenses on the cold tray. That heats the tray's metal and fills it
-with a liquid of 72% methanol, nearly the vapor's composition. The tray
-overflows before it is hot enough to boil. Within a minute of the tray
-boiling, the unit is at steady total reflux: the tray holds 0.377 mol at
-342.2 K and the reboiler boils at 349.2 K.
+For 50 minutes the reboiler only heats. Once it boils, its vapor condenses
+on the cold glass of the tray above, which boils about 4.5 s later; the
+boiling front climbs the five trays in 18 s. Only then do the trays fill. Reflux
+fills the top tray first, and the weirs open from the top down over the next
+2.5 min. At steady total reflux the top tray holds 98.6% methanol at
+64.8 C and the bottom tray boils at 72.0 C.
+
+That matches Elgue et al.'s column qualitatively: the boiling front reaches
+the top before the plates fill, and their plates settle near 65 C at the top
+with the bottom plate near 72 C. Their front climbs more slowly, about
+0.3 min per plate against 0.075 here. A 20-plate column has more glass to
+heat, and its wall mass is the estimate here.
+
+With one tray the sequence is the same: the reboiler boils at 50.151, the
+tray at 50.225, and its weir opens at 50.811.
 
 ## Checking it without the MPCC
 
-`simulate` integrates the same unit with SciPy (BDF, element by element). At
-every step it takes each stage's temperature and phase split from an
+`simulate` integrates the same column with SciPy (BDF, element by element).
+At every step it takes each stage's temperature and phase split from an
 **oracle**: the energy is solved for `T`, and the flash at `T` is a tie-line
 calculation (a binary at fixed `T` and `P` has one tie line, whatever its
 feed). The regime then comes from `beta` falling inside `(0, 1)` or outside
-it. There is no complementarity anywhere in the oracle.
-
-The MPCC is solved by `solve_startup` in three steps:
-
-1. **Oracle guess.** The oracle trajectory is sampled at the collocation
-   points.
-2. **Feasible start.** `simulate_collocation` marches that guess to an exact
-   solution of the transcription, element by element. It uses Newton with an
-   active set: each pair holds whichever side it currently satisfies, and
-   flips if the other side turns the wrong sign. This step is itself a
-   simulation by the transcription's own equations, with regimes chosen by
-   sign alone.
-3. **POUNCE solve.** POUNCE solves the switch-aligned MPCC from that point,
-   with the stage durations free.
-
-That feasible start matters. From the oracle guess alone, POUNCE's initial
-push of the variables away from their bounds turns `beta = 0` into a vapor
-flow of several mol/min from a cold reboiler. The infeasibility starts at
-115, and the run ended at the iteration limit, infeasible.
+it. There is no complementarity anywhere in the oracle. `oracle_onsets`
+event-locates each stage's boiling onset on that integration.
 
 ### The switch-aligned mesh
 
 The mesh is the one of [the vented drum](dynamic-flash.md#the-switch-aligned-mesh).
-Three mesh stages, (5, 4, 11) elements, with free durations summing to
-10 min. Each element has one cross-complementarity pair per column stage,
+Mesh stages have free durations summing to the horizon, and each element
+carries one cross-complementarity pair per column stage,
 `sum beta _|_ sum (1 - Sy)`, so each boiling onset sits on an element
-boundary.
+boundary. The five-tray instance uses eight mesh stages, (3, 1, 1, 1, 1, 1,
+22, 8) elements over 75 min: the heat-up, one element between consecutive
+onsets, fine elements while the trays fill, and coarse ones to the end.
 
 On a uniform mesh the transcription fails at the first onset, and the reason
-is physical. The reboiler's onset is a near-step in the tray's inflow, from
-zero to 0.6 mol/min within seconds. A polynomial through a step inside an
-element dips, and the dip drives the dry tray's 1e-3 mol negative. The weir
-has no cross pair. Its outflow `k_d w^3` is smooth enough across its
-threshold, and its onset falls inside an element.
+is physical. The reboiler's onset is a near-step in the tray's inflow. A
+polynomial through a step inside an element dips, and the dip drives the
+dry tray's 1e-3 mol negative. The weir has no cross pair. Its outflow
+`k_d w^3` is smooth enough across its threshold, and its onset falls inside
+an element.
+
+### An exact solution by marching
+
+`simulate_collocation` solves the transcription element by element with
+Newton and an active set. Each pair holds whichever side it currently
+satisfies, and flips if the other side turns the wrong sign: a simulation by
+the transcription's own equations, with regimes chosen by sign alone.
+
+Given which stage boils at the end of each mesh stage, it also **locates the
+events**. It holds that stage subcooled at every point of the mesh stage and
+root-finds the mesh stage's duration so that the stage's incipient vapor
+sums to one exactly at its end. The bubble point then falls on the boundary,
+and every pair holds, cross pairs included. The result is an exact solution
+of the aligned MPCC, not a relaxation of one.
+
+Three numerical points were needed for five trays:
+
+* The Newton step is solved in scaled rows and variables. Unscaled, a
+  1760 mol reboiler beside a 1e-3 mol dry tray leaves the tray's composition
+  in directions a least-squares solve truncates.
+* A tray that heats through 45 K inside one element, condensing the vapor of
+  the tray below, is out of Newton's reach from its starting state. The
+  element is retried from the oracle's guess at its points.
+* The trays boil 4.5 s apart, so the lower bound on an element's length is
+  1e-5 of the horizon, not 1e-3.
 
 ### Results
 
-| elements | exit status | POUNCE iterations | reboiler onset [min] | tray onset [min] | max gap to oracle, N [mol] | U [kJ] |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 20 | 1 | 70 | 5.153259 | 5.846709 | 5.0e-4 | 0.032 |
-| 40 | 0 | 11 | 5.153259 | 5.846712 | 1.9e-4 | 0.028 |
-| 80 | 0 | 379 | 5.153259 | 5.846712 | 5.9e-4 | 0.033 |
+| trays | elements | violation | complementarity | onset gap to oracle [min] | max gap, N [mol] | U [kJ] | mole drift |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 19 | 2.4e-11 | 2.1e-13 | 2.3e-4 | 0.012 | 0.15 | 2.2e-11 |
+| 5 | 38 | 2.3e-10 | 1.7e-12 | 2.5e-4 | 0.013 | 0.13 | 4.5e-11 |
 
-* **The MPCC is the simulation.** Every solve ends feasible with
-  every pair complementary, and both onsets land inside the oracle's
-  0.002 min brackets. The regimes are the oracle's at every point. Each run
-  has exactly two biactive points, the onsets.
-* **Conservation.** Total moles stay at their initial value to 3e-10 through
+* **The MPCC is the simulation.** Every stage boils at one element boundary,
+  within 15 ms of the oracle's onset, and the regimes are the oracle's at
+  every point.
+* **Conservation.** Total moles stay at their initial value to 5e-11 through
   every regime.
-* **The gap to the oracle is a boundary layer.** It does not shrink with
-  refinement, and it is largest in the minute after the reboiler starts
-  boiling. That is where the reboiler's vapor holdup fills, over its 1 s
-  residence time, which is shorter than any element here. It then decays,
-  to 3e-10 mol by 10 min.
-
-  Two measurements support that. A tighter oracle (rtol 1e-12, step
-  0.002 min) gives the same gap. With a 10 s residence time, which these
-  meshes resolve, the gap converges: 1.9e-3 mol on 20 elements and 1.6e-4 on
-  40. Resolving the 1 s layer would take elements shorter than a second at
-  the onset.
-* **The residence time is close to its limit.** Against a ten times shorter
-  residence time (0.1 s), the oracle's onsets move by at most 0.016 min. The
-  tray's final holdup moves by 0.012 mol, 3%, most of it the vapor holdup
-  itself.
+* **The end state is the oracle's**, to 8e-10 mol with one tray and 4e-7
+  with five.
+* **The gap to the oracle is a boundary layer.** It is largest just after
+  the reboiler starts boiling, while its vapor holdup fills over its 1 s
+  residence time, which is shorter than any element here. On the earlier
+  10 mol instance a 10 s residence time, which those meshes resolved, made
+  the gap converge under refinement (1.9e-3 mol on 20 elements, 1.6e-4 on
+  40), and a ten times shorter one (0.1 s) moved the onsets by at most
+  0.016 min.
 * **The energy is checked against the oracle's.** Radau collocation
   integrates `dU/dt` with the same weights a quadrature check would use, so
-  the MPCC's own energy balance closes to rounding by construction and proves
-  nothing. The independent check is `U` against the oracle's, 0.03 kJ out of
-  a 176 kJ rise.
+  the MPCC's own energy balance closes to rounding by construction and
+  proves nothing. The independent check is `U` against the oracle's,
+  0.15 kJ out of an 8000 kJ rise.
 
-### What the certificate says here
+POUNCE, started from the one-tray march with `complementarity_strategy=exact`,
+returns status 0 with the class S certificate, violation 2.7e-11 and
+complementarity 9.1e-9, in 394 iterations (546 s). With the duty fixed the
+objective is zero, so that certificate is not evidence of anything here:
+any feasible point is stationary with zero multipliers.
 
-With the duty fixed the objective is zero, so any feasible point is
-stationary with zero multipliers. The class POUNCE reports, S on 20 elements
-and `not_searched` above that, is therefore not evidence of anything here.
+A start that is not exact does not work on this column. From the oracle
+guess the infeasibility starts at 5.6e5, and with user scaling at 1.7e-4.
+POUNCE's first NLP relaxes every pair (`tau = 1`), which gives the dry
+trays' weir variables room to grow, and the solve wanders to the iteration
+limit. Hence `solve_startup` marches to an exact start and asks POUNCE to
+keep the pairs exact.
 
-The same goes for the exit status. On 20 elements the primal settles to
-1e-13 while the multipliers at the two biactive onsets run away, and POUNCE's
-gh#884 check downgrades the exit to "Solved To Acceptable Level". It reports
-the divergence correctly: MPCC multipliers need not exist at a biactive
-point. Two runs of that solve took 70 and 147 iterations to reach the same
-trajectory, so the iteration counts in the table are indicative.
-It reads `not_searched` above 20 elements because the multiplier set is not
-unique (the phase-balance rows repeat the active summation rows) and is too
-large to search. For a simulation the evidence is feasibility plus
-complementarity. Stationarity starts to matter once there is an objective.
+## The startup objective
+
+`transcribe(..., energy_weight=1, top_purity=0.95)` frees the duty in every
+element (`0 <= q <= 400` kJ/min) and minimizes the total reboiler heat
+`sum h_k q_k`, with the top tray's liquid at least 95% methanol at the
+horizon. An optional `q_weight` adds `sum h_k q_k^2` as a regularizer.
+
+The oracle already says how much there is to gain. Run at a constant duty
+until the top tray reaches 95%:
+
+| duty [kJ/min] | spec reached [min] | total heat [kJ] | after the bubble point [kJ] |
+| ---: | ---: | ---: | ---: |
+| 80 | 112.1 | 8970 | 946 |
+| 120 | 75.0 | 8995 | 971 |
+| 160 | 56.4 | 9019 | 995 |
+| 240 | 37.8 | 9063 | 1039 |
+| 400 | 22.9 | 9143 | 1119 |
+
+Of every total, 8024 kJ only heats the charge to its bubble point and is the
+same at every duty: with no heat losses in the model, energy cannot be saved
+there. What a duty profile can change is the heat spent after boiling
+starts, and slower boiling spends less of it, 18% less at 80 kJ/min than at
+400. With a 75 min deadline the best constant duty is about 120 kJ/min,
+which meets the spec just at the deadline, 24 kJ (0.3%) below `Q_REF`.
+
+The objective is therefore nearly flat in the duty, and its optimum sits on
+the deadline. Results of the optimization are pending.
 
 ## What is not done yet
 
-* **An objective.** The duty is fixed. Gate 3 asks for a startup objective,
-  such as time or energy to a product specification, and Raghunathan et al.
-  maximize the product rate under a purity constraint. The duty is already a
-  per-element variable, so the transcription takes an objective as it
-  stands.
-* **More trays.** `Column(n_trays=...)` builds them, but only one tray has
-  been solved.
-* **Validation against a published trajectory.** The reference model of the
-  issue is Wang et al. (2003), methanol-water. This unit uses its system, not
-  its column or its data.
+* **The optimization result.** The free-duty solve on five trays has to be
+  run to completion and checked against the constant-duty sweep, and the
+  oracle re-run under the optimal duty profile.
+* **Ten or twenty trays.** `Column(n_trays=...)` builds them; five have been
+  solved. Each tray adds one onset and one short mesh stage.
+* **A published trajectory.** The comparison with Elgue et al. is
+  qualitative: the order of events and the steady temperatures. Their
+  measured temperature curves would need their reboiler model and wall
+  masses. Wang et al. (2003), the issue's other reference, could not be
+  obtained in full.

@@ -10,17 +10,27 @@ changes.
 ## [Unreleased]
 
 ### Added
-- **Cold startup of a reboiler and one tray as a dynamic MPCC, the first step
-  of Gate 3 of gh#776 (`pounce.examples.startup_column`).** Methanol-water
-  (Wilson, Antoine) under a total condenser at total reflux, started cold
-  with a dry tray, following Raghunathan, Diaz and Biegler (2004): phase
-  pairs on every stage, a weir pair on the tray, energy balances with metal
-  heat capacity, and a vapor holdup that keeps the model index 1. With the
-  duty fixed the MPCC is a simulation: on a switch-aligned mesh both boiling
-  onsets land within 0.002 min of an independent SciPy oracle with explicit
-  phase logic, moles are conserved through every regime, and the trajectory
-  matches the oracle to 5e-4 mol. `simulate_collocation` marches an oracle
-  guess to a feasible start, without which the solve does not converge.
+- **Cold startup of a methanol-water tray column as a dynamic MPCC, Gate 3
+  of gh#776 (`pounce.examples.startup_column`).** A reboiler and `n_trays`
+  trays under a total condenser at total reflux, started cold with dry trays,
+  following Raghunathan, Diaz and Biegler (2004): phase pairs on every stage,
+  a weir pair on every tray, energy balances with glass heat capacity, and a
+  vapor holdup that keeps the model index 1. Parameters are anchored to
+  Elgue et al. (2004)'s pilot column: the 39 l, 18% methanol charge, NRTL
+  from DECHEMA (vapor composition to 0.009, bubble point to 0.18 K against
+  the 1 atm data), the Francis weir law, and a constant duty matching their
+  50 min heat-up. With the duty fixed the MPCC is a simulation:
+  `simulate_collocation` marches the switch-aligned transcription element by
+  element and root-finds each mesh stage so that a stage's bubble point
+  falls on its boundary, giving an exact solution with every pair, cross
+  pairs included, complementary to 2e-12. On one and five trays every
+  boiling onset lands within 15 ms of an independent SciPy oracle with
+  explicit phase logic, moles are conserved to 5e-11, and the end state
+  matches the oracle to 4e-7. The five-tray column reproduces Elgue et al.'s
+  event order (the boiling front reaches the top before the trays fill from
+  the top down) and their steady plate temperatures. `transcribe` takes an
+  energy objective (`energy_weight`, the total reboiler heat) and a top-tray
+  purity bound (`top_purity`) with the duty free in every element.
   Docs: `docs/src/startup-column.md`.
 - **A vented flash drum as a dynamic MPCC, Gate 2 of gh#776
   (`pounce.examples.dynamic_flash`).** Gate 1's flash, with its rows and

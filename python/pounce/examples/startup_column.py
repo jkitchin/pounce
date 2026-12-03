@@ -47,9 +47,12 @@ reflux at ``T_reflux``::
 
 The startup sequence the model has to produce, with no event logic: the
 reboiler heats to its bubble point and boils; the vapor condenses on the cold
-dry tray, heating its metal and filling it; the tray reaches its weir and
-liquid starts to fall back; the tray reaches its own bubble point and vapor
-reaches the condenser, which returns it as reflux.
+dry trays, heating their glass, and each tray boils in turn as its glass
+reaches the vapor's temperature; vapor reaches the condenser, which returns
+it as reflux; the trays fill from the top down and liquid starts to fall
+back over each weir. With light trays the boiling front reaches the top
+before any tray fills, as in Elgue et al.'s column; with heavier ones a tray
+can reach its weir before it boils.
 
 Why a vapor holdup
 ------------------
