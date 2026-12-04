@@ -5,9 +5,10 @@ thermodynamics, the oracle flash and its inverse, the transcription's
 derivatives and pairs, and the oracle's startup sequence with its
 conservation.
 
-The ``slow`` tests solve the 20-element switch-aligned transcription with the
-duty fixed (a simulation) and check it against the oracle, which integrates
-the same unit with explicit phase logic and no complementarity anywhere.
+The ``slow`` tests solve the 19-element switch-aligned transcription at
+``Q_REF`` over 60 min with the duty fixed (a simulation) and check it against
+the oracle, which integrates the same unit with explicit phase logic and no
+complementarity anywhere.
 """
 
 from __future__ import annotations
@@ -258,10 +259,19 @@ def test_the_oracle_starts_up_in_order_and_conserves_moles(oracle_run):
 # -- the MPCC simulation ---------------------------------------------------------
 
 
+#: The slow tests' instance: the documented one-tray run, at ``Q_REF`` over
+#: 60 min on 19 elements, a heat-up stage that ends as the reboiler boils,
+#: one element to the tray's onset, and the filling and steady state after.
+HORIZON = 60.0
+MESH = (3, 1, 15)
+
+
 @pytest.fixture(scope="module")
 def solved():
-    durations = [ONSETS[0], ONSETS[2] - ONSETS[0], 10.0 - ONSETS[2]]
-    return sc.solve_startup(COL, (5, 4, 11), durations, 10.0, 30.0)
+    # Started from the event-located march (`switches`): an exact solution of
+    # the aligned MPCC, which POUNCE keeps exact.
+    durations = [ONSETS[0], ONSETS[1] - ONSETS[0], HORIZON - ONSETS[1]]
+    return sc.solve_startup(COL, MESH, durations, HORIZON, sc.Q_REF, switches=[0, 1, None])
 
 
 @pytest.mark.slow
@@ -285,22 +295,37 @@ def test_the_mpcc_simulation_is_feasible_and_complementary(solved):
 def test_the_boiling_onsets_land_inside_the_oracle_brackets(solved):
     tr, v, _ = solved
     sw = sc.boundary_switches(tr, v)
+    # Each stage boils on an element boundary, at the oracle's onset.
     assert sw["stage_0"] == [pytest.approx(ONSETS[0], abs=2e-3)]
-    assert sw["stage_1"] == [pytest.approx(ONSETS[2], abs=2e-3)]
-    # The weir is pointwise: it opens between the onsets.
+    assert sw["stage_1"] == [pytest.approx(ONSETS[1], abs=2e-3)]
+    # The weir has no cross pair: it opens inside an element, after the tray
+    # boils, and within the element that holds the oracle's weir onset.
     w = tr.stage_series(v, 1, sc.I_W)
     first = tr.times(v)[np.argmax(w > 1e-7)]
-    assert ONSETS[0] < first < ONSETS[2]
+    edges = tr.edges(v)
+    k = np.searchsorted(edges, ONSETS[2])
+    assert ONSETS[1] < first <= edges[k] + 1e-9
 
 
 @pytest.mark.slow
 def test_the_mpcc_trajectory_matches_the_oracle(solved):
     tr, v, _ = solved
     ends = tr.edges(v)[1:]
-    ts, xs = sc.simulate(COL, [30.0] * tr.n_elements, 10.0, t_eval=list(ends), lengths=tr.lengths(v))
+    ts, xs = sc.simulate(COL, [sc.Q_REF] * tr.n_elements, HORIZON, t_eval=list(ends), lengths=tr.lengths(v))
     pts = tr.points(v)[2::3]
+    # Measured on this instance (gh#776 review of #1293): the gap is a
+    # boundary layer. It peaks at 0.024 mol and 0.29 kJ in the element after
+    # the reboiler boils, whose 1 s vapor residence time no element resolves,
+    # and is 1.5e-4 mol and 0.06 kJ once the trays have filled. These are
+    # POUNCE's point with the element lengths free, not the event march the
+    # docs' results table describes; POUNCE moves the onsets by up to 7e-4 min.
+    settled = ends > ONSETS[1] + 5.0
     for s, (off, _, _, _) in enumerate(sc._stage_slices(COL)[0]):
-        assert np.abs(pts[:, off : off + 2] - xs[1:, 3 * s : 3 * s + 2]).max() < 1e-3
-        assert np.abs(pts[:, off + sc.I_U] - xs[1:, 3 * s + 2]).max() < 0.05
-    # At total reflux the transient dies out: the final states agree closely.
-    assert np.abs(pts[-1, [0, 1, 10, 11]] - xs[-1, [0, 1, 3, 4]]).max() < 1e-8
+        dn = np.abs(pts[:, off : off + 2] - xs[1:, 3 * s : 3 * s + 2]).max(axis=1)
+        du = np.abs(pts[:, off + sc.I_U] - xs[1:, 3 * s + 2])
+        assert dn.max() < 0.05  # mol, of a 1760 mol charge
+        assert du.max() < 0.5  # kJ, of an 8000 kJ rise
+        assert dn[settled].max() < 5e-4
+        assert du[settled].max() < 0.1
+    # At total reflux the transient dies out: the end states agree to 3e-6.
+    assert np.abs(pts[-1, [0, 1, 10, 11]] - xs[-1, [0, 1, 3, 4]]).max() < 1e-5

@@ -7,8 +7,9 @@
 plain lifted NLP that ``I-NCP`` gives Ipopt, pairs as ``s·v <= 0`` rows), or
 an Ipopt formulation (``I-NCP``, ``I-REG``,
 ``I-PEN-1``, ``I-PEN-10``, ``I-PEN-100``, ``I-PEN-1000``, ``I-PEN-inc``).
-``--smoke`` drops ``max_wall_time`` (Ipopt before 3.14 lacks it) and marks the
-record as not a protocol run.
+``--smoke`` drops ``max_wall_time`` (Ipopt before 3.14 lacks it). A record is
+a protocol run only with MA57, no ``--hsllib``, no ``--opt`` and no
+``--smoke``; any other run is kept but marked ``protocol_run: false``.
 """
 
 from __future__ import annotations
@@ -83,8 +84,11 @@ def main(argv=None) -> int:
         except ValueError:
             pass
         opts[k] = v
+    # A protocol run uses the protocol's settings: MA57, no other HSL library,
+    # no extra options. Anything else is recorded, but marked as not one.
+    protocol = not (args.smoke or args.opt or args.hsllib) and args.linear_solver == "ma57"
     rec = {"case": args.case, "problem": c.problem, "solver": args.solver, "options": opts,
-           "protocol_run": not (args.smoke or args.opt), "git": git_sha(), "host": platform.node(),
+           "protocol_run": protocol, "git": git_sha(), "host": platform.node(),
            "pounce_file": pounce.__file__, "python": sys.version.split()[0]}  # fmt: skip
     t0 = time.time()
     if args.solver == "pounce":

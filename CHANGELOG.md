@@ -126,7 +126,10 @@ changes.
   stands when it converges, the equality's when both fail. Measured against
   the previous driver: three `cc:` fixture lines take one more solve with
   the same verdict and objective; on MacMPEC one model of 167 moved
-  (`flp4-1`, same status and zero objective, reported iterations 7 to 174).
+  (`flp4-1`: the new `<= 0` solve converges and its point wins, so the
+  class S answer moves from the Scholtes continuation to the exact product,
+  objective 1.2e-11 to 1.6e-13, ladder iterations 551 to 698). The costs are
+  recorded in `dev-notes/known-limitations.md`.
 - **MPCC ladder budgets count converged solves only (gh#776).** Each later
   stage's iteration budget, and the branch polish's, was sized from all the
   iterations spent so far, failed solves included, so a stage that hit its

@@ -388,8 +388,11 @@ Neither fixture corpus can reach the first fix: no MPCC fixture and none of
 the 167 MacMPEC models carries scaling factors, so the fixture sweep diffs
 empty and the two unit tests in `mpcc.rs` are the evidence for the scaled
 branch. The second moves three `cc:` fixture lines (one more solve each,
-same verdict and objective) and one MacMPEC model (`flp4-1`: same status,
-objective 1e-11 against 1e-13, reported iterations 7 to 174).
+same verdict and objective) and one MacMPEC model (`flp4-1`: the new
+`<= 0` solve converges and its point wins, so the class S answer moves from
+the Scholtes continuation to the exact product, objective 1.2e-11 to
+1.6e-13, ladder iterations 551 to 698). The costs are recorded in
+`dev-notes/known-limitations.md`.
 
 What still fails is the default lifting. `complementarity_lift=auto` lifts
 only rows with 8 or more Jacobian entries, and this column's paired rows

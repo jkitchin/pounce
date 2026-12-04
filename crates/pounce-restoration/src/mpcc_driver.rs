@@ -894,13 +894,15 @@ fn solve_mpcc_on_run_clock(
                     path_verdict = Some(relaxed.clone());
                     cands.push(relaxed);
                 }
-                // The cold exact product. `G·H <= 0` where the equality would
-                // over-determine the model (same feasible set), and whenever
-                // the equality solve was refused before iteration 0 (no
-                // point), whatever the status: the degrees-of-freedom gate
-                // can refuse an over-determined model with a proven verdict
+                // The cold exact product: `G·H = 0`, then `G·H <= 0` (same
+                // feasible set) unless the equality converged. That covers
+                // an equality that would over-determine the model, one
+                // refused before iteration 0 (no point) whatever its status
+                // -- the degrees-of-freedom gate can refuse an
+                // over-determined model with a proven verdict
                 // (`Infeasible_Problem_Detected`) rather than
-                // `Not_Enough_Degrees_Of_Freedom`.
+                // `Not_Enough_Degrees_Of_Freedom` -- and, since gh#776, one
+                // that ran and failed (see the loop below).
                 // Skipped once two exact answers are in hand: the
                 // continuation's certified answer and the relaxed path's, each
                 // from an exact-product solve (its finish converged). Whether
@@ -1852,19 +1854,6 @@ fn objective_at(inner: &Rc<RefCell<dyn TNLP>>, x: &[Number]) -> Number {
         .unwrap_or(Number::INFINITY)
 }
 
-/// The exact stage's verdict -- what is reported when nothing answers -- from
-/// its two solves: the cold exact product's own whenever it returned a point
-/// (it is the plain lowered model), else the relaxed path's (its finish, or
-/// its relaxation's infeasibility), else the cold solve's refusal.
-///
-/// The relaxed path does not override a cold solve that has a point, even
-/// when the relaxation reports infeasible. The relaxation contains the
-/// model, so a relaxation that truly has no feasible point means the model
-/// has none either; but an interior-point `Infeasible_Problem_Detected` is
-/// local (a stationary point of the infeasibility measure from one start),
-/// not a proof, and preferring it would turn a cold solve's "out of
-/// iterations" into a stronger claim than either solve established (review of
-/// #1121).
 /// The cold exact product's verdict from its solves in order (`= 0`, then
 /// `<= 0` when the equality was refused or failed): the inequality's when it
 /// converged or when the equality was refused (no point, or too few degrees
@@ -1886,6 +1875,19 @@ fn cold_verdict(cold: &[Captured]) -> Option<Captured> {
     }
 }
 
+/// The exact stage's verdict -- what is reported when nothing answers -- from
+/// its two solves: the cold exact product's own whenever it returned a point
+/// (it is the plain lowered model), else the relaxed path's (its finish, or
+/// its relaxation's infeasibility), else the cold solve's refusal.
+///
+/// The relaxed path does not override a cold solve that has a point, even
+/// when the relaxation reports infeasible. The relaxation contains the
+/// model, so a relaxation that truly has no feasible point means the model
+/// has none either; but an interior-point `Infeasible_Problem_Detected` is
+/// local (a stationary point of the infeasibility measure from one start),
+/// not a proof, and preferring it would turn a cold solve's "out of
+/// iterations" into a stronger claim than either solve established (review of
+/// #1121).
 fn exact_stage_verdict(path: Option<Captured>, cold: Option<Captured>) -> Option<Captured> {
     match (path, cold) {
         (_, Some(c)) if !c.x.is_empty() => Some(c),

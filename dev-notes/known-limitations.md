@@ -69,6 +69,56 @@ where the change explains it.
 
 ---
 
+## MPCC: the cold `G·H <= 0` fallback adds a solve wherever the cold equality fails (gh#776)
+
+### What is wrong
+
+Since gh#776 the exact stage's cold solve runs `G·H <= 0` after a `G·H = 0`
+that failed, not only after one that was refused. That is the fix: on the
+startup column the equality fails where the inequality converges. The cost
+is one more lowered solve on every model whose cold equality fails, whether
+or not the inequality then helps. Where both fail, the equality's verdict
+is reported as before, and the extra solve bought nothing.
+
+A related cost comes from the same PR's product-row scaling. On a
+user-scaled model a product row now takes `d_g[row]·d_x[var]` instead of 1,
+and on the one small model in the tests that reaches it, that takes more
+iterations.
+
+### How big
+
+Measured against `bbf8c8d8` (the fixture sweep's `cc:` lines) and the
+previous commit's MacMPEC run (167 models, 600 s limit):
+
+| model | before | after | what changed |
+| --- | --- | --- | --- |
+| `exact cc:infeasible_pair` | 8 solves, 178 it | 9 solves, 192 it | an extra Infeasible cold `<= 0` solve; same verdict |
+| `lbfgs cc:infeasible_pair` | 8 solves, 3672 it | 9 solves, 3700 it | the same |
+| `lbfgs cc:design_cent_3` | 6 solves, 5383 it | 7 solves, 5599 it | the same, same verdict and objective |
+| MacMPEC `flp4-1` | 17 solves, 551 it, 2.7 s | 17 solves, 698 it, 2.3 s | the cold `= 0` solve hits its budget (393 it) as before; the new `<= 0` solve converges in 174 and its point wins on objective (1.6e-13 against 1.2e-11), so the answer moves from the Scholtes continuation to the exact product, class S both times; the `l1` penalty solve no longer runs |
+| C interface QpecSmall, user-scaled (scaling fix) | 83 it | 148 it | point 70 times closer to the answer; 139 it unscaled |
+
+No other MacMPEC model and no other fixture line moved. MacMPEC's reported
+`iterations` for `flp4-1` went 7 to 174: that is the count of the solve whose
+point is reported, not the cost.
+
+### What was tried
+
+Nothing beyond the measurement. Skipping the inequality after a failed
+equality on some test would recover the extra solve where both fail, but
+no cheap test separates those from the startup column, where the
+equality's failure is exactly the case the fallback is for.
+
+### How to tell whether a fix works
+
+The three `cc:` lines return to their solve counts with the same verdicts,
+`flp4-1` keeps a class S answer, and the startup column's declared route
+with `complementarity_lift=yes` still answers
+(`python -m startup_column.run P2-sim-r0.8 pounce --opt complementarity_lift=yes`
+from `benchmarks/`).
+
+---
+
 ## Convex IPM: the largest Mittelmann LPs still need more memory than the factor (gh#1249)
 
 gh#1249 found five Mittelmann LPs (`L1_sixm250obs`, `L1_sixm1000obs`,
