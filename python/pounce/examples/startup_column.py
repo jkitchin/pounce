@@ -310,8 +310,12 @@ def flows(col: Column, stages):
     return v, l_out
 
 
-def rates(col: Column, q, stages):
-    """``(dN/dt, dU/dt)`` per stage from per-stage dicts with ``N, T, beta, x, y, w``."""
+def rates(col: Column, q, stages, r=1.0):
+    """``(dN/dt, dU/dt)`` per stage from per-stage dicts with ``N, T, beta, x, y, w``.
+
+    ``r`` is the reflux fraction: the total condenser returns ``r V`` to the
+    top stage and draws ``(1 - r) V`` as distillate. ``r = 1`` is total reflux.
+    """
     v, l_out = flows(col, stages)
     ns = col.n_stages
     dn, du = [], []
@@ -328,9 +332,10 @@ def rates(col: Column, q, stages):
             d_n = d_n + l_out[s + 1] * above["x"]
             d_u = d_u + l_out[s + 1] * (above["x"] @ h_liquid(above["T"]))
         else:
-            # Total condenser: the vapor comes back as reflux at T_reflux.
-            d_n = d_n + v[s] * st["y"]
-            d_u = d_u + v[s] * (st["y"] @ h_liquid(col.t_reflux_k))
+            # Total condenser: a fraction r of the vapor comes back as reflux
+            # at T_reflux, the rest is drawn as distillate.
+            d_n = d_n + r * v[s] * st["y"]
+            d_u = d_u + r * v[s] * (st["y"] @ h_liquid(col.t_reflux_k))
         if s == 0:
             d_u = d_u + q
         if col.ua(s):
@@ -433,11 +438,11 @@ def oracle_stage(col: Column, s: int, n, u_kj: float) -> Dict[str, object]:
     return {"N": n, "U": u_kj, "T": t, "w": w, "liquid_mol": m_l, **st}
 
 
-def oracle_rhs(col: Column, q: float, state: np.ndarray):
+def oracle_rhs(col: Column, q: float, state: np.ndarray, r: float = 1.0):
     """The ODE right-hand side on ``[N_s (2), U_s] * n_stages`` with oracle flashes."""
     ns = col.n_stages
     st = [oracle_stage(col, s, state[3 * s : 3 * s + 2], state[3 * s + 2]) for s in range(ns)]
-    dn, du = rates(col, q, st)
+    dn, du = rates(col, q, st, r)
     out = np.zeros(3 * ns)
     for s in range(ns):
         out[3 * s : 3 * s + 2] = np.asarray(dn[s], dtype=float)
@@ -458,11 +463,14 @@ def simulate(
     rtol: float = 1e-9,
     max_step: float = 0.02,
     lengths=None,
+    reflux=None,
 ):
     """Integrate the startup under a piecewise-constant duty with the oracle flash.
 
     ``q`` holds one duty [kJ/min] per element of ``[0, t_final_min]``, uniform
-    unless ``lengths`` are given.
+    unless ``lengths`` are given. ``reflux`` holds one reflux fraction per
+    element (total reflux if None); the distillate drawn is not tracked here
+    (see `distillate_drawn`).
     Each element is integrated on its own, so the duty's steps are mesh
     points. ``max_step`` [min] keeps BDF from stepping across a stage's
     bubble point on the strength of a long subcooled stretch. Returns ``(t, state)`` with ``state`` of shape ``(len(t), 3 *
@@ -471,6 +479,7 @@ def simulate(
     from scipy.integrate import solve_ivp
 
     q = np.asarray(q, dtype=float)
+    r = np.ones(len(q)) if reflux is None else np.broadcast_to(np.asarray(reflux, float), q.shape)
     if lengths is None:
         edges = np.linspace(0.0, t_final_min, len(q) + 1)
     else:
@@ -482,7 +491,7 @@ def simulate(
         if t_eval is not None:
             grid = [t for t in t_eval if edges[k] < t <= edges[k + 1]]
         sol = solve_ivp(
-            lambda t, y: oracle_rhs(col, q[k], y)[0], (edges[k], edges[k + 1]), state,
+            lambda t, y: oracle_rhs(col, q[k], y, r[k])[0], (edges[k], edges[k + 1]), state,
             method="BDF", rtol=rtol, atol=1e-10, t_eval=grid if grid else None,
             max_step=max_step,
         )  # fmt: skip
@@ -568,6 +577,8 @@ def oracle_states(col: Column, state) -> List[Dict[str, object]]:
 
 #: Radau IIA collocation points on (0, 1].
 RADAU3 = np.array([(4.0 - np.sqrt(6.0)) / 10.0, (4.0 + np.sqrt(6.0)) / 10.0, 1.0])
+#: Radau IIA quadrature weights (fractions of the element length).
+RADAU3_B = np.array([(16.0 - np.sqrt(6.0)) / 36.0, (16.0 + np.sqrt(6.0)) / 36.0, 1.0 / 9.0])
 
 
 def collocation_matrix(c: np.ndarray = RADAU3) -> np.ndarray:
@@ -610,10 +621,10 @@ def _unpack(col: Column, w):
     return stages
 
 
-def _point_residual(w, q, h, col: Column):
+def _point_residual(w, q, h, col: Column, r=1.0):
     """Nonlinear part of a point's rows. Linear collocation terms are added outside."""
     stages = _unpack(col, w)
-    dn, du = rates(col, q, stages)
+    dn, du = rates(col, q, stages, r)
     out = []
     for s, st in enumerate(stages):
         n, beta, x, y, t = st["N"], st["beta"], st["x"], st["y"], st["T"]
@@ -666,6 +677,14 @@ class Transcription:
     #: Number of cross-complementarity variables (two per element and column
     #: stage on a switch-aligned mesh, else none).
     n_sigma: int = 0
+    #: True when the transcription carries a reflux fraction per element
+    #: (appended after the cross variables); else the column is at total reflux.
+    reflux: bool = False
+    #: Weight on the methanol collected as distillate [mol], maximized.
+    product_weight: float = 0.0
+    #: Average methanol fraction the collected distillate must meet, or None.
+    #: With it the last row is ``sum_k (meth_k - purity * total_k) >= 0``.
+    purity: Optional[float] = None
     _lin: object = None
     _const: np.ndarray = None
     _blk_cols: np.ndarray = None
@@ -676,6 +695,8 @@ class Transcription:
     _f: object = None
     _jf: object = None
     _hf: object = None
+    _gf: object = None
+    _jgf: object = None
 
     @property
     def n_points(self) -> int:
@@ -708,6 +729,26 @@ class Transcription:
     def sigma_index(self, k: int, s: int) -> int:
         """Cross variable of element ``k`` and column stage ``s`` (sum of ``beta``)."""
         return self.point_offset + self.n_points * self.nv + k * self.col.n_stages + s
+
+    def reflux_index(self, k: int) -> int:
+        """Reflux fraction of element ``k``."""
+        return self.point_offset + self.n_points * self.nv + self.n_sigma + k
+
+    def refluxes(self, v) -> np.ndarray:
+        if not self.reflux:
+            return np.ones(self.n_elements)
+        r0 = self.reflux_index(0)
+        return np.asarray(v[r0 : r0 + self.n_elements], dtype=float)
+
+    def distillate(self, v) -> np.ndarray:
+        """``(methanol, total)`` [mol] drawn in each element, shape ``(n_elements, 2)``.
+
+        Radau quadrature of ``(1 - r) V_top y`` over the element; zero at total
+        reflux.
+        """
+        if not self.reflux:
+            return np.zeros((self.n_elements, 2))
+        return np.asarray(self._gf(jnp.asarray(self._blocks(v))), dtype=float)
 
     def nominal_lengths(self, durations: Optional[Sequence[float]] = None) -> np.ndarray:
         """Element lengths for given mesh-stage durations (uniform stages by default)."""
@@ -768,6 +809,8 @@ class Transcription:
                     gs[self.row_index(k, i, s, len(STAGE_ROWS) - 1)] = 1.0 / u_ref
                     if s > 0:
                         gs[self.row_index(k, i, s, R_WEIR)] = 1.0 / n_ref
+        if self.purity is not None:
+            gs[-1] = 100.0 / col.charge_mol
         return xs, gs
 
     def _blocks(self, v) -> np.ndarray:
@@ -777,13 +820,19 @@ class Transcription:
 
     def objective(self, v):
         q, h = self.duties(v), self.lengths(v)
-        return float(np.dot(h, q * (self.energy_weight + self.q_weight * q)))
+        obj = float(np.dot(h, q * (self.energy_weight + self.q_weight * q)))
+        if self.product_weight:
+            obj -= self.product_weight * float(self.distillate(v)[:, 0].sum())
+        return obj
 
     def gradient(self, v):
         g = np.zeros(self.n)
         q, h = self.duties(v), self.lengths(v)
         g[: self.n_elements] = h * (self.energy_weight + 2.0 * self.q_weight * q)
         g[self.n_elements : 2 * self.n_elements] = q * (self.energy_weight + self.q_weight * q)
+        if self.product_weight:
+            jg = np.asarray(self._jgf(jnp.asarray(self._blocks(v))), dtype=float)
+            np.add.at(g, self._blk_cols.reshape(-1), -self.product_weight * jg[:, 0].reshape(-1))
         return g
 
     def _lin_apply(self, v):
@@ -796,14 +845,21 @@ class Transcription:
         nl = np.asarray(self._f(jnp.asarray(self._blocks(v))), dtype=float).reshape(-1)
         c = self._lin_apply(v) + self._const
         c[: nl.size] += nl
+        if self.purity is not None:
+            d = self.distillate(v)
+            c[-1] = float(np.sum(d[:, 0] - self.purity * d[:, 1]))
         return c
 
     def jacobianstructure(self):
         return self._jac_rows, self._jac_cols
 
     def jacobian(self, v):
-        blocks = np.asarray(self._jf(jnp.asarray(self._blocks(v))), dtype=float)
-        return np.concatenate([self._lin[2], blocks.reshape(-1)])
+        e = jnp.asarray(self._blocks(v))
+        parts = [self._lin[2], np.asarray(self._jf(e), dtype=float).reshape(-1)]
+        if self.purity is not None:
+            jg = np.asarray(self._jgf(e), dtype=float)
+            parts.append((jg[:, 0] - self.purity * jg[:, 1]).reshape(-1))
+        return np.concatenate(parts)
 
     def hessianstructure(self):
         return self._hess_rows, self._hess_cols
@@ -812,11 +868,13 @@ class Transcription:
         ne = self.n_elements
         lam = np.asarray(lagrange)[: self.n_points * self.nr].reshape(ne, 3 * self.nr)
         sigma = np.full(ne, float(obj_factor))
+        mu = np.full(ne, float(lagrange[-1]) if self.purity is not None else 0.0)
         blocks = np.asarray(
-            self._hf(jnp.asarray(self._blocks(v)), jnp.asarray(lam), jnp.asarray(sigma)),
+            self._hf(jnp.asarray(self._blocks(v)), jnp.asarray(lam), jnp.asarray(sigma),
+                     jnp.asarray(mu)),
             dtype=float,
-        )
-        r, c = np.tril_indices(2 + 3 * self.nv)
+        )  # fmt: skip
+        r, c = np.tril_indices(self._blk_cols.shape[1])
         return blocks[:, r, c].reshape(-1)
 
 
@@ -830,6 +888,9 @@ def transcribe(
     lengths: Optional[Sequence[float]] = None,
     energy_weight: float = 0.0,
     top_purity: Optional[float] = None,
+    reflux: Optional[Tuple[float, float]] = None,
+    product_weight: float = 0.0,
+    purity: Optional[float] = None,
 ) -> Transcription:
     """Build the collocation MPCC for the startup of ``col`` over ``[0, t_final_min]``.
 
@@ -863,6 +924,15 @@ def transcribe(
     duty. ``top_purity`` is a lower bound on the top stage's liquid methanol
     fraction at the horizon, the separation spec an energy-optimal startup
     must meet by ``t_final_min``.
+
+    With ``reflux=(lo, hi)`` each element carries a reflux fraction in those
+    bounds (``lo = hi`` pins it) and the condenser draws ``(1 - r) V`` as
+    distillate; without it the column runs at total reflux. The distillate's
+    methanol and total moles are Radau quadratures over each element, so the
+    product needs no extra states: ``product_weight`` puts ``-product_weight``
+    times the methanol collected into the objective, and ``purity`` adds one
+    row requiring the collected distillate's average methanol fraction to
+    reach it.
     """
     ne = n_elements
     slices, nv, nr = _stage_slices(col)
@@ -872,16 +942,20 @@ def transcribe(
     aligned = len(stages) > 1
     npts = 3 * ne
     n_sigma = ne * col.n_stages if aligned else 0
-    n = 2 * ne + npts * nv + n_sigma
+    if reflux is None and (product_weight or purity is not None):
+        raise ValueError("a distillate objective or purity spec needs reflux bounds")
+    n_r = ne if reflux is not None else 0
+    n = 2 * ne + npts * nv + n_sigma + n_r
     n_mesh = (ne - len(stages)) + 1
     n_cross = 2 * n_sigma
-    m = npts * nr + n_mesh + n_cross
+    m = npts * nr + n_mesh + n_cross + (purity is not None)
     d = collocation_matrix()
     tr = Transcription(
         col=col, n_elements=ne, t_final_min=float(t_final_min), nv=nv, nr=nr, n=n, m=m,
         lb=np.zeros(n), ub=np.zeros(n), cl=np.zeros(m), cu=np.zeros(m),
         complementarity=[], q_weight=float(q_weight), stages=stages, n_sigma=n_sigma,
-        energy_weight=float(energy_weight),
+        energy_weight=float(energy_weight), reflux=reflux is not None,
+        product_weight=float(product_weight), purity=None if purity is None else float(purity),
     )  # fmt: skip
     off = tr.point_offset
     lb, ub, cu = tr.lb, tr.ub, tr.cu
@@ -907,8 +981,11 @@ def transcribe(
     lb[off : off + npts * nv] = np.tile(point_lb, npts)
     ub[off : off + npts * nv] = np.tile(point_ub, npts)
     if aligned:
-        lb[off + npts * nv :] = 0.0
-        ub[off + npts * nv :] = 4.0  # at most one beta of 1 per member point
+        lb[off + npts * nv : off + npts * nv + n_sigma] = 0.0
+        ub[off + npts * nv : off + npts * nv + n_sigma] = 4.0  # at most one beta of 1 per point
+    if reflux is not None:
+        r0 = tr.reflux_index(0)
+        lb[r0 : r0 + ne], ub[r0 : r0 + ne] = float(reflux[0]), float(reflux[1])
     if top_purity is not None:
         lb[tr.var_index(ne - 1, 2, col.n_stages - 1, I_X0)] = float(top_purity)
 
@@ -972,38 +1049,72 @@ def transcribe(
                 cu[bound] = np.inf
                 cross_pairs.append((bound, tr.sigma_index(k, s)))
                 row += 2
+    if purity is not None:
+        tr.cu[row] = np.inf  # the row itself is nonlinear: `Transcription.constraints`
+        row += 1
     assert row == m
 
     tr._lin = (np.array(rows), np.array(cols), np.array(vals, dtype=float))
     tr._const = const
 
-    nb = 2 + 3 * nv
+    # An element's block: its duty, its length, its three points and, with
+    # reflux, its reflux fraction last.
+    nb = 2 + 3 * nv + (n_r > 0)
     blk = np.zeros((ne, nb), dtype=int)
     for k in range(ne):
         blk[k, 0] = k
         blk[k, 1] = ne + k
-        blk[k, 2:] = off + 3 * k * nv + np.arange(3 * nv)
+        blk[k, 2 : 2 + 3 * nv] = off + 3 * k * nv + np.arange(3 * nv)
+        if n_r:
+            blk[k, -1] = tr.reflux_index(k)
     tr._blk_cols = blk
     er, ec = np.meshgrid(np.arange(3 * nr), np.arange(nb), indexing="ij")
-    tr._jac_rows = np.concatenate([tr._lin[0]] + [k * 3 * nr + er.reshape(-1) for k in range(ne)])
-    tr._jac_cols = np.concatenate([tr._lin[1]] + [blk[k][ec.reshape(-1)] for k in range(ne)])
+    jac_rows = [tr._lin[0]] + [k * 3 * nr + er.reshape(-1) for k in range(ne)]
+    jac_cols = [tr._lin[1]] + [blk[k][ec.reshape(-1)] for k in range(ne)]
+    if purity is not None:
+        jac_rows.append(np.full(ne * nb, m - 1))
+        jac_cols.append(blk.reshape(-1))
+    tr._jac_rows = np.concatenate(jac_rows)
+    tr._jac_cols = np.concatenate(jac_cols)
     hr, hc = np.tril_indices(nb)
     tr._hess_rows = np.concatenate([blk[k][hr] for k in range(ne)])
     tr._hess_cols = np.concatenate([blk[k][hc] for k in range(ne)])
 
     def element(e):
         q, h = e[0], e[1]
+        r = e[-1] if n_r else 1.0
         return jnp.concatenate(
-            [_point_residual(e[2 + i * nv : 2 + (i + 1) * nv], q, h, col) for i in range(3)]
+            [_point_residual(e[2 + i * nv : 2 + (i + 1) * nv], q, h, col, r) for i in range(3)]
         )
 
-    def element_lag(e, lam, sigma):
+    top = slices[-1][0]
+    weights = jnp.asarray(RADAU3_B)
+
+    def drawn(e):
+        """``(methanol, total)`` distillate [mol] over the element."""
+        h, r = e[1], e[-1]
+        pts = e[2 : 2 + 3 * nv].reshape(3, nv)
+        vap = col.k_v * pts[:, top + I_BETA] * (pts[:, top + I_N0] + pts[:, top + I_N1])
+        d = h * (1.0 - r) * weights * vap
+        y = pts[:, top + I_Y0 : top + I_Y1 + 1]
+        return jnp.stack([jnp.dot(d, y[:, 0]), jnp.dot(d, y[:, 0] + y[:, 1])])
+
+    def element_lag(e, lam, sigma, mu):
         obj = e[1] * e[0] * (tr.energy_weight + tr.q_weight * e[0])
-        return sigma * obj + jnp.dot(lam, element(e))
+        lag = jnp.dot(lam, element(e))
+        if n_r:
+            dd = drawn(e)
+            obj = obj - tr.product_weight * dd[0]
+            if purity is not None:
+                lag = lag + mu * (dd[0] - tr.purity * dd[1])
+        return sigma * obj + lag
 
     tr._f = jax.jit(jax.vmap(element))
     tr._jf = jax.jit(jax.vmap(jax.jacfwd(element)))
     tr._hf = jax.jit(jax.vmap(jax.jacfwd(jax.jacfwd(element_lag, argnums=0), argnums=0)))
+    if n_r:
+        tr._gf = jax.jit(jax.vmap(drawn))
+        tr._jgf = jax.jit(jax.vmap(jax.jacfwd(drawn)))
 
     pairs = []
     for k in range(ne):
@@ -1028,11 +1139,16 @@ def point_from_oracle(col: Column, state) -> np.ndarray:
     return np.array(out)
 
 
-def initial_guess(tr: Transcription, q: Sequence[float], **sim) -> np.ndarray:
-    """The oracle simulation under ``q``, sampled at the collocation points."""
+def initial_guess(tr: Transcription, q: Sequence[float], reflux=None, **sim) -> np.ndarray:
+    """The oracle simulation under ``q`` (and ``reflux``), sampled at the collocation points."""
     q = np.broadcast_to(np.asarray(q, dtype=float), (tr.n_elements,))
     v = np.zeros(tr.n)
     v[: tr.n_elements] = q
+    if tr.reflux:
+        r = 1.0 if reflux is None else reflux
+        r0 = tr.reflux_index(0)
+        v[r0 : r0 + tr.n_elements] = np.broadcast_to(np.asarray(r, dtype=float), (tr.n_elements,))
+        sim["reflux"] = tr.refluxes(v)
     v[tr.n_elements : 2 * tr.n_elements] = 0.5 * (tr.lb + tr.ub)[tr.n_elements : 2 * tr.n_elements]
     if not np.allclose(tr.lb[tr.n_elements : 2 * tr.n_elements], tr.ub[tr.n_elements : 2 * tr.n_elements]):
         v[tr.n_elements : 2 * tr.n_elements] = tr.nominal_lengths()
