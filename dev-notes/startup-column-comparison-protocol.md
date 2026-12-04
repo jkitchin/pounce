@@ -62,16 +62,25 @@ not re-chosen.
 
 ## Solvers
 
+Where: the Mac mini that holds the reference Ipopt build
+(`benchmarks/ipopt_ma57.provenance.json`), BLAS threads pinned to 1, at most
+three jobs at once.
+
 Shared options for every run: `tol = 1e-8`, `max_iter = 3000`,
-`max_wall_time = 3600` s, user scaling as above, every other option at the
-solver's default (so `mu_strategy = monotone` for both; the preliminary runs
-used `adaptive`).
+`max_wall_time = 3600` s, `linear_solver = ma57` (the same HSL library for
+both solvers), user scaling as above, every other option at the solver's
+default (so `mu_strategy = monotone` for both; the preliminary runs used
+`adaptive`).
+
+Secondary, reported separately and not used for the decision: each solver
+at its own default linear solver (POUNCE `feral`, Ipopt MUMPS if the build
+has it), on the P2 starts only.
 
 **POUNCE**: the transcription with `complementarity` declared, default
-`complementarity_strategy` and lifting. Linear solver: its default
-(`feral`).
+`complementarity_strategy` and lifting.
 
-**Ipopt 3.14** (conda-forge build, MUMPS, through cyipopt; version recorded).
+**Ipopt 3.14.20** (the reference build at `ref/Ipopt/install-ma57`, through
+cyipopt built against it; versions recorded).
 The same transcription, each pair `(G(x), v)` reformulated with a slack
 `s = G(x)`, `s >= 0`, for every pair: the standard practice
 (Baumrucker, Renfro and Biegler 2008), and the reformulation POUNCE applies
@@ -112,8 +121,8 @@ same optimum.
 Per run: solver, formulation, problem, start, status, class, objective,
 violation, complementarity, iterations, wall time, POUNCE certificate class,
 the oracle-check numbers. Every run is reported, POUNCE failures included.
-Wall times run at most three jobs at once on the four-core container,
-stated as indicative; iterations and outcomes are the comparison.
+Wall times are indicative (shared host, up to three jobs at once);
+iterations and outcomes are the comparison.
 
 Summary table: verified / false success / failed per solver and
 formulation, per problem.
