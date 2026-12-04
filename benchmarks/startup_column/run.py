@@ -3,7 +3,9 @@
     python -m startup_column.run CASE SOLVER --out results.jsonl [--linear-solver ma57]
         [--hsllib PATH] [--smoke]
 
-``SOLVER`` is ``pounce`` or an Ipopt formulation (``I-NCP``, ``I-REG``,
+``SOLVER`` is ``pounce`` (declared pairs), ``pounce-ncp`` (POUNCE on the
+plain lifted NLP that ``I-NCP`` gives Ipopt, pairs as ``s·v <= 0`` rows), or
+an Ipopt formulation (``I-NCP``, ``I-REG``,
 ``I-PEN-1``, ``I-PEN-10``, ``I-PEN-100``, ``I-PEN-1000``, ``I-PEN-inc``).
 ``--smoke`` drops ``max_wall_time`` (Ipopt before 3.14 lacks it) and marks the
 record as not a protocol run.
@@ -56,12 +58,13 @@ def git_sha() -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("case", choices=NAMES)
-    ap.add_argument("solver", choices=["pounce"] + FORMULATIONS)
+    ap.add_argument("solver", choices=["pounce", "pounce-ncp"] + FORMULATIONS)
     ap.add_argument("--out", required=True)
     ap.add_argument("--linear-solver", default="ma57")
     ap.add_argument("--hsllib", default=None)
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--max-iter", type=int, default=None, help="smoke runs only")
+    ap.add_argument("--save-x", default=None, help="write the returned point to this .npy")
     args = ap.parse_args(argv)
 
     import pounce
@@ -88,6 +91,18 @@ def main(argv=None) -> int:
         rec.update({"status": int(info["status"]), "certificate": (ci.get("certificate") or {}).get("class"),
                     "iterations": ci.get("total_iterations"), "summary": ci.get("summary"),
                     "solves": [list(map(str, s)) for s in ci.get("solves", [])]})  # fmt: skip
+    elif args.solver == "pounce-ncp":
+        from .ipopt_forms import Lifted
+
+        nlp = Lifted(tr, "ncp")
+        prob = pounce.Problem(n=nlp.n, m=nlp.m, problem_obj=nlp, lb=nlp.lb, ub=nlp.ub, cl=nlp.cl,
+                              cu=np.where(np.isfinite(nlp.cu), nlp.cu, 1e20))  # fmt: skip
+        prob.set_problem_scaling(obj_scaling=1.0, g_scaling=nlp.g_scaling(gs))
+        for k, v in opts.items():
+            prob.add_option(k, v)
+        z, info = prob.solve(x0=nlp.lift(x0))
+        x = np.asarray(z, dtype=float)[: tr.n]
+        rec.update({"status": int(info["status"]), "iterations": nlp.iterations or None})
     else:
         import cyipopt
 
@@ -104,6 +119,8 @@ def main(argv=None) -> int:
     else:
         rec["objective"] = float(tr.objective(x))
         rec.update(classify(c, x, gs, rec["status"] in SUCCESS))
+    if args.save_x:
+        np.save(args.save_x, x)
     with open(args.out, "a") as fh:
         fh.write(json.dumps(rec, default=float) + "\n")
     print(json.dumps({k: rec[k] for k in ("case", "solver", "status", "class", "iterations", "seconds",

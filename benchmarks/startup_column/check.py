@@ -9,7 +9,10 @@ import numpy as np
 from pounce.examples import startup_column as sc
 
 FEAS_TOL = 1e-6  # scaled constraint violation
-BOUND_TOL = 1e-9  # absolute, on the variable bounds
+# Relative, on the variable bounds: both solvers relax every bound by
+# bound_relax_factor = 1e-8 (times max(1, |bound|)) by default, so a tighter
+# test fails a point for a deliberate design choice, not a defect.
+BOUND_TOL = 1e-8
 COMP_TOL = 1e-8  # max |G·v| over every declared pair
 ONSET_TOL = 0.01  # min, P1
 HOLDUP_TOL = 1e-3  # mol, P1, final holdups
@@ -20,7 +23,9 @@ METHANOL_TOL = 0.05  # mol, P2: oracle against transcription
 def feasibility(tr, x, gs) -> Dict[str, float]:
     c = tr.constraints(x)
     viol = (np.maximum(tr.cl - c, 0.0) + np.maximum(c - tr.cu, 0.0)) * gs
-    bound = np.maximum(tr.lb - x, 0.0) + np.maximum(x - tr.ub, 0.0)
+    lo = np.where(np.isfinite(tr.lb), np.maximum(1.0, np.abs(tr.lb)), 1.0)
+    hi = np.where(np.isfinite(tr.ub), np.maximum(1.0, np.abs(tr.ub)), 1.0)
+    bound = np.maximum(np.maximum(tr.lb - x, 0.0) / lo, np.maximum(x - tr.ub, 0.0) / hi)
     pj = np.asarray(tr.complementarity, dtype=int)
     comp = np.abs(c[pj[:, 0]] * x[pj[:, 1]])
     return {"violation": float(viol.max()), "bound_violation": float(bound.max()),
