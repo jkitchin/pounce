@@ -947,7 +947,15 @@ fn solve_mpcc_on_run_clock(
                         + iterations_of(&solves, MpccStage::Exact),
                 )
                 .map(|b| b.max(exp_floor));
-                let mut c = None;
+                // `G·H <= 0` also runs when the equality solve fails, not
+                // only when it is refused: the two have the same feasible
+                // set, but the equality makes every product row an equality
+                // whose gradient vanishes at a biactive pair, and on gh#776's
+                // reflux column it fails where the inequality converges
+                // (the lifted NCP: 2910 iterations, violation 0.022, as
+                // `= 0`; 125, verified, as `<= 0`). The equality's verdict
+                // stands only when the inequality does no better.
+                let mut cold: Vec<Captured> = Vec::new();
                 for lowering in [Lowering::Eq, Lowering::Ineq] {
                     baseline(app);
                     if let Some(b) = cold_budget {
@@ -959,16 +967,18 @@ fn solve_mpcc_on_run_clock(
                     }
                     let refused = r.status == ApplicationReturnStatus::NotEnoughDegreesOfFreedom
                         || r.x.is_empty();
-                    c = Some(r);
-                    if !refused {
+                    let done = !refused && converged(r.status);
+                    cold.push(r);
+                    if done {
                         break;
                     }
                 }
                 if halted() {
                     break 'ladder;
                 }
-                exact = exact_stage_verdict(path_verdict, c.clone());
-                cands.extend(c);
+                let c = cold_verdict(&cold);
+                exact = exact_stage_verdict(path_verdict, c);
+                cands.extend(cold);
                 cands
             }
             MpccStage::Continuation => {
@@ -1855,6 +1865,27 @@ fn objective_at(inner: &Rc<RefCell<dyn TNLP>>, x: &[Number]) -> Number {
 /// not a proof, and preferring it would turn a cold solve's "out of
 /// iterations" into a stronger claim than either solve established (review of
 /// #1121).
+/// The cold exact product's verdict from its solves in order (`= 0`, then
+/// `<= 0` when the equality was refused or failed): the inequality's when it
+/// converged or when the equality was refused (no point, or too few degrees
+/// of freedom), the equality's otherwise — so a model where both fail
+/// reports what it did before the inequality ran after a failure.
+fn cold_verdict(cold: &[Captured]) -> Option<Captured> {
+    match cold {
+        [] => None,
+        [only] => Some(only.clone()),
+        [eq, ineq, ..] => {
+            let eq_refused =
+                eq.status == ApplicationReturnStatus::NotEnoughDegreesOfFreedom || eq.x.is_empty();
+            if eq_refused || converged(ineq.status) {
+                Some(ineq.clone())
+            } else {
+                Some(eq.clone())
+            }
+        }
+    }
+}
+
 fn exact_stage_verdict(path: Option<Captured>, cold: Option<Captured>) -> Option<Captured> {
     match (path, cold) {
         (_, Some(c)) if !c.x.is_empty() => Some(c),
@@ -2072,6 +2103,36 @@ mod tests {
         assert_eq!(iterations_of(&solves, MpccStage::Exact), 111);
         assert_eq!(iterations_of(&solves, MpccStage::Penalty), 0);
         assert_eq!(converged_iterations(solves.iter()), 164 + 29 + 111);
+    }
+
+    /// gh#776: the cold exact product's verdict, every branch of
+    /// [`cold_verdict`]. The equality alone when it converged; the
+    /// inequality when it converged after the equality failed, or after the
+    /// equality was refused; the equality's when both failed, as before the
+    /// inequality ran after a failure.
+    #[test]
+    fn the_cold_verdict_prefers_a_converged_inequality() {
+        use ApplicationReturnStatus as S;
+        let st = |c: Option<Captured>| c.map(|c| (c.status, c.x.len()));
+        let eq_ok = cap(S::SolveSucceeded, vec![1.0]);
+        assert_eq!(st(cold_verdict(&[eq_ok])), Some((S::SolveSucceeded, 1)));
+        let eq_fail = cap(S::InfeasibleProblemDetected, vec![1.0]);
+        let ineq_ok = cap(S::SolveSucceeded, vec![1.0, 2.0]);
+        assert_eq!(
+            st(cold_verdict(&[eq_fail.clone(), ineq_ok])),
+            Some((S::SolveSucceeded, 2))
+        );
+        let ineq_fail = cap(S::MaximumIterationsExceeded, vec![1.0, 2.0]);
+        assert_eq!(
+            st(cold_verdict(&[eq_fail, ineq_fail.clone()])),
+            Some((S::InfeasibleProblemDetected, 1))
+        );
+        let eq_refused = cap(S::NotEnoughDegreesOfFreedom, Vec::new());
+        assert_eq!(
+            st(cold_verdict(&[eq_refused, ineq_fail])),
+            Some((S::MaximumIterationsExceeded, 2))
+        );
+        assert!(cold_verdict(&[]).is_none());
     }
 
     /// The exact stage refused before iteration 0 with a proven verdict and
