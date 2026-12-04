@@ -85,8 +85,12 @@ unsafe extern "C" fn hs008_jac(
             std::slice::from_raw_parts_mut(j_col, 4).copy_from_slice(&[0, 1, 0, 1]);
         } else {
             let x = std::slice::from_raw_parts(x, 2);
-            std::slice::from_raw_parts_mut(values, 4)
-                .copy_from_slice(&[2.0 * x[0], 2.0 * x[1], x[1], x[0]]);
+            std::slice::from_raw_parts_mut(values, 4).copy_from_slice(&[
+                2.0 * x[0],
+                2.0 * x[1],
+                x[1],
+                x[0],
+            ]);
         }
     }
     1
@@ -113,8 +117,11 @@ unsafe extern "C" fn hs008_h(
             std::slice::from_raw_parts_mut(j_col, 3).copy_from_slice(&[0, 0, 1]);
         } else {
             let l = std::slice::from_raw_parts(lambda, 2);
-            std::slice::from_raw_parts_mut(values, 3)
-                .copy_from_slice(&[2.0 * l[0], l[1], 2.0 * l[0]]);
+            std::slice::from_raw_parts_mut(values, 3).copy_from_slice(&[
+                2.0 * l[0],
+                l[1],
+                2.0 * l[0],
+            ]);
         }
     }
     1
