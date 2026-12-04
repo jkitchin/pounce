@@ -216,8 +216,11 @@ no answer on either: MacMPEC goes from 137 at the best known value, 10 better
 and 4 worse to 136, 12 and 3, and one CALIPSO bunny-hop start improves.
 
 Once an answer is in hand, the exact stage is a second opinion and runs on
-a budget: three times the iterations spent so far, at least 200 (never more
-than your `max_iter`). The relaxed path is budgeted once the continuation
+a budget: three times the iterations spent so far by solves that converged,
+at least 200 (never more than your `max_iter`). A solve that failed, at its
+iteration limit or in restoration, does not grow later budgets; on the
+gh#776 startup column that rule cut the iterations to the same answer by 44%.
+The relaxed path is budgeted once the continuation
 has answered with a tight S point, the cold solve once the continuation or
 the relaxed path has. With no answer in hand (the continuation failed, or
 found only a W point or one inside the tolerance band) the stage runs in

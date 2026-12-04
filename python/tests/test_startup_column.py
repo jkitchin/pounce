@@ -165,6 +165,51 @@ def test_hessian_matches_finite_differences_of_the_lagrangian_gradient():
     assert np.allclose(hess, 0.5 * (fd + fd.T), rtol=1e-5, atol=1e-5)
 
 
+def _reflux_transcription():
+    return sc.transcribe(COL, 2, 2.0, stages=(1, 1), q_fixed=sc.Q_REF, reflux=(0.0, 1.0),
+                         product_weight=1.0, purity=0.78)
+
+
+def test_reflux_derivatives_match_finite_differences():
+    tr = _reflux_transcription()
+    v = _trial_point(tr)
+    for k in range(tr.n_elements):
+        v[tr.reflux_index(k)] = 0.6 + 0.1 * k
+    rows, cols = tr.jacobianstructure()
+
+    def jacobian(x):
+        jac = np.zeros((tr.m, tr.n))
+        np.add.at(jac, (rows, cols), tr.jacobian(x))
+        return jac
+
+    fd = np.stack([_central(tr.constraints, v, j) for j in range(tr.n)], axis=1)
+    assert np.allclose(jacobian(v), fd, rtol=1e-6, atol=1e-6)
+    gfd = np.array([_central(tr.objective, v, j) for j in range(tr.n)])
+    assert np.allclose(tr.gradient(v), gfd, rtol=1e-6, atol=1e-6)
+    # The purity row is the last one and depends on the reflux.
+    assert np.abs(jacobian(v)[-1, [tr.reflux_index(k) for k in range(2)]]).min() > 0
+
+    lam = np.random.default_rng(3).standard_normal(tr.m)
+    hr, hc = tr.hessianstructure()
+    hess = np.zeros((tr.n, tr.n))
+    np.add.at(hess, (hr, hc), tr.hessian(v, lam, 0.7))
+    hess = hess + np.tril(hess, -1).T
+    fd = np.stack([_central(lambda x: 0.7 * tr.gradient(x) + jacobian(x).T @ lam, v, j)
+                   for j in range(tr.n)], axis=1)
+    assert np.allclose(hess, 0.5 * (fd + fd.T), rtol=1e-5, atol=1e-5)
+
+
+def test_total_reflux_draws_nothing():
+    tr = _reflux_transcription()
+    v = _trial_point(tr)
+    for k in range(tr.n_elements):
+        v[tr.reflux_index(k)] = 1.0
+    assert np.allclose(tr.distillate(v), 0.0)
+    v[tr.reflux_index(0)] = 0.5
+    d = tr.distillate(v)
+    assert d[0, 1] > 0 and 0 < d[0, 0] < d[0, 1] and np.allclose(d[1], 0.0)
+
+
 def test_pairs_are_declared_per_point_and_per_element():
     tr = sc.transcribe(COL, 4, 4.0, stages=(1, 2, 1))
     # Per point: two phase pairs per stage and the tray's weir pair.

@@ -30,7 +30,18 @@ changes.
   event order (the boiling front reaches the top before the trays fill from
   the top down) and their steady plate temperatures. `transcribe` takes an
   energy objective (`energy_weight`, the total reboiler heat) and a top-tray
-  purity bound (`top_purity`) with the duty free in every element.
+  purity bound (`top_purity`) with the duty free in every element; measured,
+  the column has about 1% to gain from the duty, with or without the
+  optional wall losses (`ua_reboiler`, `ua_tray`, `LOSSY_UA`), which is the
+  size of the discretization error, and the optimizer's points do not
+  survive the oracle. `transcribe(reflux=..., product_weight=..., purity=...)`
+  adds a reflux fraction per element, the distillate as Radau quadratures and
+  a cumulative purity row. Against Ipopt 3.11.9 on the same transcription,
+  POUNCE is the only solver that returns the exact startup simulation from
+  the oracle guess (class S); Ipopt with products, a Scholtes homotopy or a
+  hand-lifted form fails or reports a relaxed point with wrong physics. On
+  the reflux problem neither solver has an exact answer: hand-lifted Ipopt
+  reports the relaxed point as success, POUNCE returns it uncertified.
   Docs: `docs/src/startup-column.md`.
 - **A vented flash drum as a dynamic MPCC, Gate 2 of gh#776
   (`pounce.examples.dynamic_flash`).** Gate 1's flash, with its rows and
@@ -92,6 +103,16 @@ changes.
   boundary.
 
 ### Fixed
+- **MPCC ladder budgets count converged solves only (gh#776).** Each later
+  stage's iteration budget, and the branch polish's, was sized from all the
+  iterations spent so far, failed solves included, so a stage that hit its
+  limit grew the budget of every stage after it. On the gh#776 startup column
+  that took the simulation from the oracle guess from 7620 to 13651
+  iterations (972 to 1861 s) for the same class S answer, and the reflux
+  problem from 9599 to 14292. Across 167 MacMPEC models no status, objective
+  or iteration count moves (ladder total 76972 to 76804); in the fixture
+  sweep one line moves, `lbfgs cc:design_cent_3`, 9550 to 5383 ladder
+  iterations with the same answer.
 - **`phase_envelope.cubic_real_root` no longer returns a NaN derivative
   under `jit(vmap(jacfwd(.)))`.** It picked the Peng-Robinson root with
   `jnp.min`/`jnp.max`, whose JVP divides by the count of entries equal to the

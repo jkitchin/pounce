@@ -5,8 +5,9 @@ methanol-water batch column started from cold. Its trays go from dry to wet
 and from subcooled to boiling, and the transcription must not change size
 while they do. This page builds that column in two steps, one tray and then
 five, under a total condenser at total reflux, and checks each against an
-independent simulation. It then poses the startup objective: the least
-reboiler heat that puts the top tray on specification by a deadline. The
+independent simulation. It then poses two startup objectives, the least
+reboiler heat and the most methanol drawn under a reflux policy, and
+compares POUNCE with Ipopt on the same transcription. The
 model is in `pounce.examples.startup_column`; the tests are in
 `python/tests/test_startup_column.py`.
 
@@ -211,12 +212,14 @@ complementarity 9.1e-9, in 394 iterations (546 s). With the duty fixed the
 objective is zero, so that certificate is not evidence of anything here:
 any feasible point is stationary with zero multipliers.
 
-A start that is not exact does not work on this column. From the oracle
-guess the infeasibility starts at 5.6e5, and with user scaling at 1.7e-4.
-POUNCE's first NLP relaxes every pair (`tau = 1`), which gives the dry
-trays' weir variables room to grow, and the solve wanders to the iteration
-limit. Hence `solve_startup` marches to an exact start and asks POUNCE to
-keep the pairs exact.
+POUNCE also solves it without the march. From the oracle guess (60 min, 19
+elements, `nlp_scaling_method=user-scaling`) with the default
+`complementarity_strategy=both`, it returns status 0, class S, violation
+7e-15 and complementarity 9.2e-9, with every onset at the oracle's. It takes
+17 solves of its MPCC ladder and 7620 iterations (972 s). Without user
+scaling the infeasibility at that guess starts at 5.6e5 and the first
+relaxed solve wanders; with it, the ladder gets there. The march is still the
+cheap route, and `solve_startup` takes it.
 
 ## The startup objective
 
@@ -244,13 +247,148 @@ starts, and slower boiling spends less of it, 18% less at 80 kJ/min than at
 which meets the spec just at the deadline, 24 kJ (0.3%) below `Q_REF`.
 
 The objective is therefore nearly flat in the duty, and its optimum sits on
-the deadline. Results of the optimization are pending.
+the deadline.
+
+### What the optimizer found: nothing it could keep
+
+The oracle bounds what a duty profile can save. Heat at full duty to the
+bubble point, then boil at a constant duty:
+
+| boiling duty [kJ/min] | heat after the bubble point [kJ] |
+| ---: | ---: |
+| 80 | 945.9 |
+| 40 | 917.3 |
+| 20 | 900.5 |
+| 10 | 890.4 (spec at 109 min, past the deadline) |
+
+Each halving saves less, and within 75 min the floor is about 895 kJ after
+the bubble point, about 8920 kJ in all. That is 50 kJ (0.5%) below the best
+constant duty.
+
+The free-duty optimization on five trays did not find a point that survives
+the oracle:
+
+* **On the coarse mesh** it reached about 800 kJ after the bubble point, 90
+  kJ under the oracle's floor for any constant boiling duty. A time-varying
+  duty cannot plausibly gain that much on a curve this flat.
+* **On a finer mesh** it stopped at 8953 kJ, showing exactly 95.00% at the top.
+  Re-run in the oracle under the same duty profile, the top tray reaches
+  94.72% at 75 min, and the holdups differ by up to 0.28 mol. The optimizer
+  boils late (about 120 kJ/min to 67 min, then 150 kJ/min), moves the free
+  element lengths so that the coarse elements cover the fastest transient,
+  and puts a sawtooth in the duty where the element length jumps. Those are
+  features of the mesh, not of the column.
+
+So the signal, about 50 kJ, is the size of the discretization error, about
+20 kJ equivalent at the purity spec. Wall losses do not change that.
+`Column(ua_reboiler=..., ua_tray=...)` adds them, and `LOSSY_UA` holds
+estimates for this column (11 kJ/min from the reboiler at its bubble point,
+7% of `Q_REF`). The oracle sweep with losses, 95% spec, 75 min:
+
+| policy | heat [kJ] |
+| --- | ---: |
+| constant 120 kJ/min | 9486 (misses the deadline) |
+| constant 160 kJ/min | 9380 |
+| constant 240 kJ/min | 9300 |
+| constant 400 kJ/min, the best constant | 9283 |
+| idle cold, heat at 400, boil at 240 | 9222 |
+| idle cold, heat at 400, boil at 160 | 9202 |
+| idle cold, heat at 400, boil at 120 | 9203 |
+| idle cold, heat at 400, boil at 40 | 9407 |
+
+The best profile saves 83 kJ (0.9%) over the best constant duty. Heating
+fast already avoids most of the losses, and idling cold costs nothing, so the
+start time is not determined. With total reflux and only the duty to
+control, this column has about 1% to optimize. The energy objective stays
+in the code as a measured negative result.
+
+## Reflux control
+
+The lever that does move the product is the reflux.
+`transcribe(..., reflux=(0, 1), product_weight=1, purity=spec)` adds a reflux
+fraction `r_k` per element. The condenser returns `r V` and draws `(1 - r) V`
+as distillate. The distillate's methanol and total are Radau quadratures of
+the top vapor, so they add no states. The objective maximizes the methanol
+drawn, and one row holds the cumulative distillate at `spec` or better.
+
+The case run here is one tray, `Q_REF`, a 120 min horizon on stages
+`(4, 1, 8, 12)`, and a 0.78 purity spec. The start is the simulation at a
+constant `r = 0.8`, which draws 53 mol.
+
+POUNCE returns status 1 with no certificate after 7 solves. Its point draws
+41.61 mol of methanol in 53.34 mol, at the 0.78 spec. That point satisfies
+each product only to 1e-6, and on this model that is enough slack to fake a
+phase change: re-run in the oracle, the same policy gives 41.77 mol at
+0.77955, just short of the spec. A constant `r = 0.81` gives 41.79 mol at the
+same purity, so the optimum is essentially constant reflux. The only
+non-constant part is `r` chattering during the first three minutes, which
+the optimizer gets from short elements, not from the column. POUNCE's
+refusal to certify the point is the correct answer: the exact problem has 35
+biactive pairs at this point, and no tightening step reached an exactly
+complementary one.
+
+## POUNCE against Ipopt
+
+The same transcription and start, one tray, against Ipopt 3.11.9 via cyipopt.
+Ipopt sees the pairs written three ways: as products `G H <= eps`, as a
+Scholtes homotopy that tightens `eps`, and hand-lifted. The hand-lifted form
+is POUNCE's own reformulation, written out: a variable `w = g` for each
+paired row with 8 or more Jacobian entries, and the product on `G w`.
+`bound_relax_factor=0` and `honor_original_bounds=yes`, which POUNCE sets for
+declared pairs, were also tried on Ipopt.
+
+| solver | startup simulation, from the oracle guess | reflux, from the `r = 0.8` start |
+| --- | --- | --- |
+| Ipopt, products `<= 0` | iteration limit, violation 0.26 | iteration limit, violation 0.04, misses the spec |
+| Ipopt, products, POUNCE's bound options | iteration limit, violation 0.59 | iteration limit, violation 0.31, misses the spec |
+| Ipopt, Scholtes | converges to `eps = 1e-4`, fails at every tighter step | fails at `eps = 1e-4` and `1e-6` |
+| Ipopt, products `<= 1e-6` | not run | iteration limit (822 s), violation 3e-3 |
+| Ipopt, hand-lifted, `eps = 1e-6` | succeeds (12 s), but the dry tray boils 25 min early | succeeds (36 s): 41.61 mol at 0.780, the same relaxed point as POUNCE's |
+| Ipopt, hand-lifted, `eps = 1e-8` or `0` | iteration limit (275 s, 312 s) | iteration limit (552 s), violation 0.56 |
+| POUNCE, declared pairs | status 0, class S, onsets at the oracle's (972 s) | status 1, uncertified: the relaxed point (1702 s) |
+
+What this shows:
+
+* **On the simulation POUNCE has a real advantage.** It is the only run that
+  returns the exact answer. Every Ipopt form fails, or succeeds at
+  `eps = 1e-6`, where the slack lets a dry tray boil 25 min before the oracle
+  says it does, a wrong answer reported as a success.
+* **Lifting explains most of the rest.** Hand-lifted, Ipopt reaches
+  relaxed points at `eps = 1e-6`, and faster than POUNCE. Without lifting it does
+  not. POUNCE lifts from the declared pairs on its own, so a user does not
+  have to know the reformulation.
+* **On the reflux problem neither solver has an exact answer.** Ipopt
+  reports the relaxed point as success; POUNCE returns the same point at
+  status 1 and says it is not certified.
+* **POUNCE is slow here.** About 145 ms per iteration, 61 ms of it the
+  Python Hessian callback, and most of the iterations go to ladder stages
+  that end at their iteration limit.
+
+### The ladder fix this column prompted
+
+The ladder sized each stage's iteration budget from the iterations spent so
+far, counting solves that had failed. On this column a failed continuation
+(2020 iterations) and exact finishes at the limit (3000 each) grew every
+later budget, and a later stage that could not succeed spent that budget in
+full. Budgets now count only the iterations of converged solves
+(`mpcc_driver::converged_iterations`). Measured against the previous
+driver, same starts:
+
+| run | iterations before | after | answer |
+| --- | ---: | ---: | --- |
+| simulation, from the oracle guess | 13651 (1861 s) | 7620 (972 s) | unchanged, class S |
+| reflux | 14292 | 9599 (1702 s) | unchanged point, status 1 |
+| MacMPEC, 167 models | 76972 | 76804 | no status, objective or iteration count moved |
+| fixture sweep, 306 lines | | | one line moved: `lbfgs cc:design_cent_3`, 9550 to 5383 ladder iterations, same answer |
+
+In MacMPEC 60 models reach a budgeted stage after a failed solve; two moved
+inside the ladder (`bem-milanc30-s` 1477 to 1341, `incid-set2c-8` 1431 to
+1399 ladder iterations), with the same final answer.
 
 ## What is not done yet
 
-* **The optimization result.** The free-duty solve on five trays has to be
-  run to completion and checked against the constant-duty sweep, and the
-  oracle re-run under the optimal duty profile.
+* **An exact answer on the reflux problem.** The relaxed point is not
+  exactly complementary, and neither solver gets from it to one that is.
 * **Ten or twenty trays.** `Column(n_trays=...)` builds them; five have been
   solved. Each tray adds one onset and one short mesh stage.
 * **A published trajectory.** The comparison with Elgue et al. is
