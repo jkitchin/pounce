@@ -1447,7 +1447,7 @@ fn solve_mpcc_on_run_clock(
             if let Some(rows) = start.lambda.get_mut(m_inner..) {
                 rows.fill(0.0);
             }
-            let budget = finish_budget(solves.iter().map(|s| s.budget_iterations).sum());
+            let budget = finish_budget(converged_iterations(solves.iter()));
             let c = branch_solve(
                 app,
                 MpccStage::Polish,
@@ -1757,11 +1757,27 @@ fn bounded_b_check(app: &IpoptApplication, inp: &CertificateInput<'_>) -> BCheck
     )
 }
 
-/// Iterations the solves of `stage` have spent so far.
+/// Iterations the converged solves of `stage` have spent so far: what the
+/// stage's budgets are proportional to.
+///
+/// Only converged solves count. A budget scales a later solve to the work
+/// that produced the point it starts from or competes with, and a solve that
+/// stopped at its cap or failed produced none: counted, its `max_iter` set
+/// the next budget to `max_iter` again, so one stall paid for the next.
+/// Measured on gh#776's methanol-water startup column (323 and 425 pairs),
+/// where it compounded: a cold exact product, an exact finish and a polish
+/// each ran 2,800-3,000 iterations to no effect, 46% of one run's
+/// iterations after its S answer was in hand. This is the rule the warm
+/// rungs already follow ([`warm_rung_max_iter`]: "the attempt that produced
+/// the previous rung's point").
 fn iterations_of(solves: &[MpccSolveRecord], stage: MpccStage) -> usize {
+    converged_iterations(solves.iter().filter(|s| s.stage == stage))
+}
+
+/// [`MpccSolveRecord::budget_iterations`] summed over the converged solves.
+fn converged_iterations<'a>(solves: impl Iterator<Item = &'a MpccSolveRecord>) -> usize {
     solves
-        .iter()
-        .filter(|s| s.stage == stage)
+        .filter(|s| converged(s.status))
         .map(|s| s.budget_iterations)
         .sum()
 }
@@ -2023,6 +2039,39 @@ mod tests {
             z_u: Vec::new(),
             lambda: Vec::new(),
         }
+    }
+
+    fn rec(stage: MpccStage, status: ApplicationReturnStatus, its: usize) -> MpccSolveRecord {
+        MpccSolveRecord {
+            stage,
+            tau: None,
+            status,
+            iterations: its,
+            budget_iterations: its,
+            max_abs_product: 0.0,
+            seconds: 0.0,
+        }
+    }
+
+    /// A budget reads only converged solves: a stall at `max_iter` produced
+    /// no point, and counting it handed the next solve `max_iter` again.
+    /// Both branches: a converged solve counts, a capped or failed one does
+    /// not, and another stage's never does.
+    #[test]
+    fn budgets_count_converged_solves_only() {
+        use ApplicationReturnStatus as S;
+        let solves = vec![
+            rec(MpccStage::Continuation, S::SolveSucceeded, 164),
+            rec(MpccStage::Continuation, S::MaximumIterationsExceeded, 3000),
+            rec(MpccStage::Continuation, S::SolvedToAcceptableLevel, 29),
+            rec(MpccStage::Continuation, S::InfeasibleProblemDetected, 2777),
+            rec(MpccStage::Exact, S::SolveSucceeded, 111),
+            rec(MpccStage::Exact, S::RestorationFailed, 2020),
+        ];
+        assert_eq!(iterations_of(&solves, MpccStage::Continuation), 164 + 29);
+        assert_eq!(iterations_of(&solves, MpccStage::Exact), 111);
+        assert_eq!(iterations_of(&solves, MpccStage::Penalty), 0);
+        assert_eq!(converged_iterations(solves.iter()), 164 + 29 + 111);
     }
 
     /// The exact stage refused before iteration 0 with a proven verdict and
