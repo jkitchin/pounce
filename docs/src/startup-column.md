@@ -342,6 +342,11 @@ this column's other instances.
 
 ## POUNCE against Ipopt
 
+**Preliminary.** These runs used Ipopt 3.11.9, no penalty formulation, and a
+model, mesh and starts chosen while developing POUNCE's side. A fixed-protocol
+comparison against Ipopt 3.14 with the standard reformulations, penalty
+included, replaces it: `dev-notes/startup-column-comparison-protocol.md`.
+
 The same transcription and start, one tray, against Ipopt 3.11.9 via cyipopt.
 Ipopt sees the pairs written three ways: as products `G H <= eps`, as a
 Scholtes homotopy that tightens `eps`, and hand-lifted. The hand-lifted form
