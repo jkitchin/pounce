@@ -392,7 +392,7 @@ impl AlphaForY {
                 .max(alpha_dual)
                 .min(alpha_star.max(alpha_primal.min(alpha_dual)))
         } else {
-            alpha_star.max(0.0).min(1.0)
+            alpha_star.clamp(0.0, 1.0)
         }
     }
 }
