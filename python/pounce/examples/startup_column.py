@@ -1111,7 +1111,10 @@ def transcribe(
 
     tr._f = jax.jit(jax.vmap(element))
     tr._jf = jax.jit(jax.vmap(jax.jacfwd(element)))
-    tr._hf = jax.jit(jax.vmap(jax.jacfwd(jax.jacfwd(element_lag, argnums=0), argnums=0)))
+    # Forward over reverse: one reverse sweep per block column. Forward over
+    # forward costs a pass per pair of columns and was 18x slower on gh#776's
+    # reflux problem (59 ms against 3 ms per call, 66-wide blocks).
+    tr._hf = jax.jit(jax.vmap(jax.jacfwd(jax.grad(element_lag, argnums=0), argnums=0)))
     if n_r:
         tr._gf = jax.jit(jax.vmap(drawn))
         tr._jgf = jax.jit(jax.vmap(jax.jacfwd(drawn)))

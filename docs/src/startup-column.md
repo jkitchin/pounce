@@ -360,9 +360,13 @@ What this shows:
 * **On the reflux problem neither solver has an exact answer.** Ipopt
   reports the relaxed point as success; POUNCE returns the same point at
   status 1 and says it is not certified.
-* **POUNCE is slow here.** About 145 ms per iteration, 61 ms of it the
-  Python Hessian callback, and most of the iterations go to ladder stages
-  that end at their iteration limit.
+* **POUNCE is slow here.** Most of the iterations go to ladder stages that
+  end at their iteration limit. The runs above took about 145 ms per
+  iteration, 61 ms of it the example's Python Hessian callback, which
+  differentiated forward over forward. Forward over reverse gives the same
+  Hessian (to 1e-13 relative on 15 points from these solves) in 3 ms
+  instead of 59; the example now uses it, and the wall times above predate
+  that.
 
 ### The ladder fix this column prompted
 

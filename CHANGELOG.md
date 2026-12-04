@@ -42,6 +42,8 @@ changes.
   hand-lifted form fails or reports a relaxed point with wrong physics. On
   the reflux problem neither solver has an exact answer: hand-lifted Ipopt
   reports the relaxed point as success, POUNCE returns it uncertified.
+  The column's Hessian callback differentiates forward over reverse, 18x
+  faster per call than the forward-over-forward it shipped with.
   Docs: `docs/src/startup-column.md`.
 - **A vented flash drum as a dynamic MPCC, Gate 2 of gh#776
   (`pounce.examples.dynamic_flash`).** Gate 1's flash, with its rows and
