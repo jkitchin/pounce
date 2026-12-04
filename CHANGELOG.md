@@ -117,6 +117,9 @@ changes.
   factors and hits the iteration limit with them at 1, in POUNCE and in
   Ipopt alike. Models without user scaling are unchanged (fixture sweep
   empty; neither the fixtures nor MacMPEC carry scaling factors on an MPCC).
+  It is not free everywhere: on the small QPEC that the C interface tests
+  under user scaling it takes 148 iterations against 83 with the products
+  at 1 (139 unscaled), for a point 70 times closer to the answer.
 - **The cold exact product tries `G·H <= 0` after `G·H = 0` fails.** It
   used to only when the equality was refused. On the same column the
   equality fails where the inequality converges. The inequality's verdict
