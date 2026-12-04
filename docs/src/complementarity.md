@@ -190,7 +190,11 @@ first one that *answers* winning:
 2. **Exact** — two solves from your start. A relaxed path: `G·H <= 1e-6`,
    one warm step to `1e-8`, then the same exact finish as the continuation.
    And, until the continuation and that path both hold an exact answer,
-   the exact product solved cold, `G·H = 0` (with the same fallback).
+   the exact product solved cold, `G·H = 0`, followed by `G·H <= 0` when
+   the equality is refused or fails. The two have the same feasible set,
+   but on the startup column's reflux problem (gh#776) the equality fails
+   where the inequality converges; the inequality's verdict stands when it
+   converges, the equality's when both fail.
 3. **Penalty** — the complementarity products moved into the objective with
    an exact ℓ₁ weight; run only if neither of the first two answers.
 
@@ -405,6 +409,20 @@ entries), lifting cuts the floating-point work of each factorization from
 the default solve falls from 89 s to 24 s. `complementarity_strategy=
 continuation` falls from 26 s to 1.6 s. Both reach a lower objective than
 unlifted (−7.0786 against −7.0137).
+
+Width is not the only reason to lift. On the startup column's reflux
+problem (gh#776) the paired rows are energy and equilibrium rows of a few
+entries each, so `auto` lifts few of them, and the declared route does not
+answer: it reports a relaxed point the oracle rejects. With
+`complementarity_lift=yes` it returns a strongly stationary answer the
+oracle confirms. Set `yes` when the paired rows are nonlinear and the
+default does not answer.
+
+A product row's scale is its pair's row scale times its variable's
+(`d_g[row]·d_x[var]`), so under `nlp_scaling_method=user-scaling` the
+product stays in scale with the row it pairs. It used to be fixed at 1; on
+the same column that alone made the lifted model fail, in POUNCE and Ipopt
+alike. Without user scaling both factors are 1, as before.
 
 The ℓ1 penalty stage (the last resort when no formulation answers) always
 solves the model unlifted. The penalty makes every equality row elastic,

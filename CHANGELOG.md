@@ -36,15 +36,16 @@ changes.
   size of the discretization error, and the optimizer's points do not
   survive the oracle. `transcribe(reflux=..., product_weight=..., purity=...)`
   adds a reflux fraction per element, the distillate as Radau quadratures and
-  a cumulative purity row. Against Ipopt 3.11.9 on the same transcription,
-  POUNCE is the only solver that returns the exact startup simulation from
-  the oracle guess (class S); Ipopt with products, a Scholtes homotopy or a
-  hand-lifted form fails or reports a relaxed point with wrong physics. On
-  the reflux problem POUNCE returns an exact, strongly stationary optimum
-  (41.40 mol at the 0.78 spec, confirmed by the oracle, 0.3% above the best
-  constant reflux); Ipopt fails or reports the relaxed point as success.
-  That answer depends on the path: a run differing only by rounding in the
-  Hessian stopped at the relaxed point, uncertified.
+  a cumulative purity row. The reflux problem, one tray from the marched
+  simulation, is the demo, solved three ways: the plain lifted NCP
+  (`s·v <= 0`, Baumrucker, Renfro and Biegler 2008) reaches the
+  oracle-confirmed optimum, 41.40 mol at the 0.78 spec, in about 15 s with
+  POUNCE or with Ipopt 3.14.20; POUNCE with the pairs declared reaches it
+  with a strongly stationary certificate only under
+  `complementarity_lift=yes` (1615 s), and at the default ends at a relaxed
+  point the oracle rejects. An earlier comparison against Ipopt 3.11.9 is
+  withdrawn. `benchmarks/startup_column/` holds the cases, the lifted Ipopt
+  formulations and the oracle-based success test.
   The column's Hessian callback differentiates forward over reverse, 18x
   faster per call than the forward-over-forward it shipped with.
   Docs: `docs/src/startup-column.md`.
@@ -108,6 +109,21 @@ changes.
   boundary.
 
 ### Fixed
+- **MPCC product rows now scale with the rows they pair.** `MpccTnlp`
+  fixed every complementarity product row's scale at 1; under
+  `nlp_scaling_method=user-scaling` a product row now takes its pair's row
+  factor times its variable factor. On gh#776's reflux column the lifted
+  model converges in 125 iterations with the products at their rows'
+  factors and hits the iteration limit with them at 1, in POUNCE and in
+  Ipopt alike. Models without user scaling are unchanged (fixture sweep
+  empty; neither the fixtures nor MacMPEC carry scaling factors on an MPCC).
+- **The cold exact product tries `G·H <= 0` after `G·H = 0` fails.** It
+  used to only when the equality was refused. On the same column the
+  equality fails where the inequality converges. The inequality's verdict
+  stands when it converges, the equality's when both fail. Measured against
+  the previous driver: three `cc:` fixture lines take one more solve with
+  the same verdict and objective; on MacMPEC one model of 167 moved
+  (`flp4-1`, same status and zero objective, reported iterations 7 to 174).
 - **MPCC ladder budgets count converged solves only (gh#776).** Each later
   stage's iteration budget, and the branch polish's, was sized from all the
   iterations spent so far, failed solves included, so a stage that hit its

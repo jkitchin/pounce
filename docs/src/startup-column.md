@@ -7,7 +7,7 @@ while they do. This page builds that column in two steps, one tray and then
 five, under a total condenser at total reflux, and checks each against an
 independent simulation. It then poses two startup objectives, the least
 reboiler heat and the most methanol drawn under a reflux policy, and
-compares POUNCE with Ipopt on the same transcription. The
+solves the second by three routes, Ipopt among them. The
 model is in `pounce.examples.startup_column`; the tests are in
 `python/tests/test_startup_column.py`.
 
@@ -340,53 +340,69 @@ oracle puts just short of the spec, at 0.77955, and returned status 1,
 uncertified: correct, but not an answer. Expect the same sensitivity on
 this column's other instances.
 
-## POUNCE against Ipopt
+## One problem, three routes
 
-**Preliminary.** These runs used Ipopt 3.11.9, no penalty formulation, and a
-model, mesh and starts chosen while developing POUNCE's side. A fixed-protocol
-comparison against Ipopt 3.14 with the standard reformulations, penalty
-included, replaces it: `dev-notes/startup-column-comparison-protocol.md`.
+The reflux problem above is the demo: one tray, cold start, the tray going
+dry to wet, and an optimum the oracle can check. It is solved here from the
+marched `r = 0.8` simulation by three routes, each solver at its default
+linear solver, `tol = 1e-8`, `max_iter = 3000`, user scaling
+(`benchmarks/startup_column/`, case `P2-sim-r0.8`):
 
-The same transcription and start, one tray, against Ipopt 3.11.9 via cyipopt.
-Ipopt sees the pairs written three ways: as products `G H <= eps`, as a
-Scholtes homotopy that tightens `eps`, and hand-lifted. The hand-lifted form
-is POUNCE's own reformulation, written out: a variable `w = g` for each
-paired row with 8 or more Jacobian entries, and the product on `G w`.
-`bound_relax_factor=0` and `honor_original_bounds=yes`, which POUNCE sets for
-declared pairs, were also tried on Ipopt.
+* **POUNCE with the pairs declared**, which picks the formulation itself;
+* **POUNCE on the plain lifted NCP**: a slack `s = G(x)` per pair and the
+  row `s·v <= 0`, the standard reformulation (Baumrucker, Renfro and
+  Biegler 2008), written out by hand;
+* **Ipopt 3.14.20 (conda-forge, MUMPS) on the same lifted NCP**, as an
+  outside reference.
 
-| solver | startup simulation, from the oracle guess | reflux, from the `r = 0.8` start |
-| --- | --- | --- |
-| Ipopt, products `<= 0` | iteration limit, violation 0.26 | iteration limit, violation 0.04, misses the spec |
-| Ipopt, products, POUNCE's bound options | iteration limit, violation 0.59 | iteration limit, violation 0.31, misses the spec |
-| Ipopt, Scholtes | converges to `eps = 1e-4`, fails at every tighter step | fails at `eps = 1e-4` and `1e-6` |
-| Ipopt, products `<= 1e-6` | not run | iteration limit (822 s), violation 3e-3 |
-| Ipopt, hand-lifted, `eps = 1e-6` | succeeds (12 s), but the dry tray boils 25 min early | succeeds (36 s): 41.61 mol at 0.780, the same relaxed point as POUNCE's |
-| Ipopt, hand-lifted, `eps = 1e-8` or `0` | iteration limit (275 s, 312 s) | iteration limit (552 s), violation 0.56 |
-| POUNCE, declared pairs | status 0, class S, onsets at the oracle's (972 s) | status 0, class S, verified in the oracle (540 s) |
+| route | status | iterations | time | methanol [mol] | oracle | stationarity |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| Ipopt, lifted NCP | success | 114 | 13 s | 41.400 | agrees (41.400 at 0.77999) | not classified |
+| POUNCE, lifted NCP | success | 125 | 16 s | 41.400 | agrees | not classified |
+| POUNCE, declared pairs, `complementarity_lift=yes` | success | 19285 | 1615 s | 41.398 | agrees (41.399 at 0.77999) | S, 66 biactive |
+| POUNCE, declared pairs, default | acceptable | 25629 | 2123 s | 41.609 | rejects (purity 0.77955) | none |
 
-What this shows:
+The plain lifted NCP is the fast route, for either solver. POUNCE's
+declared route adds the strongly stationary certificate, which the plain
+NLP cannot give (every pair violates the constraint qualifications, so its
+multipliers are not MPCC multipliers), but only with every pair lifted, and
+at a hundred times the cost. At the default it does not answer.
 
-* **On the simulation POUNCE has a real advantage.** It is the only run that
-  returns the exact answer. Every Ipopt form fails, or succeeds at
-  `eps = 1e-6`, where the slack lets a dry tray boil 25 min before the oracle
-  says it does, a wrong answer reported as a success.
-* **Lifting explains most of the rest.** Hand-lifted, Ipopt reaches
-  relaxed points at `eps = 1e-6`, and faster than POUNCE. Without lifting it does
-  not. POUNCE lifts from the declared pairs on its own, so a user does not
-  have to know the reformulation.
-* **On the reflux problem only POUNCE has an exact answer.** Ipopt fails or
-  reports the relaxed point as success. POUNCE returns an exactly
-  complementary, strongly stationary optimum that the oracle confirms. An
-  earlier POUNCE run on a slightly different path stopped at the relaxed
-  point instead and labelled it uncertified, so this is not robust.
-* **POUNCE is slow here.** Most of the iterations go to ladder stages that
-  end at their iteration limit. The runs above took about 145 ms per
-  iteration, 61 ms of it the example's Python Hessian callback, which
-  differentiated forward over forward. Forward over reverse gives the same
-  Hessian (to 1e-13 relative on 15 points from these solves) in 3 ms
-  instead of 59; the example now uses it. The reflux wall time (540 s) is
-  with it; the simulation's (972 s) predates it.
+Two POUNCE defects came out of this, both fixed:
+
+* **The product rows were unscaled.** `MpccTnlp` fixed every product row's
+  scale at 1. Under user scaling that leaves the product out of scale with
+  the row it pairs. On the lifted NCP, with the product rows at their rows'
+  factors the solve takes 125 iterations, with those factors halved or
+  doubled 245 and 230, and at 1 it hits the iteration limit, in POUNCE and
+  in Ipopt 3.14 alike, although the factors dropped lie only between 0.28
+  and 1. A product row now takes `d_g[row]·d_x[var]`.
+* **The cold exact solve never tried the inequality after a failure.** It
+  solved `G·H = 0` and moved to `G·H <= 0` only if the equality was refused.
+  On the lifted NCP the equality form fails (2910 iterations, violation
+  0.022) where the inequality converges. The inequality now also runs after
+  a failed equality. With every pair lifted it converges in 592 iterations,
+  complementary to 1e-12.
+
+Neither fixture corpus can reach the first fix: no MPCC fixture and none of
+the 167 MacMPEC models carries scaling factors, so the fixture sweep diffs
+empty and the two unit tests in `mpcc.rs` are the evidence for the scaled
+branch. The second moves three `cc:` fixture lines (one more solve each,
+same verdict and objective) and one MacMPEC model (`flp4-1`: same status,
+objective 1e-11 against 1e-13, reported iterations 7 to 174).
+
+What still fails is the default lifting. `complementarity_lift=auto` lifts
+only rows with 8 or more Jacobian entries, and this column's paired rows
+are narrower, so most pairs stay unlifted and the declared route ends at a
+relaxed point. With `yes` it answers. Changing the default moves MacMPEC,
+where `auto` was chosen, and needs its own measurement
+(`dev-notes/known-limitations.md`).
+
+An earlier comparison on this column against Ipopt 3.11.9 is withdrawn: it
+did not scale Ipopt's product rows as its rows, and the fixed-protocol
+comparison planned to replace it
+(`dev-notes/startup-column-comparison-protocol.md`) was stopped in favour
+of this one problem.
 
 ### The ladder fix this column prompted
 
@@ -412,10 +428,9 @@ inside the ladder (`bem-milanc30-s` 1477 to 1341, `incid-set2c-8` 1431 to
 
 ## What is not done yet
 
-* **A robust exact answer on the reflux problem.** POUNCE reaches it on
-  one path and stops at the relaxed point on another that differs by
-  rounding. Getting from a relaxed point with biactive pairs to an exact one
-  reliably is the open driver problem.
+* **The declared route at the default lifting.** See above. Also slow with
+  `yes`: most of its iterations go to ladder stages that end at their
+  iteration limit before the cold exact solve, which alone would answer.
 * **Ten or twenty trays.** `Column(n_trays=...)` builds them; five have been
   solved. Each tray adds one onset and one short mesh stage.
 * **A published trajectory.** The comparison with Elgue et al. is

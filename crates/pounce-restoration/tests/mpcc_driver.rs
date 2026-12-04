@@ -1723,8 +1723,11 @@ fn the_exact_stage_runs_its_relaxed_path_and_the_cold_exact_product() {
         "{:?}",
         failed.solves
     );
-    assert_eq!(exact.len(), 2, "{:?}", failed.solves);
+    // The cold `G·H = 0` fails too, so `G·H <= 0` follows it (gh#776): it
+    // used to run only when the equality was refused.
+    assert_eq!(exact.len(), 3, "{:?}", failed.solves);
     assert_eq!(exact[1].tau, None, "no cold solve: {:?}", failed.solves);
+    assert_eq!(exact[2].tau, None, "no cold `<= 0` solve: {:?}", failed.solves);
 }
 
 /// The exact stage's cold `G·H = 0` solve runs only until two exact answers

@@ -1,6 +1,14 @@
 # Startup column: POUNCE vs Ipopt, comparison protocol
 
-Status: **approved 2026-12-04; harness in `benchmarks/startup_column/`.** Written before any
+Status: **approved 2026-12-04, then stopped the same day** after the first
+40 of 96 cells, in favour of one demo problem solved three ways
+(`docs/src/startup-column.md`, "One problem, three routes"). Gate 3 of
+gh#776 asks for a validated case and an honest account of POUNCE's own
+routes, not a contest with Ipopt. The harness in `benchmarks/startup_column/`
+is kept; the success test's bound tolerance was made relative 1e-8 (both
+solvers relax bounds by that much by default), and its P1 holdup check is
+suspect (a class S point with onsets within 0.0007 min of the oracle's read
+1.6 mol off) and was not used. Kept as written below for the record. Written before any
 run, so that the starts, settings and success test are fixed before the
 results are seen. Everything measured on the column before this protocol
 (`docs/src/startup-column.md`, "POUNCE against Ipopt") is preliminary: Ipopt
