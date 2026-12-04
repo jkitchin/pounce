@@ -267,3 +267,6 @@ docs/linkedin-v*.org
 
 # Claude Desktop extension bundles (scripts/build-mcpb.sh)
 /dist/
+# The gh#776 startup-column comparison harness is source; its .jsonl results
+# stay ignored.
+!/benchmarks/startup_column/*.py

@@ -1,6 +1,6 @@
 # Startup column: POUNCE vs Ipopt, comparison protocol
 
-Status: **draft for review, nothing run under it yet.** Written before any
+Status: **approved 2026-12-04; harness in `benchmarks/startup_column/`.** Written before any
 run, so that the starts, settings and success test are fixed before the
 results are seen. Everything measured on the column before this protocol
 (`docs/src/startup-column.md`, "POUNCE against Ipopt") is preliminary: Ipopt
@@ -38,16 +38,19 @@ Each start is built by a function in the harness from the frozen model,
 seeded where random; no start is chosen after a run.
 
 **P1, startup simulation** (duty fixed, objective zero, the MPCC is the
-simulation). 60 min horizon.
+simulation).
 
-| case | trays | mesh (stage element counts) | starts |
-| --- | ---: | --- | --- |
-| P1a | 1 | (4, 1, 8, 6), 19 elements | oracle guess; oracle guess with 5% multiplicative lognormal noise on every nonnegative variable, seeds 1-4 |
-| P1b | 5 | the five-tray mesh from the Results table, 38 elements | oracle guess |
+| case | trays | horizon | mesh (stage element counts) | starts |
+| --- | ---: | ---: | --- | --- |
+| P1a | 1 | 60 min | (4, 1, 8, 6), 19 elements | oracle guess; oracle guess with 5% multiplicative lognormal noise on every variable with a nonnegative lower bound (clipped to bounds), seeds 1-4 |
+| P1b | 5 | 75 min | (3, 1, 1, 1, 1, 1, 22, 8), 38 elements, as in the docs | oracle guess |
 
-The oracle guess is `initial_guess` with element lengths from the oracle's
-onsets (`oracle_onsets`, `nominal_lengths`): states from the independent
-simulation, not from a solve, and not complementary on the transcription.
+The oracle guess is `initial_guess` on the transcription with its element
+lengths pinned to the oracle's onsets plus a split (52 min for P1a, 56 min
+for P1b, the values used for the documented results): mesh stage durations
+`diff([0, onsets..., split, horizon])`. States come from the independent
+simulation, not from a solve, and are not complementary on the
+transcription. The solved problem has the lengths free.
 
 **P2, reflux optimization.** One tray, 120 min, stages (4, 1, 8, 12),
 `reflux = (0, 1)`, `product_weight = 1`, `purity = 0.78`.
@@ -56,6 +59,8 @@ simulation, not from a solve, and not complementary on the transcription.
 | --- | --- |
 | simulated, `r0` in {0.7, 0.8, 0.9} | the collocation march at constant reflux `r0`: feasible and complementary |
 | oracle guess, `r0` in {0.7, 0.8, 0.9} | `initial_guess(reflux=r0)` without the march: infeasible |
+
+Mesh stage durations as for P1, with the split at 60 min.
 
 Six starts. The 0.78 spec and the mesh are the ones already used; they are
 not re-chosen.
