@@ -377,11 +377,12 @@ driver, same starts:
 | run | iterations before | after | answer |
 | --- | ---: | ---: | --- |
 | simulation, from the oracle guess | 13651 (1861 s) | 7620 (972 s) | unchanged, class S |
-| reflux | 14292 | 9599 (1702 s) | unchanged point, status 1 |
+| reflux | 14292 (2597 s) | 9599 (1702 s) | unchanged point, status 1 |
 | MacMPEC, 167 models | 76972 | 76804 | no status, objective or iteration count moved |
 | fixture sweep, 306 lines | | | one line moved: `lbfgs cc:design_cent_3`, 9550 to 5383 ladder iterations, same answer |
 
-In MacMPEC 60 models reach a budgeted stage after a failed solve; two moved
+The wall times ran with other jobs on the same machine; the iteration
+counts are the comparison. In MacMPEC 60 models reach a budgeted stage after a failed solve; two moved
 inside the ladder (`bem-milanc30-s` 1477 to 1341, `incid-set2c-8` 1431 to
 1399 ladder iterations), with the same final answer.
 
