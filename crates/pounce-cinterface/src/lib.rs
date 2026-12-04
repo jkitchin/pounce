@@ -1429,9 +1429,10 @@ fn parse_pkg_version(v: &str) -> (c_int, c_int, c_int) {
 /// `IpoptSolve` (the second-opinion ladder, the `mu_strategy_fallback` and
 /// `dual_divergence_retry` re-solves, the scale audit's re-solve). Callable
 /// from any callback; a change between two calls is a new trajectory. `0`
-/// before the first solve on this thread; after a solve, the index of its last
-/// trajectory (so the number of re-solves it ran) until the next solve starts.
-/// `second_opinion=single-trajectory` keeps it at `0`.
+/// outside a solve. A solve started from inside another solve's callback
+/// counts its own trajectories from `0` and leaves the outer one's index as it
+/// was. `second_opinion=single-trajectory` keeps it at `0` on the plain NLP
+/// path.
 ///
 /// # Safety
 ///

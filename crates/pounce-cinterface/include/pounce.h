@@ -402,9 +402,9 @@ bool GetIpoptCurrentViolations(
  *  dual_divergence_retry, the scale audit's re-solve). Each re-solve restarts
  *  the algorithm through your callbacks, so state kept across eval_* calls
  *  on the assumption "one IpoptSolve is one trajectory" can test this for a
- *  change. Valid inside any callback. 0 before the first solve on this
- *  thread; after a solve, the index of its last trajectory (the number of
- *  re-solves it ran) until the next solve starts. The option
+ *  change. Valid inside any callback; 0 outside a solve. A solve started
+ *  from inside another solve's callback counts from 0 and leaves the outer
+ *  solve's index as it was. The option
  *  second_opinion=single-trajectory turns every such re-solve off, which
  *  keeps it at 0, as upstream Ipopt behaves. */
 ipindex GetPounceTrajectory(void);

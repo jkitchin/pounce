@@ -8,8 +8,7 @@
 //!    ladder re-solves it (the model `second_opinion_report.rs` uses). The
 //!    objective callback sees trajectory `0` first and a later one after it.
 //! 2. **`single-trajectory`** - the same solve sees trajectory `0` only.
-//! 3. **After a solve** - its last trajectory's index, until the next solve
-//!    starts again from `0`.
+//! 3. **After a solve** - `0` again: the count belongs to the solve.
 
 // Test code: a panicking unwrap/expect is the test failing, as intended.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -201,15 +200,13 @@ fn single_trajectory_stays_at_zero() {
 }
 
 #[test]
-fn after_a_solve_it_reads_the_last_trajectory() {
+fn after_a_solve_it_reads_zero_again() {
     // error-path: GetPounceTrajectory
     let seen = trajectories("auto");
+    assert!(seen.iter().any(|&t| t > 0), "{seen:?}");
     assert_eq!(
         unsafe { GetPounceTrajectory() },
-        *seen.last().unwrap(),
-        "after a solve it reads that solve's last trajectory"
+        0,
+        "the count belongs to the solve and ends with it"
     );
-    // A new solve starts again from 0, and without re-solves stays there.
-    let _ = trajectories("single-trajectory");
-    assert_eq!(unsafe { GetPounceTrajectory() }, 0);
 }

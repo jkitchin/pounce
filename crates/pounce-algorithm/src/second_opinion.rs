@@ -507,7 +507,8 @@ pub fn second_opinion_off(options: &OptionsList) -> bool {
 }
 
 /// Is `second_opinion=single-trajectory` (gh#1291)? One trajectory per solve
-/// call, as upstream Ipopt runs: on top of what `off` covers, the
+/// call on the plain NLP path, as upstream Ipopt runs (the complementarity
+/// driver is a sequence of solves by design and is not covered): on top of what `off` covers, the
 /// default-on re-solves that repair a defect found in an *answer* --
 /// `dual_divergence_retry` (gh#884) and the `solve_quality_audit` re-scale
 /// re-solve (gh#983) -- also default to off. Read them through

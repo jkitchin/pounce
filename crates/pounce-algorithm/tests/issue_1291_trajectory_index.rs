@@ -14,7 +14,12 @@
 //!   re-solve's first intermediate callback is its iteration 0;
 //! * `second_opinion=single-trajectory` runs exactly one trajectory, and an
 //!   explicit `mu_strategy_fallback=yes` still overrides it;
-//! * a second `optimize_tnlp` on the same application counts from 0 again.
+//! * a second `optimize_tnlp` on the same application counts from 0 again,
+//!   and the index reads `0` between solves;
+//! * a solve started from inside another solve's `eval_f` (a bilevel or
+//!   surrogate model) counts its own trajectories from `0` and leaves the
+//!   outer solve's index, and its re-solve's number, as they were (#1292
+//!   review item 3).
 use pounce_algorithm::application::IpoptApplication;
 use pounce_common::types::Number;
 use pounce_nlp::return_codes::ApplicationReturnStatus;
@@ -33,6 +38,11 @@ struct Recorder {
     eval_f: Vec<i32>,
     /// `(trajectory, iter)` at every intermediate callback.
     callbacks: Vec<(i32, i32)>,
+    /// Run a capped inner solve from the first `eval_f` of each trajectory.
+    nest: bool,
+    /// Per inner solve: the outer index before it, the inner solve's own
+    /// `eval_f` indices, and the outer index after it.
+    nested: Vec<(i32, Vec<i32>, i32)>,
 }
 
 impl TNLP for Recorder {
@@ -57,6 +67,13 @@ impl TNLP for Recorder {
         true
     }
     fn eval_f(&mut self, x: &[Number], _n: bool) -> Option<Number> {
+        let t = pounce_nlp::trajectory::current();
+        if self.nest && !self.nested.iter().any(|n| n.0 == t) {
+            let mut inner = capped_app(&[]);
+            let (_, rec) = solve(&mut inner);
+            self.nested
+                .push((t, rec.eval_f, pounce_nlp::trajectory::current()));
+        }
         self.eval_f.push(pounce_nlp::trajectory::current());
         Some((x[0] - 1.0).powi(4) + x[1].exp() - 2.0 * x[1])
     }
@@ -114,7 +131,11 @@ impl TNLP for Recorder {
 }
 
 fn solve(app: &mut IpoptApplication) -> (ApplicationReturnStatus, Recorder) {
-    let rec = Rc::new(RefCell::new(Recorder::default()));
+    solve_with(app, Recorder::default())
+}
+
+fn solve_with(app: &mut IpoptApplication, rec: Recorder) -> (ApplicationReturnStatus, Recorder) {
+    let rec = Rc::new(RefCell::new(rec));
     let status = app.optimize_tnlp(Rc::clone(&rec) as Rc<RefCell<dyn TNLP>>);
     let out = std::mem::take(&mut *rec.borrow_mut());
     (status, out)
@@ -157,7 +178,9 @@ fn a_re_solve_is_visible_as_a_new_trajectory() {
     let first_of_retry = rec.callbacks.iter().find(|c| c.0 == 1).unwrap();
     assert_eq!(first_of_retry.1, 0, "{:?}", rec.callbacks);
 
-    // A new run on the same application counts from 0 again.
+    // Between solves the index reads 0, and a new run on the same
+    // application counts from 0 again.
+    assert_eq!(pounce_nlp::trajectory::current(), 0);
     let (_, rec2) = solve(&mut app);
     assert_eq!(rec2.eval_f.first(), Some(&0));
     assert_eq!(rec2.callbacks.first().map(|c| c.0), Some(0));
@@ -183,4 +206,24 @@ fn an_explicit_re_solve_still_runs_under_single_trajectory() {
     let (_, rec) = solve(&mut app);
     assert!(app.statistics().mu_strategy_fallback.is_some());
     assert_eq!(distinct(&rec.eval_f), vec![0, 1]);
+}
+
+#[test]
+fn a_solve_inside_a_callback_keeps_its_own_count() {
+    let mut app = capped_app(&[]);
+    let outer = Recorder {
+        nest: true,
+        ..Recorder::default()
+    };
+    let (_, rec) = solve_with(&mut app, outer);
+    assert!(app.statistics().mu_strategy_fallback.is_some());
+    // The outer solve still sees 0 then 1: the inner solves (each with its
+    // own re-solve, 0 then 1) neither shifted it nor left their count behind.
+    assert_eq!(distinct(&rec.eval_f), vec![0, 1], "{:?}", rec.eval_f);
+    assert_eq!(rec.nested.len(), 2, "one inner solve per outer trajectory");
+    for (before, inner, after) in &rec.nested {
+        assert_eq!(distinct(inner), vec![0, 1], "inner count: {inner:?}");
+        assert_eq!(after, before, "the outer index is restored");
+    }
+    assert_eq!(pounce_nlp::trajectory::current(), 0);
 }

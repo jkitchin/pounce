@@ -19,11 +19,17 @@
 //! it does not move the index.
 //!
 //! `second_opinion=single-trajectory` switches every such re-solve off, which
-//! keeps the index at `0` for the whole call, as upstream behaves.
+//! keeps the index at `0` for the whole call, as upstream behaves. The
+//! complementarity driver (declared pairs) is not covered: it is a sequence of
+//! lowered solves by design, and each is one more trajectory.
 //!
 //! Thread-local, like [`crate::live_iterate`]: a solve runs on one thread, and
-//! the frontends' callbacks run on that thread. A solve started from inside
-//! another solve's callback shares the counter with it.
+//! the frontends' callbacks run on that thread. A run holds a [`RunScope`],
+//! which puts the counter back as it found it when the run ends, so a solve
+//! started from inside another solve's callback (a bilevel or surrogate model
+//! calling `solve` from `eval_f`) counts its own trajectories from `0` and
+//! leaves the outer solve's index as it was. After the outermost solve
+//! returns, the index reads `0` again.
 
 use pounce_common::types::Index;
 use std::cell::Cell;
@@ -31,21 +37,54 @@ use std::cell::Cell;
 thread_local! {
     /// `-1` before the first trajectory of a solve has started.
     static TRAJECTORY: Cell<Index> = const { Cell::new(-1) };
+    /// The index the last run on this thread ended on, for [`resume_last_run`].
+    static LAST_RUN_END: Cell<Index> = const { Cell::new(-1) };
 }
 
 /// The index of the trajectory now running: `0` for a solve's first, `k` for
-/// the `k`-th re-solve after it. `0` before the first solve on this thread;
-/// after a solve, its last trajectory's index until the next solve starts.
+/// the `k`-th re-solve after it. `0` outside any solve.
 pub fn current() -> Index {
     TRAJECTORY.with(|t| t.get().max(0))
 }
 
-/// A solve is starting: the next [`begin`] is trajectory `0`.
+/// A run is starting: the next [`begin`] is trajectory `0`, until the
+/// returned scope drops and the counter goes back to what it was.
 ///
-/// Called by the application at the top of a run — not by a re-solve the run
-/// itself makes, which continues the count.
-pub fn reset() {
-    TRAJECTORY.with(|t| t.set(-1));
+/// Taken by the application at the top of a run, not by a re-solve the run
+/// itself makes, which continues the count. Hold the scope for the whole run:
+/// it restores the enclosing value on every exit, a panic's included.
+#[must_use = "the run's count ends when the scope drops"]
+pub fn start_run() -> RunScope {
+    let saved = TRAJECTORY.with(|t| t.replace(-1));
+    RunScope { saved }
+}
+
+/// Restores the trajectory counter of the enclosing run (or of no run) when
+/// dropped. See [`start_run`].
+#[derive(Debug)]
+pub struct RunScope {
+    saved: Index,
+}
+
+impl Drop for RunScope {
+    fn drop(&mut self) {
+        let end = TRAJECTORY.with(|t| t.replace(self.saved));
+        LAST_RUN_END.with(|l| l.set(end));
+    }
+}
+
+/// Continue the count of the run that last ended on this thread: the next
+/// [`begin`] is one past its last trajectory.
+///
+/// For a driver that re-solves a run after the run's own entry point has
+/// returned: the second-opinion ladder runs its rungs after the base solve's
+/// `optimize_tnlp` came back, and they are trajectories `1, 2, ...` of the
+/// same call. Restores like [`start_run`] when dropped.
+#[must_use = "the resumed count ends when the scope drops"]
+pub fn resume_last_run() -> RunScope {
+    let last = LAST_RUN_END.with(Cell::get);
+    let saved = TRAJECTORY.with(|t| t.replace(last));
+    RunScope { saved }
 }
 
 /// A trajectory is starting; returns its index.
@@ -62,16 +101,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_from_zero_after_a_reset() {
-        reset();
-        assert_eq!(current(), 0);
+    fn a_run_counts_from_zero_and_restores_on_exit() {
+        assert_eq!(current(), 0, "no run yet");
+        {
+            let _run = start_run();
+            assert_eq!(current(), 0);
+            assert_eq!(begin(), 0);
+            assert_eq!(begin(), 1);
+            assert_eq!(current(), 1);
+        }
+        assert_eq!(current(), 0, "after a run, back to no run");
+    }
+
+    #[test]
+    fn a_nested_run_leaves_the_outer_count_alone() {
+        let _outer = start_run();
         assert_eq!(begin(), 0);
+        {
+            // A solve started from inside the outer solve's callback.
+            let _inner = start_run();
+            assert_eq!(begin(), 0);
+            assert_eq!(begin(), 1);
+            assert_eq!(current(), 1);
+        }
+        assert_eq!(current(), 0, "the outer run's first trajectory still");
+        assert_eq!(begin(), 1, "the outer run's re-solve is its second");
+    }
+
+    #[test]
+    fn a_resumed_run_continues_where_the_last_one_ended() {
+        {
+            let _base = start_run();
+            begin();
+        }
         assert_eq!(current(), 0);
-        assert_eq!(begin(), 1);
-        assert_eq!(begin(), 2);
-        assert_eq!(current(), 2);
-        reset();
+        {
+            // The ladder, after the base solve returned.
+            let _ladder = resume_last_run();
+            assert_eq!(begin(), 1);
+            assert_eq!(begin(), 2);
+        }
         assert_eq!(current(), 0);
-        assert_eq!(begin(), 0);
+    }
+
+    #[test]
+    fn a_panicking_run_still_restores() {
+        let r = std::panic::catch_unwind(|| {
+            let _run = start_run();
+            begin();
+            begin();
+            panic!("solve panicked");
+        });
+        assert!(r.is_err());
+        assert_eq!(current(), 0);
     }
 }

@@ -831,6 +831,10 @@ struct RunBudget<'a> {
     run_origin: (f64, f64),
     /// `second_opinion_budget_factor`'s bound, if one is set.
     ladder: Option<LadderBudget>,
+    /// gh#1291: the rungs are trajectories `1, 2, ...` of the base solve's
+    /// run, whose own scope ended when its `optimize_tnlp` returned. `None`
+    /// under an outer driver that already holds the run (and its count).
+    _trajectory: Option<pounce_nlp::trajectory::RunScope>,
 }
 
 /// The ladder's own spending bound (gh#1274): what the rungs together may
@@ -853,8 +857,10 @@ enum Charge {
 
 impl<'a> RunBudget<'a> {
     fn take(app: &'a mut IpoptApplication, ladder: Option<LadderBudget>) -> Self {
+        let _trajectory = (!app.run_clock_held()).then(pounce_nlp::trajectory::resume_last_run);
         app.hold_run_clock(true);
         Self {
+            _trajectory,
             wall: app.options().snapshot_entry("max_wall_time"),
             cpu: app.options().snapshot_entry("max_cpu_time"),
             max_iter: app.options().snapshot_entry("max_iter"),

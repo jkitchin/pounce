@@ -91,9 +91,11 @@ All of these read the most recent solve on the handle and answer "nothing"
 - `GetPounceTrajectory`: which trajectory of the running solve a callback is
   called from: `0` during the first, one more for each re-solve POUNCE starts
   inside the same `IpoptSolve` (second-opinion ladder, `mu_strategy_fallback`,
-  `dual_divergence_retry`, the scale audit's re-solve). After a solve it keeps
-  the last trajectory's index until the next solve starts.
-  `second_opinion=single-trajectory` keeps it at `0`.
+  `dual_divergence_retry`, the scale audit's re-solve). `0` outside a solve;
+  a solve started from inside another solve's callback counts from `0` and
+  leaves the outer solve's index as it was. `second_opinion=single-trajectory`
+  keeps it at `0`, except with declared complementarity pairs, whose driver
+  is a sequence of solves by design.
 - `GetPounceRestorationStats`: restoration calls, inner and outer
   iterations, and wall time.
 - `GetPounceFdHessianStats`: the finite-difference Hessian census (pattern

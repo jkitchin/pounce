@@ -47,24 +47,24 @@ pub use qp::{PyQpFactorization, PyQpProblem, PyQpSensitivity};
 pub use solver::PySolver;
 pub use sparse_lu::PySparseLu;
 
-/// Python module entry point. The crate name (`_pounce`) and the
-/// Print the pounce logo and copyright banner to stdout, matching the CLI's
-/// header, so the Python in-process tee opens with the same banner (#206).
-/// The engine emits the rest of the log (problem statistics, iteration table,
-/// end-of-run summary) itself at `print_level >= 1`; this covers only the
-/// up-front banner, which the CLI prints before the problem is read.
 /// Which trajectory of the running solve this is (gh#1291): ``0`` during the
 /// first, one more for each re-solve POUNCE starts after it within the same
 /// ``solve`` call. Call it from any callback; a change between two calls is a
 /// new trajectory, whose iterates owe nothing to the previous one's.
-/// ``second_opinion="single-trajectory"`` turns every such re-solve off.
-/// After a solve it keeps the last trajectory's index (the number of
-/// re-solves that ran) until the next solve starts.
+/// ``0`` outside a solve; a solve started from inside another solve's
+/// callback counts from ``0`` and leaves the outer solve's index as it was.
+/// ``second_opinion="single-trajectory"`` turns every such re-solve off on
+/// the plain NLP path.
 #[pyfunction]
 fn current_trajectory() -> i64 {
     pounce_nlp::trajectory::current() as i64
 }
 
+/// Print the pounce logo and copyright banner to stdout, matching the CLI's
+/// header, so the Python in-process tee opens with the same banner (#206).
+/// The engine emits the rest of the log (problem statistics, iteration table,
+/// end-of-run summary) itself at `print_level >= 1`; this covers only the
+/// up-front banner, which the CLI prints before the problem is read.
 #[pyfunction]
 fn print_banner() {
     // Derive the backend tag the same way the CLI's banner does
@@ -86,6 +86,7 @@ fn print_banner() {
     pounce_solve_report::console::print_banner(tag);
 }
 
+/// Python module entry point. The crate name (`_pounce`) and the
 /// `#[pymodule]` function name must agree; maturin uses the lib name
 /// from Cargo.toml to find this symbol.
 #[pymodule]

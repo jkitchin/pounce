@@ -21,6 +21,10 @@
 //! | `mu_strategy=monotone mu_target=1e-3` | 13 ok | 16 fail   | 13 ok |
 //! | `mu_strategy=adaptive mu_target=1e-3` | 8     | 9 (ignored) | 8 |
 //!
+//! With `min-dual-infeas` each iteration also cost a second evaluation of the
+//! Jacobian and gradient until the #1292 review (25 for 12 iterations; 13 now,
+//! as Ipopt's container sharing gives).
+//!
 //! The tests assert what is not platform-sensitive: that each rule takes its
 //! own path, and the statuses and the barrier solution of item 2. The
 //! iteration counts above are the measurement, not the assertion.
@@ -122,6 +126,21 @@ fn every_alpha_for_y_value_runs_its_own_rule() {
         );
         let f = summary_value(&r.stdout, "Objective");
         assert!((f - f_star).abs() < 1e-7, "{opts:?}: {f} vs {f_star}");
+        // No step on this model backtracks (`primal`: 17 iterations, 18
+        // evaluations), so one evaluation per iterate is all a rule may cost.
+        // The dual-infeasibility rules once deep-copied `x` into their probe
+        // trial, which re-evaluated the Jacobian at a point already evaluated:
+        // 25 evaluations for 12 iterations (#1292 review item 7).
+        let iters = summary_value(&r.stdout, "Number of Iterations");
+        let jac = summary_value(
+            &r.stdout,
+            "Number of equality constraint Jacobian evaluations",
+        );
+        assert_eq!(
+            jac,
+            iters + 1.0,
+            "{opts:?}: {iters} iterations, {jac} Jacobians"
+        );
         assert_eq!(
             iteration_rows(&r.stdout) != primal_rows,
             differs,

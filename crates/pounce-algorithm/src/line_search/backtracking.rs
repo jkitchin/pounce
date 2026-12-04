@@ -709,11 +709,17 @@ impl BacktrackingLineSearch {
         dy_d.copy(&*staged.y_d);
         dy_d.axpy(-1.0, &*curr.y_d);
 
-        // The trial point with the current y (upstream's `temp_trial`).
-        let mut probe = staged.deep_copy();
-        probe.y_c.copy(&*curr.y_c);
-        probe.y_d.copy(&*curr.y_d);
-        data.borrow_mut().set_trial(probe.freeze());
+        // The trial point with the current y (upstream's `temp_trial`). It
+        // shares every other block with the staged trial, as upstream's
+        // `MakeNewContainer` does: the evaluation caches are keyed on the
+        // vectors' tags, so a deep copy of `x` and `s` here would re-evaluate
+        // the Jacobian and gradient at a point already evaluated (measured on
+        // `batch_reactor_radau_n50`: 25 evaluations for 12 iterations instead
+        // of 13; #1292 review).
+        let mut probe = staged.clone();
+        probe.y_c = Rc::clone(&curr.y_c);
+        probe.y_d = Rc::clone(&curr.y_d);
+        data.borrow_mut().set_trial(probe);
 
         let alpha_star = {
             let cq_ref = cq.borrow();
@@ -737,12 +743,17 @@ impl BacktrackingLineSearch {
             self.alpha_for_y
                 .clip_dual_infeasibility_step(alpha_star, alpha_primal, alpha_dual);
 
-        let mut out = staged.deep_copy();
-        out.y_c.copy(&*curr.y_c);
-        out.y_c.axpy(alpha_y, &*dy_c);
-        out.y_d.copy(&*curr.y_d);
-        out.y_d.axpy(alpha_y, &*dy_d);
-        data.borrow_mut().set_trial(out.freeze());
+        // Again only `y` is new.
+        let mut y_c = curr.y_c.make_new();
+        y_c.copy(&*curr.y_c);
+        y_c.axpy(alpha_y, &*dy_c);
+        let mut y_d = curr.y_d.make_new();
+        y_d.copy(&*curr.y_d);
+        y_d.axpy(alpha_y, &*dy_d);
+        let mut out = staged;
+        out.y_c = Rc::from(y_c);
+        out.y_d = Rc::from(y_d);
+        data.borrow_mut().set_trial(out);
     }
 
     /// Whether the line search is inside a watchdog trial sequence.

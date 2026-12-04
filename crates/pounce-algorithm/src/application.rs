@@ -318,6 +318,10 @@ fn scale_audit_trigger(inp: ScaleAuditInput) -> Option<ScaleAudit> {
 
 /// Text of the structured warning for an audit that was not (or could not be)
 /// resolved by a re-solve. `outcome` completes "A re-solve ... <outcome>".
+///
+/// The complementarity it prints is `final_unscaled_compl_to_target`, the
+/// number [`scale_audit_trigger`] read (gh#1291): the residual against
+/// `mu_target`, which is the plain complementarity at the default `0`.
 fn scale_audit_warning(
     kind: ScaleAudit,
     base: &SolveStatistics,
@@ -341,8 +345,8 @@ fn scale_audit_warning(
              error. A re-solve with the objective multiplied by {:.1e} {outcome}. Rescale the \
              objective (e.g. obj_scaling_factor) to silence this.",
             grad_scale,
-            base.final_unscaled_compl,
-            base.final_unscaled_compl / grad_scale,
+            base.final_unscaled_compl_to_target,
+            base.final_unscaled_compl_to_target / grad_scale,
             k
         ),
         ScaleAudit::SmallObjective => format!(
@@ -353,8 +357,8 @@ fn scale_audit_warning(
              that would change the solve. Rescale the objective (e.g. obj_scaling_factor) or \
              tighten tol to silence this.",
             grad_scale,
-            base.final_unscaled_compl,
-            base.final_unscaled_compl / grad_scale,
+            base.final_unscaled_compl_to_target,
+            base.final_unscaled_compl_to_target / grad_scale,
             1.0 / grad_scale
         ),
     }
@@ -2352,15 +2356,17 @@ impl IpoptApplication {
         // down that route; `..._when_a_presolved_solve_bails_in_presolve_setup`
         // pins it under `presolve=yes`.
         self.row_scaling_active.set(None);
+        // gh#1291: a new run's trajectories count from 0, and the count is put
+        // back on every exit, so a solve started from inside another solve's
+        // callback leaves that solve's index alone. A held clock is a re-solve
+        // of the same run (the second-opinion ladder), which continues the
+        // count.
+        let _trajectory_run = (!self.run_clock_held.get()).then(pounce_nlp::trajectory::start_run);
         if !self.run_clock_held.get() {
             self.run_clock.set((
                 pounce_common::utils::wallclock_time(),
                 pounce_common::utils::cpu_time(),
             ));
-            // gh#1291: a new run's trajectories count from 0. A held clock is
-            // a re-solve of the same run (the second-opinion ladder), which
-            // continues the count.
-            pounce_nlp::trajectory::reset();
         }
         // Belongs to the scale audit's re-solve alone, which runs below this
         // entry point (`optimize_constrained`, never `optimize_tnlp`), so no
@@ -7861,14 +7867,14 @@ impl IpoptApplication {
                     } else {
                         compl_declared / df
                     };
-                    // Measured against `mu_target` like every other KKT
-                    // aggregate (gh#1291); identical at the default `0`.
-                    // Under a positive `mu_target` the declared-frame
-                    // substitution has no per-pair form to measure against
-                    // the target, so the iterate's own value stands.
-                    if cq.mu_target == 0.0 {
-                        stats.final_unscaled_compl_to_target = stats.final_unscaled_compl;
-                    }
+                    // The point now reported is an exact active-set point, a
+                    // `mu = 0` KKT point: `mu_target` (gh#1291) described the
+                    // interior iterate it replaced, not this one. So every
+                    // complementarity number of it is measured against 0,
+                    // as `final_kkt_error` above is; keeping the interior
+                    // iterate's target-relative value here would report two
+                    // KKT errors for two different points (#1292 review).
+                    stats.final_unscaled_compl_to_target = stats.final_unscaled_compl;
                     stats.final_unscaled_kkt_error = stats
                         .final_unscaled_dual_inf
                         .max(stats.final_unscaled_constr_viol)
