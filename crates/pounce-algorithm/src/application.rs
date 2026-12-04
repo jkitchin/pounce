@@ -2357,6 +2357,10 @@ impl IpoptApplication {
                 pounce_common::utils::wallclock_time(),
                 pounce_common::utils::cpu_time(),
             ));
+            // gh#1291: a new run's trajectories count from 0. A held clock is
+            // a re-solve of the same run (the second-opinion ladder), which
+            // continues the count.
+            pounce_nlp::trajectory::reset();
         }
         // Belongs to the scale audit's re-solve alone, which runs below this
         // entry point (`optimize_constrained`, never `optimize_tnlp`), so no
@@ -3787,6 +3791,9 @@ impl IpoptApplication {
         use pounce_nlp::orig_ipopt_nlp::OrigIpoptNlp;
         use pounce_nlp::tnlp_adapter::TNLPAdapter;
 
+        // gh#1291: one trajectory, as for `optimize_constrained`.
+        pounce_nlp::trajectory::begin();
+
         // Wall-clock for the whole SQP solve, mirroring the IPM path's
         // `t_start` (see the `total_wallclock_time_secs` assignment in
         // `optimize_tnlp`). Without this the field stayed at its struct
@@ -4136,6 +4143,7 @@ impl IpoptApplication {
             stats.final_unscaled_dual_inf = res.final_stationarity;
             stats.final_unscaled_constr_viol = res.final_constr_viol;
             stats.final_unscaled_compl = 0.0;
+            stats.final_unscaled_compl_to_target = 0.0;
             stats.final_unscaled_kkt_error = res.final_stationarity.max(res.final_constr_viol);
             // Ipopt's `Variable bound violation` — how far the returned point
             // sits outside the box the caller wrote. Left at its `NaN` default
@@ -5478,11 +5486,25 @@ impl IpoptApplication {
     /// `yes`; `dual_divergence_retry=no` is the kill switch, and
     /// restores the pre-gh#884 behaviour outright (no detector cost, no
     /// second solve, and the base attempt's verdict returned unchanged).
+    ///
+    /// An unset switch is off under `second_opinion=single-trajectory`
+    /// (gh#1291); a value the caller set wins.
     fn is_dual_divergence_retry_enabled(&self) -> bool {
-        self.options
-            .get_bool_value("dual_divergence_retry", "")
-            .map(|(v, _found)| v)
-            .unwrap_or(true)
+        crate::second_opinion::answer_repair_switch(
+            &self.options,
+            self.options.get_bool_value("dual_divergence_retry", ""),
+        )
+    }
+
+    /// May the gh#983 audit re-solve? Yes unless
+    /// `second_opinion=single-trajectory` (gh#1291) and the caller did not set
+    /// `solve_quality_audit=yes` themselves. The audit itself -- its warnings
+    /// and verdict-level checks -- runs either way.
+    fn is_scale_audit_resolve_enabled(&self) -> bool {
+        crate::second_opinion::answer_repair_switch(
+            &self.options,
+            self.options.get_bool_value("solve_quality_audit", ""),
+        )
     }
 
     /// gh#884: throw the iterate away and solve again from scratch with
@@ -5652,7 +5674,12 @@ impl IpoptApplication {
         // comment carries the rule and the measured populations.
         let (base_viol, base_compl) = {
             let st = self.statistics.borrow();
-            (st.final_unscaled_constr_viol, st.final_unscaled_compl)
+            // Against `mu_target` (gh#1291): complementarity held there on
+            // purpose is not part of the residual this test weighs.
+            (
+                st.final_unscaled_constr_viol,
+                st.final_unscaled_compl_to_target,
+            )
         };
         let base_dual_inf = self.statistics.borrow().final_unscaled_dual_inf;
         if !runaway_is_the_whole_residual(
@@ -5903,15 +5930,14 @@ impl IpoptApplication {
         };
         let acceptable_tol = num("acceptable_tol", 1e-6);
         let masked_threshold = num("obj_scale_certificate_threshold", 1e-4);
-        // `equilibration-based` is registered but pounce runs it as
-        // gradient-based (see `algorithm_builder_from_options`), so it gets the
-        // gradient-based audit.
+        // `equilibration-based` is refused before any solve (gh#1291), so the
+        // only gradient-based scaling is `gradient-based` itself.
         let gradient_based = self
             .options
             .get_string_value("nlp_scaling_method", "")
             .ok()
             .and_then(|(v, f)| f.then_some(v))
-            .map(|v| v == "gradient-based" || v == "equilibration-based")
+            .map(|v| v == "gradient-based")
             .unwrap_or(true);
         let base = self.statistics.borrow().clone();
         // gh#983 review item 2: measure the objective gradient at the point
@@ -5945,7 +5971,9 @@ impl IpoptApplication {
             start_grad_max: base.start_obj_grad_max,
             final_grad_max,
             unscaled_kkt: base.final_unscaled_kkt_error,
-            unscaled_compl: base.final_unscaled_compl,
+            // gh#1291: the residual against `mu_target`, which is the plain
+            // complementarity at the default `mu_target = 0`.
+            unscaled_compl: base.final_unscaled_compl_to_target,
             acceptable_tol,
             masked_threshold,
             warm_start: self
@@ -5970,8 +5998,25 @@ impl IpoptApplication {
                         "",
                     ));
             }
-            Some(kind) if gradient_based && !self.debugger_attached.get() => {
+            Some(kind)
+                if gradient_based
+                    && !self.debugger_attached.get()
+                    && self.is_scale_audit_resolve_enabled() =>
+            {
                 status = self.run_scale_retry(tnlp, first_status, kind, grad_scale);
+            }
+            Some(kind) if gradient_based && !self.is_scale_audit_resolve_enabled() => {
+                // gh#1291: one trajectory per call was asked for.
+                self.statistics
+                    .borrow_mut()
+                    .warnings
+                    .push(scale_audit_warning(
+                        kind,
+                        &base,
+                        grad_scale,
+                        acceptable_tol,
+                        "was not attempted: second_opinion=single-trajectory",
+                    ));
             }
             Some(kind) if gradient_based => {
                 // Same caveat as below, different reason: the re-solve would
@@ -6249,7 +6294,7 @@ impl IpoptApplication {
         let better = match kind {
             ScaleAudit::Rescale => retry.final_unscaled_kkt_error < base.final_unscaled_kkt_error,
             ScaleAudit::Upscale(_) | ScaleAudit::SmallObjective => {
-                retry.final_unscaled_compl < 0.1 * base.final_unscaled_compl
+                retry.final_unscaled_compl_to_target < 0.1 * base.final_unscaled_compl_to_target
                     && retry.final_unscaled_kkt_error <= base.final_unscaled_kkt_error
             }
         };
@@ -6299,8 +6344,8 @@ impl IpoptApplication {
                      unscaled complementarity {:.4e} -> {:.4e}.",
                     base.final_unscaled_kkt_error,
                     retry.final_unscaled_kkt_error,
-                    base.final_unscaled_compl,
-                    retry.final_unscaled_compl
+                    base.final_unscaled_compl_to_target,
+                    retry.final_unscaled_compl_to_target
                 );
             } else {
                 println!(
@@ -6803,6 +6848,9 @@ impl IpoptApplication {
 
     fn optimize_constrained(&mut self, tnlp: Rc<RefCell<dyn TNLP>>) -> ApplicationReturnStatus {
         let t_start = Instant::now();
+        // gh#1291: every call is one trajectory through the user's TNLP --
+        // the base solve and each re-solve that comes back through here.
+        pounce_nlp::trajectory::begin();
 
         // Invalidate the row-scaling record before anything can read it.
         //
@@ -7077,9 +7125,10 @@ impl IpoptApplication {
             // engine's side it *is* user scaling — the only difference is
             // who filled the vectors in.
             "user-scaling" | "curvature-based" => ScalingMethod::UserScaling,
-            // `equilibration-based` is registered upstream but not yet
-            // implemented in pounce; fall back to gradient-based (the
-            // upstream default) to keep behavior predictable.
+            // `equilibration-based` is refused before the solve
+            // (`unimplemented_options::UNIMPLEMENTED_VALUES`, gh#1291); it
+            // used to land here and run as gradient-based without a word.
+            // Nothing else is registered.
             _ => ScalingMethod::GradientBased,
         };
         let max_gradient = self
@@ -7352,6 +7401,10 @@ impl IpoptApplication {
         // `kappa_d`: registered (default 100) and previously never read,
         // so an override was silently ignored (#551 / #677).
         cq.borrow_mut().s_max = builder.s_max;
+        // `mu_target` — the termination measures are defined against the
+        // barrier problem for this μ (gh#1291; upstream
+        // `IpIpoptCalculatedQuantities.cpp:200`). `0` is a no-op.
+        cq.borrow_mut().mu_target = builder.mu.mu_target;
 
         // Seed `data.curr` with a zero-valued iterate of the correct
         // dimensions. The `IterateInitializer` consumes these as its
@@ -7746,6 +7799,8 @@ impl IpoptApplication {
                     ));
                 }
                 stats.final_unscaled_compl = cq.curr_unscaled_complementarity_max();
+                stats.final_unscaled_compl_to_target =
+                    cq.curr_unscaled_complementarity_target_max();
                 stats.final_unscaled_kkt_error = cq.curr_unscaled_nlp_error();
 
                 // Report an accepted crossover in the frame it solved in
@@ -7806,10 +7861,18 @@ impl IpoptApplication {
                     } else {
                         compl_declared / df
                     };
+                    // Measured against `mu_target` like every other KKT
+                    // aggregate (gh#1291); identical at the default `0`.
+                    // Under a positive `mu_target` the declared-frame
+                    // substitution has no per-pair form to measure against
+                    // the target, so the iterate's own value stands.
+                    if cq.mu_target == 0.0 {
+                        stats.final_unscaled_compl_to_target = stats.final_unscaled_compl;
+                    }
                     stats.final_unscaled_kkt_error = stats
                         .final_unscaled_dual_inf
                         .max(stats.final_unscaled_constr_viol)
-                        .max(stats.final_unscaled_compl);
+                        .max(stats.final_unscaled_compl_to_target);
                 }
             }
         }
@@ -8327,16 +8390,21 @@ impl IpoptApplication {
         if let Ok((v, found)) = self.options.get_string_value("alpha_for_y", "") {
             if found {
                 use crate::line_search::backtracking::AlphaForY;
-                builder.line_search.alpha_for_y = match v.as_str() {
-                    "primal" => AlphaForY::Primal,
-                    "bound-mult" | "bound_mult" => AlphaForY::BoundMult,
-                    "full" => AlphaForY::Full,
-                    "min" => AlphaForY::Min,
-                    "max" => AlphaForY::Max,
-                    "primal-and-full" | "dual-and-full" => AlphaForY::Primal,
-                    _ => AlphaForY::Primal,
-                };
+                // gh#1291: five registered values used to fall through to
+                // `primal` here. Every value upstream accepts with the filter
+                // line search now has its own rule; `acceptor`, which upstream
+                // rejects with `OPTION_INVALID`, is refused before the solve
+                // by `unimplemented_options::UNIMPLEMENTED_VALUES`, so it never
+                // reaches this match. The registry admits no other value.
+                if let Some(rule) = AlphaForY::from_option_value(v.as_str()) {
+                    builder.line_search.alpha_for_y = rule;
+                }
             }
+        }
+        // `alpha_for_y_tol` — the `-and-full` rules' threshold (gh#1291;
+        // refused as unimplemented until those rules existed, #551).
+        if let Ok((v, true)) = self.options.get_numeric_value("alpha_for_y_tol", "") {
+            builder.line_search.alpha_for_y_tol = v;
         }
         // `nlp_scaling_method` is consumed NLP-side in
         // `OrigIpoptNlp::determine_scaling_from_starting_point` (see the
@@ -10220,6 +10288,7 @@ struct SolutionCertificate {
     unscaled_dual_inf: Number,
     unscaled_constr_viol: Number,
     unscaled_compl: Number,
+    unscaled_compl_to_target: Number,
     unscaled_kkt_error: Number,
     kkt_error_above_noise: Number,
     mu: Number,
@@ -10278,6 +10347,7 @@ impl SolutionCertificate {
             unscaled_dual_inf: s.final_unscaled_dual_inf,
             unscaled_constr_viol: s.final_unscaled_constr_viol,
             unscaled_compl: s.final_unscaled_compl,
+            unscaled_compl_to_target: s.final_unscaled_compl_to_target,
             unscaled_kkt_error: s.final_unscaled_kkt_error,
             kkt_error_above_noise: s.final_kkt_error_above_noise,
             mu: s.final_mu,
@@ -10318,6 +10388,7 @@ impl SolutionCertificate {
         s.final_unscaled_dual_inf = self.unscaled_dual_inf;
         s.final_unscaled_constr_viol = self.unscaled_constr_viol;
         s.final_unscaled_compl = self.unscaled_compl;
+        s.final_unscaled_compl_to_target = self.unscaled_compl_to_target;
         s.final_unscaled_kkt_error = self.unscaled_kkt_error;
         s.final_kkt_error_above_noise = self.kkt_error_above_noise;
         s.final_mu = self.mu;

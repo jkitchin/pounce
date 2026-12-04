@@ -268,9 +268,14 @@ pub enum Outcome {
 }
 
 /// Policy for the step length applied to the equality multipliers
-/// `y_c`, `y_d`. Mirrors upstream's `alpha_for_y` option (subset of
-/// the upstream enum — pounce only ports the variants that the
-/// Mehrotra cascade and default code paths exercise).
+/// `y_c`, `y_d`. Mirrors upstream's `alpha_for_y` option
+/// (`IpBacktrackingLineSearch.cpp:931-999`, `PerformDualStep`).
+///
+/// Every value upstream accepts with the filter line search is here
+/// (gh#1291). The tenth, `acceptor`, asks the acceptor for the step and is
+/// refused by upstream itself under every acceptor it ships
+/// (`IpBacktrackingLSAcceptor.hpp:167-175`); pounce refuses it at option
+/// time through `unimplemented_options::UNIMPLEMENTED_VALUES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlphaForY {
     /// Use the primal step length (upstream default).
@@ -285,13 +290,69 @@ pub enum AlphaForY {
     /// Use the maximum of the primal and dual step lengths.
     Max,
     /// Use the arithmetic mean of the primal and dual step lengths.
+    /// Not an upstream value; no option selects it.
     Average,
+    /// `primal-and-full`: the primal step length, or a full step once
+    /// `max(‖Δx‖∞, ‖Δs‖∞) ≤ alpha_for_y_tol`.
+    PrimalAndFull,
+    /// `dual-and-full`: the dual step length, or a full step once
+    /// `max(‖Δx‖∞, ‖Δs‖∞) ≤ alpha_for_y_tol`.
+    DualAndFull,
+    /// `min-dual-infeas`: the step along `Δy` that minimises the 2-norm of
+    /// the dual infeasibility at the trial `(x, s, z, v)`, clipped to
+    /// `[0, 1]`.
+    MinDualInfeas,
+    /// `safer-min-dual-infeas`: the same minimiser, clipped to
+    /// `[min(α_p, α_d), max(α_p, α_d)]`.
+    SaferMinDualInfeas,
 }
 
 impl AlphaForY {
+    /// Parse an `alpha_for_y` option value. `None` for a value this enum
+    /// has no variant for (`acceptor`, which the option layer refuses
+    /// before it gets here, and anything unregistered).
+    pub fn from_option_value(v: &str) -> Option<Self> {
+        Some(match v {
+            "primal" => AlphaForY::Primal,
+            "bound-mult" | "bound_mult" => AlphaForY::BoundMult,
+            "full" => AlphaForY::Full,
+            "min" => AlphaForY::Min,
+            "max" => AlphaForY::Max,
+            "primal-and-full" => AlphaForY::PrimalAndFull,
+            "dual-and-full" => AlphaForY::DualAndFull,
+            "min-dual-infeas" => AlphaForY::MinDualInfeas,
+            "safer-min-dual-infeas" => AlphaForY::SaferMinDualInfeas,
+            _ => return None,
+        })
+    }
+
+    /// Whether the step is the dual-infeasibility minimiser, which needs
+    /// the accepted trial point's Jacobian and so is computed once, after
+    /// the line search has accepted a primal step — where upstream's
+    /// `PerformDualStep` runs — rather than for every backtracking trial.
+    pub fn minimizes_dual_infeasibility(self) -> bool {
+        matches!(
+            self,
+            AlphaForY::MinDualInfeas | AlphaForY::SaferMinDualInfeas
+        )
+    }
+
     /// Compute the actual step length for `y_c`, `y_d` given the
     /// already-selected primal and dual step lengths.
-    pub fn alpha_y(self, alpha_primal: Number, alpha_dual: Number) -> Number {
+    ///
+    /// `dx_norm` is `max(‖Δx‖∞, ‖Δs‖∞)` of the step being taken and
+    /// `alpha_for_y_tol` its threshold; only the `-and-full` rules read
+    /// them. The two dual-infeasibility rules return `1.0` here: the trial
+    /// is staged with the full `Δy`, which is the direction
+    /// [`BacktrackingLineSearch::apply_dual_infeasibility_step`] then
+    /// rescales once the step is accepted.
+    pub fn alpha_y(
+        self,
+        alpha_primal: Number,
+        alpha_dual: Number,
+        dx_norm: Number,
+        alpha_for_y_tol: Number,
+    ) -> Number {
         match self {
             AlphaForY::Primal => alpha_primal,
             AlphaForY::BoundMult => alpha_dual,
@@ -299,8 +360,47 @@ impl AlphaForY {
             AlphaForY::Min => alpha_primal.min(alpha_dual),
             AlphaForY::Max => alpha_primal.max(alpha_dual),
             AlphaForY::Average => 0.5 * (alpha_primal + alpha_dual),
+            AlphaForY::PrimalAndFull => {
+                if dx_norm <= alpha_for_y_tol {
+                    1.0
+                } else {
+                    alpha_primal
+                }
+            }
+            AlphaForY::DualAndFull => {
+                if dx_norm <= alpha_for_y_tol {
+                    1.0
+                } else {
+                    alpha_dual
+                }
+            }
+            AlphaForY::MinDualInfeas | AlphaForY::SaferMinDualInfeas => 1.0,
         }
     }
+
+    /// The dual-infeasibility minimiser's final step, from the unclipped
+    /// minimiser `alpha_star = -b / a` (`IpBacktrackingLineSearch.cpp:986-997`).
+    /// Only meaningful for the two `*-dual-infeas` rules.
+    pub fn clip_dual_infeasibility_step(
+        self,
+        alpha_star: Number,
+        alpha_primal: Number,
+        alpha_dual: Number,
+    ) -> Number {
+        if self == AlphaForY::SaferMinDualInfeas {
+            alpha_primal
+                .max(alpha_dual)
+                .min(alpha_star.max(alpha_primal.min(alpha_dual)))
+        } else {
+            alpha_star.max(0.0).min(1.0)
+        }
+    }
+}
+
+/// `max(‖Δx‖∞, ‖Δs‖∞)` — the primal step norm the `-and-full`
+/// `alpha_for_y` rules compare against `alpha_for_y_tol`.
+fn primal_step_norm(delta: &IteratesVector) -> Number {
+    delta.x.amax().max(delta.s.amax())
 }
 
 pub struct BacktrackingLineSearch {
@@ -456,6 +556,10 @@ pub struct BacktrackingLineSearch {
     /// `alpha_for_y` policy applied to the equality multipliers `y_c`,
     /// `y_d` when constructing the trial iterate. See [`AlphaForY`].
     pub alpha_for_y: AlphaForY,
+    /// `alpha_for_y_tol` — the primal step norm at or below which the
+    /// `primal-and-full` / `dual-and-full` rules take a full multiplier
+    /// step (upstream default 10).
+    pub alpha_for_y_tol: Number,
     /// `accept_after_max_steps` — once this many backtracking steps have
     /// been taken in one line search, the trial point is accepted
     /// without consulting the acceptor. `-1` (the default, and
@@ -540,8 +644,105 @@ impl BacktrackingLineSearch {
             soft_resto_counter: 0,
             accept_every_trial_step: false,
             alpha_for_y: AlphaForY::Primal,
+            alpha_for_y_tol: 10.0,
             accept_after_max_steps: -1,
         }
+    }
+
+    /// The `alpha_for_y` step for a trial staged from `delta` with these
+    /// primal and dual lengths. See [`AlphaForY::alpha_y`].
+    fn step_alpha_y(
+        &self,
+        alpha_primal: Number,
+        alpha_dual: Number,
+        delta: &IteratesVector,
+    ) -> Number {
+        let dx_norm = match self.alpha_for_y {
+            AlphaForY::PrimalAndFull | AlphaForY::DualAndFull => primal_step_norm(delta),
+            _ => 0.0,
+        };
+        self.alpha_for_y
+            .alpha_y(alpha_primal, alpha_dual, dx_norm, self.alpha_for_y_tol)
+    }
+
+    /// `alpha_for_y = min-dual-infeas` / `safer-min-dual-infeas`: rescale
+    /// the equality-multiplier step of the staged trial to the minimiser of
+    /// the dual infeasibility along it. A no-op for every other rule.
+    ///
+    /// Port of `IpBacktrackingLineSearch.cpp:969-998`. The trial was staged
+    /// with the full step `y_trial = y_curr + Δy` ([`AlphaForY::alpha_y`]
+    /// returns `1` for these rules), so `Δy` is read back off it — which also
+    /// makes it the right `Δy` when the accepted step was a second-order
+    /// correction. With the trial's `(x, s, z, v)` and the *current* `y`,
+    ///
+    /// ```text
+    ///   r_x = ∇_x L,   r_s = ∇_s L,   j = J_cᵀ Δy_c + J_dᵀ Δy_d
+    ///   a = ‖j‖² + ‖Δy_d‖²,   b = r_x·j − r_s·Δy_d,   α* = −b / a
+    /// ```
+    ///
+    /// is the minimiser of `‖∇L(α)‖²` along `Δy`, then clipped by the rule.
+    /// A degenerate `a = 0` (a zero `Δy`, or one the Jacobian annihilates)
+    /// makes `α*` non-finite; it is then taken as `0` before clipping, where
+    /// upstream would carry the NaN/∞ into the clip.
+    fn apply_dual_infeasibility_step(
+        &self,
+        data: &IpoptDataHandle,
+        cq: &IpoptCqHandle,
+        curr: &IteratesVector,
+        alpha_primal: Number,
+        alpha_dual: Number,
+    ) {
+        if !self.alpha_for_y.minimizes_dual_infeasibility() {
+            return;
+        }
+        let Some(staged) = data.borrow().trial.clone() else {
+            return;
+        };
+        if staged.y_c.dim() + staged.y_d.dim() == 0 {
+            return;
+        }
+        // Δy, read back off the staged full step.
+        let mut dy_c = staged.y_c.make_new();
+        dy_c.copy(&*staged.y_c);
+        dy_c.axpy(-1.0, &*curr.y_c);
+        let mut dy_d = staged.y_d.make_new();
+        dy_d.copy(&*staged.y_d);
+        dy_d.axpy(-1.0, &*curr.y_d);
+
+        // The trial point with the current y (upstream's `temp_trial`).
+        let mut probe = staged.deep_copy();
+        probe.y_c.copy(&*curr.y_c);
+        probe.y_d.copy(&*curr.y_d);
+        data.borrow_mut().set_trial(probe.freeze());
+
+        let alpha_star = {
+            let cq_ref = cq.borrow();
+            let r_x = cq_ref.trial_grad_lag_x();
+            let r_s = cq_ref.trial_grad_lag_s();
+            let jac_c = cq_ref.trial_jac_c();
+            let jac_d = cq_ref.trial_jac_d();
+            let mut j = r_x.make_new();
+            jac_c.trans_mult_vector(1.0, &*dy_c, 0.0, &mut *j);
+            jac_d.trans_mult_vector(1.0, &*dy_d, 1.0, &mut *j);
+            let a = j.nrm2().powi(2) + dy_d.nrm2().powi(2);
+            let b = r_x.dot(&*j) - r_s.dot(&*dy_d);
+            -b / a
+        };
+        let alpha_star = if alpha_star.is_finite() {
+            alpha_star
+        } else {
+            0.0
+        };
+        let alpha_y =
+            self.alpha_for_y
+                .clip_dual_infeasibility_step(alpha_star, alpha_primal, alpha_dual);
+
+        let mut out = staged.deep_copy();
+        out.y_c.copy(&*curr.y_c);
+        out.y_c.axpy(alpha_y, &*dy_c);
+        out.y_d.copy(&*curr.y_d);
+        out.y_d.axpy(alpha_y, &*dy_d);
+        data.borrow_mut().set_trial(out.freeze());
     }
 
     /// Whether the line search is inside a watchdog trial sequence.
@@ -658,14 +859,17 @@ impl BacktrackingLineSearch {
                 Some(c) => c,
                 None => return Outcome::Failed,
             };
-            let alpha_y = self.alpha_for_y.alpha_y(alpha_init, alpha_dual);
+            let alpha_y = self.step_alpha_y(alpha_init, alpha_dual, delta);
             let trial_iv = scaled_step(&curr, delta, alpha_init, alpha_y, alpha_dual);
-            let mut d = data.borrow_mut();
-            d.set_trial(trial_iv);
-            d.info_alpha_primal = alpha_init;
-            d.info_alpha_dual = alpha_dual;
-            d.info_alpha_primal_char = ' ';
-            d.info_ls_count = 1;
+            {
+                let mut d = data.borrow_mut();
+                d.set_trial(trial_iv);
+                d.info_alpha_primal = alpha_init;
+                d.info_alpha_dual = alpha_dual;
+                d.info_alpha_primal_char = ' ';
+                d.info_ls_count = 1;
+            }
+            self.apply_dual_infeasibility_step(data, cq, &curr, alpha_init, alpha_dual);
             return Outcome::Accepted;
         }
 
@@ -707,6 +911,17 @@ impl BacktrackingLineSearch {
         let outcome =
             self.run_filter_line_search(data, cq, delta, alpha_init, alpha_dual, nlp, search_dir);
         if outcome == Outcome::Accepted {
+            // Upstream's `PerformDualStep` runs here, once, on the accepted
+            // step (`IpBacktrackingLineSearch.cpp:636-642`). Every other
+            // rule was already applied where the trial was staged; the
+            // dual-infeasibility minimiser needs the accepted point.
+            let (curr, ap, ad) = {
+                let d = data.borrow();
+                (d.curr.clone(), d.info_alpha_primal, d.info_alpha_dual)
+            };
+            if let Some(curr) = curr {
+                self.apply_dual_infeasibility_step(data, cq, &curr, ap, ad);
+            }
             return Outcome::Accepted;
         }
         // Time budget crossed (pounce#242): the caller is stopping the
@@ -803,9 +1018,16 @@ impl BacktrackingLineSearch {
                 .min(cq_ref.aff_step_alpha_dual_max(delta, tau))
         };
 
-        // Soft-resto uses the same scalar α for primal, equality
-        // multipliers, and bound multipliers (per upstream).
-        let trial_iv = scaled_step(&curr, delta, alpha, alpha, alpha);
+        // Soft-resto uses the same scalar α for the primal and bound
+        // multiplier steps; the equality multipliers follow `alpha_for_y`
+        // with that α as both lengths — upstream calls
+        // `PerformDualStep(alpha, alpha, actual_delta)` here
+        // (`IpBacktrackingLineSearch.cpp:1148`), before the primal-dual
+        // error test below reads the trial multipliers (gh#1291: this used
+        // `α` for `y` whatever the rule, so `full` and the `-and-full`
+        // rules were not applied on a soft-restoration step).
+        let alpha_y = self.step_alpha_y(alpha, alpha, delta);
+        let trial_iv = scaled_step(&curr, delta, alpha, alpha_y, alpha);
         data.borrow_mut().set_trial(trial_iv);
 
         let theta_trial = cq.borrow().trial_constraint_violation();
@@ -816,6 +1038,7 @@ impl BacktrackingLineSearch {
             // deterministic — treat it as a rejection.
             return None;
         }
+        self.apply_dual_infeasibility_step(data, cq, &curr, alpha, alpha);
 
         let theta = cq.borrow().curr_constraint_violation();
         let phi = cq.borrow().curr_barrier_obj();
@@ -1491,7 +1714,7 @@ impl BacktrackingLineSearch {
             last_alpha = alpha;
             n_steps = trial;
 
-            let alpha_y = self.alpha_for_y.alpha_y(alpha, alpha_dual);
+            let alpha_y = self.step_alpha_y(alpha, alpha_dual, delta);
             let trial_iv = scaled_step(&curr, delta, alpha, alpha_y, alpha_dual);
             data.borrow_mut().set_trial(trial_iv);
 
@@ -1721,11 +1944,17 @@ impl BacktrackingLineSearch {
                     // `delta_soc` but duals from `delta`, diverging `inf_du`
                     // from Ipopt on any `H`-flagged iteration (e.g. CRESC4).
                     let alpha_dual_soc = cq.borrow().aff_step_alpha_dual_max(&delta_soc, tau);
+                    // `alpha_for_y` on the SOC step, as upstream's
+                    // `PerformDualStep(alpha_primal, alpha_dual_max,
+                    // actual_delta)` applies it (gh#1291: this used the
+                    // primal length whatever the rule).
+                    let alpha_y_soc =
+                        self.step_alpha_y(alpha_primal_soc, alpha_dual_soc, &delta_soc);
                     let mut trial_iv = curr.deep_copy();
                     trial_iv.x.axpy(alpha_primal_soc, &*delta_soc.x);
                     trial_iv.s.axpy(alpha_primal_soc, &*delta_soc.s);
-                    trial_iv.y_c.axpy(alpha_primal_soc, &*delta_soc.y_c);
-                    trial_iv.y_d.axpy(alpha_primal_soc, &*delta_soc.y_d);
+                    trial_iv.y_c.axpy(alpha_y_soc, &*delta_soc.y_c);
+                    trial_iv.y_d.axpy(alpha_y_soc, &*delta_soc.y_d);
                     trial_iv.z_l.axpy(alpha_dual_soc, &*delta_soc.z_l);
                     trial_iv.z_u.axpy(alpha_dual_soc, &*delta_soc.z_u);
                     trial_iv.v_l.axpy(alpha_dual_soc, &*delta_soc.v_l);
@@ -1841,11 +2070,14 @@ impl BacktrackingLineSearch {
             return None;
         }
         let alpha_dual_soc = cq.borrow().aff_step_alpha_dual_max(&delta_soc, tau);
+        // A full primal correction; the multipliers follow `alpha_for_y`
+        // with that unit length, as every other staged trial does.
+        let alpha_y_soc = self.step_alpha_y(1.0, alpha_dual_soc, &delta_soc);
         let mut trial_iv = curr.deep_copy();
         trial_iv.x.axpy(1.0, &*delta_soc.x);
         trial_iv.s.axpy(1.0, &*delta_soc.s);
-        trial_iv.y_c.axpy(1.0, &*delta_soc.y_c);
-        trial_iv.y_d.axpy(1.0, &*delta_soc.y_d);
+        trial_iv.y_c.axpy(alpha_y_soc, &*delta_soc.y_c);
+        trial_iv.y_d.axpy(alpha_y_soc, &*delta_soc.y_d);
         trial_iv.z_l.axpy(alpha_dual_soc, &*delta_soc.z_l);
         trial_iv.z_u.axpy(alpha_dual_soc, &*delta_soc.z_u);
         trial_iv.v_l.axpy(alpha_dual_soc, &*delta_soc.v_l);

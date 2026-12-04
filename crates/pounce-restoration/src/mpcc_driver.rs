@@ -353,6 +353,9 @@ pub fn solve_mpcc(
     if !outer_hold {
         app.set_run_clock((wall0, pounce_common::utils::cpu_time()));
         app.hold_run_clock(true);
+        // The run starts here, and so does its trajectory count (gh#1291):
+        // each lowered solve below is one more trajectory of it.
+        pounce_nlp::trajectory::reset();
     }
     // Each lowered solve is charged what is left of the run as its own
     // `max_wall_time` / `max_cpu_time` and restarts the clock's origin; the

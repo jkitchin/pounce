@@ -68,6 +68,18 @@ changes.
   1.4e-7 mol of it. With three free controls neither encoding certifies in
   an hour, cold or seeded with POUNCE's point, so that is the failure
   boundary.
+- **`second_opinion=single-trajectory` and a trajectory index for
+  callbacks (gh#1291).** POUNCE can run several interior-point trajectories
+  inside one solve call (the second-opinion ladder, `mu_strategy_fallback`,
+  `dual_divergence_retry`, the scale audit's re-solve), each restarting the
+  algorithm through the same callbacks. Ipopt runs one. The new value turns
+  every one of them off unless its own option is set to yes, so one call is
+  one trajectory. Getting that took three options before, and none of them
+  was documented as the Ipopt-parity setting. The audit's warnings still
+  run. Under the other values a callback can see a re-solve start:
+  `pounce_nlp::trajectory::current()` (Rust), `GetPounceTrajectory()` (C)
+  and `pounce.current_trajectory()` (Python) read `0` in a solve's first
+  trajectory and one more for each re-solve.
 
 ### Changed
 - **The active-set SQP's step QPs reuse their inertia shift.** When the
@@ -101,6 +113,30 @@ changes.
     23 s.
 
 ### Fixed
+- **Five `alpha_for_y` values no longer run as `primal` (gh#1291).**
+  `min-dual-infeas`, `safer-min-dual-infeas`, `primal-and-full` and
+  `dual-and-full` parsed and then fell through to `primal`, bit for bit.
+  Each now runs its own rule (`IpBacktrackingLineSearch.cpp`'s
+  `PerformDualStep`), and `alpha_for_y_tol` is read instead of refused. On
+  the issue's model they take 12, 12, 17 and 15 iterations, the same as
+  Ipopt (all were 17). The rule now also applies on second-order-correction
+  and soft-restoration steps, which had used the primal length (SOC) or the
+  shared length (soft restoration) whatever the rule; the default `primal`
+  is unchanged there. `alpha_for_y=acceptor`, which Ipopt rejects as
+  invalid, is refused instead of running as `primal`.
+- **`mu_target` now defines the termination test, under either
+  `mu_strategy` (gh#1291).** It only floored the monotone μ, while
+  convergence was still measured against zero complementarity. Under
+  monotone a positive value reached the barrier solution and could not stop
+  there: `Search_Direction_Becomes_Too_Small` after 16 iterations on the
+  issue's model, where Ipopt returns `Solve_Succeeded` after 13. Under
+  adaptive it did nothing. Complementarity is now measured as
+  `|s·z − mu_target|` in the KKT error and the three convergence gates, and
+  the adaptive oracle is floored at `max(mu_min, mu_target)`, as upstream
+  does. Both modes now stop at the barrier solution in Ipopt's iteration
+  counts (13 and 8). At the default `mu_target = 0` nothing changes.
+- **`nlp_scaling_method=equilibration-based` is refused (gh#1291).** It ran
+  as `gradient-based` without a word. Ipopt needs HSL MC19 for it.
 - **`phase_envelope.cubic_real_root` no longer returns a NaN derivative
   under `jit(vmap(jacfwd(.)))`.** It picked the Peng-Robinson root with
   `jnp.min`/`jnp.max`, whose JVP divides by the count of entries equal to the

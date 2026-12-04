@@ -53,6 +53,16 @@ pub use sparse_lu::PySparseLu;
 /// The engine emits the rest of the log (problem statistics, iteration table,
 /// end-of-run summary) itself at `print_level >= 1`; this covers only the
 /// up-front banner, which the CLI prints before the problem is read.
+/// Which trajectory of the running solve this is (gh#1291): ``0`` during the
+/// first, one more for each re-solve POUNCE starts after it within the same
+/// ``solve`` call. Call it from any callback; a change between two calls is a
+/// new trajectory, whose iterates owe nothing to the previous one's.
+/// ``second_opinion="single-trajectory"`` turns every such re-solve off.
+#[pyfunction]
+fn current_trajectory() -> i64 {
+    pounce_nlp::trajectory::current() as i64
+}
+
 #[pyfunction]
 fn print_banner() {
     // Derive the backend tag the same way the CLI's banner does
@@ -89,6 +99,7 @@ fn _pounce(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<sparse_lu::PySparseLu>()?;
     m.add_class::<dense_lu::PyDenseLu>()?;
     m.add_function(wrap_pyfunction!(read_nl, m)?)?;
+    m.add_function(wrap_pyfunction!(current_trajectory, m)?)?;
     m.add_function(wrap_pyfunction!(sens_port::_sens_covariance, m)?)?;
     m.add_function(wrap_pyfunction!(sens_port::_sens_information, m)?)?;
     m.add_function(wrap_pyfunction!(sens_port::_sym_eigen, m)?)?;

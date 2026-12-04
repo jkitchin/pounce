@@ -116,15 +116,29 @@ steps, bound replacement, the L-BFGS augmented-system variants, skipping
 the finalize callback, the dynamic HSL loader, and `suppress_all_output`
 / `debug_print_level`.
 
-Two line-search knobs joined that list with
+A line-search knob joined that list with
 [#551](https://github.com/jkitchin/pounce/issues/551). `theta_min` is the
 CG-penalty acceptor's threshold, not the filter's — the filter line
 search derives its own `theta_min` from `theta_min_fact * max(1, θ₀)`, as
 upstream does, and never takes it directly, so set `theta_min_fact` if
-that is what you meant. `alpha_for_y_tol` configures only the
-`primal-and-full` / `dual-and-full` multiplier-step rules, which POUNCE
-does not have; `alpha_for_y` supports `primal` (the default),
-`bound-mult`, `min`, `max` and `full`.
+that is what you meant.
+
+`alpha_for_y` implements every value upstream accepts with the filter
+line search ([#1291](https://github.com/jkitchin/pounce/issues/1291)):
+`primal` (the default), `bound-mult`, `min`, `max`, `full`,
+`primal-and-full` and `dual-and-full` (a full multiplier step once
+`max(‖Δx‖∞, ‖Δs‖∞) ≤ alpha_for_y_tol`, default 10), and
+`min-dual-infeas` / `safer-min-dual-infeas` (the step along `Δy` that
+minimises the dual infeasibility at the accepted point). The rule also
+applies on second-order-correction and soft-restoration steps, as
+upstream's `PerformDualStep` does. `acceptor` is refused: upstream
+rejects it too, because no acceptor it ships computes the step. Five of
+these values used to run as `primal` without a word.
+
+Two **values** are refused for the same reason: `nlp_scaling_method=equilibration-based`
+(upstream's MC19 equilibration; it used to run as `gradient-based`) and
+`alpha_for_y=acceptor`, beside the earlier `bound_mult_init_method=mu-based`
+and `line_search_method=cg-penalty`.
 
 Four **corrector** knobs joined it too. `corrector_type` and its
 safeguards `skip_corr_if_neg_curv`, `skip_corr_in_monotone_mode` and
@@ -1481,8 +1495,7 @@ The re-solve is promoted only if it returns a clean verdict, is no
 worse in the model's own units, strictly improves the quantity that triggered
 the audit, and is admissible next to the first answer (the same rule as the
 gh#884 retry); otherwise the first attempt's status, point and statistics are
-restored. `equilibration-based` scaling, which pounce currently runs as
-gradient-based, is audited as gradient-based. Cost: one extra solve, from a
+restored. Cost: one extra solve, from a
 converged point, on a run that shows a signature.
 
 A non-finite gradient at the start carries no scale. `x ln x` sampled at
@@ -1627,7 +1640,7 @@ instead of one rung at a time.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `second_opinion` | `auto` | `off` turns every re-solve of a failing verdict off with one option: the six ladder rungs, the square-system stage, the ladder's probes and the default-on `mu_strategy_fallback`, plus any rung added later, because each of those switches is read through this one. A switch you set explicitly still wins, in either direction: `second_opinion=off infeasibility_mu_strategy_retry=yes` runs that rung alone. Not covered, because they repair a defect detected in an answer rather than second-guess a failure: `dual_divergence_retry` and the success-verdict scale audit. Use `off` when you solve many subproblems of which many are genuinely infeasible (MINLP, GDP, enumeration): the base solve's `Infeasible_Problem_Detected` is then usually right, and by default the ladder spends several solves confirming it. |
+| `second_opinion` | `auto` | `off` turns every re-solve of a failing verdict off with one option: the six ladder rungs, the square-system stage, the ladder's probes and the default-on `mu_strategy_fallback`, plus any rung added later, because each of those switches is read through this one. A switch you set explicitly still wins, in either direction: `second_opinion=off infeasibility_mu_strategy_retry=yes` runs that rung alone. Not covered, because they repair a defect detected in an answer rather than second-guess a failure: `dual_divergence_retry` and the success-verdict scale audit. Use `off` when you solve many subproblems of which many are genuinely infeasible (MINLP, GDP, enumeration): the base solve's `Infeasible_Problem_Detected` is then usually right, and by default the ladder spends several solves confirming it. `single-trajectory` is `off` plus those two (#1291): one interior-point trajectory per solve call, as upstream Ipopt runs, for callbacks that keep state across `eval_*` calls. The audit's warnings still run (`solve_quality_audit=no` removes them). Under `auto` and `off`, a re-solve is visible from any callback: `pounce_nlp::trajectory::current()` (Rust), `GetPounceTrajectory()` (C), `pounce.current_trajectory()` (Python) read `0` in a solve's first trajectory and one more for each re-solve. |
 | `second_opinion_budget_factor` | `1e20` (unbounded) | Bound the ladder instead of switching it off. At `k`, the rungs and the square-system stage together may spend at most `ceil(k · base iterations)` iterations and `k · base wall time` seconds, where "base" is the failing solve's own spend. Each rung runs with `max_iter` and `max_wall_time` lowered to what is left, never raised above what you set. A rung whose `max_iter` was lowered runs without its own `mu_strategy_fallback`, unless you set that option yourself. Rungs left when either budget is spent are skipped, named in the log, and listed in the report as `second_opinion.skipped_for_budget`. The time half is a hard limit; the iteration half is charged by what each rung actually spent, so another internal re-solve inside a rung can overrun it once. A rung stopped by the budget is not promoted, so a bound can cost a recovery that an unbounded ladder would have made. `0` runs no rung. `max_wall_time` / `max_cpu_time` still cover the whole run either way. |
 
 ## Starting-point conditioning
@@ -1701,7 +1714,7 @@ need the run to be reproducible across call paths.
 | `mu_min`                                | `1e-11`            | Floor on μ; the solver stops decreasing past this. In both μ strategies the effective floor is capped at `compl_inf_tol·|df|/(barrier_tol_factor+1)` (df = objective scaling factor) so a strongly scaled-down objective can still certify. |
 | `mu_max`                                | `1e5`              | Cap on μ (adaptive mode). When set explicitly it overrides the `mu_max_fact` initialization.  |
 | `mu_max_fact`                           | `1e3`              | Initializes `mu_max` as `mu_max_fact · curr_avrg_compl` at the first iterate (adaptive mode). |
-| `mu_target`                             | `0.0`              | Stop target for μ in monotone mode.                                                           |
+| `mu_target`                             | `0.0`              | Barrier parameter to solve for instead of zero, under either `mu_strategy`: μ is floored there (monotone; the adaptive oracle) and the termination test measures complementarity as `\|s·z − mu_target\|` (#1291). The reported `Complementarity` stays against zero, as upstream reports it. |
 | `mu_linear_decrease_factor`             | `0.2`              | κ_μ in `μ ← min(κ_μ · μ, μ^θ_μ)`.                                                             |
 | `mu_superlinear_decrease_power`         | `1.5`              | θ_μ in the same formula.                                                                      |
 | `barrier_tol_factor`                    | `10.0`             | Inner-subproblem tolerance scales as `barrier_tol_factor · μ`.                                |
