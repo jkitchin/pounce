@@ -1611,8 +1611,9 @@ impl TNLP for MpccTnlp {
     /// The inner model's factors for its own rows; each product row takes
     /// its pair's row factor times its variable factor (1 when unscaled).
     ///
-    /// The product rows are marked as given, so
-    /// `nlp_scaling_untagged_constr` never rescales them. The core reads
+    /// A product row is marked given exactly when its row is, so
+    /// `nlp_scaling_untagged_constr=gradient-based` rescales a product
+    /// whose row it rescales and leaves the rest alone. The core reads
     /// those marks only when the answer is `true` with `use_g_scaling` set
     /// (`ScalingRequest::g_scaling_given`), so this always answers that
     /// way. When the inner model supplied no scaling, or no row factors,
@@ -1663,6 +1664,14 @@ impl TNLP for MpccTnlp {
         // the products at 1, in POUNCE and in Ipopt 3.14 alike, although
         // the factors it drops lie only between 0.28 and 1). Unscaled, both
         // factors are 1 and so is the product, as before.
+        //
+        // A product row is given exactly when its row is. A row the inner
+        // model gave no factor to holds a placeholder: under
+        // `nlp_scaling_untagged_constr=none` the core uses it for the row
+        // and so the product's copy of it agrees, and under
+        // `gradient-based` the core replaces the row's placeholder with a
+        // gradient factor, so the product must be left for the same rule
+        // rather than keep a copy its row no longer has.
         for (k, p) in self.lowered.iter().enumerate().take(products.len()) {
             let d_g = inner_g.get(p.row).copied().unwrap_or(1.0);
             let d_x = if *use_x_scaling {
@@ -1671,8 +1680,10 @@ impl TNLP for MpccTnlp {
                 1.0
             };
             products[k] = d_g * d_x;
+            if let Some(g) = products_given.get_mut(k) {
+                *g = inner_given.get(p.row).copied().unwrap_or(true);
+            }
         }
-        products_given.fill(true);
         lifts.fill(1.0);
         true
     }
@@ -2633,7 +2644,9 @@ mod tests {
     }
 
     /// A model that scales its variables as well as its rows.
-    struct XScaled(Toy);
+    /// `Toy` with row factors `[2, 3, 4]` and variable factors `[1, 5, 7]`;
+    /// the row in `.1`, if any, is reported as having no factor of its own.
+    struct XScaled(Toy, Option<usize>);
 
     impl TNLP for XScaled {
         fn get_nlp_info(&mut self) -> Option<NlpInfo> {
@@ -2676,6 +2689,9 @@ mod tests {
             *req.use_x_scaling = true;
             req.g_scaling.copy_from_slice(&[2.0, 3.0, 4.0]);
             req.x_scaling.copy_from_slice(&[1.0, 5.0, 7.0]);
+            if let Some(r) = self.1 {
+                req.g_scaling_given[r] = false;
+            }
             true
         }
     }
@@ -2685,7 +2701,8 @@ mod tests {
         let (mut obj, mut ux, mut ug) = (1.0, false, false);
         let mut xs = vec![1.0; 3];
         let mut gs = vec![0.0; 5];
-        let mut given = [false; 5];
+        // The core fills the marks with `true` before it asks.
+        let mut given = [true; 5];
         assert!(w.get_scaling_parameters(ScalingRequest {
             obj_scaling: &mut obj,
             use_x_scaling: &mut ux,
@@ -2699,19 +2716,41 @@ mod tests {
 
     /// gh#776, the scaled branch: a product row `H·G` takes its row's
     /// factor times its variable's, `d_g[row]·d_x[var]`, and is marked
-    /// given so nothing rescales it.
+    /// given, as its row is, so nothing rescales it.
     #[test]
     fn a_product_row_takes_its_rows_and_its_variables_factors() {
-        let (ug, gs, given) = scaling_of(Rc::new(RefCell::new(XScaled(Toy {
-            style: IndexStyle::C,
-        }))));
+        let (ug, gs, given) = scaling_of(Rc::new(RefCell::new(XScaled(
+            Toy {
+                style: IndexStyle::C,
+            },
+            None,
+        ))));
         assert!(ug);
         assert_eq!(gs, vec![2.0, 3.0, 4.0, 2.0 * 5.0, 3.0 * 7.0]);
-        assert_eq!(&given[3..], &[true, true]);
+        assert_eq!(given, vec![true; 5]);
+    }
+
+    /// The untagged branch (PR review of #1293): when the paired row has no
+    /// factor of its own, its product is not given either, so
+    /// `nlp_scaling_untagged_constr=gradient-based` rescales both rather
+    /// than the row alone. Under `none` the core uses the row's slot as it
+    /// stands, and the product still carries that slot times `d_x`.
+    #[test]
+    fn a_product_row_follows_a_row_that_has_no_factor() {
+        let (ug, gs, given) = scaling_of(Rc::new(RefCell::new(XScaled(
+            Toy {
+                style: IndexStyle::C,
+            },
+            Some(1),
+        ))));
+        assert!(ug);
+        assert_eq!(gs, vec![2.0, 3.0, 4.0, 2.0 * 5.0, 3.0 * 7.0]);
+        // Row 1 pairs with variable 2: product 4. Product 3 pairs row 0.
+        assert_eq!(given, vec![true, false, true, true, false]);
     }
 
     /// The unscaled branch: a model that supplies no scaling leaves every
-    /// product at 1, the behaviour before gh#776's change.
+    /// product at 1 and, like the rows it pairs, without a factor of its own.
     #[test]
     fn an_unscaled_model_leaves_the_products_at_one() {
         let (ug, gs, given) = scaling_of(Rc::new(RefCell::new(Toy {
@@ -2719,7 +2758,7 @@ mod tests {
         })));
         assert!(ug);
         assert_eq!(gs, vec![1.0; 5]);
-        assert_eq!(given, vec![false, false, false, true, true]);
+        assert_eq!(given, vec![false; 5]);
     }
 
     struct Flipped(Toy);
