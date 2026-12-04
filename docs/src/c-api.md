@@ -88,6 +88,12 @@ All of these read the most recent solve on the handle and answer "nothing"
 - `GetIpoptIterCount`, `GetIpoptSolveTime`, `GetIpoptPrimalInf`,
   `GetIpoptDualInf`, `GetIpoptComplInf`: iteration count, wall time, and the
   final primal infeasibility, dual infeasibility and complementarity error.
+- `GetPounceTrajectory`: which trajectory of the running solve a callback is
+  called from: `0` during the first, one more for each re-solve POUNCE starts
+  inside the same `IpoptSolve` (second-opinion ladder, `mu_strategy_fallback`,
+  `dual_divergence_retry`, the scale audit's re-solve). After a solve it keeps
+  the last trajectory's index until the next solve starts.
+  `second_opinion=single-trajectory` keeps it at `0`.
 - `GetPounceRestorationStats`: restoration calls, inner and outer
   iterations, and wall time.
 - `GetPounceFdHessianStats`: the finite-difference Hessian census (pattern

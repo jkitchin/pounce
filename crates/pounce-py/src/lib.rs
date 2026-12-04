@@ -58,6 +58,8 @@ pub use sparse_lu::PySparseLu;
 /// ``solve`` call. Call it from any callback; a change between two calls is a
 /// new trajectory, whose iterates owe nothing to the previous one's.
 /// ``second_opinion="single-trajectory"`` turns every such re-solve off.
+/// After a solve it keeps the last trajectory's index (the number of
+/// re-solves that ran) until the next solve starts.
 #[pyfunction]
 fn current_trajectory() -> i64 {
     pounce_nlp::trajectory::current() as i64

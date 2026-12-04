@@ -34,7 +34,8 @@ thread_local! {
 }
 
 /// The index of the trajectory now running: `0` for a solve's first, `k` for
-/// the `k`-th re-solve after it. `0` outside any solve.
+/// the `k`-th re-solve after it. `0` before the first solve on this thread;
+/// after a solve, its last trajectory's index until the next solve starts.
 pub fn current() -> Index {
     TRAJECTORY.with(|t| t.get().max(0))
 }
