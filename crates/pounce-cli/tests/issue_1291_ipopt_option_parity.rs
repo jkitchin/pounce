@@ -27,10 +27,22 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// A private copy of the model per run: the CLI writes `<stem>.sol` beside
+/// the model, which must not overwrite the fixture's checked-in `.sol`.
 fn model() -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("tests/data/batch_reactor_radau_n50.nl");
-    p
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut src = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    src.push("tests/data/batch_reactor_radau_n50.nl");
+    let dir = std::env::temp_dir().join(format!(
+        "pounce_gh1291_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dst = dir.join("model.nl");
+    std::fs::copy(&src, &dst).unwrap();
+    dst
 }
 
 struct Run {
@@ -40,12 +52,14 @@ struct Run {
 }
 
 fn run(opts: &[&str]) -> Run {
+    let nl = model();
     let out = Command::new(env!("CARGO_BIN_EXE_pounce"))
-        .arg(model())
+        .arg(&nl)
         .arg("linear_solver=feral")
         .args(opts)
         .output()
         .expect("run pounce");
+    let _ = std::fs::remove_dir_all(nl.parent().unwrap());
     Run {
         code: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
