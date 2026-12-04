@@ -64,6 +64,8 @@ def main(argv=None) -> int:
     ap.add_argument("--hsllib", default=None)
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--max-iter", type=int, default=None, help="smoke runs only")
+    ap.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra solver option; marks the record as not a protocol run")
     ap.add_argument("--save-x", default=None, help="write the returned point to this .npy")
     args = ap.parse_args(argv)
 
@@ -74,8 +76,15 @@ def main(argv=None) -> int:
     _, gs = tr.scaling()
     x0 = c.start()
     opts = shared_options(args)
+    for kv in args.opt:
+        k, v = kv.split("=", 1)
+        try:
+            v = int(v) if v.lstrip("-").isdigit() else float(v)
+        except ValueError:
+            pass
+        opts[k] = v
     rec = {"case": args.case, "problem": c.problem, "solver": args.solver, "options": opts,
-           "protocol_run": not args.smoke, "git": git_sha(), "host": platform.node(),
+           "protocol_run": not (args.smoke or args.opt), "git": git_sha(), "host": platform.node(),
            "pounce_file": pounce.__file__, "python": sys.version.split()[0]}  # fmt: skip
     t0 = time.time()
     if args.solver == "pounce":
