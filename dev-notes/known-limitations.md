@@ -87,7 +87,8 @@ iterations.
 
 ### How big
 
-Measured against `bbf8c8d8` (the fixture sweep's `cc:` lines) and the
+Measured against `bbf8c8d8` (the fixture sweep's `cc:` lines and the
+declared-pair corpora, via `7616536d`, whose crates are the same), and the
 previous commit's MacMPEC run (167 models, 600 s limit):
 
 | model | before | after | what changed |
@@ -97,8 +98,21 @@ previous commit's MacMPEC run (167 models, 600 s limit):
 | `lbfgs cc:design_cent_3` | 6 solves, 5383 it | 7 solves, 5599 it | the same, same verdict and objective |
 | MacMPEC `flp4-1` | 17 solves, 551 it, 2.7 s | 17 solves, 698 it, 2.3 s | the cold `= 0` solve hits its budget (393 it) as before; the new `<= 0` solve converges in 174 and its point wins on objective (1.6e-13 against 1.2e-11), so the answer moves from the Scholtes continuation to the exact product, class S both times; the `l1` penalty solve no longer runs |
 | C interface QpecSmall, user-scaled (scaling fix) | 83 it | 148 it | point 70 times closer to the answer; 139 it unscaled |
+| `mpcc_compare` `ieee300_reserve_q80` | 4 solves, 7496 it | 5 solves, 7906 it | an extra Infeasible cold `<= 0` solve (410 it) before `l1`; still infeasible |
+| `mpcc_compare` relu_nn, 8 models | 5687 it | 10150 it | one extra cold `<= 0` solve each (148 to 1242 it; the ladder takes 1.8 to 2.5 times as long on `peaks_32x2_s1`, `digits_128x3_img372_eps25` and `styblinski8_64x2_s1`); same objective and class on all 8 |
 
-No other MacMPEC model and no other fixture line moved. MacMPEC's reported
+No other MacMPEC model and no other fixture line moved. `mpcc_compare`'s
+pounce-mpcc arm (`7616536d` against `478202a8`, the commit before the
+scaling follow-up `e3886c8d`, which changes only what
+`nlp_scaling_untagged_constr=gradient-based` does) moved 9 of
+174 models, all above, and its pounce-nlp arm none. Unchanged to the bit
+apart from wall time: `mpcc-opf-run` (37), `capacity-equilibria-run` (36),
+`mpcc-nl-run` (16), CALIPSO's declared route (12 jobs),
+`python -m mpcc.declared` (64 records) and `flash-smoke`. relu_nn is where
+the cost concentrates: on all 8 the cold equality ends in
+`Error_In_Step_Computation`. The inequality then fails on 3 (two at the
+iteration limit) and converges on the other 5, 2 of them only to the
+acceptable level, without changing the reported answer on any. MacMPEC's reported
 `iterations` for `flp4-1` went 7 to 174: that is the count of the solve whose
 point is reported, not the cost.
 
@@ -111,7 +125,8 @@ equality's failure is exactly the case the fallback is for.
 
 ### How to tell whether a fix works
 
-The three `cc:` lines return to their solve counts with the same verdicts,
+The three `cc:` lines and the 9 `mpcc_compare` models return to their
+solve counts with the same verdicts,
 `flp4-1` keeps a class S answer, and the startup column's declared route
 with `complementarity_lift=yes` still answers
 (`python -m startup_column.run P2-sim-r0.8 pounce --opt complementarity_lift=yes`
