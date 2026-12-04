@@ -142,6 +142,12 @@ T_REF = 298.15
 #: The constant reboiler duty [kJ/min] (2.7 kW) that brings the default
 #: charge to its bubble point in 50 min, Elgue et al.'s measured time.
 Q_REF = 160.0
+#: Wall-loss estimates ``(ua_reboiler, ua_tray)`` [kJ/min/K] for Elgue et
+#: al.'s column, which they fit and do not tabulate. Reboiler: a 50 l vessel,
+#: about 0.75 m^2 of insulated wall at 5 W/m^2/K (3.3 W/K). Tray: 0.1 m of
+#: vacuum-jacketed 100 mm Oldershaw column, about 0.08 W/K. At its bubble
+#: point the reboiler then loses 11 kJ/min, 7% of `Q_REF`.
+LOSSY_UA = (0.2, 0.005)
 #: The smallest mole fraction a phase may carry.
 MOLE_FLOOR = 1e-10
 
@@ -230,6 +236,12 @@ class Column:
     weir_length_m: float = 0.050
     #: Reflux temperature [K].
     t_reflux_k: float = 303.15
+    #: Wall heat losses [kJ/min/K] of the reboiler and of one tray, to
+    #: ambient air at ``t0_k``: ``-UA (T - t0_k)`` in each energy balance.
+    #: Zero by default (the validation runs lossless). `LOSSY_UA` holds
+    #: estimates for Elgue et al.'s column.
+    ua_reboiler: float = 0.0
+    ua_tray: float = 0.0
     #: Reboiler duty bound [kJ/min].
     q_max: float = 400.0
     t_bounds_k: Tuple[float, float] = (280.0, 400.0)
@@ -240,6 +252,9 @@ class Column:
 
     def metal(self, s: int) -> float:
         return self.c_reboiler if s == 0 else self.c_tray
+
+    def ua(self, s: int) -> float:
+        return self.ua_reboiler if s == 0 else self.ua_tray
 
     def initial_holdups(self) -> np.ndarray:
         """``N_s(0)``, shape ``(n_stages, 2)``."""
@@ -318,6 +333,8 @@ def rates(col: Column, q, stages):
             d_u = d_u + v[s] * (st["y"] @ h_liquid(col.t_reflux_k))
         if s == 0:
             d_u = d_u + q
+        if col.ua(s):
+            d_u = d_u - col.ua(s) * (st["T"] - col.t0_k)
         dn.append(d_n)
         du.append(d_u)
     return dn, du

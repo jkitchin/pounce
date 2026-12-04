@@ -129,6 +129,23 @@ def test_jacobian_matches_finite_differences(stages):
     assert np.allclose(jac, fd, rtol=1e-6, atol=1e-6)
 
 
+def test_jacobian_matches_finite_differences_with_wall_losses():
+    lossy = sc.Column(ua_reboiler=sc.LOSSY_UA[0], ua_tray=sc.LOSSY_UA[1])
+    tr = sc.transcribe(lossy, 2, 2.0, stages=(1, 1))
+    v = _trial_point(tr)
+    rows, cols = tr.jacobianstructure()
+    jac = np.zeros((tr.m, tr.n))
+    np.add.at(jac, (rows, cols), tr.jacobian(v))
+    fd = np.stack([_central(tr.constraints, v, j) for j in range(tr.n)], axis=1)
+    assert np.allclose(jac, fd, rtol=1e-6, atol=1e-6)
+    # The losses are in the energy rows: lossless and lossy differ there only.
+    lossless = sc.transcribe(COL, 2, 2.0, stages=(1, 1))
+    differ = np.flatnonzero(~np.isclose(tr.constraints(v), lossless.constraints(v), atol=0))
+    u_rows = {tr.row_index(k, i, s, sc.STAGE_ROWS.index("colloc_U"))
+              for k in range(2) for i in range(3) for s in range(COL.n_stages)}
+    assert differ.size and set(differ) <= u_rows
+
+
 def test_hessian_matches_finite_differences_of_the_lagrangian_gradient():
     tr = sc.transcribe(COL, 2, 2.0, q_weight=1e-3, energy_weight=0.5)
     v = _trial_point(tr)
