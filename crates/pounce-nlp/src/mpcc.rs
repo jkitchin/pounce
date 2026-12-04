@@ -1608,10 +1608,10 @@ impl TNLP for MpccTnlp {
         })
     }
 
-    /// The inner model's factors for its own rows; the product rows are
-    /// unscaled.
+    /// The inner model's factors for its own rows; each product row takes
+    /// its pair's row factor times its variable factor (1 when unscaled).
     ///
-    /// The product rows are marked as given a factor of 1, so
+    /// The product rows are marked as given, so
     /// `nlp_scaling_untagged_constr` never rescales them. The core reads
     /// those marks only when the answer is `true` with `use_g_scaling` set
     /// (`ScalingRequest::g_scaling_given`), so this always answers that
@@ -1653,7 +1653,25 @@ impl TNLP for MpccTnlp {
             inner_given.fill(false);
         }
         *use_g_scaling = true;
-        products.fill(1.0);
+        // A product row `H·G` is in the units of its row times those of its
+        // variable, so it takes both factors: `d_g[row]·d_x[var]`. Pinning
+        // it at 1 instead leaves it out of scale with the row it pairs,
+        // and on a user-scaled model that alone decides the solve (gh#776's
+        // reflux column: the lifted NCP converges in 125 iterations with
+        // the products at their rows' factors, and in 230 and 245 with
+        // those factors halved or doubled, but hits max_iter at 3000 with
+        // the products at 1, in POUNCE and in Ipopt 3.14 alike, although
+        // the factors it drops lie only between 0.28 and 1). Unscaled, both
+        // factors are 1 and so is the product, as before.
+        for (k, p) in self.lowered.iter().enumerate().take(products.len()) {
+            let d_g = inner_g.get(p.row).copied().unwrap_or(1.0);
+            let d_x = if *use_x_scaling {
+                inner_x.get(p.var).copied().unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            products[k] = d_g * d_x;
+        }
         products_given.fill(true);
         lifts.fill(1.0);
         true
@@ -2574,7 +2592,7 @@ mod tests {
     /// Row-indexed hooks are forwarded with the product rows translated
     /// (PR review of #1103: they fell back to the trait defaults): the inner
     /// rows keep what the model reports, the products are nonlinear and
-    /// unscaled.
+    /// take their pair's row factor (gh#776).
     #[test]
     fn row_indexed_hooks_are_forwarded_and_extended_to_the_products() {
         let mut w = MpccTnlp::new(
@@ -2609,7 +2627,99 @@ mod tests {
             g_scaling_given: &mut [true; 5],
         }));
         assert!(ug);
-        assert_eq!(gs, vec![2.0, 3.0, 4.0, 1.0, 1.0]);
+        // Pairs (row 0, var 1) and (row 1, var 2): no variable scaling, so
+        // each product takes its row's factor.
+        assert_eq!(gs, vec![2.0, 3.0, 4.0, 2.0, 3.0]);
+    }
+
+    /// A model that scales its variables as well as its rows.
+    struct XScaled(Toy);
+
+    impl TNLP for XScaled {
+        fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+            self.0.get_nlp_info()
+        }
+        fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+            self.0.get_bounds_info(b)
+        }
+        fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+            self.0.get_starting_point(sp)
+        }
+        fn eval_f(&mut self, x: &[Number], n: bool) -> Option<Number> {
+            self.0.eval_f(x, n)
+        }
+        fn eval_grad_f(&mut self, x: &[Number], n: bool, g: &mut [Number]) -> bool {
+            self.0.eval_grad_f(x, n, g)
+        }
+        fn eval_g(&mut self, x: &[Number], n: bool, g: &mut [Number]) -> bool {
+            self.0.eval_g(x, n, g)
+        }
+        fn eval_jac_g(&mut self, x: Option<&[Number]>, n: bool, mode: SparsityRequest<'_>) -> bool {
+            self.0.eval_jac_g(x, n, mode)
+        }
+        fn eval_h(
+            &mut self,
+            x: Option<&[Number]>,
+            n: bool,
+            s: Number,
+            l: Option<&[Number]>,
+            nl: bool,
+            mode: SparsityRequest<'_>,
+        ) -> bool {
+            self.0.eval_h(x, n, s, l, nl, mode)
+        }
+        fn finalize_solution(&mut self, s: Solution<'_>, d: &IpoptData, q: &IpoptCq) {
+            self.0.finalize_solution(s, d, q)
+        }
+        fn get_scaling_parameters(&mut self, req: ScalingRequest<'_>) -> bool {
+            *req.use_g_scaling = true;
+            *req.use_x_scaling = true;
+            req.g_scaling.copy_from_slice(&[2.0, 3.0, 4.0]);
+            req.x_scaling.copy_from_slice(&[1.0, 5.0, 7.0]);
+            true
+        }
+    }
+
+    fn scaling_of(inner: Rc<RefCell<dyn TNLP>>) -> (bool, Vec<Number>, Vec<bool>) {
+        let mut w = MpccTnlp::new(inner, pairs(), Lowering::Eq).unwrap();
+        let (mut obj, mut ux, mut ug) = (1.0, false, false);
+        let mut xs = vec![1.0; 3];
+        let mut gs = vec![0.0; 5];
+        let mut given = [false; 5];
+        assert!(w.get_scaling_parameters(ScalingRequest {
+            obj_scaling: &mut obj,
+            use_x_scaling: &mut ux,
+            x_scaling: &mut xs,
+            use_g_scaling: &mut ug,
+            g_scaling: &mut gs,
+            g_scaling_given: &mut given,
+        }));
+        (ug, gs, given.to_vec())
+    }
+
+    /// gh#776, the scaled branch: a product row `H·G` takes its row's
+    /// factor times its variable's, `d_g[row]·d_x[var]`, and is marked
+    /// given so nothing rescales it.
+    #[test]
+    fn a_product_row_takes_its_rows_and_its_variables_factors() {
+        let (ug, gs, given) = scaling_of(Rc::new(RefCell::new(XScaled(Toy {
+            style: IndexStyle::C,
+        }))));
+        assert!(ug);
+        assert_eq!(gs, vec![2.0, 3.0, 4.0, 2.0 * 5.0, 3.0 * 7.0]);
+        assert_eq!(&given[3..], &[true, true]);
+    }
+
+    /// The unscaled branch: a model that supplies no scaling leaves every
+    /// product at 1, the behaviour before gh#776's change.
+    #[test]
+    fn an_unscaled_model_leaves_the_products_at_one() {
+        let (ug, gs, given) = scaling_of(Rc::new(RefCell::new(Toy {
+            style: IndexStyle::C,
+        })));
+        assert!(ug);
+        assert_eq!(gs, vec![1.0; 5]);
+        assert_eq!(given, vec![false, false, false, true, true]);
     }
 
     struct Flipped(Toy);
