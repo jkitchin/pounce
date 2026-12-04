@@ -315,17 +315,30 @@ The case run here is one tray, `Q_REF`, a 120 min horizon on stages
 `(4, 1, 8, 12)`, and a 0.78 purity spec. The start is the simulation at a
 constant `r = 0.8`, which draws 53 mol.
 
-POUNCE returns status 1 with no certificate after 7 solves. Its point draws
-41.61 mol of methanol in 53.34 mol, at the 0.78 spec. That point satisfies
-each product only to 1e-6, and on this model that is enough slack to fake a
-phase change: re-run in the oracle, the same policy gives 41.77 mol at
-0.77955, just short of the spec. A constant `r = 0.81` gives 41.79 mol at the
-same purity, so the optimum is essentially constant reflux. The only
-non-constant part is `r` chattering during the first three minutes, which
-the optimizer gets from short elements, not from the column. POUNCE's
-refusal to certify the point is the correct answer: the exact problem has 35
-biactive pairs at this point, and no tightening step reached an exactly
-complementary one.
+POUNCE returns status 0, class S (strongly stationary), with violation
+2.7e-13 and complementarity 6.5e-14, after 5 solves and 7532 iterations
+(about 540 s; two runs, identical). Its point draws 41.40 mol of methanol in
+53.07 mol at the 0.78 spec. Re-run in the oracle under the same policy it
+gives 41.397 mol in 53.074 at 0.78000. The policy:
+
+* before the reboiler boils there is no vapor, and `r` has no effect;
+* total reflux for the half minute while the tray fills to its weir;
+* a one-element dip, then `r` near 0.81, rising slowly to 0.816.
+
+The best constant reflux that meets the spec, from the oracle, is
+`r = 0.8125` (0.812 gives 41.37 mol at 0.77991, 0.814 gives 40.95 at
+0.78028), about 41.27 mol. The optimal policy gains 0.13 mol (0.3%) over
+it, verified in the oracle. So the optimum is close to constant reflux, as
+expected for a fixed purity on the cumulative product, and the gain is
+real but small.
+
+The answer depends on the solver's path. An earlier run, identical but for
+a Hessian callback that differentiated forward over forward and agreed with
+the current one to 1e-13, ended its first solve at a different point. It
+then stopped at a relaxed point (products to 1e-6, 41.61 mol) that the
+oracle puts just short of the spec, at 0.77955, and returned status 1,
+uncertified: correct, but not an answer. Expect the same sensitivity on
+this column's other instances.
 
 ## POUNCE against Ipopt
 
@@ -345,7 +358,7 @@ declared pairs, were also tried on Ipopt.
 | Ipopt, products `<= 1e-6` | not run | iteration limit (822 s), violation 3e-3 |
 | Ipopt, hand-lifted, `eps = 1e-6` | succeeds (12 s), but the dry tray boils 25 min early | succeeds (36 s): 41.61 mol at 0.780, the same relaxed point as POUNCE's |
 | Ipopt, hand-lifted, `eps = 1e-8` or `0` | iteration limit (275 s, 312 s) | iteration limit (552 s), violation 0.56 |
-| POUNCE, declared pairs | status 0, class S, onsets at the oracle's (972 s) | status 1, uncertified: the relaxed point (1702 s) |
+| POUNCE, declared pairs | status 0, class S, onsets at the oracle's (972 s) | status 0, class S, verified in the oracle (540 s) |
 
 What this shows:
 
@@ -357,16 +370,18 @@ What this shows:
   relaxed points at `eps = 1e-6`, and faster than POUNCE. Without lifting it does
   not. POUNCE lifts from the declared pairs on its own, so a user does not
   have to know the reformulation.
-* **On the reflux problem neither solver has an exact answer.** Ipopt
-  reports the relaxed point as success; POUNCE returns the same point at
-  status 1 and says it is not certified.
+* **On the reflux problem only POUNCE has an exact answer.** Ipopt fails or
+  reports the relaxed point as success. POUNCE returns an exactly
+  complementary, strongly stationary optimum that the oracle confirms. An
+  earlier POUNCE run on a slightly different path stopped at the relaxed
+  point instead and labelled it uncertified, so this is not robust.
 * **POUNCE is slow here.** Most of the iterations go to ladder stages that
   end at their iteration limit. The runs above took about 145 ms per
   iteration, 61 ms of it the example's Python Hessian callback, which
   differentiated forward over forward. Forward over reverse gives the same
   Hessian (to 1e-13 relative on 15 points from these solves) in 3 ms
-  instead of 59; the example now uses it, and the wall times above predate
-  that.
+  instead of 59; the example now uses it. The reflux wall time (540 s) is
+  with it; the simulation's (972 s) predates it.
 
 ### The ladder fix this column prompted
 
@@ -381,7 +396,7 @@ driver, same starts:
 | run | iterations before | after | answer |
 | --- | ---: | ---: | --- |
 | simulation, from the oracle guess | 13651 (1861 s) | 7620 (972 s) | unchanged, class S |
-| reflux | 14292 (2597 s) | 9599 (1702 s) | unchanged point, status 1 |
+| reflux | 14292 (2597 s) | 9599 (1702 s) | unchanged relaxed point, status 1 |
 | MacMPEC, 167 models | 76972 | 76804 | no status, objective or iteration count moved |
 | fixture sweep, 306 lines | | | one line moved: `lbfgs cc:design_cent_3`, 9550 to 5383 ladder iterations, same answer |
 
@@ -392,8 +407,10 @@ inside the ladder (`bem-milanc30-s` 1477 to 1341, `incid-set2c-8` 1431 to
 
 ## What is not done yet
 
-* **An exact answer on the reflux problem.** The relaxed point is not
-  exactly complementary, and neither solver gets from it to one that is.
+* **A robust exact answer on the reflux problem.** POUNCE reaches it on
+  one path and stops at the relaxed point on another that differs by
+  rounding. Getting from a relaxed point with biactive pairs to an exact one
+  reliably is the open driver problem.
 * **Ten or twenty trays.** `Column(n_trays=...)` builds them; five have been
   solved. Each tray adds one onset and one short mesh stage.
 * **A published trajectory.** The comparison with Elgue et al. is

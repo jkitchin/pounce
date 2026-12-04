@@ -40,8 +40,11 @@ changes.
   POUNCE is the only solver that returns the exact startup simulation from
   the oracle guess (class S); Ipopt with products, a Scholtes homotopy or a
   hand-lifted form fails or reports a relaxed point with wrong physics. On
-  the reflux problem neither solver has an exact answer: hand-lifted Ipopt
-  reports the relaxed point as success, POUNCE returns it uncertified.
+  the reflux problem POUNCE returns an exact, strongly stationary optimum
+  (41.40 mol at the 0.78 spec, confirmed by the oracle, 0.3% above the best
+  constant reflux); Ipopt fails or reports the relaxed point as success.
+  That answer depends on the path: a run differing only by rounding in the
+  Hessian stopped at the relaxed point, uncertified.
   The column's Hessian callback differentiates forward over reverse, 18x
   faster per call than the forward-over-forward it shipped with.
   Docs: `docs/src/startup-column.md`.
