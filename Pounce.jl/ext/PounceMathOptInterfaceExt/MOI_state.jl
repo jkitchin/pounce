@@ -79,6 +79,9 @@ Base.@kwdef mutable struct _ModelData
     metadata_revision::UInt = 1
     variable_names::Dict{MOI.VariableIndex,String} = Dict{MOI.VariableIndex,String}()
     constraint_names::Dict{MOI.ConstraintIndex,String} = Dict{MOI.ConstraintIndex,String}()
+    # Reverse maps for lookup by name, built lazily and dropped on any rename.
+    variable_name_lookup::Union{Nothing,Dict{String,Any}} = nothing
+    constraint_name_lookup::Union{Nothing,Dict{String,Any}} = nothing
     variable_metadata::Dict{String,_MetadataValues{MOI.VariableIndex}} =
         Dict{String,_MetadataValues{MOI.VariableIndex}}()
     constraint_metadata::Dict{String,_MetadataValues{MOI.ConstraintIndex}} =

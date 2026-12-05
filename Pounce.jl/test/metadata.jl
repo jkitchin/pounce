@@ -121,6 +121,16 @@ end
     optimize!(model)
     @test opt.native.problem === old
     @test opt.native.metadata_revision == opt.data.metadata_revision
+    # Lookups follow renames (the reverse map is rebuilt, not stale).
+    @test constraint_by_name(model, "eq") === nothing
+    @test constraint_by_name(model, "balance") == eq
+    set_name(nl, "balance")
+    @test_throws ErrorException constraint_by_name(model, "balance")
+    # MOI accepts any String; a NUL cannot reach C, and a name never fails a solve.
+    set_name(x[3], "bad\0name")
+    @test name(x[3]) == "bad\0name"
+    optimize!(model)
+    @test termination_status(model) == MOI.LOCALLY_SOLVED
 end
 
 @testset "MOI metadata attributes" begin
@@ -138,6 +148,7 @@ end
     @test MOI.get(model, attr, x[1]) == 3
     @test_throws ArgumentError MOI.set(model, attr, x[2], "three")
     @test_throws ArgumentError MOI.set(model, attr, x[2], 1.5)
+    @test_throws ArgumentError MOI.set(model, attr, x[2], true)
     @test_throws ArgumentError MOI.set(model, Pounce.VariableMetadata("idx_names"), x[2], "a")
     @test_throws ArgumentError MOI.set(model, Pounce.VariableMetadata(""), x[2], 1)
     @test_throws ArgumentError MOI.set(model, attr, x[2], typemax(Int))

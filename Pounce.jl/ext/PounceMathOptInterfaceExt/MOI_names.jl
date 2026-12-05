@@ -50,14 +50,21 @@ function _set_name!(dict, index, name::String)
     return
 end
 
-function _index_by_name(dict, name::String, what::String)
-    found = nothing
-    for (index, n) in dict
-        n == name || continue
-        found === nothing || error("Multiple $what have the name $name.")
-        found = index
+# MOI requires an error when several indices share the looked-up name.
+const _DUPLICATE_NAME = :duplicate
+
+function _name_lookup(dict)
+    lookup = Dict{String,Any}()
+    for (index, name) in dict
+        lookup[name] = haskey(lookup, name) ? _DUPLICATE_NAME : index
     end
-    return found
+    return lookup
+end
+
+function _index_by_name(lookup, name::String, what::String)
+    index = get(lookup, name, nothing)
+    index === _DUPLICATE_NAME && error("Multiple $what have the name $name.")
+    return index
 end
 
 ### MOI.VariableName
@@ -68,6 +75,7 @@ function MOI.set(model::Optimizer, ::MOI.VariableName, vi::MOI.VariableIndex, na
     MOI.throw_if_not_valid(model, vi)
     _metadata_changed!(model)
     _set_name!(model.data.variable_names, vi, name)
+    model.data.variable_name_lookup = nothing
     return
 end
 
@@ -77,7 +85,11 @@ function MOI.get(model::Optimizer, ::MOI.VariableName, vi::MOI.VariableIndex)
 end
 
 function MOI.get(model::Optimizer, ::Type{MOI.VariableIndex}, name::String)
-    return _index_by_name(model.data.variable_names, name, "variables")
+    data = model.data
+    if data.variable_name_lookup === nothing
+        data.variable_name_lookup = _name_lookup(data.variable_names)
+    end
+    return _index_by_name(data.variable_name_lookup, name, "variables")
 end
 
 ### MOI.ConstraintName
@@ -96,6 +108,7 @@ function MOI.set(model::Optimizer, ::MOI.ConstraintName, ci::MOI.ConstraintIndex
     MOI.throw_if_not_valid(model, ci)
     _metadata_changed!(model)
     _set_name!(model.data.constraint_names, ci, name)
+    model.data.constraint_name_lookup = nothing
     return
 end
 
@@ -114,7 +127,11 @@ function MOI.get(model::Optimizer, ::MOI.ConstraintName, ci::MOI.ConstraintIndex
 end
 
 function MOI.get(model::Optimizer, ::Type{MOI.ConstraintIndex}, name::String)
-    return _index_by_name(model.data.constraint_names, name, "constraints")
+    data = model.data
+    if data.constraint_name_lookup === nothing
+        data.constraint_name_lookup = _name_lookup(data.constraint_names)
+    end
+    return _index_by_name(data.constraint_name_lookup, name, "constraints")
 end
 
 function MOI.get(
@@ -139,6 +156,9 @@ function _check_metadata_key(key::String)
     return
 end
 
+_metadata_type(::Bool) = throw(
+    ArgumentError("Metadata values must be integers or strings, not Bool"),
+)
 _metadata_type(::Integer) = Int
 _metadata_type(::AbstractString) = String
 _metadata_type(value) = throw(
@@ -283,6 +303,10 @@ function _row_values(model::Optimizer, inner, values::Dict, default; label = fal
     return out
 end
 
+# Names are a diagnostic aid and must never fail a solve: MOI accepts any
+# String, but a C string cannot hold NUL.
+_native_name(name::String) = occursin('\0', name) ? replace(name, '\0' => "\\0") : name
+
 function _set_native_metadata!(inner, target::Symbol, key::String, type, values)
     if type === Int
         Pounce.SetPounceIntegerMetaData(inner, target, key, values)
@@ -309,11 +333,12 @@ function _forward_metadata!(model::Optimizer, inner::Pounce.IpoptProblem)
     # A handle reused across solves still holds the keys sent last time.
     Pounce.ClearPounceMetaData(inner)
     if !isempty(data.variable_names)
-        names = _column_values(model, inner, data.variable_names, "")
+        names = _native_name.(_column_values(model, inner, data.variable_names, ""))
         Pounce.SetPounceStringMetaData(inner, :variables, _NAME_KEY, names)
     end
     if !isempty(data.constraint_names)
-        names = _row_values(model, inner, data.constraint_names, ""; label = true)
+        names =
+            _native_name.(_row_values(model, inner, data.constraint_names, ""; label = true))
         Pounce.SetPounceStringMetaData(inner, :constraints, _NAME_KEY, names)
     end
     for (key, entry) in data.variable_metadata
