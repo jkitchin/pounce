@@ -10,34 +10,45 @@
 //! the interior point's `f*` and one at another KKT point, and 57 under
 //! `l1-elastic`. The interior point solves all 60.
 //!
-//! Three defects, one fixture each, since each fixture reaches a different
-//! branch (the CLAUDE.md branch rule):
+//! Three defects. The CLI fixtures reach the two SQP branches; the
+//! `pounce-qp` half is pinned in that crate
+//! (`tests/issue1295_unbounded_past_drift_cap.rs`), with a fixture for each
+//! of its branches.
 //!
 //! | fixture | branch | `main` |
 //! |---|---|---|
-//! | `issue1295_circle_inactive_bilinear` (the issue's model) | step QP `Optimal` with `pᵀHp < 0` → convexified step | `Search_Direction_Becomes_Too_Small`, `f = 2.7507` |
-//! | `issue1295_negdef_null_space_4v` | step QP certifies `Unbounded` past the drift cap → convexified rescue | `Maximum_Iterations_Exceeded` (the QP's 200-pivot budget) |
-//! | `issue1295_proximal_overflow_4v` | proximal re-solve overflows → `NumericalError`, not `Optimal` → convexified rescue | `Maximum_Iterations_Exceeded` |
+//! | `issue1295_circle_inactive_bilinear` (the issue's model) | step QP `Optimal` with `pᵀHp < 0`, model refuted at `x + p` → convexified step | `Search_Direction_Becomes_Too_Small`, `f = 2.7507` |
+//! | `issue1295_negdef_null_space_4v` | step QP certifies `Unbounded` (needs the drift-cap fix) → convexified step | `Maximum_Iterations_Exceeded` (the QP's 200-pivot budget) |
+//! | `issue1295_unbounded_twice_4v` | the same rescue at two iterates | `Maximum_Iterations_Exceeded` |
+//! | `issue1295_spinning_step_qp_4v` | step QP spends its budget with no working-set change → convexified step | `Search_Direction_Becomes_Too_Small` |
 //!
 //! 1. **Negative curvature along the step.** At iteration 3 of the issue's
 //!    model `∇²L` is indefinite on the circle's tangent. Without the
 //!    inequality the step QP is unbounded and is convexified. With it, the
 //!    linearized `x₀x₁ ≥ −1` stops the ray at `‖p‖ = 5.9` with `λ = 163`,
-//!    and the QP reports that point `Optimal`. Its length is set by a row
-//!    that is far off, not by the model. The SQP now re-solves on
-//!    `H + δI` when `pᵀHp < 0` (`sqp_alg.rs`, beside gh#1173's uphill rule).
+//!    and the QP reports that point `Optimal`. The SQP now re-solves on
+//!    `H + δI` when `pᵀHp < 0` *and* the ℓ1 merit at `x + p` falls short of
+//!    10% of the model's predicted decrease (it rises there: ratio −87). A
+//!    blocked negative-curvature step the NLP bears out is kept:
+//!    `manyineq_concave_qp` reaches its vertex in one iteration that way.
 //! 2. **Drift cap hid an unbounded model** (`pounce-qp`). `drift_step_cap`
-//!    turned the model's infinite step cap into `feas_tol / drift` whenever
-//!    the direction had round-off residual on its active rows. The F2(b)
-//!    recession-ray certificate keys on an infinite `α`, so it never fired,
-//!    and the loop took steps of up to 2.7e8 to `MaxIter` at `‖x‖ ≈ 1e11`.
-//! 3. **An overflowed direction read as stationary** (`pounce-qp`). With
-//!    `certify_recession_ray = false`, the SQP's proximal re-solve takes
-//!    δ-shifted steps. On a negative-definite null space they grow
-//!    geometrically until they overflow. `fold(0.0, f64::max)` ignores `NaN`,
-//!    so `‖p‖∞` read 0 and the QP returned `Optimal` at `x = ∞`. The SQP
-//!    then took that step. The loops now return `NumericalError`. Either way
-//!    the SQP now tries the convexified QP before the bare descent ray.
+//!    turned the model's infinite step cap into `feas_tol / drift`, so the
+//!    F2(b) recession-ray certificate never fired, and the loop took steps of
+//!    up to 2.7e8 to `MaxIter` at `‖x‖ ≈ 1e11`.
+//! 3. **An overflowed direction read as stationary** (`pounce-qp`). The
+//!    proximal re-solve's δ-shifted steps on a negative-definite null space
+//!    grow until they overflow, and `fold(0.0, f64::max)` read the `NaN`
+//!    direction as `‖p‖ = 0`: `Optimal` at `x = ∞`. The loops now return
+//!    `NumericalError`. With rows and an exact Hessian the SQP now goes to the
+//!    convexified QP before the proximal re-solve, which has nothing to
+//!    converge to there, so these fixtures no longer reach it.
+//!
+//! The fourth row is gh#416's spin under another shape, unchanged in
+//! `pounce-qp`: on an indefinite working set, §4.5's shifted directions keep
+//! positive curvature along themselves, so the model cap stays finite and the
+//! loop walks geometrically toward a model that is unbounded without
+//! certifying it. The SQP now takes the convexified step when an exact-Hessian
+//! step QP ends `MaxIter`/`NumericalError` without a working-set change.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -112,9 +123,15 @@ fn an_unbounded_step_qp_past_the_drift_cap_is_certified_and_rescued() {
 }
 
 #[test]
-fn an_overflowed_proximal_step_is_not_taken() {
+fn the_rescue_holds_at_a_second_unbounded_iterate() {
     // f* from the interior point on the same file.
-    assert_sqp_solves("issue1295_proximal_overflow_4v", &[], 2.909_030_257_160_88);
+    assert_sqp_solves("issue1295_unbounded_twice_4v", &[], 2.909_030_257_160_88);
+}
+
+#[test]
+fn a_step_qp_that_spins_is_replaced_by_the_convexified_one() {
+    // f* from the interior point on the same file.
+    assert_sqp_solves("issue1295_spinning_step_qp_4v", &[], 3.442_850_493_059_42);
 }
 
 #[test]
@@ -122,7 +139,8 @@ fn the_interior_point_agrees_on_every_fixture() {
     for (name, f_star) in [
         ("issue1295_circle_inactive_bilinear", CIRCLE_F_STAR),
         ("issue1295_negdef_null_space_4v", 2.537_407_735_115_19),
-        ("issue1295_proximal_overflow_4v", 2.909_030_257_160_88),
+        ("issue1295_unbounded_twice_4v", 2.909_030_257_160_88),
+        ("issue1295_spinning_step_qp_4v", 3.442_850_493_059_42),
     ] {
         let r = solve(name, &["solver_selection=nlp"]);
         assert_eq!(r["solution"]["status"], "SolveSucceeded", "{name}");
