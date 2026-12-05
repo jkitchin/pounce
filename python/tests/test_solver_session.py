@@ -180,3 +180,79 @@ def test_solver_pin_index_out_of_range_errors():
         solver.parametric_step([4], [0.1])  # m=4, valid is [0,4)
     with pytest.raises(ValueError):
         solver.reduced_hessian([-1])
+
+
+class FixedVariableNLP:
+    """min (x_f - 1)^2 + x_a^2 + (x_a - x_b)^2  s.t.  x_b = p, with x_f fixed.
+
+    `x_a* = p/2`, so the exact step for `Δp` is `dx_a = Δp/2`, `dx_b = Δp`,
+    `dx_f = 0`. `order` is the column of `(f, a, b)`.
+    """
+
+    def __init__(self, order):
+        self.f, self.a, self.b = order
+
+    def objective(self, x):
+        f, a, b = self.f, self.a, self.b
+        return (x[f] - 1) ** 2 + x[a] ** 2 + (x[a] - x[b]) ** 2
+
+    def gradient(self, x):
+        f, a, b = self.f, self.a, self.b
+        g = np.zeros(3)
+        g[f] = 2 * (x[f] - 1)
+        g[a] = 2 * x[a] + 2 * (x[a] - x[b])
+        g[b] = -2 * (x[a] - x[b])
+        return g
+
+    def constraints(self, x):
+        return np.array([x[self.b]])
+
+    def jacobianstructure(self):
+        return np.array([0], dtype=np.int64), np.array([self.b], dtype=np.int64)
+
+    def jacobian(self, x):
+        return np.array([1.0])
+
+    def hessianstructure(self):
+        f, a, b = self.f, self.a, self.b
+        rows = np.array([f, a, b, max(a, b)], dtype=np.int64)
+        cols = np.array([f, a, b, min(a, b)], dtype=np.int64)
+        return rows, cols
+
+    def hessian(self, x, lagrange, obj_factor):
+        return obj_factor * np.array([2.0, 4.0, 2.0, -2.0])
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (1, 0, 2), (2, 0, 1)])
+def test_solver_parametric_step_is_in_model_order_with_a_fixed_variable(order):
+    """A fixed variable never shifts the step (jkitchin/pounce#1299).
+
+    `make_parameter` removes the fixed column from the solve, so the
+    session's own step covers the other two. `parametric_step` used to
+    return that shorter vector, so `dx[i]` held the next variable's step.
+    It now returns the length-n step in model order, the fixed slot 0.
+    """
+    f, a, b = order
+    lb = [-1e19] * 3
+    ub = [1e19] * 3
+    lb[f] = ub[f] = 1.0
+    p = pounce.Problem(
+        n=3, m=1, problem_obj=FixedVariableNLP(order),
+        lb=lb, ub=ub, cl=[0.5], cu=[0.5],
+    )
+    p.add_option("tol", 1e-12)
+    p.add_option("print_level", 0)
+    p.add_option("sb", "yes")
+    solver = pounce.Solver(p)
+    x0 = np.zeros(3)
+    x0[f] = 1.0
+    x, info = solver.solve(x0=x0)
+    assert info["status_msg"] == "Solve_Succeeded"
+    assert x[a] == pytest.approx(0.25, abs=1e-8)
+
+    delta = 1e-2
+    dx = np.asarray(solver.parametric_step([0], [delta]))
+    want = np.zeros(3)
+    want[a], want[b] = delta / 2, delta
+    assert dx.shape == (3,)
+    np.testing.assert_allclose(dx, want, atol=1e-10)

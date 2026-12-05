@@ -453,7 +453,7 @@ unsafe fn slice_or_empty<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
 /// the parameter perturbation `Δp` of the same length; `dx_out` is the
 /// `n`-long primal step output (length matches the problem's `n`), in
 /// the problem's variable order. A variable fixed by equal bounds
-/// reads 0.
+/// reads 0, whichever `fixed_variable_treatment` ran.
 ///
 /// Returns `TRUE` on success, `FALSE` if no converged factor, invalid
 /// indices, or the sensitivity computation fails.
@@ -503,11 +503,23 @@ pub unsafe extern "C" fn IpoptSolverParametricStep(
         // with a fixed variable it is shorter and every later entry sits
         // one slot early, which this call wrote into the documented
         // n-long buffer unchanged (a shifted answer, no error).
-        let Ok(dx) = s.parametric_step_full_x(&pins, deltas_slice) else {
+        let Ok(mut dx) = s.parametric_step_full_x(&pins, deltas_slice) else {
             return FALSE;
         };
         if dx.len() != info.problem.n as usize {
             return FALSE;
+        }
+        // A removed fixed variable already reads 0. One kept under
+        // `relax_bounds` (chosen, or the adapter's automatic fallback
+        // when removal would leave n_x_var < n_c) carries the linear
+        // solve's near-zero value; the model says it cannot move.
+        for (d, (lo, hi)) in dx
+            .iter_mut()
+            .zip(info.problem.x_l.iter().zip(info.problem.x_u.iter()))
+        {
+            if lo == hi {
+                *d = 0.0;
+            }
         }
         std::ptr::copy_nonoverlapping(dx.as_ptr(), dx_out, dx.len());
         TRUE

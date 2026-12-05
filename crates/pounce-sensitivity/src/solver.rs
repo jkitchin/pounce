@@ -453,8 +453,10 @@ impl Solver {
         self.with_converged(|c| c.parametric_step(pin_constraint_indices, deltas))
     }
 
-    /// [`Self::parametric_step`] in the model's variable order, fixed
-    /// variables reading 0. See [`ConvergedSolve::parametric_step_full_x`].
+    /// [`Self::parametric_step`] in the model's variable order, removed
+    /// fixed variables reading 0. See
+    /// [`ConvergedSolve::parametric_step_full_x`] for the `relax_bounds`
+    /// case.
     pub fn parametric_step_full_x(
         &self,
         pin_constraint_indices: &[Index],

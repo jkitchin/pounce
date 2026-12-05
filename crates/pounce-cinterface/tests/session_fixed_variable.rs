@@ -19,9 +19,12 @@
 //!
 //! so `x_a* = p/2` and the exact step for `Δp` is `dx_a = Δp/2`,
 //! `dx_b = Δp`, `dx_f = 0`. The answer is the same whether `x_f` is fixed
-//! by bounds (under either removing treatment) or free (its
-//! optimum `x_f = 1` does not depend on `p`), which is what makes every
-//! case below comparable to one closed form.
+//! by bounds (removed by `make_parameter`, or kept by `relax_bounds`) or
+//! free (its optimum `x_f = 1` does not depend on `p`), which is what makes
+//! every case below comparable to one closed form.
+//!
+//! `make_constraint` is not a case of its own: it is accepted but runs as
+//! `make_parameter` (`IpoptApplication::adapter_options`).
 
 // Test code: a panicking unwrap/expect is the test failing, as intended.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -187,9 +190,16 @@ fn step(l: &Layout, fixed: bool, treatment: Option<&str>) -> [Number; 3] {
     };
     let level = CString::new("print_level").unwrap();
     assert_eq!(unsafe { AddIpoptIntOption(prob, level.as_ptr(), 0) }, TRUE);
+    // relax_bounds leaves the fixed variable a band of order
+    // bound_relax_factor to move in, too narrow for 1e-12.
+    let tol_value = if treatment == Some("relax_bounds") {
+        1e-8
+    } else {
+        1e-12
+    };
     let tol = CString::new("tol").unwrap();
     assert_eq!(
-        unsafe { AddIpoptNumOption(prob, tol.as_ptr(), 1e-12) },
+        unsafe { AddIpoptNumOption(prob, tol.as_ptr(), tol_value) },
         TRUE
     );
     if let Some(t) = treatment {
@@ -217,7 +227,7 @@ fn step(l: &Layout, fixed: bool, treatment: Option<&str>) -> [Number; 3] {
         "solve failed for f={} fixed={fixed} {treatment:?}",
         l.f
     );
-    assert!((x[l.a] - P / 2.0).abs() < 1e-8, "x = {x:?}");
+    assert!((x[l.a] - P / 2.0).abs() < 1e-6, "x = {x:?}");
 
     // A sentinel the old short write left in the last slot.
     let mut dx = [f64::NAN; 3];
@@ -263,15 +273,18 @@ fn step_is_in_model_order_with_a_removed_fixed_variable() {
     }
 }
 
-/// `make_constraint` was shifted the same way before the fix (measured:
-/// `[0.005, 0.01, NaN]` with the fixed column leading), so the var-x
-/// block omits the fixed column under it too; the scatter covers both.
-/// (`relax_bounds` is not here: on this model its solve itself ends in
-/// `Search_Direction_Becomes_Too_Small`, before any step is taken.)
+/// `relax_bounds` keeps the fixed column in the solve, so var-x and the
+/// model's order coincide and nothing is shifted; but the column's slot is
+/// the linear solve's value, not 0. The C call zeroes every `x_L == x_U`
+/// slot, so the fixed variable reads exactly 0 here too. The same branch
+/// is reached by the adapter's automatic fallback from `make_parameter`
+/// when removal would leave fewer variables than equality rows.
 #[test]
-fn step_agrees_with_make_constraint() {
+fn step_reads_exactly_zero_for_a_fixed_variable_kept_by_relax_bounds() {
     for l in &LAYOUTS {
-        assert_step(l, step(l, true, Some("make_constraint")), "make_constraint");
+        let dx = step(l, true, Some("relax_bounds"));
+        assert_eq!(dx[l.f], 0.0, "the fixed slot under relax_bounds: {dx:?}");
+        assert_step(l, dx, "relax_bounds");
     }
 }
 

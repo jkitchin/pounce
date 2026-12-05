@@ -132,19 +132,21 @@ changes.
     23 s.
 
 ### Fixed
-- **`IpoptSolverParametricStep` reports the step in the problem's variable
-  order when a variable is fixed.** The session computes the step over the
-  variables it keeps, and under `fixed_variable_treatment=make_parameter`
-  (the default) or `make_constraint` a variable with `x_L == x_U` is not one
-  of them. The C call copied that shorter vector into the documented n-long
-  buffer, so every entry after a fixed variable landed on its neighbour's
-  slot and the last slot was never written, with no error. Found through
-  Pounce.jl: with `x1` fixed the step read `[0.5, 1.0, 0.0]` for
-  `[0, 0.5, 1]`. The step is now scattered into model order, and a fixed
-  variable reads 0. New `ConvergedSolve::parametric_step_full_x` /
-  `Solver::parametric_step_full_x` give the same in Rust; `parametric_step`
-  stays var-x. Python's `Solver.parametric_step` still returns the var-x
-  vector.
+- **The session's parametric step is reported in the problem's variable
+  order when a variable is fixed (C and Python).** The session computes the
+  step over the variables it keeps, and under the default
+  `fixed_variable_treatment=make_parameter` a variable with `x_L == x_U` is
+  not one of them. `IpoptSolverParametricStep` copied that shorter vector
+  into the documented n-long buffer, so every entry after a fixed variable
+  landed on its neighbour's slot and the last slot was never written, with
+  no error; Python's `Solver.parametric_step` returned the short vector, so
+  `dx[i]` held the next variable's step. Found through Pounce.jl: with `x1`
+  fixed the step read `[0.5, 1.0, 0.0]` for `[0, 0.5, 1]`. Both now return
+  the length-n step in model order. A removed fixed variable reads 0; the C
+  call also zeroes an `x_L == x_U` slot that `relax_bounds` (chosen, or the
+  automatic fallback) kept in the solve, where Python reports the solve's
+  near-zero value. New `ConvergedSolve::parametric_step_full_x` /
+  `Solver::parametric_step_full_x` in Rust; `parametric_step` stays var-x.
 - **The exact-Hessian active-set SQP no longer walks off an equality
   constraint when its step subproblem is nonconvex (gh#1295).** On
   `exp(a0 x0) + exp(a1 x1) - b'x` over a circle, with an inactive
