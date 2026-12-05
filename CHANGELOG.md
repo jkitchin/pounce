@@ -132,6 +132,26 @@ changes.
     23 s.
 
 ### Fixed
+- **The exact-Hessian active-set SQP no longer walks off an equality
+  constraint when its step subproblem is nonconvex (gh#1295).** On
+  `exp(a0 x0) + exp(a1 x1) - b'x` over a circle, with an inactive
+  `x0*x1 >= -1`, `algorithm=active-set-sqp` started feasible and stopped at
+  `Search_Direction_Becomes_Too_Small`, `f = 2.7507`, 0.46 off the circle; it
+  now solves to `f = 1.682101`, as the interior point and SLSQP do. On 60 random
+  instances of the family the default SQP solves 60 (was 20) and
+  `sqp_globalization=l1-elastic` 57 (was 19). A step that curves downward
+  and that the model mispredicts at full length is now re-solved inside a
+  trust region on the same model, shrunk until the merit function bears the
+  step out. If no radius works, or the model has no constraint rows, the step
+  on a convexified Hessian is taken instead. An unbounded step subproblem, and
+  one that spins to its budget without changing its working set, also get the
+  convexified step. In `pounce-qp`, a model that is unbounded along an
+  unblocked direction is certified `Unbounded` again (a step-length cap had
+  hidden it, ending `MaxIter` at `|x| ~ 1e11`), and a direction that
+  overflows ends `NumericalError` instead of `Optimal` at infinity. One
+  fixture is slower: `issue981_cstr_dup_row` under
+  `algorithm=active-set-sqp` takes 22 iterations, was 14 (see
+  `dev-notes/known-limitations.md`).
 - **Five `alpha_for_y` values no longer run as `primal` (gh#1291).**
   `min-dual-infeas`, `safer-min-dual-infeas`, `primal-and-full` and
   `dual-and-full` parsed and then fell through to `primal`, bit for bit.
