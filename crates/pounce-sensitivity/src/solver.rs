@@ -453,6 +453,17 @@ impl Solver {
         self.with_converged(|c| c.parametric_step(pin_constraint_indices, deltas))
     }
 
+    /// [`Self::parametric_step`] in the model's variable order, fixed
+    /// variables reading 0. See [`ConvergedSolve::parametric_step_full_x`].
+    pub fn parametric_step_full_x(
+        &self,
+        pin_constraint_indices: &[Index],
+        deltas: &[Number],
+    ) -> Result<Vec<Number>, SolverError> {
+        check_deltas(pin_constraint_indices, deltas)?;
+        self.with_converged(|c| c.parametric_step_full_x(pin_constraint_indices, deltas))
+    }
+
     /// Parametric step with the bounds respected by pinning, not by
     /// clamping. See [`ConvergedSolve::parametric_step_bounded`].
     pub fn parametric_step_bounded(

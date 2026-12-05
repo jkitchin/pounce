@@ -451,7 +451,9 @@ unsafe fn slice_or_empty<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
 /// First-order parametric step `Δx ≈ ∂x*/∂p · Δp`. `pin_indices` is
 /// `n_pins` `Index` values (0-based indices into `g(x)`); `deltas` is
 /// the parameter perturbation `Δp` of the same length; `dx_out` is the
-/// `n`-long primal step output (length matches the problem's `n`).
+/// `n`-long primal step output (length matches the problem's `n`), in
+/// the problem's variable order. A variable fixed by equal bounds
+/// reads 0.
 ///
 /// Returns `TRUE` on success, `FALSE` if no converged factor, invalid
 /// indices, or the sensitivity computation fails.
@@ -497,9 +499,16 @@ pub unsafe extern "C" fn IpoptSolverParametricStep(
             pins.push(i as pounce_common::types::Index);
         }
         let deltas_slice = slice_or_empty(deltas, n_pins as usize);
-        let Ok(dx) = s.parametric_step(&pins, deltas_slice) else {
+        // The model-order step, `n` long. `parametric_step` is var-x:
+        // with a fixed variable it is shorter and every later entry sits
+        // one slot early, which this call wrote into the documented
+        // n-long buffer unchanged (a shifted answer, no error).
+        let Ok(dx) = s.parametric_step_full_x(&pins, deltas_slice) else {
             return FALSE;
         };
+        if dx.len() != info.problem.n as usize {
+            return FALSE;
+        }
         std::ptr::copy_nonoverlapping(dx.as_ptr(), dx_out, dx.len());
         TRUE
     })

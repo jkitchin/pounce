@@ -37,8 +37,10 @@
 //!    requires every var-x answer to be unmoved by it.
 //!
 //! Every public accessor the sensitivity layer grows gets a row in
-//! each leg it has a dimension in. `reduced_activity` (gh#763) is in
-//! legs 1 and 3 -- it converts frames and it maps full-x to var-x --
+//! each leg it has a dimension in. `parametric_step_full_x` (the C
+//! session's step) is in all three and the corner. `reduced_activity`
+//! (gh#763) is in legs 1 and 3 -- it converts frames and it maps full-x
+//! to var-x --
 //! and its own contract, including the class disagreement that
 //! motivates it, is in
 //! [`the_reduced_normalizer_certifies_a_coupled_kink_at_every_coupling`]
@@ -736,6 +738,130 @@ fn the_legs_compose_at_the_fixed_and_scaled_corner() {
              curvature {qp:e} vs {qb:e}"
         );
     }
+}
+
+// ---------------------------------------------------------------
+// `parametric_step_full_x` in every leg
+// ---------------------------------------------------------------
+//
+// The linear step in the model's variable order, which the C session
+// API reports (`IpoptSolverParametricStep`). It is `parametric_step`
+// scattered through the removed-variable map, so leg 3 is the one it
+// exists for: before it, the C call copied the var-x step into an
+// n-long buffer and a fixed variable shifted every later entry onto
+// its neighbour. It also converts nothing between frames itself, but
+// it rides on a step that does, so it gets the scaling and magnitude
+// rows too.
+//
+// This is the plain linear step, not the directional one: at the kink
+// it is the two-sided average, so the kink variable's slope sits
+// strictly between the two one-sided derivatives (0 and `A`) and is
+// the same on both sides. The legs compare it across arms, not
+// against a one-sided closed form.
+
+/// Slope of the model-order linear step between two perturbations.
+fn full_x_slope(s: &Solver, d_hi: Number, d_lo: Number) -> Vec<Number> {
+    let at = |d: Number| {
+        s.parametric_step_full_x(&[0], &[d])
+            .unwrap_or_else(|e| panic!("full-x step at delta={d:e}: {e:?}"))
+    };
+    let (hi, lo) = (at(d_hi), at(d_lo));
+    hi.iter()
+        .zip(lo.iter())
+        .map(|(&a, &b)| (a - b) / (d_hi - d_lo))
+        .collect()
+}
+
+/// The plain arm's reference slope, `[k, w, p]`, with the parts the
+/// closed form fixes checked: `w` is decoupled, `p` moves at unit rate,
+/// and `k` lies strictly inside the two one-sided derivatives.
+fn full_x_reference(plain: &Solver) -> Vec<Number> {
+    let r = full_x_slope(plain, 1.0e-3, 1.0e-6);
+    assert_eq!(r.len(), 3, "nothing is fixed, so full-x is var-x");
+    assert!(r[1].abs() < 1e-6, "w is decoupled: {r:?}");
+    assert!(
+        (r[2] - 1.0).abs() < 1e-6,
+        "the pin moves p at unit rate: {r:?}"
+    );
+    assert!(
+        r[0] > 1e-3 * A && r[0] < (1.0 - 1e-3) * A,
+        "the linear step averages the kink's two sides: {r:?}"
+    );
+    r
+}
+
+#[test]
+fn leg_scaling_the_full_x_step_is_unmoved_by_the_change_of_variables() {
+    let want = full_x_reference(&solved(None, false));
+    let scaled = solved(Some(D_PLAIN.to_vec()), false);
+    assert_close(
+        "full-x step slope, scaled vs plain",
+        &full_x_slope(&scaled, 1.0e-3, 1.0e-6),
+        &want,
+        1e-6,
+    );
+}
+
+#[test]
+fn leg_magnitude_the_full_x_step_does_not_depend_on_the_step_size() {
+    let plain = solved(None, false);
+    let want = full_x_reference(&plain);
+    for sign in [1.0, -1.0] {
+        for w in DELTAS.windows(2) {
+            let (hi, lo) = (sign * w[0], sign * w[1]);
+            assert_close(
+                &format!("full-x step slope over [{lo:e}, {hi:e}]"),
+                &full_x_slope(&plain, hi, lo),
+                &want,
+                1e-6,
+            );
+        }
+    }
+}
+
+#[test]
+fn leg_fixed_the_full_x_step_is_unmoved_by_a_fixed_variable_ahead_of_the_kink() {
+    let plain = solved(None, false);
+    let fixed = solved(None, true);
+    let want = full_x_reference(&plain);
+
+    // Precondition: the var-x step really is the shorter vector, and
+    // read in model order it would put the kink's answer in the fixed
+    // variable's slot. Without this the leg could pass vacuously.
+    let var_x = fixed.parametric_step(&[0], &[1.0e-3]).expect("var-x step");
+    let full_x = fixed
+        .parametric_step_full_x(&[0], &[1.0e-3])
+        .expect("full-x step");
+    assert_eq!((var_x.len(), full_x.len()), (3, 4));
+    assert!(
+        (var_x[0] - full_x[0]).abs() > 1e-6,
+        "the var-x step read in model order must differ from the full-x one: \
+         var-x {var_x:?}, full-x {full_x:?}"
+    );
+
+    let mut expect = vec![0.0];
+    expect.extend_from_slice(&want);
+    assert_close(
+        "full-x step slope with a leading fixed variable",
+        &full_x_slope(&fixed, 1.0e-3, 1.0e-6),
+        &expect,
+        1e-6,
+    );
+    assert_eq!(full_x[0], 0.0, "the removed variable cannot move");
+}
+
+#[test]
+fn the_full_x_step_composes_at_the_fixed_and_scaled_corner() {
+    let want = full_x_reference(&solved(None, false));
+    let both = solved(Some(D_FIXED.to_vec()), true);
+    let mut expect = vec![0.0];
+    expect.extend_from_slice(&want);
+    assert_close(
+        "full-x step slope at the fixed-and-scaled corner",
+        &full_x_slope(&both, 1.0e-3, 1.0e-6),
+        &expect,
+        1e-6,
+    );
 }
 
 // ---------------------------------------------------------------
