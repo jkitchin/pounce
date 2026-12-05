@@ -1,0 +1,371 @@
+id = "post"
+title = "After the engine returns"
+summary = """What happens between an engine's verdict and the answer you receive: optional crossover, undoing presolve, the solve-quality audit, the second-opinion ladder that re-solves a failure before believing it, and the report, .sol file and exit code. Crossover, the audit and the ladder act on the NLP arm's verdicts."""
+
+[[node]]
+id = "engine_result"
+label = "Engine verdict"
+kind = "input"
+desc = """An engine has finished and handed back a status, a point and multipliers. Everything on this sheet decides whether that verdict is what you receive, and in what form."""
+code = ["crates/pounce-nlp/src/return_codes.rs::ApplicationReturnStatus"]
+trace = ["solution.status"]
+
+[[node]]
+id = "crossover"
+label = "Crossover (opt-in)"
+kind = "step"
+desc = """With crossover=yes, a converged NLP interior-point solve pivots to the active-set path to put the point exactly on a linearly independent set of active constraints, with multipliers for exactly that set. It runs only after Solve_Succeeded or Solved_To_Acceptable_Level, and the crossed-over point replaces the interior one only if it is no worse in violation, stationarity and objective and meets your tolerances in your own units; otherwise the interior point is returned untouched. Off by default; the convex LP arm has its own qp_crossover."""
+code = [
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::maybe_crossover",
+  "crates/pounce-algorithm/src/crossover.rs::run",
+  "crates/pounce-algorithm/src/crossover.rs::accepts",
+]
+docs = ["crossover.md", "crossover.md#it-cannot-make-a-solve-worse"]
+options = ["crossover", "crossover_max_iter", "crossover_primal_tol", "crossover_mult_tol", "crossover_stabilization"]
+
+[[node]]
+id = "postsolve"
+label = "Undo presolve"
+kind = "step"
+desc = """With presolve=yes, the solver worked on a reduced model. The presolve wrapper maps the answer back before it reaches your model: eliminated variables and dropped rows get their values back, and multipliers of rows presolve removed are recovered, so x and the multipliers are in your original variable and constraint order."""
+code = [
+  "crates/pounce-presolve/src/lib.rs::PresolveTnlp",
+  "crates/pounce-presolve/src/linear_eq_elim.rs::recover_dropped_multipliers",
+]
+docs = ["options.md#nlp-presolve"]
+options = ["presolve"]
+
+[[node]]
+id = "dual_recovery"
+label = "Dual recovery"
+kind = "step"
+desc = """A bound that presolve derived from a row is not a bound of your model, so a multiplier the solver put on it is not a valid multiplier of your problem. Such multipliers are zeroed and stationarity is repaired by re-solving for your model's own multipliers on the active set. If that repair cannot close stationarity, the multipliers are left as the solver reported them."""
+code = ["crates/pounce-presolve/src/dual_recovery.rs::reattribute"]
+docs = ["options.md#nlp-presolve"]
+options = ["presolve"]
+
+[[node]]
+id = "quality_audit"
+label = "Solve-quality audit"
+kind = "step"
+desc = """On a Solve_Succeeded or Solved_To_Acceptable_Level from the NLP arm, the answer is checked against the model's own scale, not only the scaled test the solver used. When scaling was frozen at a huge-gradient start or the objective is tiny, it re-solves once from the returned point and keeps that re-solve only if it is cleaner and no worse. solve_quality_audit=no turns the audit off."""
+code = [
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::audit_solve_quality",
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::finalize_quality_verdict",
+]
+docs = ["options.md#success-verdicts-and-the-models-own-scale-solve_quality_audit"]
+options = ["solve_quality_audit"]
+issues = [983]
+trace = ["solution.engine == 'nlp'", "solution.status in ['SolveSucceeded', 'SolvedToAcceptableLevel']"]
+
+[[node]]
+id = "warnings"
+label = "Quality warnings"
+kind = "data"
+desc = """Caveats about the returned point, each code at most once: objective_scale_small, unscaled_stationarity_above_tol, large_dual_scale and unscaled_dual_inf_above_acceptable. They appear as console WARNING lines, in statistics.warnings of the JSON report and in Python's info['warnings']. A warning does not change the status, with one exception: a Solve_Succeeded whose run showed runaway multipliers and still has a large unscaled dual infeasibility is reported as Solved_To_Acceptable_Level."""
+code = ["crates/pounce-algorithm/src/application.rs::quality_warnings"]
+docs = ["options.md#success-verdicts-and-the-models-own-scale-solve_quality_audit"]
+exits = ["SolvedToAcceptableLevel"]
+trace = ["statistics.warnings"]
+
+[[node]]
+id = "failing"
+label = "Failing verdict?"
+kind = "decision"
+desc = """The ladder opens on Infeasible_Problem_Detected, Invalid_Number_Detected, Restoration_Failed and Error_In_Step_Computation, which are statements about the path the solve took rather than about the model. Maximum_Iterations_Exceeded opens it only after the linear solver escalated its factorization quality, or on a square constant-objective model. Other statuses ship as they are. Models with declared complementarity pairs never reach the ladder: their driver replaces it."""
+code = [
+  "crates/pounce-algorithm/src/second_opinion.rs::SecondOpinionTrigger::for_status",
+  "crates/pounce-algorithm/src/second_opinion.rs::SecondOpinionTrigger::for_solve",
+]
+docs = ["troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are"]
+
+[[node]]
+id = "ladder_switch"
+label = "second_opinion"
+kind = "decision"
+desc = """The master switch for the ladder. Under auto (the default) each rung and the square-system stage follow their own options, all on by default. off defaults every one of them to no; a switch you set to yes explicitly still runs. single-trajectory is off plus the answer-repair re-solves (dual_divergence_retry and the audit's re-scale re-solve), so one solve call runs one trajectory, as upstream Ipopt does."""
+code = [
+  "crates/pounce-algorithm/src/second_opinion.rs::second_opinion_off",
+  "crates/pounce-algorithm/src/second_opinion.rs::single_trajectory",
+  "crates/pounce-algorithm/src/second_opinion.rs::re_solve_switch",
+]
+docs = ["options.md#second-opinion-controls"]
+options = ["second_opinion"]
+issues = [1274, 1291]
+
+[[node]]
+id = "presolve_proof"
+label = "Presolve infeasibility probe"
+kind = "step"
+desc = """Before spending any rung, presolve's bound tightening and parallel-row check are run on the model. If they prove it has no feasible point, no re-solve could converge, so no rung runs and the run reports Infeasible_Problem_Detected; the proof is written to second_opinion.proved_infeasible. Skipped with infeasibility_presolve_retry=no."""
+code = ["crates/pounce-restoration/src/second_opinion_driver.rs::presolve_proof"]
+options = ["infeasibility_presolve_retry"]
+issues = [1277]
+exits = ["InfeasibleProblemDetected"]
+trace = ["second_opinion.proved_infeasible"]
+
+[[node]]
+id = "rungs"
+label = "Choose rungs"
+kind = "step"
+desc = """Picks the rungs that are evidence against this failure, in order: feral_scaling=mc64, mu_strategy=adaptive, start_point_perturbation=1e-2, feral_increase_quality=no, a restart from beside an infeasibility saddle, and presolve=yes. Not every rung applies to every failure (an invalid number reaches only the displaced start), and a rung your options already match is dropped. Each rung has its own switch."""
+code = [
+  "crates/pounce-algorithm/src/second_opinion.rs::second_opinion_rungs",
+  "crates/pounce-algorithm/src/second_opinion.rs::SecondOpinionAvailability::from_options",
+]
+docs = ["troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are"]
+options = [
+  "feral_infeasibility_scaling_retry",
+  "infeasibility_mu_strategy_retry",
+  "infeasibility_perturbed_start_retry",
+  "feral_increase_quality_retry",
+  "infeasibility_saddle_escape_retry",
+  "infeasibility_presolve_retry",
+]
+
+[[node]]
+id = "rung_solve"
+label = "Re-solve one rung"
+kind = "retry"
+desc = """Re-solves the model from your baseline options with exactly one knob changed; rungs do not accumulate. A rung that does not converge never reaches your model's finalize_solution. The labels of the rungs that ran, and the iterations each spent, are in second_opinion.tried and rung_iteration_counts."""
+code = ["crates/pounce-restoration/src/second_opinion_driver.rs::run_second_opinion_ladder"]
+trace = ["second_opinion.tried"]
+
+[[node]]
+id = "budget"
+label = "Budget left?"
+kind = "decision"
+desc = """Rungs spend what max_wall_time and max_cpu_time leave of the run, not a fresh allowance each. With second_opinion_budget_factor set, the ladder may also spend at most that multiple of the base solve's iterations and wall time. Rungs left out are listed in second_opinion.skipped_for_time or skipped_for_budget."""
+code = ["crates/pounce-algorithm/src/second_opinion.rs::second_opinion_budget_factor"]
+docs = ["options.md#second-opinion-controls"]
+options = ["second_opinion_budget_factor", "max_wall_time", "max_cpu_time"]
+trace = ["second_opinion.skipped_for_budget"]
+
+[[node]]
+id = "promote"
+label = "Promote converged rung"
+kind = "step"
+desc = """A rung is promoted only if it returns Solve_Succeeded or Solved_To_Acceptable_Level; its status, point and statistics become the reported ones. The base solve's status and the true total cost stay in the report as second_opinion.base_status and total_iteration_count."""
+code = ["crates/pounce-algorithm/src/second_opinion.rs::scaling_retry_promoted"]
+exits = ["SolveSucceeded", "SolvedToAcceptableLevel"]
+trace = ["second_opinion.promoted_by"]
+
+[[node]]
+id = "square_probe"
+label = "Square, constant objective?"
+kind = "decision"
+desc = """The ladder's last stage applies only to a system of equations posed as an NLP: every row an equality, as many free variables as rows, and an objective gradient of exactly zero at the start. It runs when every option rung that applies has failed, or when none applies. square_system_recovery=no turns it off."""
+code = [
+  "crates/pounce-algorithm/src/square_system.rs::probe",
+  "crates/pounce-algorithm/src/square_system.rs::SquareSystemDecline",
+]
+options = ["square_system_recovery"]
+
+[[node]]
+id = "square_lm"
+label = "Square-system LM"
+kind = "retry"
+desc = """Solves c(x) = 0 directly with a bounded, scaled trust-region Levenberg-Marquardt method that uses only the constraint Jacobian. Its point is promoted, as Solve_Succeeded, only if it meets the interior-point method's own convergence test at zero multipliers: unscaled violation within constr_viol_tol and scaled violation within tol. The report then names the engine square-lm."""
+code = [
+  "crates/pounce-algorithm/src/square_system.rs::run",
+  "crates/pounce-algorithm/src/square_system.rs::bounded_levenberg_marquardt",
+]
+options = ["square_system_recovery"]
+exits = ["SolveSucceeded"]
+trace = ["solution.engine == 'square-lm'"]
+
+[[node]]
+id = "verdict_kept"
+label = "Original verdict stands"
+kind = "step"
+desc = """No rung and no square-system solve converged, so the failure is reported as the base solve produced it, with the base solve's point and statistics. On a model the ladder could not rescue this is a better-supported verdict than the first solve alone gave."""
+code = ["crates/pounce-restoration/src/second_opinion_driver.rs::SecondOpinionOutcome"]
+exits = ["InfeasibleProblemDetected", "InvalidNumberDetected", "RestorationFailed", "ErrorInStepComputation", "MaximumIterationsExceeded"]
+
+[[node]]
+id = "report"
+label = "JSON solve report"
+kind = "data"
+desc = """With --json-output (or report_path= from Python), the whole run is written as a pounce.solve-report/v1 document: status, engine, x and multipliers, statistics and warnings, and blocks for the second-opinion ladder and the complementarity driver when they ran. --json-detail full adds the per-iteration trajectory."""
+code = [
+  "crates/pounce-solve-report/src/lib.rs::SolveReport",
+  "crates/pounce-solve-report/src/lib.rs::write_report_file",
+]
+docs = ["json-output.md", "schema/solve-report-v1.md"]
+trace = ["schema == 'pounce.solve-report/v1'"]
+
+[[node]]
+id = "sol"
+label = ".sol file"
+kind = "data"
+desc = """Solving a .nl file writes a sibling .sol with the primal values, the duals (as shadow prices, with AMPL's sign) and an AMPL solve_result_num, even when the solve fails. --sol-output picks the path and --no-sol skips it."""
+code = [
+  "crates/pounce-nl/src/sol_writer.rs::write_sol_file_with_options",
+  "crates/pounce-solve-report/src/lib.rs::status_to_solve_result_num",
+]
+docs = ["solution-output.md#the-sol-file", "solution-output.md#reading-solve_result_num"]
+
+[[node]]
+id = "exit_code"
+label = "Exit code"
+kind = "exit"
+desc = """The CLI exits 0 for Solve_Succeeded, Solved_To_Acceptable_Level and Feasible_Point_Found, exactly the statuses in the .sol file's solved band, and non-zero otherwise. Under -AMPL it exits 0 for any solve that wrote a .sol, since the file carries the outcome."""
+code = ["crates/pounce-cli/src/main.rs::nlp_exit_code"]
+docs = ["cli.md#exit-codes"]
+
+[[edge]]
+from = "engine_result"
+to = "crossover"
+when = "crossover=yes and the NLP interior-point solve converged"
+option = "crossover"
+values = ["yes"]
+kind = "optional"
+
+[[edge]]
+from = "engine_result"
+to = "postsolve"
+
+[[edge]]
+from = "crossover"
+to = "postsolve"
+
+[[edge]]
+from = "postsolve"
+to = "dual_recovery"
+when = "presolve derived bounds that carry multipliers"
+option = "presolve"
+values = ["yes"]
+
+[[edge]]
+from = "postsolve"
+to = "quality_audit"
+
+[[edge]]
+from = "dual_recovery"
+to = "quality_audit"
+
+[[edge]]
+from = "quality_audit"
+to = "warnings"
+when = "the answer shows a scale signature the audit could not fix"
+kind = "optional"
+
+[[edge]]
+from = "quality_audit"
+to = "failing"
+
+[[edge]]
+from = "warnings"
+to = "failing"
+
+[[edge]]
+from = "failing"
+to = "ladder_switch"
+label = "path failure"
+
+[[edge]]
+from = "failing"
+to = "report"
+label = "success or budget exit"
+
+[[edge]]
+from = "ladder_switch"
+to = "presolve_proof"
+option = "second_opinion"
+values = ["auto"]
+
+[[edge]]
+from = "ladder_switch"
+to = "verdict_kept"
+when = "no re-solve switched on explicitly"
+option = "second_opinion"
+values = ["off", "single-trajectory"]
+kind = "fail"
+
+[[edge]]
+from = "presolve_proof"
+to = "report"
+label = "proved infeasible"
+kind = "fail"
+
+[[edge]]
+from = "presolve_proof"
+to = "rungs"
+label = "no proof"
+
+[[edge]]
+from = "rungs"
+to = "budget"
+
+[[edge]]
+from = "budget"
+to = "rung_solve"
+label = "yes"
+
+[[edge]]
+from = "budget"
+to = "verdict_kept"
+label = "spent"
+kind = "fail"
+
+[[edge]]
+from = "rung_solve"
+to = "promote"
+label = "converged"
+
+[[edge]]
+from = "rung_solve"
+to = "budget"
+label = "next rung"
+kind = "retry"
+
+[[edge]]
+from = "rung_solve"
+to = "square_probe"
+label = "rungs exhausted"
+
+[[edge]]
+from = "rungs"
+to = "square_probe"
+label = "no rung applies"
+kind = "optional"
+
+[[edge]]
+from = "square_probe"
+to = "square_lm"
+label = "yes"
+option = "square_system_recovery"
+values = ["yes"]
+
+[[edge]]
+from = "square_probe"
+to = "verdict_kept"
+label = "no"
+kind = "fail"
+
+[[edge]]
+from = "square_lm"
+to = "promote"
+label = "certified"
+
+[[edge]]
+from = "square_lm"
+to = "verdict_kept"
+label = "not certified"
+kind = "fail"
+
+[[edge]]
+from = "promote"
+to = "report"
+
+[[edge]]
+from = "verdict_kept"
+to = "report"
+
+[[edge]]
+from = "report"
+to = "sol"
+
+[[edge]]
+from = "sol"
+to = "exit_code"

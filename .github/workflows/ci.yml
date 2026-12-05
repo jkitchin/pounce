@@ -88,6 +88,13 @@ jobs:
           python3 scripts/build-docs-index.py -o "$RUNNER_TEMP/ask-index.json" --quiet
           node docs/tests/ask_retrieval.mjs "$RUNNER_TEMP/ask-index.json"
 
+      # The solve flowsheet (docs/src/flowsheet.md) is hand-written and links
+      # into the code by symbol. This fails when a function, option, docs
+      # heading or status it names stops existing, so a rename breaks CI
+      # rather than silently breaking the map.
+      - name: Solve flowsheet anchor check
+        run: python3 scripts/build-flowsheet.py --check
+
       - name: Format check
         run: cargo fmt --all -- --check
 

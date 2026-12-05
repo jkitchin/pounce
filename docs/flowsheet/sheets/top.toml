@@ -1,0 +1,288 @@
+id = "top"
+title = "From a model to an answer"
+summary = """The whole path of a `pounce model.nl` run: the model is read, classified and sent to one engine, and the answer is checked and written out. Click a bold box to open the sheet behind it."""
+
+[[node]]
+id = "frontends"
+label = "Python, C, Julia, CasADi"
+kind = "input"
+desc = """In-process frontends hand POUNCE a model as callbacks rather than a file: Python's `Problem` and `minimize`, the Ipopt-compatible C API (which Julia/JuMP and the CasADi plugin call), and the Rust facade. They skip the CLI's classifier and go straight to the NLP solve unless you ask for routing (Python's `minimize` probes the model only with `solver_selection="auto"`). Pyomo and AMPL write a `.nl` file and run the `pounce` binary instead."""
+code = ["crates/pounce-py/src/problem.rs::PyProblem", "crates/pounce-cinterface/src/lib.rs::IpoptSolve"]
+docs = ["python.md", "c-api.md", "julia.md", "casadi.md"]
+sheet = "input"
+trace = ["fair_metadata.input.kind == 'tnlp-direct'"]
+
+[[node]]
+id = "nl_file"
+label = ".nl / QPS model file"
+kind = "input"
+desc = """The CLI reads an AMPL `.nl` file (as written by AMPL, Pyomo or a modelling tool) or a QPS/MPS file for an LP or QP. Options come from `pounce.opt`/`ipopt.opt`, the `pounce_options` environment variable and `key=value` arguments, with the command line winning."""
+code = ["crates/pounce-cli/src/problem_file.rs::read_problem_file", "crates/pounce-cli/src/cli.rs::Args::parse_argv"]
+docs = ["cli.md#basic-usage", "options.md#setting-options"]
+sheet = "input"
+trace = ["fair_metadata.input.kind == 'nl-file'"]
+
+[[node]]
+id = "parse"
+label = "Parse, build AD tapes"
+kind = "step"
+desc = """The reader splits every row into a linear part and a nonlinear expression tree, reads suffixes and declared complementarity pairs, and compiles the trees into reverse-mode AD tapes for exact first and second derivatives. A model with integer variables is solved as its continuous relaxation, with a warning in the console and in `statistics.warnings`."""
+code = ["crates/pounce-nl/src/nl_reader.rs::read_nl_file", "crates/pounce-nl/src/nl_reader.rs::NlTnlp::try_new"]
+sheet = "input"
+
+[[node]]
+id = "classify"
+label = "Classify the problem"
+kind = "decision"
+desc = """POUNCE walks the expression trees and labels the model LP, convex QP, convex QCQP, nonconvex QP or general NLP. It only picks a convex class it can prove; anything inconclusive falls to the more general class. The console prints the result as `Problem class: ...`; set `POUNCE_DBG_CLASSIFY=1` to see why."""
+code = ["crates/pounce-cli/src/dispatch.rs::classify_problem", "crates/pounce-cli/src/dispatch.rs::ProblemClass"]
+docs = ["lp-qp-routing.md#how-routing-works"]
+sheet = "routing"
+
+[[node]]
+id = "route"
+label = "Pick an engine"
+kind = "decision"
+desc = """The class is combined with `solver_selection` (default `auto`) to choose an engine: under `auto`, LP and convex QP go to the convex interior point, a convex QCQP to the conic solver, and everything else to the NLP solver. A value you force that does not fit the class stops the run with an error rather than solving a different problem."""
+code = ["crates/pounce-cli/src/dispatch.rs::resolve_solver", "crates/pounce-cli/src/dispatch.rs::SolverSelection"]
+docs = ["lp-qp-routing.md#choosing-the-solver-explicitly", "choosing-a-solver.md"]
+options = ["solver_selection"]
+sheet = "routing"
+
+[[node]]
+id = "convex"
+label = "Convex LP/QP/QCQP"
+kind = "engine"
+desc = """The convex engines: an interior point for LP and convex QP, a conic interior point for convex QCQP, and (only when you ask for it) an active-set QP. On a convex model the answer is a global optimum; the active-set QP on an indefinite QP finds a local one. This arm has its own presolve (`qp_presolve`) and writes its own report and `.sol`."""
+code = ["crates/pounce-cli/src/main.rs::run_convex_qp", "crates/pounce-cli/src/main.rs::run_convex_socp"]
+docs = ["convex-solver.md", "lp-qp-routing.md"]
+options = ["qp_presolve"]
+sheet = "convex"
+trace = ["solution.engine in ['cvx-qp','cvx-qcqp','qp-active-set']"]
+
+[[node]]
+id = "convex_fallback"
+label = "Convex to NLP fallback"
+kind = "retry"
+desc = """Under `solver_selection=auto`, a convex solve that finishes without certifying its answer to tolerance is solved again on the NLP arm, since the class was POUNCE's inference. For an LP or convex QP the more accurate of the two answers is reported, and the report's `convex_fallback` block records both. A named engine keeps its own verdict."""
+code = ["crates/pounce-cli/src/main.rs::lp_declines_to_nlp", "crates/pounce-cli/src/main.rs::convex_candidate_wins"]
+docs = ["lp-qp-routing.md#when-the-convex-path-cannot-certify-an-lp"]
+trace = ["convex_fallback"]
+
+[[node]]
+id = "presolve"
+label = "NLP presolve (optional)"
+kind = "step"
+desc = """With `presolve=yes` (off by default) the model is wrapped in a presolve layer that tightens bounds, drops redundant rows, checks equality rank and can prove infeasibility before the solve. It is switched off for sensitivity and for declared complementarity pairs. Answers are mapped back to your original variables and rows."""
+code = ["crates/pounce-presolve/src/lib.rs::PresolveTnlp"]
+docs = ["options.md#nlp-presolve", "troubleshooting.md#presolve-bound-tightening-and-row-drops"]
+options = ["presolve", "presolve_fbbt"]
+exits = ["InfeasibleProblemDetected"]
+sheet = "input"
+
+[[node]]
+id = "nlp"
+label = "Interior-point NLP"
+kind = "engine"
+desc = """The default engine for everything that is not provably convex: a filter line-search interior-point method ported from Ipopt 3.14. It finds a local optimum; nonconvex models can have better ones elsewhere."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::optimize_tnlp"]
+docs = ["algorithm.md", "choosing-a-solver.md"]
+options = ["algorithm"]
+ipopt = "IpIpoptApplication.cpp"
+sheet = "nlp"
+trace = ["solution.engine == 'nlp'"]
+
+[[node]]
+id = "sqp"
+label = "Active-set SQP"
+kind = "engine"
+desc = """Selected with `algorithm=active-set-sqp`: a sequential quadratic programming method that solves QP subproblems with an active-set solver. On large models (n + m at least 5000) it starts from the interior point and hands over unless `ipm_sqp_handover` is set, and reports engine `nlp` if the handover is not accepted."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::is_sqp_algorithm_selected", "crates/pounce-algorithm/src/application.rs::IpoptApplication::sqp_auto_handover"]
+docs = ["active-set-sqp.md"]
+options = ["algorithm", "ipm_sqp_handover"]
+sheet = "sqp"
+trace = ["solution.engine == 'sqp-active-set'"]
+
+[[node]]
+id = "mpcc"
+label = "Complementarity driver"
+kind = "engine"
+desc = """A model that declares complementarity pairs (AMPL `complements`, Pyomo `mpec`) is solved through a driver that runs several NLP formulations and certifies the stationarity of the answer. Its report carries a `complementarity` block; judge the answer by that certificate, not only by the status."""
+code = ["crates/pounce-restoration/src/mpcc_driver.rs::solve_mpcc"]
+docs = ["complementarity.md"]
+options = ["complementarity_strategy"]
+sheet = "mpcc"
+trace = ["complementarity"]
+
+[[node]]
+id = "post"
+label = "Check and recover"
+kind = "step"
+desc = """After the NLP-side engines finish, a failing verdict can open the second-opinion ladder, which re-solves along different trajectories and promotes a re-solve only if it converges. The solution is then mapped back to your model and assembled for output."""
+code = ["crates/pounce-restoration/src/second_opinion_driver.rs::run_second_opinion_ladder"]
+docs = ["troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are"]
+options = ["second_opinion"]
+sheet = "post"
+
+[[node]]
+id = "beyond"
+label = "Sensitivity, --minima"
+kind = "step"
+desc = """Work beyond one local solve. `--minima` replaces the single solve with a multistart search for several local minima. sIPOPT `sens_*` suffixes in the `.nl` add a parametric sensitivity step after the solve, written back to the `.sol`."""
+code = ["crates/pounce-cli/src/minima/mod.rs::run", "crates/pounce-cli/src/sens.rs::is_sensitivity_input"]
+docs = ["sensitivity.md", "find-minima-cli.md"]
+options = ["run_sens", "compute_red_hessian"]
+sheet = "beyond"
+
+[[node]]
+id = "outputs"
+label = "Write the answer"
+kind = "step"
+desc = """Whichever arm answered, the same three things come out: the status line and exit code, the AMPL .sol file, and, when asked for, the JSON solve report. Every arm writes them in the same form, so a caller never has to know which engine ran."""
+code = ["crates/pounce-cli/src/solve_report.rs", "crates/pounce-nl/src/sol_writer.rs::write_sol_file_with_options"]
+docs = ["solution-output.md", "json-output.md"]
+
+[[node]]
+id = "report"
+label = "JSON solve report"
+kind = "data"
+desc = """With `--json-output PATH`, a machine-readable report (`pounce.solve-report/v1`): status, engine, point, multipliers, statistics and the blocks of any retry or fallback that ran. `--json-detail full` adds the per-iteration history. Load one into this page to light up the path your solve took."""
+code = ["crates/pounce-solve-report/src/lib.rs::write_report_file"]
+docs = ["json-output.md", "schema/solve-report-v1.md"]
+trace = ["schema"]
+
+[[node]]
+id = "sol"
+label = "AMPL .sol file"
+kind = "data"
+desc = """The solution file AMPL and Pyomo read back: primal values, constraint duals and a `solve_result_num` code. A `.nl` given as a path writes `<stub>.sol` beside it by default; `--sol-output` names it and `--no-sol` suppresses it."""
+code = ["crates/pounce-nl/src/sol_writer.rs::write_sol_file_with_options"]
+docs = ["solution-output.md"]
+
+[[node]]
+id = "status"
+label = "Exit status"
+kind = "exit"
+desc = """The verdict, in Ipopt's vocabulary, printed on the console and returned as the process exit code. Usage and input errors (a bad option, a forced engine that does not fit) exit with code 2 before any solve."""
+code = ["crates/pounce-nlp/src/return_codes.rs::ApplicationReturnStatus", "crates/pounce-cli/src/main.rs::nlp_exit_code"]
+docs = ["cli.md#exit-codes", "solution-output.md"]
+exits = ["SolveSucceeded", "SolvedToAcceptableLevel", "InfeasibleProblemDetected", "MaximumIterationsExceeded", "MaximumWallTimeExceeded", "RestorationFailed", "DivergingIterates", "ErrorInStepComputation", "InvalidNumberDetected"]
+
+[[edge]]
+from = "nl_file"
+to = "parse"
+
+[[edge]]
+from = "parse"
+to = "classify"
+
+[[edge]]
+from = "parse"
+to = "beyond"
+label = "--minima"
+when = "The --minima flag replaces the single solve with a multistart search."
+kind = "optional"
+
+[[edge]]
+from = "classify"
+to = "route"
+label = "class"
+
+[[edge]]
+from = "route"
+to = "convex"
+label = "LP, QP, QCQP"
+when = "The class is LP, convex QP or convex QCQP (or a nonconvex QP under qp-active-set), and no request forces the NLP arm."
+option = "solver_selection"
+values = ["auto", "lp-ipm", "qp-ipm", "socp", "qp-active-set"]
+
+[[edge]]
+from = "route"
+to = "presolve"
+label = "NLP route"
+when = "The class is nonconvex QP or NLP, or solver_selection=nlp, or the convex arm was declined."
+option = "solver_selection"
+values = ["auto", "nlp"]
+
+[[edge]]
+from = "route"
+to = "mpcc"
+label = "pairs declared"
+when = "The model declares complementarity pairs. Presolve is skipped for these models."
+
+[[edge]]
+from = "convex"
+to = "convex_fallback"
+label = "not certified"
+when = "Under auto, the convex solve ended without a verified optimum."
+option = "solver_selection"
+values = ["auto"]
+kind = "retry"
+
+[[edge]]
+from = "convex_fallback"
+to = "presolve"
+label = "re-solve as NLP"
+kind = "retry"
+
+[[edge]]
+from = "frontends"
+to = "presolve"
+label = "in-process solve"
+
+[[edge]]
+from = "presolve"
+to = "nlp"
+option = "algorithm"
+values = ["interior-point"]
+
+[[edge]]
+from = "presolve"
+to = "sqp"
+option = "algorithm"
+values = ["active-set-sqp"]
+
+[[edge]]
+from = "nlp"
+to = "post"
+
+[[edge]]
+from = "sqp"
+to = "post"
+
+[[edge]]
+from = "mpcc"
+to = "post"
+label = "no ladder"
+when = "The complementarity driver replaces the second-opinion ladder."
+
+[[edge]]
+from = "nlp"
+to = "beyond"
+label = "sens_* suffixes"
+when = "The .nl declares sIPOPT sensitivity suffixes or a reduced Hessian is requested."
+kind = "optional"
+
+[[edge]]
+from = "convex"
+to = "outputs"
+label = "its own verdict"
+when = "The convex arm writes its own report, .sol and status; the second-opinion ladder never runs on it."
+
+[[edge]]
+from = "post"
+to = "outputs"
+
+[[edge]]
+from = "outputs"
+to = "report"
+label = "--json-output"
+kind = "optional"
+
+[[edge]]
+from = "outputs"
+to = "sol"
+
+[[edge]]
+from = "outputs"
+to = "status"
