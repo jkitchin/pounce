@@ -141,9 +141,9 @@ cannot be used inside a callback or after freeing a problem.
 JuMP names (`set_name`, `variable_by_name`, `constraint_by_name`) are supported
 and forwarded to POUNCE as its `idx_names` metadata; rows of a multi-row
 constraint are named `name[k]`. `Pounce.VariableMetadata(key)` and
-`Pounce.ConstraintMetadata(key)` attach integer or string values, which a
-custom linear solver (`linear_solver=custom`, see the C API's
-`PounceLinearSolver`) receives in KKT row order:
+`Pounce.ConstraintMetadata(key)` attach integer or string values. Integer
+keys reach a custom linear solver (`linear_solver=custom`, see the C API's
+`PounceLinearSolver`) in KKT row order; string keys do not:
 
 ```julia
 set_attribute(model, "linear_solver", "custom")
