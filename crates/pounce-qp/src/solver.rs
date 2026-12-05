@@ -800,7 +800,21 @@ impl ParametricActiveSetSolver {
             }
 
             // ---- 3. Check ‖p‖ ----
-            let p_inf = rhs[..n].iter().map(|pi| pi.abs()).fold(0.0, f64::max);
+            let p_inf = step_inf_norm(&rhs[..n]);
+            if p_inf.is_nan() {
+                return Ok(numerical_breakdown(
+                    qp,
+                    x,
+                    working,
+                    Vec::new(),
+                    QpStats {
+                        n_working_set_changes: n_changes,
+                        n_refactor,
+                        time: started.elapsed(),
+                        ..Default::default()
+                    },
+                ));
+            }
 
             if p_inf <= opts.opt_tol {
                 // At KKT-stationary point for current W. Examine
@@ -1108,7 +1122,21 @@ impl ParametricActiveSetSolver {
                 ));
             }
 
-            let p_inf = rhs[..n].iter().map(|pi| pi.abs()).fold(0.0, f64::max);
+            let p_inf = step_inf_norm(&rhs[..n]);
+            if p_inf.is_nan() {
+                return Ok(numerical_breakdown(
+                    qp,
+                    x,
+                    working,
+                    vec![0.0; m],
+                    QpStats {
+                        n_working_set_changes: n_changes,
+                        n_refactor,
+                        time: started.elapsed(),
+                        ..Default::default()
+                    },
+                ));
+            }
 
             if p_inf <= opts.opt_tol {
                 // Check drop on bound multipliers in rhs[n+m..n+m+k].
@@ -1829,7 +1857,21 @@ impl ParametricActiveSetSolver {
                 ));
             }
 
-            let p_inf = rhs[..n].iter().map(|pi| pi.abs()).fold(0.0, f64::max);
+            let p_inf = step_inf_norm(&rhs[..n]);
+            if p_inf.is_nan() {
+                return Ok(numerical_breakdown(
+                    qp,
+                    x,
+                    working,
+                    vec![0.0; m],
+                    QpStats {
+                        n_working_set_changes: n_changes,
+                        n_refactor,
+                        time: started.elapsed(),
+                        ..Default::default()
+                    },
+                ));
+            }
             let floor = prev_was_null_step && p_inf > NULL_STEP_GAIN * prev_p_inf;
             prev_was_null_step = false;
             prev_p_inf = p_inf;
@@ -2043,18 +2085,20 @@ impl ParametricActiveSetSolver {
             // §4.5 companion: a δ-shifted direction is not minimized by
             // the unit step (see `model_step_cap`), so let the ratio test
             // run out to the model's own minimizer along `p`.
+            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, delta);
             let alpha_cap = drift_step_cap(
                 qp,
                 &working,
                 &p,
                 &a_times_x(qp.a, &p, qp.m),
                 None,
-                model_step_cap(qp.h, qp.g, &hx, &p, delta),
+                model_cap,
                 opts.feas_tol,
             );
 
             let (mut alpha, mut blocker) =
                 select_blocker(&candidates, opts, expand_tol, force_bland, alpha_cap);
+            alpha = unblocked_unbounded_step(&candidates, model_cap, alpha);
             // Only where the F2 certificate below would fire, so no other
             // step changes: re-ask "does anything block?" per unit of `p`.
             if candidates.is_empty()
@@ -4288,7 +4332,22 @@ impl ParametricActiveSetSolver {
             }
 
             let p: Vec<Number> = rhs[..n].to_vec();
-            let p_inf = p.iter().map(|pi| pi.abs()).fold(0.0, f64::max);
+            let p_inf = step_inf_norm(&p);
+            if p_inf.is_nan() {
+                return Ok(numerical_breakdown(
+                    qp,
+                    x,
+                    working,
+                    vec![0.0; m],
+                    QpStats {
+                        n_working_set_changes: n_changes,
+                        n_refactor,
+                        n_schur_updates,
+                        time: started.elapsed(),
+                        ..Default::default()
+                    },
+                ));
+            }
 
             if trace {
                 // True residual of the *active-set* KKT system at (p, λ).
@@ -4615,19 +4674,20 @@ impl ParametricActiveSetSolver {
             // lives in the cached base factor here rather than in a local,
             // and rank-2 updates never touch the H block, so `schur.shift()`
             // is the δ that produced this `p`.
-            let alpha_cap = model_step_cap(qp.h, qp.g, &hx, &p, schur.shift());
+            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, schur.shift());
             let alpha_cap = drift_step_cap(
                 qp,
                 &working,
                 &p,
                 &ap,
                 Some(&rhs_backup[n..]),
-                alpha_cap,
+                model_cap,
                 opts.feas_tol,
             );
 
             let (mut alpha, mut blocker) =
                 select_blocker(&candidates, opts, expand_tol, false, alpha_cap);
+            alpha = unblocked_unbounded_step(&candidates, model_cap, alpha);
             // Only where the F2 certificate below would fire, so no other
             // step changes: re-ask "does anything block?" per unit of `p`.
             if candidates.is_empty()
@@ -7084,6 +7144,76 @@ fn drift_step_cap(
         alpha_cap.min((feas_tol / drift).max(1.0))
     } else {
         alpha_cap
+    }
+}
+
+/// `‖p‖∞` of an active-set direction, `NaN` when any entry is not finite.
+///
+/// The loops compared `fold(0.0, f64::max)` with `opt_tol`, and `f64::max`
+/// ignores `NaN`, so a direction that had overflowed read as `‖p‖ = 0`:
+/// KKT-stationary, and the loop returned `Optimal` at a non-finite `x`
+/// (gh#1295; the gh#876 reduction in this crate). That happened to the
+/// active-set SQP's proximal re-solve, whose δ-shifted steps on a QP with
+/// `∇²L` negative definite on the working set's null space grow
+/// geometrically until they overflow; the SQP then took `p = ∞`.
+fn step_inf_norm(p: &[Number]) -> Number {
+    let mut m: Number = 0.0;
+    for &v in p {
+        if !v.is_finite() {
+            return Number::NAN;
+        }
+        m = m.max(v.abs());
+    }
+    m
+}
+
+/// The `NumericalError` outcome of an active-set loop whose direction is no
+/// longer finite (see [`step_inf_norm`]). No multipliers are claimed.
+fn numerical_breakdown(
+    qp: &QpProblem,
+    x: Vec<Number>,
+    working: WorkingSet,
+    lambda_g: Vec<Number>,
+    stats: QpStats,
+) -> QpSolution {
+    QpSolution {
+        obj: quad_objective(qp, &x),
+        lambda_x: vec![0.0; x.len()],
+        x,
+        lambda_g,
+        working,
+        status: QpStatus::NumericalError,
+        stats,
+        unbounded_ray: None,
+    }
+}
+
+/// The step length the ratio test settled on, put back to `+∞` when the
+/// model is unbounded along `p` and nothing blocks it (gh#1295).
+///
+/// [`drift_step_cap`] shortens a long step so the working set's rows do not
+/// drift along it, and it applies that to an infinite model cap too: a
+/// negative-curvature direction carrying round-off residual on its active
+/// rows (`‖A_W p‖ ≈ 1e-17·‖p‖`) came back with the finite cap
+/// `feas_tol / drift`. The two returns that read an infinite `α` -- the F2(b)
+/// recession-ray certificate, and the δ-shifted proximal step that
+/// `certify_recession_ray = false` asks for instead -- then saw neither, and
+/// the loop took step after step of up to 2.7e8 along a direction the model
+/// falls along forever, to `MaxIter` at `‖x‖ ≈ 1e11`. That was a 4-variable,
+/// 2-row SQP step QP whose `∇²L` is negative definite, in 12 of 60 instances
+/// of the issue's family.
+///
+/// The drift cap is about how far a *finite* step may run, which is still
+/// what it governs whenever a candidate blocks.
+fn unblocked_unbounded_step(
+    candidates: &[(BlockerTarget, Number, Number)],
+    model_cap: Number,
+    alpha: Number,
+) -> Number {
+    if candidates.is_empty() && model_cap == Number::INFINITY {
+        Number::INFINITY
+    } else {
+        alpha
     }
 }
 
