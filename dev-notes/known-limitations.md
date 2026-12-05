@@ -2080,18 +2080,25 @@ slower: the box loses a radius per refusal, and a convexified step is about
 `‖g‖/δ` long.
 
 **How big.** `issue981_cstr_dup_row` under `algorithm=active-set-sqp`:
-14 → 20 iterations, same `SolveSucceeded` and objective. Its step QPs
+14 → 22 iterations, same `SolveSucceeded` and objective. Its step QPs
 propose `‖p‖∞ ≈ 60` with merit ratio ≈ −18 (θ 0.1 → 22 at the full step),
 every bit as refuted as the issue's model (ratio −87, θ 0.53 → 68). On
 `main` the filter backtracked along those steps (`α = 0.5, 0.125, 0.25`)
 and they happened to lead to the solution. On the issue's model the same
 behaviour walked off the circle for good. Smaller costs on the same sweep:
 `cute_gilbert_n400` 25 → 28; `cc:design_cent_3` keeps its verdict and
-status, but its lowered solves total 218 iterations against 8. Gains:
-`csfi2` 14 → 13. `eigena2` and `eigenb2` still end uncertified, but now at
-their optima (82.49999985 against 82.5096, 1.60000003 against 1.60130).
+status, but its lowered solves total 219 iterations against 8. Gains:
+`csfi2` 14 → 13; `mpcc_worse_local_solution`
+`Search_Direction_Becomes_Too_Small` after 2 iterations at −10.249 →
+`Solve_Succeeded` after 6 at −84.326, the L-BFGS leg's answer. `eigena2` and
+`eigenb2` still end uncertified, but now at their optima (82.49999985
+against 82.5096; 1.6 after 121 iterations against 1.60130 after 200).
 The default `solver_selection=auto` sweep does not move. Neither does the
 L-BFGS leg: the change is exact-Hessian only.
+
+Releasing the bounds the trust-region box made active (gh#1297 review: the
+NLP has no such bounds, so their multipliers and working-set entries were
+wrong) costs 2 of those 8 iterations: 20 without the release, 22 with it.
 
 **What was tried.** Convexifying every `pᵀHp < 0` step: `manyineq_concave_qp`
 1 → 40 and `mu_fallback_point_floor` 1 → 7. The merit-ratio gate fixed both:

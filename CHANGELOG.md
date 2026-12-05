@@ -150,7 +150,7 @@ changes.
   hidden it, ending `MaxIter` at `|x| ~ 1e11`), and a direction that
   overflows ends `NumericalError` instead of `Optimal` at infinity. One
   fixture is slower: `issue981_cstr_dup_row` under
-  `algorithm=active-set-sqp` takes 20 iterations, was 14 (see
+  `algorithm=active-set-sqp` takes 22 iterations, was 14 (see
   `dev-notes/known-limitations.md`).
 - **Five `alpha_for_y` values no longer run as `primal` (gh#1291).**
   `min-dual-infeas`, `safer-min-dual-infeas`, `primal-and-full` and

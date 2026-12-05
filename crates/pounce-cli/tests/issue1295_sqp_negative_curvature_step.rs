@@ -34,7 +34,7 @@
 //!    bears the step out (at most six QPs). The box keeps the model's
 //!    direction. If no radius works, the SQP re-solves on `H + δI` instead.
 //!    Convexifying alone also solved the family, but on `issue981_cstr_dup_row`
-//!    it took 92 iterations to the trust region's 20 (`main`: 14), because
+//!    it took 92 iterations to the trust region's 22 (`main`: 14), because
 //!    `δ` is set by the most negative eigenvalue and shortens every step.
 //!    The trust region applies only with rows: on bound-only models
 //!    gh#1173's convexified step is kept. A blocked negative-curvature step
@@ -150,7 +150,7 @@ fn the_convexified_step_backs_up_a_trust_region_that_finds_no_radius() {
 
 /// The trust region's cost case. The duplicated CSTR row of gh#981 has
 /// refuted negative-curvature steps at most iterates. `main` solves it in
-/// 14 iterations. Convexifying every such step took 92, the trust region 20.
+/// 14 iterations. Convexifying every such step took 92, the trust region 22.
 #[test]
 fn a_duplicated_row_cstr_keeps_its_iteration_count() {
     for glob in ["filter", "l1-elastic"] {
@@ -162,7 +162,7 @@ fn a_duplicated_row_cstr_keeps_its_iteration_count() {
         let iters = r["statistics"]["iteration_count"].as_u64().unwrap();
         assert!(
             iters <= 30,
-            "{glob}: {iters} iterations (main 14, trust region 20, convexified 92)"
+            "{glob}: {iters} iterations (main 14, trust region 22, convexified 92)"
         );
     }
 }
