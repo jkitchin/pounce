@@ -1505,7 +1505,18 @@ impl SqpAlgorithm {
             let mut h_now: Option<Triplet> = None;
             let neg_curv = exact_full && !uphill && {
                 let h = nlp.eval_hess_lag(&iter.x, &iter.lambda_g);
-                let neg = step_has_negative_curvature(&h, &sol.x);
+                let neg = step_has_negative_curvature(&h, &sol.x)
+                    && !model_predicts_step(
+                        nlp,
+                        &iter.x,
+                        &sol.x,
+                        &sol.lambda_g,
+                        f_curr,
+                        &grad_f,
+                        &c_vals,
+                        &h,
+                        (&bl_c, &bu_c, &xl, &xu),
+                    );
                 h_now = Some(h);
                 neg
             };
@@ -2611,6 +2622,54 @@ fn convexified_step_qp<N: SqpProblemSpec>(
         Ok(cs) if cs.status == QpStatus::Optimal => (true, Some((cs, convex, delta))),
         _ => (true, None),
     }
+}
+
+/// Fraction of the predicted ℓ1-merit decrease a negative-curvature step must
+/// achieve at `x + p` to be kept as the QP returned it (gh#1295).
+const NEG_CURV_TRUST_RATIO: Number = 0.1;
+
+/// Does the NLP itself bear out the step QP's model at the full step `p`?
+///
+/// Compares the decrease of `φ = f + ν·θ` (`ν = max(1, ‖λ_qp‖∞)`) at `x + p`
+/// with the model's prediction `−∇fᵀp − ½pᵀHp + ν·θ(x)`, which takes the
+/// linearized violation to zero. A negative-curvature step blocked by a
+/// constraint is the right step wherever the model is accurate out to the
+/// blocker: on linear rows and a quadratic objective it is exact, and
+/// `manyineq_concave_qp` reaches its vertex in one iteration that way (40
+/// convexified). On the issue's model the blocker was the linearization of
+/// `x₀x₁ ≥ −1` 5.9 away, where the circle's true violation is 30 times
+/// what the model claims; the ratio is negative there.
+#[allow(clippy::too_many_arguments)]
+fn model_predicts_step<N: SqpProblemSpec>(
+    nlp: &mut N,
+    x: &[Number],
+    p: &[Number],
+    lambda_qp: &[Number],
+    f_x: Number,
+    grad_f: &[Number],
+    c_x: &[Number],
+    h: &Triplet,
+    (bl_c, bu_c, xl, xu): (&[Number], &[Number], &[Number], &[Number]),
+) -> bool {
+    let nu = lambda_qp.iter().fold(1.0_f64, |a, v| a.max(v.abs()));
+    let mut curv = 0.0;
+    for k in 0..h.vals.len() {
+        let (i, j, v) = (h.irow[k] as usize - 1, h.jcol[k] as usize - 1, h.vals[k]);
+        curv += if i == j {
+            v * p[i] * p[i]
+        } else {
+            2.0 * v * p[i] * p[j]
+        };
+    }
+    let gp: Number = grad_f.iter().zip(p).map(|(g, d)| g * d).sum();
+    let theta_x = crate::sqp::line_search::l1_violation(x, c_x, bl_c, bu_c, xl, xu);
+    let pred = -(gp + 0.5 * curv) + nu * theta_x;
+    let x_p: Vec<Number> = x.iter().zip(p).map(|(a, d)| a + d).collect();
+    let f_p = nlp.eval_f(&x_p);
+    let c_p = nlp.eval_c(&x_p);
+    let theta_p = crate::sqp::line_search::l1_violation(&x_p, &c_p, bl_c, bu_c, xl, xu);
+    let actual = (f_x + nu * theta_x) - (f_p + nu * theta_p);
+    pred.is_finite() && actual.is_finite() && pred > 0.0 && actual >= NEG_CURV_TRUST_RATIO * pred
 }
 
 /// Does the step QP's answer `p` curve down under `H`: `pᵀHp < 0`, beyond
