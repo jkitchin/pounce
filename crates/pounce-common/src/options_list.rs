@@ -120,6 +120,14 @@ impl OptionsList {
         allow_clobber: bool,
         dont_print: bool,
     ) -> Result<bool, SolverException> {
+        // Enumerated values are matched case-insensitively and stored
+        // lowercased; a free-form value (an option registered with the
+        // `"*"` wildcard: file names, library paths, option strings) is
+        // stored verbatim, as Ipopt does. Lowercasing it renamed
+        // `/tmp/jl_LrViDm/lib.so` to `/tmp/jl_lrvidm/lib.so` on a
+        // case-sensitive filesystem. Without a registry there is no way to
+        // tell the two apart, so the historical lowercasing is kept.
+        let mut stored = value.to_ascii_lowercase();
         if let Some(reg) = &self.reg_options {
             let opt = reg.get_option(tag).ok_or_else(|| {
                 SolverException::new(
@@ -129,6 +137,7 @@ impl OptionsList {
                     line!() as Index,
                 )
             })?;
+            stored = opt.stored_string(value);
             if opt.option_type != OptionType::OT_String {
                 throw!(
                     ExceptionKind::OPTION_INVALID,
@@ -145,7 +154,6 @@ impl OptionsList {
         if !self.will_allow_clobber(tag) {
             return Ok(false);
         }
-        let stored = value.to_ascii_lowercase();
         self.options.insert(
             Self::key(tag),
             OptionValue::new(stored, allow_clobber, dont_print),
@@ -757,6 +765,71 @@ print_user_options yes
         o.set_string_value("linear_solver", "feral", true, false)
             .unwrap();
         assert_eq!(o.get_enum_value("linear_solver", "").unwrap().0, 1);
+    }
+
+    /// A free-form (`"*"`) value is a path or an opaque string, and its
+    /// case is part of it. Lowercasing `/tmp/jl_LrViDm/lib.so` named a
+    /// different file on Linux (jkitchin/pounce#1294's CI).
+    #[test]
+    fn wildcard_string_value_is_stored_verbatim() {
+        let reg = registry_with_basic();
+        reg.add_string_option(
+            "custom_linear_solver_lib",
+            "",
+            "",
+            &[("*", "Any acceptable filename")],
+            "",
+        )
+        .unwrap();
+        let mut o = OptionsList::with_registered(reg);
+        let path = "/tmp/jl_LrViDm/libDense_Solver_Julia.so";
+        o.set_string_value("custom_linear_solver_lib", path, true, false)
+            .unwrap();
+        assert_eq!(
+            o.get_string_value("custom_linear_solver_lib", "").unwrap(),
+            (path.to_string(), true)
+        );
+        // The option-file route goes through the same setter.
+        o.read_from_str("custom_linear_solver_lib \"/Opt/My Libs/X.so\"\n", true)
+            .unwrap();
+        assert_eq!(
+            o.get_string_value("custom_linear_solver_lib", "")
+                .unwrap()
+                .0,
+            "/Opt/My Libs/X.so"
+        );
+    }
+
+    /// Enumerated values keep matching case-insensitively, and are still
+    /// stored lowercased for consumers that compare against literals --
+    /// including an enumerated entry of an option that also takes `"*"`.
+    #[test]
+    fn enumerated_string_value_is_case_insensitive_and_lowercased() {
+        let reg = registry_with_basic();
+        reg.add_string_option(
+            "mixed",
+            "",
+            "auto",
+            &[("auto", ""), ("*", "Any string")],
+            "",
+        )
+        .unwrap();
+        let mut o = OptionsList::with_registered(reg);
+        o.set_string_value("linear_solver", "FERAL", true, false)
+            .unwrap();
+        assert_eq!(o.get_string_value("linear_solver", "").unwrap().0, "feral");
+        assert_eq!(o.get_enum_value("linear_solver", "").unwrap().0, 1);
+        o.read_from_str("print_user_options YES\n", true).unwrap();
+        assert!(o.get_bool_value("print_user_options", "").unwrap().0);
+        o.set_string_value("mixed", "AUTO", true, false).unwrap();
+        assert_eq!(o.get_string_value("mixed", "").unwrap().0, "auto");
+        o.set_string_value("mixed", "Free Form", true, false)
+            .unwrap();
+        assert_eq!(o.get_string_value("mixed", "").unwrap().0, "Free Form");
+        assert!(
+            o.set_string_value("linear_solver", "Nope", true, false)
+                .is_err()
+        );
     }
 
     #[test]

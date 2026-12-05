@@ -457,6 +457,41 @@ fn no_metadata_means_no_set_metadata_calls() {
     );
 }
 
+/// The library path and the options string are free-form values: their
+/// case must reach the loader and the solver untouched. Both used to be
+/// lowercased, so a library under a mixed-case directory (Julia's
+/// `/tmp/jl_LrViDm/`) was not found on a case-sensitive filesystem
+/// (jkitchin/pounce#1294's CI). The other tests here could not see it:
+/// `CARGO_TARGET_TMPDIR` is all lowercase. On a case-insensitive
+/// filesystem (macOS) the path half still loads, so the options string is
+/// the half that fails there.
+#[test]
+fn mixed_case_library_path_and_options_reach_the_solver_verbatim() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(built) = solver_lib() else { return };
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("MixedCase_Dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join(if cfg!(target_os = "macos") {
+        "libDense_Solver_1294.dylib"
+    } else {
+        "libDense_Solver_1294.so"
+    });
+    std::fs::copy(built, &lib).unwrap();
+    let probe = Probe::new(&lib);
+    probe.reset();
+
+    let p = hs071(5.0);
+    str_opt(p, "linear_solver", "custom");
+    str_opt(p, "custom_linear_solver_lib", lib.to_str().unwrap());
+    str_opt(p, "custom_linear_solver_options", "PivTol=0.01 Verbose");
+    let (st, x) = solve(p);
+    unsafe { FreeIpoptProblem(p) };
+
+    assert_optimum(st, x);
+    assert!(probe.factors() > 0, "the custom solver never factored");
+    assert_eq!(probe.options(), "PivTol=0.01 Verbose");
+}
+
 #[test]
 fn custom_without_a_loadable_library_refuses_the_solve() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

@@ -129,6 +129,25 @@ impl RegisteredOption {
             .any(|e| e.value == "*" || e.value.eq_ignore_ascii_case(&v))
     }
 
+    /// The form [`crate::options_list::OptionsList::set_string_value`]
+    /// stores for `value`: lowercased when it names one of the enumerated
+    /// entries (matching is case-insensitive), verbatim when it is accepted
+    /// only by the `"*"` wildcard. A free-form value is a file name, a
+    /// library path or a string handed on to someone else, and its case is
+    /// part of it.
+    pub fn stored_string(&self, value: &str) -> String {
+        let enumerated = self
+            .valid_strings
+            .iter()
+            .any(|e| e.value != "*" && e.value.eq_ignore_ascii_case(value));
+        let wildcard = self.valid_strings.iter().any(|e| e.value == "*");
+        if wildcard && !enumerated {
+            value.to_string()
+        } else {
+            value.to_ascii_lowercase()
+        }
+    }
+
     /// Returns the canonical (lowercase) form recorded at registration
     /// for the given enum value, or `None` if not allowed.
     pub fn canonical_string(&self, value: &str) -> Option<&str> {
