@@ -494,11 +494,45 @@ pub fn narration_is_wanted(options: &OptionsList) -> bool {
 ///
 /// An unregistered or unreadable option reads as `auto`, so an options list
 /// built without the registry behaves as it did before the option existed.
+///
+/// `single-trajectory` (gh#1291) switches off everything `off` does, so it
+/// reads as `off` here too.
 pub fn second_opinion_off(options: &OptionsList) -> bool {
     options
         .get_string_value("second_opinion", "")
-        .map(|(v, _found)| v.eq_ignore_ascii_case("off"))
+        .map(|(v, _found)| {
+            v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("single-trajectory")
+        })
         .unwrap_or(false)
+}
+
+/// Is `second_opinion=single-trajectory` (gh#1291)? One trajectory per solve
+/// call on the plain NLP path, as upstream Ipopt runs (the complementarity
+/// driver is a sequence of solves by design and is not covered): on top of what `off` covers, the
+/// default-on re-solves that repair a defect found in an *answer* --
+/// `dual_divergence_retry` (gh#884) and the `solve_quality_audit` re-scale
+/// re-solve (gh#983) -- also default to off. Read them through
+/// [`answer_repair_switch`].
+pub fn single_trajectory(options: &OptionsList) -> bool {
+    options
+        .get_string_value("second_opinion", "")
+        .map(|(v, _found)| v.eq_ignore_ascii_case("single-trajectory"))
+        .unwrap_or(false)
+}
+
+/// Resolve a default-on answer-repair re-solve's switch against
+/// `second_opinion=single-trajectory` (gh#1291): a value the caller set wins
+/// in either direction; an unset switch is on unless `single-trajectory`.
+/// Same shape as [`re_solve_switch`], and for the same reason it takes the
+/// caller's literal `get_bool_value` read rather than the tag.
+pub fn answer_repair_switch(
+    options: &OptionsList,
+    read: Result<(bool, bool), pounce_common::exception::SolverException>,
+) -> bool {
+    match read {
+        Ok((v, true)) => v,
+        _ => !single_trajectory(options),
+    }
 }
 
 /// Resolve one default-on re-solve switch against the `second_opinion`

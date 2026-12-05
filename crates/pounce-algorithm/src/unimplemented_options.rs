@@ -223,17 +223,6 @@ pub const UNIMPLEMENTED_FEATURES: &[UnimplementedFeature] = &[
         options: &["theta_min"],
     },
     UnimplementedFeature {
-        issue: 551,
-        feature: "the `primal-and-full` / `dual-and-full` equality-multiplier \
-                  step rules, which is all this tolerance configures — under \
-                  them the multiplier step jumps to 1 once the max-norm of the \
-                  primal step drops below it",
-        advice: "pounce implements `alpha_for_y` = `primal` (the default), \
-                 `bound-mult`, `min`, `max` and `full`; `full` takes the unit \
-                 multiplier step unconditionally",
-        options: &["alpha_for_y_tol"],
-    },
-    UnimplementedFeature {
         issue: 483,
         feature: "derivative approximation by finite differences",
         advice: "supply `eval_grad_f` / `eval_jac_g` / `eval_h`, and check them \
@@ -464,6 +453,35 @@ pub const UNIMPLEMENTED_VALUES: &[UnimplementedValue] = &[
         advice: "`bound_mult_init_method=constant` (the default) initializes \
                  them all to `bound_mult_init_val`, which you can set",
         issue: 604,
+    },
+    // gh#1291: upstream registers `acceptor` and then refuses it with
+    // `OPTION_INVALID` under every line-search acceptor it ships
+    // (`IpBacktrackingLSAcceptor.hpp:167-175`; none overrides
+    // `ComputeAlphaForY`). pounce used to run it as `primal`.
+    UnimplementedValue {
+        option: "alpha_for_y",
+        value: "acceptor",
+        feature: "an equality-multiplier step computed by the line-search \
+                  acceptor (`ComputeAlphaForY`) -- no acceptor in upstream \
+                  Ipopt implements one either, and Ipopt rejects this value \
+                  as invalid",
+        advice: "every other `alpha_for_y` value is implemented; `primal` is the \
+                 default",
+        issue: 1291,
+    },
+    // gh#1291 (reported beside items 1-3 as the same pattern):
+    // `equilibration-based` was mapped to `gradient-based` by the catch-all
+    // in `algorithm_builder_from_options`. Upstream needs HSL MC19 for it.
+    UnimplementedValue {
+        option: "nlp_scaling_method",
+        value: "equilibration-based",
+        feature: "equilibration-based NLP scaling -- upstream's MC19 \
+                  equilibration of the first derivatives sampled at random \
+                  points",
+        advice: "`nlp_scaling_method=gradient-based` (the default) is what this \
+                 value used to run; `curvature-based` equilibrates a model whose \
+                 rows are all of degree <= 2",
+        issue: 1291,
     },
     // gh#981: the CG-penalty acceptor's *options* were refused (the
     // first entry of `UNIMPLEMENTED_FEATURES`), but the value that

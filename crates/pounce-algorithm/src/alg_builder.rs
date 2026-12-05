@@ -905,6 +905,9 @@ pub struct LineSearchOptions {
     /// step length. Upstream default is `Primal`; the Mehrotra cascade
     /// switches to `BoundMult`.
     pub alpha_for_y: crate::line_search::backtracking::AlphaForY,
+    /// `alpha_for_y_tol` — threshold of the `primal-and-full` /
+    /// `dual-and-full` rules (upstream default 10; gh#1291).
+    pub alpha_for_y_tol: Number,
     /// `accept_after_max_steps` — accept a trial point once this many
     /// backtracking steps have been taken, even if it fails the
     /// acceptor's tests. `-1` (the default) disables it, which is why
@@ -1028,6 +1031,7 @@ impl Default for LineSearchOptions {
             max_soft_resto_iters: 10,
             accept_every_trial_step: false,
             alpha_for_y: crate::line_search::backtracking::AlphaForY::Primal,
+            alpha_for_y_tol: 10.0,
             accept_after_max_steps: -1,
             eta_phi: 1e-8,
             delta: 1.0,
@@ -1684,6 +1688,7 @@ impl AlgorithmBuilder {
                 adaptive.mu_max = self.mu.mu_max;
                 adaptive.mu_max_fact = self.mu.mu_max_fact;
                 adaptive.mu_min = self.mu.mu_min;
+                adaptive.mu_target = self.mu.mu_target;
                 adaptive.compl_inf_tol = self.conv_check.compl_inf_tol;
                 adaptive.mu_linear_decrease_factor = self.mu.mu_linear_decrease_factor;
                 adaptive.mu_superlinear_decrease_power = self.mu.mu_superlinear_decrease_power;
@@ -1809,6 +1814,7 @@ impl AlgorithmBuilder {
         line_search.max_soft_resto_iters = self.line_search.max_soft_resto_iters;
         line_search.accept_every_trial_step = self.line_search.accept_every_trial_step;
         line_search.alpha_for_y = self.line_search.alpha_for_y;
+        line_search.alpha_for_y_tol = self.line_search.alpha_for_y_tol;
         line_search.accept_after_max_steps = self.line_search.accept_after_max_steps;
         // Second-order-correction constants (#191): registered but
         // previously never read. Same direct-field pattern as the

@@ -396,6 +396,19 @@ bool GetIpoptCurrentViolations(
     ipnumber*    nlp_constraint_violation,
     ipnumber*    compl_g);
 
+/** Pounce extension (gh#1291). Which trajectory of the running solve this
+ *  is: 0 during the first, one more for each re-solve POUNCE starts after it
+ *  inside the same IpoptSolve (second-opinion ladder, mu_strategy_fallback,
+ *  dual_divergence_retry, the scale audit's re-solve). Each re-solve restarts
+ *  the algorithm through your callbacks, so state kept across eval_* calls
+ *  on the assumption "one IpoptSolve is one trajectory" can test this for a
+ *  change. Valid inside any callback; 0 outside a solve. A solve started
+ *  from inside another solve's callback counts from 0 and leaves the outer
+ *  solve's index as it was. The option
+ *  second_opinion=single-trajectory turns every such re-solve off, which
+ *  keeps it at 0, as upstream Ipopt behaves. */
+ipindex GetPounceTrajectory(void);
+
 /* -----------------------------------------------------------------
  * Library info
  * ----------------------------------------------------------------- */
