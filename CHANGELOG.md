@@ -10,6 +10,13 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Pounce.jl: names and metadata.** The wrapper binds native 0.18's
+  `SetPounce{Integer,Numeric,String}MetaData` and `ClearPounceMetaData`
+  (optional; `Pounce.supports_metadata()`), supports `MOI.VariableName` and
+  `MOI.ConstraintName` (forwarded as `idx_names`), and adds
+  `Pounce.VariableMetadata(key)` / `Pounce.ConstraintMetadata(key)`, whose
+  integer keys reach a `linear_solver=custom` library in KKT row order.
+  Editing names or metadata keeps the result and the cached native handle.
 - **A vented flash drum as a dynamic MPCC, Gate 2 of gh#776
   (`pounce.examples.dynamic_flash`).** Gate 1's flash, with its rows and
   complementarity pairs unchanged, solved at every Radau collocation point of

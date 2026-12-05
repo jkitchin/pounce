@@ -136,6 +136,25 @@ native bounds. Unlike MOI's result invalidation, low-level diagnostics remain
 readable after an update and still describe the preceding solve. Bound APIs
 cannot be used inside a callback or after freeing a problem.
 
+## Names and metadata
+
+JuMP names (`set_name`, `variable_by_name`, `constraint_by_name`) are supported
+and forwarded to POUNCE as its `idx_names` metadata; rows of a multi-row
+constraint are named `name[k]`. `Pounce.VariableMetadata(key)` and
+`Pounce.ConstraintMetadata(key)` attach integer or string values, which a
+custom linear solver (`linear_solver=custom`, see the C API's
+`PounceLinearSolver`) receives in KKT row order:
+
+```julia
+set_attribute(model, "linear_solver", "custom")
+set_attribute(model, "custom_linear_solver_lib", "/path/to/libmysolver.so")
+MOI.set(model, Pounce.VariableMetadata("block"), x[1], 1)
+MOI.set(model, Pounce.ConstraintMetadata("block"), con, 2)
+```
+
+Editing names or metadata keeps the current result and the native handle.
+Requires native POUNCE 0.18 or later (`Pounce.supports_metadata()`).
+
 ## Comparing with Ipopt
 
 Pounce and Ipopt.jl can coexist in one Julia process. Construct otherwise
