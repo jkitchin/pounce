@@ -173,6 +173,11 @@ end
 
 # The reference custom linear solver records the metadata it receives, in KKT
 # row order: [x | slacks | equality duals | inequality duals].
+#
+# pounce lowercases every string option value, `custom_linear_solver_lib`
+# included, so a path with capitals names a different file on a
+# case-sensitive filesystem. `mktempdir()` names are mixed case: build under a
+# lowercase directory instead.
 function dense_solver_library(dir)
     include_dir = get(
         ENV,
@@ -190,11 +195,17 @@ function dense_solver_library(dir)
     return library
 end
 
-@testset "Integer metadata reaches a custom linear solver in KKT order" begin
-    Pounce.supports_metadata() && mktempdir() do dir
+function test_custom_solver_metadata()
+    Pounce.supports_metadata() || return
+    dir = joinpath(tempdir(), "pounce_jl_dense_solver_$(getpid())")
+    try
+        mkpath(dir)
         library = dense_solver_library(dir)
         if library === nothing
             @info "Skipping custom linear solver test: no dense_solver.c or C compiler"
+            return
+        elseif Sys.islinux() && lowercase(library) != library
+            @info "Skipping custom linear solver test: pounce lowercases option paths" library
             return
         end
         model = Model(Pounce.Optimizer)
@@ -237,7 +248,14 @@ end
         finally
             Libdl.dlclose(handle)
         end
+    finally
+        rm(dir; force = true, recursive = true)
     end
+    return
+end
+
+@testset "Integer metadata reaches a custom linear solver in KKT order" begin
+    test_custom_solver_metadata()
 end
 
 end # module
