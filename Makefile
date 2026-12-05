@@ -80,7 +80,7 @@ endif
 
 .PHONY: all build debug test check clippy fmt fmt-check doc book screencast install uninstall clean help \
         install-mcp uninstall-mcp mcpb install-skill uninstall-skill pounce-ma57 \
-        test-ma57 \
+        test-ma57 python-wheel-ma57 \
         dev python-ext python-cli-bin python-test coverage coverage-quick \
         benchmark benchmark-rerun benchmark-report benchmark-gams wasm wasm-serve \
         docker docker-release book-site ask-check c-api-examples
@@ -286,6 +286,34 @@ test-ma57:
 	  exit 1; }
 	$(CARGO) test --workspace --exclude pounce-wasm $(CARGO_PROFILE_FLAG) \
 	  --features "$(MA57_FEATURES)" $(CARGO_FLAGS)
+
+# Build a Python wheel with the MA57 backend linked, into target/wheels/.
+# Install it with `pip install --force-reinstall target/wheels/<wheel>`.
+#
+# `--features` on the maturin command line REPLACES the `features` list in
+# python/pyproject.toml rather than adding to it, so `maturin build
+# --features ma57` silently drops `pyo3/extension-module`. The extension
+# then links libpython, and with a statically linked interpreter (conda's,
+# for one) `import pounce` aborts with "PyInterpreterState_Get: the
+# function must be called with the GIL held". Hit while setting up gh#776's
+# comparison; both features are named here for that reason.
+#
+# The bundled CLI is staged with MA57 too, so `pounce ... linear_solver=ma57`
+# from the wheel's console script works. Set PYTHON to build for a specific
+# interpreter (default: the first `python3` on PATH).
+PYTHON ?= python3
+python-wheel-ma57:
+	@test -n "$(COINHSL_DIR)" || { \
+	  echo "COINHSL_DIR is not set. Point it at a CoinHSL install whose"; \
+	  echo "lib/ holds libcoinhsl.dylib (or .so), e.g."; \
+	  echo "    make python-wheel-ma57 COINHSL_DIR=/path/to/CoinHSL PYTHON=/path/to/python"; \
+	  exit 1; }
+	$(CARGO) build -p pounce-cli $(CARGO_PROFILE_FLAG) --features ma57 $(CARGO_FLAGS)
+	install -d python/pounce/bin
+	rm -f python/pounce/bin/pounce
+	install -m 0755 "$(CLI_BIN)" python/pounce/bin/pounce
+	cd python && maturin build --release -i "$(PYTHON)" \
+	  --features ma57,pyo3/extension-module --out ../target/wheels
 
 help:
 	@sed -n 's/^# \{0,1\}//p' Makefile | sed -n '1,48p'

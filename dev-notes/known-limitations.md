@@ -12,6 +12,128 @@ merges.
 
 ---
 
+## MPCC: `complementarity_lift=auto` leaves the startup column unlifted, and the declared route does not answer (gh#776)
+
+### What is wrong
+
+On the gh#776 reflux problem (`benchmarks/startup_column/`, case
+`P2-sim-r0.8`: one tray, 425 declared pairs, user scaling, the marched
+`r = 0.8` start), POUNCE with the pairs declared and default options ends at
+the exact stage's relaxed point (products to 1e-6, 35 biactive pairs,
+status 1, no certificate). The oracle rejects it: purity 0.77955 against a
+0.78 spec. The same problem written as the plain lifted NCP (a slack per
+pair, `s·v <= 0`) reaches the oracle-confirmed optimum in 125 iterations
+(POUNCE) or 114 (Ipopt 3.14.20).
+
+`auto` lifts a pair's row only from 8 Jacobian entries, and this column's
+paired rows are narrower energy and equilibrium rows. With
+`complementarity_lift=yes` the declared route answers: status 0, class S,
+41.398 mol, confirmed by the oracle, the cold `G·H <= 0` solve converging in
+592 iterations. At `auto` that cold solve hits `max_iter` (3000).
+
+### How big
+
+Default: 25629 iterations, 2123 s, no answer. `yes`: 19285 iterations,
+1615 s, answered. Plain lifted NCP: 125 iterations, 16 s. Even with `yes`,
+most of the iterations go to the Scholtes continuation at `tau = 1` (6000,
+to `max_iter`) and the exact stage's relaxed path, before the cold solve
+that answers.
+
+### What was tried
+
+Measured on the commit that fixed product-row scaling and the cold-solve
+fallback (`c2db6354`):
+
+* `complementarity_strategy=exact` (no continuation): same relaxed point.
+* Product rows scaled at 1 on the plain NCP: fails in POUNCE and Ipopt; at
+  their rows' factors, or those halved or doubled, it converges. Fixed in
+  `MpccTnlp::get_scaling_parameters`; this entry is what remains after it.
+* Product rows as equalities on the plain NCP: fails (2910 iterations).
+  Fixed: the cold solve now tries `<= 0` after a failed `= 0`.
+* POUNCE's bound options (`bound_relax_factor=0`,
+  `honor_original_bounds=yes`) on the plain NCP: still converges (592
+  iterations), so they are not the cause.
+
+Not tried: lifting by row nonlinearity rather than width, or `yes` as the
+default. `auto`'s width rule was chosen on MacMPEC (and `yes` loses two
+answers there under limited memory), so either change needs MacMPEC, the
+fixture sweep's `cc:` lines and the declared-pair corpora against a
+baseline.
+
+### How to tell whether a fix works
+
+`python -m startup_column.run P2-sim-r0.8 pounce --linear-solver ""` from
+`benchmarks/` reports `"class": "verified"` with default options, and
+MacMPEC, the fixture sweep and the corpora listed in `CLAUDE.md` move only
+where the change explains it.
+
+---
+
+## MPCC: the cold `G·H <= 0` fallback adds a solve wherever the cold equality fails (gh#776)
+
+### What is wrong
+
+Since gh#776 the exact stage's cold solve runs `G·H <= 0` after a `G·H = 0`
+that failed, not only after one that was refused. That is the fix: on the
+startup column the equality fails where the inequality converges. The cost
+is one more lowered solve on every model whose cold equality fails, whether
+or not the inequality then helps. Where both fail, the equality's verdict
+is reported as before, and the extra solve bought nothing.
+
+A related cost comes from the same PR's product-row scaling. On a
+user-scaled model a product row now takes `d_g[row]·d_x[var]` instead of 1,
+and on the one small model in the tests that reaches it, that takes more
+iterations.
+
+### How big
+
+Measured against `bbf8c8d8` (the fixture sweep's `cc:` lines and the
+declared-pair corpora, via `7616536d`, whose crates are the same), and the
+previous commit's MacMPEC run (167 models, 600 s limit):
+
+| model | before | after | what changed |
+| --- | --- | --- | --- |
+| `exact cc:infeasible_pair` | 8 solves, 178 it | 9 solves, 192 it | an extra Infeasible cold `<= 0` solve; same verdict |
+| `lbfgs cc:infeasible_pair` | 8 solves, 3672 it | 9 solves, 3700 it | the same |
+| `lbfgs cc:design_cent_3` | 6 solves, 5383 it | 7 solves, 5599 it | the same, same verdict and objective |
+| MacMPEC `flp4-1` | 17 solves, 551 it, 2.7 s | 17 solves, 698 it, 2.3 s | the cold `= 0` solve hits its budget (393 it) as before; the new `<= 0` solve converges in 174 and its point wins on objective (1.6e-13 against 1.2e-11), so the answer moves from the Scholtes continuation to the exact product, class S both times; the `l1` penalty solve no longer runs |
+| C interface QpecSmall, user-scaled (scaling fix) | 83 it | 148 it | point 70 times closer to the answer; 139 it unscaled |
+| `mpcc_compare` `ieee300_reserve_q80` | 4 solves, 7496 it | 5 solves, 7906 it | an extra Infeasible cold `<= 0` solve (410 it) before `l1`; still infeasible |
+| `mpcc_compare` relu_nn, 8 models | 5687 it | 10150 it | one extra cold `<= 0` solve each (148 to 1242 it; the ladder takes 1.8 to 2.5 times as long on `peaks_32x2_s1`, `digits_128x3_img372_eps25` and `styblinski8_64x2_s1`); same objective and class on all 8 |
+
+No other MacMPEC model and no other fixture line moved. `mpcc_compare`'s
+pounce-mpcc arm (`7616536d` against `478202a8`, the commit before the
+scaling follow-up `e3886c8d`, which changes only what
+`nlp_scaling_untagged_constr=gradient-based` does) moved 9 of
+174 models, all above, and its pounce-nlp arm none. Unchanged to the bit
+apart from wall time: `mpcc-opf-run` (37), `capacity-equilibria-run` (36),
+`mpcc-nl-run` (16), CALIPSO's declared route (12 jobs),
+`python -m mpcc.declared` (64 records) and `flash-smoke`. relu_nn is where
+the cost concentrates: on all 8 the cold equality ends in
+`Error_In_Step_Computation`. The inequality then fails on 3 (two at the
+iteration limit) and converges on the other 5, 2 of them only to the
+acceptable level, without changing the reported answer on any. MacMPEC's reported
+`iterations` for `flp4-1` went 7 to 174: that is the count of the solve whose
+point is reported, not the cost.
+
+### What was tried
+
+Nothing beyond the measurement. Skipping the inequality after a failed
+equality on some test would recover the extra solve where both fail, but
+no cheap test separates those from the startup column, where the
+equality's failure is exactly the case the fallback is for.
+
+### How to tell whether a fix works
+
+The three `cc:` lines and the 9 `mpcc_compare` models return to their
+solve counts with the same verdicts,
+`flp4-1` keeps a class S answer, and the startup column's declared route
+with `complementarity_lift=yes` still answers
+(`python -m startup_column.run P2-sim-r0.8 pounce --opt complementarity_lift=yes`
+from `benchmarks/`).
+
+---
+
 ## Convex IPM: the largest Mittelmann LPs still need more memory than the factor (gh#1249)
 
 gh#1249 found five Mittelmann LPs (`L1_sixm250obs`, `L1_sixm1000obs`,
