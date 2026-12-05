@@ -19,7 +19,10 @@ changes.
   solve buffers, and every call that needs the consumed handle (option
   setters, statistics, iterate inspectors) raises an error naming the session.
   Tested against finite-difference re-solves, for the reduced Hessian's `-H_R`
-  sign (gh#937), and for unscaled answers under `nlp_scaling_method`.
+  sign (gh#937), and for unscaled answers under `nlp_scaling_method`. On a
+  native library that skips fixed variables in the step (before
+  jkitchin/pounce#1299) the step raises an error instead of returning shifted
+  entries.
 - **Pounce.jl: names and metadata.** The wrapper binds native 0.18's
   `SetPounce{Integer,Numeric,String}MetaData` and `ClearPounceMetaData`
   (optional; `Pounce.supports_metadata()`), supports `MOI.VariableName` and

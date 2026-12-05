@@ -174,10 +174,16 @@ end
 
 First-order primal step `dx ≈ x*(p + Δp) - x*(p)`. Each constraint `rows[k]`
 (one-based) has its right-hand side moved by `deltas[k]`; everything else is
-held fixed. Pass equality rows (`g_L == g_U`): neither this wrapper nor native
-code checks. A row listed twice gets the sum of its deltas. The prediction is
-exact to first order while the active set does not change. Values are in the
-model's own units, with any `nlp_scaling_method` scaling undone.
+held fixed. The rows must be equality rows (`g_L == g_U`); native code refuses
+an inequality row. A row listed twice gets the sum of its deltas. The
+prediction is exact to first order while the active set does not change.
+Values are in the model's own units, with any `nlp_scaling_method` scaling
+undone. A variable fixed by equal bounds reads 0.
+
+Native libraries before the fix in jkitchin/pounce#1299 skipped fixed
+variables in this step, shifting every later entry onto its neighbour. This
+wrapper detects that short write and raises an error instead of returning a
+shifted vector: unfix the variable, or use a library with the fix.
 """
 function IpoptSolverParametricStep(
     s::IpoptSolver,
@@ -187,7 +193,9 @@ function IpoptSolverParametricStep(
     _check_length(deltas, length(rows))
     pins = _check_rows(s, rows)
     d = Vector{Float64}(deltas)
-    dx = zeros(s.problem.n)
+    # NaN sentinel: an unfixed native writes only the kept (non-fixed)
+    # variables, leaving the tail untouched, and its answer is shifted.
+    dx = fill(NaN, s.problem.n)
     _kkt_dim(s)
     ok = @ccall libpounce.IpoptSolverParametricStep(
         _session_ptr(s)::Ptr{Cvoid},
@@ -197,6 +205,13 @@ function IpoptSolverParametricStep(
         dx::Ptr{Cdouble},
     )::Bool
     ok || error("POUNCE could not compute the parametric step")
+    unwritten = count(isnan, dx)
+    unwritten == 0 || error(
+        "The loaded POUNCE library wrote the parametric step without its $unwritten " *
+        "fixed variable(s), so its entries are shifted and cannot be mapped back. " *
+        "Unfix the variable(s) (x_L < x_U), or use a POUNCE library with the fix " *
+        "(jkitchin/pounce#1299).",
+    )
     return dx
 end
 

@@ -247,6 +247,57 @@ end
     Pounce.IpoptFreeSolver(s)
 end
 
+# min (x1 - 1)^2 + x2^2 + (x2 - x3)^2  s.t.  x3 = p,  with x1 fixed by equal
+# bounds. x2* = p/2, so the exact step for Δ is [0, Δ/2, Δ]. Native libraries
+# before jkitchin/pounce#1299 skip x1 and write [Δ/2, Δ] into the first two
+# slots: a shifted answer the wrapper must refuse, never return.
+function fixed_variable_session()
+    prob = Pounce.CreateIpoptProblem(
+        3,
+        [1.0, -1e20, -1e20],
+        [1.0, 1e20, 1e20],
+        1,
+        [0.5],
+        [0.5],
+        1,
+        4,
+        x -> (x[1] - 1)^2 + x[2]^2 + (x[2] - x[3])^2,
+        (x, g) -> (g[1] = x[3]),
+        (x, g) -> (g .= [2(x[1] - 1), 2x[2] + 2(x[2] - x[3]), -2(x[2] - x[3])]),
+        (x, r, c, v) -> v === nothing ? (r[1] = 1; c[1] = 3) : (v[1] = 1.0),
+        (x, r, c, σ, λ, v) ->
+            v === nothing ? (r .= Int32[1, 2, 3, 3]; c .= Int32[1, 2, 2, 3]) :
+            (v .= σ .* [2.0, 4.0, -2.0, 2.0]),
+    )
+    Pounce.AddIpoptIntOption(prob, "print_level", 0)
+    Pounce.AddIpoptNumOption(prob, "tol", 1e-12)
+    prob.x .= [1.0, 0.0, 0.5]
+    s = Pounce.IpoptCreateSolver(prob)
+    @test Pounce.IpoptSolverSolve(s) == 0
+    @test s.problem.x ≈ [1.0, 0.25, 0.5] atol = 1e-8
+    return s
+end
+
+@testset "A fixed variable never shifts the step" begin
+    s = fixed_variable_session()
+    Δ = 1e-2
+    dx = try
+        Pounce.IpoptSolverParametricStep(s, [1], [Δ])
+    catch err
+        err
+    end
+    if dx isa Exception
+        # A library without jkitchin/pounce#1299: refused, not shifted.
+        @test occursin("fixed variable", sprint(showerror, dx))
+        @info "Native step skips fixed variables; the wrapper refused it"
+    else
+        @test dx ≈ [0.0, Δ / 2, Δ] atol = 1e-10
+    end
+    # The reduced Hessian is over pin rows only and was never affected.
+    @test Pounce.IpoptSolverReducedHessian(s, [1])[1, 1] < 0
+    Pounce.IpoptFreeSolver(s)
+end
+
 if Pounce.supports_complementarity()
     @testset "Complementarity pairs are refused, problem kept" begin
         # 0 <= 2x - 1  ⟂  x >= 0

@@ -328,7 +328,10 @@ parameters, so a parameter is a variable pinned by a row `x_p = p`. The step,
 the reduced Hessian and `IpoptSolverKktSolve` are in the model's own units with
 any `nlp_scaling_method` scaling undone; `IpoptSolverKktSolveScaled` is the raw
 back-solve. The reduced Hessian is returned exactly as native code computes it,
-`-H_R` (pounce gh#937): negate it to read curvature.
+`-H_R` (pounce gh#937): negate it to read curvature. In the step, a variable
+fixed by equal bounds reads 0. Native libraries before jkitchin/pounce#1299
+skipped fixed variables there and shifted the other entries; the wrapper
+detects that and raises an error rather than return a shifted step.
 
 Set options, scaling and the intermediate callback before creating the session.
 Afterwards the problem object keeps the Julia callbacks and the solve buffers
