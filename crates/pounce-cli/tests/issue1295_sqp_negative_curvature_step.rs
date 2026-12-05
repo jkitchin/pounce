@@ -61,14 +61,24 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Solve `name` and return its JSON report. The report goes to a path unique
+/// to this process and call, removed first, so a run that dies before
+/// writing one cannot read an earlier run's report, and concurrent runs do
+/// not share files.
 fn solve(name: &str, opts: &[&str]) -> serde_json::Value {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut fx = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     fx.push("tests");
     fx.push("fixtures");
     fx.push(format!("{name}.nl"));
-    let tag = opts.join("_").replace(['=', '-'], "_");
-    let json = std::env::temp_dir().join(format!("pounce_1295_{name}_{tag}.json"));
+    let json = std::env::temp_dir().join(format!(
+        "pounce_1295_{name}_{}_{}.json",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&json);
     let out = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_pounce")))
         .arg(&fx)
         .arg("--no-sol")
@@ -77,12 +87,15 @@ fn solve(name: &str, opts: &[&str]) -> serde_json::Value {
         .arg(&json)
         .output()
         .expect("run pounce");
-    let text = std::fs::read_to_string(&json).unwrap_or_else(|e| {
-        panic!(
-            "no JSON report ({e}); stdout:\n{}",
-            String::from_utf8_lossy(&out.stdout)
-        )
-    });
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.code().is_some(),
+        "{name} {opts:?}: pounce was killed ({}); stdout:\n{stdout}",
+        out.status
+    );
+    let text = std::fs::read_to_string(&json)
+        .unwrap_or_else(|e| panic!("{name} {opts:?}: no JSON report ({e}); stdout:\n{stdout}"));
+    let _ = std::fs::remove_file(&json);
     serde_json::from_str(&text).expect("parse JSON report")
 }
 
