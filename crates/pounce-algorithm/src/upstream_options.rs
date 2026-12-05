@@ -18,7 +18,7 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
     // ===== IpoptApplication::RegisterOptions (Interfaces/IpIpoptApplication.cpp) =====
     r.set_registering_category("Output");
     r.add_bounded_integer_option("print_level", "Output verbosity level.", 0, 12, 5, "Sets the default verbosity level for console output. The larger this value the more detailed is the output.")?;
-    r.add_string_option("output_file", "File name of desired output file (leave unset for no file output).", "", &[("*", "Any acceptable standard file name")], "NOTE: This option only works when read from the ipopt.opt options file! An output file with this name will be written (leave unset for no file output). The verbosity level is by default set to \"print_level\", but can be overridden with \"file_print_level\". The file name is changed to use only small letters.")?;
+    r.add_string_option("output_file", "File name of desired output file (leave unset for no file output).", "", &[("*", "Any acceptable standard file name")], "NOTE: This option only works when read from the ipopt.opt options file! An output file with this name will be written (leave unset for no file output). The verbosity level is by default set to \"print_level\", but can be overridden with \"file_print_level\". The file name is used as given, case included.")?;
     r.add_bounded_integer_option("file_print_level", "Verbosity level for output file.", 0, 12, 5, "NOTE: This option only works when read from the ipopt.opt options file! Determines the verbosity level for the file specified by \"output_file\". By default it is the same as \"print_level\".")?;
     r.add_bool_option(
         "file_append",

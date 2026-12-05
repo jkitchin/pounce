@@ -41,6 +41,13 @@ struct _ComplementarityConstraint
     first_row::Int
 end
 
+# One metadata key: integer or string values (the native key spaces), unset
+# entries read -1 or "".
+struct _MetadataValues{K}
+    type::DataType
+    values::Dict{K,Any}
+end
+
 Base.@kwdef mutable struct _ModelData
     revision::UInt = 1
     structure_revision::UInt = 1
@@ -67,6 +74,18 @@ Base.@kwdef mutable struct _ModelData
     vector_nonlinear_oracle_constraints::Vector{
         Tuple{MOI.VectorOfVariables,_VectorNonlinearOracleCache},
     } = Tuple{MOI.VectorOfVariables,_VectorNonlinearOracleCache}[]
+    # Names and metadata do not change the solution, so they bump only this
+    # revision: the cached native handle is kept and the keys are re-sent.
+    metadata_revision::UInt = 1
+    variable_names::Dict{MOI.VariableIndex,String} = Dict{MOI.VariableIndex,String}()
+    constraint_names::Dict{MOI.ConstraintIndex,String} = Dict{MOI.ConstraintIndex,String}()
+    # Reverse maps for lookup by name, built lazily and dropped on any rename.
+    variable_name_lookup::Union{Nothing,Dict{String,Any}} = nothing
+    constraint_name_lookup::Union{Nothing,Dict{String,Any}} = nothing
+    variable_metadata::Dict{String,_MetadataValues{MOI.VariableIndex}} =
+        Dict{String,_MetadataValues{MOI.VariableIndex}}()
+    constraint_metadata::Dict{String,_MetadataValues{MOI.ConstraintIndex}} =
+        Dict{String,_MetadataValues{MOI.ConstraintIndex}}()
 end
 
 Base.@kwdef mutable struct _EvaluatorCache
@@ -89,6 +108,7 @@ Base.@kwdef mutable struct _NativeCache
     options_revision::UInt = 0
     pending_x_bounds::Set{Int} = Set{Int}()
     pending_g_bounds::Set{Int} = Set{Int}()
+    metadata_revision::UInt = 0
 end
 
 Base.@kwdef mutable struct _SolveResult

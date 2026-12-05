@@ -34,6 +34,12 @@ if occursin("PounceComplementarityStats", header)
         end
     end
 end
+if occursin("POUNCE_META_VARIABLES", header)
+    for name in ("POUNCE_META_VARIABLES", "POUNCE_META_CONSTRAINTS")
+        push!(expressions, "(size_t)$name")
+        push!(expected, getfield(Pounce, Symbol(name)))
+    end
+end
 mktempdir() do dir
     source = joinpath(dir, "layout.c")
     executable = joinpath(dir, "layout")

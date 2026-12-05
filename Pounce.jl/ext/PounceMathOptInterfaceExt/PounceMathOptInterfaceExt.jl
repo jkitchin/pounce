@@ -23,6 +23,8 @@ function __init__()
     setglobal!(Pounce, :ComplementarityStatistics, ComplementarityStatistics)
     setglobal!(Pounce, :ComplementaritySolves, ComplementaritySolves)
     setglobal!(Pounce, :ComplementarityText, ComplementarityText)
+    setglobal!(Pounce, :VariableMetadata, VariableMetadata)
+    setglobal!(Pounce, :ConstraintMetadata, ConstraintMetadata)
     setglobal!(Pounce, :MOI, MOI)
     return
 end
