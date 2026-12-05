@@ -73,6 +73,8 @@ Upstream Ipopt 3.14 entry points (same names, arguments and return codes):
   `GetIpoptCurrentViolations`.
 - Post-solve: `GetIpoptIterCount`, `GetIpoptSolveTime`, `GetIpoptPrimalInf`,
   `GetIpoptDualInf`, `GetIpoptComplInf`; `GetIpoptVersion`.
+- `GetPounceTrajectory`: which trajectory of the running solve a callback is
+  called from (`0`, then one more per re-solve; gh#1291).
 
 POUNCE extensions:
 

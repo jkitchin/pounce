@@ -38,6 +38,7 @@ pub mod solve_statistics;
 pub mod start_conditioner;
 pub mod tnlp;
 pub mod tnlp_adapter;
+pub mod trajectory;
 
 pub use alg_types::SolverReturn;
 pub use constant_derivatives::{

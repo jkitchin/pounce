@@ -350,6 +350,9 @@ pub fn solve_mpcc(
     // later solve on it to this run.
     let outer_hold = app.run_clock_held();
     let wall0 = pounce_common::utils::wallclock_time();
+    // The run starts here, and so does its trajectory count (gh#1291): each
+    // lowered solve below is one more trajectory of it. Restored on every exit.
+    let _trajectory_run = (!outer_hold).then(pounce_nlp::trajectory::start_run);
     if !outer_hold {
         app.set_run_clock((wall0, pounce_common::utils::cpu_time()));
         app.hold_run_clock(true);
