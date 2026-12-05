@@ -10,6 +10,16 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Pounce.jl: sensitivity sessions.** `Pounce.IpoptSolver` wraps the native
+  factor-once session: `IpoptCreateSolver`, `IpoptSolverSolve`,
+  `IpoptSolverGetKktDim`, `IpoptSolverKktSolve[Scaled]`,
+  `IpoptSolverParametricStep`, `IpoptSolverReducedHessian` and
+  `IpoptFreeSolver`, with one-based rows. The session takes over the problem's
+  native handle; the Julia problem object stays alive as its callback root and
+  solve buffers, and every call that needs the consumed handle (option
+  setters, statistics, iterate inspectors) raises an error naming the session.
+  Tested against finite-difference re-solves, for the reduced Hessian's `-H_R`
+  sign (gh#937), and for unscaled answers under `nlp_scaling_method`.
 - **Pounce.jl: names and metadata.** The wrapper binds native 0.18's
   `SetPounce{Integer,Numeric,String}MetaData` and `ClearPounceMetaData`
   (optional; `Pounce.supports_metadata()`), supports `MOI.VariableName` and

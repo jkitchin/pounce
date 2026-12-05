@@ -1,0 +1,280 @@
+# Copyright (c) 2026: Frederik Geth
+# Licensed under MIT; see ../LICENSE.md.
+
+module TestSensitivity
+using Test
+import Pounce
+
+# min (x1 - x3)^2 + (x2 - x3*x4)^2 + x1^2/2
+# s.t. x1 + x2 = 1, x3 = p1, x4 = p2      (rows 2 and 3 pin the parameters)
+# Free variables and linear rows: no bound or inequality activity, so a
+# re-solve at p + h moves along the same active set as the linear prediction.
+function parametric_problem(p::Vector{Float64}; options = Dict{String,Any}())
+    eval_f(x) = (x[1] - x[3])^2 + (x[2] - x[3] * x[4])^2 + x[1]^2 / 2
+    function eval_grad_f(x, g)
+        r = x[2] - x[3] * x[4]
+        g[1] = 2 * (x[1] - x[3]) + x[1]
+        g[2] = 2r
+        g[3] = -2 * (x[1] - x[3]) - 2 * x[4] * r
+        g[4] = -2 * x[3] * r
+        return
+    end
+    function eval_g(x, g)
+        g[1] = x[1] + x[2]
+        g[2] = x[3]
+        g[3] = x[4]
+        return
+    end
+    function eval_jac_g(x, rows, cols, values)
+        if values === nothing
+            rows .= Int32[1, 1, 2, 3]
+            cols .= Int32[1, 2, 3, 4]
+        else
+            values .= 1.0
+        end
+        return
+    end
+    function eval_h(x, rows, cols, σ, λ, values)
+        if values === nothing
+            rows .= Int32[1, 2, 3, 3, 3, 4, 4, 4]
+            cols .= Int32[1, 2, 1, 2, 3, 2, 3, 4]
+        else
+            values .=
+                σ .* [
+                    3.0,
+                    2.0,
+                    -2.0,
+                    -2 * x[4],
+                    2 + 2 * x[4]^2,
+                    -2 * x[3],
+                    -2 * x[2] + 4 * x[3] * x[4],
+                    2 * x[3]^2,
+                ]
+        end
+        return
+    end
+    prob = Pounce.CreateIpoptProblem(
+        4,
+        fill(-1e20, 4),
+        fill(1e20, 4),
+        3,
+        [1.0, p[1], p[2]],
+        [1.0, p[1], p[2]],
+        4,
+        8,
+        eval_f,
+        eval_g,
+        eval_grad_f,
+        eval_jac_g,
+        eval_h,
+    )
+    Pounce.AddIpoptIntOption(prob, "print_level", 0)
+    Pounce.AddIpoptNumOption(prob, "tol", 1e-12)
+    for (k, v) in options
+        v isa String ? Pounce.AddIpoptStrOption(prob, k, v) :
+        v isa Integer ? Pounce.AddIpoptIntOption(prob, k, v) :
+        Pounce.AddIpoptNumOption(prob, k, Float64(v))
+    end
+    prob.x .= [0.5, 0.5, p[1], p[2]]
+    return prob
+end
+
+function solve_plain(p)
+    prob = parametric_problem(p)
+    @test Pounce.IpoptSolve(prob) == 0
+    x, f = copy(prob.x), prob.obj_val
+    Pounce.FreeIpoptProblem(prob)
+    return x, f
+end
+
+function solved_session(p; options = Dict{String,Any}(), scaling = nothing)
+    prob = parametric_problem(p; options)
+    scaling === nothing || Pounce.SetIpoptProblemScaling(prob, scaling...)
+    s = Pounce.IpoptCreateSolver(prob)
+    @test Pounce.IpoptSolverSolve(s) == 0
+    return s
+end
+
+const P0 = [0.7, 1.3]
+const PINS = [2, 3]
+
+@testset "Session solve matches IpoptSolve" begin
+    x_ref, f_ref = solve_plain(P0)
+    s = solved_session(P0)
+    @test s.problem.x ≈ x_ref atol = 1e-8
+    @test s.problem.obj_val ≈ f_ref atol = 1e-10
+    @test s.problem.status == 0
+    @test Pounce.IpoptSolverGetKktDim(s) > 0
+    Pounce.IpoptFreeSolver(s)
+end
+
+@testset "Parametric step matches a finite-difference re-solve" begin
+    s = solved_session(P0)
+    h = 1e-6
+    for (k, row) in enumerate(PINS)
+        Δ = zeros(2)
+        Δ[k] = h
+        x_plus, _ = solve_plain(P0 .+ Δ)
+        x_minus, _ = solve_plain(P0 .- Δ)
+        fd = (x_plus .- x_minus) ./ 2
+        dx = Pounce.IpoptSolverParametricStep(s, [row], [h])
+        @test dx ≈ fd atol = 1e-9
+        # Pinned rows move their own variable one-for-one.
+        @test dx[2+k] ≈ h atol = 1e-12
+    end
+    # Linear in the deltas, and both pins at once is the sum.
+    both = Pounce.IpoptSolverParametricStep(s, PINS, [h, -2h])
+    one = Pounce.IpoptSolverParametricStep(s, [2], [h])
+    two = Pounce.IpoptSolverParametricStep(s, [3], [-2h])
+    @test both ≈ one .+ two atol = 1e-14
+    # Reuses the factor: repeated queries agree exactly.
+    @test Pounce.IpoptSolverParametricStep(s, PINS, [h, -2h]) == both
+    Pounce.IpoptFreeSolver(s)
+end
+
+@testset "Reduced Hessian is -d²f*/dp² (gh#937 sign)" begin
+    s = solved_session(P0)
+    hr = Pounce.IpoptSolverReducedHessian(s, PINS)
+    @test size(hr) == (2, 2)
+    @test hr ≈ hr' atol = 1e-10
+    # Central differences of the optimal value.
+    h = 1e-4
+    fstar(p) = solve_plain(p)[2]
+    e = ([h, 0.0], [0.0, h])
+    d2 = [
+        (fstar(P0 .+ e[i] .+ e[j]) - fstar(P0 .+ e[i] .- e[j]) -
+         fstar(P0 .- e[i] .+ e[j]) + fstar(P0 .- e[i] .- e[j])) / (4h^2) for
+        i in 1:2, j in 1:2
+    ]
+    @test -hr ≈ d2 rtol = 1e-5
+    # Not definite here: f* is not convex in p through the x3*x4 term. The
+    # diagonal still reads negative, as the curvature in each p alone is.
+    @test hr[1, 1] < 0 && hr[2, 2] < 0
+    # Row order permutes the matrix (column-major reshape is right).
+    @test Pounce.IpoptSolverReducedHessian(s, reverse(PINS)) ≈ hr[[2, 1], [2, 1]]
+    @test Pounce.IpoptSolverReducedHessian(s, PINS; obj_scal = 2.0) ≈ 2hr
+    Pounce.IpoptFreeSolver(s)
+end
+
+@testset "Answers are in unscaled units under NLP scaling" begin
+    ref = solved_session(P0)
+    scaled = solved_session(
+        P0;
+        options = Dict{String,Any}("nlp_scaling_method" => "user-scaling"),
+        scaling = (5.0, [1.0, 3.0, 0.5, 2.0], [1.0, 10.0, 0.1]),
+    )
+    @test scaled.problem.x ≈ ref.problem.x atol = 1e-8
+    h = 1e-3
+    @test Pounce.IpoptSolverParametricStep(scaled, PINS, [h, h]) ≈
+          Pounce.IpoptSolverParametricStep(ref, PINS, [h, h]) atol = 1e-9
+    @test Pounce.IpoptSolverReducedHessian(scaled, PINS) ≈
+          Pounce.IpoptSolverReducedHessian(ref, PINS) rtol = 1e-7
+    # The raw back-solve differs from the natural-units one only under scaling.
+    dim = Pounce.IpoptSolverGetKktDim(ref)
+    rhs = collect(range(-1.0, 1.0; length = dim))
+    @test Pounce.IpoptSolverKktSolve(ref, rhs) ≈ Pounce.IpoptSolverKktSolveScaled(ref, rhs)
+    @test !(
+        Pounce.IpoptSolverKktSolve(scaled, rhs) ≈
+        Pounce.IpoptSolverKktSolveScaled(scaled, rhs)
+    )
+    @test_throws DimensionMismatch Pounce.IpoptSolverKktSolve(ref, rhs[1:end-1])
+    Pounce.IpoptFreeSolver(ref)
+    Pounce.IpoptFreeSolver(scaled)
+end
+
+@testset "Ownership: the session consumes the problem" begin
+    prob = parametric_problem(P0)
+    calls = Ref(0)
+    inspector_error = Ref{Any}(nothing)
+    Pounce.SetIntermediateCallback(
+        prob,
+        (args...) -> begin
+            calls[] += 1
+            try
+                Pounce.GetIpoptCurrentIterate(
+                    prob,
+                    false,
+                    4,
+                    zeros(4),
+                    C_NULL,
+                    C_NULL,
+                    3,
+                    C_NULL,
+                    C_NULL,
+                )
+            catch err
+                inspector_error[] = err
+            end
+            return true
+        end,
+    )
+    s = Pounce.IpoptCreateSolver(prob)
+    @test s.problem === prob
+    @test prob.consumed
+    consumed = r"consumed by IpoptCreateSolver"
+    @test_throws consumed Pounce.AddIpoptIntOption(prob, "max_iter", 5)
+    @test_throws consumed Pounce.IpoptSolve(prob)
+    @test_throws consumed Pounce.IpoptCreateSolver(prob)
+    Pounce.FreeIpoptProblem(prob) # A no-op: the session owns the handle.
+    @test Pounce.IpoptSolverGetKktDim(s) == -1
+    @test_throws r"no converged KKT factor" Pounce.IpoptSolverParametricStep(s, [2], [0.1])
+    @test_throws r"no converged KKT factor" Pounce.IpoptSolverReducedHessian(s, [2])
+    @test Pounce.IpoptSolverSolve(s) == 0
+    # The intermediate callback survives; the live inspectors do not.
+    @test calls[] > 0
+    @test occursin("consumed", sprint(showerror, inspector_error[]))
+    # Post-solve statistics take the problem handle too.
+    @test_throws consumed Pounce.GetIpoptIterCount(prob)
+    @test_throws consumed Pounce.GetPounceLinearSolverStats(prob)
+    @test_throws ArgumentError Pounce.IpoptSolverParametricStep(s, [4], [0.1])
+    @test_throws DimensionMismatch Pounce.IpoptSolverParametricStep(s, [2, 3], [0.1])
+    # A second solve on the same session warm-starts from s.problem.x.
+    @test Pounce.IpoptSolverSolve(s) == 0
+    @test Pounce.IpoptSolverGetKktDim(s) > 0
+    Pounce.IpoptFreeSolver(s)
+    Pounce.IpoptFreeSolver(s) # Idempotent.
+    @test_throws r"session has been freed" Pounce.IpoptSolverSolve(s)
+    @test_throws r"session has been freed" Pounce.IpoptSolverGetKktDim(s)
+end
+
+@testset "A failed solve leaves no factor" begin
+    s = solved_session(P0)
+    @test Pounce.IpoptSolverGetKktDim(s) > 0
+    # Not an option change (the handle is gone): a callback error instead.
+    s.problem.eval_f = x -> error("boom")
+    @test_throws ErrorException("boom") Pounce.IpoptSolverSolve(s)
+    @test Pounce.IpoptSolverGetKktDim(s) == -1
+    Pounce.IpoptFreeSolver(s)
+end
+
+if Pounce.supports_complementarity()
+    @testset "Complementarity pairs are refused, problem kept" begin
+        # 0 <= 2x - 1  ⟂  x >= 0
+        prob = Pounce.CreateIpoptProblem(
+            1,
+            [0.0],
+            [1e20],
+            1,
+            [0.0],
+            [1e20],
+            1,
+            0,
+            x -> (x[1] - 1)^2,
+            (x, g) -> (g[1] = 2x[1] - 1),
+            (x, g) -> (g[1] = 2(x[1] - 1)),
+            (x, r, c, v) -> v === nothing ? (r[1] = 1; c[1] = 1) : (v[1] = 2.0),
+            nothing,
+        )
+        Pounce.AddIpoptStrOption(prob, "hessian_approximation", "limited-memory")
+        Pounce.AddIpoptIntOption(prob, "print_level", 0)
+        Pounce.AddPounceComplementarityPair(prob, 1, 1)
+        @test_throws r"complementarity" Pounce.IpoptCreateSolver(prob)
+        @test !prob.consumed
+        @test prob.ipopt_problem != C_NULL
+        prob.x .= 0.5
+        @test Pounce.IpoptSolve(prob) in (0, 1)
+        Pounce.FreeIpoptProblem(prob)
+    end
+end
+
+end # module

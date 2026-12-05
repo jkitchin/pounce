@@ -310,6 +310,34 @@ available. This protects the native thread-local iterate and callback state.
 Idle problems may be freed or finalized on another thread; explicit
 `FreeIpoptProblem` gives deterministic cleanup.
 
+### Sensitivity sessions
+
+`Pounce.IpoptCreateSolver(prob)` moves a configured low-level problem into a
+native session that keeps the converged KKT factorization:
+
+```julia
+s = Pounce.IpoptCreateSolver(prob)        # prob's native handle now belongs to s
+Pounce.IpoptSolverSolve(s)                # results in s.problem.x, .obj_val, ...
+dx = Pounce.IpoptSolverParametricStep(s, [row], [Δ])  # dx ≈ x*(p + Δ) - x*(p)
+mHR = Pounce.IpoptSolverReducedHessian(s, rows)        # -d²f*/dp², note the sign
+Pounce.IpoptFreeSolver(s)
+```
+
+`rows` are one-based equality rows whose right-hand sides act as the
+parameters, so a parameter is a variable pinned by a row `x_p = p`. The step,
+the reduced Hessian and `IpoptSolverKktSolve` are in the model's own units with
+any `nlp_scaling_method` scaling undone; `IpoptSolverKktSolveScaled` is the raw
+back-solve. The reduced Hessian is returned exactly as native code computes it,
+`-H_R` (pounce gh#937): negate it to read curvature.
+
+Set options, scaling and the intermediate callback before creating the session.
+Afterwards the problem object keeps the Julia callbacks and the solve buffers
+alive for the session, but every function that takes its native handle raises
+an error: option setters, `IpoptSolve`, the native statistics and solve report,
+and `GetIpoptCurrentIterate` / `GetIpoptCurrentViolations` (also inside the
+intermediate callback, which still runs). A problem with complementarity pairs
+is refused and left usable. See `test/sensitivity.jl`.
+
 If the low-level constructor receives `eval_h = nothing`, select
 `hessian_approximation=limited-memory` or `finite-difference` before solving.
 Exact mode requires a Hessian callback, including an explicit empty callback for
