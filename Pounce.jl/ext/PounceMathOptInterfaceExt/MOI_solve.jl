@@ -199,6 +199,7 @@ function _optimize!(model::Optimizer)
         return
     end
     inner = _setup_inner(model)
+    _forward_metadata!(model, inner)
     _setup_callback!(model, inner)
     if model.record_iteration_history
         Pounce.IpoptEnableIterHistory(inner)

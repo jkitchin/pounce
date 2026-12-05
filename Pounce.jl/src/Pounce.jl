@@ -5,6 +5,7 @@ import Libdl
 global Optimizer, CallbackFunction, NativeSolveTimeSec, MOI
 global ComplementarityStatistics, ComplementaritySolves, ComplementarityText
 global NativeResiduals, RestorationStatistics, FiniteDifferenceHessianStatistics, LinearSolverStatistics, SolveReport, RecordIterationHistory
+global VariableMetadata, ConstraintMetadata
 
 # Set at runtime, never serialize an absolute library path or a dlopen handle
 # into Julia's precompile cache. Calls name this library explicitly, so Ipopt.jl
@@ -94,6 +95,7 @@ include("C_wrapper.jl")
 include("diagnostics.jl")
 include("complementarity.jl")
 include("bounds.jl")
+include("metadata.jl")
 function column end
 
 end # module Pounce

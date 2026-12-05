@@ -40,8 +40,8 @@ before exposing the library. A new native minor version requires a wrapper ABI
 review; an arbitrary Ipopt library is not compatible with POUNCE's callback ABI.
 
 Native 0.17 through 0.20 compatibility covers the existing NLP bindings and diagnostics.
-0.18's C additions (unchanged in 0.19 and 0.20) (the `SetPounce*MetaData` calls and the custom linear
-solver table) are not bound and not required at import.
+0.18's variable/constraint metadata calls (`SetPounce*MetaData`, unchanged in 0.19
+and 0.20) are bound but optional: `Pounce.supports_metadata()` detects them.
 Native complementarity is supported when the optional finalized C API is available;
 `Pounce.supports_complementarity()` detects it. Convex/conic entry points are not
 yet bound. Older supported libraries still load normally.
@@ -97,6 +97,8 @@ containing Pounce and JuMP.
 - Primal and constraint/bound dual results, termination status, solve time,
   and iteration count.
 - Primal/dual starts, repeated solves, and an intermediate callback.
+- Variable and constraint names, and integer/string metadata for native
+  consumers such as a custom linear solver (native 0.18+).
 
 Discrete variables and global optimality certificates are not supported.
 Use MOI bridges (as JuMP does by default) for reformulations into the supported
@@ -170,6 +172,35 @@ lowered EFFECTIVE view. Refused updates are atomic. These APIs are unavailable
 during callbacks. Low-level diagnostics still describe the preceding solve
 until the next solve; MOI results are invalidated immediately by model edits.
 See the [bound-update guide](../docs/src/julia.md#repeated-solves-and-bound-updates).
+
+## Names and metadata
+
+`MOI.VariableName` and `MOI.ConstraintName` (JuMP's `name`, `set_name`,
+`variable_by_name`, `constraint_by_name`) are supported and forwarded to POUNCE
+as its `idx_names` metadata. A constraint spanning several native rows (a
+vector nonlinear oracle or `Complements`) names them `name[1]`, `name[2]`, ...
+Variable bounds have no native row and, per MOI, cannot be named. Within the C
+API POUNCE currently reads names only in the CLI debugger, so they do not yet
+appear in Julia-visible output.
+
+`Pounce.VariableMetadata(key)` and `Pounce.ConstraintMetadata(key)` attach
+integer or string values per variable or constraint. A custom linear solver
+(`linear_solver = "custom"`, `custom_linear_solver_lib = "/path/libsolver.so"`)
+receives every integer key mapped to KKT row order, with `-1` for unset entries:
+
+```julia
+set_attribute(model, "linear_solver", "custom")
+set_attribute(model, "custom_linear_solver_lib", "/path/to/libmysolver.so")
+MOI.set(model, Pounce.VariableMetadata("block"), x[1], 1)
+MOI.set(model, Pounce.ConstraintMetadata("block"), con, 2)
+```
+
+Names and metadata never change the solution: editing them keeps the current
+result and the cached native handle, and re-sends the keys on the next solve.
+On native libraries older than 0.18 names are ignored and explicit metadata is
+an error at `optimize!`. The low-level `SetPounceIntegerMetaData`,
+`SetPounceNumericMetaData`, `SetPounceStringMetaData` and `ClearPounceMetaData`
+take `:variables` or `:constraints` and one value per variable or row.
 
 After `optimize!`, two timers are available:
 
