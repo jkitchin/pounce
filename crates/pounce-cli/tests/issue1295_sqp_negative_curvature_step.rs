@@ -17,7 +17,8 @@
 //!
 //! | fixture | branch | `main` |
 //! |---|---|---|
-//! | `issue1295_circle_inactive_bilinear` (the issue's model) | step QP `Optimal` with `pᵀHp < 0`, model refuted at `x + p` → convexified step | `Search_Direction_Becomes_Too_Small`, `f = 2.7507` |
+//! | `issue1295_circle_inactive_bilinear` (the issue's model) | step QP `Optimal` with `pᵀHp < 0`, model refuted at `x + p` → trust-region step | `Search_Direction_Becomes_Too_Small`, `f = 2.7507` |
+//! | `issue1295_trust_region_fallback_3v` | the same, and no radius the trust region tries is borne out → convexified step | `Search_Direction_Becomes_Too_Small`, `f = 4.0798` |
 //! | `issue1295_negdef_null_space_4v` | step QP certifies `Unbounded` (needs the drift-cap fix) → convexified step | `Maximum_Iterations_Exceeded` (the QP's 200-pivot budget) |
 //! | `issue1295_unbounded_twice_4v` | the same rescue at two iterates | `Maximum_Iterations_Exceeded` |
 //! | `issue1295_spinning_step_qp_4v` | step QP spends its budget with no working-set change → convexified step | `Search_Direction_Becomes_Too_Small` |
@@ -26,11 +27,19 @@
 //!    model `∇²L` is indefinite on the circle's tangent. Without the
 //!    inequality the step QP is unbounded and is convexified. With it, the
 //!    linearized `x₀x₁ ≥ −1` stops the ray at `‖p‖ = 5.9` with `λ = 163`,
-//!    and the QP reports that point `Optimal`. The SQP now re-solves on
-//!    `H + δI` when `pᵀHp < 0` *and* the ℓ1 merit at `x + p` falls short of
-//!    10% of the model's predicted decrease (it rises there: ratio −87). A
-//!    blocked negative-curvature step the NLP bears out is kept:
-//!    `manyineq_concave_qp` reaches its vertex in one iteration that way.
+//!    and the QP reports that point `Optimal`. When `pᵀHp < 0` *and* the ℓ1
+//!    merit at `x + p` falls short of 10% of the model's predicted decrease
+//!    (it rises there: ratio −87), the SQP re-solves the same QP inside a
+//!    box `‖p‖∞ ≤ Δ`, from `Δ = ‖p‖∞/2`, shrinking by 4× until the merit
+//!    bears the step out (at most six QPs). The box keeps the model's
+//!    direction. If no radius works, the SQP re-solves on `H + δI` instead.
+//!    Convexifying alone also solved the family, but on `issue981_cstr_dup_row`
+//!    it took 92 iterations to the trust region's 20 (`main`: 14), because
+//!    `δ` is set by the most negative eigenvalue and shortens every step.
+//!    The trust region applies only with rows: on bound-only models
+//!    gh#1173's convexified step is kept. A blocked negative-curvature step
+//!    the NLP bears out is kept: `manyineq_concave_qp` reaches its vertex in
+//!    one iteration that way.
 //! 2. **Drift cap hid an unbounded model** (`pounce-qp`). `drift_step_cap`
 //!    turned the model's infinite step cap into `feas_tol / drift`, so the
 //!    F2(b) recession-ray certificate never fired, and the loop took steps of
@@ -103,17 +112,46 @@ fn assert_sqp_solves(name: &str, extra: &[&str], f_star: f64) {
 const CIRCLE_F_STAR: f64 = 1.682_100_733_077_687;
 
 #[test]
-fn negative_curvature_step_is_convexified_under_the_filter() {
+fn a_refuted_negative_curvature_step_is_trust_regioned_under_the_filter() {
     assert_sqp_solves("issue1295_circle_inactive_bilinear", &[], CIRCLE_F_STAR);
 }
 
 #[test]
-fn negative_curvature_step_is_convexified_under_l1_elastic() {
+fn a_refuted_negative_curvature_step_is_trust_regioned_under_l1_elastic() {
     assert_sqp_solves(
         "issue1295_circle_inactive_bilinear",
         &["sqp_globalization=l1-elastic"],
         CIRCLE_F_STAR,
     );
+}
+
+#[test]
+fn the_convexified_step_backs_up_a_trust_region_that_finds_no_radius() {
+    // f* from the interior point on the same file.
+    assert_sqp_solves(
+        "issue1295_trust_region_fallback_3v",
+        &[],
+        2.331_957_914_374_53,
+    );
+}
+
+/// The trust region's cost case. The duplicated CSTR row of gh#981 has
+/// refuted negative-curvature steps at most iterates. `main` solves it in
+/// 14 iterations. Convexifying every such step took 92, the trust region 20.
+#[test]
+fn a_duplicated_row_cstr_keeps_its_iteration_count() {
+    for glob in ["filter", "l1-elastic"] {
+        let g = format!("sqp_globalization={glob}");
+        let r = solve("issue981_cstr_dup_row", &["algorithm=active-set-sqp", &g]);
+        assert_eq!(r["solution"]["status"], "SolveSucceeded", "{glob}");
+        let f = r["solution"]["objective"].as_f64().unwrap();
+        assert!((f - 5.352_367_86).abs() < 1e-6, "{glob}: f = {f}");
+        let iters = r["statistics"]["iteration_count"].as_u64().unwrap();
+        assert!(
+            iters <= 30,
+            "{glob}: {iters} iterations (main 14, trust region 20, convexified 92)"
+        );
+    }
 }
 
 #[test]
@@ -141,6 +179,7 @@ fn the_interior_point_agrees_on_every_fixture() {
         ("issue1295_negdef_null_space_4v", 2.537_407_735_115_19),
         ("issue1295_unbounded_twice_4v", 2.909_030_257_160_88),
         ("issue1295_spinning_step_qp_4v", 3.442_850_493_059_42),
+        ("issue1295_trust_region_fallback_3v", 2.331_957_914_374_53),
     ] {
         let r = solve(name, &["solver_selection=nlp"]);
         assert_eq!(r["solution"]["status"], "SolveSucceeded", "{name}");

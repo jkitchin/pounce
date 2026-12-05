@@ -20,7 +20,7 @@ use crate::sqp::bfgs::DampedBfgs;
 use crate::sqp::filter::{SqpFilter, filter_line_search};
 use crate::sqp::iterates::SqpIterates;
 use crate::sqp::lbfgs::LBfgs;
-use crate::sqp::line_search::l1_merit_line_search;
+use crate::sqp::line_search::{inf_norm, l1_merit_line_search};
 use crate::sqp::options::{SqpGlobalization, SqpHessianSource, SqpOptions};
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
@@ -1575,7 +1575,43 @@ impl SqpAlgorithm {
                 h_now = Some(h);
                 neg
             };
-            if uphill || neg_curv {
+            // A refuted negative-curvature step with rows first gets the
+            // trust region on the unmodified model, which keeps its
+            // direction; the convexified step is the fallback. Without rows
+            // nothing blocked the step but bounds, and gh#1173's convexified
+            // step stays: on bound-only models (`palmer5e`, the indefinite
+            // Rosenbrock of gh#416) the box led to another stationary point
+            // or to `MaxIter`.
+            let mut trust_region_taken = false;
+            if neg_curv
+                && m > 0
+                && let Some(h) = h_now.as_ref()
+            {
+                let (solves, tr) = trust_region_step_qp(
+                    nlp,
+                    &mut self.qp_solver,
+                    &self.qp_opts,
+                    self.ipm_cold_start.then_some(&self.ipm_seed),
+                    &iter.x,
+                    f_curr,
+                    &grad_f,
+                    &c_vals,
+                    (&bl_c, &bu_c, &xl, &xu),
+                    h,
+                    TR_INITIAL_FRACTION * inf_norm(&sol.x),
+                );
+                n_qp_solves += solves;
+                if let Some((ts, data, delta)) = tr {
+                    tracing::debug!(target: "pounce::sqp",
+                        "step has negative curvature and the NLP refutes it; taking the \
+                         trust-region step (Δ = {delta:.3e}, {solves} QPs) (gh#1295)");
+                    n_qp_working_set_changes += ts.stats.n_working_set_changes;
+                    sol = ts;
+                    qp_data = data;
+                    trust_region_taken = true;
+                }
+            }
+            if (uphill || neg_curv) && !trust_region_taken {
                 let (tried, convex) = convexified_step_qp(
                     nlp,
                     &mut self.qp_solver,
@@ -2730,8 +2766,27 @@ fn model_predicts_step<N: SqpProblemSpec>(
     grad_f: &[Number],
     c_x: &[Number],
     h: &Triplet,
-    (bl_c, bu_c, xl, xu): (&[Number], &[Number], &[Number], &[Number]),
+    bounds: (&[Number], &[Number], &[Number], &[Number]),
 ) -> bool {
+    merit_ratio(nlp, x, p, lambda_qp, f_x, grad_f, c_x, h, bounds)
+        .is_some_and(|r| r >= NEG_CURV_TRUST_RATIO)
+}
+
+/// `actual / predicted` decrease of `φ = f + ν·θ` at `x + p`, as
+/// [`model_predicts_step`] defines them; `None` when the model predicts no
+/// decrease or either side is not finite.
+#[allow(clippy::too_many_arguments)]
+fn merit_ratio<N: SqpProblemSpec>(
+    nlp: &mut N,
+    x: &[Number],
+    p: &[Number],
+    lambda_qp: &[Number],
+    f_x: Number,
+    grad_f: &[Number],
+    c_x: &[Number],
+    h: &Triplet,
+    (bl_c, bu_c, xl, xu): (&[Number], &[Number], &[Number], &[Number]),
+) -> Option<Number> {
     let nu = lambda_qp.iter().fold(1.0_f64, |a, v| a.max(v.abs()));
     let mut curv = 0.0;
     for k in 0..h.vals.len() {
@@ -2754,7 +2809,93 @@ fn model_predicts_step<N: SqpProblemSpec>(
         "negative-curvature step: merit decrease {actual:.3e} against {pred:.3e} predicted \
          (ratio {:.3e}; θ {theta_x:.3e} → {theta_p:.3e}, ‖p‖∞ {:.3e})",
         actual / pred, p.iter().fold(0.0_f64, |a, v| a.max(v.abs())));
-    pred.is_finite() && actual.is_finite() && pred > 0.0 && actual >= NEG_CURV_TRUST_RATIO * pred
+    (pred.is_finite() && actual.is_finite() && pred > 0.0).then(|| actual / pred)
+}
+
+/// First trust-region radius, as a fraction of the refuted step's `‖p‖∞`.
+const TR_INITIAL_FRACTION: Number = 0.5;
+/// Factor the radius shrinks by after a trial the NLP refutes.
+const TR_SHRINK: Number = 0.25;
+/// Trials before giving up on the trust region for this iterate.
+const TR_MAX_TRIALS: u32 = 6;
+
+/// The step QP re-solved on the **unmodified** `H` inside the box
+/// `‖p‖∞ ≤ Δ` (gh#1295), shrinking `Δ` until the NLP bears the model out at
+/// `x + p` ([`merit_ratio`] ≥ [`NEG_CURV_TRUST_RATIO`]).
+///
+/// The box keeps a negative-curvature direction, which is what makes it
+/// better than the convexified step where the solution lies far along that
+/// direction: `issue981_cstr_dup_row`'s refuted steps are 60 long and the
+/// convexified ones about 0.3, so it took 92 iterations against `main`'s 14.
+/// The box bounds the model's reach where it is wrong, which is what the
+/// issue's model needed. Returns the number of QPs solved and the accepted
+/// step with its data and radius; `None` when a box QP does not end
+/// `Optimal` (a small box can cut off the linearized constraints) or no
+/// radius is accepted, and the caller convexifies.
+#[allow(clippy::too_many_arguments)]
+fn trust_region_step_qp<N: SqpProblemSpec>(
+    nlp: &mut N,
+    solver: &mut ParametricActiveSetSolver,
+    qp_opts: &QpOptions,
+    seed: Option<&IpmSeed>,
+    x: &[Number],
+    f_x: Number,
+    grad_f: &[Number],
+    c_vals: &[Number],
+    (bl_c, bu_c, xl, xu): (&[Number], &[Number], &[Number], &[Number]),
+    h: &Triplet,
+    delta0: Number,
+) -> (u32, Option<(pounce_qp::QpSolution, SqpQpData, Number)>) {
+    let mut delta = delta0;
+    let mut solves = 0;
+    for _ in 0..TR_MAX_TRIALS {
+        if !(delta.is_finite() && delta > 0.0) {
+            break;
+        }
+        let xl_tr: Vec<Number> = xl
+            .iter()
+            .zip(x)
+            .map(|(&l, &xi)| l.max(xi - delta))
+            .collect();
+        let xu_tr: Vec<Number> = xu
+            .iter()
+            .zip(x)
+            .map(|(&u, &xi)| u.min(xi + delta))
+            .collect();
+        let data = SqpQpData::build(
+            x,
+            grad_f,
+            c_vals,
+            bl_c,
+            bu_c,
+            &xl_tr,
+            &xu_tr,
+            nlp.eval_jac_c(x),
+            h.clone(),
+            HessianInertia::Indefinite,
+        );
+        solves += 1;
+        let sol = match solve_step_qp(solver, &data, None, qp_opts, seed) {
+            Ok(sol) if sol.status == QpStatus::Optimal => sol,
+            _ => return (solves, None),
+        };
+        let ratio = merit_ratio(
+            nlp,
+            x,
+            &sol.x,
+            &sol.lambda_g,
+            f_x,
+            grad_f,
+            c_vals,
+            h,
+            (bl_c, bu_c, xl, xu),
+        );
+        if ratio.is_some_and(|r| r >= NEG_CURV_TRUST_RATIO) {
+            return (solves, Some((sol, data, delta)));
+        }
+        delta = TR_SHRINK * delta.min(inf_norm(&sol.x));
+    }
+    (solves, None)
 }
 
 /// Does the step QP's answer `p` curve down under `H`: `pᵀHp < 0`, beyond
