@@ -89,9 +89,10 @@ end
 
 Run the interior-point method, as [`IpoptSolve`] does, and return the status.
 Results land in `s.problem` (`x`, `g`, `obj_val`, `mult_g`, `mult_x_L`,
-`mult_x_U`, `status`); `s.problem.x` is also the starting point. On a converged
-status the session keeps the KKT factor for the sensitivity calls; any other
-status, or a callback error, leaves no factor.
+`mult_x_U`, `status`); `s.problem.x` is also the starting point. The session
+keeps the KKT factor of the converged attempt the solver reported; a solve that
+reports no converged attempt, or throws a callback error, leaves none. Check
+[`IpoptSolverGetKktDim`] when in doubt.
 
 The intermediate callback set before [`IpoptCreateSolver`] still runs, but the
 iterate inspectors (`GetIpoptCurrentIterate`, `GetIpoptCurrentViolations`)
@@ -172,10 +173,11 @@ end
     IpoptSolverParametricStep(s::IpoptSolver, rows, deltas) -> Vector{Float64}
 
 First-order primal step `dx ≈ x*(p + Δp) - x*(p)`. Each constraint `rows[k]`
-(one-based, an equality row `g_L == g_U`) has its right-hand side moved by
-`deltas[k]`; everything else is held fixed. The prediction is exact to first
-order while the active set does not change. Values are in the model's own
-units, with any `nlp_scaling_method` scaling undone.
+(one-based) has its right-hand side moved by `deltas[k]`; everything else is
+held fixed. Pass equality rows (`g_L == g_U`): neither this wrapper nor native
+code checks. A row listed twice gets the sum of its deltas. The prediction is
+exact to first order while the active set does not change. Values are in the
+model's own units, with any `nlp_scaling_method` scaling undone.
 """
 function IpoptSolverParametricStep(
     s::IpoptSolver,
