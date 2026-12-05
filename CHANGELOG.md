@@ -101,6 +101,16 @@ changes.
     23 s.
 
 ### Fixed
+- **Free-form string options keep their case.** `OptionsList::set_string_value`
+  lowercased every string value, including options registered with the `"*"`
+  wildcard: `custom_linear_solver_lib`, `custom_linear_solver_options`,
+  `hsllib`, `pardisolib`, `output_file`, `option_file_name` and
+  `block_structure_file`. A path with capitals then named a different file on
+  a case-sensitive filesystem — `linear_solver=custom` with a library under
+  Julia's `/tmp/jl_LrViDm/` returned `INVALID_OPTION` on Linux — and the
+  custom solver's options string reached `create()` lowercased. As in Ipopt,
+  a value accepted only by the wildcard is now stored verbatim; enumerated
+  values still match case-insensitively and are stored lowercased.
 - **`phase_envelope.cubic_real_root` no longer returns a NaN derivative
   under `jit(vmap(jacfwd(.)))`.** It picked the Peng-Robinson root with
   `jnp.min`/`jnp.max`, whose JVP divides by the count of entries equal to the
