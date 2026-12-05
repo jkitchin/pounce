@@ -1,0 +1,338 @@
+id = "routing"
+title = "Classifying and routing"
+summary = """The CLI decides which engine solves a `.nl` model. It proves the most specialized class it can (LP, convex QP, convex QCQP), falls back to a more general class whenever the proof is inconclusive, and combines the class with `solver_selection`. Set `POUNCE_DBG_CLASSIFY=1` to print the class and the reason for it."""
+
+[[node]]
+id = "model"
+label = "Parsed model"
+kind = "input"
+desc = """The model as the `.nl` or QPS reader left it, with each row's linear part separate from its nonlinear expression tree. Only the CLI classifies; a built-in test problem is always treated as a general NLP, and the in-process frontends default to the NLP solver."""
+code = ["crates/pounce-nl/src/nl_reader.rs::NlProblem"]
+docs = ["lp-qp-routing.md"]
+sheet = "input"
+
+[[node]]
+id = "cc_check"
+label = "Complementarity pairs?"
+kind = "decision"
+desc = """A model that declares complementarity pairs is classed as a general NLP whatever its algebra, because the convex engines would ignore the pairing and solve a different problem. Forcing a convex engine on such a model is an error."""
+code = ["crates/pounce-nl/src/nl_reader.rs::NlComplementarity", "crates/pounce-cli/src/main.rs::real_main"]
+docs = ["complementarity.md"]
+
+[[node]]
+id = "lp_check"
+label = "Any nonlinear part?"
+kind = "decision"
+desc = """If neither the objective nor any row has a nonlinear expression, the model is an LP. Nonlinear parts that expand to nothing of degree two or more (they cancel) also give an LP."""
+code = ["crates/pounce-cli/src/dispatch.rs::classify_problem_explained", "crates/pounce-cli/src/dispatch.rs::ClassReason"]
+docs = ["lp-qp-routing.md#how-routing-works"]
+
+[[node]]
+id = "quad_check"
+label = "All parts quadratic?"
+kind = "decision"
+desc = """Each nonlinear expression is expanded to see whether it is a polynomial of degree at most two. A transcendental function, a higher degree, or a term lost to inexact floating-point folding makes the model a general NLP."""
+code = ["crates/pounce-nl/src/nl_reader.rs::NlBody::analyze_quadratic", "crates/pounce-nl/src/nl_quadratic.rs::analyze_quadratic"]
+
+[[node]]
+id = "obj_psd"
+label = "Objective Hessian PSD?"
+kind = "decision"
+desc = """The objective's Hessian, sign-flipped for a maximize model, is tested for positive semidefiniteness within a tolerance; an inconclusive test counts as not PSD. An indefinite objective with linear rows is a nonconvex QP; with any quadratic row it is a general NLP."""
+code = ["crates/pounce-cli/src/dispatch.rs::hessian_is_psd"]
+
+[[node]]
+id = "rows_convex"
+label = "Quadratic rows convex?"
+kind = "decision"
+desc = """Each quadratic row must be a one-sided `<=` constraint with a PSD Hessian for the feasible set to be convex. A quadratic equality, a `>=` or two-sided row, or an indefinite row makes the model a general NLP."""
+code = ["crates/pounce-cli/src/dispatch.rs::classify_problem_explained", "crates/pounce-cli/src/dispatch.rs::hessian_is_psd"]
+docs = ["lp-qp-routing.md#how-routing-works"]
+
+[[node]]
+id = "socp_budget"
+label = "Conic form affordable?"
+kind = "decision"
+desc = """A convex QCQP is solved by rewriting each quadratic row as a second-order cone. Two size guards apply: the cost of that rewrite and the size of the conic solve. A model over either guard is sent to the NLP solver instead."""
+code = ["crates/pounce-cli/src/dispatch.rs::SOCP_REFORM_FLOP_BUDGET", "crates/pounce-cli/src/dispatch.rs::SOCP_SOLVE_SIZE_CAP", "crates/pounce-cli/src/dispatch.rs::socp_reform_flops"]
+
+[[node]]
+id = "cls_lp_qp"
+label = "LP or convex QP"
+kind = "data"
+desc = """Linear constraints and a linear or convex quadratic objective. The console prints `Problem class: LP.` or `Problem class: convex QP.`"""
+code = ["crates/pounce-cli/src/dispatch.rs::ProblemClass"]
+
+[[node]]
+id = "cls_qcqp"
+label = "Convex QCQP"
+kind = "data"
+desc = """A convex quadratic objective with convex quadratic `<=` constraints, inside both size guards."""
+code = ["crates/pounce-cli/src/dispatch.rs::ProblemClass"]
+
+[[node]]
+id = "cls_ncqp"
+label = "Nonconvex QP"
+kind = "data"
+desc = """An indefinite quadratic objective over linear constraints. Under `auto` it goes to the NLP solver for a local minimum; `solver_selection=qp-active-set` solves it with the active-set QP instead, also locally."""
+code = ["crates/pounce-cli/src/dispatch.rs::ProblemClass"]
+docs = ["choosing-a-solver.md#indefinite-qp-or-a-qp-inner-solver--active-set-qp"]
+
+[[node]]
+id = "cls_nlp"
+label = "General NLP"
+kind = "data"
+desc = """Everything the classifier could not prove to be in a more specialized class. This is the safe side: the NLP solver accepts any of these models and returns a local optimum."""
+code = ["crates/pounce-cli/src/dispatch.rs::ProblemClass"]
+
+[[node]]
+id = "resolve"
+label = "Apply solver_selection"
+kind = "decision"
+desc = """Combines the class with `solver_selection` (default `auto` in the CLI). `auto` sends LP and convex QP to the convex interior point, a convex QCQP to the conic solver, and the rest to the NLP solver. `nlp` always picks the NLP solver; `lp-ipm`, `qp-ipm`, `socp` and `qp-active-set` force an engine and are checked against the class. The console prints the choice as `Selected solver: ...`."""
+code = ["crates/pounce-cli/src/dispatch.rs::resolve_solver", "crates/pounce-cli/src/dispatch.rs::SolverSelection", "crates/pounce-cli/src/dispatch.rs::SolverChoice"]
+docs = ["lp-qp-routing.md#choosing-the-solver-explicitly", "choosing-a-solver.md#how-to-override-the-automatic-routing"]
+options = ["solver_selection"]
+
+[[node]]
+id = "mismatch"
+label = "Forced engine refused"
+kind = "exit"
+desc = """A forced `solver_selection` that does not fit the class (for example `lp-ipm` on a QP, or any convex engine on a model with complementarity pairs) stops the run with an error message and exit code 2, before any solve. So does a negative `obj_scaling_factor` (a request to maximize) with a forced convex engine."""
+code = ["crates/pounce-cli/src/dispatch.rs::resolve_solver"]
+docs = ["lp-qp-routing.md#requests-the-convex-path-does-not-implement"]
+
+[[node]]
+id = "decline"
+label = "Request needs NLP arm?"
+kind = "decision"
+desc = """Under `auto`, some requests only the NLP solver honours send a convex model there instead: a negative `obj_scaling_factor`, user or curvature-based NLP scaling with something to scale by, a reduced-Hessian or (most) sensitivity requests, and a warm start the `.nl` actually supplies. Under a forced convex engine they are warned about instead (a negative `obj_scaling_factor` is refused)."""
+code = ["crates/pounce-cli/src/main.rs::real_main", "crates/pounce-cli/src/main.rs::curvature_scaling_requested"]
+docs = ["lp-qp-routing.md#requests-the-convex-path-does-not-implement"]
+options = ["obj_scaling_factor", "nlp_scaling_method", "warm_start_init_point", "compute_red_hessian"]
+
+[[node]]
+id = "convex"
+label = "Convex engines"
+kind = "engine"
+desc = """LP and convex QP run on the convex interior point (engine `cvx-qp`), a convex QCQP on the conic interior point (`cvx-qcqp`), and `solver_selection=qp-active-set` on the active-set QP (`qp-active-set`). This arm has its own presolve and writes its own report and `.sol`."""
+code = ["crates/pounce-cli/src/main.rs::run_convex_qp", "crates/pounce-cli/src/main.rs::run_convex_socp"]
+docs = ["convex-solver.md", "lp-qp-routing.md"]
+options = ["qp_presolve"]
+sheet = "convex"
+trace = ["solution.engine in ['cvx-qp','cvx-qcqp','qp-active-set']"]
+
+[[node]]
+id = "fallback"
+label = "Convex to NLP fallback"
+kind = "retry"
+desc = """Under `auto` only, an LP or convex QP whose convex solve ends at reduced accuracy (outside tolerance), at the iteration limit or in numerical failure is solved again on the NLP arm, and the more accurate of the two answers is reported; the `convex_fallback` report block keeps both. A conic solve without a verified optimum is handed to the NLP arm the same way. It does not fire when you set `max_iter`, when the debugger is attached, or once `max_wall_time` is spent."""
+code = ["crates/pounce-cli/src/main.rs::lp_declines_to_nlp", "crates/pounce-cli/src/main.rs::convex_qp_next_step", "crates/pounce-cli/src/main.rs::convex_candidate_wins"]
+docs = ["lp-qp-routing.md#when-the-convex-path-cannot-certify-an-lp", "schema/solve-report-v1.md"]
+options = ["max_iter", "max_wall_time"]
+trace = ["convex_fallback"]
+
+[[node]]
+id = "nlp_route"
+label = "General NLP route"
+kind = "decision"
+desc = """Models on this route pass through optional NLP presolve, then go to one of three drivers: the complementarity driver if pairs are declared, the active-set SQP under `algorithm=active-set-sqp`, otherwise the interior-point NLP solver."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::is_sqp_algorithm_selected"]
+docs = ["choosing-a-solver.md"]
+options = ["algorithm", "presolve"]
+sheet = "input"
+
+[[node]]
+id = "nlp"
+label = "Interior-point NLP"
+kind = "engine"
+desc = """The filter line-search interior-point solver ported from Ipopt; finds a local optimum."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::optimize_tnlp"]
+docs = ["algorithm.md"]
+sheet = "nlp"
+trace = ["solution.engine == 'nlp'"]
+
+[[node]]
+id = "sqp"
+label = "Active-set SQP"
+kind = "engine"
+desc = """The sequential quadratic programming driver. On models with n + m of at least 5000 it starts from the interior point and hands over unless `ipm_sqp_handover` is set."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::sqp_auto_handover"]
+docs = ["active-set-sqp.md"]
+options = ["algorithm", "ipm_sqp_handover"]
+sheet = "sqp"
+trace = ["solution.engine == 'sqp-active-set'"]
+
+[[node]]
+id = "mpcc"
+label = "Complementarity driver"
+kind = "engine"
+desc = """Solves a model with declared complementarity pairs through several NLP formulations and certifies the answer's stationarity; presolve is skipped for these models."""
+code = ["crates/pounce-restoration/src/mpcc_driver.rs::solve_mpcc"]
+docs = ["complementarity.md#what-pounce-does-with-them"]
+options = ["complementarity_strategy"]
+sheet = "mpcc"
+trace = ["complementarity"]
+
+[[edge]]
+from = "model"
+to = "cc_check"
+
+[[edge]]
+from = "cc_check"
+to = "lp_check"
+label = "no"
+
+[[edge]]
+from = "cc_check"
+to = "cls_nlp"
+label = "yes"
+
+[[edge]]
+from = "lp_check"
+to = "cls_lp_qp"
+label = "none: LP"
+
+[[edge]]
+from = "lp_check"
+to = "quad_check"
+label = "some"
+
+[[edge]]
+from = "quad_check"
+to = "cls_nlp"
+label = "no"
+
+[[edge]]
+from = "quad_check"
+to = "obj_psd"
+label = "yes"
+
+[[edge]]
+from = "obj_psd"
+to = "cls_ncqp"
+label = "no, linear rows"
+
+[[edge]]
+from = "obj_psd"
+to = "cls_nlp"
+label = "no, quadratic rows"
+
+[[edge]]
+from = "obj_psd"
+to = "cls_lp_qp"
+label = "yes, linear rows"
+
+[[edge]]
+from = "obj_psd"
+to = "rows_convex"
+label = "yes, quadratic rows"
+
+[[edge]]
+from = "rows_convex"
+to = "cls_nlp"
+label = "no"
+
+[[edge]]
+from = "rows_convex"
+to = "socp_budget"
+label = "yes"
+
+[[edge]]
+from = "socp_budget"
+to = "cls_qcqp"
+label = "yes"
+
+[[edge]]
+from = "socp_budget"
+to = "cls_nlp"
+label = "no"
+
+[[edge]]
+from = "cls_lp_qp"
+to = "resolve"
+
+[[edge]]
+from = "cls_qcqp"
+to = "resolve"
+
+[[edge]]
+from = "cls_ncqp"
+to = "resolve"
+
+[[edge]]
+from = "cls_nlp"
+to = "resolve"
+
+[[edge]]
+from = "resolve"
+to = "mismatch"
+label = "does not fit"
+when = "A forced solver_selection does not match the class."
+option = "solver_selection"
+values = ["lp-ipm", "qp-ipm", "socp", "qp-active-set"]
+kind = "fail"
+
+[[edge]]
+from = "resolve"
+to = "decline"
+label = "convex class"
+when = "The class is LP, convex QP or convex QCQP."
+option = "solver_selection"
+values = ["auto"]
+
+[[edge]]
+from = "resolve"
+to = "convex"
+label = "forced"
+when = "A forced convex engine that fits the class."
+option = "solver_selection"
+values = ["lp-ipm", "qp-ipm", "socp", "qp-active-set"]
+
+[[edge]]
+from = "resolve"
+to = "nlp_route"
+label = "NLP"
+when = "The class is nonconvex QP or general NLP, or solver_selection=nlp."
+option = "solver_selection"
+values = ["auto", "nlp"]
+
+[[edge]]
+from = "decline"
+to = "convex"
+label = "no"
+
+[[edge]]
+from = "decline"
+to = "nlp_route"
+label = "yes"
+
+[[edge]]
+from = "convex"
+to = "fallback"
+label = "not certified"
+option = "solver_selection"
+values = ["auto"]
+kind = "retry"
+
+[[edge]]
+from = "fallback"
+to = "nlp_route"
+kind = "retry"
+
+[[edge]]
+from = "nlp_route"
+to = "mpcc"
+label = "pairs declared"
+
+[[edge]]
+from = "nlp_route"
+to = "sqp"
+option = "algorithm"
+values = ["active-set-sqp"]
+
+[[edge]]
+from = "nlp_route"
+to = "nlp"
+option = "algorithm"
+values = ["interior-point"]

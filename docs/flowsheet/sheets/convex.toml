@@ -1,0 +1,352 @@
+id = "convex"
+title = "Convex LP / QP / QCQP solve"
+summary = """Once routing has classified the model as an LP, a convex QP or a convex QCQP, the CLI pulls the matrices out of the expression trees and hands them to a dedicated convex engine: an interior point on the homogeneous self-dual embedding, an active-set QP, or the conic interior point. A convex answer is a global optimum, and an infeasible or unbounded verdict comes with a checkable certificate. Under solver_selection=auto, a convex solve that does not certify is re-solved on the NLP arm."""
+
+[[node]]
+id = "routed"
+label = "Routed to a convex arm"
+kind = "input"
+desc = """Routing has classified the model and picked a convex engine. Under the CLI default solver_selection=auto, an LP or convex QP goes to the convex interior point and a convex QCQP to the conic one. You can force an engine with lp-ipm, qp-ipm, qp-active-set or socp; a forced value that does not match the detected class is an error."""
+code = ["crates/pounce-cli/src/main.rs::run_convex_qp", "crates/pounce-cli/src/main.rs::run_convex_socp"]
+docs = ["lp-qp-routing.md#choosing-the-solver-explicitly"]
+options = ["solver_selection"]
+sheet = "routing"
+rank = 0
+
+[[node]]
+id = "extract_qp"
+label = "Extract LP/QP matrices"
+kind = "step"
+desc = """Reads the objective's linear and quadratic coefficients, the linear constraint rows and the variable box out of the parsed model, and folds every objective constant back in so the reported objective matches the NLP arm. The bounds are solved as declared unless you set bound_relax_factor yourself; then they are widened exactly as the NLP arm widens them."""
+code = ["crates/pounce-cli/src/qp_extract.rs::extract_qp_with_map", "crates/pounce-cli/src/qp_extract.rs::BoundRelax", "crates/pounce-cli/src/main.rs::convex_bound_relax"]
+docs = ["lp-qp-routing.md#how-routing-works"]
+options = ["bound_relax_factor"]
+issues = [744, 745]
+rank = 1
+
+[[node]]
+id = "extract_socp"
+label = "Reformulate QCQP as SOCP"
+kind = "step"
+desc = """Rewrites each convex quadratic constraint as one second-order-cone block, using a factor of its PSD Hessian, and keeps the linear rows as ordinary rows. Multipliers are mapped back onto your constraints after the solve."""
+code = ["crates/pounce-cli/src/qp_extract.rs::extract_socp_with_map", "crates/pounce-cli/src/qp_extract.rs::recover_socp_duals"]
+docs = ["convex-solver.md#second-order-cone-programs"]
+rank = 1
+
+[[node]]
+id = "presolve"
+label = "Convex presolve"
+kind = "step"
+desc = """Shrinks the problem before the solve: it removes empty, duplicate and redundant rows, fixes and substitutes columns, and folds away two-variable equality rows, then recovers the primal and dual of everything it removed so the answer is for your original model. It can prove infeasibility or unboundedness without solving. Turn it off with qp_presolve=no."""
+code = ["crates/pounce-convex/src/presolve.rs::presolve_until_with", "crates/pounce-convex/src/presolve.rs::presolve"]
+docs = ["lp-qp-routing.md#presolve"]
+options = ["qp_presolve"]
+rank = 2
+
+[[node]]
+id = "pick_engine"
+label = "IPM or active set?"
+kind = "decision"
+desc = """solver_selection=qp-active-set sends the LP or QP to the active-set engine; every other convex value, including auto, uses the interior point. The active-set engine is opt-in only: auto never picks it. It is also the only convex engine that accepts a nonconvex QP, and only when you name it."""
+code = ["crates/pounce-cli/src/main.rs::run_convex_qp"]
+docs = ["lp-qp-routing.md#choosing-the-solver-explicitly"]
+options = ["solver_selection"]
+issues = [786]
+rank = 3
+
+[[node]]
+id = "cost_scale"
+label = "Cost normalization (σ)"
+kind = "step"
+desc = """When the objective coefficients are so large that a tol-sized absolute residual is below floating-point precision, the embedding solves the problem with the objective divided by a power-of-two factor σ. An optimum found that way is accepted only if it is genuine for the original problem; otherwise the solve is repeated without σ or the answer is demoted. On ordinary data σ = 1 and this step does nothing."""
+code = ["crates/pounce-convex/src/ipm.rs::hsde_cost_scale", "crates/pounce-convex/src/ipm.rs::normalized_optimum_is_genuine", "crates/pounce-convex/src/sigma_verdict.rs::take_last_sigma_demotion"]
+issues = [286, 414, 880]
+rank = 4
+
+[[node]]
+id = "hsde_ipm"
+label = "Convex IPM (HSDE)"
+kind = "engine"
+desc = """A Mehrotra predictor-corrector interior point on the homogeneous self-dual embedding: it needs no feasible start and produces infeasibility and unboundedness certificates natively. qp_hsde=no switches to the infeasible-start primal-dual method instead. Step length, regularization and Gondzio correctors are tunable with the qp_* options."""
+code = ["crates/pounce-convex/src/ipm.rs::solve_qp_ipm", "crates/pounce-convex/src/hsde.rs::solve_conic_hsde", "crates/pounce-convex/src/ipm.rs::QpOptions"]
+docs = ["lp-qp-routing.md#tuning-the-convex-ipm", "convex-solver.md#quadratic-programs"]
+options = ["qp_hsde", "qp_tau", "qp_tau_max", "qp_reg", "qp_gondzio_corr", "qp_kkt_row_elim"]
+trace = ["solution.engine == 'cvx-qp'"]
+rank = 5
+
+[[node]]
+id = "ruiz_retry"
+label = "Ruiz-equilibrated retry"
+kind = "retry"
+desc = """Ruiz row and column scaling of the KKT data. The direct method (qp_hsde=no) always applies it unless qp_equilibrate=no. The default HSDE method does not, but when its solve breaks down numerically, or fails to reach a clean optimum on a QP, it retries once with the data equilibrated and keeps the retry only if it does better."""
+code = ["crates/pounce-convex/src/equilibrate.rs::equilibrate", "crates/pounce-convex/src/equilibrate.rs::Scaling"]
+docs = ["lp-qp-routing.md#tuning-the-convex-ipm"]
+options = ["qp_equilibrate", "qp_hsde"]
+issues = [293]
+rank = 6
+
+[[node]]
+id = "crossover"
+label = "LP crossover to a vertex"
+kind = "step"
+desc = """For a pure LP, optionally pivots the interior-point answer to an exact optimal vertex. It never makes the answer worse, but it can be slow on large degenerate LPs, so it is off by default."""
+code = ["crates/pounce-convex/src/crossover.rs::maybe_crossover", "crates/pounce-convex/src/simplex.rs::crossover_simplex"]
+docs = ["convex-solver.md#degenerate-lps-need-crossover"]
+options = ["qp_crossover"]
+issues = [133]
+rank = 7
+
+[[node]]
+id = "accuracy_check"
+label = "Optimum within tol?"
+kind = "decision"
+desc = """The returned point's own KKT residuals are measured above their rounding floor. An optimum whose residual is still above tol is reported as a reduced-accuracy answer (Solved_To_Acceptable_Level) rather than as a full success."""
+code = ["crates/pounce-convex/src/ipm.rs::demote_optimum_above_tol"]
+issues = [984]
+rank = 8
+
+[[node]]
+id = "simplex_seed"
+label = "Simplex seed"
+kind = "step"
+desc = """A simplex phase 1 finds a feasible vertex, and its basis gives the active-set engine a starting working set, so the engine starts in phase 2. For an LP the simplex also runs phase 2 and its vertex is returned directly once it passes verification. If phase 1 stops infeasible, its multipliers are checked as a Farkas certificate."""
+code = ["crates/pounce-convex/src/simplex.rs::simplex_seed", "crates/pounce-convex/src/simplex.rs::SeedOutcome"]
+issues = [1031, 1061]
+trace = ["solution.engine == 'qp-active-set'"]
+rank = 4
+
+[[node]]
+id = "active_set"
+label = "Active-set QP"
+kind = "engine"
+desc = """The pounce-qp parametric active-set solver, run inside the same presolve and postsolve as the interior point. It ends at an exact vertex or face rather than an interior point, and it is the only convex engine that takes an indefinite Hessian (the answer is then a local one). Its inner options are the sqp_qp_* family."""
+code = ["crates/pounce-convex/src/active_set.rs::solve_qp_active_set_inertia", "crates/pounce-convex/src/active_set.rs::ActiveSetQp", "crates/pounce-qp/src/solver.rs::ParametricActiveSetSolver"]
+docs = ["lp-qp-routing.md#choosing-the-solver-explicitly"]
+options = ["sqp_qp_max_iter", "sqp_qp_anti_cycling"]
+trace = ["solution.engine == 'qp-active-set'"]
+rank = 5
+
+[[node]]
+id = "conic_ipm"
+label = "Conic IPM (SOCP)"
+kind = "engine"
+desc = """The interior point over second-order cones, solving the reformulated convex QCQP. Presolve (qp_presolve) reduces only its ordinary linear rows; every cone row is protected. Under auto, a solve that ends in a numerical failure hands the model to the NLP arm; an infeasible or unbounded verdict, or an iteration limit, stands."""
+code = ["crates/pounce-convex/src/ipm.rs::solve_socp_ipm", "crates/pounce-cli/src/main.rs::run_convex_socp"]
+docs = ["convex-solver.md#second-order-cone-programs", "lp-qp-routing.md#presolve-on-a-convex-qcqp"]
+options = ["qp_presolve"]
+trace = ["solution.engine == 'cvx-qcqp'"]
+rank = 5
+
+[[node]]
+id = "certificate"
+label = "Infeasibility certificate"
+kind = "step"
+desc = """On an infeasible or unbounded LP/QP verdict, the report carries a Farkas ray or a recession direction in your own constraints and variables, checked against the model independently of the solver. A presolve verdict has no ray, so under qp_certificate=yes the unreduced model is re-solved to find one; check skips that re-solve and no reports none. The verdict itself never changes."""
+code = ["crates/pounce-convex/src/certificate.rs::certificate_or_resolve", "crates/pounce-cli/src/qp_extract.rs::certificate_report", "crates/pounce-convex/src/certificate.rs::Certificate"]
+docs = ["lp-qp-routing.md#infeasible-and-unbounded-problems", "schema/solve-report-v1.md"]
+options = ["qp_certificate", "qp_infeas_tol"]
+issues = [1181]
+exits = ["InfeasibleProblemDetected", "DivergingIterates"]
+trace = ["solution.certificate"]
+rank = 9
+
+[[node]]
+id = "convex_next"
+label = "Keep or hand to NLP?"
+kind = "decision"
+desc = """Under solver_selection=auto, an LP or convex QP that ends at reduced accuracy, at its iteration limit, or in a numerical failure is re-solved on the NLP arm before anything is printed. That does not happen when you named the engine, set max_iter yourself, attached the debugger, or when max_wall_time is already spent; then the convex answer reports as it is."""
+code = ["crates/pounce-cli/src/main.rs::convex_qp_next_step", "crates/pounce-cli/src/main.rs::lp_declines_to_nlp", "crates/pounce-cli/src/main.rs::convex_budget_spent"]
+docs = ["lp-qp-routing.md#when-the-convex-path-cannot-certify-an-lp"]
+options = ["solver_selection", "max_iter", "max_wall_time"]
+issues = [535, 1182]
+rank = 10
+
+[[node]]
+id = "nlp_resolve"
+label = "Re-solve on the NLP arm"
+kind = "retry"
+desc = """The model, which is also a valid NLP, is solved by the general interior point. The CLI prints a note saying why."""
+code = ["crates/pounce-cli/src/main.rs::lp_declines_to_nlp"]
+docs = ["lp-qp-routing.md#when-the-convex-path-cannot-certify-an-lp"]
+issues = [535]
+sheet = "nlp"
+trace = ["convex_fallback"]
+rank = 11
+
+[[node]]
+id = "arbitration"
+label = "Pick the better answer"
+kind = "step"
+desc = """For an LP or convex QP, both answers are measured with the same relative KKT residuals on the model as declared, and the more accurate one is reported. A tie keeps the NLP answer, and a convex failure never replaces an NLP success. The report's convex_fallback block records both answers."""
+code = ["crates/pounce-cli/src/main.rs::convex_candidate_wins", "crates/pounce-convex/src/qp.rs::RelativeKktResiduals"]
+docs = ["schema/solve-report-v1.md"]
+issues = [1183]
+trace = ["convex_fallback"]
+rank = 12
+
+[[node]]
+id = "convex_answer"
+label = "Convex answer"
+kind = "exit"
+desc = """The convex status is mapped onto Ipopt's statuses: optimal is Solve_Succeeded, reduced accuracy is Solved_To_Acceptable_Level, and unbounded is Diverging_Iterates. A numerical failure is Error_In_Step_Computation, or Insufficient_Memory when the factorization was refused for its predicted size. The solution's engine field names the arm that answered."""
+code = ["crates/pounce-convex/src/report.rs::qp_status_to_ars", "crates/pounce-cli/src/main.rs::convex_ars"]
+docs = ["lp-qp-routing.md#what-you-get-back"]
+exits = ["SolveSucceeded", "SolvedToAcceptableLevel", "InfeasibleProblemDetected", "DivergingIterates", "MaximumIterationsExceeded", "MaximumWallTimeExceeded", "ErrorInStepComputation", "InsufficientMemory"]
+issues = [986, 1249]
+rank = 13
+
+[[edge]]
+from = "routed"
+to = "extract_qp"
+label = "LP / convex QP"
+when = "the model is an LP or a convex QP (or, only under qp-active-set, a nonconvex QP)"
+option = "solver_selection"
+values = ["auto", "lp-ipm", "qp-ipm", "qp-active-set"]
+
+[[edge]]
+from = "routed"
+to = "extract_socp"
+label = "convex QCQP"
+when = "the model is a convex QCQP, or socp was forced on any convex LP, QP or QCQP"
+option = "solver_selection"
+values = ["auto", "socp"]
+
+[[edge]]
+from = "extract_qp"
+to = "presolve"
+label = "QP data"
+
+[[edge]]
+from = "presolve"
+to = "pick_engine"
+label = "reduced QP"
+
+[[edge]]
+from = "presolve"
+to = "certificate"
+label = "proved"
+when = "presolve proves the model infeasible or unbounded"
+kind = "optional"
+
+[[edge]]
+from = "pick_engine"
+to = "cost_scale"
+label = "interior point"
+option = "solver_selection"
+values = ["auto", "lp-ipm", "qp-ipm"]
+
+[[edge]]
+from = "pick_engine"
+to = "simplex_seed"
+label = "active set"
+option = "solver_selection"
+values = ["qp-active-set"]
+
+[[edge]]
+from = "cost_scale"
+to = "hsde_ipm"
+
+[[edge]]
+from = "hsde_ipm"
+to = "ruiz_retry"
+label = "breakdown"
+when = "the HSDE solve fails numerically or stops short of a clean optimum"
+kind = "optional"
+
+[[edge]]
+from = "ruiz_retry"
+to = "crossover"
+
+[[edge]]
+from = "hsde_ipm"
+to = "crossover"
+label = "pure LP"
+option = "qp_crossover"
+values = ["yes"]
+kind = "optional"
+
+[[edge]]
+from = "hsde_ipm"
+to = "accuracy_check"
+
+[[edge]]
+from = "crossover"
+to = "accuracy_check"
+
+[[edge]]
+from = "hsde_ipm"
+to = "certificate"
+label = "infeasible / unbounded"
+kind = "fail"
+
+[[edge]]
+from = "simplex_seed"
+to = "active_set"
+label = "feasible vertex"
+
+[[edge]]
+from = "simplex_seed"
+to = "certificate"
+label = "phase 1 infeasible"
+when = "simplex phase 1 stops infeasible and its multipliers check as a Farkas certificate"
+kind = "fail"
+
+[[edge]]
+from = "active_set"
+to = "certificate"
+label = "infeasible / unbounded"
+kind = "fail"
+
+[[edge]]
+from = "active_set"
+to = "convex_next"
+
+[[edge]]
+from = "accuracy_check"
+to = "convex_next"
+
+[[edge]]
+from = "extract_socp"
+to = "conic_ipm"
+label = "cones + rows"
+
+[[edge]]
+from = "conic_ipm"
+to = "convex_answer"
+
+[[edge]]
+from = "conic_ipm"
+to = "nlp_resolve"
+label = "numerical failure"
+when = "the conic solve returns no verified KKT point (numerical failure) and wall time remains"
+option = "solver_selection"
+values = ["auto"]
+kind = "fail"
+
+[[edge]]
+from = "convex_next"
+to = "convex_answer"
+label = "keep"
+
+[[edge]]
+from = "convex_next"
+to = "nlp_resolve"
+label = "not certified"
+when = "reduced accuracy, iteration limit or numerical failure, with budget left"
+option = "solver_selection"
+values = ["auto"]
+kind = "fail"
+
+[[edge]]
+from = "nlp_resolve"
+to = "arbitration"
+when = "the convex attempt was an LP or convex QP"
+
+[[edge]]
+from = "arbitration"
+to = "convex_answer"
+label = "convex wins"
+
+[[edge]]
+from = "certificate"
+to = "convex_answer"

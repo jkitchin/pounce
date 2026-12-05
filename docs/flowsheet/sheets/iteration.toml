@@ -1,0 +1,495 @@
+id = "iteration"
+title = "One interior-point iteration"
+summary = """What happens between two rows of the iteration table: test the current point,
+update the Hessian and the barrier parameter, solve the KKT system for a Newton step,
+and find a step length the filter accepts. If no step is acceptable, the restoration
+phase takes over."""
+
+[[node]]
+id = "current"
+label = "Current iterate"
+kind = "input"
+desc = """The primal-dual point (x, slacks s, constraint multipliers y, bound multipliers
+z) and the barrier parameter μ carried from the previous iteration, or from the
+initializer at iteration 0."""
+code = [
+  "crates/pounce-algorithm/src/ipopt_data.rs::IpoptData",
+  "crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::iterate",
+]
+ipopt = "IpIpoptAlg.cpp"
+
+[[node]]
+id = "evaluate"
+label = "Evaluate f, c, ∇, Hessian"
+kind = "step"
+desc = """Objective, constraints, gradients, the Jacobian and, with an exact Hessian, the
+Hessian of the Lagrangian are evaluated at the iterate on demand and cached, so a
+quantity is not recomputed at the same point. Residuals such as the primal and dual
+infeasibility are computed from these, in the scaled problem."""
+code = [
+  "crates/pounce-algorithm/src/ipopt_cq.rs::IpoptCalculatedQuantities",
+  "crates/pounce-nlp/src/orig_ipopt_nlp.rs::OrigIpoptNlp",
+]
+ipopt = "IpIpoptCalculatedQuantities.cpp"
+
+[[node]]
+id = "output"
+label = "Print iteration row"
+kind = "step"
+desc = """Writes one row of the table: iter, objective, inf_pr, inf_du, lg(mu), ||d||,
+lg(rg) (the Hessian regularization δw), alpha_du, alpha_pr with its step character, and
+ls (line-search trials). The same numbers go to the report's iterations array at
+--json-detail full."""
+code = ["crates/pounce-algorithm/src/output/orig.rs::OrigIterationOutput"]
+docs = ["schema/solve-report-v1.md#step-characters-alpha_primal_char"]
+options = ["print_level"]
+ipopt = "IpOrigIterationOutput.cpp"
+
+[[node]]
+id = "converged"
+label = "Converged?"
+kind = "decision"
+desc = """Stops with Solve_Succeeded when the scaled optimality error is below tol and
+the unscaled dual infeasibility, constraint violation and complementarity are below
+dual_inf_tol, constr_viol_tol and compl_inf_tol. It also stops on max_iter or a time
+limit. Convergence is tested before the iteration cap, so a point that converges on
+the last allowed iteration counts as a success."""
+code = [
+  "crates/pounce-algorithm/src/conv_check/opt_error.rs::OptErrorConvCheck::check_convergence_with_state",
+  "crates/pounce-algorithm/src/conv_check/opt_error.rs::OptErrorConvCheck::passes_component_tols",
+]
+options = ["tol", "dual_inf_tol", "constr_viol_tol", "compl_inf_tol", "max_iter", "max_wall_time", "max_cpu_time"]
+ipopt = "IpOptErrorConvCheck.cpp"
+exits = ["SolveSucceeded", "MaximumIterationsExceeded", "MaximumCpuTimeExceeded", "MaximumWallTimeExceeded"]
+
+[[node]]
+id = "acceptable"
+label = "Acceptable-level test"
+kind = "decision"
+desc = """A looser test: if the point meets the acceptable_* tolerances for acceptable_iter
+consecutive iterations, the solve stops with Solved_To_Acceptable_Level. Setting
+acceptable_iter=0 turns this exit off. A point that passes is also remembered, so a later
+failure can fall back to it."""
+code = [
+  "crates/pounce-algorithm/src/conv_check/opt_error.rs::OptErrorConvCheck::passes_acceptable_tols",
+  "crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::store_acceptable_point",
+]
+docs = ["options.md#solved_to_acceptable_level-and-acceptable_progress_kappa"]
+options = ["acceptable_tol", "acceptable_iter", "acceptable_dual_inf_tol", "acceptable_constr_viol_tol", "acceptable_compl_inf_tol", "acceptable_obj_change_tol"]
+ipopt = "IpOptErrorConvCheck.cpp"
+exits = ["SolvedToAcceptableLevel"]
+
+[[node]]
+id = "hess_exact"
+label = "Exact Hessian"
+kind = "step"
+desc = """Uses the second derivatives your model provides (the default). With
+finite-difference, pounce recovers them instead by sparse finite differences of the
+analytic Jacobian."""
+code = [
+  "crates/pounce-algorithm/src/hess/exact.rs::ExactHessianUpdater",
+  "crates/pounce-algorithm/src/hess/fd_hessian.rs::FdHessianUpdater",
+]
+docs = ["options.md#hessian-approximation-hessian_approximation"]
+options = ["hessian_approximation"]
+
+[[node]]
+id = "hess_qn"
+label = "Quasi-Newton Hessian"
+kind = "step"
+desc = """Builds the Hessian from the change in the Lagrangian gradient between
+iterations: limited-memory keeps a short history of pairs (L-BFGS, as Ipopt), and
+partitioned keeps one small dense block per element function. The Python frontend and
+the CasADi plugin choose limited-memory automatically when no Hessian is supplied."""
+code = [
+  "crates/pounce-algorithm/src/hess/lim_mem_quasi_newton.rs::LimMemQuasiNewtonUpdater",
+  "crates/pounce-algorithm/src/hess/partitioned_quasi_newton.rs::PartitionedQuasiNewtonUpdater",
+]
+docs = ["options.md#limited-memory-hessian-l-bfgs-initialization"]
+options = ["hessian_approximation", "limited_memory_max_history"]
+ipopt = "IpLimMemQuasiNewtonUpdater.cpp"
+
+[[node]]
+id = "mu_monotone"
+label = "Monotone μ update"
+kind = "step"
+desc = """Fiacco-McCormick: μ is kept fixed until the barrier subproblem is solved to
+barrier_tol_factor·μ, then reduced to the smaller of mu_linear_decrease_factor·μ and
+μ^mu_superlinear_decrease_power. Each reduction resets the filter. The lg(mu) column
+shows the current value."""
+code = ["crates/pounce-algorithm/src/mu/monotone.rs::MonotoneMuUpdate"]
+docs = ["troubleshooting.md#monotone-vs-adaptive"]
+options = ["mu_strategy", "mu_init", "mu_linear_decrease_factor", "mu_superlinear_decrease_power", "barrier_tol_factor", "mu_min"]
+ipopt = "IpMonotoneMuUpdate.cpp"
+
+[[node]]
+id = "mu_adaptive"
+label = "Adaptive μ update"
+kind = "step"
+desc = """μ is chosen afresh each iteration by an oracle (mu_oracle, quality-function by
+default) while the iterates make sufficient progress, and the update falls back to a
+monotone decrease when they do not (adaptive_mu_globalization). It is the default under
+hessian_approximation=limited-memory."""
+code = ["crates/pounce-algorithm/src/mu/adaptive.rs::AdaptiveMuUpdate"]
+docs = ["troubleshooting.md#monotone-vs-adaptive"]
+options = ["mu_strategy", "mu_oracle", "adaptive_mu_globalization"]
+ipopt = "IpAdaptiveMuUpdate.cpp"
+
+[[node]]
+id = "tiny_stop"
+label = "Tiny step at μ floor?"
+kind = "decision"
+desc = """If the previous step was numerically insignificant (below tiny_step_tol) and μ
+cannot be reduced any further, the solve stops with Search_Direction_Becomes_Too_Small,
+as Ipopt does. A tiny step otherwise shows as t or T in the alpha_pr column."""
+code = ["crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::detect_tiny_step"]
+options = ["tiny_step_tol", "tiny_step_dual_stall_iters"]
+ipopt = "IpMonotoneMuUpdate.cpp"
+exits = ["SearchDirectionBecomesTooSmall"]
+
+[[node]]
+id = "kkt"
+label = "Assemble KKT system"
+kind = "step"
+desc = """Forms the Newton system for the perturbed KKT conditions and reduces it to the
+symmetric augmented system in (x, s, y): the Hessian plus barrier terms, the constraint
+Jacobians, and the regularization δw, δc. linear_system_scaling can scale it before
+factorization."""
+code = [
+  "crates/pounce-algorithm/src/kkt/pd_full_space_solver.rs::PdFullSpaceSolver::solve",
+  "crates/pounce-algorithm/src/kkt/std_aug_system_solver.rs::StdAugSystemSolver",
+]
+docs = ["scaling.md#linear-system-level-scaling"]
+options = ["linear_system_scaling"]
+ipopt = "IpPDFullSpaceSolver.cpp"
+
+[[node]]
+id = "feral"
+label = "FERAL LDLᵀ"
+kind = "step"
+desc = """The default backend: a pure-Rust sparse symmetric indefinite factorization,
+which also reports the inertia (counts of positive, negative and zero eigenvalues). Its
+ordering and pivoting can be tuned with the feral_* options."""
+code = [
+  "crates/pounce-feral/src/lib.rs::FeralSolverInterface",
+  "crates/pounce-linsol/src/t_sym_solver.rs::TSymLinearSolver",
+]
+docs = ["options.md#feral-backend-tuning", "troubleshooting.md#feral-ordering-when-the-adaptive-dispatcher-guesses-wrong"]
+options = ["linear_solver", "feral_singular_pivot_floor"]
+ipopt = "IpTSymLinearSolver.cpp"
+trace = ["linear_solver.solver_name == 'feral'"]
+
+[[node]]
+id = "ma57"
+label = "HSL MA57"
+kind = "step"
+desc = """HSL's MA57, available in a build with the ma57 feature and selected with
+linear_solver=ma57. pounce refuses linear solver names it does not ship rather than
+quietly using FERAL."""
+code = [
+  "crates/pounce-hsl/src/ma57.rs::Ma57SolverInterface",
+  "crates/pounce-algorithm/src/application.rs::ma57_config_from_options",
+]
+docs = ["options.md#ma57-backend-knobs"]
+options = ["linear_solver", "ma57_pivtol"]
+ipopt = "IpMa57TSolverInterface.cpp"
+trace = ["linear_solver.solver_name == 'ma57'"]
+
+[[node]]
+id = "inertia"
+label = "Inertia correct?"
+kind = "decision"
+desc = """A descent step needs exactly as many negative eigenvalues as constraints. If the
+factorization reports wrong inertia, δw is added to the Hessian block (and δc to the
+constraint block when the matrix is singular) and the system is factorized again,
+growing δw until the inertia is right. The final δw is the lg(rg) column."""
+code = [
+  "crates/pounce-common/src/pd_perturbation.rs::PdPerturbationHandler::perturb_for_wrong_inertia",
+  "crates/pounce-common/src/pd_perturbation.rs::PdPerturbationHandler::perturb_for_singular",
+]
+docs = ["options.md#inertia-free-curvature-test-neg_curv_test_tol"]
+options = ["first_hessian_perturbation", "max_hessian_perturbation", "perturb_always_cd", "neg_curv_test_tol"]
+ipopt = "IpPDPerturbationHandler.cpp"
+
+[[node]]
+id = "direction"
+label = "Search direction"
+kind = "step"
+desc = """Back-solves for the Newton step and recovers the bound-multiplier steps from it.
+The largest step that keeps slacks and multipliers strictly positive
+(fraction-to-the-boundary) caps the primal and dual step lengths."""
+code = [
+  "crates/pounce-algorithm/src/kkt/pd_search_dir_calc.rs::PdSearchDirCalc::compute_search_direction",
+]
+ipopt = "IpPDSearchDirCalc.cpp"
+
+[[node]]
+id = "line_search"
+label = "Filter line search"
+kind = "step"
+desc = """Backtracks from the largest feasible step until the trial point is acceptable to
+the filter: it must reduce either the constraint violation or the barrier objective
+enough, and not be dominated by an earlier pair. An accepted step is marked f
+(objective decrease) or h (feasibility progress) in the alpha_pr column."""
+code = [
+  "crates/pounce-algorithm/src/line_search/backtracking.rs::BacktrackingLineSearch::find_acceptable_trial_point",
+  "crates/pounce-algorithm/src/line_search/filter_acceptor.rs::FilterLsAcceptor",
+  "crates/pounce-algorithm/src/line_search/filter.rs::Filter",
+]
+docs = ["options.md#backtracking-trial-steps-and-alpha_red_factor_min"]
+options = ["line_search_method", "alpha_red_factor", "accept_every_trial_step"]
+ipopt = "IpBacktrackingLineSearch.cpp"
+
+[[node]]
+id = "soc"
+label = "Second-order correction"
+kind = "step"
+desc = """When the first trial step is rejected and it increased the constraint violation,
+up to max_soc corrected steps are tried that account for the curvature of the
+constraints, which counters the Maratos effect. A step accepted this way is marked F or
+H. It is not tried during a watchdog sequence."""
+code = [
+  "crates/pounce-algorithm/src/kkt/pd_search_dir_calc.rs::PdSearchDirCalc::compute_soc_step",
+  "crates/pounce-algorithm/src/line_search/backtracking.rs::BacktrackingLineSearch::run_alpha_loop_inner",
+]
+options = ["max_soc"]
+ipopt = "IpBacktrackingLineSearch.cpp"
+
+[[node]]
+id = "watchdog"
+label = "Watchdog"
+kind = "step"
+desc = """After watchdog_shortened_iter_trigger consecutive shortened steps, a full step is
+taken without the filter's approval and given watchdog_trial_iter_max iterations to pay
+off; if it does not, the search returns to the saved point. Such steps are marked w."""
+code = [
+  "crates/pounce-algorithm/src/line_search/backtracking.rs::BacktrackingLineSearch::start_watchdog",
+  "crates/pounce-algorithm/src/line_search/backtracking.rs::BacktrackingLineSearch::handle_watchdog_failure",
+]
+options = ["watchdog_shortened_iter_trigger", "watchdog_trial_iter_max"]
+ipopt = "IpBacktrackingLineSearch.cpp"
+
+[[node]]
+id = "soft_resto"
+label = "Soft restoration"
+kind = "retry"
+desc = """If backtracking fails, one cheaper step is tried before full restoration: a
+primal-dual step accepted if it reduces the primal-dual error by
+soft_resto_pderror_reduction_factor. It shows as s, or S when the step also satisfies
+the filter and soft restoration ends. After max_soft_resto_iters it gives up."""
+code = ["crates/pounce-algorithm/src/line_search/backtracking.rs::BacktrackingLineSearch::try_soft_resto_step"]
+docs = ["schema/solve-report-v1.md#step-characters-alpha_primal_char"]
+options = ["soft_resto_pderror_reduction_factor", "max_soft_resto_iters"]
+ipopt = "IpBacktrackingLineSearch.cpp"
+
+[[node]]
+id = "alpha_y"
+label = "Multiplier step (α_y)"
+kind = "step"
+desc = """The constraint multipliers y take a step of length set by alpha_for_y: by
+default the same as the primal step. The bound multipliers z take their own
+fraction-to-the-boundary step, shown in the alpha_du column."""
+code = [
+  "crates/pounce-algorithm/src/line_search/backtracking.rs::AlphaForY",
+  "crates/pounce-algorithm/src/line_search/backtracking.rs::BacktrackingLineSearch::step_alpha_y",
+]
+options = ["alpha_for_y"]
+ipopt = "IpBacktrackingLineSearch.cpp"
+
+[[node]]
+id = "accept"
+label = "Accept trial point"
+kind = "step"
+desc = """The trial point becomes the current iterate. Slacks that have become too small
+are protected by moving their bounds slightly, and with recalc_y the constraint
+multipliers are re-estimated by least squares."""
+code = [
+  "crates/pounce-algorithm/src/ipopt_data.rs::IpoptData::accept_trial_point",
+  "crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::adjust_variable_bounds_for_small_slacks",
+  "crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::maybe_recalc_y",
+]
+options = ["recalc_y"]
+ipopt = "IpIpoptAlg.cpp"
+
+[[node]]
+id = "to_resto"
+label = "Restoration phase"
+kind = "engine"
+sheet = "restoration"
+desc = """Entered when neither the line search nor soft restoration finds a step, when
+the step computation itself fails, or at iteration 0 under start_with_resto. The hand-off
+row is marked R."""
+code = ["crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::invoke_restoration"]
+options = ["start_with_resto"]
+ipopt = "IpBacktrackingLineSearch.cpp"
+trace = ["statistics.restoration_calls > 0"]
+
+[[edge]]
+from = "current"
+to = "evaluate"
+
+[[edge]]
+from = "evaluate"
+to = "output"
+
+[[edge]]
+from = "output"
+to = "converged"
+
+[[edge]]
+from = "converged"
+to = "acceptable"
+when = "strict test not met"
+
+[[edge]]
+from = "acceptable"
+to = "hess_exact"
+option = "hessian_approximation"
+values = ["exact", "finite-difference"]
+
+[[edge]]
+from = "acceptable"
+to = "hess_qn"
+option = "hessian_approximation"
+values = ["limited-memory", "partitioned"]
+
+[[edge]]
+from = "hess_exact"
+to = "mu_monotone"
+option = "mu_strategy"
+values = ["monotone"]
+
+[[edge]]
+from = "hess_exact"
+to = "mu_adaptive"
+option = "mu_strategy"
+values = ["adaptive"]
+
+[[edge]]
+from = "hess_qn"
+to = "mu_monotone"
+option = "mu_strategy"
+values = ["monotone"]
+
+[[edge]]
+from = "hess_qn"
+to = "mu_adaptive"
+option = "mu_strategy"
+values = ["adaptive"]
+
+[[edge]]
+from = "mu_monotone"
+to = "tiny_stop"
+
+[[edge]]
+from = "mu_adaptive"
+to = "tiny_stop"
+
+[[edge]]
+from = "tiny_stop"
+to = "kkt"
+
+[[edge]]
+from = "kkt"
+to = "feral"
+option = "linear_solver"
+values = ["feral"]
+
+[[edge]]
+from = "kkt"
+to = "ma57"
+option = "linear_solver"
+values = ["ma57"]
+
+[[edge]]
+from = "feral"
+to = "inertia"
+
+[[edge]]
+from = "ma57"
+to = "inertia"
+
+[[edge]]
+from = "inertia"
+to = "kkt"
+label = "raise δw, δc"
+kind = "retry"
+
+[[edge]]
+from = "inertia"
+to = "direction"
+label = "inertia right"
+
+[[edge]]
+from = "direction"
+to = "to_resto"
+label = "step computation failed"
+kind = "fail"
+
+[[edge]]
+from = "direction"
+to = "line_search"
+
+[[edge]]
+from = "line_search"
+to = "soc"
+label = "first trial rejected"
+kind = "optional"
+
+[[edge]]
+from = "soc"
+to = "line_search"
+label = "correction rejected"
+kind = "retry"
+
+[[edge]]
+from = "line_search"
+to = "watchdog"
+label = "repeated short steps"
+kind = "optional"
+
+[[edge]]
+from = "line_search"
+to = "soft_resto"
+label = "no acceptable α"
+kind = "fail"
+
+[[edge]]
+from = "soft_resto"
+to = "to_resto"
+label = "rejected or exhausted"
+kind = "fail"
+
+[[edge]]
+from = "line_search"
+to = "alpha_y"
+label = "accepted"
+
+[[edge]]
+from = "soc"
+to = "alpha_y"
+label = "accepted"
+
+[[edge]]
+from = "watchdog"
+to = "alpha_y"
+
+[[edge]]
+from = "soft_resto"
+to = "alpha_y"
+label = "accepted (s/S)"
+
+[[edge]]
+from = "alpha_y"
+to = "accept"
+
+[[edge]]
+from = "accept"
+to = "current"
+label = "next iteration"
+kind = "retry"
+
+[[edge]]
+from = "to_resto"
+to = "accept"
+label = "recovered point"
