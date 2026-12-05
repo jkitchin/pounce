@@ -119,7 +119,11 @@ changes.
   empty; neither the fixtures nor MacMPEC carry scaling factors on an MPCC).
   It is not free everywhere: on the small QPEC that the C interface tests
   under user scaling it takes 148 iterations against 83 with the products
-  at 1 (139 unscaled), for a point 70 times closer to the answer.
+  at 1 (139 unscaled), for a point 70 times closer to the answer. This
+  covers rows the user scaled: a product whose row has no factor of its
+  own takes only its variable's factor and keeps it under
+  `nlp_scaling_untagged_constr=gradient-based`, which then rescales the
+  row alone, since a product's gradient vanishes at a biactive pair.
 - **The cold exact product tries `G·H <= 0` after `G·H = 0` fails.** It
   used to only when the equality was refused. On the same column the
   equality fails where the inequality converges. The inequality's verdict
