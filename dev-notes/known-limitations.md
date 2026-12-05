@@ -2059,3 +2059,48 @@ a B-check in progress within one branch LP. The tests to extend are
 B-check today, so a fixture that does (feasible, not certified S, with a
 biactive pair) is the first step. For the cost, time one branch LP at
 `n = 54 728` on a planar model and compare with 105 s.
+
+## Active-set SQP (exact Hessian): convexified steps crawl where a long nonconvex step would have worked (gh#1295)
+
+*Recorded 2026-12-05 with the gh#1295 fix. Measured with
+`scripts/sweep-fixtures.sh <bin> <out> algorithm=active-set-sqp` against
+`742c7af`.*
+
+**What is wrong.** gh#1295 replaces an exact-Hessian step QP's answer with the
+step on `H + δI` (δ = `2·max(0, −λ_min)`, capped by Gershgorin) when the step
+has negative curvature (`pᵀHp < 0`) and the ℓ1 merit at `x + p` falls short of
+10% of the model's predicted decrease (`model_predicts_step`). The same
+convexified QP now also stands in for an uncertified-unbounded step QP and for
+one that spins to its budget without a working-set change. A convexified
+step's length is about `‖g‖/δ`, so where the solution lies far along the
+negative-curvature direction it crawls.
+
+**How big.** `issue981_cstr_dup_row` under `algorithm=active-set-sqp`:
+14 → 92 iterations, same `SolveSucceeded` and objective. Its step QPs propose
+`‖p‖∞ ≈ 60` with merit ratio ≈ −18 (θ 0.1 → 22 at the full step), every bit as
+refuted as the issue's model (ratio −87, θ 0.53 → 68). On `main` the filter
+backtracked along those steps (`α = 0.5, 0.125, 0.25`) and they happened to
+lead to the solution; on the issue's model the same behaviour walked off the
+circle for good. The convexified steps are about 0.3 long. Smaller costs on
+the same sweep: `cute_gilbert_n400` 25 → 28; `cc:design_cent_3` keeps its
+verdict and status but its lowered solves total 414 iterations against 8
+(about 11 s against 7 s). Gains: `csfi2` 14 → 12; `eigena2` and `eigenb2`
+still end uncertified but now at their optima (82.49999985 against 82.5096,
+1.60000003 against 1.60130). The default `solver_selection=auto` sweep does not
+move, and the L-BFGS leg does not move (the change is exact-Hessian only).
+
+**What was tried.** Convexifying every `pᵀHp < 0` step: `manyineq_concave_qp`
+1 → 40 and `mu_fallback_point_floor` 1 → 7, which the merit-ratio gate fixed
+(there the model is exact and the ratio is 1). The reflected-eigenvalue shift
+in place of Gershgorin: no change on `issue981_cstr_dup_row`, since its
+Hessian's Gershgorin bound and `2|λ_min|` nearly coincide. No step-acceptance
+threshold seen so far separates `issue981_cstr_dup_row`'s good long steps from
+the issue's bad ones.
+
+**How to tell whether a fix works.** `issue981_cstr_dup_row` back near 14
+iterations under `algorithm=active-set-sqp`, with
+`crates/pounce-cli/tests/issue1295_sqp_negative_curvature_step.rs` still green
+and the issue's 60-instance family (random `n = 2..4`, the circle and
+`x₀x₁ ≥ −1`, feasible start) still solved by the default SQP. A trust-region
+step on the nonconvex model, rather than either the raw or the convexified
+step, is the textbook candidate.
