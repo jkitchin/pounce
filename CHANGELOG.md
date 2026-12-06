@@ -132,6 +132,13 @@ changes.
     23 s.
 
 ### Fixed
+- **`mode="path"` factors the released matrix once per release.** After
+  the path released a bound, every later solve built a new diagonal, and
+  the factorization cache keys on the diagonal's tag, so every solve
+  re-factored even when the released set had not changed. The backsolver
+  now keeps the diagonals for the last released set and reuses them. On
+  the CSTR of notebook 36, case A, the path takes 0.3 to 0.4 s instead of
+  1.1 s, and the answer is bit-identical.
 - **Five `alpha_for_y` values no longer run as `primal` (gh#1291).**
   `min-dual-infeas`, `safer-min-dual-infeas`, `primal-and-full` and
   `dual-and-full` parsed and then fell through to `primal`, bit for bit.
