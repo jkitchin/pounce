@@ -334,11 +334,10 @@
         "data-id": n.id,
         onclick: (ev) => { ev.stopPropagation(); activate(n); },
         onkeydown: (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); activate(n); } },
-        onmouseenter: (ev) => showTip(n, ev),
-        onmousemove: (ev) => moveTip(ev),
-        onmouseleave: hideTip,
-        onfocus: (ev) => showTip(n, ev, true),
-        onblur: hideTip,
+        onmouseenter: (ev) => showTip(n, ev.currentTarget),
+        onmouseleave: () => hideTipSoon(),
+        onfocus: (ev) => showTip(n, ev.currentTarget),
+        onblur: () => hideTipSoon(),
       });
       g.appendChild(shape(n));
       const lines = wrap(n.label, 22);
@@ -371,30 +370,43 @@
   }
 
   // ------------------------------------------------------------- tooltip
-  function showTip(n, ev, fromFocus) {
+  // The tip is pinned beside the box it describes, not to the pointer, and
+  // stays open while the pointer travels into it, so its links can be clicked.
+  function showTip(n, box) {
     const t = STATE.tip;
-    fill(t, 
+    clearTimeout(STATE.tipTimer);
+    if (STATE.tipFor === n && !t.hidden) return;
+    STATE.tipFor = n;
+    const link = (href, text, ext) => el("a", ext ? { href, target: "_blank", rel: "noopener" } : { href }, text);
+    const code = (n.code || []).slice(0, 3).map((c) => el("li", {}, link(c.url, el("code", {}, c.label), true)));
+    const docs = (n.docs || []).slice(0, 3).map((d) => el("li", {}, link(d.href, d.label)));
+    fill(t,
       el("div", { class: "fs-tip-title" }, n.label, el("span", { class: "fs-tip-kind" }, n.kind)),
       el("div", { class: "fs-tip-desc" }, n.desc),
       n.options && n.options.length ? el("div", { class: "fs-tip-meta" }, "Options: ", n.options.join(", ")) : null,
       n.ipopt ? el("div", { class: "fs-tip-meta" }, "Ipopt: ", n.ipopt) : null,
-      el("div", { class: "fs-tip-hint" }, n.sheet ? "Click to open this sheet · </> opens the source" : "Click for links · </> opens the source"),
+      code.length ? el("div", { class: "fs-tip-links" }, el("span", { class: "fs-tip-head" }, "Source"), el("ul", {}, code)) : null,
+      docs.length ? el("div", { class: "fs-tip-links" }, el("span", { class: "fs-tip-head" }, "Docs"), el("ul", {}, docs)) : null,
+      el("div", { class: "fs-tip-hint" }, n.sheet
+        ? el("a", { href: "#", onclick: (ev) => { ev.preventDefault(); go(n.sheet, null); } }, `Open “${STATE.data.sheets[n.sheet].title}” ▸`)
+        : el("a", { href: "#", onclick: (ev) => { ev.preventDefault(); hideTip(); select(n.id); } }, "Show all details ▸")),
     );
     t.hidden = false;
-    if (fromFocus) {
-      const r = ev.target.getBoundingClientRect();
-      place(r.right + 8, r.top);
-    } else moveTip(ev);
-  }
-  function moveTip(ev) { place(ev.clientX + 14, ev.clientY + 14); }
-  function place(x, y) {
-    const t = STATE.tip;
-    const r = t.getBoundingClientRect();
+    const r = box.getBoundingClientRect(), tr = t.getBoundingClientRect();
     const vw = window.innerWidth, vh = window.innerHeight;
-    t.style.left = Math.min(x, vw - r.width - 8) + "px";
-    t.style.top = (y + r.height > vh - 8 ? Math.max(8, y - r.height - 24) : y) + "px";
+    // Right of the box if it fits, else left of it, else below it.
+    let x = r.right + 8, y = r.top;
+    if (x + tr.width > vw - 8) x = r.left - tr.width - 8;
+    if (x < 8) { x = Math.min(Math.max(8, r.left), vw - tr.width - 8); y = r.bottom + 8; }
+    if (y + tr.height > vh - 8) y = Math.max(8, vh - tr.height - 8);
+    t.style.left = x + "px";
+    t.style.top = y + "px";
   }
-  function hideTip() { STATE.tip.hidden = true; }
+  function hideTipSoon() {
+    clearTimeout(STATE.tipTimer);
+    STATE.tipTimer = setTimeout(hideTip, 350);
+  }
+  function hideTip() { clearTimeout(STATE.tipTimer); STATE.tip.hidden = true; STATE.tipFor = null; }
 
   // ------------------------------------------------------------- details panel
   function select(id) {
@@ -540,7 +552,13 @@
     const zoom = (f) => () => { STATE.zoom = f ? Math.min(2, Math.max(0.4, STATE.zoom * f)) : 1; draw(); };
     STATE.canvas = el("div", { class: "fs-canvas" });
     STATE.panel = el("aside", { class: "fs-panel", "aria-live": "polite" });
-    STATE.tip = el("div", { class: "fs-tip", hidden: true, role: "tooltip" });
+    STATE.tip = el("div", { class: "fs-tip", hidden: true, role: "tooltip",
+      onmouseenter: () => clearTimeout(STATE.tipTimer),
+      onmouseleave: () => hideTipSoon(),
+      onfocusin: () => clearTimeout(STATE.tipTimer),
+      onfocusout: () => hideTipSoon() });
+    document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") hideTip(); });
+    window.addEventListener("scroll", () => { if (!STATE.tip.hidden) hideTip(); }, { passive: true });
 
     fill(app, 
       el("div", { class: "fs-bar" },

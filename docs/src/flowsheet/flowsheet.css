@@ -122,7 +122,7 @@
 
 /* ---- tooltip ---- */
 .fs-tip {
-  position: fixed; z-index: 50; max-width: 24em; pointer-events: none;
+  position: fixed; z-index: 50; max-width: 26em; max-height: 70vh; overflow: auto;
   background: var(--bg); color: var(--fg); border: 1px solid var(--fs-accent, var(--links));
   border-radius: 6px; padding: 0.55em 0.75em; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3); font-size: 0.88em;
 }
@@ -131,7 +131,10 @@
 .fs-tip-kind { font-weight: 400; color: var(--fs-muted, gray); margin-left: 0.6em; font-size: 0.85em; text-transform: uppercase; }
 .fs-tip-desc { line-height: 1.4; }
 .fs-tip-meta { margin-top: 0.35em; color: var(--fs-muted, gray); }
-.fs-tip-hint { margin-top: 0.4em; font-size: 0.85em; color: var(--links); }
+.fs-tip-hint { margin-top: 0.5em; font-size: 0.9em; }
+.fs-tip-links { margin-top: 0.4em; }
+.fs-tip-head { font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fs-muted, gray); }
+.fs-tip-links ul { margin: 0.1em 0 0; padding-left: 1.1em; }
 
 /* ---- legend ---- */
 .fs-legend { display: flex; flex-wrap: wrap; gap: 0.4em 1.1em; margin-top: 0.7em; font-size: 0.88em; color: var(--fs-muted); }

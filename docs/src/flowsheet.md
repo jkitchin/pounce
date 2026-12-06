@@ -4,7 +4,7 @@ An interactive map of the path a model takes through POUNCE: from the `.nl`
 file (or a Python, C, Julia, CasADi or Pyomo model) to the answer and the
 status it reports. Each box is a real step in the code.
 
-- **Hover** a box to see what it does.
+- **Hover** a box to see what it does. The note stays beside the box while you move the pointer into it, so you can click its source, docs or open-sheet links.
 - **Click** a box for its source code, the options that steer it, the docs that
   explain it, and the statuses it can end with. A box marked **open ▸** leads
   into its own sheet; the path at the top takes you back out (so does `Esc`).
