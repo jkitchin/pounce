@@ -146,6 +146,20 @@ changes.
     23 s.
 
 ### Fixed
+- **GAMS registration writes a `gamsconfig.yaml` that parses for any launcher
+  path.** `gamsconfig_snippet()` wrote `scriptName` as a plain YAML scalar, so
+  a path containing `: ` or starting with `- ` made the file unparseable, and
+  one containing ` #` was silently cut at the comment, registering a launcher
+  that does not exist. The snippet is what `pounce-gams-link` writes when there
+  is no existing config, and what it appends when PyYAML is missing. It now
+  writes a single-quoted scalar, and refuses a path with a line break rather
+  than register a different one.
+- **`gams/install.sh` on macOS re-signs the libraries it rewrites.** It ran
+  `install_name_tool` and stopped there, which invalidates the ad-hoc
+  signature, so macOS kills GAMS on `dlopen` ("Code Signature Invalid");
+  `make -C gams install` already re-signed. The script also no longer aborts
+  under `pipefail` when `otool -L` lists no `libpounce_cinterface` entry,
+  while an `otool` failure still stops it.
 - **The session's parametric step is reported in the problem's variable
   order when a variable is fixed (C and Python).** The session computes the
   step over the variables it keeps, and under the default

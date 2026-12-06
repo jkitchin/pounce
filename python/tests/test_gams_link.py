@@ -598,6 +598,46 @@ def test_render_gamsconfig_created():
     assert "NLP" in text
 
 
+#: Launcher paths YAML gives meaning to when written unquoted. On the old
+#: plain-scalar snippet ": " and a leading "- " were parse errors and " #"
+#: silently cut the path at the comment; the others pin that quoting does not
+#: mangle ordinary, quoted, backslashed or non-ASCII paths.
+YAML_HOSTILE_PATHS = (
+    "/Users/me/GAMS: config/pounce-gams-link",
+    "/home/me/run #2/pounce-gams-link",
+    "- gams/pounce-gams-link",
+    "/home/o'neil/pounce-gams-link",
+    r"C:\Users\me\Documents\GAMS\pounce-gams-link.cmd",
+    "/home/jos\u00e9/pounce-gams-link",
+    "/opt/pounce-gams-link",
+)
+
+
+@pytest.mark.parametrize("script_path", YAML_HOSTILE_PATHS)
+def test_gamsconfig_snippet_round_trips_script_path(script_path):
+    yaml = pytest.importorskip("yaml")
+    data = yaml.safe_load(register.gamsconfig_snippet(script_path))
+    entry = data["solverConfig"][0][register.SOLVER_NAME]
+    assert entry["scriptName"] == script_path
+    assert entry["modelTypes"] == list(register.MODEL_TYPES)
+
+
+@pytest.mark.parametrize("script_path", YAML_HOSTILE_PATHS)
+def test_render_gamsconfig_created_round_trips_script_path(script_path):
+    yaml = pytest.importorskip("yaml")
+    text, action = register.render_gamsconfig(None, script_path)
+    assert action == "created"
+    data = yaml.safe_load(text)
+    assert data["solverConfig"][0][register.SOLVER_NAME]["scriptName"] == script_path
+
+
+def test_gamsconfig_snippet_refuses_line_break_in_path():
+    # Single-quoted YAML folds a line break into a space, which would register
+    # a different path than the launcher was written to.
+    with pytest.raises(ValueError, match="line break"):
+        register.gamsconfig_snippet("/tmp/a\nb/pounce-gams-link")
+
+
 def test_gamsconfig_snippet_lists_only_continuous_types():
     snippet = register.gamsconfig_snippet()
     assert "NLP" in snippet and "DNLP" in snippet and "RMINLP" in snippet

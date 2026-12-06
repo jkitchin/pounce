@@ -30,6 +30,21 @@ SOLVER_NAME = "pounce"
 MODEL_TYPES = ("NLP", "DNLP", "RMINLP")
 
 
+def _yaml_single_quoted(value: str) -> str:
+    """Render ``value`` as a YAML single-quoted scalar.
+
+    A plain (unquoted) scalar breaks on paths YAML gives meaning to: ``": "``
+    starts a mapping, ``" #"`` starts a comment (silently truncating the
+    path), and a leading ``"- "`` starts a sequence. In single quotes the only
+    special character is ``'`` itself, written ``''``; backslashes stay
+    literal, so Windows paths need no escaping. A line break would be folded
+    into a space, so it is refused rather than written as a different path.
+    """
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"line break in gamsconfig.yaml value: {value!r}")
+    return "'" + value.replace("'", "''") + "'"
+
+
 def gamsconfig_snippet(script_path: str | Path = "pounce-gams-link") -> str:
     """Return the ``gamsconfig.yaml`` ``solverConfig`` block for POUNCE.
 
@@ -42,7 +57,7 @@ def gamsconfig_snippet(script_path: str | Path = "pounce-gams-link") -> str:
     return f"""\
 solverConfig:
   - {SOLVER_NAME}:
-      scriptName: {script_path}
+      scriptName: {_yaml_single_quoted(str(script_path))}
       modelTypes:
 {model_types}
 """

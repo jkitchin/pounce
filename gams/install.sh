@@ -54,8 +54,11 @@ cp "$SOLVER_LIB" "$GAMS_PATH/"
 # Fix library paths on macOS so libGamsPounce finds libpounce_cinterface
 # in the same directory.
 if [ "$UNAME" = "Darwin" ]; then
+    # Only grep's "no match" is tolerated: under pipefail it would otherwise
+    # abort the install before the empty-string guard below. An otool failure
+    # (e.g. no Xcode command-line tools) still stops the script.
     OLD_PATH=$(otool -L "$GAMS_PATH/libGamsPounce.dylib" \
-        | grep libpounce_cinterface | awk '{print $1}')
+        | { grep libpounce_cinterface || true; } | awk '{print $1}')
     if [ -n "$OLD_PATH" ]; then
         echo "Rewriting libpounce_cinterface path: $OLD_PATH → @loader_path/libpounce_cinterface.dylib"
         install_name_tool -change \
@@ -67,6 +70,12 @@ if [ "$UNAME" = "Darwin" ]; then
     install_name_tool -id \
         "@loader_path/libGamsPounce.dylib" \
         "$GAMS_PATH/libGamsPounce.dylib" 2>/dev/null || true
+
+    # install_name_tool invalidates the linker-signed ad-hoc signature, and
+    # macOS then kills the process on dlopen ("Code Signature Invalid").
+    # Re-sign both libraries ad hoc, as `make -C gams install` does.
+    codesign --force --sign - "$GAMS_PATH/libGamsPounce.dylib"
+    codesign --force --sign - "$GAMS_PATH/libpounce_cinterface.dylib"
 fi
 
 # --- Register solver in gmscmpun.txt ---
