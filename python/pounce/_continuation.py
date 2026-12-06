@@ -420,10 +420,11 @@ class Continuation:
         # entry is read through its row map, never by offset; a fixed
         # variable or a missing bound reads as a zero step.
         try:
-            x_rows = solver.primal_rows(list(range(n)))
             if not self._predict_duals:
-                var = np.asarray(solver.parametric_step(self._pins, deltas), float)
-                return _gather(var, x_rows, n), None, None, None
+                # Already in model order (a removed fixed variable reads 0).
+                dx = np.asarray(solver.parametric_step(self._pins, deltas), float)
+                return dx, None, None, None
+            x_rows = solver.primal_rows(list(range(n)))
             full = np.asarray(
                 solver.parametric_step_full(self._pins, deltas), float
             )
