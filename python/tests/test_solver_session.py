@@ -256,3 +256,63 @@ def test_solver_parametric_step_is_in_model_order_with_a_fixed_variable(order):
     want[a], want[b] = delta / 2, delta
     assert dx.shape == (3,)
     np.testing.assert_allclose(dx, want, atol=1e-10)
+
+
+def _fixed_problem(order, treatment):
+    f, a, b = order
+    lb = [-1e19] * 3
+    ub = [1e19] * 3
+    lb[f] = ub[f] = 1.0
+    p = pounce.Problem(
+        n=3, m=1, problem_obj=FixedVariableNLP(order),
+        lb=lb, ub=ub, cl=[0.5], cu=[0.5],
+    )
+    # relax_bounds leaves the fixed variable a band of order
+    # bound_relax_factor to move in, too narrow for a tighter tol.
+    p.add_option("tol", 1e-8 if treatment == "relax_bounds" else 1e-10)
+    p.add_option("print_level", 0)
+    p.add_option("sb", "yes")
+    p.add_option("fixed_variable_treatment", treatment)
+    x0 = np.zeros(3)
+    x0[f] = 1.0
+    return p, x0
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (1, 0, 2), (2, 0, 1)])
+def test_solver_parametric_step_zeroes_a_fixed_variable_kept_by_relax_bounds(order):
+    """`relax_bounds` keeps the fixed column in the solve, so nothing is
+    shifted, but its slot was the linear solve's near-zero value. The
+    session zeroes every `x_L == x_U` slot, as the C call does."""
+    f, a, b = order
+    p, x0 = _fixed_problem(order, "relax_bounds")
+    solver = pounce.Solver(p)
+    _x, info = solver.solve(x0=x0)
+    assert info["status_msg"] == "Solve_Succeeded"
+    delta = 1e-2
+    dx = np.asarray(solver.parametric_step([0], [delta]))
+    assert dx.shape == (3,)
+    assert dx[f] == 0.0
+    want = np.zeros(3)
+    want[a], want[b] = delta / 2, delta
+    np.testing.assert_allclose(dx, want, atol=1e-8)
+
+
+@pytest.mark.parametrize("treatment", ["make_parameter", "relax_bounds"])
+@pytest.mark.parametrize("order", [(0, 1, 2), (1, 0, 2), (2, 0, 1)])
+def test_solve_with_sens_dx_is_in_model_order_with_a_fixed_variable(order, treatment):
+    """`Problem.solve_with_sens`'s `dx` was the solver's kept variables
+    only: two long under `make_parameter`, `dx[i]` holding the next
+    variable's step. It is now length n in model order, the fixed slot 0
+    under either treatment."""
+    f, a, b = order
+    p, x0 = _fixed_problem(order, treatment)
+    delta = 1e-2
+    x, info = p.solve_with_sens(x0=x0, pin_constraint_indices=[0], deltas=[delta])
+    assert info["status_msg"] == "Solve_Succeeded"
+    assert np.asarray(x)[a] == pytest.approx(0.25, abs=1e-6)
+    dx = np.asarray(info["dx"])
+    assert dx.shape == (3,)
+    assert dx[f] == 0.0
+    want = np.zeros(3)
+    want[a], want[b] = delta / 2, delta
+    np.testing.assert_allclose(dx, want, atol=1e-8)

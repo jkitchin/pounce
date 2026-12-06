@@ -163,11 +163,22 @@ changes.
   no error; Python's `Solver.parametric_step` returned the short vector, so
   `dx[i]` held the next variable's step. Found through Pounce.jl: with `x1`
   fixed the step read `[0.5, 1.0, 0.0]` for `[0, 0.5, 1]`. Both now return
-  the length-n step in model order. A removed fixed variable reads 0; the C
-  call also zeroes an `x_L == x_U` slot that `relax_bounds` (chosen, or the
-  automatic fallback) kept in the solve, where Python reports the solve's
-  near-zero value. New `ConvergedSolve::parametric_step_full_x` /
+  the length-n step in model order, and a variable with `x_L == x_U` reads
+  exactly 0 under either treatment: a removed one by construction, and one
+  that `relax_bounds` (chosen, or the automatic fallback) kept in the solve
+  by being zeroed from the problem's bounds, where it carried the linear
+  solve's near-zero value. New `ConvergedSolve::parametric_step_full_x` /
   `Solver::parametric_step_full_x` in Rust; `parametric_step` stays var-x.
+- **`solve_with_sensitivity` / `Problem.solve_with_sens` report `x` and `dx`
+  in the problem's variable order when a variable is fixed.** The same
+  defect on the one-call path: `SensResult::dx` (Python `info["dx"]`) was
+  cut from the solver's kept variables, so with a fixed variable it was one
+  short and every later entry sat on its neighbour's slot, and Rust's
+  `SensResult::x` was the solver's iterate, shifted the same way and, under
+  `user-scaling`, unscaled by factors read off the wrong columns. Both are
+  now length n in model order: `x` holds a fixed variable at its value, and
+  `dx` reads 0 for it under either `fixed_variable_treatment`. Python's
+  returned `x` was already right.
 - **Docs: the convex-to-NLP fallback is described as it behaves.** "LP / QP
   Solver Routing" said only an LP falls back, only on two statuses, and that
   the declined convex answer is discarded. It also covers convex QPs and a

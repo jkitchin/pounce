@@ -275,10 +275,10 @@ impl PySolver {
     /// `g(x)` (must equal the parameter-pin equality constraints).
     ///
     /// Returns the length-`n` step in the problem's variable order. A
-    /// fixed variable the solve removed reads 0; one kept under
-    /// `relax_bounds` reads the linear solve's near-zero value. (It used
-    /// to return the solver's kept variables only, so with a fixed
-    /// variable present `dx[i]` held the next variable's step.)
+    /// variable fixed by equal bounds reads exactly 0, whichever
+    /// `fixed_variable_treatment` ran. (It used to return the solver's
+    /// kept variables only, so with a fixed variable present `dx[i]`
+    /// held the next variable's step.)
     fn parametric_step<'py>(
         &self,
         py: Python<'py>,
