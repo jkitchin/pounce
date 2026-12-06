@@ -453,17 +453,27 @@ impl Solver {
         self.with_converged(|c| c.parametric_step(pin_constraint_indices, deltas))
     }
 
-    /// [`Self::parametric_step`] in the model's variable order, removed
-    /// fixed variables reading 0. See
-    /// [`ConvergedSolve::parametric_step_full_x`] for the `relax_bounds`
-    /// case.
+    /// [`Self::parametric_step`] in the model's variable order: length
+    /// `n`, and every variable fixed by equal bounds (`x_L == x_U`)
+    /// reads exactly 0, whichever `fixed_variable_treatment` ran.
+    ///
+    /// [`ConvergedSolve::parametric_step_full_x`] already reads 0 for a
+    /// variable the solve removed. Under `relax_bounds` (chosen, or the
+    /// adapter's automatic fallback when removal would leave fewer
+    /// variables than equality rows) the variable stays in the solve and
+    /// its slot is the linear solve's near-zero value, so the slots are
+    /// zeroed here from the TNLP's own bounds. The C and Python session
+    /// APIs both return this.
     pub fn parametric_step_full_x(
         &self,
         pin_constraint_indices: &[Index],
         deltas: &[Number],
     ) -> Result<Vec<Number>, SolverError> {
         check_deltas(pin_constraint_indices, deltas)?;
-        self.with_converged(|c| c.parametric_step_full_x(pin_constraint_indices, deltas))
+        let mut dx =
+            self.with_converged(|c| c.parametric_step_full_x(pin_constraint_indices, deltas))?;
+        zero_fixed_columns(&mut dx, &self.tnlp);
+        Ok(dx)
     }
 
     /// Parametric step with the bounds respected by pinning, not by
@@ -751,6 +761,39 @@ impl Solver {
 
 /// The parametric steps take one perturbation per pinned row, and that is
 /// checked before anything reads the held state, as it always was.
+/// Which of the model's variables are fixed by equal bounds
+/// (`x_L == x_U`), read from the TNLP itself. `None` when the TNLP does
+/// not answer, which leaves a caller's step as the engine computed it.
+pub(crate) fn fixed_columns(tnlp: &Rc<RefCell<dyn TNLP>>) -> Option<Vec<bool>> {
+    let mut t = tnlp.borrow_mut();
+    let info = t.get_nlp_info()?;
+    let (n, m) = (usize::try_from(info.n).ok()?, usize::try_from(info.m).ok()?);
+    let (mut x_l, mut x_u) = (vec![0.0; n], vec![0.0; n]);
+    let (mut g_l, mut g_u) = (vec![0.0; m], vec![0.0; m]);
+    let ok = t.get_bounds_info(pounce_nlp::tnlp::BoundsInfo {
+        x_l: &mut x_l,
+        x_u: &mut x_u,
+        g_l: &mut g_l,
+        g_u: &mut g_u,
+    });
+    ok.then(|| x_l.iter().zip(&x_u).map(|(lo, hi)| lo == hi).collect())
+}
+
+/// Zero every slot of a model-order (length `n`) primal step whose
+/// variable is fixed by equal bounds: the model says it cannot move.
+/// A length mismatch leaves the step alone rather than guessing.
+pub(crate) fn zero_fixed_columns(dx: &mut [Number], tnlp: &Rc<RefCell<dyn TNLP>>) {
+    if let Some(fixed) = fixed_columns(tnlp)
+        && fixed.len() == dx.len()
+    {
+        for (d, f) in dx.iter_mut().zip(fixed) {
+            if f {
+                *d = 0.0;
+            }
+        }
+    }
+}
+
 fn check_deltas(pins: &[Index], deltas: &[Number]) -> Result<(), SolverError> {
     if pins.len() != deltas.len() {
         return Err(SolverError::BadShape {
