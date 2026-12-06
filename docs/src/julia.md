@@ -178,6 +178,45 @@ and recovery with Ipopt, including independent current/KCL reconstruction.
 Its README defines the timing boundaries, residual checks, and reproduction
 commands; the results do not establish performance on large OPF networks.
 
+## NLPModels.jl models
+
+`Pounce.pounce(nlp)` solves an NLPModels.jl `AbstractNLPModel` when NLPModels and
+SolverCore are loaded, with NLPModelsIpopt's interface:
+
+```julia
+using NLPModels, NLPModelsTest, SolverCore
+import Pounce
+nlp = NLPModelsTest.HS14()
+stats = Pounce.pounce(nlp; print_level = 0)
+stats.status       # :first_order
+stats.objective    # 1.3934649...
+
+solver = Pounce.PounceSolver(nlp)                  # reusable
+stats = SolverCore.solve!(solver, nlp; tol = 1e-10, print_level = 0)
+SolverCore.reset!(solver, nlp_with_new_bounds)    # bounds updated in place
+```
+
+What differs from NLPModelsIpopt:
+
+- Options are converted to the type POUNCE registers them with
+  (`GetPounceOptionType`), so `tol = 1` and `max_iter = 100.0` work, and an
+  unknown or mistyped option is an `ArgumentError` rather than a warning.
+- `stats.iter`, `primal_feas` and `dual_feas` are read from the library after
+  the solve, not counted in the callback, so they describe the attempt whose
+  answer is reported.
+- A reused solver gets a fresh native handle whenever the options change, so an
+  option set for one `solve!` does not persist into the next; with unchanged
+  options the handle is kept. `reset!` applies new bounds in place where the
+  library supports it, and rebuilds for a new sparsity structure.
+- Structure callbacks receive `Vector{Int}`, as the NLPModels API specifies.
+  NLPModelsIpopt passes `Int32` buffers, which models typed for `Int` (the
+  hand-written NLPModelsTest problems, for example) reject.
+
+The multipliers, statuses and callback signature are NLPModelsIpopt's.
+POUNCE-specific return codes map to SolverCore statuses: diverging iterates to
+`:unbounded`, restoration failure to `:stalled`, and invalid problem definitions
+to `:exception`, with the native status in `stats.solver_specific[:internal_msg]`.
+
 ## Native diagnostics
 
 Use `MOI.get(model, attr)` with `Pounce.NativeResiduals()`,

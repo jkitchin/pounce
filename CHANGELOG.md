@@ -10,6 +10,19 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Pounce.jl: NLPModels.jl front end.** With NLPModels and SolverCore
+  loaded, `Pounce.pounce(nlp)` solves any `AbstractNLPModel` and returns a
+  `SolverCore.GenericExecutionStats`; `Pounce.PounceSolver`, `solve!` and
+  `reset!` give the reusable-solver interface. Keywords, callback, statuses and
+  multiplier signs follow NLPModelsIpopt, checked against it on the same model
+  in both senses. It differs where NLPModelsIpopt is wrong or fragile: options
+  are converted to their registered type (`tol = 1` works; an unknown option
+  raises), iterations and residuals are read from the library rather than
+  counted in the callback, options never leak from one `solve!` into the next,
+  `reset!` updates bounds in place, and structure callbacks get `Vector{Int}`.
+  NLPModelsIpopt's `Int32` buffers make it fail on every hand-written
+  NLPModelsTest problem but one. The low-level wrapper gains
+  `GetPounceOptionType` and the `POUNCE_OPTION_*` constants.
 - **Pounce.jl: parametric sensitivity through MOI and JuMP.** With
   `Pounce.EnableSensitivity()`, each `MOI.Parameter` is lifted to a free column
   pinned by an equality row and the solve runs on a native sensitivity session,
