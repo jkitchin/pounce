@@ -10,6 +10,19 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Pounce.jl: sensitivity sessions.** `Pounce.IpoptSolver` wraps the native
+  factor-once session: `IpoptCreateSolver`, `IpoptSolverSolve`,
+  `IpoptSolverGetKktDim`, `IpoptSolverKktSolve[Scaled]`,
+  `IpoptSolverParametricStep`, `IpoptSolverReducedHessian` and
+  `IpoptFreeSolver`, with one-based rows. The session takes over the problem's
+  native handle; the Julia problem object stays alive as its callback root and
+  solve buffers, and every call that needs the consumed handle (option
+  setters, statistics, iterate inspectors) raises an error naming the session.
+  Tested against finite-difference re-solves, for the reduced Hessian's `-H_R`
+  sign (gh#937), and for unscaled answers under `nlp_scaling_method`. On a
+  native library that skips fixed variables in the step (before
+  jkitchin/pounce#1299) the step raises an error instead of returning shifted
+  entries.
 - **How POUNCE solves a model: an interactive flowsheet in the docs**
   (`docs/src/flowsheet.md`). It is a map of the path a model takes, from the
   `.nl` file or an in-process frontend to the status it reports, on eleven
