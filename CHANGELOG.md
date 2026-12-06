@@ -24,6 +24,19 @@ changes.
   `MOI.BarrierIterations` and solve time; counting iterations in an
   intermediate callback instead is wrong for a solve with more than one
   attempt.
+- **Pounce.jl: sensitivity sessions.** `Pounce.IpoptSolver` wraps the native
+  factor-once session: `IpoptCreateSolver`, `IpoptSolverSolve`,
+  `IpoptSolverGetKktDim`, `IpoptSolverKktSolve[Scaled]`,
+  `IpoptSolverParametricStep`, `IpoptSolverReducedHessian` and
+  `IpoptFreeSolver`, with one-based rows. The session takes over the problem's
+  native handle; the Julia problem object stays alive as its callback root and
+  solve buffers, and every call that needs the consumed handle (option
+  setters, statistics, iterate inspectors) raises an error naming the session.
+  Tested against finite-difference re-solves, for the reduced Hessian's `-H_R`
+  sign (gh#937), and for unscaled answers under `nlp_scaling_method`. On a
+  native library that skips fixed variables in the step (before
+  jkitchin/pounce#1299) the step raises an error instead of returning shifted
+  entries.
 - **How POUNCE solves a model: an interactive flowsheet in the docs**
   (`docs/src/flowsheet.md`). It is a map of the path a model takes, from the
   `.nl` file or an in-process frontend to the status it reports, on eleven
@@ -160,6 +173,13 @@ changes.
     23 s.
 
 ### Fixed
+- **`mode="path"` factors the released matrix once per release.** After
+  the path released a bound, every later solve built a new diagonal, and
+  the factorization cache keys on the diagonal's tag, so every solve
+  re-factored even when the released set had not changed. The backsolver
+  now keeps the diagonals for the last released set and reuses them. On
+  the CSTR of notebook 36, case A, the path takes 0.3 to 0.4 s instead of
+  1.1 s, and the answer is bit-identical.
 - **The session's parametric step is reported in the problem's variable
   order when a variable is fixed (C and Python).** The session computes the
   step over the variables it keeps, and under the default
@@ -170,11 +190,22 @@ changes.
   no error; Python's `Solver.parametric_step` returned the short vector, so
   `dx[i]` held the next variable's step. Found through Pounce.jl: with `x1`
   fixed the step read `[0.5, 1.0, 0.0]` for `[0, 0.5, 1]`. Both now return
-  the length-n step in model order. A removed fixed variable reads 0; the C
-  call also zeroes an `x_L == x_U` slot that `relax_bounds` (chosen, or the
-  automatic fallback) kept in the solve, where Python reports the solve's
-  near-zero value. New `ConvergedSolve::parametric_step_full_x` /
+  the length-n step in model order, and a variable with `x_L == x_U` reads
+  exactly 0 under either treatment: a removed one by construction, and one
+  that `relax_bounds` (chosen, or the automatic fallback) kept in the solve
+  by being zeroed from the problem's bounds, where it carried the linear
+  solve's near-zero value. New `ConvergedSolve::parametric_step_full_x` /
   `Solver::parametric_step_full_x` in Rust; `parametric_step` stays var-x.
+- **`solve_with_sensitivity` / `Problem.solve_with_sens` report `x` and `dx`
+  in the problem's variable order when a variable is fixed.** The same
+  defect on the one-call path: `SensResult::dx` (Python `info["dx"]`) was
+  cut from the solver's kept variables, so with a fixed variable it was one
+  short and every later entry sat on its neighbour's slot, and Rust's
+  `SensResult::x` was the solver's iterate, shifted the same way and, under
+  `user-scaling`, unscaled by factors read off the wrong columns. Both are
+  now length n in model order: `x` holds a fixed variable at its value, and
+  `dx` reads 0 for it under either `fixed_variable_treatment`. Python's
+  returned `x` was already right.
 - **Docs: the convex-to-NLP fallback is described as it behaves.** "LP / QP
   Solver Routing" said only an LP falls back, only on two statuses, and that
   the declined convex answer is discarded. It also covers convex QPs and a

@@ -546,8 +546,10 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
     /// `fixed_variable_treatment=relax_bounds`, chosen or reached by the
     /// adapter's automatic fallback when removal would leave fewer
     /// variables than equality rows, a fixed variable stays in var-x and
-    /// its slot is the linear solve's value: near 0, not exactly. The C
-    /// call zeroes `x_L == x_U` slots from the problem's bounds.
+    /// its slot is the linear solve's value: near 0, not exactly.
+    /// `pounce_sensitivity::Solver::parametric_step_full_x`, which the C
+    /// and Python session calls return, zeroes `x_L == x_U` slots from
+    /// the TNLP's own bounds.
     ///
     /// [`Self::parametric_step`] is indexed over the engine's kept
     /// variables (var-x). The two agree only when nothing is removed;

@@ -47,6 +47,7 @@ use pounce_algorithm::ipopt_cq::IpoptCqHandle;
 use pounce_algorithm::ipopt_data::IpoptDataHandle;
 use pounce_algorithm::iterates_vector::{IteratesVector, IteratesVectorMut};
 use pounce_algorithm::kkt::pd_full_space_solver::{PdFullSpaceSolver, SigmaOverride};
+use pounce_common::tagged::Tag;
 use pounce_common::types::{Index, Number};
 use pounce_linalg::dense_vector::DenseVector;
 use pounce_nlp::ipopt_nlp::IpoptNlp;
@@ -156,6 +157,42 @@ pub struct PdSensBacksolver {
     /// calculated quantities otherwise, with [`sigma_pin_caps`]
     /// applied to both (gh#737). See [`EffectiveSigma`].
     sigma: EffectiveSigma,
+    /// The diagonals [`Self::active_set_sigmas`] built last, kept so a
+    /// repeated call with the same arguments hands back the same
+    /// vectors. The factorization cache keys on the diagonal's tag, so
+    /// a vector rebuilt on every call re-factors on every call, even
+    /// when its values are unchanged. Shared between clones, which
+    /// hold the same converged state.
+    last_active_set: Rc<RefCell<Option<ActiveSetSigmas>>>,
+}
+
+/// The `x`-block diagonal and, when a slack bound is released, the
+/// `s`-block one.
+type PrimalDiagonals = (
+    Rc<dyn pounce_linalg::Vector>,
+    Option<Rc<dyn pounce_linalg::Vector>>,
+);
+
+/// One pair of diagonals [`PdSensBacksolver::active_set_sigmas`] built,
+/// with the arguments and the iterate it was built from.
+///
+/// The build also reads [`PdSensBacksolver::declared`],
+/// [`PdSensBacksolver::sigma`] and the slacks the cq computes from the
+/// NLP's bounds. The key leaves them out because none of them changes
+/// while a backsolver exists. A change that lets one of them change in
+/// place has to add it to the key.
+struct ActiveSetSigmas {
+    /// Tags of the iterate's `x`, `s`, `z_l`, `z_u`, `v_l` and `v_u`,
+    /// the vectors the diagonals and their slacks are computed from. A
+    /// new iterate carries new tags, so the entry stops matching.
+    iterate: [Tag; 6],
+    /// The `released` argument, sorted, so the same set in another
+    /// order matches.
+    released: Vec<usize>,
+    /// The `pinned` argument, sorted by row and then by value.
+    pinned: Vec<(usize, Number)>,
+    sigma_x: Rc<dyn pounce_linalg::Vector>,
+    sigma_s: Option<Rc<dyn pounce_linalg::Vector>>,
 }
 
 /// Which of the four bound-multiplier blocks a compound KKT row falls
@@ -401,6 +438,7 @@ impl PdSensBacksolver {
             bound_vars,
             declared,
             sigma,
+            last_active_set: Rc::new(RefCell::new(None)),
         })
     }
 
@@ -951,7 +989,7 @@ impl PdSensBacksolver {
         }
     }
 
-    /// [`Self::released_sigma_x`], also raising the diagonal on
+    /// [`Self::released_sigmas`], also raising the diagonal on
     /// variables a step brings onto a bound.
     ///
     /// The two directions an active set can move are the same
@@ -979,14 +1017,58 @@ impl PdSensBacksolver {
     /// happens to equal is the gh#450 neighbouring-variable hazard one
     /// block over. The loop below decides the block rather than
     /// assuming it.
+    ///
+    /// A call with the same `released` set, the same `pinned` set and
+    /// the same iterate as the previous one returns the vectors that
+    /// call built, so the solves along one stretch of a path factor
+    /// once and back-solve after that. The order of either argument
+    /// does not matter.
     fn active_set_sigmas(
         &self,
         released: &[usize],
         pinned: &[(usize, Number)],
-    ) -> Option<(
-        Rc<dyn pounce_linalg::Vector>,
-        Option<Rc<dyn pounce_linalg::Vector>>,
-    )> {
+    ) -> Option<PrimalDiagonals> {
+        let iterate = {
+            let d = self.data.borrow();
+            let c = d.curr.as_ref()?;
+            [
+                c.x.get_tag(),
+                c.s.get_tag(),
+                c.z_l.get_tag(),
+                c.z_u.get_tag(),
+                c.v_l.get_tag(),
+                c.v_u.get_tag(),
+            ]
+        };
+        let mut released_key = released.to_vec();
+        released_key.sort_unstable();
+        let mut pinned_key = pinned.to_vec();
+        pinned_key.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        if let Some(last) = self.last_active_set.borrow().as_ref()
+            && last.iterate == iterate
+            && last.released == released_key
+            && last.pinned == pinned_key
+        {
+            return Some((Rc::clone(&last.sigma_x), last.sigma_s.clone()));
+        }
+        let (sigma_x, sigma_s) = self.build_active_set_sigmas(released, pinned)?;
+        *self.last_active_set.borrow_mut() = Some(ActiveSetSigmas {
+            iterate,
+            released: released_key,
+            pinned: pinned_key,
+            sigma_x: Rc::clone(&sigma_x),
+            sigma_s: sigma_s.clone(),
+        });
+        Some((sigma_x, sigma_s))
+    }
+
+    /// The body of [`Self::active_set_sigmas`], which builds new vectors
+    /// on every call.
+    fn build_active_set_sigmas(
+        &self,
+        released: &[usize],
+        pinned: &[(usize, Number)],
+    ) -> Option<PrimalDiagonals> {
         use pounce_linalg::dense_vector::DenseVectorSpace;
         let rows = self.bound_vars.as_deref()?;
         let dense = |v: Rc<dyn pounce_linalg::Vector>| -> Option<Vec<Number>> {

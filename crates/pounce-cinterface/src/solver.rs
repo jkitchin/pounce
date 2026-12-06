@@ -503,23 +503,13 @@ pub unsafe extern "C" fn IpoptSolverParametricStep(
         // with a fixed variable it is shorter and every later entry sits
         // one slot early, which this call wrote into the documented
         // n-long buffer unchanged (a shifted answer, no error).
-        let Ok(mut dx) = s.parametric_step_full_x(&pins, deltas_slice) else {
+        // `parametric_step_full_x` zeroes every `x_L == x_U` slot,
+        // including one `relax_bounds` kept in the solve.
+        let Ok(dx) = s.parametric_step_full_x(&pins, deltas_slice) else {
             return FALSE;
         };
         if dx.len() != info.problem.n as usize {
             return FALSE;
-        }
-        // A removed fixed variable already reads 0. One kept under
-        // `relax_bounds` (chosen, or the adapter's automatic fallback
-        // when removal would leave n_x_var < n_c) carries the linear
-        // solve's near-zero value; the model says it cannot move.
-        for (d, (lo, hi)) in dx
-            .iter_mut()
-            .zip(info.problem.x_l.iter().zip(info.problem.x_u.iter()))
-        {
-            if lo == hi {
-                *d = 0.0;
-            }
         }
         std::ptr::copy_nonoverlapping(dx.as_ptr(), dx_out, dx.len());
         TRUE

@@ -47,6 +47,14 @@ const _required_native_symbols = (
     :GetPounceLinearSolverStats,
     :IpoptEnableIterHistory,
     :IpoptWriteSolveReport,
+    :IpoptCreateSolver,
+    :IpoptFreeSolver,
+    :IpoptSolverSolve,
+    :IpoptSolverGetKktDim,
+    :IpoptSolverKktSolve,
+    :IpoptSolverKktSolveScaled,
+    :IpoptSolverParametricStep,
+    :IpoptSolverReducedHessian,
 )
 
 function __init__()
@@ -96,6 +104,7 @@ include("diagnostics.jl")
 include("complementarity.jl")
 include("bounds.jl")
 include("metadata.jl")
+include("sensitivity.jl")
 function column end
 
 end # module Pounce

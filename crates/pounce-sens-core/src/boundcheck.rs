@@ -1985,10 +1985,11 @@ fn pin_residual(d: &[Number], pinned: &[usize], want: &[Number]) -> Number {
 /// choice between the operators is made on the pinned rows'
 /// **residual**, not on whether the solve returned an error.
 ///
-/// The regularized operator is second because it is not free: its
-/// diagonal is rebuilt per solve, so the factorization cache misses
-/// and every back-solve in the segment re-factors. A walk whose Schur
-/// pin works must keep taking the plain one.
+/// The regularized operator is second because it is not free. It is a
+/// different matrix from the plain released one, so taking it costs a
+/// factorization of its own, and the factorization cache holds one
+/// matrix, so every switch between the two operators re-factors. A
+/// walk whose Schur pin works must keep taking the plain one.
 ///
 /// The last two arms never return less than the old contract did: a
 /// direction the plain operator produced is still returned when

@@ -2,7 +2,7 @@
 # Licensed under MIT; see ../LICENSE.md.
 
 function _require_completed_solve(prob::IpoptProblem)
-    prob.ipopt_problem != C_NULL || error("POUNCE problem has been freed")
+    prob.ipopt_problem != C_NULL || _handle_gone_error(prob)
     prob.solving && error("Diagnostics are only available between solves")
     prob.solved || error("No completed POUNCE solve is available")
     return
