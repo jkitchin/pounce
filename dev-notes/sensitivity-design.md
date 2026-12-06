@@ -377,6 +377,13 @@ The loop runs as follows.
    remaining fraction, take the rest of the perturbation and stop.
 3. Advance to that $t$, apply the change (pin or release), and go to 1.
 
+The ratio test in step 2 skips bounds active at the base point, apart
+from weakly active ones. When the end point is past one of the skipped
+bounds, pounce adds that bound to the ones the ratio test checks and
+runs the path again from the start, until a run adds no new bound. Each
+run pays the back-solves and re-factorizations of its own stretches and
+releases.
+
 `predictor_iter` caps the number of changes. Past the cap the rest of
 the perturbation is taken in one step under the active set reached,
 which degrades smoothly, since $t$ advances toward 1 either way.
