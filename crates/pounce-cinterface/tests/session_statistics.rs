@@ -434,7 +434,12 @@ fn a_refused_solve_leaves_no_stale_statistics() {
     assert_eq!(refused, -11, "Invalid_Problem_Definition");
     let after = read(s, refused);
     assert_eq!(
-        (after.iters, after.primal_inf, after.dual_inf, after.compl_inf),
+        (
+            after.iters,
+            after.primal_inf,
+            after.dual_inf,
+            after.compl_inf
+        ),
         (0, 0.0, 0.0, 0.0),
         "{after:?}"
     );
