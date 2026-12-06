@@ -149,7 +149,7 @@ Sensitivity mode differs from a plain solve:
   `MOI.BarrierIterations`, `NativeSolveTimeSec`, `NativeResiduals`,
   `RestorationStatistics` and `LinearSolverStatistics` read the session through
   `IpoptSolverGetIterCount` and friends when `Pounce.supports_session_statistics()`
-  (native libraries with jkitchin/pounce#1301), and raise
+  (native POUNCE 0.21 and later), and raise
   `GetAttributeNotAllowed` otherwise.
 
 Changing the setting drops the current result; `MOI.empty!` keeps it. See

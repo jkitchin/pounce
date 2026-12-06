@@ -314,6 +314,11 @@ end
         @test_throws MOI.GetAttributeNotAllowed MOI.get(opt, Pounce.ReducedHessian())
         optimize!(m)
         @test opt.result.session isa Pounce.IpoptSolver
+        # The new value reaches the pin row and the lifted objective: the
+        # re-solve answers at a = 3.1, not at the value it was built with.
+        mp, vp, _ = sens_qp_block([3.1, 1.5]; sensitivity = false)
+        @test value.([x, y, z]) ≈ value.(vp) atol = 1e-7
+        @test objective_value(m) ≈ objective_value(mp) atol = 1e-8
         # Turning it off frees the session and restores handle reuse.
         set_attribute(m, Pounce.EnableSensitivity(), false)
         @test opt.result.session === nothing
