@@ -3958,3 +3958,70 @@ fn issue_1173_palmer5e_convexifies_an_uphill_step_at_a_feasible_point() {
         res.n_iter
     );
 }
+
+/// gh#1295 review: a trust-region step's box bound is not the NLP's. Bounds
+/// the box alone made active leave the working set with a zero multiplier;
+/// an NLP bound inside the box keeps both.
+#[test]
+fn issue_1295_trust_region_box_bounds_are_released() {
+    use crate::sqp::sqp_alg::release_box_bounds;
+    use pounce_qp::{BoundStatus, ConsStatus, WorkingSet};
+    let x = [0.0, 0.0, 0.0, 0.0, 0.0];
+    let delta = 1.0;
+    // 0: free, box lower active. 1: NLP lower bound inside the box, active.
+    // 2: free, box upper active. 3: NLP upper inside the box, active.
+    // 4: free, inactive.
+    let xl = [-10.0, -0.5, -10.0, -10.0, -10.0];
+    let xu = [10.0, 10.0, 10.0, 0.5, 10.0];
+    let mut lambda_x = vec![3.0, 4.0, -5.0, -6.0, 0.0];
+    let mut w = WorkingSet {
+        bounds: vec![
+            BoundStatus::AtLower,
+            BoundStatus::AtLower,
+            BoundStatus::AtUpper,
+            BoundStatus::AtUpper,
+            BoundStatus::Inactive,
+        ],
+        constraints: vec![ConsStatus::Inactive],
+    };
+    release_box_bounds(&x, delta, &xl, &xu, &mut lambda_x, &mut w);
+    assert_eq!(
+        w.bounds,
+        vec![
+            BoundStatus::Inactive,
+            BoundStatus::AtLower,
+            BoundStatus::Inactive,
+            BoundStatus::AtUpper,
+            BoundStatus::Inactive,
+        ]
+    );
+    assert_eq!(lambda_x, vec![0.0, 4.0, 0.0, -6.0, 0.0]);
+}
+
+/// gh#1295 review: the convexifying shift has a floor. A positive
+/// semidefinite `H` and a round-off-negative one both get the Gershgorin
+/// shift (gh#1173's rule on `main`); real negative curvature gets the
+/// reflected one.
+#[test]
+fn issue_1295_convexifying_shift_is_floored() {
+    use crate::sqp::sqp_alg::convexifying_shift;
+    // diag(a, b) with a coupling c on (2,1); Gershgorin = max(|a|+|c|, |b|+|c|).
+    let h = |a: Number, b: Number, c: Number| Triplet {
+        n_rows: 2,
+        n_cols: 2,
+        irow: vec![1, 2, 2],
+        jcol: vec![1, 1, 2],
+        vals: vec![a, c, b],
+    };
+    // Positive definite: reflected shift 0, so Gershgorin (3), not 0.
+    assert_eq!(convexifying_shift(&h(2.0, 1.0, 1.0), 2), 3.0);
+    // Positive semidefinite (eigenvalues 0 and 2): Gershgorin, not 0.
+    assert_eq!(convexifying_shift(&h(1.0, 1.0, 1.0), 2), 2.0);
+    // λ_min = −1e-14 from round-off: Gershgorin, not 2e-14.
+    let d = convexifying_shift(&h(1.0, -1e-14, 0.0), 2);
+    assert_eq!(d, 1.0, "δ = {d:e}");
+    // Real negative curvature (λ_min = −0.5): the reflected 2·0.5 = 1, under
+    // Gershgorin (2).
+    let d = convexifying_shift(&h(2.0, -0.5, 0.0), 2);
+    assert!((d - 1.0).abs() < 1e-12, "δ = {d}");
+}

@@ -23,6 +23,20 @@ changes.
   native library that skips fixed variables in the step (before
   jkitchin/pounce#1299) the step raises an error instead of returning shifted
   entries.
+- **How POUNCE solves a model: an interactive flowsheet in the docs**
+  (`docs/src/flowsheet.md`). It is a map of the path a model takes, from the
+  `.nl` file or an in-process frontend to the status it reports, on eleven
+  nested sheets: routing, the convex arms, the interior-point run and one
+  iteration of it, restoration, active-set SQP, the complementarity driver,
+  the post-solve ladder, and sensitivity and `--minima`.
+  - Every box links to its source on GitHub, at the commit the docs were
+    built from, and lists the options that steer it, the docs that explain
+    it and the statuses it can end with.
+  - Load a `--json-output` report to light up the path your solve took, or
+    two to see where they part.
+  - The map is checked against the code in CI (`make flowsheet-check`): a
+    renamed function, option or docs heading fails the build instead of
+    leaving a dead link.
 - **Pounce.jl: names and metadata.** The wrapper binds native 0.18's
   `SetPounce{Integer,Numeric,String}MetaData` and `ClearPounceMetaData`
   (optional; `Pounce.supports_metadata()`), supports `MOI.VariableName` and
@@ -145,6 +159,51 @@ changes.
     23 s.
 
 ### Fixed
+- **The session's parametric step is reported in the problem's variable
+  order when a variable is fixed (C and Python).** The session computes the
+  step over the variables it keeps, and under the default
+  `fixed_variable_treatment=make_parameter` a variable with `x_L == x_U` is
+  not one of them. `IpoptSolverParametricStep` copied that shorter vector
+  into the documented n-long buffer, so every entry after a fixed variable
+  landed on its neighbour's slot and the last slot was never written, with
+  no error; Python's `Solver.parametric_step` returned the short vector, so
+  `dx[i]` held the next variable's step. Found through Pounce.jl: with `x1`
+  fixed the step read `[0.5, 1.0, 0.0]` for `[0, 0.5, 1]`. Both now return
+  the length-n step in model order. A removed fixed variable reads 0; the C
+  call also zeroes an `x_L == x_U` slot that `relax_bounds` (chosen, or the
+  automatic fallback) kept in the solve, where Python reports the solve's
+  near-zero value. New `ConvergedSolve::parametric_step_full_x` /
+  `Solver::parametric_step_full_x` in Rust; `parametric_step` stays var-x.
+- **Docs: the convex-to-NLP fallback is described as it behaves.** "LP / QP
+  Solver Routing" said only an LP falls back, only on two statuses, and that
+  the declined convex answer is discarded. It also covers convex QPs and a
+  numerical failure, and since gh#1183 the more accurate of the two answers is
+  reported, with both in the report's `convex_fallback` block.
+- **Docs: four solve-report fields are documented.**
+  `complementarity.lifted`, `statistics.dual_divergence_signature`,
+  `statistics.dual_divergence_retry_promoted` and
+  `statistics.retry_total_iterations` were written but missing from the
+  schema reference.
+- **The exact-Hessian active-set SQP no longer walks off an equality
+  constraint when its step subproblem is nonconvex (gh#1295).** On
+  `exp(a0 x0) + exp(a1 x1) - b'x` over a circle, with an inactive
+  `x0*x1 >= -1`, `algorithm=active-set-sqp` started feasible and stopped at
+  `Search_Direction_Becomes_Too_Small`, `f = 2.7507`, 0.46 off the circle; it
+  now solves to `f = 1.682101`, as the interior point and SLSQP do. On 60 random
+  instances of the family the default SQP solves 60 (was 20) and
+  `sqp_globalization=l1-elastic` 57 (was 19). A step that curves downward
+  and that the model mispredicts at full length is now re-solved inside a
+  trust region on the same model, shrunk until the merit function bears the
+  step out. If no radius works, or the model has no constraint rows, the step
+  on a convexified Hessian is taken instead. An unbounded step subproblem, and
+  one that spins to its budget without changing its working set, also get the
+  convexified step. In `pounce-qp`, a model that is unbounded along an
+  unblocked direction is certified `Unbounded` again (a step-length cap had
+  hidden it, ending `MaxIter` at `|x| ~ 1e11`), and a direction that
+  overflows ends `NumericalError` instead of `Optimal` at infinity. One
+  fixture is slower: `issue981_cstr_dup_row` under
+  `algorithm=active-set-sqp` takes 22 iterations, was 14 (see
+  `dev-notes/known-limitations.md`).
 - **Five `alpha_for_y` values no longer run as `primal` (gh#1291).**
   `min-dual-infeas`, `safer-min-dual-infeas`, `primal-and-full` and
   `dual-and-full` parsed and then fell through to `primal`, bit for bit.

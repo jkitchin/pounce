@@ -1,0 +1,276 @@
+id = "input"
+title = "Getting a model in"
+summary = """Every frontend ends up handing the solver the same thing: a TNLP, a set of callbacks for values and exact derivatives. File-based tools go through the `pounce` binary and its `.nl` reader; in-process frontends supply the callbacks directly. Optional NLP presolve then wraps the model before the engine sees it."""
+
+[[node]]
+id = "pyomo"
+label = "Pyomo / AMPL"
+kind = "input"
+desc = """AMPL and the `pyomo-pounce` plugin write the model to a `.nl` file and run the `pounce` binary on it, then read the `.sol` it writes. Everything the CLI does (classification, convex routing, presolve) therefore applies to these models."""
+code = ["pyomo-pounce/pyomo_pounce/pounce_solver.py"]
+docs = ["pyomo.md", "cli.md"]
+
+[[node]]
+id = "argv"
+label = "Parse command line"
+kind = "step"
+desc = """The CLI reads the model path (an `.nl` file, an AMPL stub, or a `.qps`/`.mps` file), an optional `.sol` path, flags such as `--json-output`, and trailing `key=value` solver options. `--problem NAME` solves a built-in test problem instead, which is always treated as a general NLP."""
+code = ["crates/pounce-cli/src/cli.rs::Args::parse_argv", "crates/pounce-cli/src/main.rs::real_main", "crates/pounce-cli/src/builtin.rs::lookup"]
+docs = ["cli.md#basic-usage", "cli.md#built-in-problems"]
+
+[[node]]
+id = "subcommands"
+label = "verify, check-x0, diagnose"
+kind = "exit"
+desc = """Three subcommands are dispatched before any solve. `check-x0` evaluates the model at its starting point, `diagnose` analyses the model's structure and algebra without solving it, and `verify` checks a `.sol` against the model independently of the solver."""
+code = ["crates/pounce-cli/src/check_x0.rs::run_from_argv", "crates/pounce-cli/src/diagnose/mod.rs::run_from_argv", "crates/pounce-cli/src/verify.rs::run_from_argv"]
+docs = ["diagnose.md", "verify.md", "initialization.md"]
+
+[[node]]
+id = "options"
+label = "Load solver options"
+kind = "step"
+desc = """Options are read from an Ipopt-format options file (the one named by `--options-file` or `option_file_name`, else `pounce.opt` or `ipopt.opt` in the working directory), then from the `pounce_options` environment variable, then from command-line `key=value` pairs; later sources win. Ipopt option names parse unchanged, and an option whose feature POUNCE does not implement is refused rather than ignored."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::initialize_with_option_file", "crates/pounce-cli/src/cli.rs::options_from_env", "crates/pounce-cli/src/cli.rs::Args::option_file_choice"]
+docs = ["options.md#setting-options", "options.md#options-pounce-does-not-implement"]
+options = ["option_file_name"]
+
+[[node]]
+id = "read"
+label = "Read .nl or QPS file"
+kind = "step"
+desc = """The file is parsed by extension: `.qps`/`.mps` (optionally gzipped) through the QPS reader, anything else as AMPL `.nl`. The `.nl` reader also picks up the `.col`/`.row` name files AMPL can write beside it, and folds constants written on the left of a row into its bounds. A read error exits with code 2."""
+code = ["crates/pounce-cli/src/problem_file.rs::read_problem_file", "crates/pounce-nl/src/nl_reader.rs::read_nl_file", "crates/pounce-cli/src/problem_file.rs::qps_to_nl_problem"]
+docs = ["cli.md#basic-usage"]
+trace = ["fair_metadata.input.kind == 'nl-file'"]
+
+[[node]]
+id = "nlproblem"
+label = "Parsed model (NlProblem)"
+kind = "data"
+desc = """The in-memory model: each row's linear coefficients kept apart from its nonlinear expression tree, bounds, starting point, suffixes and any declared complementarity pairs. Integer variables are recorded only to warn that POUNCE solves the continuous relaxation."""
+code = ["crates/pounce-nl/src/nl_reader.rs::NlProblem", "crates/pounce-nl/src/nl_reader.rs::NlComplementarity", "crates/pounce-cli/src/verify.rs::integrality_notice"]
+
+[[node]]
+id = "nl_expr"
+label = "Python NlExpr model"
+kind = "input"
+desc = """Python can build the same `NlProblem` in memory from `NlExpr` expressions with `build_nl_problem`, with no file written. It gets the same AD tapes as a `.nl` model."""
+code = ["crates/pounce-py/src/nl_expr.rs::build_nl_problem", "crates/pounce-py/src/nl_problem.rs::PyNlProblem"]
+docs = ["python.md"]
+
+[[node]]
+id = "tapes"
+label = "Build AD tapes (NlTnlp)"
+kind = "step"
+desc = """The expression trees are compiled into reverse-mode AD tapes, which supply exact gradients, Jacobians and Hessians; rows that are at most quadratic use a constant-structure path. A model naming AMPL external functions that `$AMPLFUNC` cannot resolve fails to load here."""
+code = ["crates/pounce-nl/src/nl_reader.rs::NlTnlp::try_new", "crates/pounce-nl/src/nl_reader.rs::NlTnlp"]
+
+[[node]]
+id = "classify"
+label = "Classify and route"
+kind = "decision"
+desc = """The CLI classifies the parsed model (LP, convex QP, convex QCQP, nonconvex QP, NLP) and picks an engine. Convex classes leave for the convex engines here; the rest continue to presolve and the NLP solver."""
+code = ["crates/pounce-cli/src/dispatch.rs::classify_problem"]
+docs = ["lp-qp-routing.md#how-routing-works"]
+options = ["solver_selection"]
+sheet = "routing"
+
+[[node]]
+id = "python"
+label = "Python Problem, minimize"
+kind = "input"
+desc = """`pounce.Problem` takes cyipopt-style callbacks and `pounce.minimize` takes scipy-style functions. Both default to the NLP solver; `minimize` routes to the convex solvers only when you pass `solver_selection="auto"`, after probing your functions."""
+code = ["crates/pounce-py/src/problem.rs::PyProblem", "crates/pounce-py/src/tnlp_bridge.rs::PyTnlp", "python/pounce/_minimize.py"]
+docs = ["python.md#cyipopt-style-interface", "python.md#solver-routing-in-minimize"]
+
+[[node]]
+id = "c_api"
+label = "C API (Ipopt ABI)"
+kind = "input"
+desc = """An Ipopt-compatible C interface (`CreateIpoptProblem`, `IpoptSolve`) with C callbacks, so programs written against Ipopt's C API link to POUNCE unchanged."""
+code = ["crates/pounce-cinterface/src/lib.rs::CreateIpoptProblem", "crates/pounce-cinterface/src/lib.rs::IpoptSolve", "crates/pounce-cinterface/src/lib.rs::CCallbackTnlp"]
+docs = ["c-api.md"]
+
+[[node]]
+id = "julia"
+label = "Julia / JuMP"
+kind = "input"
+desc = """`Pounce.jl` wraps the C API and provides a MathOptInterface optimizer for JuMP."""
+code = ["Pounce.jl/src/C_wrapper.jl"]
+docs = ["julia.md"]
+
+[[node]]
+id = "casadi"
+label = "CasADi plugin"
+kind = "input"
+desc = """An `nlpsol` plugin for CasADi that builds the problem through the C API from CasADi's own derivative functions."""
+code = ["casadi/casadi_nlpsol_pounce.cpp"]
+docs = ["casadi.md"]
+
+[[node]]
+id = "tnlp"
+label = "TNLP callbacks"
+kind = "data"
+desc = """The common interface every frontend implements: problem sizes, bounds, a starting point, and evaluation of the objective, constraints and their derivatives. From here on the solver does not know where the model came from."""
+code = ["crates/pounce-nlp/src/tnlp.rs::TNLP"]
+ipopt = "IpTNLP.hpp"
+
+[[node]]
+id = "presolve_gate"
+label = "presolve=yes?"
+kind = "decision"
+desc = """NLP presolve is off by default. When on, it is still switched off for runs that need the original rows and variables: sensitivity or reduced-Hessian requests, and models with declared complementarity pairs. The CLI applies it itself; for in-process frontends the solve applies it on entry."""
+code = ["crates/pounce-presolve/src/lib.rs::wrap_from_options", "crates/pounce-presolve/src/options.rs::register_options"]
+docs = ["options.md#nlp-presolve"]
+options = ["presolve"]
+
+[[node]]
+id = "presolve"
+label = "Bound tightening, row drops"
+kind = "step"
+desc = """Tightens variable bounds by propagating linear rows, drops rows the bounds already imply, checks the equality Jacobian for rank deficiency (LICQ), and can eliminate auxiliary equality blocks. A proven contradiction ends the run as infeasible before the solve. The console prints a `Presolve:` line with the counts, and the answer and multipliers are mapped back to the original model."""
+code = ["crates/pounce-presolve/src/lib.rs::PresolveTnlp", "crates/pounce-presolve/src/bound_tighten.rs::tighten_bounds", "crates/pounce-presolve/src/redundant.rs::find_redundant_rows", "crates/pounce-presolve/src/licq.rs::licq_check"]
+docs = ["troubleshooting.md#presolve-bound-tightening-and-row-drops", "auxiliary-presolve.md"]
+options = ["presolve_bound_tightening", "presolve_redundant_constraint_removal", "presolve_licq_check", "presolve_auxiliary"]
+exits = ["InfeasibleProblemDetected"]
+
+[[node]]
+id = "fbbt"
+label = "FBBT on nonlinear rows"
+kind = "step"
+desc = """Feasibility-based bound tightening propagates intervals through each constraint's expression tree to tighten variable bounds. It is off by default and needs the expression trees, which the CLI's `.nl` path supplies; callback-only models skip it."""
+code = ["crates/pounce-presolve/src/fbbt/orchestrator.rs::run_fbbt"]
+docs = ["fbbt.md"]
+options = ["presolve_fbbt", "fbbt_tol", "fbbt_max_iter"]
+
+[[node]]
+id = "lineq"
+label = "Linear-equality elimination"
+kind = "step"
+desc = """Optionally eliminates variables fixed or linked by linear equality rows (a fixed variable, `a*x = b`, `a1*x + a2*y = b`), shrinking the model the engine sees. Off by default because it changes the variable count; all values and multipliers are recovered in the original space."""
+code = ["crates/pounce-presolve/src/linear_eq_elim.rs::LinearEqElimTnlp"]
+docs = ["options.md#linear-equality-variable-elimination-phase-6"]
+options = ["presolve_linear_eq_reduction"]
+
+[[node]]
+id = "to_engine"
+label = "To the NLP engine"
+kind = "engine"
+desc = """The (possibly presolved) model goes to the interior-point NLP solver, or to the active-set SQP or the complementarity driver when those apply."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::optimize_tnlp"]
+sheet = "nlp"
+
+[[edge]]
+from = "pyomo"
+to = "argv"
+label = ".nl file"
+when = "Pyomo (or AMPL) writes the model as a .nl file and runs the pounce CLI on it, as you can yourself."
+kind = "optional"
+
+[[edge]]
+from = "argv"
+to = "subcommands"
+label = "subcommand"
+when = "The first argument is verify, check-x0 or diagnose."
+kind = "optional"
+
+[[edge]]
+from = "argv"
+to = "options"
+
+[[edge]]
+from = "options"
+to = "read"
+
+[[edge]]
+from = "read"
+to = "nlproblem"
+
+[[edge]]
+from = "nl_expr"
+to = "nlproblem"
+label = "in memory"
+
+[[edge]]
+from = "nlproblem"
+to = "classify"
+label = "CLI only"
+
+[[edge]]
+from = "nlproblem"
+to = "tapes"
+
+[[edge]]
+from = "tapes"
+to = "tnlp"
+
+[[edge]]
+from = "python"
+to = "tnlp"
+label = "callbacks"
+
+[[edge]]
+from = "julia"
+to = "c_api"
+
+[[edge]]
+from = "casadi"
+to = "c_api"
+
+[[edge]]
+from = "c_api"
+to = "tnlp"
+label = "callbacks"
+
+[[edge]]
+from = "classify"
+to = "presolve_gate"
+label = "NLP route"
+option = "solver_selection"
+values = ["auto", "nlp"]
+
+[[edge]]
+from = "tnlp"
+to = "presolve_gate"
+
+[[edge]]
+from = "presolve_gate"
+to = "presolve"
+label = "yes"
+option = "presolve"
+values = ["yes"]
+
+[[edge]]
+from = "presolve_gate"
+to = "to_engine"
+label = "no"
+option = "presolve"
+values = ["no"]
+
+[[edge]]
+from = "presolve"
+to = "fbbt"
+option = "presolve_fbbt"
+values = ["yes"]
+kind = "optional"
+
+[[edge]]
+from = "presolve"
+to = "lineq"
+option = "presolve_linear_eq_reduction"
+values = ["yes"]
+kind = "optional"
+
+[[edge]]
+from = "fbbt"
+to = "lineq"
+kind = "optional"
+
+[[edge]]
+from = "presolve"
+to = "to_engine"
+
+[[edge]]
+from = "lineq"
+to = "to_engine"

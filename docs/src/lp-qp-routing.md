@@ -436,12 +436,20 @@ rather than a less accurate one, is not yet measured.
 ### When the convex path cannot certify an LP
 
 Routing gives way one more time, and this one is decided *after* the solve
-rather than before it. Under `auto`, an **LP** whose convex solve finishes
-without a KKT certificate — `Solved to acceptable level (reduced accuracy)`
-or `Maximum iterations exceeded` — is re-solved on the general NLP
-interior-point path, which owns the whole verdict. Nothing from the
-declined convex solve is printed or written, so a rerouted run still
-reports exactly one status.
+rather than before it. Under `auto`, an **LP or convex QP** whose convex solve
+finishes without a KKT certificate — `Solved to acceptable level (reduced
+accuracy)`, `Maximum iterations exceeded`, or a numerical failure (the
+convex arm's own post-solve check refusing its point) — is re-solved on the
+general NLP interior-point path.
+
+The run still reports exactly one status. Both answers are measured by the
+same relative KKT residuals on the model as declared, and the more accurate
+one is reported (gh#1183). A tie keeps the NLP answer, and the convex answer
+never wins in two cases: when it is a numerical failure, or when it is a
+failure and the NLP answer is a success. With `--json-output`, the report's
+[`convex_fallback`](schema/solve-report-v1.md#convex_fallback-object-optional)
+block records both answers and which one won. It is the only record of the one
+that lost.
 
 The case this exists for is the NETLIB `gen` / `gen1` family. They are
 highly degenerate and rank-deficient, strict complementarity fails, and a
@@ -457,7 +465,7 @@ The fallback is narrow by construction, and does not fire when:
 
 | | why |
 |---|---|
-| the class is not LP (`P ≠ 0`) | a stalling convex QP is a different, unmeasured population |
+| the class is not LP or convex QP | a QCQP goes to the conic arm, which has its own reroute: on a numerical failure only, and without a `convex_fallback` record |
 | the solve certified (`Optimal Solution Found`) | there is nothing to improve, and a second solve would double the cost of every LP |
 | the status is infeasible or unbounded | those verdicts carry a *verified* certificate (see below); a second solve must not overwrite a proof |
 | `solver_selection` names an engine | a named engine keeps its verdict — that is what makes the stall observable |
