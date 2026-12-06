@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 
 import numpy as np
 import pytest
@@ -598,6 +599,46 @@ def test_render_gamsconfig_created():
     assert "NLP" in text
 
 
+#: Launcher paths YAML gives meaning to when written unquoted. On the old
+#: plain-scalar snippet ": " and a leading "- " were parse errors and " #"
+#: silently cut the path at the comment; the others pin that quoting does not
+#: mangle ordinary, quoted, backslashed or non-ASCII paths.
+YAML_HOSTILE_PATHS = (
+    "/Users/me/GAMS: config/pounce-gams-link",
+    "/home/me/run #2/pounce-gams-link",
+    "- gams/pounce-gams-link",
+    "/home/o'neil/pounce-gams-link",
+    r"C:\Users\me\Documents\GAMS\pounce-gams-link.cmd",
+    "/home/jos\u00e9/pounce-gams-link",
+    "/opt/pounce-gams-link",
+)
+
+
+@pytest.mark.parametrize("script_path", YAML_HOSTILE_PATHS)
+def test_gamsconfig_snippet_round_trips_script_path(script_path):
+    yaml = pytest.importorskip("yaml")
+    data = yaml.safe_load(register.gamsconfig_snippet(script_path))
+    entry = data["solverConfig"][0][register.SOLVER_NAME]
+    assert entry["scriptName"] == script_path
+    assert entry["modelTypes"] == list(register.MODEL_TYPES)
+
+
+@pytest.mark.parametrize("script_path", YAML_HOSTILE_PATHS)
+def test_render_gamsconfig_created_round_trips_script_path(script_path):
+    yaml = pytest.importorskip("yaml")
+    text, action = register.render_gamsconfig(None, script_path)
+    assert action == "created"
+    data = yaml.safe_load(text)
+    assert data["solverConfig"][0][register.SOLVER_NAME]["scriptName"] == script_path
+
+
+def test_gamsconfig_snippet_refuses_line_break_in_path():
+    # Single-quoted YAML folds a line break into a space, which would register
+    # a different path than the launcher was written to.
+    with pytest.raises(ValueError, match="line break"):
+        register.gamsconfig_snippet("/tmp/a\nb/pounce-gams-link")
+
+
 def test_gamsconfig_snippet_lists_only_continuous_types():
     snippet = register.gamsconfig_snippet()
     assert "NLP" in snippet and "DNLP" in snippet and "RMINLP" in snippet
@@ -650,6 +691,63 @@ def test_write_and_unregister_round_trip(tmp_path):
     result = register.unregister(tmp_path)
     assert result["removed"] is True
     assert not written["script"].exists()
+
+
+#: Existing configs that already carry a top-level solverConfig key, in the
+#: spellings a hand-written file may use.
+CONFIGS_WITH_SOLVER_CONFIG = (
+    "solverConfig:\n  - othersolver:\n      scriptName: /x/other\n      modelTypes:\n        - LP\n",
+    "'solverConfig':\n- othersolver:\n    scriptName: /x/other\n",
+    "commandLineParameters:\n  - lo: 3\nsolverConfig :\n  - othersolver:\n      scriptName: /x\n",
+)
+
+
+@pytest.mark.parametrize("existing", CONFIGS_WITH_SOLVER_CONFIG)
+def test_render_gamsconfig_without_pyyaml_refuses_a_second_solver_config(
+    monkeypatch, existing
+):
+    # Appending would write a second solverConfig key, and GAMS ignores the
+    # whole file then ("Section solverConfig appeared a second time"),
+    # dropping every solver already registered in it.
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    with pytest.raises(register.GamsConfigMergeError, match="PyYAML"):
+        register.render_gamsconfig(existing, "/opt/pounce-gams-link")
+
+
+def test_render_gamsconfig_without_pyyaml_appends_when_no_solver_config(monkeypatch):
+    yaml = pytest.importorskip("yaml")
+    existing = "commandLineParameters:\n  - lo: 3\n"
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    text, action = register.render_gamsconfig(existing, "/opt/run #2/pounce-gams-link")
+    monkeypatch.undo()
+    assert action == "merged"
+    data = yaml.safe_load(text)
+    assert data["commandLineParameters"] == [{"lo": 3}]
+    entry = data["solverConfig"][0][register.SOLVER_NAME]
+    assert entry["scriptName"] == "/opt/run #2/pounce-gams-link"
+
+
+def test_write_registration_without_pyyaml_refusal_leaves_files_alone(
+    monkeypatch, tmp_path
+):
+    config = tmp_path / "gamsconfig.yaml"
+    existing = CONFIGS_WITH_SOLVER_CONFIG[0]
+    config.write_text(existing)
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    with pytest.raises(register.GamsConfigMergeError):
+        register.write_registration(tmp_path)
+    assert config.read_text() == existing
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["gamsconfig.yaml"]
+
+
+def test_cli_register_without_pyyaml_reports_the_refusal(monkeypatch, tmp_path, capsys):
+    from pounce import _gams_cli
+
+    (tmp_path / "gamsconfig.yaml").write_text(CONFIGS_WITH_SOLVER_CONFIG[0])
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    assert _gams_cli.main(["register", "--config-dir", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "PyYAML" in err and "scriptName:" in err
 
 
 def test_write_registration_merges_into_existing(tmp_path):

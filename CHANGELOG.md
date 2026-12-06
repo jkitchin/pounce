@@ -173,6 +173,26 @@ changes.
     23 s.
 
 ### Fixed
+- **GAMS registration writes a `gamsconfig.yaml` that parses for any launcher
+  path.** `gamsconfig_snippet()` wrote `scriptName` as a plain YAML scalar, so
+  a path containing `: ` or starting with `- ` made the file unparseable, and
+  one containing ` #` was silently cut at the comment, registering a launcher
+  that does not exist. The snippet is what `pounce-gams-link` writes when there
+  is no existing config, and what it appends when PyYAML is missing. It now
+  writes a single-quoted scalar, and refuses a path with a line break rather
+  than register a different one. Without PyYAML, registering into a config
+  that already has a `solverConfig` section appended a second one, and GAMS
+  then ignores the whole file ("Section solverConfig appeared a second
+  time"), so the solvers registered there before stopped working too. It
+  now refuses with a message saying to install PyYAML (part of
+  the `[gams]` extra) or add the entry by hand, and leaves both files alone.
+- **`gams/install.sh` on macOS re-signs the libraries it rewrites.** It ran
+  `install_name_tool` and stopped there. On toolchains where that leaves the
+  ad-hoc signature invalid, macOS kills GAMS on `dlopen` ("Code Signature
+  Invalid"); a current one (arm64, ld-27037) keeps it valid.
+  `make -C gams install` already re-signed. The script also no longer aborts
+  under `pipefail` when `otool -L` lists no `libpounce_cinterface` entry,
+  while an `otool` failure still stops it.
 - **`mode="path"` factors the released matrix once per release.** After
   the path released a bound, every later solve built a new diagonal, and
   the factorization cache keys on the diagonal's tag, so every solve

@@ -18,7 +18,11 @@ from pathlib import Path
 def _cmd_register(args) -> int:
     from pounce.gams import register
 
-    written = register.write_registration(args.config_dir)
+    try:
+        written = register.write_registration(args.config_dir)
+    except register.GamsConfigMergeError as e:
+        print(f"pounce-gams register: {e}", file=sys.stderr)
+        return 1
     action = written["action"]
     verb = {
         "created": "Created",
