@@ -10,6 +10,20 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Post-solve statistics for C sessions.** `IpoptCreateSolver` consumes the
+  `IpoptProblem`, so a session could not call `GetIpoptIterCount` or any other
+  post-solve accessor. `IpoptSolverGetIterCount`, `IpoptSolverGetSolveTime`,
+  `IpoptSolverGetPrimalInf`, `IpoptSolverGetDualInf`, `IpoptSolverGetComplInf`,
+  `IpoptSolverGetRestorationStats` and `IpoptSolverGetLinearSolverStats` read
+  the session's most recent solve through those same accessors, so the two
+  families cannot disagree. They do not need a converged factor: a solve that
+  stopped at `max_iter` still reports its iterations and residuals, and one
+  the session refuses (a NULL `x`) reads as never solved rather than
+  reporting the previous solve's numbers. This is
+  the native piece Pounce.jl's planned MOI sensitivity mode needs for
+  `MOI.BarrierIterations` and solve time; counting iterations in an
+  intermediate callback instead is wrong for a solve with more than one
+  attempt.
 - **Pounce.jl: sensitivity sessions.** `Pounce.IpoptSolver` wraps the native
   factor-once session: `IpoptCreateSolver`, `IpoptSolverSolve`,
   `IpoptSolverGetKktDim`, `IpoptSolverKktSolve[Scaled]`,

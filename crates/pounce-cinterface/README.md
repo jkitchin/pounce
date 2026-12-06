@@ -166,7 +166,11 @@ POUNCE extensions:
   `IpoptSolverKktSolveScaled`, `IpoptSolverParametricStep`,
   `IpoptSolverReducedHessian`, `IpoptFreeSolver`. Reuses the converged KKT
   factor across parametric sweeps, reduced-Hessian queries, and raw
-  back-solves. The classic `IpoptSolve` API is unchanged and unaffected. See
+  back-solves. Post-solve statistics for the session's last solve:
+  `IpoptSolverGetIterCount`, `IpoptSolverGetSolveTime`,
+  `IpoptSolverGetPrimalInf`, `IpoptSolverGetDualInf`,
+  `IpoptSolverGetComplInf`, `IpoptSolverGetRestorationStats`,
+  `IpoptSolverGetLinearSolverStats`. The classic `IpoptSolve` API is unchanged and unaffected. See
   [`docs/src/sessions.md`](../../docs/src/sessions.md) for the
   walkthrough.
 

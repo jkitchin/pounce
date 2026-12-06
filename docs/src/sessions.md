@@ -135,6 +135,9 @@ IpoptSolverParametricStep(sol, 2, pins, deltas, dx);
 double hr[2 * 2];                           /* column-major dense   */
 IpoptSolverReducedHessian(sol, 2, pins, 1.0, hr);   /* writes -H_R */
 
+Index iters = IpoptSolverGetIterCount(sol); /* the solve's statistics */
+double secs = IpoptSolverGetSolveTime(sol); /* (no factor needed)     */
+
 IpoptFreeSolver(sol);
 ```
 

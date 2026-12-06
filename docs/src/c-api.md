@@ -382,7 +382,14 @@ between operations. `IpoptSolverSolve` solves; `IpoptSolverGetKktDim`,
 `IpoptSolverKktSolve` (natural units) and `IpoptSolverKktSolveScaled` (the
 solver's internal scaling) back-solve against the factor;
 `IpoptSolverParametricStep` and `IpoptSolverReducedHessian` answer
-first-order sensitivity questions; `IpoptFreeSolver` releases it. A session
+first-order sensitivity questions; `IpoptFreeSolver` releases it. Because the
+problem handle is gone, the post-solve statistics have session versions:
+`IpoptSolverGetIterCount`, `IpoptSolverGetSolveTime`,
+`IpoptSolverGetPrimalInf`, `IpoptSolverGetDualInf`, `IpoptSolverGetComplInf`,
+`IpoptSolverGetRestorationStats` and `IpoptSolverGetLinearSolverStats` report
+exactly what their `GetIpopt*` / `GetPounce*` counterparts would for the
+session's most recent solve (from 0.21). They need no converged factor, so a
+solve stopped at `max_iter` still reports how far it got. A session
 solve does not run the second-opinion ladder that `IpoptSolve` does. The
 walkthrough is [Sessions](sessions.md). A problem with complementarity pairs
 is refused: `IpoptCreateSolver` returns `NULL` and leaves the handle with
