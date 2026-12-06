@@ -1434,6 +1434,46 @@ enum ApplicationReturnStatus IpoptSolverSolve(
  */
 Index IpoptSolverGetKktDim(IpoptSolver solver);
 
+/* Post-solve statistics for a session.
+ *
+ * GetIpoptIterCount and the other post-solve accessors take an
+ * IpoptProblem, which IpoptCreateSolver consumed. These are the same
+ * accessors for the session's most recent IpoptSolverSolve, and report
+ * exactly what the plain ones would for that solve. They do not need a
+ * converged factor: a solve that stopped at max_iter still has its
+ * statistics. Before any solve, on a NULL handle, and after a solve that
+ * returned Internal_Error, they read as never solved (zeros; FALSE from
+ * IpoptSolverGetLinearSolverStats). Available from POUNCE 0.21. */
+
+/** Iterations of the most recent solve. */
+Index  IpoptSolverGetIterCount(IpoptSolver solver);
+
+/** Wall-clock seconds of the most recent solve. */
+Number IpoptSolverGetSolveTime(IpoptSolver solver);
+
+/** Final primal infeasibility of the most recent solve. */
+Number IpoptSolverGetPrimalInf(IpoptSolver solver);
+
+/** Final dual infeasibility of the most recent solve. */
+Number IpoptSolverGetDualInf(IpoptSolver solver);
+
+/** Final complementarity error of the most recent solve. */
+Number IpoptSolverGetComplInf(IpoptSolver solver);
+
+/** As GetPounceRestorationStats; any pointer may be NULL. */
+void IpoptSolverGetRestorationStats(
+    IpoptSolver solver,
+    Index*      calls,
+    Index*      inner_iters,
+    Index*      outer_iters,
+    Number*     wall_secs);
+
+/** As GetPounceLinearSolverStats: FALSE, leaving `stats` untouched,
+ *  before any solve or when the backend reported no summary. */
+Bool IpoptSolverGetLinearSolverStats(
+    IpoptSolver              solver,
+    PounceLinearSolverStats* stats);
+
 /**
  * Apply the converged KKT factor to `rhs` (length = KKT dim).
  * Writes the result into `lhs`. Returns 1 (TRUE) on success,
