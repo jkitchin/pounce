@@ -446,7 +446,10 @@ end
             (m, x, y, q) -> set_attribute(m, Pounce.RecordIterationHistory(), true),
             "RecordIterationHistory",
         )
-        refused((m, x, y, q) -> @constraint(m, [x, y] in MOI.Complements(2)), "complementarity")
+        # Older libraries cannot declare complementarity at all.
+        if Pounce.supports_complementarity()
+            refused((m, x, y, q) -> @constraint(m, [x, y] in MOI.Complements(2)), "complementarity")
+        end
         oracle = MOI.VectorNonlinearOracle(;
             dimension = 2,
             l = [-Inf],
