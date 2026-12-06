@@ -13,8 +13,9 @@
 //! with the session, and compares every deterministic field. The branches
 //! covered: never solved; converged; stopped at `max_iter` (statistics but
 //! no converged factor); restoration entered (the restoration counters
-//! nonzero, which a clean solve never reaches); and a second solve on the
-//! same session replacing the first's numbers.
+//! nonzero, which a clean solve never reaches); a second solve on the
+//! same session replacing the first's numbers; and a refused solve clearing
+//! them rather than leaving them to be read as its own.
 
 // Test code: a panicking unwrap/expect is the test failing, as intended.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -405,5 +406,40 @@ fn a_second_solve_replaces_the_first_solves_statistics() {
     let mut x = x1;
     let status = session_solve(s, &mut x);
     assert_eq!(read(s, status), want);
+    unsafe { IpoptFreeSolver(s) };
+}
+
+/// A solve the session refuses up front (here a NULL `x`) never ran, so it
+/// has no statistics; it must not leave the previous solve's behind, which
+/// would read as this solve's.
+#[test]
+fn a_refused_solve_leaves_no_stale_statistics() {
+    let s = new_session(&[], None);
+    let mut x = X0;
+    let status = session_solve(s, &mut x);
+    assert_eq!(read(s, status), plain(&[], None, X0));
+
+    let refused = unsafe {
+        IpoptSolverSolve(
+            s,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) as Index
+    };
+    assert_eq!(refused, -11, "Invalid_Problem_Definition");
+    let after = read(s, refused);
+    assert_eq!(
+        (after.iters, after.primal_inf, after.dual_inf, after.compl_inf),
+        (0, 0.0, 0.0, 0.0),
+        "{after:?}"
+    );
+    assert_eq!(after.resto, (0, 0, 0));
+    assert_eq!(after.linsol, None);
+    assert_eq!(unsafe { IpoptSolverGetSolveTime(s) }, 0.0);
     unsafe { IpoptFreeSolver(s) };
 }

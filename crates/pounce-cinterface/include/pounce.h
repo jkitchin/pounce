@@ -1441,9 +1441,12 @@ Index IpoptSolverGetKktDim(IpoptSolver solver);
  * accessors for the session's most recent IpoptSolverSolve, and report
  * exactly what the plain ones would for that solve. They do not need a
  * converged factor: a solve that stopped at max_iter still has its
- * statistics. Before any solve, on a NULL handle, and after a solve that
- * returned Internal_Error, they read as never solved (zeros; FALSE from
- * IpoptSolverGetLinearSolverStats). Available from POUNCE 0.21. */
+ * statistics. They read as never solved (zeros; FALSE from
+ * IpoptSolverGetLinearSolverStats) before any solve, on a NULL handle,
+ * and after a solve that never ran: refused up front (a NULL `x`, say,
+ * returning Invalid_Problem_Definition) or aborted by an internal panic
+ * (Internal_Error). A refused solve does not leave the previous solve's
+ * numbers behind. Available from POUNCE 0.21. */
 
 /** Iterations of the most recent solve. */
 Index  IpoptSolverGetIterCount(IpoptSolver solver);

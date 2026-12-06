@@ -598,9 +598,12 @@ pub unsafe extern "C" fn IpoptSolverReducedHessian(
 //
 // Unlike the sensitivity calls they do not need a factor: a solve that
 // ran to completion without converging (`max_iter` hit, say) still has
-// statistics. Before any solve, and after one that was abandoned with
-// `Internal_Error` (a caught panic, an invalid problem), they read as
-// "never solved": zeros, and FALSE from `IpoptSolverGetLinearSolverStats`.
+// statistics. Before any solve, and after one that never ran (refused up
+// front with `Invalid_Problem_Definition`, or a caught panic reported as
+// `Internal_Error`), they read as "never solved": zeros, and FALSE from
+// `IpoptSolverGetLinearSolverStats`. `IpoptSolverSolve` clears the
+// previous `LastSolve` before it tries, so a refused solve cannot leave
+// the last one's numbers to be read as its own.
 // ----------------------------------------------------------------------
 
 /// The session's problem, as the handle type the plain accessors take, or
