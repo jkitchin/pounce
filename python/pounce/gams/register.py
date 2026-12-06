@@ -20,6 +20,7 @@ registration survives GAMS upgrades.
 from __future__ import annotations
 
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -43,6 +44,14 @@ def _yaml_single_quoted(value: str) -> str:
     if "\n" in value or "\r" in value:
         raise ValueError(f"line break in gamsconfig.yaml value: {value!r}")
     return "'" + value.replace("'", "''") + "'"
+
+
+class GamsConfigMergeError(RuntimeError):
+    """An existing ``gamsconfig.yaml`` cannot be merged without PyYAML."""
+
+
+#: A top-level ``solverConfig`` key: at column 0, optionally quoted.
+_SOLVER_CONFIG_KEY = re.compile(r"""^(?:solverConfig|'solverConfig'|"solverConfig")\s*:""", re.M)
 
 
 def gamsconfig_snippet(script_path: str | Path = "pounce-gams-link") -> str:
@@ -81,8 +90,12 @@ def render_gamsconfig(existing: str | None, script_path: str | Path) -> tuple[st
     ``"created"`` (no prior file), ``"merged"`` (POUNCE added alongside other
     solvers), or ``"replaced"`` (a prior POUNCE entry was updated in place).
 
-    Other solvers and unrelated top-level keys are preserved.  Falls back to a
-    plain appended snippet when PyYAML is unavailable.
+    Other solvers and unrelated top-level keys are preserved.  Without PyYAML
+    the snippet is appended, which is only valid YAML when the file has no
+    top-level ``solverConfig`` key yet. GAMS ignores a file with a second one
+    ("Section solverConfig appeared a second time"), every solver in it
+    included, so when the file already has one, this raises :class:`GamsConfigMergeError`
+    instead of writing it.
     """
     script_path = str(script_path)
     entry = _pounce_solver_entry(script_path)
@@ -93,8 +106,15 @@ def render_gamsconfig(existing: str | None, script_path: str | Path) -> tuple[st
     try:
         import yaml
     except Exception:
-        # No PyYAML: append the snippet and report it as a merge. The user may
-        # need to hand-resolve a duplicate solverConfig key.
+        # No PyYAML: appending is only safe when the file has no top-level
+        # solverConfig key yet. A second one would be a duplicate key.
+        if _SOLVER_CONFIG_KEY.search(existing):
+            raise GamsConfigMergeError(
+                "gamsconfig.yaml already has a solverConfig section, and merging "
+                "POUNCE into it needs PyYAML. Install it (pip install "
+                "'pounce-solver[gams]', or pip install pyyaml) and register again, "
+                "or add the entry by hand:\n\n" + gamsconfig_snippet(script_path)
+            )
         return existing.rstrip() + "\n\n" + gamsconfig_snippet(script_path), "merged"
 
     data = yaml.safe_load(existing)
@@ -181,13 +201,15 @@ def write_registration(directory: str | Path | None = None) -> dict[str, object]
 
     windows = os.name == "nt"
     script = out / ("pounce-gams-link.cmd" if windows else "pounce-gams-link")
+    config = out / "gamsconfig.yaml"
+    existing = config.read_text() if config.exists() else None
+    # Rendered before anything is written, so a refused merge leaves no
+    # launcher behind.
+    text, action = render_gamsconfig(existing, script_path=str(script))
+
     script.write_text(run_script(windows=windows))
     if not windows:
         script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-    config = out / "gamsconfig.yaml"
-    existing = config.read_text() if config.exists() else None
-    text, action = render_gamsconfig(existing, script_path=str(script))
     config.write_text(text)
 
     return {"config": config, "script": script, "action": action, "config_dir": out}
