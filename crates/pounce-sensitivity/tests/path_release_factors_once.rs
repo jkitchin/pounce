@@ -8,9 +8,12 @@
 //! the factorization only when they are handed the same diagonal vector.
 //!
 //! The QP below releases one bound and then holds two variables under
-//! that one released set. The test counts the factorizations the linear
-//! solver records during the path and checks the answer against the
-//! exact solution, which for a QP the path reproduces.
+//! that one released set. The tests count the factorizations the linear
+//! solver records during the path and check the answer against the
+//! exact solution, which for a QP the path reproduces. One test puts the
+//! released limit on `x2` itself and the other on a constraint row
+//! `x2 <= 1`, whose release takes its term off the `s` diagonal instead
+//! of the `x` one.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -37,6 +40,9 @@ const OFFSET: Number = 0.5;
 ///      0 <= x1 <= 1,  0 <= x2 <= 1
 /// ```
 ///
+/// With `limit_row` set, `x2`'s upper limit is the constraint row
+/// `g1 = x2 <= 1` rather than a bound on the variable.
+///
 /// The solution is `x1 = clamp(p)` and `x2 = clamp(2 p + OFFSET)`. At
 /// `p = 0.8` the upper bound on `x2` is active and the one on `x1` is
 /// not. Moving `p` down to `-0.5` releases `x2`'s upper bound at
@@ -44,14 +50,16 @@ const OFFSET: Number = 0.5;
 /// from `p = -0.25`.
 struct ReleaseThenHolds {
     p_nominal: Number,
+    limit_row: bool,
 }
 
 impl TNLP for ReleaseThenHolds {
     fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        let rows = if self.limit_row { 2 } else { 1 };
         Some(NlpInfo {
             n: 3,
-            m: 1,
-            nnz_jac_g: 1,
+            m: rows,
+            nnz_jac_g: rows,
             nnz_h_lag: 4,
             index_style: IndexStyle::C,
         })
@@ -61,11 +69,15 @@ impl TNLP for ReleaseThenHolds {
         b.x_l[0] = 0.0;
         b.x_u[0] = 1.0;
         b.x_l[1] = 0.0;
-        b.x_u[1] = 1.0;
+        b.x_u[1] = if self.limit_row { 1.0e19 } else { 1.0 };
         b.x_l[2] = -1.0e19;
         b.x_u[2] = 1.0e19;
         b.g_l[0] = self.p_nominal;
         b.g_u[0] = self.p_nominal;
+        if self.limit_row {
+            b.g_l[1] = -1.0e19;
+            b.g_u[1] = 1.0;
+        }
         true
     }
 
@@ -91,6 +103,9 @@ impl TNLP for ReleaseThenHolds {
 
     fn eval_g(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
         g[0] = x[2];
+        if self.limit_row {
+            g[1] = x[1];
+        }
         true
     }
 
@@ -99,8 +114,12 @@ impl TNLP for ReleaseThenHolds {
             SparsityRequest::Structure { irow, jcol } => {
                 irow[0] = 0;
                 jcol[0] = 2;
+                if self.limit_row {
+                    irow[1] = 1;
+                    jcol[1] = 1;
+                }
             }
-            SparsityRequest::Values { values } => values[0] = 1.0,
+            SparsityRequest::Values { values } => values.fill(1.0),
         }
         true
     }
@@ -163,12 +182,18 @@ fn factorizations(solver: &Solver) -> u64 {
         .map_or(0, |s| s.n_factors)
 }
 
-#[test]
-fn the_released_matrix_is_factored_once_for_every_solve_under_it() {
+/// Solves at `p = 0.8`, follows the path to `p = -0.5`, checks the
+/// breakpoints and the end point, and returns the factorizations the
+/// path took.
+fn path_factorizations(limit_row: bool) -> u64 {
     let (p0, dp) = (0.8, -1.3);
+    let nlp = ReleaseThenHolds {
+        p_nominal: p0,
+        limit_row,
+    };
     let mut solver = Solver::new(
         configured(),
-        Rc::new(RefCell::new(ReleaseThenHolds { p_nominal: p0 })) as Rc<RefCell<dyn TNLP>>,
+        Rc::new(RefCell::new(nlp)) as Rc<RefCell<dyn TNLP>>,
     );
     let status = solver.solve();
     assert!(
@@ -188,13 +213,18 @@ fn the_released_matrix_is_factored_once_for_every_solve_under_it() {
     let used = factorizations(&solver) - before;
 
     // The release, then the two holds, in that order.
+    let released_row = if limit_row { RELEASED_LIMIT_ROW } else { 1 };
     let events: Vec<(usize, bool, bool)> = segs
         .iter()
         .map(|s| (s.var_row, s.lower, s.pinned))
         .collect();
     assert_eq!(
         events,
-        vec![(1, false, false), (0, true, true), (1, true, true)],
+        vec![
+            (released_row, false, false),
+            (0, true, true),
+            (1, true, true)
+        ],
         "breakpoints: {segs:?}",
     );
     let at: Vec<Number> = segs.iter().map(|s| s.at).collect();
@@ -207,9 +237,31 @@ fn the_released_matrix_is_factored_once_for_every_solve_under_it() {
         x[0].abs() < 1e-8 && x[1].abs() < 1e-8,
         "x = {x:?}, want [0, 0]"
     );
+    used
+}
 
-    // Two factorizations: the matrix at the base point, which the first
-    // solve of the path factors, and the released matrix, which every
-    // solve after the release shares.
-    assert_eq!(used, 2, "factorizations during the path");
+/// The primal row of `g1`'s slack: past the three variables, and the
+/// only inequality row.
+const RELEASED_LIMIT_ROW: usize = 3;
+
+// Two factorizations in both tests: the matrix at the base point, which
+// the first solve of the path factors, and the released matrix, which
+// every solve after the release shares.
+
+#[test]
+fn the_released_matrix_is_factored_once_for_every_solve_under_it() {
+    assert_eq!(
+        path_factorizations(false),
+        2,
+        "factorizations during the path"
+    );
+}
+
+#[test]
+fn a_released_constraint_limit_is_factored_once_too() {
+    assert_eq!(
+        path_factorizations(true),
+        2,
+        "factorizations during the path"
+    );
 }
