@@ -55,7 +55,7 @@ cp "$SOLVER_LIB" "$GAMS_PATH/"
 # in the same directory.
 if [ "$UNAME" = "Darwin" ]; then
     OLD_PATH=$(otool -L "$GAMS_PATH/libGamsPounce.dylib" \
-        | grep libpounce_cinterface | awk '{print $1}')
+        | grep libpounce_cinterface | awk '{print $1}' || true)
     if [ -n "$OLD_PATH" ]; then
         echo "Rewriting libpounce_cinterface path: $OLD_PATH → @loader_path/libpounce_cinterface.dylib"
         install_name_tool -change \

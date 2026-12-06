@@ -19,6 +19,7 @@ registration survives GAMS upgrades.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -42,7 +43,7 @@ def gamsconfig_snippet(script_path: str | Path = "pounce-gams-link") -> str:
     return f"""\
 solverConfig:
   - {SOLVER_NAME}:
-      scriptName: {script_path}
+      scriptName: {json.dumps(str(script_path))}
       modelTypes:
 {model_types}
 """

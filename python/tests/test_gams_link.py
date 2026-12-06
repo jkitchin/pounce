@@ -598,6 +598,21 @@ def test_render_gamsconfig_created():
     assert "NLP" in text
 
 
+@pytest.mark.parametrize(
+    "script_path",
+    [
+        "/opt/My Tools: v2/pounce-gams-link",
+        "/home/me/run #3/pounce-gams-link",
+        "- odd/pounce-gams-link",
+        r"C:\Users\me\GAMS\pounce-gams-link.cmd",
+    ],
+)
+def test_gamsconfig_snippet_survives_yaml_special_paths(script_path):
+    yaml = pytest.importorskip("yaml")
+    data = yaml.safe_load(register.gamsconfig_snippet(script_path))
+    assert data["solverConfig"][0]["pounce"]["scriptName"] == script_path
+
+
 def test_gamsconfig_snippet_lists_only_continuous_types():
     snippet = register.gamsconfig_snippet()
     assert "NLP" in snippet and "DNLP" in snippet and "RMINLP" in snippet
