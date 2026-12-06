@@ -1,0 +1,341 @@
+id = "sqp"
+title = "Active-set SQP"
+summary = """The alternative NLP engine, chosen with algorithm=active-set-sqp. Each outer iteration solves a quadratic model of the problem with the pounce-qp active-set solver, warm-started from the previous working set, and accepts the step through a filter or an l1-merit line search. It shines on sequences of related solves, where the working set carries over; a nonconvex model gets several rescue steps before the solver gives up."""
+
+[[node]]
+id = "selected"
+label = "algorithm=active-set-sqp"
+kind = "input"
+desc = """You asked for the SQP engine with algorithm=active-set-sqp. On a library or Python solve, solver_selection=qp-active-set selects it too; the CLI sends that value on an LP or convex QP to the convex active-set QP instead. Under the CLI's default solver_selection=auto, an LP or convex QP still goes to the convex arm and never reaches this sheet."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::SqpAlgorithm", "crates/pounce-algorithm/src/application.rs::apply_sqp_options"]
+docs = ["active-set-sqp.md#2-switching-to-the-sqp-path", "active-set-sqp.md#1-when-to-use-the-active-set-sqp"]
+options = ["algorithm", "solver_selection"]
+rank = 0
+
+[[node]]
+id = "size_check"
+label = "Large model?"
+kind = "decision"
+desc = """A cold active-set QP changes its working set one constraint at a time, which is too slow on large models. When n + m is at least 5000 and you did not set ipm_sqp_handover, the solve runs the interior point and hands its iterate over to the SQP instead; ipm_sqp_handover=no forces the cold SQP."""
+code = ["crates/pounce-algorithm/src/application.rs::AUTO_HANDOVER_MIN_DIM"]
+docs = ["crossover.md#handing-over-before-convergence-ipm_sqp_handover"]
+options = ["ipm_sqp_handover"]
+issues = [1061]
+rank = 1
+
+[[node]]
+id = "ipm_handover"
+label = "IPM, then hand over"
+kind = "retry"
+desc = """The interior point runs with the IPM-to-SQP handover on. If a handover attempt is accepted the active-set SQP produces the answer; if every attempt declines, the converged interior point is the answer."""
+code = ["crates/pounce-algorithm/src/application.rs::AUTO_HANDOVER_MIN_DIM"]
+docs = ["crossover.md#handing-over-before-convergence-ipm_sqp_handover"]
+options = ["ipm_sqp_handover"]
+issues = [1061]
+sheet = "nlp"
+rank = 2
+
+[[node]]
+id = "warm_start"
+label = "Start point & working set"
+kind = "step"
+desc = """The SQP starts from your x0, or from a warm start: a previous point, its multipliers and its active working set. Carrying the working set across a sequence of related solves is what makes the first step QP cheap. The problem is evaluated through the same scaled NLP chain the interior point uses."""
+code = ["crates/pounce-algorithm/src/sqp/warm_start.rs::classify_working_set", "crates/pounce-algorithm/src/sqp/ipopt_adapter.rs::IpoptNlpAdapter", "crates/pounce-algorithm/src/sqp/iterates.rs"]
+docs = ["active-set-sqp.md#3-the-working-set-warm-start-contract"]
+rank = 2
+
+[[node]]
+id = "kkt_check"
+label = "Converged?"
+kind = "decision"
+desc = """At the top of every outer iteration the KKT residuals of the true NLP are measured. The solve has converged when stationarity meets both sqp_tol (relative to Ipopt's multiplier scale) and sqp_dual_inf_tol, and the constraint violation meets sqp_constr_viol_tol. A non-finite residual or objective stops the solve as an invalid number."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::check_kkt", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::dual_scale"]
+docs = ["active-set-sqp.md#sqp-specific-options"]
+options = ["sqp_tol", "sqp_dual_inf_tol", "sqp_constr_viol_tol", "sqp_max_iter", "max_wall_time"]
+issues = [876, 1191]
+exits = ["InvalidNumberDetected", "MaximumIterationsExceeded", "MaximumWallTimeExceeded"]
+rank = 3
+
+[[node]]
+id = "second_order"
+label = "Negative-curvature escape"
+kind = "retry"
+desc = """First-order KKT is not enough: before reporting success, the exact Lagrangian Hessian is searched for a feasible direction of negative curvature, even when steps used a quasi-Newton Hessian. If stepping along one lowers the true objective, the solver moves there and keeps iterating, up to a small fixed number of escapes."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::negative_curvature_at_kkt_point", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::exhibit_better_point"]
+issues = [856]
+rank = 4
+
+[[node]]
+id = "hessian"
+label = "Hessian for the step QP"
+kind = "step"
+desc = """sqp_hessian picks the QP Hessian: the exact Lagrangian Hessian (default, may be indefinite), a dense Powell-damped BFGS, or L-BFGS. hessian_approximation=limited-memory chooses damped BFGS up to sqp_dense_hessian_max_n variables and L-BFGS above it, where L-BFGS goes to the QP in a lifted low-rank form that keeps it sparse. On a linearly constrained model, a quasi-Newton Hessian is scaled by a curvature probe before the first QP."""
+code = ["crates/pounce-algorithm/src/sqp/options.rs::SqpHessianSource", "crates/pounce-algorithm/src/sqp/bfgs.rs::DampedBfgs", "crates/pounce-algorithm/src/sqp/lbfgs.rs::LBfgs", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::curvature_pair"]
+docs = ["active-set-sqp.md#6-choosing-a-hessian-source"]
+options = ["sqp_hessian", "hessian_approximation", "sqp_dense_hessian_max_n", "sqp_lbfgs_max_history"]
+issues = [358, 1054]
+rank = 4
+
+[[node]]
+id = "proximal"
+label = "Proximal term (optional)"
+kind = "step"
+desc = """With sqp_proximal > 0, near convergence (within sqp_local_phase_tol) the step QP's Hessian gets an adaptive shift rho*I sized by how badly the previous Hessian model predicted the last step. It vanishes when the model is accurate and shortens steps when it is not, which helps a partly inexact Hessian. Off by default."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::next_proximal", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::model_error"]
+docs = ["active-set-sqp.md#inexact-hessians-sqp_proximal-gh1206"]
+options = ["sqp_proximal", "sqp_local_phase_tol"]
+issues = [1206]
+rank = 5
+
+[[node]]
+id = "step_qp"
+label = "Step QP (pounce-qp)"
+kind = "engine"
+desc = """The linearized constraints and the Hessian form a QP whose solution is the step and new multiplier estimates. pounce-qp solves it with a parametric active-set method warm-started from the previous working set, with tolerances scaled to the QP's data. A warm solve that fails is retried cold, and a stuck quasi-Newton Hessian is reset; large cold QPs can be seeded by the convex interior point."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::solve_step_qp", "crates/pounce-algorithm/src/sqp/qp_assembly.rs::SqpQpData", "crates/pounce-qp/src/solver.rs::ParametricActiveSetSolver", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::ipm_seeded_step_qp"]
+docs = ["active-set-sqp.md#sqp-specific-options"]
+options = ["sqp_qp_max_iter", "sqp_qp_anti_cycling", "sqp_qp_feas_tol", "sqp_qp_opt_tol", "sqp_qp_certify_second_order"]
+issues = [349, 855]
+rank = 6
+
+[[node]]
+id = "qp_outcome"
+label = "Step QP result?"
+kind = "decision"
+desc = """An optimal step QP goes on to the curvature checks and the line search. An unbounded or infeasible step QP is a statement about the linearization at this point, not yet about your problem, so each gets its own rescue first. A QP whose factorization cannot be repaired ends the solve with the current iterate."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::SqpAlgorithm::optimize_inner"]
+issues = [1173]
+exits = ["SearchDirectionBecomesTooSmall"]
+rank = 7
+
+[[node]]
+id = "unbounded_rescue"
+label = "Unbounded-QP rescue"
+kind = "retry"
+desc = """The QP's unbounded ray is first tested against the true NLP; if the NLP really decreases without bound along it, the solve reports unbounded. Otherwise, with an exact Hessian and constraints, the QP is re-solved convexified (Hessian plus a Gershgorin shift), falling back to a proximal re-solve; with no constraints the proximal step is taken directly."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::ray_certifies_unbounded", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::convexified_step_qp", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::convexifying_shift"]
+issues = [388, 423, 1295]
+exits = ["DivergingIterates"]
+rank = 8
+
+[[node]]
+id = "elastic_step"
+label = "Elastic step"
+kind = "retry"
+desc = """An infeasible step QP is solved in elastic mode, which returns the step that minimizes the linearized l1 violation. If that step reduces the linearized violation it is taken and judged by the line search; the current multipliers are kept. Only when no such reduction is possible, because the point is stationary for the violation, does the solve report local infeasibility."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::linearized_l1_violation", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::ELASTIC_STEP_MIN_GAIN"]
+docs = ["active-set-sqp-warm-start.md#43-phase-1--initial-feasibility--l1-elastic-mode"]
+options = ["sqp_qp_elastic_gamma"]
+issues = [1061]
+exits = ["InfeasibleProblemDetected"]
+rank = 8
+
+[[node]]
+id = "uphill_fix"
+label = "Uphill-step fallback"
+kind = "retry"
+desc = """With an exact, indefinite Hessian the step QP can return a step that goes uphill from an exactly feasible point, which the line search would refuse at every length. The QP is then re-solved with the Hessian convexified, which guarantees a descent direction."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::convexified_step_qp", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::convexifying_shift"]
+issues = [1173]
+rank = 9
+
+[[node]]
+id = "trust_region"
+label = "Trust-region step"
+kind = "retry"
+desc = """A step along negative curvature of the exact Hessian is checked against the true NLP. When the NLP refutes the model at the end of the step, and the model has constraints, the QP is re-solved inside a shrinking box on the unmodified model, keeping the direction; the convexified step is the fallback. Blocked negative-curvature steps the NLP confirms are kept as they are."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::trust_region_step_qp", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::step_has_negative_curvature", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::model_predicts_step"]
+issues = [1295]
+rank = 9
+
+[[node]]
+id = "globalize"
+label = "Line search"
+kind = "decision"
+desc = """sqp_globalization picks how a trial step is accepted. filter (default) is a Fletcher-Leyffer filter on constraint violation and objective, with an Armijo objective test near feasibility. l1-elastic is a Han-Powell backtracking line search on f + nu*violation with an adaptive penalty nu. If no step length is accepted, the solve stops."""
+code = ["crates/pounce-algorithm/src/sqp/filter.rs::filter_line_search", "crates/pounce-algorithm/src/sqp/filter.rs::SqpFilter", "crates/pounce-algorithm/src/sqp/line_search.rs::l1_merit_line_search"]
+docs = ["active-set-sqp.md#5-choosing-a-globalization"]
+options = ["sqp_globalization", "sqp_l1_penalty", "sqp_l1_penalty_safety", "sqp_l1_penalty_max", "sqp_bt_reduction", "sqp_bt_min_alpha"]
+issues = [1191]
+exits = ["SearchDirectionBecomesTooSmall"]
+rank = 10
+
+[[node]]
+id = "soc"
+label = "Second-order correction"
+kind = "retry"
+desc = """When the full step is rejected because it increased the constraint violation (the Maratos effect), the same QP is re-solved with its constraint right-hand side re-centred on the trial point's true violation, warm-started from the step's working set. A corrected step that is accepted brings its own multipliers and working set."""
+code = ["crates/pounce-algorithm/src/sqp/line_search.rs::SocStep"]
+docs = ["active-set-sqp-warm-start.md#41-outer-sqp-loop--filter-line-search-with-maratos-correction"]
+rank = 11
+
+[[node]]
+id = "update"
+label = "Update x, λ, working set"
+kind = "step"
+desc = """The accepted step moves x, the multipliers are blended toward the QP's as (1 - alpha)*lambda + alpha*lambda_qp, and the QP's working set is kept to warm-start the next iteration. A quasi-Newton Hessian takes its update from the gradient change at a fixed multiplier."""
+code = ["crates/pounce-algorithm/src/sqp/sqp_alg.rs::SqpAlgorithm::optimize_inner", "crates/pounce-algorithm/src/sqp/sqp_alg.rs::curvature_pair"]
+docs = ["active-set-sqp.md#3-the-working-set-warm-start-contract"]
+options = ["sqp_print_level"]
+rank = 12
+
+[[node]]
+id = "sqp_answer"
+label = "SQP answer"
+kind = "exit"
+desc = """The final point, multipliers and working set are returned, and the working set can be read back for the next warm start. The solution's engine field reads sqp-active-set; a failed step QP or line search maps to Search_Direction_Becomes_Too_Small."""
+code = ["crates/pounce-algorithm/src/sqp/result.rs", "crates/pounce-algorithm/src/application.rs::apply_sqp_options"]
+docs = ["active-set-sqp.md#confirming-the-engine-actually-ran"]
+exits = ["SolveSucceeded", "MaximumIterationsExceeded", "InfeasibleProblemDetected", "SearchDirectionBecomesTooSmall", "DivergingIterates", "InvalidNumberDetected", "UserRequestedStop", "MaximumWallTimeExceeded", "MaximumCpuTimeExceeded"]
+trace = ["solution.engine == 'sqp-active-set'"]
+rank = 13
+
+[[edge]]
+from = "selected"
+to = "size_check"
+
+[[edge]]
+from = "size_check"
+to = "ipm_handover"
+label = "n + m >= 5000"
+when = "the model has at least 5000 variables plus constraints and ipm_sqp_handover was not set"
+
+[[edge]]
+from = "size_check"
+to = "warm_start"
+label = "cold SQP"
+when = "a smaller model, or ipm_sqp_handover set explicitly"
+
+[[edge]]
+from = "ipm_handover"
+to = "warm_start"
+label = "handover"
+when = "a handover attempt fires: the SQP starts from the interior-point iterate and its active set"
+kind = "optional"
+
+[[edge]]
+from = "warm_start"
+to = "kkt_check"
+label = "x, λ, working set"
+
+[[edge]]
+from = "kkt_check"
+to = "second_order"
+label = "first-order KKT"
+when = "the KKT test passes"
+
+[[edge]]
+from = "second_order"
+to = "sqp_answer"
+label = "no escape"
+when = "no descent direction of negative curvature is found"
+
+[[edge]]
+from = "second_order"
+to = "kkt_check"
+label = "escaped"
+when = "a lower point was found along a negative-curvature direction"
+kind = "retry"
+
+[[edge]]
+from = "kkt_check"
+to = "hessian"
+label = "not yet"
+
+[[edge]]
+from = "hessian"
+to = "proximal"
+kind = "optional"
+when = "sqp_proximal > 0 and the KKT residual is within sqp_local_phase_tol"
+
+[[edge]]
+from = "hessian"
+to = "step_qp"
+
+[[edge]]
+from = "proximal"
+to = "step_qp"
+
+[[edge]]
+from = "step_qp"
+to = "qp_outcome"
+
+[[edge]]
+from = "qp_outcome"
+to = "unbounded_rescue"
+label = "unbounded"
+kind = "fail"
+
+[[edge]]
+from = "qp_outcome"
+to = "elastic_step"
+label = "infeasible"
+kind = "fail"
+
+[[edge]]
+from = "qp_outcome"
+to = "uphill_fix"
+label = "uphill"
+when = "exact Hessian, exactly feasible iterate, and the step goes uphill"
+kind = "optional"
+
+[[edge]]
+from = "qp_outcome"
+to = "trust_region"
+label = "neg. curvature"
+when = "exact Hessian, the step has negative curvature, and the NLP refutes the model at x + p"
+kind = "optional"
+
+[[edge]]
+from = "qp_outcome"
+to = "globalize"
+label = "optimal"
+
+[[edge]]
+from = "unbounded_rescue"
+to = "globalize"
+label = "rescued step"
+
+[[edge]]
+from = "elastic_step"
+to = "globalize"
+label = "elastic step"
+
+[[edge]]
+from = "uphill_fix"
+to = "globalize"
+label = "descent step"
+
+[[edge]]
+from = "trust_region"
+to = "globalize"
+label = "boxed step"
+
+[[edge]]
+from = "globalize"
+to = "soc"
+label = "full step rejected"
+when = "the full step raised the constraint violation and the model has general constraints"
+kind = "optional"
+
+[[edge]]
+from = "soc"
+to = "update"
+label = "corrected step"
+
+[[edge]]
+from = "globalize"
+to = "update"
+label = "accepted"
+
+[[edge]]
+from = "update"
+to = "kkt_check"
+label = "next iteration"
+kind = "retry"
+
+[[edge]]
+from = "globalize"
+to = "sqp_answer"
+label = "no acceptable step"
+kind = "fail"

@@ -1,0 +1,276 @@
+id = "restoration"
+title = "Feasibility restoration"
+summary = """When the main iteration cannot find an acceptable step, pounce solves a
+separate problem: get closer to satisfying the constraints while staying near the
+current point. A nested interior-point solve does this, and its answer either goes back
+to the main loop or becomes the final verdict."""
+
+[[node]]
+id = "soft_resto"
+label = "Soft restoration failed"
+kind = "input"
+desc = """Inside the line search, a cheaper soft-restoration step is tried first (marked s
+or S in the alpha_pr column). Full restoration starts when that step is rejected or
+max_soft_resto_iters is used up."""
+code = ["crates/pounce-algorithm/src/line_search/backtracking.rs::BacktrackingLineSearch::try_soft_resto_step"]
+options = ["max_soft_resto_iters", "soft_resto_pderror_reduction_factor"]
+ipopt = "IpBacktrackingLineSearch.cpp"
+
+[[node]]
+id = "other_entry"
+label = "Other entry routes"
+kind = "input"
+desc = """Restoration is also entered when the step computation fails (for example a
+factorization of a Hessian holding NaN or Inf), when the barrier update's iterate-quality
+guard asks for it, and at iteration 0 under start_with_resto."""
+code = ["crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::iterate"]
+options = ["start_with_resto"]
+ipopt = "IpIpoptAlg.cpp"
+
+[[node]]
+id = "entry_guards"
+label = "Entry guards"
+kind = "decision"
+desc = """Before starting the sub-solve, pounce checks whether it should stop instead. From
+a point that passes the acceptable-level test it stops with Solved_To_Acceptable_Level,
+as Ipopt does, unless the error is still shrinking every iteration. When restoration
+keeps re-entering without progress it stops with Infeasible_Problem_Detected if the
+violation is at least constr_viol_tol, or Error_In_Step_Computation otherwise. Under a
+limited-memory Hessian the quasi-Newton history may first be trimmed and the step
+retried. The hand-off row is marked R."""
+code = [
+  "crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::invoke_restoration",
+  "crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::try_reanchor_before_restoration",
+]
+docs = ["troubleshooting.md#what-pounce-says-when-it-stops-from-a-degenerate-point"]
+options = ["constr_viol_tol"]
+ipopt = "IpBacktrackingLineSearch.cpp"
+exits = ["SolvedToAcceptableLevel", "InfeasibleProblemDetected", "ErrorInStepComputation"]
+trace = ["statistics.restoration_calls > 0"]
+
+[[node]]
+id = "resto_nlp"
+label = "Feasibility problem"
+kind = "step"
+desc = """Each constraint gets a pair of non-negative slacks n, p, so c(x) + n − p = 0 is
+always satisfiable. The objective is ρ·Σ(n + p), the ℓ1 norm of the violation, plus a
+small proximity term that keeps x near the point where restoration started
+(resto_penalty_parameter is ρ, resto_proximity_weight scales the proximity term)."""
+code = ["crates/pounce-restoration/src/resto_nlp.rs::RestoIpoptNlp"]
+options = ["resto_penalty_parameter", "resto_proximity_weight"]
+ipopt = "IpRestoIpoptNLP.cpp"
+
+[[node]]
+id = "resto_init"
+label = "Restoration start"
+kind = "step"
+desc = """The sub-solve starts at the current x and slacks. Its barrier parameter is the
+largest of the current μ and the constraint violations, and each slack pair n, p is set
+in closed form to be centred for that μ."""
+code = [
+  "crates/pounce-restoration/src/init.rs::RestoIterateInitializer",
+  "crates/pounce-restoration/src/init.rs::restoration_mu",
+  "crates/pounce-restoration/src/init.rs::init_slack_pair",
+]
+ipopt = "IpRestoIterateInitializer.cpp"
+
+[[node]]
+id = "inner_ipm"
+label = "Inner interior-point solve"
+kind = "engine"
+sheet = "iteration"
+desc = """The same interior-point iteration runs on the feasibility problem, with its own
+filter and convergence test. Its KKT system is reduced to the size of the original one
+before factorization. Rows print with an r suffix, and max_resto_iter caps successive
+restoration iterations."""
+code = [
+  "crates/pounce-restoration/src/resto_inner_solver.rs::run_inner_resto",
+  "crates/pounce-restoration/src/resto_alg_builder.rs::RestoAlgorithmBuilder",
+  "crates/pounce-restoration/src/aug_resto_system_solver.rs::AugRestoSystemSolver",
+  "crates/pounce-restoration/src/output.rs::RestoIterationOutput",
+]
+options = ["max_resto_iter"]
+ipopt = "IpRestoMinC_1Nrm.cpp"
+trace = ["statistics.restoration_inner_iters > 0"]
+
+[[node]]
+id = "resto_resto"
+label = "Nested restoration"
+kind = "retry"
+desc = """If the inner solve's own line search fails, the slack pairs are reset in closed
+form with x held fixed, and the inner solve continues."""
+code = ["crates/pounce-restoration/src/resto_resto.rs::RestoRestorationPhase"]
+ipopt = "IpRestoRestoPhase.cpp"
+
+[[node]]
+id = "can_return"
+label = "Back to the main problem?"
+kind = "decision"
+desc = """Checked at every inner iteration. The point may go back once the original
+violation has fallen by the factor required_infeasibility_reduction and the outer
+filter accepts it. For a square system (as many equations as unknowns) any feasible
+point is the answer."""
+code = [
+  "crates/pounce-restoration/src/conv_check.rs::RestoConvCheck::check_convergence",
+  "crates/pounce-restoration/src/conv_check.rs::RestoFilterConvCheck::test_orig_progress",
+]
+options = ["required_infeasibility_reduction"]
+ipopt = "IpRestoConvCheck.cpp"
+
+[[node]]
+id = "sub_converged"
+label = "Sub-problem converged"
+kind = "decision"
+desc = """If the feasibility problem converges without the point qualifying to go back,
+restoration has done all it can. If the original problem is nearly feasible there, the
+sub-problem tolerance is tightened once and it continues; otherwise it reports a feasible
+point of a square system, or a point where the violation is locally minimal but not
+zero."""
+code = ["crates/pounce-restoration/src/conv_check.rs::resto_orig_verdict"]
+options = ["tol", "constr_viol_tol"]
+ipopt = "IpRestoConvCheck.cpp"
+issues = [438]
+
+[[node]]
+id = "recover"
+label = "Return to main phase"
+kind = "step"
+desc = """The recovered x and slacks replace the current iterate. Bound multipliers take
+a safeguarded step and are reset to 1 if they exceed bound_mult_reset_threshold. The
+constraint multipliers are set to zero by default; with constr_mult_reset_threshold
+above 0 they are re-estimated by least squares and kept if below that threshold."""
+code = [
+  "crates/pounce-restoration/src/min_c_1nrm.rs::MinC1NormRestoration",
+  "crates/pounce-restoration/src/min_c_1nrm.rs::compute_bound_multiplier_step",
+]
+options = ["bound_mult_reset_threshold", "constr_mult_reset_threshold"]
+ipopt = "IpRestoMinC_1Nrm.cpp"
+
+[[node]]
+id = "main_loop"
+label = "Main iteration resumes"
+kind = "engine"
+sheet = "iteration"
+desc = """The main interior-point iteration continues from the recovered point. The
+report counts each entry in statistics.restoration_calls."""
+code = ["crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::iterate"]
+ipopt = "IpIpoptAlg.cpp"
+
+[[node]]
+id = "infeasible"
+label = "Locally infeasible"
+kind = "exit"
+desc = """The violation is at a local minimum above zero, so no nearby feasible point
+exists. If an acceptable point was seen earlier the solve returns it instead, and the
+verdict is withdrawn if your own starting point satisfies every constraint. Because the
+minimum is local, this does not prove the model has no feasible point."""
+code = [
+  "crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::terminate_local_infeasibility",
+  "crates/pounce-algorithm/src/application.rs::withdraw_infeasibility_if_refuted",
+]
+docs = ["troubleshooting.md#worked-example-certifying-genuine-infeasibility"]
+ipopt = "IpRestoConvCheck.cpp"
+exits = ["InfeasibleProblemDetected", "SolvedToAcceptableLevel"]
+
+[[node]]
+id = "feasible_point"
+label = "Feasible point found"
+kind = "exit"
+desc = """On a square system the feasible point restoration reached is the answer. The
+multipliers are recomputed at that point before it is returned."""
+code = ["crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::compute_feasibility_multipliers_postprocess"]
+ipopt = "IpRestoMinC_1Nrm.cpp"
+exits = ["FeasiblePointFound"]
+
+[[node]]
+id = "failed"
+label = "Restoration failed"
+kind = "exit"
+desc = """The inner solve stopped without a usable point. If it ran into max_iter the
+status is Maximum_Iterations_Exceeded; if an acceptable point was stored earlier it is
+returned as Solved_To_Acceptable_Level; a genuinely unbounded run reports
+Diverging_Iterates; otherwise Restoration_Failed. A failed solve may then be retried by
+the internal re-solves and the second-opinion ladder."""
+code = ["crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::restore_acceptable_point"]
+docs = ["troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are"]
+options = ["max_iter"]
+ipopt = "IpBacktrackingLineSearch.cpp"
+exits = ["RestorationFailed", "MaximumIterationsExceeded", "SolvedToAcceptableLevel", "DivergingIterates"]
+
+[[edge]]
+from = "soft_resto"
+to = "entry_guards"
+
+[[edge]]
+from = "other_entry"
+to = "entry_guards"
+
+[[edge]]
+from = "entry_guards"
+to = "resto_nlp"
+label = "enter"
+
+[[edge]]
+from = "resto_nlp"
+to = "resto_init"
+
+[[edge]]
+from = "resto_init"
+to = "inner_ipm"
+
+[[edge]]
+from = "inner_ipm"
+to = "resto_resto"
+label = "inner line search fails"
+kind = "optional"
+
+[[edge]]
+from = "resto_resto"
+to = "inner_ipm"
+kind = "retry"
+
+[[edge]]
+from = "inner_ipm"
+to = "can_return"
+
+[[edge]]
+from = "can_return"
+to = "inner_ipm"
+label = "not yet"
+kind = "retry"
+
+[[edge]]
+from = "can_return"
+to = "recover"
+label = "enough progress"
+
+[[edge]]
+from = "can_return"
+to = "sub_converged"
+label = "sub-problem at its optimum"
+
+[[edge]]
+from = "sub_converged"
+to = "inner_ipm"
+label = "tighten tolerance"
+kind = "retry"
+
+[[edge]]
+from = "sub_converged"
+to = "feasible_point"
+when = "square system, feasible to constr_viol_tol"
+
+[[edge]]
+from = "sub_converged"
+to = "infeasible"
+kind = "fail"
+
+[[edge]]
+from = "inner_ipm"
+to = "failed"
+label = "inner solve fails"
+kind = "fail"
+
+[[edge]]
+from = "recover"
+to = "main_loop"

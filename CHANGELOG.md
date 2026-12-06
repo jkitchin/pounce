@@ -10,6 +10,20 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **How POUNCE solves a model: an interactive flowsheet in the docs**
+  (`docs/src/flowsheet.md`). It is a map of the path a model takes, from the
+  `.nl` file or an in-process frontend to the status it reports, on eleven
+  nested sheets: routing, the convex arms, the interior-point run and one
+  iteration of it, restoration, active-set SQP, the complementarity driver,
+  the post-solve ladder, and sensitivity and `--minima`.
+  - Every box links to its source on GitHub, at the commit the docs were
+    built from, and lists the options that steer it, the docs that explain
+    it and the statuses it can end with.
+  - Load a `--json-output` report to light up the path your solve took, or
+    two to see where they part.
+  - The map is checked against the code in CI (`make flowsheet-check`): a
+    renamed function, option or docs heading fails the build instead of
+    leaving a dead link.
 - **Pounce.jl: names and metadata.** The wrapper binds native 0.18's
   `SetPounce{Integer,Numeric,String}MetaData` and `ClearPounceMetaData`
   (optional; `Pounce.supports_metadata()`), supports `MOI.VariableName` and
@@ -147,6 +161,16 @@ changes.
   automatic fallback) kept in the solve, where Python reports the solve's
   near-zero value. New `ConvergedSolve::parametric_step_full_x` /
   `Solver::parametric_step_full_x` in Rust; `parametric_step` stays var-x.
+- **Docs: the convex-to-NLP fallback is described as it behaves.** "LP / QP
+  Solver Routing" said only an LP falls back, only on two statuses, and that
+  the declined convex answer is discarded. It also covers convex QPs and a
+  numerical failure, and since gh#1183 the more accurate of the two answers is
+  reported, with both in the report's `convex_fallback` block.
+- **Docs: four solve-report fields are documented.**
+  `complementarity.lifted`, `statistics.dual_divergence_signature`,
+  `statistics.dual_divergence_retry_promoted` and
+  `statistics.retry_total_iterations` were written but missing from the
+  schema reference.
 - **The exact-Hessian active-set SQP no longer walks off an equality
   constraint when its step subproblem is nonconvex (gh#1295).** On
   `exp(a0 x0) + exp(a1 x1) - b'x` over a circle, with an inactive

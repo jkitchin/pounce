@@ -1,0 +1,153 @@
+/* The solve flowsheet (docs/src/flowsheet.md). Colours come from mdBook's
+   theme variables so the diagram follows the reader's theme. Loaded by that
+   page alone, so the wider content column applies to it alone. */
+:root { --content-max-width: 1500px; }
+
+#flowsheet-app {
+  --fs-accent: var(--links);
+  --fs-box: var(--quote-bg, rgba(127, 127, 127, 0.08));
+  --fs-line: var(--fg);
+  --fs-muted: color-mix(in srgb, var(--fg) 55%, transparent);
+  --fs-a: #3b82f6;
+  --fs-b: #f59e0b;
+  --fs-both: #10b981;
+  --fs-status: #e11d48;
+  --fs-search: #a855f7;
+  font-size: 0.92em;
+  margin: 1em 0 2em;
+}
+
+.fs-bar { display: flex; flex-wrap: wrap; gap: 0.5em; align-items: center; margin: 0.4em 0; }
+.fs-searchwrap { position: relative; flex: 1 1 18em; }
+.fs-search, .fs-select {
+  font: inherit; color: var(--fg); background: var(--searchbar-bg, var(--bg));
+  border: 1px solid var(--searchbar-border-color, var(--table-border-color)); border-radius: 4px; padding: 0.3em 0.5em;
+}
+.fs-search { width: 100%; box-sizing: border-box; }
+.fs-results {
+  position: absolute; z-index: 20; left: 0; right: 0; top: 100%; margin: 2px 0 0; padding: 0.3em 0;
+  list-style: none; max-height: 22em; overflow: auto;
+  background: var(--bg); border: 1px solid var(--table-border-color); border-radius: 4px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+.fs-results li { padding: 0.2em 0.7em; }
+.fs-btn {
+  font: inherit; color: var(--fg); background: var(--fs-box); cursor: pointer;
+  border: 1px solid var(--table-border-color); border-radius: 4px; padding: 0.25em 0.6em;
+}
+.fs-btn:hover, .fs-btn:focus-visible { border-color: var(--fs-accent); }
+.fs-x { padding: 0.25em 0.45em; margin-left: 2px; }
+.fs-zoom { display: inline-flex; gap: 2px; }
+.fs-traces { display: inline-flex; gap: 0.6em; flex-wrap: wrap; }
+.fs-trace-slot.fs-tr-a .fs-btn:first-child { border-left: 4px solid var(--fs-a); }
+.fs-trace-slot.fs-tr-b .fs-btn:first-child { border-left: 4px solid var(--fs-b); }
+.fs-msg { color: var(--fs-status); }
+.fs-muted { color: var(--fs-muted); }
+
+.fs-options { margin: 0.4em 0; }
+.fs-options summary { cursor: pointer; }
+.fs-optgrid { display: flex; flex-wrap: wrap; gap: 0.5em 1.2em; padding: 0.5em 0; }
+.fs-opt { display: inline-flex; gap: 0.4em; align-items: center; }
+
+.fs-crumbs { margin: 0.6em 0 0.3em; font-weight: 600; }
+.fs-crumb-sep { color: var(--fs-muted); }
+.fs-crumb-here { color: var(--fg); }
+
+.fs-main { display: flex; gap: 1em; align-items: flex-start; }
+.fs-canvas {
+  flex: 1 1 auto; min-width: 0; overflow-x: auto;
+  border: 1px solid var(--table-border-color); border-radius: 6px; background: var(--bg);
+}
+.fs-panel {
+  flex: 0 0 22em; position: sticky; top: calc(var(--menu-bar-height, 50px) + 10px);
+  max-height: calc(100vh - var(--menu-bar-height, 50px) - 20px); overflow: auto; padding: 0.2em 0.9em 0.8em;
+  border: 1px solid var(--table-border-color); border-radius: 6px; background: var(--fs-box);
+}
+.fs-panel h3 { margin-top: 0.6em; }
+.fs-panel h4 { margin: 0.9em 0 0.3em; font-size: 0.95em; }
+.fs-panel ul { margin: 0; padding-left: 1.1em; }
+.fs-panel li { margin: 0.15em 0; word-break: break-word; }
+.fs-optdesc { color: var(--fs-muted); font-size: 0.92em; }
+.fs-kindtag {
+  display: inline-block; font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--fs-muted); border: 1px solid var(--table-border-color); border-radius: 3px; padding: 0 0.4em;
+}
+.fs-tr-a { border-left: 4px solid var(--fs-a); padding-left: 0.4em; list-style: none; }
+.fs-tr-b { border-left: 4px solid var(--fs-b); padding-left: 0.4em; list-style: none; }
+
+@media (max-width: 1000px) {
+  .fs-main { flex-direction: column; }
+  .fs-panel { flex: none; position: static; width: 100%; box-sizing: border-box; max-height: none; }
+}
+
+/* ---- the SVG ---- */
+.fs-svg { display: block; }
+.fs-shape { fill: var(--fs-box); stroke: var(--fs-line); stroke-width: 1.2; }
+.fs-input { stroke: var(--fs-accent); stroke-width: 2.2; }
+.fs-engine { stroke-width: 2.6; }
+.fs-retry { stroke-dasharray: 6 4; }
+.fs-exit { stroke: var(--fs-accent); }
+.fs-decision { fill: color-mix(in srgb, var(--fs-box) 70%, var(--fs-accent) 8%); }
+.fs-data { fill: none; }
+.fs-label { fill: var(--fg); font-size: 13.5px; pointer-events: none; }
+.fs-kind-engine .fs-label { font-weight: 700; }
+.fs-enter { fill: var(--fs-accent); font-size: 10.5px; pointer-events: none; }
+.fs-exitcount { fill: var(--fs-muted); font-size: 10px; pointer-events: none; }
+.fs-codelink text { fill: var(--fs-muted); font-size: 10.5px; font-family: monospace; }
+.fs-codelink:hover text, .fs-codelink:focus text { fill: var(--fs-accent); }
+.fs-node { cursor: pointer; outline: none; }
+.fs-node:hover .fs-shape, .fs-node:focus-visible .fs-shape { stroke: var(--fs-accent); stroke-width: 2.6; }
+.fs-has-sheet .fs-shape { filter: drop-shadow(3px 3px 0 color-mix(in srgb, var(--fg) 30%, transparent)); }
+.fs-selected .fs-shape { stroke: var(--fs-accent); stroke-width: 3.2; }
+.fs-node.fs-off { opacity: 0.28; }
+.fs-node.fs-unlit { opacity: 0.45; }
+.fs-lit-a .fs-shape { stroke: var(--fs-a); stroke-width: 3.4; fill: color-mix(in srgb, var(--fs-a) 16%, var(--bg)); }
+.fs-lit-b .fs-shape { stroke: var(--fs-b); stroke-width: 3.4; fill: color-mix(in srgb, var(--fs-b) 16%, var(--bg)); }
+.fs-lit-both .fs-shape { stroke: var(--fs-both); stroke-width: 3.4; fill: color-mix(in srgb, var(--fs-both) 16%, var(--bg)); }
+.fs-status-hit .fs-shape { stroke: var(--fs-status); stroke-width: 3; stroke-dasharray: none; }
+.fs-search-hit .fs-shape { stroke: var(--fs-search); stroke-width: 3; }
+
+.fs-edge { fill: none; stroke: var(--fs-line); stroke-width: 1.4; opacity: 0.75; }
+.fs-edge-retry { stroke-dasharray: 5 4; }
+.fs-edge-fail { stroke: var(--fs-status); }
+.fs-edge-optional { stroke-dasharray: 2 4; }
+.fs-edge.fs-off { opacity: 0.15; }
+.fs-arrowhead { fill: var(--fs-line); }
+.fs-ah-fail { fill: var(--fs-status); }
+.fs-ah-off { fill: var(--fs-line); opacity: 0.15; }
+.fs-edge-label {
+  fill: var(--fg); font-size: 11px; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round;
+}
+.fs-edge-label.fs-off { opacity: 0.25; }
+
+/* ---- tooltip ---- */
+.fs-tip {
+  position: fixed; z-index: 50; max-width: 26em; max-height: 70vh; overflow: auto;
+  background: var(--bg); color: var(--fg); border: 1px solid var(--fs-accent, var(--links));
+  border-radius: 6px; padding: 0.55em 0.75em; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3); font-size: 0.88em;
+}
+.fs-tip[hidden] { display: none; }
+.fs-tip-title { font-weight: 700; margin-bottom: 0.25em; }
+.fs-tip-kind { font-weight: 400; color: var(--fs-muted, gray); margin-left: 0.6em; font-size: 0.85em; text-transform: uppercase; }
+.fs-tip-desc { line-height: 1.4; }
+.fs-tip-meta { margin-top: 0.35em; color: var(--fs-muted, gray); }
+.fs-tip-hint { margin-top: 0.5em; font-size: 0.9em; }
+.fs-tip-links { margin-top: 0.4em; }
+.fs-tip-head { font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fs-muted, gray); }
+.fs-tip-links ul { margin: 0.1em 0 0; padding-left: 1.1em; }
+
+/* ---- legend ---- */
+.fs-legend { display: flex; flex-wrap: wrap; gap: 0.4em 1.1em; margin-top: 0.7em; font-size: 0.88em; color: var(--fs-muted); }
+.fs-leg { display: inline-flex; align-items: center; gap: 0.35em; }
+.fs-sw { display: inline-block; width: 1.6em; height: 0.95em; border: 1.5px solid var(--fg); background: var(--fs-box); border-radius: 3px; }
+.fs-sw-input, .fs-sw-exit { border-radius: 1em; border-color: var(--links); }
+.fs-sw-engine { border-width: 2.6px; }
+.fs-sw-retry { border-style: dashed; }
+.fs-sw-decision { transform: skewX(-12deg); }
+.fs-sw-data { transform: skewX(-20deg); background: none; }
+.fs-sw-edge-retry { height: 0; border-width: 0; border-top: 2px dashed var(--fg); border-radius: 0; background: none; }
+.fs-sw-edge-fail { height: 0; border-width: 0; border-top: 2px solid #e11d48; border-radius: 0; background: none; }
+.fs-sw-lit-a { border: 3px solid #3b82f6; }
+.fs-sw-lit-b { border: 3px solid #f59e0b; }
+.fs-sw-status { border: 3px solid #e11d48; }
+.fs-foot { margin-top: 0.6em; font-size: 0.85em; }

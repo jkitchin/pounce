@@ -1,0 +1,440 @@
+id = "nlp"
+title = "Interior-point NLP solve"
+summary = """One call into the interior-point solver, from the moment a model reaches
+IpoptApplication to the status it returns: the model is wrapped, scaled and given a
+starting point, the main iteration loop runs, and a failed or doubtful verdict can
+trigger an internal re-solve before anything is reported."""
+
+[[node]]
+id = "entry"
+label = "IpoptApplication entry"
+kind = "input"
+desc = """Every frontend (the CLI, Python, the C API used by cyipopt and JuMP) hands the
+model to this entry point as a TNLP. Before any work it refuses options pounce does not
+implement, including a linear_solver it does not ship, with Invalid_Option instead of
+silently ignoring them. The derivative checker runs here when derivative_test is set."""
+code = [
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::optimize_tnlp",
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::optimize_tnlp_dispatch",
+  "crates/pounce-algorithm/src/unimplemented_options.rs",
+]
+docs = ["options.md#options-pounce-does-not-implement"]
+options = ["linear_solver", "derivative_test"]
+ipopt = "IpIpoptApplication.cpp"
+exits = ["InvalidOption"]
+
+[[node]]
+id = "presolve"
+label = "Presolve wrapper"
+kind = "step"
+desc = """With presolve on, the model is wrapped once in a layer that can tighten bounds,
+drop redundant rows and detect rank-deficient equality blocks; every later attempt in
+this call solves through the wrapper and maps the answer back to your variables. If
+bound propagation proves the feasible region empty, the call returns
+Infeasible_Problem_Detected without iterating."""
+code = ["crates/pounce-presolve/src/lib.rs::wrap_from_options"]
+docs = ["troubleshooting.md#presolve-bound-tightening-and-row-drops"]
+options = ["presolve"]
+exits = ["InfeasibleProblemDetected"]
+
+[[node]]
+id = "algo"
+label = "Which algorithm?"
+kind = "decision"
+desc = """The algorithm option picks the method. The default, interior-point, continues on
+this sheet; active-set-sqp hands the model to the active-set SQP driver instead."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::is_sqp_algorithm_selected"]
+options = ["algorithm"]
+
+[[node]]
+id = "sqp"
+label = "Active-set SQP"
+kind = "engine"
+sheet = "sqp"
+desc = """The active-set SQP solver, selected with algorithm=active-set-sqp. It shares the
+model wrapper and the reporting with the interior-point path but runs its own outer
+loop."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::optimize_sqp_tnlp"]
+docs = ["active-set-sqp.md"]
+options = ["algorithm"]
+trace = ["solution.engine == 'sqp-active-set'"]
+
+[[node]]
+id = "adapter"
+label = "TNLP adapter"
+kind = "step"
+desc = """Turns your model (bounds on x and on g(x)) into the solver's internal form:
+equality rows c(x)=0, inequality rows d(x) with slacks, and bounds. Variables with equal
+lower and upper bounds are handled by fixed_variable_treatment: by default they are
+removed and treated as parameters. Your obj_scaling_factor (negative to maximize) is
+applied here too."""
+code = [
+  "crates/pounce-nlp/src/tnlp_adapter.rs::TNLPAdapter::new_with_options",
+  "crates/pounce-nlp/src/tnlp_adapter.rs::FixedVarTreatment",
+  "crates/pounce-nlp/src/orig_ipopt_nlp.rs::OrigIpoptNlp",
+]
+docs = ["options.md#objective-sense-and-obj_scaling_factor"]
+options = ["fixed_variable_treatment", "obj_scaling_factor", "bound_relax_factor"]
+ipopt = "IpTNLPAdapter.cpp"
+
+[[node]]
+id = "dof"
+label = "Enough degrees of freedom?"
+kind = "decision"
+desc = """If fewer free variables remain than equality constraints, the solve stops before
+the first iteration with Not_Enough_Degrees_Of_Freedom, as Ipopt does. An
+over-determined model that bound propagation can prove infeasible is reported as
+infeasible instead."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::optimize_constrained"]
+ipopt = "IpOrigIpoptNLP.cpp"
+exits = ["NotEnoughDegreesOfFreedom", "InfeasibleProblemDetected"]
+
+[[node]]
+id = "scaling"
+label = "NLP scaling"
+kind = "step"
+desc = """Chooses scale factors for the objective and constraint rows once, at the
+starting point. The default, gradient-based, scales any function whose gradient exceeds
+nlp_scaling_max_gradient down to that size; it never scales up. The iteration table and
+convergence test work in these scaled units; the final report is unscaled."""
+code = [
+  "crates/pounce-nlp/src/orig_ipopt_nlp.rs::OrigIpoptNlp::determine_scaling_from_starting_point",
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::install_variable_scaling",
+]
+docs = ["scaling.md#nlp-level-scaling", "troubleshooting.md#nlp-level-scaling-when-the-default-hurts"]
+options = ["nlp_scaling_method", "nlp_scaling_max_gradient", "obj_scaling_factor"]
+ipopt = "IpGradientScaling.cpp"
+trace = ["statistics.objective_scaling.factor != 1"]
+
+[[node]]
+id = "build"
+label = "Assemble the algorithm"
+kind = "step"
+desc = """Reads the options into one bundle of strategies: the linear solver (FERAL by
+default, MA57 in a build with that feature), the Hessian source, the barrier update, the
+line search and the convergence test. Under hessian_approximation=limited-memory an
+unset mu_strategy resolves to adaptive, as in Ipopt."""
+code = [
+  "crates/pounce-algorithm/src/alg_builder.rs::AlgorithmBuilder",
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::algorithm_builder_from_options",
+  "crates/pounce-algorithm/src/application.rs::mu_strategy_resolves_to_adaptive",
+]
+docs = ["options.md#choosing-a-linear-solver", "options.md#hessian-approximation-hessian_approximation"]
+options = ["linear_solver", "hessian_approximation", "mu_strategy", "line_search_method"]
+ipopt = "IpAlgBuilder.cpp"
+trace = ["linear_solver.solver_name"]
+
+[[node]]
+id = "init"
+label = "Starting point, multipliers"
+kind = "step"
+desc = """Moves your x0 strictly inside its bounds (bound_push, bound_frac), sets the bound
+multipliers to bound_mult_init_val and estimates the constraint multipliers by least
+squares, discarding the estimate if it exceeds constr_mult_init_max. With
+warm_start_init_point=yes your own primal and dual values are used instead."""
+code = [
+  "crates/pounce-algorithm/src/init/default.rs::DefaultIterateInitializer::set_initial_iterates",
+  "crates/pounce-algorithm/src/eq_mult/least_square.rs::LeastSquareMults",
+  "crates/pounce-algorithm/src/init/warm_start.rs::WarmStartIterateInitializer",
+]
+docs = ["initialization.md#what-the-solver-does-with-your-point-cold-start", "initialization.md#warm-starting-the-interior-point-path"]
+options = ["bound_push", "bound_frac", "bound_mult_init_val", "constr_mult_init_max", "warm_start_init_point", "least_square_init_primal", "mu_init"]
+ipopt = "IpDefaultIterateInitializer.cpp"
+
+[[node]]
+id = "loop"
+label = "Main iteration loop"
+kind = "engine"
+sheet = "iteration"
+desc = """The primal-dual interior-point iterations: one row of the iteration table per
+pass. Each iteration solves the KKT system, runs the filter line search, updates the
+barrier parameter and tests for convergence."""
+code = [
+  "crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::optimize",
+  "crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::iterate",
+]
+docs = ["algorithm.md#algorithm"]
+options = ["max_iter", "max_wall_time", "max_cpu_time"]
+ipopt = "IpIpoptAlg.cpp"
+trace = ["solution.engine == 'nlp'"]
+
+[[node]]
+id = "restoration"
+label = "Restoration phase"
+kind = "engine"
+sheet = "restoration"
+desc = """When the line search cannot find an acceptable step, a nested interior-point
+solve minimizes the constraint violation and hands a less infeasible point back to the
+main loop. Its rows appear in the iteration table with an r suffix."""
+code = ["crates/pounce-algorithm/src/ipopt_alg.rs::IpoptAlgorithm::invoke_restoration"]
+docs = ["troubleshooting.md#restoration--ℓ₁-exact-penalty-wrapper"]
+ipopt = "IpRestoMinC_1Nrm.cpp"
+trace = ["statistics.restoration_calls > 0"]
+
+[[node]]
+id = "verdict"
+label = "Termination status"
+kind = "decision"
+desc = """Maps how the loop stopped to an Ipopt status. An infeasibility verdict is
+withdrawn (reported as Error_In_Step_Computation) when your own starting point
+satisfies every constraint, so pounce never calls a model infeasible while holding a
+feasible point."""
+code = [
+  "crates/pounce-algorithm/src/application.rs::solver_return_to_app_status",
+  "crates/pounce-algorithm/src/application.rs::withdraw_infeasibility_if_refuted",
+]
+docs = ["options.md#what-solve_succeeded-guarantees"]
+ipopt = "IpIpoptAlg.cpp"
+exits = [
+  "SolveSucceeded", "SolvedToAcceptableLevel", "InfeasibleProblemDetected",
+  "SearchDirectionBecomesTooSmall", "DivergingIterates", "UserRequestedStop",
+  "FeasiblePointFound", "MaximumIterationsExceeded", "RestorationFailed",
+  "ErrorInStepComputation", "MaximumCpuTimeExceeded", "MaximumWallTimeExceeded",
+  "InvalidNumberDetected",
+]
+
+[[node]]
+id = "mu_fallback"
+label = "μ-strategy fallback"
+kind = "retry"
+desc = """If the solve stalls (Maximum_Iterations_Exceeded, or Solved_To_Acceptable_Level
+when you left the convergence options alone), it is run once more with the other
+mu_strategy (monotone and adaptive swap). The re-solve's answer is returned only if it
+reaches Solve_Succeeded. On by default unless you set mu_strategy yourself."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::run_with_mu_strategy_fallback"]
+docs = ["troubleshooting.md#monotone-vs-adaptive"]
+options = ["mu_strategy_fallback", "mu_strategy"]
+issues = [138, 748]
+trace = ["statistics.mu_strategy_fallback"]
+
+[[node]]
+id = "scale_audit"
+label = "Scale-audit re-solve"
+kind = "retry"
+desc = """A success verdict is checked against the model's own scale. If gradient-based
+scaling froze a tiny factor at a steep start, or the objective is so small that the
+barrier floor is a visible part of it, the solve is repeated once from the returned
+point with the scaling corrected. The re-solve is kept only if it returns a clean
+verdict and measurably improves on the first answer; otherwise the first answer stands
+and a warning is attached to the report."""
+code = [
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::audit_solve_quality",
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::run_scale_retry",
+]
+docs = ["options.md#success-verdicts-and-the-models-own-scale-solve_quality_audit"]
+options = ["solve_quality_audit", "second_opinion"]
+issues = [983]
+
+[[node]]
+id = "dd_retry"
+label = "Dual-divergence retry"
+kind = "retry"
+desc = """If the primal iterate settled while the constraint multipliers ran away (seen at
+biactive complementarity pairs written as products), the iterate is discarded and the
+whole solve repeated from scratch with perturb_always_cd on. The retry is returned
+only when it succeeds with a smaller unscaled KKT error and an admissible answer."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::run_with_dual_divergence_retry"]
+docs = ["options.md#a-settled-point-with-a-runaway-multiplier-dual_divergence_retry"]
+options = ["dual_divergence_retry", "perturb_always_cd"]
+trace = ["statistics.dual_divergence_retry_promoted"]
+issues = [884]
+
+[[node]]
+id = "l1_passes"
+label = "ℓ1 penalty passes"
+kind = "retry"
+desc = """The model's equality rows are given slack pairs whose sum is penalized by ρ in
+the objective, and the interior-point solve runs repeatedly with ρ raised between
+passes until the model's own constraints are met. Each pass appears in the report's
+passes list."""
+code = [
+  "crates/pounce-algorithm/src/application.rs::IpoptApplication::run_l1_penalty_outer_loop",
+  "crates/pounce-l1penalty/src/wrapper.rs::L1PenaltyBarrierTnlp",
+]
+docs = ["options.md#ℓ₁-penalty-barrier-wrapper-options"]
+options = ["l1_exact_penalty_barrier", "l1_penalty_init", "l1_penalty_max", "l1_penalty_max_outer_iter"]
+
+[[node]]
+id = "l1_fallback"
+label = "ℓ1 fallback"
+kind = "retry"
+desc = """Opt-in with l1_fallback_on_restoration_failure. The plain solve runs first
+(without the μ-strategy fallback or the dual-divergence retry); if it ends in
+Restoration_Failed, Infeasible_Problem_Detected, Solved_To_Acceptable_Level,
+Maximum_Iterations_Exceeded or Not_Enough_Degrees_Of_Freedom, the ℓ1 passes run and
+their answer is returned only if it reaches Solve_Succeeded."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::run_with_l1_fallback"]
+docs = ["options.md#ℓ₁-penalty-barrier-wrapper-options"]
+options = ["l1_fallback_on_restoration_failure"]
+
+[[node]]
+id = "finalize"
+label = "Back to your variables"
+kind = "step"
+desc = """The final iterate is unscaled, fixed variables are put back, and the point,
+multipliers and objective are handed to your TNLP's finalize_solution. Bounds were
+relaxed by bound_relax_factor during the solve, so the answer can sit slightly outside
+the declared box; the report measures this as final_declared_box_viol."""
+code = ["crates/pounce-algorithm/src/application.rs::finalize_via_orig_nlp"]
+docs = ["options.md#bound-relaxation-and-honor_original_bounds"]
+options = ["bound_relax_factor"]
+ipopt = "IpTNLPAdapter.cpp"
+
+[[node]]
+id = "quality_verdict"
+label = "Final quality verdict"
+kind = "step"
+desc = """Runs once, after every re-solve has decided. It attaches structured warnings
+(statistics.warnings) about the returned point and downgrades a Solve_Succeeded to
+Solved_To_Acceptable_Level when the run showed runaway multipliers and its unscaled
+dual infeasibility is still large."""
+code = ["crates/pounce-algorithm/src/application.rs::IpoptApplication::finalize_quality_verdict"]
+docs = ["options.md#success-verdicts-and-the-models-own-scale-solve_quality_audit"]
+exits = ["SolvedToAcceptableLevel"]
+
+[[node]]
+id = "done"
+label = "Status and solution"
+kind = "exit"
+desc = """The status, the point and the solve statistics leave the interior-point solver.
+Callers such as the CLI may still run the second-opinion ladder on a failure before
+reporting."""
+code = ["crates/pounce-nlp/src/return_codes.rs::ApplicationReturnStatus"]
+docs = ["options.md#second-opinion-controls"]
+
+[[edge]]
+from = "entry"
+to = "presolve"
+
+[[edge]]
+from = "presolve"
+to = "algo"
+
+[[edge]]
+from = "algo"
+to = "sqp"
+option = "algorithm"
+values = ["active-set-sqp"]
+
+[[edge]]
+from = "algo"
+to = "adapter"
+option = "algorithm"
+values = ["interior-point"]
+
+[[edge]]
+from = "algo"
+to = "l1_passes"
+label = "ℓ1 opt-in"
+option = "l1_exact_penalty_barrier"
+values = ["yes"]
+kind = "optional"
+
+[[edge]]
+from = "adapter"
+to = "dof"
+
+[[edge]]
+from = "dof"
+to = "scaling"
+when = "at least as many free variables as equality constraints"
+
+[[edge]]
+from = "scaling"
+to = "build"
+
+[[edge]]
+from = "build"
+to = "init"
+
+[[edge]]
+from = "init"
+to = "loop"
+
+[[edge]]
+from = "loop"
+to = "restoration"
+label = "no acceptable step"
+kind = "fail"
+
+[[edge]]
+from = "restoration"
+to = "loop"
+label = "less infeasible point"
+kind = "retry"
+
+[[edge]]
+from = "loop"
+to = "verdict"
+
+[[edge]]
+from = "verdict"
+to = "mu_fallback"
+label = "stalled"
+option = "mu_strategy_fallback"
+values = ["yes"]
+kind = "optional"
+
+[[edge]]
+from = "mu_fallback"
+to = "adapter"
+label = "other mu_strategy"
+kind = "retry"
+
+[[edge]]
+from = "verdict"
+to = "scale_audit"
+label = "success, scale suspect"
+option = "solve_quality_audit"
+values = ["yes"]
+kind = "optional"
+
+[[edge]]
+from = "scale_audit"
+to = "adapter"
+label = "from returned point"
+kind = "retry"
+
+[[edge]]
+from = "verdict"
+to = "dd_retry"
+label = "multipliers ran away"
+option = "dual_divergence_retry"
+values = ["yes"]
+kind = "optional"
+
+[[edge]]
+from = "dd_retry"
+to = "adapter"
+label = "from scratch"
+kind = "retry"
+
+[[edge]]
+from = "verdict"
+to = "l1_fallback"
+label = "trigger status"
+option = "l1_fallback_on_restoration_failure"
+values = ["yes"]
+kind = "optional"
+
+[[edge]]
+from = "l1_fallback"
+to = "l1_passes"
+
+[[edge]]
+from = "l1_passes"
+to = "adapter"
+label = "wrapped model, next ρ"
+kind = "retry"
+
+[[edge]]
+from = "verdict"
+to = "finalize"
+
+[[edge]]
+from = "finalize"
+to = "quality_verdict"
+
+[[edge]]
+from = "quality_verdict"
+to = "done"

@@ -68,6 +68,10 @@ echo "  tags: $(printf '%s ' $TAGS)"
 
 # --- dev (current working tree) -------------------------------------------
 echo "[dev] building from working tree"
+# The solve flowsheet's data (docs/src/flowsheet.md) is generated, with its
+# source links pinned to this commit. --lenient: a stale anchor costs a link,
+# never the site; CI's `build-flowsheet.py --check` is the strict gate.
+python3 scripts/build-flowsheet.py --lenient || echo "[dev] flowsheet data not built" >&2
 mdbook build docs --dest-dir "$OUT/dev"
 
 # --- archived tag builds via worktrees ------------------------------------
@@ -76,6 +80,11 @@ for tag in $TAGS; do
   git worktree add --detach "$wt" "$tag" >/dev/null 2>&1
   if [[ -f "$wt/docs/book.toml" ]]; then
     echo "[$tag] building"
+    # A tag that has the flowsheet gets its data built from its own tree, so
+    # each version's source links point at that version's code.
+    if [[ -f "$wt/scripts/build-flowsheet.py" ]]; then
+      python3 "$wt/scripts/build-flowsheet.py" --lenient || echo "[$tag] flowsheet data not built" >&2
+    fi
     mdbook build "$wt/docs" --dest-dir "$OUT/$tag"
   else
     echo "[$tag] no docs/book.toml — skipping"
