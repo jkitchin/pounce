@@ -10,6 +10,23 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Pounce.jl: parametric sensitivity through MOI and JuMP.** With
+  `Pounce.EnableSensitivity()`, each `MOI.Parameter` is lifted to a free column
+  pinned by an equality row and the solve runs on a native sensitivity session,
+  so its converged KKT factor answers without a re-solve: the parameter dual
+  (`MOI.ConstraintDual` on the parameter's constraint, ParametricOptInterface's
+  sign convention), the forward-mode step (`Pounce.ForwardConstraintSet`,
+  `Pounce.ForwardVariablePrimal`, `Pounce.ForwardObjectiveValue`, DiffOpt.jl's
+  names) and `d²f*/dp²` (`Pounce.ReducedHessian`). JuMP helpers
+  (`Pounce.set_forward_parameter`, `Pounce.forward_primal`,
+  `Pounce.reduced_hessian`) live in a new `PounceJuMPExt` extension. Settings
+  whose factor would mean something else are refused at `optimize!`. Checked
+  against finite-difference re-solves for parameters in nonlinear objectives
+  and constraints, affine and quadratic constraints and a QP objective, an
+  active inequality, a fixed variable, both senses and forced NLP scaling.
+  The low-level wrapper gains the session statistics getters
+  (`IpoptSolverGetIterCount` and friends, gated on
+  `Pounce.supports_session_statistics()`).
 - **Pounce.jl: sensitivity sessions.** `Pounce.IpoptSolver` wraps the native
   factor-once session: `IpoptCreateSolver`, `IpoptSolverSolve`,
   `IpoptSolverGetKktDim`, `IpoptSolverKktSolve[Scaled]`,

@@ -69,6 +69,16 @@ Base.@kwdef mutable struct _ModelData
     complementarity_variables::BitSet = BitSet()
     qp_data::QPBlockData{Float64} = QPBlockData{Float64}()
     nlp_model::Union{Nothing,MOI.Nonlinear.Model} = nothing
+    # The nonlinear functions as declared, before `_replace_parameters` turned
+    # parameters into AD constants. Sensitivity mode rebuilds the nonlinear
+    # model from them with each parameter as a column.
+    nlp_functions::Dict{MOI.Nonlinear.ConstraintIndex,MOI.ScalarNonlinearFunction} =
+        Dict{MOI.Nonlinear.ConstraintIndex,MOI.ScalarNonlinearFunction}()
+    nlp_objective::Union{Nothing,MOI.ScalarNonlinearFunction} = nothing
+    operators::Vector{Tuple{Symbol,Int,Tuple}} = Tuple{Symbol,Int,Tuple}[]
+    # Forward-mode direction (ForwardConstraintSet), a query input: kept across
+    # solves and replayed by a CachingOptimizer through copy_to.
+    forward_parameters::Dict{MOI.VariableIndex,Float64} = Dict{MOI.VariableIndex,Float64}()
     ad_backend::MOI.Nonlinear.AbstractAutomaticDifferentiation =
         MOI.Nonlinear.SparseReverseMode()
     vector_nonlinear_oracle_constraints::Vector{
@@ -100,6 +110,11 @@ Base.@kwdef mutable struct _EvaluatorCache
     complementarity_hessian_nnz::Int = 0
     nlp_rows::Dict{MOI.Nonlinear.ConstraintIndex,Int} =
         Dict{MOI.Nonlinear.ConstraintIndex,Int}()
+    # Sensitivity mode lifts each parameter j to column n + j, pinned by an
+    # equality row after every other row. `qp_data` is then the QP block with
+    # parameters mapped to those columns; `nothing` means `model.data.qp_data`.
+    num_pins::Int = 0
+    qp_data::Union{Nothing,QPBlockData{Float64}} = nothing
 end
 
 Base.@kwdef mutable struct _NativeCache
@@ -122,6 +137,12 @@ Base.@kwdef mutable struct _SolveResult
     barrier_iterations::Int = 0
     tol::Float64 = 1e-8
     acceptable_tol::Float64 = 1e-6
+    # Sensitivity mode: the session that consumed `problem`, and caches of the
+    # queries answered from its factor.
+    session::Union{Nothing,Pounce.IpoptSolver} = nothing
+    statistics_available::Bool = true
+    forward_step::Union{Nothing,Vector{Float64}} = nothing
+    reduced_hessian::Union{Nothing,Matrix{Float64}} = nothing
 end
 
 """
@@ -141,16 +162,34 @@ Base.@kwdef mutable struct Optimizer <: MOI.AbstractOptimizer
     options_revision::UInt = 1
     callback::Union{Nothing,Function} = nothing
     callback_state::_CallbackState = _CallbackState()
+    sensitivity::Bool = false
+end
+
+# A sensitivity solve runs on a session, not on `model.native.problem`.
+function _is_solving(model::Optimizer)
+    native = model.native.problem
+    native !== nothing && native.solving && return true
+    session = model.result.session
+    return session !== nothing && session.problem.solving
 end
 
 function _assert_not_solving(model::Optimizer)
-    if model.native.problem !== nothing && model.native.problem.solving
+    if _is_solving(model)
         error("Cannot modify or recursively solve a POUNCE optimizer during a solve")
     end
     return
 end
 
+function _free_session!(result::_SolveResult)
+    if result.session !== nothing
+        Pounce.IpoptFreeSolver(result.session)
+        result.session = nothing
+    end
+    return
+end
+
 function _reset_result!(model::Optimizer)
+    _free_session!(model.result)
     model.result = _SolveResult(revision = model.data.revision)
     return
 end

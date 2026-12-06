@@ -295,3 +295,108 @@ function IpoptSolverReducedHessian(
     ok || error("POUNCE could not compute the reduced Hessian")
     return reshape(hr, k, k)
 end
+
+# Session statistics (pounce.h, "Available from POUNCE 0.21"). They read the
+# session's last solve, so they work after `IpoptCreateSolver` consumed the
+# problem handle. Optional: gate on `supports_session_statistics()`.
+const _session_statistics_symbols = (
+    :IpoptSolverGetIterCount,
+    :IpoptSolverGetSolveTime,
+    :IpoptSolverGetPrimalInf,
+    :IpoptSolverGetDualInf,
+    :IpoptSolverGetComplInf,
+    :IpoptSolverGetRestorationStats,
+    :IpoptSolverGetLinearSolverStats,
+)
+
+"""
+    supports_session_statistics() -> Bool
+
+Whether the loaded library has the session statistics getters
+([`IpoptSolverGetIterCount`] and friends), which read a solve's statistics from
+an [`IpoptSolver`].
+"""
+supports_session_statistics() = all(
+    s -> Libdl.dlsym_e(_library_handle[], s) != C_NULL,
+    _session_statistics_symbols,
+)
+
+function _session_statistics_symbol(s::IpoptSolver, name::Symbol)
+    supports_session_statistics() || error(
+        "The loaded POUNCE library ($(GetIpoptVersion())) has no session statistics getters",
+    )
+    p = _session_ptr(s)
+    return p, Libdl.dlsym(_library_handle[], name)
+end
+
+"""
+    IpoptSolverGetIterCount(s::IpoptSolver) -> Int
+
+Iteration count of the session's last solve, as [`GetIpoptIterCount`] reports
+it for [`IpoptSolve`]. Zero before any solve, and after a solve that never ran.
+Needs [`supports_session_statistics`].
+"""
+function IpoptSolverGetIterCount(s::IpoptSolver)
+    p, f = _session_statistics_symbol(s, :IpoptSolverGetIterCount)
+    return Int(GC.@preserve s ccall(f, Cint, (Ptr{Cvoid},), p))
+end
+
+for (name, what) in (
+    (:IpoptSolverGetSolveTime, "native wall time in seconds"),
+    (:IpoptSolverGetPrimalInf, "native (scaled) primal infeasibility"),
+    (:IpoptSolverGetDualInf, "native (scaled) dual infeasibility"),
+    (:IpoptSolverGetComplInf, "native bound/multiplier complementarity error"),
+)
+    doc = """
+            $name(s::IpoptSolver) -> Float64
+
+        The $what of the session's last solve. Zero before any solve, and after
+        a solve that never ran. Needs [`supports_session_statistics`].
+        """
+    @eval begin
+        @doc $doc function $name(s::IpoptSolver)
+            p, f = _session_statistics_symbol(s, $(QuoteNode(name)))
+            return GC.@preserve s ccall(f, Cdouble, (Ptr{Cvoid},), p)
+        end
+    end
+end
+
+"""
+    IpoptSolverGetRestorationStats(s::IpoptSolver)
+
+Restoration calls, inner/outer iterations and wall seconds of the session's
+last solve, as [`GetPounceRestorationStats`] returns them.
+"""
+function IpoptSolverGetRestorationStats(s::IpoptSolver)
+    p, f = _session_statistics_symbol(s, :IpoptSolverGetRestorationStats)
+    calls, inner, outer, seconds = Ref{Cint}(), Ref{Cint}(), Ref{Cint}(), Ref{Cdouble}()
+    GC.@preserve s ccall(
+        f,
+        Cvoid,
+        (Ptr{Cvoid}, Ref{Cint}, Ref{Cint}, Ref{Cint}, Ref{Cdouble}),
+        p,
+        calls,
+        inner,
+        outer,
+        seconds,
+    )
+    return (
+        calls = Int(calls[]),
+        inner_iters = Int(inner[]),
+        outer_iters = Int(outer[]),
+        wall_secs = seconds[],
+    )
+end
+
+"""
+    IpoptSolverGetLinearSolverStats(s::IpoptSolver)
+
+Linear-solver statistics of the session's last solve, as
+[`GetPounceLinearSolverStats`] returns them, or `nothing`.
+"""
+function IpoptSolverGetLinearSolverStats(s::IpoptSolver)
+    p, f = _session_statistics_symbol(s, :IpoptSolverGetLinearSolverStats)
+    out = Ref{_CLinearSolverStats}()
+    ok = GC.@preserve s ccall(f, Bool, (Ptr{Cvoid}, Ref{_CLinearSolverStats}), p, out)
+    return ok ? _linear_solver_stats(out[]) : nothing
+end

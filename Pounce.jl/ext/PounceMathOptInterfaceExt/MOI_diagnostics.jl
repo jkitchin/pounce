@@ -63,10 +63,42 @@ MOI.Utilities.map_indices(::Any, ::_DiagnosticAttribute, value) = value
 function _diagnostic_problem(model::Optimizer, attr::_DiagnosticAttribute)
     _has_result(model) ||
         throw(MOI.GetAttributeNotAllowed(attr, "No completed solve is available"))
+    model.result.session === nothing || throw(
+        MOI.GetAttributeNotAllowed(
+            attr,
+            "Not available after a sensitivity solve: it needs the problem handle, " *
+            "which the session has consumed",
+        ),
+    )
     return model.result.problem::Pounce.IpoptProblem
 end
 
+# The statistics a session can report itself, given a library with the getters.
+function _diagnostic_session(model::Optimizer, attr::_DiagnosticAttribute)
+    _has_result(model) ||
+        throw(MOI.GetAttributeNotAllowed(attr, "No completed solve is available"))
+    session = model.result.session
+    session === nothing && return nothing
+    Pounce.supports_session_statistics() || throw(
+        MOI.GetAttributeNotAllowed(
+            attr,
+            "A sensitivity solve reads its statistics from the session, and the " *
+            "loaded POUNCE library ($(Pounce.GetIpoptVersion())) has no session " *
+            "statistics getters",
+        ),
+    )
+    return session
+end
+
 function MOI.get(model::Optimizer, attr::NativeResiduals)
+    session = _diagnostic_session(model, attr)
+    if session !== nothing
+        return (
+            primal_infeasibility = Pounce.IpoptSolverGetPrimalInf(session),
+            dual_infeasibility = Pounce.IpoptSolverGetDualInf(session),
+            complementarity = Pounce.IpoptSolverGetComplInf(session),
+        )
+    end
     prob = _diagnostic_problem(model, attr)
     return (
         primal_infeasibility = Pounce.GetIpoptPrimalInf(prob),
@@ -75,14 +107,19 @@ function MOI.get(model::Optimizer, attr::NativeResiduals)
     )
 end
 
-for (attr, getter) in (
-    (RestorationStatistics, :GetPounceRestorationStats),
-    (FiniteDifferenceHessianStatistics, :GetPounceFdHessianStats),
-    (LinearSolverStatistics, :GetPounceLinearSolverStats),
+for (attr, getter, session_getter) in (
+    (RestorationStatistics, :GetPounceRestorationStats, :IpoptSolverGetRestorationStats),
+    (LinearSolverStatistics, :GetPounceLinearSolverStats, :IpoptSolverGetLinearSolverStats),
 )
-    @eval MOI.get(model::Optimizer, attr::$attr) =
-        Pounce.$getter(_diagnostic_problem(model, attr))
+    @eval function MOI.get(model::Optimizer, attr::$attr)
+        session = _diagnostic_session(model, attr)
+        session === nothing || return Pounce.$session_getter(session)
+        return Pounce.$getter(_diagnostic_problem(model, attr))
+    end
 end
+
+MOI.get(model::Optimizer, attr::FiniteDifferenceHessianStatistics) =
+    Pounce.GetPounceFdHessianStats(_diagnostic_problem(model, attr))
 
 function MOI.get(model::Optimizer, attr::SolveReport)
     prob = _diagnostic_problem(model, attr)

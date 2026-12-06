@@ -107,7 +107,10 @@ function GetPounceLinearSolverStats(prob::IpoptProblem)
         out::Ref{_CLinearSolverStats},
     )::Bool
     ok || return nothing # C leaves the output buffer untouched on failure.
-    stats = out[]
+    return _linear_solver_stats(out[])
+end
+
+function _linear_solver_stats(stats::_CLinearSolverStats)
     name = collect(stats.solver_name)
     stop = findfirst(iszero, name)
     stop === nothing || resize!(name, stop - 1)

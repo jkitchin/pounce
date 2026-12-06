@@ -473,10 +473,14 @@ end
 function MOI.add_constraint(model::Optimizer, f::MOI.ScalarNonlinearFunction, s::_SETS)
     _assert_not_solving(model)
     _init_nlp_model(model)
+    original = f
     if !isempty(model.data.parameters)
+        # `_replace_parameters` rewrites `f` in place; keep it as declared.
+        original = deepcopy(f)
         _replace_parameters(model, f)
     end
     index = MOI.Nonlinear.add_constraint(model.data.nlp_model, f, s)
+    model.data.nlp_functions[index] = original
     _structure_changed!(model)
     return MOI.ConstraintIndex{typeof(f),typeof(s)}(index.value)
 end
@@ -492,10 +496,13 @@ function MOI.set(
 )
     _assert_not_solving(model)
     _init_nlp_model(model)
+    original = func
     if !isempty(model.data.parameters)
+        original = deepcopy(func)
         _replace_parameters(model, func)
     end
     MOI.Nonlinear.set_objective(model.data.nlp_model, func)
+    model.data.nlp_objective = original
     _structure_changed!(model)
     return
 end
@@ -704,6 +711,7 @@ function MOI.set(model::Optimizer, attr::MOI.UserDefinedFunction, args)
     _assert_not_solving(model)
     _init_nlp_model(model)
     MOI.Nonlinear.register_operator(model.data.nlp_model, attr.name, attr.arity, args...)
+    push!(model.data.operators, (attr.name, attr.arity, Tuple(args)))
     _structure_changed!(model)
     return
 end
@@ -933,6 +941,7 @@ function MOI.set(
     if model.data.nlp_model !== nothing
         MOI.Nonlinear.set_objective(model.data.nlp_model, nothing)
     end
+    model.data.nlp_objective = nothing
     _structure_changed!(model)
     return
 end

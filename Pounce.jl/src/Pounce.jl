@@ -6,6 +6,8 @@ global Optimizer, CallbackFunction, NativeSolveTimeSec, MOI
 global ComplementarityStatistics, ComplementaritySolves, ComplementarityText
 global NativeResiduals, RestorationStatistics, FiniteDifferenceHessianStatistics, LinearSolverStatistics, SolveReport, RecordIterationHistory
 global VariableMetadata, ConstraintMetadata
+global EnableSensitivity, ForwardConstraintSet, ForwardVariablePrimal, ForwardObjectiveValue
+global ReducedHessian, ReducedHessianResult
 
 # Set at runtime, never serialize an absolute library path or a dlopen handle
 # into Julia's precompile cache. Calls name this library explicitly, so Ipopt.jl
@@ -106,5 +108,31 @@ include("bounds.jl")
 include("metadata.jl")
 include("sensitivity.jl")
 function column end
+
+"""
+    Pounce.set_forward_parameter(model, p, Δ)
+
+Set the forward-mode direction of the JuMP parameter `p` to `Δ` on a JuMP
+model solved with `Pounce.EnableSensitivity()`. Needs JuMP loaded. It sets
+`Pounce.ForwardConstraintSet` through `JuMP.backend(model)`, so the model is not
+marked as modified and the solution stays available.
+"""
+function set_forward_parameter end
+
+"""
+    Pounce.forward_primal(model, x)
+
+The first-order change of the JuMP variable `x` along the direction set with
+[`Pounce.set_forward_parameter`]. Needs JuMP loaded.
+"""
+function forward_primal end
+
+"""
+    Pounce.reduced_hessian(model) -> (parameters, matrix)
+
+The curvature `d²f*/dp²` of the optimal value in the JuMP parameters, with the
+parameters as `JuMP.VariableRef`s. Needs JuMP loaded.
+"""
+function reduced_hessian end
 
 end # module Pounce

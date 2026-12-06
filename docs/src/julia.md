@@ -202,6 +202,68 @@ it affects the next solve. Disabling it rebuilds the native handle at that point
 Diagnostics obey result invalidation and are unavailable during callbacks.
 See the wrapper README for low-level entry points and complete field semantics.
 
+## Parametric sensitivity
+
+With `Pounce.EnableSensitivity()` set, one solve also answers how the solution
+and the optimal value move with the model's `Parameter`s, from the KKT
+factorization the solve already computed, with no re-solve:
+
+```julia
+model = Model(Pounce.Optimizer)
+set_attribute(model, Pounce.EnableSensitivity(), true)
+@variable(model, x)
+@variable(model, y >= 0)
+@variable(model, p in Parameter(3.0))
+@constraint(model, x + y == p)
+@objective(model, Min, (x - 1)^2 + 2y^2)
+optimize!(model)
+
+dual(ParameterRef(p))                    # df*/dp (−df*/dp for Max)
+Pounce.set_forward_parameter(model, p, 1.0)
+Pounce.forward_primal(model, x)          # dx/dp along the direction
+Pounce.reduced_hessian(model).matrix     # d²f*/dp²
+```
+
+- The parameter dual uses ParametricOptInterface's convention: `+df*/dp` for
+  `Min`, `-df*/dp` for `Max`. `MOI.get(model, Pounce.ForwardObjectiveValue())`
+  gives `Σⱼ (df*/dpⱼ) Δⱼ` along the direction for either sense.
+- `Pounce.ForwardConstraintSet()` (value `MOI.Parameter(Δ)`, on a parameter's
+  constraint) sets the direction and `Pounce.ForwardVariablePrimal()` reads the
+  step: DiffOpt.jl's forward-mode names. Set the direction through
+  `Pounce.set_forward_parameter`, which goes through `JuMP.backend(model)`:
+  JuMP's own `set_attribute` marks the model as modified, and outside
+  `direct_model` JuMP then refuses every result until the next `optimize!`.
+- `Pounce.ReducedHessian()` returns `d²f*/dp²` over every parameter, with the
+  same sign for both senses. For a least-squares fit, `σ² * inv(matrix)`
+  estimates the parameter covariance.
+
+Each parameter becomes a free column pinned by an equality row `x = p`, so the
+derivatives exist for parameters in nonlinear, quadratic and affine
+expressions alike. The results are first-order and blind to active-set
+changes: at a weakly active constraint the step is the average of the two
+one-sided steps. Every result raises `MOI.GetAttributeNotAllowed` when the
+solve left no converged factor (for example `ITERATION_LIMIT`).
+
+Sensitivity mode solves on a native session (see the README's *Sensitivity
+sessions*), which changes three things:
+
+- The session runs the interior-point method once. Plain `optimize!` retries a
+  failed solve with other settings, so a hard model can end with a different
+  status.
+- `optimize!` raises an error for settings whose factor would mean something
+  else: complementarity constraints, `hessian_approximation` other than
+  `exact`, `algorithm=active-set-sqp`, `solver_selection=qp-active-set`, the
+  ℓ₁ penalty options, a user-set `obj_scaling_factor`, a parameter among a
+  vector oracle's inputs, and `Pounce.RecordIterationHistory()`.
+- The session consumes the native problem, so `Pounce.SolveReport`, the
+  finite-difference Hessian statistics and `MOI.CallbackVariablePrimal` are
+  unavailable. Iteration count, solve time, residuals, restoration and
+  linear-solver statistics come from the session when the native library has
+  its statistics getters (`Pounce.supports_session_statistics()`).
+
+Every sensitivity solve builds a new native problem; in-place bound updates and
+handle reuse apply only with the setting off.
+
 ## Testing and callback details
 
 ```sh
