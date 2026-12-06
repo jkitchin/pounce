@@ -1466,7 +1466,12 @@ Bool IpoptSolverKktSolveScaled(
 /**
  * Parametric step: given perturbations `deltas` on the constraints
  * named by `pin_indices` (length `n_pins`), write the predicted
- * primal step `dx` into `dx_out` (length n).
+ * primal step `dx` into `dx_out` (length n), in the problem's variable
+ * order. A variable fixed by equal bounds (x_L == x_U) reads 0,
+ * whichever fixed_variable_treatment ran. Before pounce 0.21 the output
+ * skipped variables the solve removed (fixed ones, under the default
+ * make_parameter), so with one present every later entry was shifted
+ * onto its neighbour's slot.
  */
 Bool IpoptSolverParametricStep(
     IpoptSolver    solver,

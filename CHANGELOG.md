@@ -146,6 +146,21 @@ changes.
     23 s.
 
 ### Fixed
+- **The session's parametric step is reported in the problem's variable
+  order when a variable is fixed (C and Python).** The session computes the
+  step over the variables it keeps, and under the default
+  `fixed_variable_treatment=make_parameter` a variable with `x_L == x_U` is
+  not one of them. `IpoptSolverParametricStep` copied that shorter vector
+  into the documented n-long buffer, so every entry after a fixed variable
+  landed on its neighbour's slot and the last slot was never written, with
+  no error; Python's `Solver.parametric_step` returned the short vector, so
+  `dx[i]` held the next variable's step. Found through Pounce.jl: with `x1`
+  fixed the step read `[0.5, 1.0, 0.0]` for `[0, 0.5, 1]`. Both now return
+  the length-n step in model order. A removed fixed variable reads 0; the C
+  call also zeroes an `x_L == x_U` slot that `relax_bounds` (chosen, or the
+  automatic fallback) kept in the solve, where Python reports the solve's
+  near-zero value. New `ConvergedSolve::parametric_step_full_x` /
+  `Solver::parametric_step_full_x` in Rust; `parametric_step` stays var-x.
 - **Docs: the convex-to-NLP fallback is described as it behaves.** "LP / QP
   Solver Routing" said only an LP falls back, only on two statuses, and that
   the declined convex answer is discarded. It also covers convex QPs and a
