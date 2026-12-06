@@ -71,9 +71,10 @@ if [ "$UNAME" = "Darwin" ]; then
         "@loader_path/libGamsPounce.dylib" \
         "$GAMS_PATH/libGamsPounce.dylib" 2>/dev/null || true
 
-    # install_name_tool invalidates the linker-signed ad-hoc signature, and
-    # macOS then kills the process on dlopen ("Code Signature Invalid").
-    # Re-sign both libraries ad hoc, as `make -C gams install` does.
+    # On toolchains where install_name_tool leaves the ad-hoc signature
+    # invalid, macOS kills the process on dlopen ("Code Signature Invalid");
+    # a current one (arm64, ld-27037) keeps it valid. Re-sign both libraries
+    # ad hoc either way, as `make -C gams install` does.
     codesign --force --sign - "$GAMS_PATH/libGamsPounce.dylib"
     codesign --force --sign - "$GAMS_PATH/libpounce_cinterface.dylib"
 fi
