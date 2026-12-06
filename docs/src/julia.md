@@ -101,9 +101,11 @@ Results become unavailable immediately after an edit, even before the native
 update occurs. Parameter edits in the same batch preserve the pending bounds.
 
 The native handle retains its options, scaling and nonlinear-variable hints.
-Each solve still constructs a new solver: this does not retain factorizations
-or automatically warm-start. Set primal/dual starts and `warm_start_init_point`
-explicitly when desired. There is no measured speedup claim here.
+Each solve still constructs a new solver: this does not retain factorizations,
+and the interior-point method does not warm-start automatically. Set
+primal/dual starts and `warm_start_init_point` explicitly when desired. There
+is no measured speedup claim here. The active-set SQP arm is the exception:
+see the next section.
 
 Changing a complementarity variable between lower-only, upper-only, boxed,
 fixed and free requires rebuilding from the original declarations. Ordinary
@@ -135,6 +137,57 @@ position in the batch, variables followed by rows. A failed batch changes no
 native bounds. Unlike MOI's result invalidation, low-level diagnostics remain
 readable after an update and still describe the preceding solve. Bound APIs
 cannot be used inside a callback or after freeing a problem.
+
+## SQP working-set warm start
+
+Under `algorithm=active-set-sqp`, a successful solve leaves its QP working set
+(which bounds and rows were active) and its primal solution for the next
+`optimize!`. When only variable bounds, constraint right-hand sides or parameter
+values changed in between, that solve starts from them, which typically cuts the
+SQP iterations of a sequence of nearby re-solves:
+
+```julia
+model = Model(Pounce.Optimizer)
+set_attribute(model, "algorithm", "active-set-sqp")
+@variable(model, -3 <= x[1:30] <= 3)
+@constraint(model, c[i = 1:29], x[i] + x[i+1] <= 1.0)
+@constraint(model, sum(x[i]^2 for i in 1:30) <= 30)
+@objective(model, Min, sum((x[i] - 2sin(i))^2 + 0.05x[i]^4 for i in 1:30))
+optimize!(model)                                    # cold: 5 SQP iterations
+set_normalized_rhs.(c[1:2:end], 1.03)
+optimize!(model)                                    # warm: 2, same optimum
+get_attribute(model, Pounce.WorkingSetWarmStarted()) # true
+```
+
+- Statuses the new bounds no longer support are demoted before staging: an
+  active-at-lower status on a bound that became infinite becomes inactive, a
+  row that became an equality is marked as one, and one that stopped being an
+  equality becomes inactive. The library refuses a working set that makes a
+  false claim about the model, so one stale entry would otherwise cost all of
+  it.
+- Variables without a `set_start_value` start from the previous solution,
+  clamped to their bounds. Your start values win.
+- The previous multipliers are not passed, and with `warm_start_init_point=yes`
+  set no working set is staged. Measured on POUNCE 0.20: with multipliers seeded
+  under that option alongside a staged working set, the SQP can stop at
+  iteration 0 and report success at the previous point after a right-hand side
+  moved.
+- Adding or deleting a variable or constraint, changing a function, or
+  `MOI.empty!` drops the saved state, and the next solve is cold. So does a
+  solve that did not succeed, or one with no working set to report (it
+  converged at iteration 0, or fell back to the interior-point method).
+- `set_attribute(model, Pounce.WarmStartWorkingSet(), false)` turns it off.
+
+Low-level users have `Pounce.IpoptGetWorkingSet(prob)`, which returns
+`(bounds, constraints)` status vectors or `nothing`,
+`Pounce.IpoptSetWarmStartWorkingSet(prob, bounds, constraints)`, which returns
+`false` when the library refuses the set, and
+`Pounce.IpoptClearWarmStartWorkingSet(prob)`. The statuses are
+`Pounce.POUNCE_WS_INACTIVE`, `_AT_LOWER`, `_AT_UPPER` and `_FIXED_OR_EQ`, in the
+problem's own variable and row order. `Pounce.supports_working_set()` reports
+whether the library has the entry points. See
+[the warm-start guide](active-set-sqp-warm-start.md) for what the SQP does with
+them.
 
 ## Names and metadata
 

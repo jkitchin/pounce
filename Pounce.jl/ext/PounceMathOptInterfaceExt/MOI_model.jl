@@ -13,6 +13,7 @@ function MOI.empty!(model::Optimizer)
     _reset_result!(model)
     model.callback = nothing
     model.callback_state = _CallbackState()
+    model.working_set = nothing
     return
 end
 

@@ -196,8 +196,23 @@ For a warm start, set primal values with `set_start_value` and constraint
 multipliers with `set_dual_start_value`, then enable
 `set_optimizer_attribute(model, "warm_start_init_point", "yes")`.
 Use JuMP/MOI dual conventions; the wrapper converts signs for POUNCE, including
-maximization. Repeated solves do not automatically reuse the previous solution.
-They also do not promise reuse of native solver factorizations.
+maximization. Repeated interior-point solves do not automatically reuse the
+previous solution, and no solve promises reuse of native solver factorizations.
+
+Under `algorithm=active-set-sqp`, a successful solve leaves its QP working set
+and primal solution for the next `optimize!`. When only bounds, right-hand sides
+or parameter values changed, that solve starts from them, after demoting
+statuses the new bounds invalidate. Variables without a start value begin at the
+previous solution. The previous multipliers are not passed, and a user-set
+`warm_start_init_point=yes` disables the warm start: with seeded multipliers
+POUNCE 0.20's SQP can stop at the previous point. A structural edit,
+`MOI.empty!`, or a solve that did not succeed drops the saved state.
+`Pounce.WorkingSetWarmStarted()` reports whether a solve was warm-started, and
+`set_attribute(model, Pounce.WarmStartWorkingSet(), false)` turns it off. The
+low-level bindings are `Pounce.IpoptGetWorkingSet`,
+`Pounce.IpoptSetWarmStartWorkingSet` and `Pounce.IpoptClearWarmStartWorkingSet`
+(gated on `Pounce.supports_working_set()`). See the
+[warm-start section](../docs/src/julia.md#sqp-working-set-warm-start).
 
 Model edits invalidate results immediately. Bound changes retain the initialized
 derivative evaluator. When `Pounce.supports_bound_updates()` is true, variable

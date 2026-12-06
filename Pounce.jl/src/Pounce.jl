@@ -8,6 +8,7 @@ global NativeResiduals, RestorationStatistics, FiniteDifferenceHessianStatistics
 global VariableMetadata, ConstraintMetadata
 global EnableSensitivity, ForwardConstraintSet, ForwardVariablePrimal, ForwardObjectiveValue
 global ReducedHessian, ReducedHessianResult
+global WarmStartWorkingSet, WorkingSetWarmStarted
 
 # Set at runtime, never serialize an absolute library path or a dlopen handle
 # into Julia's precompile cache. Calls name this library explicitly, so Ipopt.jl
@@ -107,6 +108,7 @@ include("complementarity.jl")
 include("bounds.jl")
 include("metadata.jl")
 include("sensitivity.jl")
+include("working_set.jl")
 function column end
 
 """
