@@ -102,8 +102,59 @@ containing Pounce and JuMP.
 
 Discrete variables and global optimality certificates are not supported.
 Use MOI bridges (as JuMP does by default) for reformulations into the supported
-scalar constraint types. This first interface covers the C API's NLP solve
-path; it does not expose POUNCE's full CLI routing or sensitivity-session API.
+scalar constraint types. This interface covers the C API's NLP solve path
+and, with `Pounce.EnableSensitivity()`, its sensitivity session (see
+*Parametric sensitivity*); it does not expose POUNCE's full CLI routing.
+
+## Parametric sensitivity
+
+`Pounce.EnableSensitivity()` (a `Bool` optimizer attribute, default `false`)
+solves on a native sensitivity session and lifts each `MOI.Parameter` to a free
+column pinned by an equality row, so the converged KKT factor answers, without
+a re-solve:
+
+| Query | Attribute | JuMP helper |
+|---|---|---|
+| `df*/dp` (`-df*/dp` for `MAX_SENSE`, as ParametricOptInterface) | `MOI.ConstraintDual` on the parameter's constraint | `dual(ParameterRef(p))` |
+| direction `Δ` | `Pounce.ForwardConstraintSet()`, value `MOI.Parameter(Δ)` | `Pounce.set_forward_parameter(model, p, Δ)` |
+| `dx = (dx/dp) Δ` | `Pounce.ForwardVariablePrimal()` | `Pounce.forward_primal(model, x)` |
+| `Σⱼ (df*/dpⱼ) Δⱼ` | `Pounce.ForwardObjectiveValue()` | |
+| `d²f*/dp²`, same sign for both senses | `Pounce.ReducedHessian()` → `Pounce.ReducedHessianResult(parameters, matrix)` | `Pounce.reduced_hessian(model)` |
+
+The forward-mode names are DiffOpt.jl's. The step is computed lazily, exactly
+linear in `Δ` (the native step's barrier correction is subtracted), and cached
+until the direction or the model changes. Setting the direction keeps the
+solution. The JuMP helpers (a package extension loaded with JuMP) go through
+`JuMP.backend(model)`, because JuMP's own `set` marks the model as modified and,
+outside `direct_model`, JuMP then refuses every result.
+
+Results raise `MOI.GetAttributeNotAllowed` when the solve left no converged
+factor, whatever the status. They are first-order and active-set-blind: at a
+weakly active constraint the step is the average of the two one-sided steps.
+
+Sensitivity mode differs from a plain solve:
+
+- One interior-point run: the plain path's retry ladder does not run, so a hard
+  model can report a different status.
+- `optimize!` raises an error, before anything is consumed, for complementarity
+  constraints, `hessian_approximation` ≠ `exact` (or a model without an exact
+  Hessian), `algorithm=active-set-sqp`, `solver_selection=qp-active-set`,
+  `l1_exact_penalty_barrier=yes`, `l1_fallback_on_restoration_failure=yes`, a
+  user-set `obj_scaling_factor` (it would override the sign `MAX_SENSE` sets),
+  a parameter among a `VectorNonlinearOracle`'s inputs, and
+  `RecordIterationHistory()`.
+- Every solve builds a new native problem, and the session consumes it:
+  `SolveReport`, `FiniteDifferenceHessianStatistics`, the complementarity
+  statistics and `MOI.CallbackVariablePrimal` raise `GetAttributeNotAllowed`.
+  `MOI.BarrierIterations`, `NativeSolveTimeSec`, `NativeResiduals`,
+  `RestorationStatistics` and `LinearSolverStatistics` read the session through
+  `IpoptSolverGetIterCount` and friends when `Pounce.supports_session_statistics()`
+  (native POUNCE 0.21 and later), and raise
+  `GetAttributeNotAllowed` otherwise.
+
+Changing the setting drops the current result; `MOI.empty!` keeps it. See
+`test/sensitivity_moi.jl`, which checks every result against finite-difference
+re-solves.
 
 ## Options and starts
 
@@ -340,6 +391,14 @@ an error: option setters, `IpoptSolve`, the native statistics and solve report,
 and `GetIpoptCurrentIterate` / `GetIpoptCurrentViolations` (also inside the
 intermediate callback, which still runs). A problem with complementarity pairs
 is refused and left usable. See `test/sensitivity.jl`.
+
+The session reports its own last solve's statistics through
+`IpoptSolverGetIterCount`, `IpoptSolverGetSolveTime`,
+`IpoptSolverGetPrimalInf` / `DualInf` / `ComplInf`,
+`IpoptSolverGetRestorationStats` and `IpoptSolverGetLinearSolverStats`, which
+return what the `GetIpopt*` / `GetPounce*` getters return after `IpoptSolve`.
+They need a native library that has them; check
+`Pounce.supports_session_statistics()` first.
 
 If the low-level constructor receives `eval_h = nothing`, select
 `hessian_approximation=limited-memory` or `finite-difference` before solving.

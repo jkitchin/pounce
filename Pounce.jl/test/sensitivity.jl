@@ -108,6 +108,34 @@ const PINS = [2, 3]
     Pounce.IpoptFreeSolver(s)
 end
 
+@testset "Session statistics match IpoptSolve's" begin
+    prob = parametric_problem(P0)
+    @test Pounce.IpoptSolve(prob) == 0
+    iters, residual = Pounce.GetIpoptIterCount(prob), Pounce.GetIpoptPrimalInf(prob)
+    restoration = Pounce.GetPounceRestorationStats(prob)
+    Pounce.FreeIpoptProblem(prob)
+    s = solved_session(P0)
+    if Pounce.supports_session_statistics()
+        @test Pounce.IpoptSolverGetIterCount(s) == iters
+        @test Pounce.IpoptSolverGetPrimalInf(s) ≈ residual atol = 1e-14
+        @test Pounce.IpoptSolverGetDualInf(s) >= 0
+        @test Pounce.IpoptSolverGetComplInf(s) >= 0
+        @test Pounce.IpoptSolverGetSolveTime(s) >= 0
+        @test Pounce.IpoptSolverGetRestorationStats(s) == restoration
+        stats = Pounce.IpoptSolverGetLinearSolverStats(s)
+        @test stats === nothing || stats.n_factors > 0
+    else
+        err = try
+            Pounce.IpoptSolverGetIterCount(s)
+        catch err
+            err
+        end
+        @test occursin("no session statistics getters", sprint(showerror, err))
+    end
+    Pounce.IpoptFreeSolver(s)
+    @test_throws ErrorException Pounce.IpoptSolverGetIterCount(s)
+end
+
 @testset "Parametric step matches a finite-difference re-solve" begin
     s = solved_session(P0)
     h = 1e-6
