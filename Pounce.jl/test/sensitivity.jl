@@ -153,6 +153,10 @@ end
     # Row order permutes the matrix (column-major reshape is right).
     @test Pounce.IpoptSolverReducedHessian(s, reverse(PINS)) ≈ hr[[2, 1], [2, 1]]
     @test Pounce.IpoptSolverReducedHessian(s, PINS; obj_scal = 2.0) ≈ 2hr
+    # No rows: an empty matrix and an empty step, not a native refusal of a
+    # NULL output buffer.
+    @test Pounce.IpoptSolverReducedHessian(s, Int[]) == zeros(0, 0)
+    @test Pounce.IpoptSolverParametricStep(s, Int[], Float64[]) == zeros(s.problem.n)
     Pounce.IpoptFreeSolver(s)
 end
 
@@ -295,7 +299,37 @@ end
     end
     # The reduced Hessian is over pin rows only and was never affected.
     @test Pounce.IpoptSolverReducedHessian(s, [1])[1, 1] < 0
+    # The mask the short-write diagnosis compares against, read from the
+    # problem before the session consumed it.
+    if Pounce.supports_bound_updates()
+        @test s.fixed == BitVector([true, false, false])
+    else
+        @test s.fixed === nothing
+    end
     Pounce.IpoptFreeSolver(s)
+end
+
+# Which error a NaN in the step produces. Only the pattern an unfixed native
+# leaves (the last count(fixed) slots untouched) may blame fixed variables; a
+# NaN anywhere else, or a count that does not match the fixed variables, is
+# the step itself failing.
+@testset "A NaN step blames fixed variables only when they explain it" begin
+    blame(dx, fixed) =
+        try
+            Pounce._check_step_written(dx, fixed)
+            :none
+        catch err
+            occursin("fixed variable", sprint(showerror, err)) ? :fixed : :numerical
+        end
+    mask = BitVector([true, false, false])
+    @test blame([0.0, 0.5, 1.0], mask) == :none
+    @test blame([0.5, 1.0, NaN], mask) == :fixed
+    @test blame([0.5, 1.0, NaN], nothing) == :fixed
+    @test blame([NaN, 0.5, 1.0], mask) == :numerical
+    @test blame([NaN, 0.5, 1.0], nothing) == :numerical
+    @test blame([0.5, NaN, NaN], mask) == :numerical
+    @test blame([0.5, NaN, NaN], BitVector([true, true, false])) == :fixed
+    @test blame([0.5, 1.0, NaN], falses(3)) == :numerical
 end
 
 if Pounce.supports_complementarity()

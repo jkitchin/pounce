@@ -20,10 +20,19 @@ its native handle is gone. Functions that take an `IpoptProblem` handle (option
 setters, statistics, iterate inspectors, solve reports) raise an error for it.
 
 Use [`IpoptFreeSolver`] for deterministic cleanup; a finalizer is also installed.
+
+A session is not safe to share across tasks or threads. Only solves are
+guarded against overlap: nothing stops one task from freeing or re-solving the
+session while another is inside a query on it, which drops the factor under
+the query. Use one session per task, or serialize access with a lock.
 """
 mutable struct IpoptSolver
     solver::Ptr{Cvoid}
     problem::IpoptProblem
+    # Which variables have x_L == x_U, read from the problem before the
+    # session consumed it; `nothing` on a library without GetPounceBounds
+    # (native < 0.17). Only used to diagnose a short parametric-step write.
+    fixed::Union{Nothing,BitVector}
 end
 
 function Base.unsafe_convert(::Type{Ptr{Cvoid}}, s::IpoptSolver)
@@ -45,6 +54,15 @@ lowered model, not of your rows. Solve such a problem with [`IpoptSolve`].
 """
 function IpoptCreateSolver(prob::IpoptProblem)
     prob.solving && error("Cannot create a POUNCE solver session during a solve")
+    Base.unsafe_convert(Ptr{Cvoid}, prob) # Reject a freed or consumed problem first.
+    # Read before the handle is consumed: the session's problem is not
+    # reachable from Julia afterwards.
+    fixed = if supports_bound_updates()
+        b = GetPounceBounds(prob; g_indices = Int[])
+        BitVector(b.x_lower .== b.x_upper)
+    else
+        nothing
+    end
     handle = Ref{Ptr{Cvoid}}(Base.unsafe_convert(Ptr{Cvoid}, prob))
     ptr = GC.@preserve prob begin
         @ccall libpounce.IpoptCreateSolver(handle::Ptr{Ptr{Cvoid}})::Ptr{Cvoid}
@@ -64,7 +82,7 @@ function IpoptCreateSolver(prob::IpoptProblem)
     prob.ipopt_problem = C_NULL
     prob.consumed = true
     prob.solved = false
-    session = IpoptSolver(ptr, prob)
+    session = IpoptSolver(ptr, prob, fixed)
     finalizer(IpoptFreeSolver, session)
     return session
 end
@@ -115,6 +133,9 @@ function IpoptSolverSolve(s::IpoptSolver)
     end
 end
 
+# The raw session pointer for a query. Callers pass it inside
+# `GC.@preserve s`: `s` carries the `IpoptFreeSolver` finalizer, so it must stay
+# rooted for the whole native call even though only the pointer is passed.
 function _session_ptr(s::IpoptSolver)
     s.problem.solving && error("Sensitivity queries are only available between solves")
     return Base.unsafe_convert(Ptr{Cvoid}, s)
@@ -126,8 +147,10 @@ end
 Dimension of the KKT system held by the session, or `-1` when no converged
 factor is held (before a solve, or after one that did not converge).
 """
-IpoptSolverGetKktDim(s::IpoptSolver) =
-    Int(@ccall libpounce.IpoptSolverGetKktDim(_session_ptr(s)::Ptr{Cvoid})::Cint)
+function IpoptSolverGetKktDim(s::IpoptSolver)
+    p = _session_ptr(s)
+    return Int(GC.@preserve s @ccall libpounce.IpoptSolverGetKktDim(p::Ptr{Cvoid})::Cint)
+end
 
 function _kkt_dim(s::IpoptSolver)
     dim = IpoptSolverGetKktDim(s)
@@ -158,8 +181,9 @@ for (name, what) in (
             _check_length(rhs, dim)
             r = Vector{Float64}(rhs)
             lhs = zeros(dim)
-            ok = @ccall libpounce.$name(
-                _session_ptr(s)::Ptr{Cvoid},
+            p = _session_ptr(s)
+            ok = GC.@preserve s @ccall libpounce.$name(
+                p::Ptr{Cvoid},
                 r::Ptr{Cdouble},
                 lhs::Ptr{Cdouble},
             )::Bool
@@ -195,24 +219,45 @@ function IpoptSolverParametricStep(
     d = Vector{Float64}(deltas)
     # NaN sentinel: an unfixed native writes only the kept (non-fixed)
     # variables, leaving the tail untouched, and its answer is shifted.
-    dx = fill(NaN, s.problem.n)
+    n = s.problem.n
     _kkt_dim(s)
-    ok = @ccall libpounce.IpoptSolverParametricStep(
-        _session_ptr(s)::Ptr{Cvoid},
+    # The native call refuses a NULL output buffer, which an empty array may be.
+    n == 0 && return Float64[]
+    dx = fill(NaN, n)
+    p = _session_ptr(s)
+    ok = GC.@preserve s @ccall libpounce.IpoptSolverParametricStep(
+        p::Ptr{Cvoid},
         length(pins)::Cint,
         pins::Ptr{Cint},
         d::Ptr{Cdouble},
         dx::Ptr{Cdouble},
     )::Bool
     ok || error("POUNCE could not compute the parametric step")
-    unwritten = count(isnan, dx)
-    unwritten == 0 || error(
+    _check_step_written(dx, s.fixed)
+    return dx
+end
+
+# Tell a library that skipped the fixed variables (jkitchin/pounce#1299: the
+# kept entries written first, the last `count(fixed)` slots left untouched)
+# apart from a step that is itself NaN. Only the first is about fixed
+# variables, so only it may say so.
+function _check_step_written(dx::Vector{Float64}, fixed::Union{Nothing,BitVector})
+    nan = isnan.(dx)
+    unwritten = count(nan)
+    unwritten == 0 && return
+    n = length(dx)
+    short_write =
+        all(@view nan[(n-unwritten+1):n]) && (fixed === nothing || unwritten == count(fixed))
+    short_write && error(
         "The loaded POUNCE library wrote the parametric step without its $unwritten " *
         "fixed variable(s), so its entries are shifted and cannot be mapped back. " *
         "Unfix the variable(s) (x_L < x_U), or use a POUNCE library with the fix " *
         "(jkitchin/pounce#1299).",
     )
-    return dx
+    error(
+        "POUNCE returned a parametric step with $unwritten NaN entr" *
+        (unwritten == 1 ? "y" : "ies") * " (at $(findall(nan))): the step failed numerically.",
+    )
 end
 
 """
@@ -235,10 +280,13 @@ function IpoptSolverReducedHessian(
 )
     pins = _check_rows(s, rows)
     k = length(pins)
-    hr = zeros(k * k)
     _kkt_dim(s)
-    ok = @ccall libpounce.IpoptSolverReducedHessian(
-        _session_ptr(s)::Ptr{Cvoid},
+    # The native call refuses a NULL output buffer, which an empty array may be.
+    k == 0 && return zeros(0, 0)
+    hr = zeros(k * k)
+    p = _session_ptr(s)
+    ok = GC.@preserve s @ccall libpounce.IpoptSolverReducedHessian(
+        p::Ptr{Cvoid},
         k::Cint,
         pins::Ptr{Cint},
         Float64(obj_scal)::Cdouble,
