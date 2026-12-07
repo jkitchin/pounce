@@ -7638,22 +7638,25 @@ impl IpoptApplication {
             *self.warm_start_diag.borrow_mut() = alg.data.borrow().warm_start_diagnostics.clone();
             // gh#1312: a refused block is otherwise visible only in
             // `warm_start_diagnostics()`, and what it costs is a slower
-            // solve with nothing on the console to say why.
+            // solve with nothing on the console to say why. Through the
+            // statistics' warnings, so it prints as `WARNING:` at
+            // `print_level >= 1` and reaches every solve report; the
+            // journalist has no console journal on a plain solve (PR #1314
+            // review).
             if let Some(d) = self
                 .warm_start_diag
                 .borrow()
                 .as_ref()
                 .filter(|d| d.bound_duals_rejected > 0)
             {
-                use pounce_common::journalist::JournalCategory;
-                self.journalist.print(
-                    JournalLevel::J_WARNING,
-                    JournalCategory::J_INITIALIZATION,
-                    &format!(
-                        "WARNING: warm start refused {} supplied bound multiplier(s) \
-                         as incoherent with the starting point (negative, non-finite, \
-                         or complementarity far above the barrier); their block(s) \
-                         took warm_start_mult_bound_push instead.\n",
+                push_warning_once(
+                    &mut stats.warnings,
+                    format!(
+                        "warm_start_bound_duals_rejected: the warm start refused the supplied \
+                         bound multipliers as incoherent with the starting point (an entry \
+                         negative beyond round-off, non-finite, or with complementarity far \
+                         above the barrier); the {} entries in the refused block(s) took \
+                         warm_start_mult_bound_push instead",
                         d.bound_duals_rejected
                     ),
                 );

@@ -194,7 +194,18 @@ fn cold() -> Seed {
     seed
 }
 
-fn warm(seed: &Seed) -> (ApplicationReturnStatus, i32, WarmStartDiagnostics) {
+/// The code the warm start's refusal warning carries in
+/// `statistics().warnings`, which prints as `WARNING:` at `print_level >= 1`.
+const REFUSAL_WARNING: &str = "warm_start_bound_duals_rejected";
+
+fn warm(
+    seed: &Seed,
+) -> (
+    ApplicationReturnStatus,
+    i32,
+    WarmStartDiagnostics,
+    Vec<String>,
+) {
     let mut app = app(true);
     let m = Rc::new(RefCell::new(Model {
         x0: Some(seed.x.clone()),
@@ -209,16 +220,21 @@ fn warm(seed: &Seed) -> (ApplicationReturnStatus, i32, WarmStartDiagnostics) {
         app.statistics().iteration_count,
         app.warm_start_diagnostics()
             .expect("a warm solve must report diagnostics"),
+        app.statistics().warnings.clone(),
     )
+}
+
+fn has_refusal_warning(warnings: &[String]) -> bool {
+    warnings.iter().any(|w| w.starts_with(REFUSAL_WARNING))
 }
 
 #[test]
 fn roundoff_negative_at_an_inactive_bound_keeps_the_block() {
     let seed = cold();
-    let (st_clean, it_clean, d_clean) = warm(&seed);
+    let (st_clean, it_clean, d_clean, _) = warm(&seed);
     let mut noisy = seed.clone();
     noisy.z_l[0] = -1e-15;
-    let (st, it, d) = warm(&noisy);
+    let (st, it, d, warnings) = warm(&noisy);
     eprintln!(
         "gh#1312: clean it={it_clean} inf_du={:e} {:?}; -1e-15 it={it} inf_du={:e} {:?}",
         d_clean.dual_residual, d_clean.bound_duals, d.dual_residual, d.bound_duals
@@ -227,6 +243,8 @@ fn roundoff_negative_at_an_inactive_bound_keeps_the_block() {
     assert!(matches!(st, ApplicationReturnStatus::SolveSucceeded));
     assert_ne!(d.bound_duals, BlockVerdict::Rejected);
     assert_eq!(d.bound_duals_rejected, 0);
+    // A kept block says nothing about refusal.
+    assert!(!has_refusal_warning(&warnings), "{warnings:?}");
     // Before the fix this read 20: the discarded active multiplier.
     assert!(
         d.dual_residual <= 10.0 * d_clean.dual_residual.max(1e-8),
@@ -247,56 +265,14 @@ fn roundoff_negative_at_an_inactive_bound_keeps_the_block() {
 fn a_clearly_negative_entry_still_refuses_the_block() {
     let mut seed = cold();
     seed.z_l[0] = -1e-3;
-    let (st, _it, d) = warm(&seed);
+    let (st, _it, d, warnings) = warm(&seed);
     assert!(matches!(st, ApplicationReturnStatus::SolveSucceeded));
     assert_eq!(d.bound_duals, BlockVerdict::Rejected);
     assert!(d.bound_duals_rejected > 0);
-}
-
-/// Runs a warm start with a file journal at `print_level` 4 and returns
-/// what the journal recorded.
-fn warm_journal(seed: &Seed, tag: &str) -> String {
-    let path = std::env::temp_dir().join(format!("pounce-gh1312-{tag}-{}.log", std::process::id()));
-    let path_str = path.to_str().unwrap().to_string();
-    {
-        let mut app = app(true);
-        assert!(app.open_output_file(&path_str, 4));
-        let m = Rc::new(RefCell::new(Model {
-            x0: Some(seed.x.clone()),
-            lambda0: Some(seed.lambda.clone()),
-            z_l0: Some(seed.z_l.clone()),
-            z_u0: Some(seed.z_u.clone()),
-            out: None,
-        }));
-        let status = app.optimize_tnlp(m as Rc<RefCell<dyn TNLP>>);
-        assert!(matches!(status, ApplicationReturnStatus::SolveSucceeded));
-    }
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let _ = std::fs::remove_file(&path);
-    text
-}
-
-/// A refused block is reported in the solver's output, not only in
-/// `warm_start_diagnostics()`: the cost of a refusal is a slower solve,
-/// and nothing else on the console says why.
-#[test]
-fn a_refused_block_is_reported_in_the_journal() {
-    let mut seed = cold();
-    seed.z_l[0] = -1e-3;
-    let text = warm_journal(&seed, "refused");
+    // And the refusal is reported where the console and every solve report
+    // read it, not only in `warm_start_diagnostics()`.
     assert!(
-        text.contains("warm start refused"),
-        "no refusal warning in the journal:\n{text}"
-    );
-}
-
-/// The other branch: a kept block prints no such warning.
-#[test]
-fn a_kept_block_prints_no_refusal_warning() {
-    let seed = cold();
-    let text = warm_journal(&seed, "kept");
-    assert!(
-        !text.contains("warm start refused"),
-        "refusal warning on a kept block:\n{text}"
+        has_refusal_warning(&warnings),
+        "no {REFUSAL_WARNING} warning: {warnings:?}"
     );
 }
