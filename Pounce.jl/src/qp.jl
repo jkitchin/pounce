@@ -72,6 +72,10 @@ const POUNCE_QP_CERT_NONE = 0
 const POUNCE_QP_CERT_PRIMAL_INFEASIBLE = 1
 """Certificate kind: dual infeasible, a recession ray in `x`."""
 const POUNCE_QP_CERT_DUAL_INFEASIBLE = 2
+"""Checked-certificate source: the verdict's own ray, lifted through presolve."""
+const POUNCE_QP_CERT_SOURCE_SOLVE = 0
+"""Checked-certificate source: an unreduced interior-point re-solve's ray."""
+const POUNCE_QP_CERT_SOURCE_UNREDUCED_RESOLVE = 1
 
 # Extensible output structs: struct_size first (pounce.h, gh#1147).
 struct _CQpResiduals
@@ -92,6 +96,27 @@ struct _CQpCertificate
     scale::Cdouble
     tau::Cdouble
     kappa::Cdouble
+    # Appended by jkitchin/pounce#1319. A native without them writes only the
+    # fields above (the extensible-struct growth rule), so these keep the
+    # "not reported" values `_sized_qp_certificate` gives them.
+    verified::Cint
+    source::Cint
+    contradicted_by::Cint
+    value::Cdouble
+    margin::Cdouble
+    residual::Cdouble
+    cone_violation::Cdouble
+    hessian_residual::Cdouble
+    equality_residual::Cdouble
+    bound_violation::Cdouble
+end
+
+function _sized_qp_certificate()
+    nan = NaN
+    return _CQpCertificate(
+        Cint(sizeof(_CQpCertificate)), Cint(0), nan, nan, nan,
+        Cint(-1), Cint(-1), Cint(-1), nan, nan, nan, nan, nan, nan, nan,
+    )
 end
 
 """
@@ -410,16 +435,29 @@ end
 """
     PounceQpGetCertificate(qp) -> NamedTuple or nothing
 
-`(kind, scale, tau, kappa)` after any solve that returned a status, `nothing`
-otherwise. `kind` is a `POUNCE_QP_CERT_*` code; the ray itself is the solution's
-`y, z, z_lb, z_ub` (primal infeasible) or `x` (dual infeasible), carrying the
-embedding's `1/tau` scale: divide by `scale`, its infinity norm, for a unit ray.
-`scale` is NaN without a certificate; `tau` and `kappa` are NaN when the driver
-records none (`qp_hsde=no`, the active-set engine, exponential and power cones).
+The verdict, the engine's raw ray and the checked certificate after any solve
+that returned a status; `nothing` otherwise.
+
+- `kind` (a `POUNCE_QP_CERT_*` code, by the status) and `scale` describe the
+  engine's **raw** ray: the solution's `y, z, z_lb, z_ub` (primal infeasible) or
+  `x` (dual infeasible), carrying the embedding's `1/tau` scale; `scale` is its
+  infinity norm, NaN with kind NONE. The raw ray need not be a certificate
+  (jkitchin/pounce#1318). `tau` and `kappa` are NaN when the driver records none
+  (`qp_hsde=no`, the active-set engine, exponential and power cones).
+- The **checked** certificate (native POUNCE with jkitchin/pounce#1319): `verified`
+  (1 or 0, and -1 without one: another status, `qp_certificate=no`, a verdict
+  with no ray, or a native that predates it), `source`
+  (`POUNCE_QP_CERT_SOURCE_*`, -1 without one), `contradicted_by` (the
+  `POUNCE_QP_STATUS_*` of a re-solve that reached an optimum against the
+  verdict, else -1), `value` (negative for a certificate), `margin`, and the
+  check's residuals (`residual` and `cone_violation` for a Farkas ray;
+  `hessian_residual`, `equality_residual`, `bound_violation` and
+  `cone_violation` for a recession ray; NaN otherwise). Its unit ray is
+  [`PounceQpGetCertificateRay`]'s.
 """
 function PounceQpGetCertificate(qp::PounceQpProblem)
     f = _qp_symbol(:PounceQpGetCertificate)
-    out = Ref(_sized_c(_CQpCertificate))
+    out = Ref(_sized_qp_certificate())
     ok = ccall(f, Bool, (Ptr{Cvoid}, Ref{_CQpCertificate}), qp, out)
     return ok ? _owned_c(out[]) : nothing
 end
@@ -439,4 +477,50 @@ function PounceQpWriteSolveReport(
 )
     f = _qp_symbol(:PounceQpWriteSolveReport)
     return ccall(f, Bool, (Ptr{Cvoid}, Cstring, Cstring), qp, path, detail)
+end
+
+"""
+    supports_qp_certificate_ray() -> Bool
+
+Whether the loaded library has `PounceQpGetCertificateRay` (native POUNCE with
+jkitchin/pounce#1319). Without it, [`PounceQpGetCertificate`]'s checked-certificate
+fields read their "not reported" values.
+"""
+supports_qp_certificate_ray() =
+    supports_qp() &&
+    Libdl.dlsym_e(_library_handle[], :PounceQpGetCertificateRay) != C_NULL
+
+"""
+    PounceQpGetCertificateRay(qp) -> NamedTuple or nothing
+
+The checked certificate's unit ray: `(kind, y, z, z_lb, z_ub)` for a Farkas ray
+(`kind == POUNCE_QP_CERT_PRIMAL_INFEASIBLE`), with `z_lb, z_ub` re-derived from
+`y, z` so that `A'y + G'z - z_lb + z_ub` is the certificate's `residual`, or
+`(kind, d)` for a recession direction. `nothing` without a checked
+certificate; [`PounceQpGetCertificate`]'s `verified` says whether it passed the
+check. Needs [`supports_qp_certificate_ray`].
+"""
+function PounceQpGetCertificateRay(qp::PounceQpProblem)
+    supports_qp_certificate_ray() || error(
+        "The loaded POUNCE library does not report checked QP certificates " *
+        "(PounceQpGetCertificateRay; jkitchin/pounce#1319)",
+    )
+    f = Libdl.dlsym(_library_handle[], :PounceQpGetCertificateRay)
+    y, z = fill(NaN, qp.m_eq), fill(NaN, qp.m_ineq)
+    z_lb, z_ub, d = fill(NaN, qp.n), fill(NaN, qp.n), fill(NaN, qp.n)
+    ok = GC.@preserve y z z_lb z_ub d ccall(
+        f,
+        Bool,
+        (Ptr{Cvoid}, Ptr{Cdouble}, Ptr{Cdouble}, Ptr{Cdouble}, Ptr{Cdouble}, Ptr{Cdouble}),
+        qp,
+        _ptr_or_null(y),
+        _ptr_or_null(z),
+        pointer(z_lb),
+        pointer(z_ub),
+        pointer(d),
+    )
+    ok || return nothing
+    kind = PounceQpGetCertificate(qp).kind
+    return kind == POUNCE_QP_CERT_PRIMAL_INFEASIBLE ?
+           (kind = kind, y = y, z = z, z_lb = z_lb, z_ub = z_ub) : (kind = kind, d = d)
 end

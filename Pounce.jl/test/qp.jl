@@ -255,6 +255,59 @@ end
             @test P.PounceQpGetSolution(qp).x[1] > 0 # the recession ray
         end
 
+        @testset "Checked certificates (jkitchin/pounce#1319)" begin
+            # x >= 0, 2x1 + x2 <= -1 under the active-set engine, whose raw
+            # Farkas ray has no bound multipliers (jkitchin/pounce#1318).
+            qp = P.PounceCreateQp(2, 0, 1)
+            @test P.PounceQpSetObjective(qp, Int[], Int[], Float64[], zeros(2))
+            @test P.PounceQpSetInequalities(qp, [1, 1], [1, 2], [2.0, 1.0], [-1.0])
+            @test P.PounceQpSetBounds(qp, [0.0, 0.0], nothing)
+            @test P.PounceQpSetStrOption(qp, "method", "active-set")
+            @test P.PounceQpSolve(qp) == P.POUNCE_QP_STATUS_PRIMAL_INFEASIBLE
+            c = P.PounceQpGetCertificate(qp)
+            @test c.kind == P.POUNCE_QP_CERT_PRIMAL_INFEASIBLE # the raw verdict, always
+            if P.supports_qp_certificate_ray()
+                @test c.verified == 1
+                @test c.source == P.POUNCE_QP_CERT_SOURCE_SOLVE
+                @test c.contradicted_by == -1
+                @test c.value < 0 && c.residual <= 1e-12
+                @test isnan(c.hessian_residual)
+                r = P.PounceQpGetCertificateRay(qp)
+                @test r.kind == P.POUNCE_QP_CERT_PRIMAL_INFEASIBLE
+                @test isempty(r.y)
+                @test maximum(abs, [r.z; r.z_lb; r.z_ub]) ≈ 1
+                @test [2, 1] .* r.z[1] .- r.z_lb .+ r.z_ub ≈ zeros(2) atol = 1e-12
+                @test r.z[1] > 0 && all(>=(0), r.z_lb)
+                # The raw ray is still the solution's, untouched.
+                @test P.PounceQpGetSolution(qp).z_lb == [0.0, 0.0]
+                # Unbounded under active-set: its raw ray (1, 0) leaves
+                # x1 - x2 <= 1, so the certificate is an unreduced re-solve's.
+                qp = P.PounceCreateQp(2, 0, 1)
+                @test P.PounceQpSetObjective(qp, Int[], Int[], Float64[], [-1.0, -1.0])
+                @test P.PounceQpSetInequalities(qp, [1, 1], [1, 2], [1.0, -1.0], [1.0])
+                @test P.PounceQpSetBounds(qp, [0.0, 0.0], nothing)
+                @test P.PounceQpSetStrOption(qp, "method", "active-set")
+                @test P.PounceQpSolve(qp) == P.POUNCE_QP_STATUS_DUAL_INFEASIBLE
+                c = P.PounceQpGetCertificate(qp)
+                @test (c.verified, c.source) ==
+                      (1, P.POUNCE_QP_CERT_SOURCE_UNREDUCED_RESOLVE)
+                d = P.PounceQpGetCertificateRay(qp).d
+                @test maximum(abs, d) ≈ 1 && d[1] - d[2] <= 1e-9 && sum(d) > 0
+                # qp_certificate=no: none reported.
+                @test P.PounceQpSetStrOption(qp, "qp_certificate", "no")
+                @test P.PounceQpSolve(qp) == P.POUNCE_QP_STATUS_DUAL_INFEASIBLE
+                @test P.PounceQpGetCertificate(qp).verified == -1
+                @test P.PounceQpGetCertificateRay(qp) === nothing
+            else
+                # A native before #1319 writes only the first fields; the rest
+                # keep their "not reported" values.
+                @test (c.verified, c.source, c.contradicted_by) == (-1, -1, -1)
+                @test isnan(c.value) && isnan(c.margin) && isnan(c.residual)
+                @test_throws ErrorException P.PounceQpGetCertificateRay(qp)
+                @test !P.PounceQpSetStrOption(qp, "qp_certificate", "yes")
+            end
+        end
+
         @testset "Indefinite P" begin
             # min 1/2 x1^2 - 1/2 x2^2 over [-1, 1]^2: local minima (0, ±1), -1/2.
             function indefinite()
