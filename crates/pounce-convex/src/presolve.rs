@@ -5093,8 +5093,27 @@ impl Presolve {
         // reported on an otherwise converged solve. The box is part of the
         // model; put the value back inside it and let the excursion show up
         // where it belongs, as the row residual it actually is.
+        //
+        // Only the columns this layer *computed*. A kept column's value is the
+        // reduced solve's own, judged by that solve against a box that is this
+        // one or inside it, as an unreduced solve's would be, and an unreduced
+        // solve's point is not clamped. Clamping it anyway moves an ulp-level
+        // excursion into every row the column sits in (gh#1246 finding 5): on
+        // proteindesign122trx11p8, 52 363 columns at most `5.2e-15` below
+        // their zero lower bound, in 254 dense rows, turned a postsolved point
+        // with a `1.1e-11` primal residual into one at `2.1e-7`; it failed the
+        // KKT check and the whole model was solved again without presolve,
+        // doubling the solve time.
+        let mut computed = vec![true; orig.n];
+        for &c in self.kept(0).iter() {
+            if c < orig.n {
+                computed[c] = false;
+            }
+        }
         for i in 0..out.x.len().min(orig.n) {
-            out.x[i] = clamp_into_box(out.x[i], orig.lb_of(i), orig.ub_of(i));
+            if computed[i] {
+                out.x[i] = clamp_into_box(out.x[i], orig.lb_of(i), orig.ub_of(i));
+            }
         }
         // Per layer, not once at the end: a bound can exist in *this* layer's
         // space and not survive outward (an aggregation pins a column to a
@@ -5548,6 +5567,55 @@ mod issue745_polish_tests {
         let g = p.c[0] - s.z_lb[0] + s.z_ub[0];
         let comp = s.z_lb[0] * (s.x[0] - p.lb[0]).abs() + s.z_ub[0] * (p.ub[0] - s.x[0]).abs();
         (g.abs(), comp)
+    }
+
+    /// gh#1246 finding 5: postsolve clamps into the box only the columns it
+    /// computed. `x0` is fixed by `3·x0 = 0.3`, recovered as `0.3 / 3`, one
+    /// ulp below its lower bound `0.1`, and clamped. `x1` is kept: the value
+    /// the reduced solve returned, `-1e-15` against a zero lower bound, is the
+    /// solver's own and passes through, as an unreduced solve's would.
+    #[test]
+    fn only_computed_columns_are_clamped() {
+        let prob = QpProblem {
+            n: 4,
+            // A Hessian on x1..x3 keeps the column-removing rules off them.
+            p_lower: (1..4).map(|j| Triplet::new(j, j, 1.0)).collect(),
+            c: vec![0.0, 1.0, 2.0, 3.0],
+            a: vec![
+                Triplet::new(0, 0, 3.0),
+                Triplet::new(1, 1, 1.0),
+                Triplet::new(1, 2, 1.0),
+                Triplet::new(1, 3, 1.0),
+            ],
+            b: vec![0.3, 1.0],
+            g: vec![],
+            h: vec![],
+            lb: vec![0.1, 0.0, 0.0, 0.0],
+            ub: vec![BOUND_INF; 4],
+        };
+        assert!(
+            0.3 / 3.0 < 0.1,
+            "the recovered value must fall below the bound"
+        );
+        let ps = match presolve(&prob) {
+            PresolveOutcome::Reduced(ps) => ps,
+            _ => panic!("feasible and bounded"),
+        };
+        assert_eq!(ps.reduced.n, 3, "x0 eliminated, x1..x3 kept");
+        let red = QpSolution {
+            status: QpStatus::Optimal,
+            x: vec![-1e-15, 0.5, 0.5],
+            y: vec![0.0; ps.reduced.m_eq()],
+            z: vec![0.0; ps.reduced.m_ineq()],
+            z_lb: vec![0.0; 3],
+            z_ub: vec![0.0; 3],
+            obj: 0.0,
+            iters: 0,
+            iterates: vec![],
+        };
+        let sol = ps.postsolve(&red);
+        assert_eq!(sol.x[0], 0.1, "a computed column is clamped into its box");
+        assert_eq!(sol.x[1], -1e-15, "a kept column is the solver's, untouched");
     }
 
     /// The filed numbers: a variable `1.5531e-6` off a zero lower bound whose

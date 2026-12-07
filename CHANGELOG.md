@@ -227,31 +227,53 @@ changes.
     23 s.
 
 ### Fixed
-- **Convex presolve uses less memory per round (gh#1246). This is a further
-  improvement, not a fix, for the large Mittelmann LPs that run out of memory
-  in presolve.** 0.20.0 stopped each layer from keeping a copy of the problem.
-  Each round still built several short-lived copies of the rows, and those
-  now cost less.
+- **Convex presolve uses less memory and no longer copies the problem on a
+  rewriting layer (gh#1246).** 0.20.0 stopped each layer from keeping a copy
+  of the problem, but each round still built several short-lived copies of
+  the rows. A layer that rewrites rows (aggregation, implied-free
+  substitution) also still kept a full copy of the matrices.
   - **What changed.** Rows are grouped in one flat buffer, not one list per
     row. Duplicate-row detection no longer copies every row. Scratch arrays
     are freed before the reduced problem is built, and the fixpoint no longer
-    clones its input before the first round.
+    clones its input before the first round. A rewriting layer now keeps
+    only the rows it changed, as a patch over the shared matrices, not a new
+    copy of them.
   - **What a layer keeps.** The records each layer keeps until postsolve are
     smaller: a tightened bound takes 16 bytes instead of 40, and the record
     of a changed value 12 instead of 24.
-  - **Measured.** On synthetic LPs of 0.8 M to 4 M nonzeros
+  - **Measured, synthetic.** On synthetic LPs of 0.8 M to 4 M nonzeros
     (`cargo run --release -p pounce-convex --example presolve_memory`), peak
-    presolve memory goes from 9.9–12.1× to 6.1–8.4× the input's size.
+    presolve memory goes from 9.9-12.1x to 6.1-8.4x the input's size.
+  - **Measured, Mittelmann.** On `dlr1` presolve used to stop at its memory
+    budget after 4 layers (6.4 GB peak). Each rewriting layer had copied
+    about 590 MB. It now runs to the 32-layer cap at 5.8 GB and removes
+    0.35 M more rows (1.24 M left, now 0.89 M), but presolve takes 88 s
+    where it took 15 s. On `thk_63` and `thk_48` it stopped at the budget
+    after 6 layers. It now reaches a genuine fixpoint in 8 and 12 layers, at
+    8.7 GB and 12.0 GB. `dlr2` and `Dual2_5000` were not measured: they do
+    not fit in the 15 GB the measurement had.
   - **One behaviour change.** A model that hit presolve's memory budget
     ("stopped at its memory budget" in the log) can now get further before
-    it does. On the 4 M-nonzero synthetic LP, presolve used to stop at that
-    budget after 20 layers; it now runs to the 32-layer cap and removes 75
-    more rows.
-  - **Not measured.** Not measured on `dlr1`, `dlr2`, `thk_48`, `thk_63` or
-    `Dual2_5000`, which are not available here.
+    it does, as on the models above.
   - **Unchanged otherwise.** Below the memory budget the reduced problem is
     bit-identical to 0.20.0's, and the fixture sweep diffs empty on both
     legs.
+- **Postsolve no longer clamps the solver's own columns into their box
+  (gh#1246, finding 5).** Postsolve clamped every column into its original
+  box, including the ones the solver returned. An interior-point answer sits
+  within round-off of its active bounds, sometimes a few ulps outside. Moving
+  such a column back onto its bound changes every row it appears in. On
+  `proteindesign122trx11p8`, 52 363 columns were at most 5.2e-15 below their
+  lower bound. Clamping them took the row residual from 1.1e-11 to 2.1e-7
+  through 254 dense rows. The CLI's post-presolve KKT check then failed, and
+  the model was solved again without presolve. That is why it took twice as
+  long with presolve on. Only the columns postsolve computes itself are now
+  clamped. The solver's are reported as the solver returned them, and the
+  postsolved point passes the check (primal 1.1e-11, dual 1.9e-9).
+  In the fixture sweep, `lp_etamacro` goes from 61 to 30 iterations on both
+  legs: its KKT check failed by 7.3e-8 and it was solved again, and now it
+  is not. `issue745_netlib_problem` reports its point 1.6e-17 outside one
+  bound instead of on it, and its objective at 0 moves by 1.6e-9.
 - **An interior-point warm start no longer throws away a bound-multiplier
   block over a round-off negative (gh#1312).** Under
   `warm_start_init_point=yes`, any negative supplied bound multiplier made
