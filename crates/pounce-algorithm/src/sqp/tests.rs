@@ -4232,3 +4232,61 @@ fn issue1309_genuine_kkt_point_still_certifies_at_iteration_zero() {
     assert_eq!(res.n_iter, 0);
     assert_eq!(res.n_qp_solves, 0);
 }
+
+/// From the #1310 review: a stale seed whose point is still the optimum. With
+/// `x ≤ (0.5, 0.5)` and the row relaxed to `≤ 1.5`, `(0.5, 0.5)` is held by
+/// the bounds, but the seeded `λ_g = 3` sits on a row with slack. The step QP
+/// returns a zero step, so only the multipliers move: off the row and onto the
+/// bounds. Distinct from the tests above, where the point itself is stale.
+#[test]
+fn issue1309_stale_multipliers_at_a_still_optimal_point_move_to_the_bounds() {
+    let mut nlp = Issue1309Nlp {
+        row: Some((NLP_LOWER_BOUND_INF, 1.5)),
+        xl: vec![-10.0; 2],
+        xu: vec![0.5, 0.5],
+    };
+    let warm = SqpIterates {
+        x: vec![0.5, 0.5],
+        lambda_g: vec![3.0],
+        lambda_x: vec![0.0; 2],
+        working: None,
+    };
+    let res = issue1309_solve(&mut nlp, warm);
+    assert_eq!(res.status, SqpStatus::Optimal);
+    assert!(
+        res.n_iter >= 1,
+        "certified the stale multipliers at iteration 0"
+    );
+    for &xi in &res.x {
+        assert!(
+            (xi - 0.5).abs() < 1e-10,
+            "x = {:?}, expected (0.5, 0.5)",
+            res.x
+        );
+    }
+    assert!(res.lambda_g[0].abs() < 1e-10, "λ_g = {:?}", res.lambda_g);
+    for &lx in &res.lambda_x {
+        assert!(
+            (lx + 3.0).abs() < 1e-10,
+            "λ_x = {:?}, expected (−3, −3)",
+            res.lambda_x
+        );
+    }
+
+    // Control: the genuine KKT point of `xu = (0.5, 10)`, where the row is
+    // active (x = (0.5, 1), λ_g = 2, λ_x = (−1, 0)), certifies at once.
+    let mut nlp = Issue1309Nlp {
+        row: Some((NLP_LOWER_BOUND_INF, 1.5)),
+        xl: vec![-10.0; 2],
+        xu: vec![0.5, 10.0],
+    };
+    let warm = SqpIterates {
+        x: vec![0.5, 1.0],
+        lambda_g: vec![2.0],
+        lambda_x: vec![-1.0, 0.0],
+        working: None,
+    };
+    let res = issue1309_solve(&mut nlp, warm);
+    assert_eq!(res.status, SqpStatus::Optimal);
+    assert_eq!(res.n_iter, 0);
+}
