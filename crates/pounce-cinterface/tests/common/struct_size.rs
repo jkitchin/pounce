@@ -4,15 +4,20 @@
 //!
 //! * (a) `struct_size = 0` (the `= {0}` initializer), and a garbage
 //!   negative value, are refused: `FALSE`, every byte untouched;
-//! * (b) `struct_size = sizeof(T) - 1` is refused the same way (the floor is
-//!   exactly this release's size, not "anything positive");
+//! * (b) `struct_size` one short of the struct's first released layout is
+//!   refused the same way (the floor is exactly that layout's size, not
+//!   "anything positive"); for a struct that never grew, `sizeof(T) - 1`;
 //! * (c) `struct_size = sizeof(T)` fills the struct, `struct_size` itself
 //!   unchanged;
 //! * (d) `struct_size = sizeof(T) + 64`, in a buffer that large, succeeds
 //!   with the same values and leaves every byte past `sizeof(T)` as it was:
 //!   a getter never writes past this release's size, so a caller built
 //!   against a newer header keeps its newer fields. A getter that wrote the
-//!   whole caller-sized region would pass (c) and fail here.
+//!   whole caller-sized region would pass (c) and fail here;
+//! * (e) for a struct that grew (`PounceQpCertificate`, gh#1318), the first
+//!   layout's size is accepted and gets exactly those bytes, the same as
+//!   (c)'s, and nothing past them: a caller built against the older header
+//!   keeps working.
 
 #![allow(dead_code)]
 
@@ -32,6 +37,11 @@ const SENTINEL: u8 = 0xA5;
 /// generically.
 pub trait Extensible: Copy + Debug {
     fn struct_size(&mut self) -> &mut Index;
+    /// The size of the first released layout; `sizeof` for a struct that
+    /// never grew.
+    fn first_layout() -> usize {
+        size_of::<Self>()
+    }
 }
 macro_rules! extensible {
     ($($t:ty),*) => {$(
@@ -45,9 +55,17 @@ macro_rules! extensible {
 extensible!(
     PounceComplementarityStats,
     PounceComplementaritySolve,
-    PounceQpResiduals,
-    PounceQpCertificate
+    PounceQpResiduals
 );
+impl Extensible for PounceQpCertificate {
+    fn struct_size(&mut self) -> &mut Index {
+        &mut self.struct_size
+    }
+    /// Up to `kappa`: gh#1318 appended `verified` and what follows.
+    fn first_layout() -> usize {
+        std::mem::offset_of!(PounceQpCertificate, verified)
+    }
+}
 
 /// `sizeof(T)` as the `struct_size` a caller passes.
 pub fn size_of_t<T>() -> Index {
@@ -92,12 +110,13 @@ pub fn check_struct_size_contract<T: Extensible>(
     mut get: impl FnMut(*mut T) -> u8,
 ) -> T {
     let size = size_of::<T>();
+    let first = T::first_layout();
     // (a) and (b): refused, untouched — 0, a garbage negative, one short.
     for claimed in [
         0,
         -1,
         Index::from_ne_bytes([SENTINEL; 4]),
-        size_of_t::<T>() - 1,
+        Index::try_from(first).unwrap() - 1,
     ] {
         let (ok, before, after) = call::<T>(claimed, &mut get);
         assert_eq!(ok, 0, "{name}: struct_size = {claimed} was accepted");
@@ -141,5 +160,21 @@ pub fn check_struct_size_contract<T: Extensible>(
         past.is_empty(),
         "{name}: struct_size = sizeof + {PAST} wrote bytes past sizeof at offsets {past:?}"
     );
+    // (e): an older caller's smaller struct, for a struct that grew.
+    if first < size {
+        let (ok, _, older) = call::<T>(Index::try_from(first).unwrap(), &mut get);
+        assert_eq!(ok, 1, "{name}: the first layout's struct_size was refused");
+        let (_, _, full) = call::<T>(size_of_t::<T>(), &mut get);
+        let head = size_of::<Index>();
+        assert_eq!(
+            older[head..first],
+            full[head..first],
+            "{name}: the first layout's fields differ from a full fill's"
+        );
+        assert!(
+            older[first..].iter().all(|&b| b == SENTINEL),
+            "{name}: the first layout's struct_size wrote past it"
+        );
+    }
     exact
 }

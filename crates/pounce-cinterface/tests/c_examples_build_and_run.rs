@@ -463,7 +463,9 @@ fn repr_c_structs_match_the_header_layout() {
             struct_size, primal_infeasibility, dual_infeasibility, complementarity, kkt_error,
             primal_infeasibility_raw, dual_infeasibility_raw, complementarity_raw,
             kkt_error_raw),
-        layout!(PounceQpCertificate; struct_size, kind, scale, tau, kappa),
+        layout!(PounceQpCertificate; struct_size, kind, scale, tau, kappa, verified, source,
+            contradicted_by, value, margin, residual, cone_violation, hessian_residual,
+            equality_residual, bound_violation),
     ];
 
     // The extensible output structs (`pounce.h`, "Extensible output
@@ -480,7 +482,7 @@ fn repr_c_structs_match_the_header_layout() {
         ("PounceComplementarityStats", 224),
         ("PounceComplementaritySolve", 72),
         ("PounceQpResiduals", 72),
-        ("PounceQpCertificate", 32),
+        ("PounceQpCertificate", 104),
     ] {
         let (_, rust_size, fields) = structs.iter().find(|(n, _, _)| *n == name).unwrap();
         if pin_sizes {

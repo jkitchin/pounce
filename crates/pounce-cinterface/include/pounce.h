@@ -1104,10 +1104,12 @@ typedef struct PounceLinearSolver {
  *     r.struct_size = sizeof r;
  *     if (PounceQpGetResiduals(qp, &r)) ...
  *
- * A struct_size smaller than this release's sizeof (0 from "= {0}", or an
- * uninitialized value) is refused: the getter returns FALSE and writes
- * nothing. Otherwise the getter writes this release's fields only: it
- * never writes struct_size, nor any byte past this release's sizeof.
+ * A struct_size smaller than the struct's first released layout (0 from
+ * "= {0}", or an uninitialized value) is refused: the getter returns FALSE
+ * and writes nothing. Otherwise the getter writes min(struct_size, this
+ * release's sizeof) bytes: it never writes struct_size, nor any byte past
+ * this release's sizeof. PounceQpCertificate is the one struct that has
+ * grown (gh#1318); its first layout ends at `kappa`.
  *
  * Growth rule: a later release only appends fields at the end (nothing is
  * removed, reordered or retyped), and writes min(struct_size, its sizeof)
@@ -1627,6 +1629,10 @@ typedef struct PounceQpInfo* PounceQp;
 #define POUNCE_QP_CERT_PRIMAL_INFEASIBLE  1   /* Farkas ray in y, z, z_lb, z_ub */
 #define POUNCE_QP_CERT_DUAL_INFEASIBLE    2   /* recession ray in x */
 
+/* PounceQpCertificate.source (gh#1318); -1 when kind is NONE. */
+#define POUNCE_QP_CERT_SOURCE_SOLVE              0   /* the verdict's ray, lifted through presolve */
+#define POUNCE_QP_CERT_SOURCE_UNREDUCED_RESOLVE  1   /* an unreduced IPM re-solve's ray */
+
 /** Final KKT residuals (Python's QpResult.residuals). Without cones the
  *  first four are read above their finite-precision floor in the
  *  objective's units (what the Optimal verdict is judged on); the
@@ -1646,12 +1652,40 @@ typedef struct {
     ipnumber kkt_error_raw;
 } PounceQpResiduals;
 
-/** Infeasibility certificate and HSDE scalars (Python's
- *  certificate_scale, tau, kappa). `scale` is the ray's inf-norm, NaN
- *  when kind is POUNCE_QP_CERT_NONE. The ray carries the embedding's
- *  1/tau scale; divide by `scale` for a unit ray. tau and kappa are NaN
- *  when the driver records none: the direct IPM (qp_hsde=no), the
+/** The certificate behind an infeasible or unbounded verdict, and the
+ *  HSDE scalars: Python's QpResult.certificate,
+ *  certificate_contradicted_by, tau and kappa (gh#1181, gh#1318).
+ *
+ *  The verdict's ray, lifted through presolve, is checked against the
+ *  problem the handle holds, with the bound multipliers re-derived from
+ *  y and z; under qp_certificate=yes (the default), an unreduced IPM
+ *  re-solve supplies the ray when that one does not check and presolve
+ *  or the active-set engine produced it. A certificate is reported even
+ *  when it does not verify (verified = 0): that is how a doubtful
+ *  verdict shows.
+ *
+ *  The first five fields are unchanged and describe the verdict and the
+ *  engine's raw ray: kind is PRIMAL_INFEASIBLE (raw Farkas ray in the y,
+ *  z, z_lb, z_ub of PounceQpGetSolution), DUAL_INFEASIBLE (raw recession
+ *  ray in its x) or NONE, by the status; scale is that ray's inf-norm
+ *  (Python's certificate_scale), NaN with kind NONE. The raw ray need not
+ *  be a certificate (gh#1318); the checked one is below. tau and kappa
+ *  are NaN when the driver records none: the direct IPM (qp_hsde=no), the
  *  active-set engine, and the exponential/power-cone driver.
+ *
+ *  Appended in gh#1318, the checked certificate, whose unit ray
+ *  PounceQpGetCertificateRay returns (a caller passing the earlier
+ *  struct_size gets the fields up to kappa): verified 1/0, -1 without a
+ *  checked certificate (another status, qp_certificate=no, or a verdict
+ *  with no ray); source POUNCE_QP_CERT_SOURCE_*, -1 without one;
+ *  contradicted_by, the POUNCE_QP_STATUS_* of an
+ *  unreduced re-solve that reached an optimum against the verdict (treat
+ *  the verdict as doubtful), else -1; value, b'y + h'z - lb'z_lb +
+ *  ub'z_ub (Farkas) or c'd (recession), negative for a certificate;
+ *  margin, the check's ratio (+inf when exact); residual, the Farkas
+ *  ray's ||A'y + G'z - z_lb + z_ub||inf; cone_violation; and the
+ *  recession ray's hessian_residual ||Pd||inf, equality_residual
+ *  ||Ad||inf and bound_violation. Fields of the other kind read NaN.
  *  Extensible (struct_size first). */
 typedef struct {
     /** Set by the caller to sizeof(PounceQpCertificate). */
@@ -1660,6 +1694,17 @@ typedef struct {
     ipnumber scale;
     ipnumber tau;
     ipnumber kappa;
+    /* Appended in gh#1318. */
+    ipindex  verified;
+    ipindex  source;
+    ipindex  contradicted_by;
+    ipnumber value;
+    ipnumber margin;
+    ipnumber residual;
+    ipnumber cone_violation;
+    ipnumber hessian_residual;
+    ipnumber equality_residual;
+    ipnumber bound_violation;
 } PounceQpCertificate;
 
 /** n >= 1 variables, m_eq >= 0 and m_ineq >= 0 rows, index_style 0 or
@@ -1702,7 +1747,10 @@ Bool PounceQpSetNumOption(PounceQp qp, const char* key, ipnumber value);
 
 /** method: ipm | active-set; hessian_inertia: auto | psd | indefinite |
  *  unknown; qp_presolve, qp_hsde, qp_equilibrate, qp_crossover: yes |
- *  no. FALSE on an unknown key or value. */
+ *  no; qp_certificate: yes (default; check the verdict's ray, re-solve
+ *  unreduced when it does not check and presolve or active-set produced
+ *  it) | check (never re-solve) | no (report none). FALSE on an unknown
+ *  key or value. */
 Bool PounceQpSetStrOption(PounceQp qp, const char* key, const char* value);
 
 /** POUNCE_QP_STATUS_* (>= 0), or POUNCE_ERR_* (< 0) before any
@@ -1711,8 +1759,11 @@ int PounceQpSolve(PounceQp qp);
 
 /** Copy the solution out; any output may be NULL. x, z_lb, z_ub: n;
  *  y: m_eq; z: m_ineq. Signs: P x + c + A'y + G'z - z_lb + z_ub = 0,
- *  z, z_lb, z_ub >= 0 (z cone-dual with cones). FALSE (nothing written)
- *  without a result, or if a result vector is not of its stated length. */
+ *  z, z_lb, z_ub >= 0 (z cone-dual with cones). After an infeasible or
+ *  unbounded verdict these hold the engine's raw ray, which need not be
+ *  a certificate: PounceQpGetCertificateRay has the checked one. FALSE
+ *  (nothing written) without a result, or if a result vector is not of
+ *  its stated length. */
 Bool PounceQpGetSolution(PounceQp qp, ipnumber* x, ipnumber* y, ipnumber* z,
                          ipnumber* z_lb, ipnumber* z_ub, ipnumber* obj,
                          ipindex* iters);
@@ -1726,6 +1777,16 @@ Bool PounceQpGetResiduals(PounceQp qp, PounceQpResiduals* out);
  *  certificate is present. FALSE (nothing written) for a NULL handle or
  *  out, a short out->struct_size, or no result. */
 Bool PounceQpGetCertificate(PounceQp qp, PounceQpCertificate* out);
+
+/** The checked certificate's unit ray (gh#1318): y (m_eq), z (m_ineq),
+ *  z_lb, z_ub (n) for a Farkas ray, d (n) for a recession ray; any output
+ *  may be NULL, the other kind's are left untouched. z_lb and z_ub are
+ *  re-derived from y and z, so A'y + G'z - z_lb + z_ub is the
+ *  certificate's residual exactly. FALSE (nothing written) without a
+ *  result or without a checked certificate; see PounceQpCertificate's
+ *  verified. */
+Bool PounceQpGetCertificateRay(PounceQp qp, ipnumber* y, ipnumber* z, ipnumber* z_lb,
+                               ipnumber* z_ub, ipnumber* d);
 
 /** pounce.solve-report/v1 JSON at detail "summary" (or NULL) / "full".
  *  solution.engine is cvx-qp, qp-active-set, or cvx-qcqp (any cone);
