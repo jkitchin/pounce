@@ -884,6 +884,12 @@ MOI.supports(::Optimizer, ::MOI.ObjectiveSense) = true
 
 function MOI.set(model::Optimizer, ::MOI.ObjectiveSense, sense::MOI.OptimizationSense)
     _assert_not_solving(model)
+    # A working set solved for the other sense describes a different problem:
+    # reusing it can steer the SQP to a different local optimum. Re-setting
+    # the same sense changes nothing and keeps it.
+    if sense != model.data.sense
+        model.working_set = nothing
+    end
     model.data.sense = sense
     _model_changed!(model)
     return

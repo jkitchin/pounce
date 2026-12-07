@@ -32,8 +32,9 @@ changes.
   and primal solution. The next solve stages them when only bounds, right-hand
   sides or parameter values changed. Statuses the new bounds no longer support
   are demoted first, because the library refuses a whole working set over one
-  false claim. A structural edit, `MOI.empty!`, a solve that did not succeed,
-  or `Pounce.WarmStartWorkingSet()` set to `false` drops the saved state;
+  false claim. A structural edit, a change of objective sense, `MOI.empty!`, a
+  solve that did not succeed, or `Pounce.WarmStartWorkingSet()` set to `false`
+  drops the saved state;
   `Pounce.WorkingSetWarmStarted()` reports whether a solve used it. On a
   30-variable chain re-solved after right-hand-side changes, each re-solve
   takes 2 SQP iterations against 5 cold, reaching the same optimum. The

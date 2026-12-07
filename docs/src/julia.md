@@ -168,12 +168,12 @@ get_attribute(model, Pounce.WorkingSetWarmStarted()) # true
 - Variables without a `set_start_value` start from the previous solution,
   clamped to their bounds. Your start values win.
 - The previous multipliers are not passed, and with `warm_start_init_point=yes`
-  set no working set is staged. Measured on POUNCE 0.20: with multipliers seeded
-  under that option alongside a staged working set, the SQP can stop at
-  iteration 0 and report success at the previous point after a right-hand side
-  moved.
-- Adding or deleting a variable or constraint, changing a function, or
-  `MOI.empty!` drops the saved state, and the next solve is cold. So does a
+  set no working set is staged. On native POUNCE up to 0.20, with multipliers
+  seeded under that option, the SQP can stop at iteration 0 and report success
+  at the previous point after a right-hand side moved (gh#1309, fixed on
+  `main`).
+- Adding or deleting a variable or constraint, changing a function, flipping
+  the objective sense, or `MOI.empty!` drops the saved state, and the next solve is cold. So does a
   solve that did not succeed, or one with no working set to report (it
   converged at iteration 0, or fell back to the interior-point method).
 - `set_attribute(model, Pounce.WarmStartWorkingSet(), false)` turns it off.

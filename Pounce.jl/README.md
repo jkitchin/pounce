@@ -205,8 +205,9 @@ or parameter values changed, that solve starts from them, after demoting
 statuses the new bounds invalidate. Variables without a start value begin at the
 previous solution. The previous multipliers are not passed, and a user-set
 `warm_start_init_point=yes` disables the warm start: with seeded multipliers
-POUNCE 0.20's SQP can stop at the previous point. A structural edit,
-`MOI.empty!`, or a solve that did not succeed drops the saved state.
+the SQP of native POUNCE up to 0.20 can stop at the previous point (gh#1309).
+A structural edit, a change of objective sense, `MOI.empty!`, or a solve that
+did not succeed drops the saved state.
 `Pounce.WorkingSetWarmStarted()` reports whether a solve was warm-started, and
 `set_attribute(model, Pounce.WarmStartWorkingSet(), false)` turns it off. The
 low-level bindings are `Pounce.IpoptGetWorkingSet`,

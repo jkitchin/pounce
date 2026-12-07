@@ -224,6 +224,28 @@ ws_cache(m) = unsafe_backend(m).working_set
         @test ws_cache(m) === nothing
     end
 
+    @testset "A sense change drops the working set" begin
+        m, x, c = ws_chain()
+        @test ws_cache(m) !== nothing
+        # Re-setting the same sense is not a change.
+        set_objective_sense(m, MIN_SENSE)
+        @test ws_cache(m) !== nothing
+        optimize!(m)
+        @test ws_warm(m)
+        # Flipping it is: a working set solved for the minimum must not seed
+        # the search for a maximum.
+        set_objective_sense(m, MAX_SENSE)
+        @test ws_cache(m) === nothing
+        optimize!(m)
+        @test !ws_warm(m)
+        @test termination_status(m) == LOCALLY_SOLVED
+        # And back again: the maximum's working set does not seed the minimum.
+        set_objective_sense(m, MIN_SENSE)
+        @test ws_cache(m) === nothing
+        optimize!(m)
+        @test !ws_warm(m)
+    end
+
     @testset "Opting out" begin
         m, x, c = ws_chain()
         @test MOI.get(m, Pounce.WarmStartWorkingSet())
