@@ -227,6 +227,15 @@ changes.
     23 s.
 
 ### Fixed
+- **Warm start no longer discards every supplied bound multiplier over one
+  round-off negative (gh#1312).** Under `warm_start_init_point=yes`, a single
+  bound multiplier like `-1e-15` (routine after unscaling, a sign-convention
+  flip or another solver) made the interior-point warm start reject the whole
+  block, including the correct multipliers on active bounds. On the issue's
+  model the restart then started at `inf_du = 20` and took 7 iterations against
+  5 for the clean seed. Negatives within `100·ε·max(1, ‖z‖∞)` of zero are now
+  treated as unseeded; clearly negative entries are still refused. A refused
+  block now also prints a warning at `print_level >= 4`.
 - **Active-set SQP no longer certifies a point whose multipliers are not
   complementary (gh#1309).** The SQP convergence test checked stationarity and
   feasibility only. So under `warm_start_init_point=yes`, seeding the previous
