@@ -225,15 +225,17 @@ ws_cache(m) = unsafe_backend(m).working_set
     end
 
     @testset "A sense change drops the working set" begin
-        # Well-posed in both senses, so each direction's solve succeeds and
-        # leaves a working set, on every native version: the chain's own
-        # maximum is a vertex search that native 0.15-0.19 do not finish.
+        # Convex in both senses (a linear objective over a ball, with the
+        # chain's rows), so each direction's solve succeeds and leaves a
+        # working set on every native version. Checked against native 0.15,
+        # 0.19 and current: the chain's own maximum, and the same model with a
+        # quartic term, end SLOW_PROGRESS on 0.15-0.19 and keep no working set.
         m = ws_model()
         n = 10
         @variable(m, -3 <= x[1:n] <= 3)
         @constraint(m, [i = 1:(n-1)], x[i] + x[i+1] <= 1.0)
         @constraint(m, sum(x[i]^2 for i = 1:n) <= n)
-        @objective(m, Min, sum(sin(i) * x[i] + 0.01 * x[i]^4 for i = 1:n))
+        @objective(m, Min, sum(sin(i) * x[i] for i = 1:n))
         optimize!(m)
         @test ws_cache(m) !== nothing
         # Re-setting the same sense is not a change.
