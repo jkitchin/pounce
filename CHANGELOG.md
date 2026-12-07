@@ -227,6 +227,27 @@ changes.
     23 s.
 
 ### Fixed
+- **Presolve no longer overwrites supplied bound multipliers with its
+  tightened-bound hints.** With `presolve_warm_z_bounds=yes` (the default),
+  a warm start through presolve replaced every supplied zero bound multiplier
+  on a bound Phase 1 tightened with `presolve_bound_mult_init_val` (1.0). At
+  an inactive derived bound that is a complementarity of 1 to 2, which gh#617's
+  coherence test refuses, so the whole block, true multipliers included, fell
+  back to `warm_start_mult_bound_push`. The hints are still computed and
+  reported by `z_warm_starts`, but a supplied value now always wins.
+- **A warm start from a converged answer no longer rebuilds binding
+  multipliers from the default barrier (gh#1308 review).** With
+  `warm_start_init_point=yes` and `mu_init` left at its default 0.1, the
+  multiplier of an active inequality's slack (which no API can supply), and any
+  bound multiplier left at zero, was rebuilt as `0.1 / slack` against a slack
+  the bound push had set, even where stationarity gave its value. On a
+  three-variable model with an active upper bound, active lower bound and
+  active inequality, that started the restart at `inf_du` 49 to 98 and took 5
+  to 6 iterations, in either sense of the objective. At a bound stationarity
+  marks as binding, the multiplier it implies is now kept, and the restart
+  starts stationary and takes 4. An explicitly set `mu_init`, as the
+  complementarity driver and `pounce.WarmStart` use, keeps the previous
+  behaviour.
 - **An interior-point warm start no longer throws away a bound-multiplier
   block over a round-off negative (gh#1312).** Under
   `warm_start_init_point=yes`, any negative supplied bound multiplier made
@@ -239,6 +260,10 @@ changes.
   carry such entries routinely. A negative entry within
   `1e-12 · max(1, ‖z‖∞)` of zero is now unseeded, like an exact `0`, and
   rebuilt as `μ/slack`. Clearly negative entries still refuse their block.
+  A refused block now also adds a `warm_start_bound_duals_rejected` warning,
+  printed as `WARNING:` at `print_level >= 1` and listed in the solve's
+  `warnings`, where before it was visible only in
+  `warm_start_diagnostics()`.
 - **Active-set SQP no longer certifies a point whose multipliers are not
   complementary (gh#1309).** The SQP convergence test checked stationarity and
   feasibility only. So under `warm_start_init_point=yes`, seeding the previous

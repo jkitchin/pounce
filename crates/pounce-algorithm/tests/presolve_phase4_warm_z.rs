@@ -1,10 +1,13 @@
 //! Phase 4 acceptance for pounce-presolve (#20):
 //!
-//! When Phase 1 tightens a variable bound inward, that bound is
-//! likely active at the optimum, so the wrapper should publish a
-//! non-zero warm-start value for the corresponding bound multiplier.
-//! `get_starting_point` should overlay those hints when `init_z` is
-//! requested without overwriting user-supplied warm-start values.
+//! When Phase 1 tightens a variable bound inward, the wrapper publishes
+//! a non-zero hint for the corresponding bound multiplier through
+//! `z_warm_starts`. `get_starting_point` does not write those hints over
+//! the caller's multipliers: a supplied value, zero included, always
+//! wins. The model here shows why. Its tightened bound `x <= 1` is
+//! inactive at the optimum (x = 0.5), so the hint 1.0 at slack 0.5 is a
+//! complementarity the warm start's gh#617 test refuses, and the overlay
+//! used to cost the caller their whole block.
 
 use pounce_common::types::Number;
 use pounce_nlp::tnlp::{
@@ -133,7 +136,7 @@ fn phase4_tightened_upper_bounds_emit_z_u_warm_hints() {
 }
 
 #[test]
-fn phase4_starting_point_overlays_hints_when_init_z_requested() {
+fn phase4_starting_point_keeps_supplied_zeros_when_init_z_requested() {
     let mut p = build(PresolveOptions {
         enabled: true,
         warm_z_bounds: true,
@@ -155,7 +158,13 @@ fn phase4_starting_point_overlays_hints_when_init_z_requested() {
     });
     assert!(ok);
     assert_eq!(z_l, vec![0.0, 0.0]);
-    assert_eq!(z_u, vec![1.0, 1.0], "z_u overlaid with presolve hint");
+    assert_eq!(
+        z_u,
+        vec![0.0, 0.0],
+        "supplied zeros kept; the presolve hint is reported, not served"
+    );
+    let (_, zu_hint) = p.z_warm_starts().expect("init ran");
+    assert_eq!(zu_hint, &[1.0, 1.0], "hint still computed");
 }
 
 #[test]
@@ -179,5 +188,5 @@ fn phase4_starting_point_leaves_user_z_alone_when_warm_off() {
         lambda: &mut lambda,
     });
     assert!(ok);
-    assert_eq!(z_u, vec![0.0, 0.0], "warm hints suppressed");
+    assert_eq!(z_u, vec![0.0, 0.0], "supplied zeros kept");
 }

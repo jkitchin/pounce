@@ -1225,7 +1225,26 @@ fn refine_bound_duals_from_stationarity(
             // of the row and a rescaling of it leave the ratio unchanged.
             // On the gh#988 pricing model it reads 0.30 at K = 20 and 0.55
             // at K = 25, so the measured split there is kept.
-            let capped_split = split.max(compl_floor).max(hard_floor).min(cap);
+            // gh#1308 review. The complementarity floor `μ̂ / slack` is the
+            // answer for an *inactive* bound, where the split says nothing.
+            // At a bound the split marks as binding (a target above the hard
+            // floor) it is only right if `μ̂` describes the point, and `μ̂` is
+            // `mu_init`: a caller who set it made that statement (the
+            // complementarity driver and `pounce.WarmStart` both carry the
+            // previous solve's barrier), but the registered default 0.1 is
+            // no statement at all. Against a slack the bound push set, that
+            // default lifted a converged restart's `v_U` from its stationary
+            // `y_d = 1` to 50 and its `z` from 4 and 2 to 100, starting the
+            // solve at `inf_du` 49 to 98 and taking 5 to 6 iterations where
+            // the split's own targets start stationary and take 4 (Ipopt took
+            // 3 on the review's own model). So with `mu_init` left at its
+            // default, a binding target is taken as it is.
+            let capped_split =
+                if !opts.mu_init_set && target[k].is_finite() && target[k] > hard_floor {
+                    split.max(hard_floor).min(cap)
+                } else {
+                    split.max(compl_floor).max(hard_floor).min(cap)
+                };
             if i >= 2
                 && target[k].is_finite()
                 && target[k] > SEED_REJECTION_TRIGGER * compl_floor

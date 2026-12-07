@@ -7636,6 +7636,31 @@ impl IpoptApplication {
             // caller supplied. Lifted off the (solve-local) data handle
             // so it outlives the solve; `None` on a cold start.
             *self.warm_start_diag.borrow_mut() = alg.data.borrow().warm_start_diagnostics.clone();
+            // gh#1312: a refused block is otherwise visible only in
+            // `warm_start_diagnostics()`, and what it costs is a slower
+            // solve with nothing on the console to say why. Through the
+            // statistics' warnings, so it prints as `WARNING:` at
+            // `print_level >= 1` and reaches every solve report; the
+            // journalist has no console journal on a plain solve (PR #1314
+            // review).
+            if let Some(d) = self
+                .warm_start_diag
+                .borrow()
+                .as_ref()
+                .filter(|d| d.bound_duals_rejected > 0)
+            {
+                push_warning_once(
+                    &mut stats.warnings,
+                    format!(
+                        "warm_start_bound_duals_rejected: the warm start refused the supplied \
+                         bound multipliers as incoherent with the starting point (an entry \
+                         negative beyond round-off, non-finite, or with complementarity far \
+                         above the barrier); the {} entries in the refused block(s) took \
+                         warm_start_mult_bound_push instead",
+                        d.bound_duals_rejected
+                    ),
+                );
+            }
             stats.total_wallclock_time_secs = t_start.elapsed().as_secs_f64();
             // Restoration-phase audit counters (pounce#12). Zero on
             // problems where restoration never fires; populated by
@@ -9165,6 +9190,7 @@ impl IpoptApplication {
         if let Some(v) = read_num("warm_start_target_mu") {
             builder.warm.target_mu = v;
         }
+        builder.warm.mu_init_set = read_num("mu_init").is_some();
         // gh#606: residual-adaptive recentering. `warm_start_entire_iterate`
         // and `warm_start_same_structure` used to be parsed here into
         // fields nothing read; they are refused by
