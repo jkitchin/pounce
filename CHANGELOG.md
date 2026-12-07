@@ -17,7 +17,10 @@ changes.
   second-order, exponential, power and PSD blocks, the option setters,
   `PounceQpSolve`, and the solution, residual, certificate and solve-report
   getters, with the `POUNCE_QP_STATUS_*`, `POUNCE_CONE_*` and
-  `POUNCE_QP_CERT_*` constants. Indices are one-based, array lengths are
+  `POUNCE_QP_CERT_*` constants. `PounceQpGetCertificate` reads the checked
+  certificate's fields from natives that report them (#1319) and leaves them
+  at "not reported" on older ones, and `PounceQpGetCertificateRay` (optional,
+  `supports_qp_certificate_ray()`) returns its unit ray. Indices are one-based, array lengths are
   checked before the library reads them, and a refused solve raises
   `NativeAPIError`. Tested against closed-form answers for an LP, convex QPs on
   both engines, one model per cone kind, both infeasibility certificates and an

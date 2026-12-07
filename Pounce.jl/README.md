@@ -498,8 +498,12 @@ holds the lower triangle column by column with off-diagonals scaled by `√2`.
 partition `G`, or `P` is not certified positive semidefinite under the
 interior-point method. Multipliers satisfy
 `P x + c + A'y + G'z - z_lb + z_ub = 0` with `z, z_lb, z_ub >= 0`.
-`PounceQpGetResiduals`, `PounceQpGetCertificate` (infeasibility rays and HSDE
-scalars) and `PounceQpWriteSolveReport` describe the last solve; options go
+`PounceQpGetResiduals`, `PounceQpGetCertificate` (the verdict, the engine's
+raw ray, HSDE scalars and, with native POUNCE from jkitchin/pounce#1319 on, the
+checked certificate: `verified`, `source`, `value`, its residuals) and
+`PounceQpWriteSolveReport` describe the last solve; `PounceQpGetCertificateRay`
+returns the checked certificate's unit ray when `Pounce.supports_qp_certificate_ray()`.
+The raw ray need not be a certificate (jkitchin/pounce#1318). Options go
 through `PounceQpSetNumOption` / `PounceQpSetStrOption`. Handles are freed by
 `PounceFreeQp` or the garbage collector. See `test/qp.jl`.
 
