@@ -652,6 +652,14 @@ fn recenter_from_residuals(
         // whether it can have come from a solve of this problem at this
         // primal point. A block that fails takes the pre-gh#606
         // constant fill wholesale and is not used as an input again.
+        //
+        // gh#1312: first, a negative entry within round-off of zero is
+        // not a seed at all — it is a `0` that picked up `-1e-15` on its
+        // way through unscaling, a sign flip or another solver — and is
+        // made unseeded so it takes the fill below like an exact `0`.
+        // Left negative, the sign test refuses the *whole* block and
+        // throws away the real multipliers at the active bounds with it.
+        zero_roundoff_negatives(&mut vals);
         let skip = pushed.block(i, sl.len());
         if seed_is_incoherent(&vals, &sl, skip, mu_hat, inf_pr) {
             let fill = opts.mult_bound_push.max(0.0);
@@ -814,6 +822,48 @@ fn slack_is_swamped(slack: Number, swamping: Number) -> bool {
     swamping > slack
 }
 
+/// Relative size, in units of machine epsilon, below which a negative
+/// bound multiplier is read as round-off of an unseeded `0` (gh#1312).
+/// Measured against `max(1, ‖z‖∞)` of the block it sits in.
+const ROUNDOFF_NEGATIVE_EPS: Number = 100.0;
+
+/// gh#1312. Rewrites every entry in `[-tol, 0)` to exactly `0.0`, with
+/// `tol = ROUNDOFF_NEGATIVE_EPS · ε · max(1, ‖vals‖∞)` over the block's
+/// finite entries, and returns how many it rewrote.
+///
+/// A converged barrier solve never reports a negative bound multiplier,
+/// but a seed is routinely not straight from one: unscaled, negated
+/// between sign conventions (MOI, NLPModels under maximization),
+/// produced by another solver, or blended along a parametric path. An
+/// inactive bound's `~1e-12` comes out of any of those as `-1e-15` as
+/// easily as `+1e-15`. [`seed_is_incoherent`] refuses a block on the
+/// sign of a single entry, so before this the round-off cost the whole
+/// block, active multipliers included: on the issue's model iteration
+/// 0's `inf_du` was exactly the discarded active `z_L` (20) and the
+/// restart took 7 iterations against 5 for the clean seed.
+///
+/// Rewriting to `0` rather than flooring at `mult_bound_push` keeps the
+/// entry on the unseeded path — `μ̂ / slack` fill and the stationarity
+/// split — which is what the same seed with the round-off on the other
+/// side of zero would have gotten from a block that carried an honest
+/// zero there. Anything clearly negative is left alone and still
+/// refuses the block.
+fn zero_roundoff_negatives(vals: &mut [Number]) -> usize {
+    let amax = vals
+        .iter()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let tol = ROUNDOFF_NEGATIVE_EPS * Number::EPSILON * amax.max(1.0);
+    let mut n = 0;
+    for v in vals.iter_mut() {
+        if *v < 0.0 && *v >= -tol {
+            *v = 0.0;
+            n += 1;
+        }
+    }
+    n
+}
+
 /// gh#617. Can this seeded bound-multiplier block have come from a
 /// solve of this problem, at the primal point it arrived with?
 ///
@@ -859,6 +909,9 @@ fn slack_is_swamped(slack: Number, swamping: Number) -> bool {
 /// A strictly negative entry is refused before any skip: no barrier
 /// multiplier can be negative, so the sign alone settles it, at an active
 /// bound as anywhere else.
+/// The caller has already zeroed negatives within round-off of zero
+/// ([`zero_roundoff_negatives`], gh#1312), so what reaches this test
+/// negative is clearly so.
 fn seed_is_incoherent(
     vals: &[Number],
     sl: &[Number],

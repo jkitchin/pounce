@@ -7636,6 +7636,28 @@ impl IpoptApplication {
             // caller supplied. Lifted off the (solve-local) data handle
             // so it outlives the solve; `None` on a cold start.
             *self.warm_start_diag.borrow_mut() = alg.data.borrow().warm_start_diagnostics.clone();
+            // gh#1312: a refused block is otherwise visible only in
+            // `warm_start_diagnostics()`, and what it costs is a slower
+            // solve with nothing on the console to say why.
+            if let Some(d) = self
+                .warm_start_diag
+                .borrow()
+                .as_ref()
+                .filter(|d| d.bound_duals_rejected > 0)
+            {
+                use pounce_common::journalist::JournalCategory;
+                self.journalist.print(
+                    JournalLevel::J_WARNING,
+                    JournalCategory::J_INITIALIZATION,
+                    &format!(
+                        "WARNING: warm start refused {} supplied bound multiplier(s) \
+                         as incoherent with the starting point (negative, non-finite, \
+                         or complementarity far above the barrier); their block(s) \
+                         took warm_start_mult_bound_push instead.\n",
+                        d.bound_duals_rejected
+                    ),
+                );
+            }
             stats.total_wallclock_time_secs = t_start.elapsed().as_secs_f64();
             // Restoration-phase audit counters (pounce#12). Zero on
             // problems where restoration never fires; populated by
