@@ -9,6 +9,7 @@ global VariableMetadata, ConstraintMetadata
 global EnableSensitivity, ForwardConstraintSet, ForwardVariablePrimal, ForwardObjectiveValue
 global ReducedHessian, ReducedHessianResult
 global WarmStartWorkingSet, WorkingSetWarmStarted
+global ConicOptimizer
 # Populated by the NLPModels extension when NLPModels and SolverCore are loaded.
 global PounceSolver
 

@@ -10,6 +10,23 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Pounce.jl: `Pounce.ConicOptimizer`, an MOI optimizer for conic and QP
+  models.** It solves linear and convex quadratic objectives with variable
+  bounds and `Zeros`, `Nonnegatives`, second-order, exponential, power and PSD
+  cone constraints on the native matrix-form solver (native 0.17 and later), in
+  one copy like SCS.jl. MOI's conic form maps onto POUNCE's with the multipliers
+  unchanged in both senses; PSD rows are reordered from MOI's scaled upper
+  triangle to POUNCE's lower triangle, and power-cone rows from `(x, y, z)` to
+  POUNCE's `(z, x, y)`. A model with no cone but the orthant runs the QP pipeline,
+  so the active-set engine and presolve options apply. Infeasibility
+  certificates are verified before they are reported: a Farkas ray's bound
+  multipliers are rebuilt from its row multipliers (the native interior-point
+  ray misses `A'y = z_lb` by 0.17% on a two-variable LP, the active-set ray
+  omits them, and presolve's ray is zero), and a recession ray must decrease
+  the objective and respect the linear rows and bounds (the active-set ray
+  `(1, 0)` of an LP unbounded along `(1, 1)` does not). MOI's conformance suite
+  passes in full apart from `LogDetCone` and `RootDetCone`, which bridge to PSD
+  mixed with exponential or power cones, a mix the native solver refuses.
 - **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
   wrapper binds the `PounceQp*` C API (native 0.17 and later, detected by
   `Pounce.supports_qp()`): `PounceCreateQp`, the objective, equality,

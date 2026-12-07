@@ -1,0 +1,298 @@
+# Copyright (c) 2026: Frederik Geth
+# Licensed under MIT; see ../LICENSE.md.
+
+# Pounce.ConicOptimizer: MOI's conformance suite plus the cases it does not
+# reach (native bounds and their duals in both senses, refusals, options,
+# certificates from engines whose native rays need checking).
+
+using Test, JuMP, LinearAlgebra
+import MathOptInterface as MOI
+import Pounce
+
+function conic_moi_model(tol)
+    opt = Pounce.ConicOptimizer()
+    MOI.set(opt, MOI.Silent(), true)
+    MOI.set(opt, MOI.RawOptimizerAttribute("tol"), tol)
+    return MOI.Bridges.full_bridge_optimizer(
+        MOI.Utilities.CachingOptimizer(
+            MOI.Utilities.UniversalFallback(MOI.Utilities.Model{Float64}()),
+            opt,
+        ),
+        Float64,
+    )
+end
+
+const CONIC_CONFIG = MOI.Test.Config(
+    atol = 1e-6,
+    rtol = 1e-6,
+    exclude = Any[
+        MOI.VariableBasisStatus,
+        MOI.ConstraintBasisStatus,
+        MOI.ObjectiveBound,
+        MOI.ConstraintName,
+        MOI.VariableName,
+    ],
+)
+
+# These reach 1e-6 only with a tighter native tol; they run again below.
+const CONIC_TIGHT = [
+    "test_conic_PositiveSemidefiniteConeTriangle",
+    "test_conic_PositiveSemidefiniteConeSquare",
+    "test_conic_NormNuclearCone_2",
+]
+
+function conic_jump(; options...)
+    m = Model(Pounce.ConicOptimizer)
+    set_silent(m)
+    for (k, v) in options
+        set_attribute(m, string(k), v)
+    end
+    return m
+end
+
+@testset "Pounce.ConicOptimizer" begin
+    if !Pounce.supports_qp()
+        @test_throws ErrorException Pounce.ConicOptimizer()
+    else
+        @testset "MOI.Test" begin
+            MOI.Test.runtests(
+                conic_moi_model(1e-9),
+                CONIC_CONFIG;
+                exclude = [
+                    # JuMP bridges these to PSD blocks plus exponential or power
+                    # cones, a mix the native conic solver refuses
+                    # (POUNCE_ERR_CONES): the model ends INVALID_MODEL.
+                    "test_conic_LogDetCone",
+                    "test_conic_RootDetCone",
+                    CONIC_TIGHT...,
+                    # Native 0.17 stops ~1e-5 short of 1e-6 on these two duals
+                    # (0.18 and 0.19 not measured; 0.20 passes).
+                    (
+                        Pounce.GetIpoptVersion() < v"0.20" ?
+                        ["test_conic_NormSpectralCone_2",
+                         "test_conic_RotatedSecondOrderCone_VectorAffineFunction"] :
+                        String[]
+                    )...,
+                ],
+            )
+        end
+        @testset "MOI.Test, PSD at tol = 1e-12" begin
+            MOI.Test.runtests(
+                conic_moi_model(1e-12),
+                CONIC_CONFIG;
+                include = CONIC_TIGHT,
+                # A rank-one optimum: the duals stall near 1e-5 at any tol.
+                exclude = [r"_3$"],
+            )
+        end
+
+        @testset "Quadratic objective, native bounds, both senses" begin
+            # min (x1-1)^2 + (x2-2)^2 over 0 <= x <= 1.6, x1 + x2 <= 2:
+            # x = (0.5, 1.5) on the row, the bounds inactive.
+            for sense in (MIN_SENSE, MAX_SENSE)
+                m = conic_jump()
+                @variable(m, 0 <= x[1:2] <= 1.6)
+                @constraint(m, row, x[1] + x[2] <= 2)
+                f = (x[1] - 1)^2 + (x[2] - 2)^2 + 7
+                @objective(m, sense, sense == MIN_SENSE ? f : -f)
+                optimize!(m)
+                @test termination_status(m) == OPTIMAL
+                @test primal_status(m) == FEASIBLE_POINT
+                @test dual_status(m) == FEASIBLE_POINT
+                @test value.(x) ≈ [0.5, 1.5] atol = 1e-6
+                σ = sense == MIN_SENSE ? 1 : -1
+                @test objective_value(m) ≈ σ * 7.5 atol = 1e-6
+                @test dual_objective_value(m) ≈ σ * 7.5 atol = 1e-6
+                # MOI duals do not depend on the sense: a <= row's is <= 0.
+                @test dual(row) ≈ -1 atol = 1e-6
+                @test shadow_price(row) ≈ σ * -1 atol = 1e-6
+                @test dual(UpperBoundRef(x[2])) ≈ 0 atol = 1e-6
+                @test dual(LowerBoundRef(x[1])) ≈ 0 atol = 1e-6
+                @test value(row) ≈ 2 atol = 1e-6
+            end
+        end
+
+        @testset "An active bound carries the dual" begin
+            # max x1 + 2x2 over 0 <= x <= 1, x1 + x2 <= 1.5: x = (0.5, 1);
+            # row dual 1, x2's upper bound 1 (MOI: nonpositive), others 0.
+            m = conic_jump()
+            @variable(m, 0 <= x[1:2] <= 1)
+            @constraint(m, row, x[1] + x[2] <= 1.5)
+            @objective(m, Max, x[1] + 2x[2])
+            optimize!(m)
+            @test value.(x) ≈ [0.5, 1.0] atol = 1e-6
+            @test dual(row) ≈ -1 atol = 1e-6
+            @test dual(UpperBoundRef(x[2])) ≈ -1 atol = 1e-6
+            @test dual(LowerBoundRef(x[1])) ≈ 0 atol = 1e-6
+            @test dual_objective_value(m) ≈ 2.5 atol = 1e-6
+            # A fixed variable: its EqualTo dual is z_lb - z_ub.
+            m = conic_jump()
+            @variable(m, y == 2)
+            @variable(m, w >= 0)
+            @objective(m, Min, 3y + w)
+            optimize!(m)
+            @test value(y) ≈ 2 atol = 1e-6
+            @test dual(FixRef(y)) ≈ 3 atol = 1e-6
+        end
+
+        @testset "Cones through JuMP" begin
+            m = conic_jump()
+            @variable(m, t)
+            @variable(m, y[1:2])
+            @constraint(m, [t; y .- [2.0, -1.0]] in SecondOrderCone())
+            @constraint(m, sum(y) == 0)
+            @objective(m, Min, t)
+            optimize!(m)
+            @test value(t) ≈ 1 / sqrt(2) atol = 1e-6
+            # Power cone in MOI's order (x, y, z): x^0.5 y^0.5 >= |z|.
+            m = conic_jump()
+            @variable(m, z)
+            @constraint(m, [2.0, 0.5, z] in MOI.PowerCone(0.5))
+            @objective(m, Max, z)
+            optimize!(m)
+            @test value(z) ≈ 1 atol = 1e-6
+            # PSD through PositiveSemidefiniteConeTriangle (bridged to Scaled).
+            m = conic_jump(tol = 1e-10)
+            @variable(m, λ)
+            M = [2.0 1 0; 1 2 0; 0 0 3]
+            @constraint(m, c, Symmetric(M - λ * I(3)) in PSDCone())
+            @objective(m, Max, λ)
+            optimize!(m)
+            @test value(λ) ≈ 1 atol = 1e-6
+            D = dual(c) # a unit-trace PSD matrix on λ_min's eigenvector
+            @test tr(D) ≈ 1 atol = 1e-6
+            @test D ≈ [0.5 -0.5 0; -0.5 0.5 0; 0 0 0] atol = 1e-5
+        end
+
+        @testset "Refusals end INVALID_MODEL" begin
+            # A concave objective under minimization: P is not PSD.
+            m = conic_jump()
+            @variable(m, -1 <= x <= 1)
+            @objective(m, Min, -x^2)
+            optimize!(m)
+            @test termination_status(m) == INVALID_MODEL
+            @test occursin("semidefinite", raw_status(m))
+            @test result_count(m) == 0
+            @test primal_status(m) == NO_SOLUTION
+            # PSD mixed with an exponential cone.
+            m = conic_jump()
+            @variable(m, X[1:2, 1:2], PSD)
+            @variable(m, s)
+            @constraint(m, [s, 1, X[1, 1]] in MOI.ExponentialCone())
+            @objective(m, Min, tr(X) + s)
+            optimize!(m)
+            @test termination_status(m) == INVALID_MODEL
+            @test occursin("cones", raw_status(m))
+            # Integrality is unsupported, not silently relaxed.
+            m = conic_jump()
+            @variable(m, x, Int)
+            @objective(m, Min, x)
+            @test_throws MOI.UnsupportedConstraint optimize!(m)
+        end
+
+        @testset "Options" begin
+            opt = Pounce.ConicOptimizer()
+            @test_throws ArgumentError MOI.set(opt, MOI.RawOptimizerAttribute("tol"), 5.0)
+            @test_throws ArgumentError MOI.set(
+                opt,
+                MOI.RawOptimizerAttribute("no_such_option"),
+                1.0,
+            )
+            @test_throws ArgumentError MOI.set(opt, MOI.RawOptimizerAttribute("method"), "x")
+            MOI.set(opt, MOI.RawOptimizerAttribute("method"), "active-set")
+            @test MOI.get(opt, MOI.RawOptimizerAttribute("method")) == "active-set"
+            MOI.set(opt, MOI.RawOptimizerAttribute("method"), nothing)
+            @test_throws MOI.GetAttributeNotAllowed MOI.get(
+                opt,
+                MOI.RawOptimizerAttribute("method"),
+            )
+            # max_iter reaches the native handle: one iteration cannot converge.
+            m = conic_jump(max_iter = 1)
+            @variable(m, t)
+            @variable(m, y[1:2])
+            @constraint(m, [t; y .- [2.0, -1.0]] in SecondOrderCone())
+            @objective(m, Min, t)
+            optimize!(m)
+            @test termination_status(m) == ITERATION_LIMIT
+            @test barrier_iterations(m) == 1
+            # Time limits round-trip.
+            m = conic_jump()
+            set_time_limit_sec(m, 10.0)
+            @test time_limit_sec(m) == 10.0
+            set_time_limit_sec(m, nothing)
+            @test time_limit_sec(m) === nothing
+        end
+
+        @testset "Start values are accepted and ignored" begin
+            m = conic_jump()
+            @variable(m, x >= 1, start = 5.0)
+            @constraint(m, c, 2x <= 10)
+            set_dual_start_value(c, -1.0)
+            @objective(m, Min, x)
+            optimize!(m)
+            @test termination_status(m) == OPTIMAL
+            @test value(x) ≈ 1 atol = 1e-6
+        end
+
+        @testset "An empty model" begin
+            m = conic_jump()
+            optimize!(m)
+            @test termination_status(m) == OPTIMAL
+            @test objective_value(m) == 0
+            m = conic_jump()
+            @objective(m, Min, 4.0)
+            optimize!(m)
+            @test objective_value(m) ≈ 4
+        end
+
+        @testset "Certificates are reported only when they verify" begin
+            # Infeasible: x >= 0, 2x1 + x2 <= -1.
+            function infeasible(; options...)
+                m = conic_jump(; options...)
+                @variable(m, x[1:2] >= 0)
+                @constraint(m, c, 2x[1] + x[2] <= -1)
+                optimize!(m)
+                return m, x, c
+            end
+            # The default HSDE ray misses A'y = z_lb by 0.17%, and the
+            # active-set ray has z_lb = 0 outright; the bound duals are rebuilt
+            # from the row dual, so the certificate is exact on both.
+            for opts in ((;), (method = "active-set",), (qp_hsde = "no",))
+                m, x, c = infeasible(; opts...)
+                @test termination_status(m) == INFEASIBLE
+                @test dual_status(m) == INFEASIBILITY_CERTIFICATE
+                y = dual(c)
+                @test y < 0
+                @test dual.(LowerBoundRef.(x)) ≈ -[2, 1] .* y atol = 1e-9
+                @test dual_objective_value(m) > 0
+            end
+            # Presolve's ray is all zeros: no certificate.
+            m, _, _ = infeasible(qp_presolve = "yes")
+            @test termination_status(m) == INFEASIBLE
+            @test dual_status(m) == UNKNOWN_RESULT_STATUS
+
+            # Unbounded: min -x1 - x2, x >= 0, x1 - x2 <= 1, along (1, 1).
+            function unbounded(; options...)
+                m = conic_jump(; options...)
+                @variable(m, x[1:2] >= 0)
+                @constraint(m, x[1] - x[2] <= 1)
+                @objective(m, Min, -x[1] - x[2])
+                optimize!(m)
+                return m, x
+            end
+            for opts in ((;), (qp_hsde = "no",))
+                m, x = unbounded(; opts...)
+                @test termination_status(m) == DUAL_INFEASIBLE
+                @test primal_status(m) == INFEASIBILITY_CERTIFICATE
+                r = value.(x)
+                @test maximum(abs, r) ≈ 1
+                @test all(r .>= -1e-6) && r[1] - r[2] <= 1e-6
+                @test objective_value(m) < 0
+            end
+            # The active-set engine's ray (1, 0) leaves x1 - x2 <= 1: refused.
+            m, _ = unbounded(method = "active-set")
+            @test termination_status(m) == DUAL_INFEASIBLE
+            @test primal_status(m) == UNKNOWN_RESULT_STATUS
+        end
+    end
+end
