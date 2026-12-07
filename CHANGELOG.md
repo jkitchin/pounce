@@ -236,14 +236,22 @@ changes.
     row. Duplicate-row detection no longer copies every row. Scratch arrays
     are freed before the reduced problem is built, and the fixpoint no longer
     clones its input before the first round.
+  - **What a layer keeps.** The records each layer keeps until postsolve are
+    smaller: a tightened bound takes 16 bytes instead of 40, and the record
+    of a changed value 12 instead of 24.
   - **Measured.** On synthetic LPs of 0.8 M to 4 M nonzeros
     (`cargo run --release -p pounce-convex --example presolve_memory`), peak
-    presolve memory goes from 10.4–12.1× to 7.0–9.1× the input's size, and
-    presolve takes 10–25% less time.
+    presolve memory goes from 9.9–12.1× to 6.1–8.4× the input's size.
+  - **One behaviour change.** A model that hit presolve's memory budget
+    ("stopped at its memory budget" in the log) can now get further before
+    it does. On the 4 M-nonzero synthetic LP, presolve used to stop at that
+    budget after 20 layers; it now runs to the 32-layer cap and removes 75
+    more rows.
   - **Not measured.** Not measured on `dlr1`, `dlr2`, `thk_48`, `thk_63` or
     `Dual2_5000`, which are not available here.
-  - **Unchanged.** The reduced problem is bit-identical to 0.20.0's on those
-    models, and the fixture sweep diffs empty on both legs.
+  - **Unchanged otherwise.** Below the memory budget the reduced problem is
+    bit-identical to 0.20.0's, and the fixture sweep diffs empty on both
+    legs.
 - **An interior-point warm start no longer throws away a bound-multiplier
   block over a round-off negative (gh#1312).** Under
   `warm_start_init_point=yes`, any negative supplied bound multiplier made
