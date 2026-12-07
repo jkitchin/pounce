@@ -225,7 +225,16 @@ ws_cache(m) = unsafe_backend(m).working_set
     end
 
     @testset "A sense change drops the working set" begin
-        m, x, c = ws_chain()
+        # Well-posed in both senses, so each direction's solve succeeds and
+        # leaves a working set, on every native version: the chain's own
+        # maximum is a vertex search that native 0.15-0.19 do not finish.
+        m = ws_model()
+        n = 10
+        @variable(m, -3 <= x[1:n] <= 3)
+        @constraint(m, [i = 1:(n-1)], x[i] + x[i+1] <= 1.0)
+        @constraint(m, sum(x[i]^2 for i = 1:n) <= n)
+        @objective(m, Min, sum(sin(i) * x[i] + 0.01 * x[i]^4 for i = 1:n))
+        optimize!(m)
         @test ws_cache(m) !== nothing
         # Re-setting the same sense is not a change.
         set_objective_sense(m, MIN_SENSE)
@@ -239,7 +248,9 @@ ws_cache(m) = unsafe_backend(m).working_set
         optimize!(m)
         @test !ws_warm(m)
         @test termination_status(m) == LOCALLY_SOLVED
-        # And back again: the maximum's working set does not seed the minimum.
+        # And back again: the maximum's own working set (kept, so this is not
+        # vacuous) does not seed the minimum.
+        @test ws_cache(m) !== nothing
         set_objective_sense(m, MIN_SENSE)
         @test ws_cache(m) === nothing
         optimize!(m)
