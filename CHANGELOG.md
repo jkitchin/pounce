@@ -227,6 +227,18 @@ changes.
     23 s.
 
 ### Fixed
+- **An interior-point warm start no longer throws away a bound-multiplier
+  block over a round-off negative (gh#1312).** Under
+  `warm_start_init_point=yes`, any negative supplied bound multiplier made
+  gh#617's coherence test reject its whole block, so every entry, including
+  the active bounds' true multipliers, was replaced with
+  `warm_start_mult_bound_push`. A `-1e-15` at an inactive bound took an exact
+  restart from 1 iteration to 4, starting at `inf_du = 66.7`, and started
+  worse than a seed with no bound multipliers at all. Seeds that have been
+  unscaled, converted between sign conventions or taken from another solver
+  carry such entries routinely. A negative entry within
+  `1e-12 · max(1, ‖z‖∞)` of zero is now unseeded, like an exact `0`, and
+  rebuilt as `μ/slack`. Clearly negative entries still refuse their block.
 - **Active-set SQP no longer certifies a point whose multipliers are not
   complementary (gh#1309).** The SQP convergence test checked stationarity and
   feasibility only. So under `warm_start_init_point=yes`, seeding the previous
