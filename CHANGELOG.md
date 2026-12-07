@@ -258,6 +258,33 @@ changes.
     23 s.
 
 ### Fixed
+- **Every infeasibility ray the C QP handle reports is a certificate
+  (gh#1318).** `PounceQpGetCertificate` set `kind` from the status alone, so on
+  the issue's two-variable LPs three of four engine settings reported a ray
+  that did not prove the verdict. Two causes were in the engines, and are fixed
+  there, so Python's raw `QpResult` vectors and the CLI get the same rays:
+  - **HSDE Farkas ray.** The bound multipliers were the iterate's and missed
+    `Aᵀy + Gᵀz − z_lb + z_ub = 0` by 0.926 on a ray of norm 537.7 (0.17%), at
+    any `tol`. The box is carried as singleton rows, which the box proof
+    certifies without reading their multipliers. On a primal-infeasible
+    verdict they are now derived from `(y, z)`, by the rule
+    `pounce_convex::certificate` already used.
+  - **Active-set engine.** A Farkas ray came back with zero bound multipliers;
+    they are now filled by the same rule. A recession verdict was certified on
+    the engine's ray, but `x` held the point it stopped at, `(1, 0)`, which
+    leaves `x1 − x2 ≤ 1`. `x` now holds the ray that certified the verdict.
+
+  The third case was in the C handle. Presolve's own verdict has no ray, and
+  the handle reported a zero ray as `PRIMAL_INFEASIBLE`. The handle now runs
+  the same check Python's `solve_qp` and the CLI run (gh#1181): the lifted ray,
+  then the solution's own, then an unreduced IPM re-solve past presolve or
+  behind the active-set engine, then `polish_farkas`. A ray that verifies is
+  written into the solution at unit inf-norm, so `scale` reads 1. If none
+  verifies, `kind` is `POUNCE_QP_CERT_NONE` and the solution is the engine's.
+  The status never changes. Pinned per engine and kind, by
+  `crates/pounce-cinterface/tests/issue_1318_qp_certificates.rs` through the C
+  functions and by `crates/pounce-convex/tests/issue1318_engine_rays.rs` on
+  the engines' own output.
 - **Convex presolve uses less memory and no longer copies the problem on a
   rewriting layer (gh#1246).** 0.20.0 stopped each layer from keeping a copy
   of the problem, but each round still built several short-lived copies of

@@ -1622,7 +1622,8 @@ typedef struct PounceQpInfo* PounceQp;
 #define POUNCE_CONE_POW     3   /* dim must be 3; alpha in (0, 1): |s0| <= s1^alpha s2^(1-alpha) */
 #define POUNCE_CONE_PSD     4   /* dim = matrix order k >= 1; k(k+1)/2 svec rows: smat(s) PSD */
 
-/* PounceQpCertificate.kind. */
+/* PounceQpCertificate.kind. A kind other than NONE is reported only for a
+ * ray that was checked against the problem as posed (gh#1318). */
 #define POUNCE_QP_CERT_NONE               0
 #define POUNCE_QP_CERT_PRIMAL_INFEASIBLE  1   /* Farkas ray in y, z, z_lb, z_ub */
 #define POUNCE_QP_CERT_DUAL_INFEASIBLE    2   /* recession ray in x */
@@ -1647,9 +1648,17 @@ typedef struct {
 } PounceQpResiduals;
 
 /** Infeasibility certificate and HSDE scalars (Python's
- *  certificate_scale, tau, kappa). `scale` is the ray's inf-norm, NaN
- *  when kind is POUNCE_QP_CERT_NONE. The ray carries the embedding's
- *  1/tau scale; divide by `scale` for a unit ray. tau and kappa are NaN
+ *  certificate_scale, tau, kappa). On a PRIMAL_INFEASIBLE or
+ *  DUAL_INFEASIBLE status, kind names the ray only when it verified
+ *  against the problem as posed: a Farkas ray with
+ *  A'y + G'z - z_lb + z_ub = 0 and -b'y - h'z + lb'z_lb - ub'z_ub > 0, or
+ *  a recession ray x with c'x < 0, Px = 0, Ax = 0, -Gx in K, inside the
+ *  bounds' recession cone. The ray is then normalized to unit inf-norm in
+ *  the solution's vectors. When no ray verifies (presolve proved the
+ *  verdict and the re-solve found none, or the budget ran out) kind is
+ *  NONE and the solution is the engine's; the status is unchanged.
+ *  `scale` is the reported ray's inf-norm, NaN when kind is NONE.
+ *  tau and kappa are NaN
  *  when the driver records none: the direct IPM (qp_hsde=no), the
  *  active-set engine, and the exponential/power-cone driver.
  *  Extensible (struct_size first). */

@@ -33,13 +33,13 @@ use crate::{
 };
 use pounce_convex::hsde_scalars::{self, HsdeScalars};
 use pounce_convex::pipeline::{
-    EngineSwitches, check_ipm_inertia, demote_unverified_optimal, solve_presolved,
+    EngineSwitches, check_ipm_inertia, demote_unverified_optimal, solve_presolved_with_ray,
 };
 use pounce_convex::{
-    ActiveSetOverrides, ConeSpec, HessianInertia, NEG_INF, POS_INF, QpOptions, QpProblem,
-    QpSolution, QpStatus, Triplet, certificate_scale, certify_psd_lower_triangle_in_band,
-    qp_status_to_ars, reported_kkt_residuals, solve_qp_active_set_inertia, solve_qp_ipm,
-    solve_socp_ipm,
+    ActiveSetOverrides, Certificate, ConeSpec, HessianInertia, NEG_INF, POS_INF, QpOptions,
+    QpProblem, QpSolution, QpStatus, Triplet, certificate_scale,
+    certify_psd_lower_triangle_in_band, qp_status_to_ars, reported_kkt_residuals,
+    solve_qp_active_set_inertia, solve_qp_ipm, solve_socp_ipm,
 };
 use pounce_feral::FeralSolverInterface;
 use pounce_linsol::SparseSymLinearSolverInterface;
@@ -194,7 +194,11 @@ impl Settings {
 
 /// What the most recent successful [`PounceQpSolve`] produced.
 struct QpLast {
+    /// The engine's solution, except that on an infeasible or unbounded
+    /// verdict whose ray verified, the ray fields hold that ray (gh#1318).
     sol: QpSolution,
+    /// `PounceQpCertificate.kind`: NONE unless a ray verified.
+    cert_kind: c_int,
     engine: &'static str,
     residuals: PounceQpResiduals,
     hsde: Option<HsdeScalars>,
@@ -826,40 +830,112 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
     let t0 = std::time::Instant::now();
     hsde_scalars::clear();
     pounce_convex::crossover::clear_report();
-    let (sol, engine) = if conic {
-        (solve_socp_ipm(&prob, &info.cones, &o, backend), "cvx-qcqp")
+    let (sol, lift, engine) = if conic {
+        (
+            solve_socp_ipm(&prob, &info.cones, &o, backend),
+            None,
+            "cvx-qcqp",
+        )
     } else if s.method == Method::Ipm {
-        let sol = if presolve_on {
-            let (sol, _) = solve_presolved(&prob, &o, |p, po| solve_qp_ipm(p, po, backend));
-            demote_unverified_optimal(&prob, &o, sol)
+        let (sol, lift) = if presolve_on {
+            let (sol, _, lift) =
+                solve_presolved_with_ray(&prob, &o, |p, po| solve_qp_ipm(p, po, backend));
+            (demote_unverified_optimal(&prob, &o, sol), lift)
         } else {
-            solve_qp_ipm(&prob, &o, backend)
+            (solve_qp_ipm(&prob, &o, backend), None)
         };
-        (sol, "cvx-qp")
+        (sol, lift, "cvx-qp")
     } else {
         let ov = ActiveSetOverrides::default();
-        let sol = if presolve_on {
-            solve_presolved(&prob, &o, |p, po| {
+        let (sol, lift) = if presolve_on {
+            let (sol, _, lift) = solve_presolved_with_ray(&prob, &o, |p, po| {
                 solve_qp_active_set_inertia(p, po, &ov, inertia, &mut backend)
-            })
-            .0
+            });
+            (sol, lift)
         } else {
-            solve_qp_active_set_inertia(&prob, &o, &ov, inertia, &mut backend)
+            (
+                solve_qp_active_set_inertia(&prob, &o, &ov, inertia, &mut backend),
+                None,
+            )
         };
-        (sol, "qp-active-set")
+        (sol, lift, "qp-active-set")
     };
-    let seconds = t0.elapsed().as_secs_f64();
+    // Taken before the certificate's re-solve can overwrite them.
     let hsde = hsde_scalars::take();
     pounce_convex::crossover::clear_report();
+    let residuals = residuals(&sol, &prob, &info.cones);
     let code = status_code(sol.status);
+    // A re-solve is worth it only where it could find a different ray: past
+    // presolve, or behind the active-set engine. Never on a `P` that is not
+    // certified PSD, which the IPM cannot take, nor with no budget left.
+    let may_resolve = !conic
+        && (presolve_on || s.method == Method::ActiveSet)
+        && inertia != HessianInertia::Indefinite;
+    let (sol, cert_kind) = certify(&prob, &info.cones, sol, lift, may_resolve, &o, t0);
+    let seconds = t0.elapsed().as_secs_f64();
     info.last = Some(QpLast {
-        residuals: residuals(&sol, &prob, &info.cones),
+        residuals,
         sol,
+        cert_kind,
         engine,
         hsde,
         seconds,
     });
     code
+}
+
+/// gh#1318: the ray behind an infeasible or unbounded verdict, checked against
+/// the caller's problem before it is reported, by the rule Python's
+/// `solve_qp` and the CLI apply (gh#1181): the presolve-lifted Farkas ray, then
+/// the solution's own, then — when `may_resolve` — an unreduced cold IPM
+/// re-solve, within what is left of `time_limit`; a Farkas ray is then
+/// polished ([`pounce_convex::certificate::polish_farkas`]).
+///
+/// A ray that verifies replaces the solution's ray fields (`y`, `z`, `z_lb`,
+/// `z_ub` for a Farkas ray, `x` for a recession one), normalized to unit
+/// inf-norm, and its kind is returned. Otherwise the solution is returned as
+/// the engine left it and the kind is `POUNCE_QP_CERT_NONE`: before this the
+/// kind followed the status alone, so a zero ray (a presolve verdict), a
+/// Farkas ray without its bound multipliers (active-set) and a point that
+/// leaves a row (active-set "recession" ray) were all reported as
+/// certificates. The verdict itself is never changed.
+fn certify(
+    prob: &QpProblem,
+    cones: &[ConeSpec],
+    mut sol: QpSolution,
+    lift: Option<(Vec<f64>, Vec<f64>)>,
+    may_resolve: bool,
+    o: &QpOptions,
+    t0: std::time::Instant,
+) -> (QpSolution, c_int) {
+    let lift = lift.as_ref().map(|(y, z)| (y.as_slice(), z.as_slice()));
+    let outcome = pounce_convex::certificate_or_resolve(prob, cones, &sol, lift, || {
+        let left = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
+        (may_resolve && left.is_none_or(|l| !l.is_zero())).then(|| {
+            let ro = QpOptions {
+                time_limit: left,
+                collect_iterates: false,
+                ..*o
+            };
+            solve_qp_ipm(prob, &ro, backend)
+        })
+    });
+    let kind = match outcome.certificate {
+        Some(Certificate::PrimalInfeasible(f)) if f.verified => {
+            let f = pounce_convex::certificate::polish_farkas(prob, cones, f, backend);
+            sol.y = f.y;
+            sol.z = f.z;
+            sol.z_lb = f.z_lb;
+            sol.z_ub = f.z_ub;
+            POUNCE_QP_CERT_PRIMAL_INFEASIBLE
+        }
+        Some(Certificate::DualInfeasible(d)) if d.verified => {
+            sol.x = d.d;
+            POUNCE_QP_CERT_DUAL_INFEASIBLE
+        }
+        _ => POUNCE_QP_CERT_NONE,
+    };
+    (sol, kind)
 }
 
 // ---------------------------------------------------------------------------
@@ -961,14 +1037,14 @@ pub unsafe extern "C" fn PounceQpGetCertificate(
         if out.is_null() {
             return FALSE;
         }
-        let sol = &last.sol;
-        let kind = match sol.status {
-            QpStatus::PrimalInfeasible => POUNCE_QP_CERT_PRIMAL_INFEASIBLE,
-            QpStatus::DualInfeasible => POUNCE_QP_CERT_DUAL_INFEASIBLE,
-            _ => POUNCE_QP_CERT_NONE,
+        let kind = last.cert_kind;
+        // Python's `certificate_scale`, one definition; NaN with no
+        // certificate, as the kind says.
+        let scale = if kind == POUNCE_QP_CERT_NONE {
+            f64::NAN
+        } else {
+            certificate_scale(&last.sol).unwrap_or(f64::NAN)
         };
-        // Python's `certificate_scale`, one definition.
-        let scale = certificate_scale(sol).unwrap_or(f64::NAN);
         let cert = PounceQpCertificate {
             struct_size: struct_size_of::<PounceQpCertificate>(),
             kind,

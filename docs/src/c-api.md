@@ -840,9 +840,20 @@ the options it ran with (as an `IpoptProblem`'s last solve survives
   `POUNCE_QP_CERT_PRIMAL_INFEASIBLE` (1) on a primal-infeasible status — the
   Farkas ray is in the `y`, `z`, `z_lb`, `z_ub` that `GetSolution` returns —,
   `POUNCE_QP_CERT_DUAL_INFEASIBLE` (2) on a dual-infeasible one — the recession
-  ray is in `x` —, and `POUNCE_QP_CERT_NONE` (0) otherwise. `scale` is the
-  ray's inf-norm (`NaN` with no certificate); the ray carries the embedding's
-  `1/τ` scale, so divide by `scale` for a unit ray. `tau` and `kappa` are the
+  ray is in `x` —, and `POUNCE_QP_CERT_NONE` (0) otherwise. A ray is reported
+  only once it has been checked against the problem you posed, by the rule
+  Python's `solve_qp` and the CLI apply
+  ([the certificate](lp-qp-routing.md#the-certificate-in-your-problems-own-rows-gh1181)):
+  the verdict's own ray (lifted through presolve when presolve ran), and, past
+  presolve or behind the active-set engine, an unreduced interior-point
+  re-solve within what is left of `time_limit`. The ray that verifies is
+  written into the solution normalized to unit inf-norm. When none verifies —
+  a presolve verdict whose re-solve ran out of budget, say — `kind` is
+  `POUNCE_QP_CERT_NONE`, the solution is the engine's, and the status is
+  unchanged (gh#1318: before, `kind` followed the status alone and reported a
+  zero ray, a Farkas ray without its bound multipliers and a point that left a
+  row as certificates). `scale` is the reported ray's inf-norm (`NaN` with no
+  certificate). `tau` and `kappa` are the
   homogeneous embedding's scalars at termination, `NaN` when the answer came
   from a driver that records none: the direct IPM (`qp_hsde=no`), the
   active-set engine and the exponential/power-cone driver.

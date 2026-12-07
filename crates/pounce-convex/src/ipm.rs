@@ -2933,6 +2933,16 @@ fn split_bound_duals(
             z_lb[var] = sol.z[r];
         }
     }
+    // gh#1318: on a Farkas verdict the bound rows' multipliers are the
+    // iterate's, and the detector never needed them to be exact: the bound
+    // rows are singletons, so `farkas_box_proof` reads them as the box and
+    // proves the ray against it directly. Reported as they stand they missed
+    // `Aᵀy + Gᵀz − z_lb + z_ub = 0` by 0.17% of the ray, at any `tol`. The
+    // multipliers that complete `(y, z)` on the box are determined by it, so
+    // they are re-derived.
+    if sol.status == QpStatus::PrimalInfeasible {
+        (z_lb, z_ub) = crate::certificate::farkas_bound_multipliers(prob, &sol.y, &z);
+    }
     sol.z = z;
     sol.z_lb = z_lb;
     sol.z_ub = z_ub;
