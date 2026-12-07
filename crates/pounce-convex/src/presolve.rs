@@ -1144,6 +1144,10 @@ impl Track {
         layer.kept_cols = Vec::new();
         layer.kept_eq = Vec::new();
         layer.kept_ineq = Vec::new();
+        // The stack is retained for the life of the chain, and a pass grows it
+        // by doubling: without this a layer can hold up to twice its entries
+        // (gh#1246).
+        layer.stack.shrink_to_fit();
         layer.undo = Some(Box::new(undo));
         layer.red_shape = Some(RedShape {
             n: next.n,
@@ -1255,6 +1259,50 @@ pub(crate) fn group_by_row(triplets: &[Triplet], m: usize) -> Vec<Vec<(usize, f6
     out
 }
 
+/// Nonzero entries grouped by row, stored flat (compressed sparse rows):
+/// `rows[r]` is row `r`'s `(col, val)` list, in triplet order, exactly as
+/// [`group_by_row`] returns it.
+///
+/// One allocation for the entries and one for the offsets, where
+/// [`group_by_row`] makes one `Vec` per row, each with its own header,
+/// allocator overhead and doubling slack. On short rows that overhead is as
+/// large as the entries themselves, and [`presolve_once`] groups both `A` and
+/// `G` every round (gh#1246, presolve memory on the large Mittelmann LPs).
+pub(crate) struct RowLists {
+    start: Vec<usize>,
+    entries: Vec<(usize, f64)>,
+}
+
+impl RowLists {
+    pub(crate) fn of(triplets: &[Triplet], m: usize) -> Self {
+        let mut start = vec![0usize; m + 1];
+        for t in triplets {
+            if t.val != ZERO_TOL {
+                start[t.row + 1] += 1;
+            }
+        }
+        for r in 0..m {
+            start[r + 1] += start[r];
+        }
+        let mut fill = start.clone();
+        let mut entries = vec![(0usize, 0.0f64); start[m]];
+        for t in triplets {
+            if t.val != ZERO_TOL {
+                entries[fill[t.row]] = (t.col, t.val);
+                fill[t.row] += 1;
+            }
+        }
+        RowLists { start, entries }
+    }
+}
+
+impl std::ops::Index<usize> for RowLists {
+    type Output = [(usize, f64)];
+    fn index(&self, r: usize) -> &[(usize, f64)] {
+        &self.entries[self.start[r]..self.start[r + 1]]
+    }
+}
+
 /// Minimum and maximum of `Σ a_j x_j` over the variable box, given each
 /// variable's effective lower/upper bound. An infinite contribution
 /// makes the corresponding extreme `±∞`.
@@ -1328,8 +1376,11 @@ where
 /// A single constraint row in the reduced column space, tagged with its
 /// original row index. Used for duplicate detection and final assembly.
 struct Row {
-    /// `(reduced_col, value)` pairs, sorted by column, duplicates merged.
-    coeffs: Vec<(usize, f64)>,
+    /// Where the row's `(reduced_col, value)` pairs sit in its
+    /// [`RowSet::coeffs`]: `start..start + len`, sorted by column, duplicates
+    /// merged.
+    start: usize,
+    len: usize,
     rhs: f64,
     orig: usize,
     /// Magnitude of the largest term that went into `rhs` — the original
@@ -1338,6 +1389,23 @@ struct Row {
     /// row's residual must be judged against (see [`build_rows`]); a row
     /// that keeps coefficients never consults it.
     scale: f64,
+}
+
+/// The reduced rows of one kind, their coefficients in one flat buffer.
+///
+/// A `Vec` per row cost a header, an allocation and growth slack per row, on
+/// top of the coefficients themselves, and these rows are alive at the round's
+/// memory peak, alongside the problem being reduced and the one being built
+/// (gh#1246).
+struct RowSet {
+    coeffs: Vec<(usize, f64)>,
+    rows: Vec<Row>,
+}
+
+impl RowSet {
+    fn coeffs(&self, row: &Row) -> &[(usize, f64)] {
+        &self.coeffs[row.start..row.start + row.len]
+    }
 }
 
 /// Run presolve on `prob`, iterating the reduction passes to a **fixpoint**
@@ -1583,7 +1651,11 @@ fn presolve_fixpoint_within(
     // real memory cost is not a trade worth making blind.
     const MAX_ROUNDS: usize = 32;
     let mut chain: Vec<Presolve> = Vec::new();
-    let mut current = prob.clone();
+    // Borrowed until the first layer replaces it: a clone here put a third
+    // copy of the input (beside the caller's and the track's base) in memory
+    // through the first round, which on a large model is the round with the
+    // most to reduce (gh#1246).
+    let mut current: std::borrow::Cow<'_, QpProblem> = std::borrow::Cow::Borrowed(prob);
     // What each layer keeps of its input, and what the chain retains, which
     // `budget` bounds (gh#1246).
     let mut track = Track::of(prob);
@@ -1609,12 +1681,12 @@ fn presolve_fixpoint_within(
     let mut substitution_layers = 0usize;
     'stages: loop {
         loop {
-            let mut ps = match presolve_once(&current, &[], catalog, &refinements, structure_stable)
-            {
-                infeasible @ PresolveOutcome::Infeasible(_) => return infeasible,
-                PresolveOutcome::Unbounded => return PresolveOutcome::Unbounded,
-                PresolveOutcome::Reduced(ps) => ps,
-            };
+            let mut ps =
+                match presolve_once(&*current, &[], catalog, &refinements, structure_stable) {
+                    infeasible @ PresolveOutcome::Infeasible(_) => return infeasible,
+                    PresolveOutcome::Unbounded => return PresolveOutcome::Unbounded,
+                    PresolveOutcome::Reduced(ps) => ps,
+                };
             let catalog_changed = ps.changed();
             // A round that only narrowed boxes leaves every row exactly as the
             // previous pass deduped it (gh #527).
@@ -1633,7 +1705,7 @@ fn presolve_fixpoint_within(
                 declared.remap(&ps.kept_cols, None);
                 let next = ps.take_reduced();
                 track.adopt(&mut ps, &current, &next, false);
-                current = next;
+                current = std::borrow::Cow::Owned(next);
                 chain.push(ps);
             } else if passthrough.is_none() {
                 passthrough = Some(ps);
@@ -1642,18 +1714,18 @@ fn presolve_fixpoint_within(
             // catalog each round, so the cheap single-column reductions have
             // already shrunk the rows it plans over, and the round that follows
             // gets a crack at whatever the aggregation exposes.
-            let aggregated = match aggregate_once(&current) {
+            let aggregated = match aggregate_once(&*current) {
                 Some(mut ps) => {
                     refinements.remap(&ps.kept_cols);
                     // An aggregation transfers an eliminated column's box onto the
                     // survivor it is folded into; a side that appears that way is
                     // treated as declared (it is kept in preference to a tightened
                     // one, and still removed if the rows imply it).
-                    declared.remap(&ps.kept_cols, Some((&current, &ps.reduced)));
+                    declared.remap(&ps.kept_cols, Some((&*current, &ps.reduced)));
                     let next = ps.take_reduced();
                     // An aggregation rewrites coefficients: `next` starts a base.
                     track.adopt(&mut ps, &current, &next, true);
-                    current = next;
+                    current = std::borrow::Cow::Owned(next);
                     chain.push(ps);
                     true
                 }
@@ -1668,13 +1740,13 @@ fn presolve_fixpoint_within(
             let mut substituted = false;
             if implied == ImpliedBounds::Drop
                 && substitution_layers < MAX_SUBSTITUTION_LAYERS
-                && let Some(mut ps) = implied_free_once(&current)
+                && let Some(mut ps) = implied_free_once(&*current)
             {
                 refinements.remap(&ps.kept_cols);
                 declared.remap(&ps.kept_cols, None);
                 let next = ps.take_reduced();
                 track.adopt(&mut ps, &current, &next, true);
-                current = next;
+                current = std::borrow::Cow::Owned(next);
                 chain.push(ps);
                 substitution_layers += 1;
                 structure_stable = false;
@@ -1702,11 +1774,11 @@ fn presolve_fixpoint_within(
         let out_of_time = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
         if implied == ImpliedBounds::Drop
             && !out_of_time()
-            && let Some(mut relaxed) = relax_implied_bounds(&current, &declared)
+            && let Some(mut relaxed) = relax_implied_bounds(&*current, &declared)
         {
             let next = relaxed.take_reduced();
             track.adopt(&mut relaxed, &current, &next, false);
-            current = next;
+            current = std::borrow::Cow::Owned(next);
             chain.push(relaxed);
         }
         // Convex dominance (gh#1246) runs on the problem with its implied bounds
@@ -1722,18 +1794,18 @@ fn presolve_fixpoint_within(
         {
             break 'stages;
         }
-        match convex_dominance_once(&current) {
+        match convex_dominance_once(&*current) {
             None => break 'stages,
             Some(mut dominated) => {
                 let next = dominated.take_reduced();
                 track.adopt(&mut dominated, &current, &next, false);
-                current = next;
+                current = std::borrow::Cow::Owned(next);
                 chain.push(dominated);
                 dominance_stages += 1;
                 refinements = BoxRefinements::new(current.n);
                 // The box of the problem the next stage starts from is what the
                 // user's model now is; a side tightened from here on is derived.
-                declared = DeclaredSides::of(&current);
+                declared = DeclaredSides::of(&*current);
                 structure_stable = false;
             }
         }
@@ -1752,7 +1824,7 @@ fn presolve_fixpoint_within(
     // it out of the layer it came from (gh#1243).
     if chain.len() == 1 {
         let mut only = chain.pop().expect("chain has one layer");
-        only.reduced = current;
+        only.reduced = current.into_owned();
         only.red_shape = None;
         // A chain of one is returned as the layer itself, which then needs
         // its input (its `Undo` record still answers `kept`).
@@ -1761,7 +1833,7 @@ fn presolve_fixpoint_within(
         return PresolveOutcome::Reduced(only);
     }
     PresolveOutcome::Reduced(Presolve {
-        reduced: current,
+        reduced: current.into_owned(),
         // The wrapper substitutes nothing itself; each layer in `chain`
         // carries its own offset and `Presolve::obj_offset` sums them.
         layer_obj_offset: 0.0,
@@ -2541,13 +2613,18 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
     let m = m_eq + prob.m_ineq();
     // Rows as `lo ≤ Σ a_j x_j ≤ hi`: equalities `b ≤ · ≤ b`, inequalities
     // `−∞ ≤ · ≤ h`.
-    let a_rows = group_by_row(&prob.a, m_eq);
-    let g_rows = group_by_row(&prob.g, prob.m_ineq());
-    let rows: Vec<&[(usize, f64)]> = a_rows
-        .iter()
-        .chain(g_rows.iter())
-        .map(Vec::as_slice)
-        .collect();
+    // Flat row lists, and a flat column-major copy below, rather than a `Vec`
+    // per row and per column: this pass runs on the whole problem at the end
+    // of the fixpoint, on top of everything the chain retains (gh#1246).
+    let a_rows = RowLists::of(&prob.a, m_eq);
+    let g_rows = RowLists::of(&prob.g, prob.m_ineq());
+    let rows = |r: usize| -> &[(usize, f64)] {
+        if r < m_eq {
+            &a_rows[r]
+        } else {
+            &g_rows[r - m_eq]
+        }
+    };
     let lo = |r: usize| {
         if r < m_eq {
             prob.b[r]
@@ -2575,17 +2652,34 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
     let mut lb: Vec<f64> = (0..n).map(|c| norm(prob.lb_of(c))).collect();
     let mut ub: Vec<f64> = (0..n).map(|c| norm(prob.ub_of(c))).collect();
 
-    // Column → (row, coefficient), and per row its largest |coefficient|.
-    let mut col_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    // Column → (row, coefficient), in row order, and per row its largest
+    // |coefficient|.
+    let mut col_start = vec![0usize; n + 1];
     let mut row_max = vec![0.0_f64; m];
-    for (r, entries) in rows.iter().enumerate() {
-        for &(c, a) in entries.iter() {
+    for r in 0..m {
+        for &(c, a) in rows(r) {
             if a != 0.0 && c < n {
-                col_rows[c].push((r, a));
+                col_start[c + 1] += 1;
                 row_max[r] = row_max[r].max(a.abs());
             }
         }
     }
+    for c in 0..n {
+        col_start[c + 1] += col_start[c];
+    }
+    let mut col_entries = vec![(0usize, 0.0f64); col_start[n]];
+    {
+        let mut fill = col_start.clone();
+        for r in 0..m {
+            for &(c, a) in rows(r) {
+                if a != 0.0 && c < n {
+                    col_entries[fill[c]] = (r, a);
+                    fill[c] += 1;
+                }
+            }
+        }
+    }
+    let col_rows = |c: usize| &col_entries[col_start[c]..col_start[c + 1]];
 
     // Row activity as a finite part plus a count of infinite terms, for the
     // minimum and the maximum, and the magnitude of the finite terms the sums
@@ -2602,8 +2696,8 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
             (a * u, a * l)
         }
     };
-    for (r, entries) in rows.iter().enumerate() {
-        for &(c, a) in entries.iter() {
+    for r in 0..m {
+        for &(c, a) in rows(r) {
             if a == 0.0 || c >= n {
                 continue;
             }
@@ -2635,7 +2729,7 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
      -> bool {
         let bound = if is_upper { ub[k] } else { lb[k] };
         let tol = BOUND_FEAS_TOL * (1.0 + bound.abs());
-        for &(r, a) in &col_rows[k] {
+        for &(r, a) in col_rows(k) {
             if a.abs() < RELAX_MIN_COEF_RATIO * row_max[r] {
                 continue;
             }
@@ -2706,7 +2800,7 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
                 }
                 // Remove the side, and move its term in every row it enters
                 // from the finite part of the activity to the infinite count.
-                for &(r, a) in &col_rows[k] {
+                for &(r, a) in col_rows(k) {
                     let term = a * bound;
                     // The upper side feeds the max activity when `a > 0`, the
                     // min when `a < 0`; the lower side the other way round.
@@ -2730,6 +2824,9 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
     if stack.is_empty() {
         return None;
     }
+    // The working arrays are dead; free them before the copy of the problem.
+    drop((a_rows, g_rows, col_start, col_entries, row_max));
+    drop((min_fin, max_fin, min_inf, max_inf, scale));
     let mut reduced = prob.clone();
     reduced.lb = if lb.iter().all(|v| !v.is_finite()) && ub.iter().all(|v| !v.is_finite()) {
         Vec::new()
@@ -3073,8 +3170,8 @@ fn presolve_once(
     let eff_ub = |c: usize| fixed[c].unwrap_or_else(|| prob.ub_of(c));
 
     // Group nonzeros by row once, reused for inequalities and equalities.
-    let g_by_row = group_by_row(&prob.g, m_ineq);
-    let a_by_row = group_by_row(&prob.a, m_eq);
+    let g_by_row = RowLists::of(&prob.g, m_ineq);
+    let a_by_row = RowLists::of(&prob.a, m_eq);
 
     // Inequality `g·x ≤ h`:
     //   max-activity ≤ h  ⇒ redundant (always satisfied) → drop;
@@ -3664,6 +3761,16 @@ fn presolve_once(
         }
     }
 
+    // Everything below rebuilds the reduced problem, which is where a round's
+    // memory peaks: the row lists and the per-column scratch of the screens
+    // above are dead by now, and holding them to the end of the function kept
+    // them alive through that peak (gh#1246).
+    drop(g_by_row);
+    drop(a_by_row);
+    drop(ub_src);
+    drop(lb_src);
+    drop(col_eq_single);
+
     // --- column map over surviving columns ---
     let mut kept_cols = Vec::new();
     let mut col_new = vec![usize::MAX; n];
@@ -3775,23 +3882,26 @@ fn presolve_once(
     // --- flatten surviving rows to triplets + kept-row maps ---
     // Exact capacity: the reduced problem lives through the whole solve, and
     // a `Vec` grown by doubling can carry up to twice its triplets (gh#1243).
-    let mut kept_eq = Vec::with_capacity(eq_rows.len());
-    let mut new_a = Vec::with_capacity(eq_rows.iter().map(|r| r.coeffs.len()).sum());
-    let mut new_b = vec![0.0; eq_rows.len()];
-    for (newr, row) in eq_rows.iter().enumerate() {
+    let mut kept_eq = Vec::with_capacity(eq_rows.rows.len());
+    let mut new_a = Vec::with_capacity(eq_rows.rows.iter().map(|r| r.len).sum());
+    let mut new_b = vec![0.0; eq_rows.rows.len()];
+    for (newr, row) in eq_rows.rows.iter().enumerate() {
         kept_eq.push(row.orig);
         new_b[newr] = row.rhs;
-        for &(c, v) in &row.coeffs {
+        for &(c, v) in eq_rows.coeffs(row) {
             new_a.push(Triplet::new(newr, c, v));
         }
     }
-    let mut kept_ineq = Vec::with_capacity(ineq_rows.len());
-    let mut new_g = Vec::with_capacity(ineq_rows.iter().map(|r| r.coeffs.len()).sum());
-    let mut new_h = vec![0.0; ineq_rows.len()];
-    for (newr, row) in ineq_rows.iter().enumerate() {
+    // The equality rows are flattened; free them before the inequalities'
+    // triplets are allocated.
+    drop(eq_rows);
+    let mut kept_ineq = Vec::with_capacity(ineq_rows.rows.len());
+    let mut new_g = Vec::with_capacity(ineq_rows.rows.iter().map(|r| r.len).sum());
+    let mut new_h = vec![0.0; ineq_rows.rows.len()];
+    for (newr, row) in ineq_rows.rows.iter().enumerate() {
         kept_ineq.push(row.orig);
         new_h[newr] = row.rhs;
-        for &(c, v) in &row.coeffs {
+        for &(c, v) in ineq_rows.coeffs(row) {
             new_g.push(Triplet::new(newr, c, v));
         }
     }
@@ -3868,47 +3978,68 @@ fn build_rows(
     col_new: &[usize],
     is_equality: bool,
     protected: &[bool],
-) -> Result<Vec<Row>, InfeasibleTrigger> {
+) -> Result<RowSet, InfeasibleTrigger> {
     // A coupled cone row (second-order / exp / power / PSD) is kept verbatim
     // even when substitution empties its coefficients: an empty `G` row with
     // `s = h` is a legal cone slack (e.g. `h<0` is in `K_exp`), so it must
     // neither trip the orthant `0 ≤ rhs` feasibility check nor be dropped —
     // dropping one row of a fixed-layout block desyncs `reduced_cones`.
     let is_protected = |i: usize| protected.get(i).copied().unwrap_or(false);
-    let mut acc: Vec<Option<Row>> = (0..m)
-        .map(|r| {
-            if dropped[r] {
-                None
-            } else {
-                Some(Row {
-                    coeffs: Vec::new(),
-                    rhs: base_rhs[r],
-                    orig: r,
-                    scale: base_rhs[r].abs(),
-                })
-            }
+    // Pass one: count each row's surviving entries and fold the fixed ones
+    // into its right-hand side, in triplet order.
+    let mut acc: Vec<Row> = (0..m)
+        .map(|r| Row {
+            start: 0,
+            len: 0,
+            rhs: base_rhs[r],
+            orig: r,
+            scale: base_rhs[r].abs(),
         })
         .collect();
-
     for t in triplets {
         if dropped[t.row] || t.val == ZERO_TOL {
             continue;
         }
-        let row = acc[t.row].as_mut().expect("non-dropped row");
+        let row = &mut acc[t.row];
         if let Some(v) = fixed[t.col] {
             let term = t.val * v;
             row.rhs -= term;
             row.scale = row.scale.max(term.abs());
         } else {
-            row.coeffs.push((col_new[t.col], t.val));
+            row.len += 1;
         }
     }
+    let mut total = 0;
+    for row in acc.iter_mut() {
+        row.start = total;
+        total += row.len;
+    }
+    // Pass two: place each row's entries, in triplet order, as the per-row
+    // `Vec` this replaced pushed them.
+    let mut coeffs = vec![(0usize, 0.0f64); total];
+    let mut fill: Vec<usize> = acc.iter().map(|r| r.start).collect();
+    for t in triplets {
+        if dropped[t.row] || t.val == ZERO_TOL || fixed[t.col].is_some() {
+            continue;
+        }
+        coeffs[fill[t.row]] = (col_new[t.col], t.val);
+        fill[t.row] += 1;
+    }
+    drop(fill);
 
+    // Sort and merge each row in place, and compact the survivors to the
+    // front of the buffer.
     let mut out = Vec::new();
-    for row in acc.into_iter().flatten() {
-        let mut row = row;
-        merge_sort_coeffs(&mut row.coeffs);
-        if row.coeffs.is_empty() {
+    let mut write = 0;
+    for (r, mut row) in acc.into_iter().enumerate() {
+        if dropped[r] {
+            continue;
+        }
+        let len = merge_sort_slice(&mut coeffs[row.start..row.start + row.len]);
+        coeffs.copy_within(row.start..row.start + len, write);
+        row.start = write;
+        row.len = len;
+        if row.len == 0 {
             // A protected cone row stays verbatim — `0·x ≤ h` is the cone
             // slack `s = h`, not an orthant feasibility check.
             if is_protected(row.orig) {
@@ -3942,9 +4073,37 @@ fn build_rows(
             // Feasible empty row: drop it (no coefficients, no dual).
             continue;
         }
+        write += len;
         out.push(row);
     }
-    Ok(out)
+    coeffs.truncate(write);
+    coeffs.shrink_to_fit();
+    Ok(RowSet { coeffs, rows: out })
+}
+
+/// [`merge_sort_coeffs`] on a slice, in place: the merged entries are moved
+/// to the front and their count returned. The same stable sort and the same
+/// summation order, so the same values to the bit.
+fn merge_sort_slice(coeffs: &mut [(usize, f64)]) -> usize {
+    coeffs.sort_by_key(|&(c, _)| c);
+    let mut w = 0;
+    for i in 0..coeffs.len() {
+        let (c, v) = coeffs[i];
+        if w > 0 && coeffs[w - 1].0 == c {
+            coeffs[w - 1].1 += v;
+        } else {
+            coeffs[w] = (c, v);
+            w += 1;
+        }
+    }
+    let mut k = 0;
+    for i in 0..w {
+        if coeffs[i].1 != 0.0 {
+            coeffs[k] = coeffs[i];
+            k += 1;
+        }
+    }
+    k
 }
 
 /// Sort coefficients by column and merge any duplicate columns (a
@@ -3974,40 +4133,41 @@ const PARALLEL_TOL: f64 = 1e-9;
 /// **magnitude** so only *positive* multiples — same inequality direction
 /// — normalize alike; for equalities we divide by the **signed** pivot so
 /// `±` multiples (the same constraint either way) match.
-fn pivot_divisor(row: &Row, is_equality: bool) -> f64 {
+fn pivot_divisor(coeffs: &[(usize, f64)], is_equality: bool) -> f64 {
     // Empty (coupled cone) rows are never grouped/merged, so any nonzero
     // divisor is fine; guard the index to keep normalization panic-free.
-    let p = row.coeffs.first().map_or(1.0, |&(_, v)| v);
+    let p = coeffs.first().map_or(1.0, |&(_, v)| v);
     if is_equality { p } else { p.abs() }
 }
 
-/// Normalized coefficient values (parallel detection): `coeffs / divisor`.
-fn normalized_coeffs(row: &Row, is_equality: bool) -> Vec<(usize, f64)> {
-    let d = pivot_divisor(row, is_equality);
-    row.coeffs.iter().map(|&(c, v)| (c, v / d)).collect()
-}
-
-/// Hash a normalized coefficient pattern. Values are quantized so exact
-/// scalar multiples hash together; the hash is only a *filter* (a quantize
-/// boundary can split a true pair into different buckets, which merely
-/// misses a reduction — never a wrong merge, since membership is confirmed
-/// by [`approx_parallel`]).
-fn parallel_signature(norm: &[(usize, f64)]) -> u64 {
+/// Hash a row's normalized coefficient pattern, `coeffs / divisor`. Values
+/// are quantized so exact scalar multiples hash together; the hash is only a
+/// *filter* (a quantize boundary can split a true pair into different
+/// buckets, which merely misses a reduction — never a wrong merge, since
+/// membership is confirmed by [`approx_parallel`]).
+///
+/// The normalized values are computed on the fly rather than stored: keeping
+/// them was a second copy of every row's coefficients, alive through the
+/// whole pass (gh#1246).
+fn parallel_signature(coeffs: &[(usize, f64)], is_equality: bool) -> u64 {
+    let d = pivot_divisor(coeffs, is_equality);
     let mut h = DefaultHasher::new();
-    norm.len().hash(&mut h);
-    for &(c, v) in norm {
+    coeffs.len().hash(&mut h);
+    for &(c, v) in coeffs {
         c.hash(&mut h);
-        ((v / PARALLEL_TOL).round() as i64).hash(&mut h);
+        ((v / d / PARALLEL_TOL).round() as i64).hash(&mut h);
     }
     h.finish()
 }
 
-/// Confirm two normalized patterns are equal to `PARALLEL_TOL` (same
+/// Confirm two rows' normalized patterns are equal to `PARALLEL_TOL` (same
 /// columns, matching values). Conservative: only true scalar multiples
 /// pass, so a wrong merge is impossible.
-fn approx_parallel(a: &[(usize, f64)], b: &[(usize, f64)]) -> bool {
+fn approx_parallel(a: &[(usize, f64)], b: &[(usize, f64)], is_equality: bool) -> bool {
+    let (da, db) = (pivot_divisor(a, is_equality), pivot_divisor(b, is_equality));
     a.len() == b.len()
         && a.iter().zip(b).all(|(&(ca, va), &(cb, vb))| {
+            let (va, vb) = (va / da, vb / db);
             ca == cb && (va - vb).abs() <= PARALLEL_TOL * (1.0 + va.abs().max(vb.abs()))
         })
 }
@@ -4027,43 +4187,47 @@ fn approx_parallel(a: &[(usize, f64)], b: &[(usize, f64)]) -> bool {
 ///   restrictive** original row (smallest normalized rhs `h / |pivot|`)
 ///   and drop the looser ones, which it implies.
 fn dedup_rows(
-    rows: Vec<Row>,
+    set: RowSet,
     is_equality: bool,
     protected: &[bool],
-) -> Result<Vec<Row>, InfeasibleTrigger> {
-    if rows.len() < 2 {
-        return Ok(rows);
+) -> Result<RowSet, InfeasibleTrigger> {
+    if set.rows.len() < 2 {
+        return Ok(set);
     }
+    let rows = &set.rows;
+    let co = |i: usize| set.coeffs(&rows[i]);
     // A row is protected (never merged) when its *original* index is marked
     // — used to keep coupled cone rows verbatim.
     let is_protected = |i: usize| protected.get(rows[i].orig).copied().unwrap_or(false);
 
-    // Parallel: normalize + hash each row (PaPILO-style hashing-based
-    // pairing, generalized to scalar multiples).
-    let norms: Vec<Vec<(usize, f64)>> = rows
+    // Parallel: hash each row's normalized pattern (PaPILO-style
+    // hashing-based pairing, generalized to scalar multiples).
+    //
+    // Rows are grouped by sorting `(signature, index)` pairs, so a bucket is a
+    // run of equal signatures with its rows in index order — the order a
+    // `HashMap<u64, Vec<usize>>` built by a forward scan gave them, without
+    // one `Vec` per row (gh#1246). Protected rows are excluded from grouping,
+    // so they are never dropped and never drop others.
+    assert!(u32::try_from(rows.len()).is_ok(), "row index exceeds u32");
+    let mut sigs: Vec<(u64, u32)> = rows
         .par_iter()
-        .map(|r| normalized_coeffs(r, is_equality))
+        .enumerate()
+        .filter(|&(i, _)| !is_protected(i))
+        .map(|(i, r)| (parallel_signature(set.coeffs(r), is_equality), i as u32))
         .collect();
-    let sigs: Vec<u64> = norms.par_iter().map(|n| parallel_signature(n)).collect();
-
-    // Group row indices by signature (serial; small). Protected rows are
-    // excluded from grouping, so they are never dropped and never drop
-    // others.
-    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, &s) in sigs.iter().enumerate() {
-        if !is_protected(i) {
-            buckets.entry(s).or_default().push(i);
-        }
-    }
+    sigs.par_sort_unstable();
 
     // Normalized rhs of a row, for the tightness / consistency decisions.
-    let norm_rhs = |i: usize| rows[i].rhs / pivot_divisor(&rows[i], is_equality);
+    let norm_rhs = |i: usize| rows[i].rhs / pivot_divisor(co(i), is_equality);
 
     let mut keep = vec![true; rows.len()];
-    for idxs in buckets.values() {
-        if idxs.len() < 2 {
+    let mut idxs: Vec<usize> = Vec::new();
+    for bucket in sigs.chunk_by(|p, q| p.0 == q.0) {
+        if bucket.len() < 2 {
             continue;
         }
+        idxs.clear();
+        idxs.extend(bucket.iter().map(|&(_, i)| i as usize));
         // Within a signature bucket, partition into confirmed-parallel
         // groups (guards against quantization collisions).
         let mut handled = vec![false; idxs.len()];
@@ -4074,7 +4238,7 @@ fn dedup_rows(
             let mut group = vec![idxs[a]];
             handled[a] = true;
             for b in (a + 1)..idxs.len() {
-                if !handled[b] && approx_parallel(&norms[idxs[a]], &norms[idxs[b]]) {
+                if !handled[b] && approx_parallel(co(idxs[a]), co(idxs[b]), is_equality) {
                     handled[b] = true;
                     group.push(idxs[b]);
                 }
@@ -4119,11 +4283,13 @@ fn dedup_rows(
         }
     }
 
-    Ok(rows
+    let RowSet { coeffs, rows } = set;
+    let rows = rows
         .into_iter()
         .zip(keep)
         .filter_map(|(r, k)| if k { Some(r) } else { None })
-        .collect())
+        .collect();
+    Ok(RowSet { coeffs, rows })
 }
 
 /// Summary of what presolve removed, for logging and tests.
@@ -5648,5 +5814,159 @@ mod chain_memory_tests {
         let sol = capped.postsolve(&crate::solve_qp_ipm(&capped.reduced, &o, backend));
         assert_eq!(sol.status, QpStatus::Optimal);
         assert!((plain.obj - sol.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));
+    }
+}
+
+#[cfg(test)]
+mod flat_rows_tests {
+    //! gh#1246: the flat row storage that replaced a `Vec` per row must hand
+    //! every pass exactly what the per-row form did, to the bit — the
+    //! reduction, and so the solver's trajectory, is not meant to move.
+    use super::*;
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    /// Triplets in a scrambled order, with duplicate entries, exact zeros
+    /// and pairs that cancel to zero, over rows of varying length (some
+    /// empty).
+    fn triplets(seed: u64, m: usize, n: usize) -> Vec<Triplet> {
+        let mut s = seed;
+        let mut out = Vec::new();
+        for _ in 0..m * 4 {
+            let r = (lcg(&mut s) % m as u64) as usize;
+            let c = (lcg(&mut s) % n as u64) as usize;
+            let v = match lcg(&mut s) % 6 {
+                0 => 0.0,
+                1 => 0.1,
+                2 => -0.1,
+                _ => (lcg(&mut s) % 1000) as f64 / 7.0 - 70.0,
+            };
+            out.push(Triplet::new(r, c, v));
+        }
+        out
+    }
+
+    #[test]
+    fn row_lists_match_group_by_row() {
+        for seed in 0..20 {
+            let (m, n) = (1 + seed as usize % 13, 9);
+            let t = triplets(seed, m, n);
+            let flat = RowLists::of(&t, m);
+            let nested = group_by_row(&t, m);
+            for r in 0..m {
+                assert_eq!(&flat[r], nested[r].as_slice(), "seed {seed} row {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_sort_slice_matches_merge_sort_coeffs() {
+        for seed in 0..200 {
+            let mut s = seed;
+            let len = (lcg(&mut s) % 12) as usize;
+            let row: Vec<(usize, f64)> = (0..len)
+                .map(|_| {
+                    let c = (lcg(&mut s) % 5) as usize;
+                    let v = match lcg(&mut s) % 4 {
+                        0 => 0.1,
+                        1 => -0.1,
+                        _ => (lcg(&mut s) % 100) as f64 / 3.0 - 16.0,
+                    };
+                    (c, v)
+                })
+                .collect();
+            let mut want = row.clone();
+            merge_sort_coeffs(&mut want);
+            let mut got = row.clone();
+            let k = merge_sort_slice(&mut got);
+            assert_eq!(k, want.len(), "seed {seed}");
+            for (g, w) in got[..k].iter().zip(&want) {
+                assert_eq!(g.0, w.0, "seed {seed}");
+                assert_eq!(g.1.to_bits(), w.1.to_bits(), "seed {seed}");
+            }
+        }
+    }
+
+    /// `build_rows` against the per-row construction it replaced: each row's
+    /// entries pushed in triplet order, fixed columns folded into the
+    /// right-hand side, then sorted and merged.
+    #[test]
+    fn build_rows_matches_per_row_construction() {
+        for seed in 0..40 {
+            let (m, n) = (2 + seed as usize % 9, 8);
+            let t = triplets(seed, m, n);
+            let mut s = seed + 1000;
+            let dropped: Vec<bool> = (0..m).map(|_| lcg(&mut s) % 5 == 0).collect();
+            let rhs: Vec<f64> = (0..m).map(|_| (lcg(&mut s) % 50) as f64).collect();
+            let fixed: Vec<Option<f64>> = (0..n)
+                .map(|_| (lcg(&mut s) % 4 == 0).then(|| (lcg(&mut s) % 7) as f64 - 3.0))
+                .collect();
+            let mut col_new = vec![usize::MAX; n];
+            let mut k = 0;
+            for c in 0..n {
+                if fixed[c].is_none() {
+                    col_new[c] = k;
+                    k += 1;
+                }
+            }
+            for is_eq in [false, true] {
+                let mut want: Vec<(usize, f64, f64, Vec<(usize, f64)>)> = Vec::new();
+                let mut acc: Vec<(f64, f64, Vec<(usize, f64)>)> =
+                    (0..m).map(|r| (rhs[r], rhs[r].abs(), Vec::new())).collect();
+                for tr in &t {
+                    if dropped[tr.row] || tr.val == ZERO_TOL {
+                        continue;
+                    }
+                    let a = &mut acc[tr.row];
+                    if let Some(v) = fixed[tr.col] {
+                        let term = tr.val * v;
+                        a.0 -= term;
+                        a.1 = a.1.max(term.abs());
+                    } else {
+                        a.2.push((col_new[tr.col], tr.val));
+                    }
+                }
+                let mut infeasible = false;
+                for (r, (rh, sc, mut co)) in acc.into_iter().enumerate() {
+                    if dropped[r] {
+                        continue;
+                    }
+                    merge_sort_coeffs(&mut co);
+                    if co.is_empty() {
+                        let tol = EMPTY_ROW_TOL * (1.0 + sc);
+                        if (is_eq && rh.abs() > tol) || (!is_eq && rh < -tol) {
+                            infeasible = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    want.push((r, rh, sc, co));
+                }
+                let got = build_rows(&t, m, &dropped, &rhs, &fixed, &col_new, is_eq, &[]);
+                match got {
+                    Err(_) => assert!(infeasible, "seed {seed}: spurious infeasibility"),
+                    Ok(set) => {
+                        assert!(!infeasible, "seed {seed}: missed infeasibility");
+                        assert_eq!(set.rows.len(), want.len(), "seed {seed}");
+                        for (row, (r, rh, sc, co)) in set.rows.iter().zip(&want) {
+                            assert_eq!(row.orig, *r);
+                            assert_eq!(row.rhs.to_bits(), rh.to_bits());
+                            assert_eq!(row.scale.to_bits(), sc.to_bits());
+                            let g = set.coeffs(row);
+                            assert_eq!(g.len(), co.len());
+                            for (x, y) in g.iter().zip(co) {
+                                assert_eq!(x.0, y.0);
+                                assert_eq!(x.1.to_bits(), y.1.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
