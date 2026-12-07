@@ -14,6 +14,7 @@
 #   make book             # build the mdbook documentation (docs/)
 #   make book-site        # build the full multi-version site + docs assistant
 #   make ask-check        # test the docs assistant's retrieval (needs node)
+#   make flowsheet-check  # check the solve flowsheet's anchors against the code
 #   make wasm             # build the browser (WebAssembly) solver + demo page
 #   make wasm-serve       # ...and serve it on http://localhost:8000
 #   make install          # install pounce CLI + cinterface cdylib under $(PREFIX)
@@ -83,7 +84,7 @@ endif
         test-ma57 python-wheel-ma57 \
         dev python-ext python-cli-bin python-test coverage coverage-quick \
         benchmark benchmark-rerun benchmark-report benchmark-gams wasm wasm-serve \
-        docker docker-release book-site ask-check c-api-examples
+        docker docker-release book-site ask-check flowsheet-check c-api-examples
 
 all: build
 
@@ -141,6 +142,7 @@ wasm-serve:
 	crates/pounce-wasm/build.sh --serve
 
 book:
+	python3 scripts/build-flowsheet.py
 	mdbook build docs
 
 # The full deployed site: stable at the root, dev/ and every archived v* tag,
@@ -157,6 +159,12 @@ book-site:
 	@echo "paths, and a bad one only shows up below the top level):"
 	@echo "  mkdir -p _serve/pounce && cp -a site/. _serve/pounce/"
 	@echo "  python3 -m http.server -d _serve 8000   # http://localhost:8000/pounce/"
+
+# The solve flowsheet (docs/src/flowsheet.md): every source anchor, option,
+# docs link and status in docs/flowsheet/sheets/*.toml must still resolve.
+# Same line CI runs. `make book` builds its data; this only checks it.
+flowsheet-check:
+	python3 scripts/build-flowsheet.py --check
 
 # Retrieval guard for the docs assistant: builds the index from docs/src and
 # runs the shipped ask.js against a labelled query set. Same two lines CI runs.

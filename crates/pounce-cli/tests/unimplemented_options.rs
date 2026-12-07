@@ -64,14 +64,12 @@ fn requesting_an_unimplemented_feature_fails_with_an_explanation() {
         ),
         ("check_derivatives_for_naninf=yes", "NaN/Inf", "483"),
         ("magic_steps=yes", "magic steps", "483"),
-        // #551: the two line-search knobs whose *feature* is missing.
+        // #551: the line-search knob whose *feature* is missing.
         // `theta_min` is the CG-penalty acceptor's threshold, not the
-        // filter's (the filter derives its own from `theta_min_fact`);
-        // `alpha_for_y_tol` only configures the `primal-and-full` /
-        // `dual-and-full` multiplier-step rules, which pounce does not
-        // have.
+        // filter's (the filter derives its own from `theta_min_fact`).
+        // `alpha_for_y_tol` was refused beside it until gh#1291 gave it
+        // the `primal-and-full` / `dual-and-full` rules it configures.
         ("theta_min=1e-5", "CG-penalty acceptor", "551"),
-        ("alpha_for_y_tol=1e-3", "primal-and-full", "551"),
         ("suppress_all_output=yes", "output controls", "483"),
         ("hsllib=libcoinhsl.so", "HSL loader", "483"),
         // #551/#677: pounce computes the single `sens_state_1`
@@ -540,4 +538,31 @@ fn line_search_method_cg_penalty_is_refused_and_penalty_is_not() {
         &["line_search_method=penalty"],
     );
     assert_eq!(code, Some(0), "`penalty` is implemented; stderr:\n{err}");
+}
+
+/// gh#1291: `alpha_for_y=acceptor` used to run as `primal`, bit for bit.
+/// Upstream rejects it (`OPTION_INVALID`) under every acceptor it ships, so
+/// it is refused; `alpha_for_y_tol`, refused until its rules existed, now
+/// solves.
+#[test]
+fn alpha_for_y_acceptor_is_refused_and_alpha_for_y_tol_is_not() {
+    let (code, err) = run(
+        "issue981_cstr_dup_row.nl",
+        "afy_acceptor",
+        &["alpha_for_y=acceptor"],
+    );
+    assert_eq!(code, Some(2), "stderr:\n{err}");
+    assert!(err.contains("alpha_for_y=acceptor"), "stderr:\n{err}");
+    assert!(err.contains("issues/1291"), "stderr:\n{err}");
+
+    let (code, err) = run(
+        "issue981_cstr_dup_row.nl",
+        "afy_tol",
+        &["alpha_for_y=primal-and-full", "alpha_for_y_tol=1e-3"],
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "`alpha_for_y_tol` is implemented; stderr:\n{err}"
+    );
 }

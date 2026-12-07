@@ -59,14 +59,9 @@ function _apply_bound_updates!(model::Optimizer)
     return true
 end
 
-function _setup_inner(model::Optimizer)::Pounce.IpoptProblem
-    if model.native.problem !== nothing &&
-       model.native.revision == model.data.revision &&
-       model.native.options_revision == model.options_revision
-        if _apply_bound_updates!(model)
-            return model.native.problem
-        end
-    end
+# Row bounds in native row order: QP block, oracles, NLP block, complementarity.
+# Sensitivity mode's parameter pin rows, which come last, are not included.
+function _native_row_bounds(model::Optimizer)
     g_L, g_U = copy(model.data.qp_data.g_L), copy(model.data.qp_data.g_U)
     for (_, s) in model.data.vector_nonlinear_oracle_constraints
         append!(g_L, s.set.l)
@@ -78,15 +73,34 @@ function _setup_inner(model::Optimizer)::Pounce.IpoptProblem
     end
     append!(g_L, fill(-Inf, _num_complementarity_rows(model)))
     append!(g_U, fill(Inf, _num_complementarity_rows(model)))
+    return g_L, g_U
+end
+
+function _setup_inner(model::Optimizer)::Pounce.IpoptProblem
+    if model.native.problem !== nothing &&
+       model.native.revision == model.data.revision &&
+       model.native.options_revision == model.options_revision
+        if _apply_bound_updates!(model)
+            return model.native.problem
+        end
+    end
+    g_L, g_U = _native_row_bounds(model)
+    # Sensitivity mode: parameter columns are free, and pinned by these rows.
+    k = model.evaluator.num_pins
+    p = _parameter_values(model, k)
+    append!(g_L, p)
+    append!(g_U, p)
+    x_L = vcat(model.data.variables.lower, fill(-Inf, k))
+    x_U = vcat(model.data.variables.upper, fill(Inf, k))
     function eval_h_cb(x, rows, cols, obj_factor, lambda, values)
         return _eval_h_cb(model, x, rows, cols, obj_factor, lambda, values)
     end
     has_hessian = model.evaluator.hessian_sparsity !== nothing
     _release_native!(model)
     model.native.problem = Pounce.CreateIpoptProblem(
-        length(model.data.variables.lower),
-        model.data.variables.lower,
-        model.data.variables.upper,
+        length(x_L),
+        x_L,
+        x_U,
         length(g_L),
         g_L,
         g_U,
@@ -151,8 +165,18 @@ function _set_nonlinear_variable_hints(model::Optimizer, inner::Pounce.IpoptProb
     return
 end
 
+# Parameter values in parameter order; empty unless parameters are lifted.
+function _parameter_values(model::Optimizer, k::Int)
+    values = zeros(k)
+    k == 0 && return values
+    for (p, index) in model.data.parameters
+        values[_parameter_number(p)] = model.data.nlp_model[index]
+    end
+    return values
+end
+
 function MOI.optimize!(model::Optimizer)
-    if model.native.problem !== nothing && model.native.problem.solving
+    if _is_solving(model)
         error("A POUNCE optimizer cannot be solved recursively")
     end
     start_time = time_ns()
@@ -165,6 +189,7 @@ function MOI.optimize!(model::Optimizer)
     try
         _optimize!(model)
     catch
+        _free_session!(model.result)
         model.result.problem = nothing
         model.result.invalid_model_reason = nothing
         model.result.barrier_iterations = 0
@@ -191,14 +216,25 @@ function _optimize!(model::Optimizer)
     elseif model.evaluator.bounds_revision != model.data.bounds_revision
         if model.data.nlp_model !== nothing
             # Reuse the initialized evaluator; only its bound snapshot changes.
-            model.evaluator.nlp_data = MOI.NLPBlockData(model.evaluator.nlp_data.evaluator)
+            evaluator = model.evaluator.nlp_data.evaluator
+            if model.evaluator.num_pins > 0
+                _sync_lifted_nlp_sets!(model, evaluator.model)
+            end
+            model.evaluator.nlp_data = MOI.NLPBlockData(evaluator)
         end
         model.evaluator.bounds_revision = model.data.bounds_revision
     end
     if model.result.invalid_model_reason !== nothing
         return
     end
+    if model.sensitivity
+        # Refuse before anything is created: the session consumes the problem.
+        _check_sensitivity_supported(model)
+        # A session takes no updates, so every sensitivity solve starts fresh.
+        _release_native!(model)
+    end
     inner = _setup_inner(model)
+    _forward_metadata!(model, inner)
     _setup_callback!(model, inner)
     if model.record_iteration_history
         Pounce.IpoptEnableIterHistory(inner)
@@ -230,12 +266,15 @@ function _optimize!(model::Optimizer)
     end
     # Initialize the starting point, projecting variables from 0 onto their
     # bounds if VariablePrimalStart is not provided.
-    for i = 1:length(model.data.variable_primal_start)
+    n = _num_columns(model)
+    for i = 1:n
         inner.x[i] = something(
             model.data.variable_primal_start[i],
             clamp(0.0, model.data.variables.lower[i], model.data.variables.upper[i]),
         )
     end
+    # Parameter columns start at their values, so the pin rows start feasible.
+    inner.x[(n+1):end] .= _parameter_values(model, model.evaluator.num_pins)
     for (i, start) in enumerate(model.data.qp_data.mult_g)
         inner.mult_g[i] = _dual_start(model, start, -1)
     end
@@ -260,15 +299,102 @@ function _optimize!(model::Optimizer)
             inner.mult_g[offset+i] = _dual_start(model, start, -1)
         end
     end
-    for i = 1:inner.n
+    for i = 1:n
         inner.mult_x_L[i] = _dual_start(model, model.data.mult_x_L[i])
         inner.mult_x_U[i] = _dual_start(model, model.data.mult_x_U[i], -1)
     end
+    inner.mult_x_L[(n+1):end] .= 0.0
+    inner.mult_x_U[(n+1):end] .= 0.0
     model.result.tol = get(model.options, "tol", 1e-8)
     model.result.acceptable_tol = get(model.options, "acceptable_tol", 1e-6)
+    if model.sensitivity
+        _solve_with_session!(model, inner)
+        return
+    end
+    _stage_working_set!(model, inner)
     Pounce.IpoptSolve(inner)
     model.result.problem = inner
     model.result.barrier_iterations = Pounce.GetIpoptIterCount(inner)
     model.result.native_solve_time = Pounce.GetIpoptSolveTime(inner)
+    _capture_working_set!(model, inner)
+    return
+end
+
+function _solve_with_session!(model::Optimizer, inner::Pounce.IpoptProblem)
+    session = Pounce.IpoptCreateSolver(inner)
+    # The session owns the handle now. `model.native` must not free or reuse it.
+    model.native = _NativeCache()
+    # Stored before the solve, so `_is_solving` sees it from callbacks.
+    model.result.session = session
+    Pounce.IpoptSolverSolve(session)
+    model.result.problem = inner
+    if Pounce.supports_session_statistics()
+        model.result.barrier_iterations = Pounce.IpoptSolverGetIterCount(session)
+        model.result.native_solve_time = Pounce.IpoptSolverGetSolveTime(session)
+    else
+        model.result.statistics_available = false
+    end
+    return
+end
+
+function _sensitivity_option(model::Optimizer, name::String)
+    for (key, value) in model.options
+        lowercase(key) == name && return value
+    end
+    return nothing
+end
+
+_option_is(value, expected) = value isa AbstractString && lowercase(value) == expected
+
+function _refuse_sensitivity(reason)
+    return error("Pounce.EnableSensitivity() cannot be used with $reason.")
+end
+
+function _check_sensitivity_supported(model::Optimizer)
+    isempty(model.data.complementarity_constraints) || _refuse_sensitivity(
+        "complementarity constraints: the session would hold the factor of the " *
+        "lowered model, not of your rows",
+    )
+    for (f, _) in model.data.vector_nonlinear_oracle_constraints
+        any(_is_parameter, f.variables) && _refuse_sensitivity(
+            "a parameter among the inputs of a VectorNonlinearOracle constraint",
+        )
+    end
+    hessian = _sensitivity_option(model, "hessian_approximation")
+    if hessian !== nothing && !_option_is(hessian, "exact")
+        _refuse_sensitivity(
+            "hessian_approximation=$hessian: the factor would hold an " *
+            "approximation, so every result would be silently approximate",
+        )
+    end
+    model.evaluator.hessian_sparsity === nothing && _refuse_sensitivity(
+        "a model without an exact Hessian (a VectorNonlinearOracle or NLPBlock " *
+        "evaluator that provides none)",
+    )
+    for (name, value, why) in (
+        ("algorithm", "active-set-sqp", "the active-set SQP arm keeps no KKT factor"),
+        ("solver_selection", "qp-active-set", "the active-set QP arm keeps no KKT factor"),
+        (
+            "l1_exact_penalty_barrier",
+            "yes",
+            "its elastic slacks change the meaning of the factor",
+        ),
+        (
+            "l1_fallback_on_restoration_failure",
+            "yes",
+            "its elastic slacks change the meaning of the factor",
+        ),
+    )
+        _option_is(_sensitivity_option(model, name), value) &&
+            _refuse_sensitivity("$name=$value: $why")
+    end
+    _sensitivity_option(model, "obj_scaling_factor") === nothing || _refuse_sensitivity(
+        "a user-set obj_scaling_factor: it would override the sign that a " *
+        "MAX_SENSE objective sets, and the results' signs with it",
+    )
+    model.record_iteration_history && _refuse_sensitivity(
+        "Pounce.RecordIterationHistory(): the history is read through the " *
+        "problem handle, which the session consumes",
+    )
     return
 end

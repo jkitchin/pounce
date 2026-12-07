@@ -41,6 +41,13 @@ struct _ComplementarityConstraint
     first_row::Int
 end
 
+# One metadata key: integer or string values (the native key spaces), unset
+# entries read -1 or "".
+struct _MetadataValues{K}
+    type::DataType
+    values::Dict{K,Any}
+end
+
 Base.@kwdef mutable struct _ModelData
     revision::UInt = 1
     structure_revision::UInt = 1
@@ -62,11 +69,33 @@ Base.@kwdef mutable struct _ModelData
     complementarity_variables::BitSet = BitSet()
     qp_data::QPBlockData{Float64} = QPBlockData{Float64}()
     nlp_model::Union{Nothing,MOI.Nonlinear.Model} = nothing
+    # The nonlinear functions as declared, before `_replace_parameters` turned
+    # parameters into AD constants. Sensitivity mode rebuilds the nonlinear
+    # model from them with each parameter as a column.
+    nlp_functions::Dict{MOI.Nonlinear.ConstraintIndex,MOI.ScalarNonlinearFunction} =
+        Dict{MOI.Nonlinear.ConstraintIndex,MOI.ScalarNonlinearFunction}()
+    nlp_objective::Union{Nothing,MOI.ScalarNonlinearFunction} = nothing
+    operators::Vector{Tuple{Symbol,Int,Tuple}} = Tuple{Symbol,Int,Tuple}[]
+    # Forward-mode direction (ForwardConstraintSet), a query input: kept across
+    # solves and replayed by a CachingOptimizer through copy_to.
+    forward_parameters::Dict{MOI.VariableIndex,Float64} = Dict{MOI.VariableIndex,Float64}()
     ad_backend::MOI.Nonlinear.AbstractAutomaticDifferentiation =
         MOI.Nonlinear.SparseReverseMode()
     vector_nonlinear_oracle_constraints::Vector{
         Tuple{MOI.VectorOfVariables,_VectorNonlinearOracleCache},
     } = Tuple{MOI.VectorOfVariables,_VectorNonlinearOracleCache}[]
+    # Names and metadata do not change the solution, so they bump only this
+    # revision: the cached native handle is kept and the keys are re-sent.
+    metadata_revision::UInt = 1
+    variable_names::Dict{MOI.VariableIndex,String} = Dict{MOI.VariableIndex,String}()
+    constraint_names::Dict{MOI.ConstraintIndex,String} = Dict{MOI.ConstraintIndex,String}()
+    # Reverse maps for lookup by name, built lazily and dropped on any rename.
+    variable_name_lookup::Union{Nothing,Dict{String,Any}} = nothing
+    constraint_name_lookup::Union{Nothing,Dict{String,Any}} = nothing
+    variable_metadata::Dict{String,_MetadataValues{MOI.VariableIndex}} =
+        Dict{String,_MetadataValues{MOI.VariableIndex}}()
+    constraint_metadata::Dict{String,_MetadataValues{MOI.ConstraintIndex}} =
+        Dict{String,_MetadataValues{MOI.ConstraintIndex}}()
 end
 
 Base.@kwdef mutable struct _EvaluatorCache
@@ -81,6 +110,11 @@ Base.@kwdef mutable struct _EvaluatorCache
     complementarity_hessian_nnz::Int = 0
     nlp_rows::Dict{MOI.Nonlinear.ConstraintIndex,Int} =
         Dict{MOI.Nonlinear.ConstraintIndex,Int}()
+    # Sensitivity mode lifts each parameter j to column n + j, pinned by an
+    # equality row after every other row. `qp_data` is then the QP block with
+    # parameters mapped to those columns; `nothing` means `model.data.qp_data`.
+    num_pins::Int = 0
+    qp_data::Union{Nothing,QPBlockData{Float64}} = nothing
 end
 
 Base.@kwdef mutable struct _NativeCache
@@ -89,6 +123,7 @@ Base.@kwdef mutable struct _NativeCache
     options_revision::UInt = 0
     pending_x_bounds::Set{Int} = Set{Int}()
     pending_g_bounds::Set{Int} = Set{Int}()
+    metadata_revision::UInt = 0
 end
 
 Base.@kwdef mutable struct _SolveResult
@@ -102,6 +137,22 @@ Base.@kwdef mutable struct _SolveResult
     barrier_iterations::Int = 0
     tol::Float64 = 1e-8
     acceptable_tol::Float64 = 1e-6
+    # Sensitivity mode: the session that consumed `problem`, and caches of the
+    # queries answered from its factor.
+    session::Union{Nothing,Pounce.IpoptSolver} = nothing
+    statistics_available::Bool = true
+    forward_step::Union{Nothing,Vector{Float64}} = nothing
+    reduced_hessian::Union{Nothing,Matrix{Float64}} = nothing
+    # Whether this solve was seeded with the previous SQP working set.
+    working_set_warm_started::Bool = false
+end
+
+# What an active-set SQP solve leaves for the next one: its working set, in the
+# native problem's variable and row order, and its primal solution.
+struct _WorkingSetCache
+    bounds::Vector{Cint}
+    constraints::Vector{Cint}
+    x::Vector{Float64}
 end
 
 """
@@ -121,16 +172,39 @@ Base.@kwdef mutable struct Optimizer <: MOI.AbstractOptimizer
     options_revision::UInt = 1
     callback::Union{Nothing,Function} = nothing
     callback_state::_CallbackState = _CallbackState()
+    sensitivity::Bool = false
+    # SQP working-set warm start (WarmStartWorkingSet). The cache outlives
+    # results, bound, right-hand-side and parameter changes; a structural
+    # change and MOI.empty! drop it.
+    warm_start_working_set::Bool = true
+    working_set::Union{Nothing,_WorkingSetCache} = nothing
+end
+
+# A sensitivity solve runs on a session, not on `model.native.problem`.
+function _is_solving(model::Optimizer)
+    native = model.native.problem
+    native !== nothing && native.solving && return true
+    session = model.result.session
+    return session !== nothing && session.problem.solving
 end
 
 function _assert_not_solving(model::Optimizer)
-    if model.native.problem !== nothing && model.native.problem.solving
+    if _is_solving(model)
         error("Cannot modify or recursively solve a POUNCE optimizer during a solve")
     end
     return
 end
 
+function _free_session!(result::_SolveResult)
+    if result.session !== nothing
+        Pounce.IpoptFreeSolver(result.session)
+        result.session = nothing
+    end
+    return
+end
+
 function _reset_result!(model::Optimizer)
+    _free_session!(model.result)
     model.result = _SolveResult(revision = model.data.revision)
     return
 end
@@ -153,6 +227,8 @@ function _model_changed!(
     model.data.revision += 1
     if structure
         model.data.structure_revision += 1
+        # A working set is over the old variables and rows.
+        model.working_set = nothing
     end
     if structure || bounds
         model.data.bounds_revision += 1

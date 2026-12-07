@@ -273,6 +273,12 @@ impl PySolver {
     /// First-order parametric step `Δx ≈ ∂x*/∂p · Δp` against the held
     /// factor. `pin_constraint_indices` are 0-based indices into
     /// `g(x)` (must equal the parameter-pin equality constraints).
+    ///
+    /// Returns the length-`n` step in the problem's variable order. A
+    /// variable fixed by equal bounds reads exactly 0, whichever
+    /// `fixed_variable_treatment` ran. (It used to return the solver's
+    /// kept variables only, so with a fixed variable present `dx[i]`
+    /// held the next variable's step.)
     fn parametric_step<'py>(
         &self,
         py: Python<'py>,
@@ -292,7 +298,7 @@ impl PySolver {
         }
         let dx = s
             .inner
-            .parametric_step(&pins, &deltas)
+            .parametric_step_full_x(&pins, &deltas)
             .map_err(solver_error_to_py)?;
         Ok(dx.into_pyarray_bound(py))
     }

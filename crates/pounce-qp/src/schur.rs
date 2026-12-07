@@ -534,6 +534,11 @@ impl SchurState {
         let mut last_err: Option<QpError>;
         match linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg)) {
             Ok(()) => {
+                crate::deadline::record_inertia_rung(
+                    None,
+                    opts.inertia_shift_initial,
+                    opts.inertia_shift_factor,
+                );
                 self.clear_updates();
                 self.base_kkt = Some(kkt.clone());
                 self.shift = 0.0;
@@ -547,6 +552,21 @@ impl SchurState {
         }
 
         let singular_unshifted = linsol.last_factor_singular();
+        // The warm start of `factorize_with_inertia_control`, for the same
+        // reason and with the same guarantees: begin one rung below the rung
+        // that last succeeded in this top-level solve, replaying the skipped
+        // rungs' shifts without factoring them, so any rung factors the
+        // matrix the cold ladder would; never after a singular unshifted
+        // factor (the B6 probe below needs rung 1).
+        let start_rung = if singular_unshifted || !opts.inertia_warm_start {
+            0
+        } else {
+            crate::deadline::last_inertia_rung(
+                opts.inertia_shift_initial,
+                opts.inertia_shift_factor,
+            )
+            .map_or(0, |k| k.saturating_sub(1))
+        };
         let mut next = opts.inertia_shift_initial;
         for rung in 0..opts.inertia_max_shifts {
             // gh#1206 B6, as in `factorize_with_inertia_control`: singular
@@ -564,9 +584,18 @@ impl SchurState {
             }
             kkt.add_h_diagonal_shift(self.n, next - current);
             current = next;
+            if rung < start_rung {
+                next *= opts.inertia_shift_factor;
+                continue;
+            }
             let mut rhs_local = vec![0.0; self.dim];
             match linsol.factorize_and_solve(&kkt, &mut rhs_local, Some(expected_neg)) {
                 Ok(()) => {
+                    crate::deadline::record_inertia_rung(
+                        Some(rung),
+                        opts.inertia_shift_initial,
+                        opts.inertia_shift_factor,
+                    );
                     self.clear_updates();
                     self.base_kkt = Some(kkt.clone());
                     self.shift = current;

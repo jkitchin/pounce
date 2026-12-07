@@ -3958,3 +3958,335 @@ fn issue_1173_palmer5e_convexifies_an_uphill_step_at_a_feasible_point() {
         res.n_iter
     );
 }
+
+/// gh#1295 review: a trust-region step's box bound is not the NLP's. Bounds
+/// the box alone made active leave the working set with a zero multiplier;
+/// an NLP bound inside the box keeps both.
+#[test]
+fn issue_1295_trust_region_box_bounds_are_released() {
+    use crate::sqp::sqp_alg::release_box_bounds;
+    use pounce_qp::{BoundStatus, ConsStatus, WorkingSet};
+    let x = [0.0, 0.0, 0.0, 0.0, 0.0];
+    let delta = 1.0;
+    // 0: free, box lower active. 1: NLP lower bound inside the box, active.
+    // 2: free, box upper active. 3: NLP upper inside the box, active.
+    // 4: free, inactive.
+    let xl = [-10.0, -0.5, -10.0, -10.0, -10.0];
+    let xu = [10.0, 10.0, 10.0, 0.5, 10.0];
+    let mut lambda_x = vec![3.0, 4.0, -5.0, -6.0, 0.0];
+    let mut w = WorkingSet {
+        bounds: vec![
+            BoundStatus::AtLower,
+            BoundStatus::AtLower,
+            BoundStatus::AtUpper,
+            BoundStatus::AtUpper,
+            BoundStatus::Inactive,
+        ],
+        constraints: vec![ConsStatus::Inactive],
+    };
+    release_box_bounds(&x, delta, &xl, &xu, &mut lambda_x, &mut w);
+    assert_eq!(
+        w.bounds,
+        vec![
+            BoundStatus::Inactive,
+            BoundStatus::AtLower,
+            BoundStatus::Inactive,
+            BoundStatus::AtUpper,
+            BoundStatus::Inactive,
+        ]
+    );
+    assert_eq!(lambda_x, vec![0.0, 4.0, 0.0, -6.0, 0.0]);
+}
+
+/// gh#1295 review: the convexifying shift has a floor. A positive
+/// semidefinite `H` and a round-off-negative one both get the Gershgorin
+/// shift (gh#1173's rule on `main`); real negative curvature gets the
+/// reflected one.
+#[test]
+fn issue_1295_convexifying_shift_is_floored() {
+    use crate::sqp::sqp_alg::convexifying_shift;
+    // diag(a, b) with a coupling c on (2,1); Gershgorin = max(|a|+|c|, |b|+|c|).
+    let h = |a: Number, b: Number, c: Number| Triplet {
+        n_rows: 2,
+        n_cols: 2,
+        irow: vec![1, 2, 2],
+        jcol: vec![1, 1, 2],
+        vals: vec![a, c, b],
+    };
+    // Positive definite: reflected shift 0, so Gershgorin (3), not 0.
+    assert_eq!(convexifying_shift(&h(2.0, 1.0, 1.0), 2), 3.0);
+    // Positive semidefinite (eigenvalues 0 and 2): Gershgorin, not 0.
+    assert_eq!(convexifying_shift(&h(1.0, 1.0, 1.0), 2), 2.0);
+    // λ_min = −1e-14 from round-off: Gershgorin, not 2e-14.
+    let d = convexifying_shift(&h(1.0, -1e-14, 0.0), 2);
+    assert_eq!(d, 1.0, "δ = {d:e}");
+    // Real negative curvature (λ_min = −0.5): the reflected 2·0.5 = 1, under
+    // Gershgorin (2).
+    let d = convexifying_shift(&h(2.0, -0.5, 0.0), 2);
+    assert!((d - 1.0).abs() < 1e-12, "δ = {d}");
+}
+
+// ─────────────────────────────────────────────────────────────────
+// gh#1309: a seeded multiplier must be complementary before the
+// convergence test certifies.
+//
+//     min (x₁−2)² + (x₂−2)²   s.t.  bl ≤ x₁ + x₂ ≤ bu,  xl ≤ x ≤ xu
+//
+// `check_kkt` measured stationarity and feasibility only, so a feasible
+// point plus multipliers that cancel `∇f` passed at iteration 0 whatever
+// the slack and whatever the sign. One test per branch of the
+// complementarity term: a positive row multiplier against a finite upper
+// bound with slack, a row multiplier on an infinite side, a bound
+// multiplier against a finite bound with slack — and the genuine KKT point,
+// which must still certify at iteration 0.
+// ─────────────────────────────────────────────────────────────────
+
+struct Issue1309Nlp {
+    row: Option<(Number, Number)>,
+    xl: Vec<Number>,
+    xu: Vec<Number>,
+}
+
+impl SqpProblemSpec for Issue1309Nlp {
+    fn n(&self) -> usize {
+        2
+    }
+    fn m(&self) -> usize {
+        usize::from(self.row.is_some())
+    }
+    fn x_init(&self) -> Vec<f64> {
+        vec![0.0, 0.0]
+    }
+    fn variable_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+        (self.xl.clone(), self.xu.clone())
+    }
+    fn constraint_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+        match self.row {
+            Some((l, u)) => (vec![l], vec![u]),
+            None => (vec![], vec![]),
+        }
+    }
+    fn eval_f(&mut self, x: &[f64]) -> f64 {
+        (x[0] - 2.0).powi(2) + (x[1] - 2.0).powi(2)
+    }
+    fn eval_grad_f(&mut self, x: &[f64]) -> Vec<f64> {
+        vec![2.0 * (x[0] - 2.0), 2.0 * (x[1] - 2.0)]
+    }
+    fn eval_c(&mut self, x: &[f64]) -> Vec<f64> {
+        match self.row {
+            Some(_) => vec![x[0] + x[1]],
+            None => vec![],
+        }
+    }
+    fn eval_jac_c(&mut self, _x: &[f64]) -> Triplet {
+        match self.row {
+            Some(_) => Triplet {
+                n_rows: 1,
+                n_cols: 2,
+                irow: vec![1, 1],
+                jcol: vec![1, 2],
+                vals: vec![1.0, 1.0],
+            },
+            None => Triplet {
+                n_rows: 0,
+                n_cols: 2,
+                irow: vec![],
+                jcol: vec![],
+                vals: vec![],
+            },
+        }
+    }
+    fn eval_hess_lag(&mut self, _x: &[f64], _lambda_g: &[f64]) -> Triplet {
+        Triplet {
+            n_rows: 2,
+            n_cols: 2,
+            irow: vec![1, 2],
+            jcol: vec![1, 2],
+            vals: vec![2.0, 2.0],
+        }
+    }
+}
+
+fn issue1309_solve(nlp: &mut Issue1309Nlp, warm: SqpIterates) -> crate::sqp::result::SqpResult {
+    let qp_solver =
+        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+    let mut alg = SqpAlgorithm::new(qp_solver, SqpOptions::default());
+    alg.optimize_with_warm_start(nlp, Some(warm)).unwrap()
+}
+
+const ISSUE1309_FREE: (Number, Number) = (NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF);
+
+/// The repro from the issue: the u = 1 primal-dual solution, re-solved with
+/// the row relaxed to u = 1.5. λ_g = 3 cancels ∇f at (0.5, 0.5), the point
+/// is feasible, and the row has slack 0.5.
+#[test]
+fn issue1309_seeded_row_multiplier_with_slack_does_not_certify() {
+    let mut nlp = Issue1309Nlp {
+        row: Some((NLP_LOWER_BOUND_INF, 1.5)),
+        xl: vec![-10.0; 2],
+        xu: vec![10.0; 2],
+    };
+    let warm = SqpIterates {
+        x: vec![0.5, 0.5],
+        lambda_g: vec![3.0],
+        lambda_x: vec![0.0; 2],
+        working: None,
+    };
+    let res = issue1309_solve(&mut nlp, warm);
+    assert_eq!(res.status, SqpStatus::Optimal);
+    assert!(res.n_iter >= 1, "certified the stale point at iteration 0");
+    for &xi in &res.x {
+        assert!(
+            (xi - 0.75).abs() < 1e-8,
+            "x = {:?}, expected (0.75, 0.75)",
+            res.x
+        );
+    }
+    assert!(
+        (res.lambda_g[0] - 2.5).abs() < 1e-8,
+        "λ_g = {:?}",
+        res.lambda_g
+    );
+}
+
+/// A positive row multiplier selects the upper side, which is infinite here
+/// (`x₁ + x₂ ≥ 0`): there is no slack for it to be complementary to. At
+/// (0.5, 0.5) it cancels ∇f exactly and the point is feasible.
+#[test]
+fn issue1309_row_multiplier_on_an_infinite_side_does_not_certify() {
+    let mut nlp = Issue1309Nlp {
+        row: Some((0.0, NLP_UPPER_BOUND_INF)),
+        xl: vec![ISSUE1309_FREE.0; 2],
+        xu: vec![ISSUE1309_FREE.1; 2],
+    };
+    let warm = SqpIterates {
+        x: vec![0.5, 0.5],
+        lambda_g: vec![3.0],
+        lambda_x: vec![0.0; 2],
+        working: None,
+    };
+    let res = issue1309_solve(&mut nlp, warm);
+    assert_eq!(res.status, SqpStatus::Optimal);
+    assert!(
+        res.n_iter >= 1,
+        "certified a wrong-signed multiplier at iteration 0"
+    );
+    for &xi in &res.x {
+        assert!((xi - 2.0).abs() < 1e-8, "x = {:?}, expected (2, 2)", res.x);
+    }
+    assert!(res.lambda_g[0].abs() < 1e-8, "λ_g = {:?}", res.lambda_g);
+}
+
+/// The bound side: x₁ ≤ 1 solved gives x₁ = 1 with λ_x = −2 (upper side);
+/// relax the bound to 1.5 and seed that solution.
+#[test]
+fn issue1309_seeded_bound_multiplier_with_slack_does_not_certify() {
+    let mut nlp = Issue1309Nlp {
+        row: None,
+        xl: vec![NLP_LOWER_BOUND_INF; 2],
+        xu: vec![1.5, NLP_UPPER_BOUND_INF],
+    };
+    let warm = SqpIterates {
+        x: vec![1.0, 2.0],
+        lambda_g: vec![],
+        lambda_x: vec![-2.0, 0.0],
+        working: None,
+    };
+    let res = issue1309_solve(&mut nlp, warm);
+    assert_eq!(res.status, SqpStatus::Optimal);
+    assert!(res.n_iter >= 1, "certified the stale point at iteration 0");
+    assert!(
+        (res.x[0] - 1.5).abs() < 1e-8,
+        "x = {:?}, expected (1.5, 2)",
+        res.x
+    );
+    assert!(
+        (res.x[1] - 2.0).abs() < 1e-8,
+        "x = {:?}, expected (1.5, 2)",
+        res.x
+    );
+    assert!(
+        (res.lambda_x[0] + 1.0).abs() < 1e-8,
+        "λ_x = {:?}",
+        res.lambda_x
+    );
+}
+
+/// The other branch of the gate: seeded with the genuine u = 1.5 solution,
+/// complementarity is zero and the warm start still certifies at once.
+#[test]
+fn issue1309_genuine_kkt_point_still_certifies_at_iteration_zero() {
+    let mut nlp = Issue1309Nlp {
+        row: Some((NLP_LOWER_BOUND_INF, 1.5)),
+        xl: vec![-10.0; 2],
+        xu: vec![10.0; 2],
+    };
+    let warm = SqpIterates {
+        x: vec![0.75, 0.75],
+        lambda_g: vec![2.5],
+        lambda_x: vec![0.0; 2],
+        working: None,
+    };
+    let res = issue1309_solve(&mut nlp, warm);
+    assert_eq!(res.status, SqpStatus::Optimal);
+    assert_eq!(res.n_iter, 0);
+    assert_eq!(res.n_qp_solves, 0);
+}
+
+/// From the #1310 review: a stale seed whose point is still the optimum. With
+/// `x ≤ (0.5, 0.5)` and the row relaxed to `≤ 1.5`, `(0.5, 0.5)` is held by
+/// the bounds, but the seeded `λ_g = 3` sits on a row with slack. The step QP
+/// returns a zero step, so only the multipliers move: off the row and onto the
+/// bounds. Distinct from the tests above, where the point itself is stale.
+#[test]
+fn issue1309_stale_multipliers_at_a_still_optimal_point_move_to_the_bounds() {
+    let mut nlp = Issue1309Nlp {
+        row: Some((NLP_LOWER_BOUND_INF, 1.5)),
+        xl: vec![-10.0; 2],
+        xu: vec![0.5, 0.5],
+    };
+    let warm = SqpIterates {
+        x: vec![0.5, 0.5],
+        lambda_g: vec![3.0],
+        lambda_x: vec![0.0; 2],
+        working: None,
+    };
+    let res = issue1309_solve(&mut nlp, warm);
+    assert_eq!(res.status, SqpStatus::Optimal);
+    assert!(
+        res.n_iter >= 1,
+        "certified the stale multipliers at iteration 0"
+    );
+    for &xi in &res.x {
+        assert!(
+            (xi - 0.5).abs() < 1e-10,
+            "x = {:?}, expected (0.5, 0.5)",
+            res.x
+        );
+    }
+    assert!(res.lambda_g[0].abs() < 1e-10, "λ_g = {:?}", res.lambda_g);
+    for &lx in &res.lambda_x {
+        assert!(
+            (lx + 3.0).abs() < 1e-10,
+            "λ_x = {:?}, expected (−3, −3)",
+            res.lambda_x
+        );
+    }
+
+    // Control: the genuine KKT point of `xu = (0.5, 10)`, where the row is
+    // active (x = (0.5, 1), λ_g = 2, λ_x = (−1, 0)), certifies at once.
+    let mut nlp = Issue1309Nlp {
+        row: Some((NLP_LOWER_BOUND_INF, 1.5)),
+        xl: vec![-10.0; 2],
+        xu: vec![0.5, 10.0],
+    };
+    let warm = SqpIterates {
+        x: vec![0.5, 1.0],
+        lambda_g: vec![2.0],
+        lambda_x: vec![-1.0, 0.0],
+        working: None,
+    };
+    let res = issue1309_solve(&mut nlp, warm);
+    assert_eq!(res.status, SqpStatus::Optimal);
+    assert_eq!(res.n_iter, 0);
+}

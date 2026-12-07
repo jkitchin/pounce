@@ -2181,3 +2181,65 @@ a B-check in progress within one branch LP. The tests to extend are
 B-check today, so a fixture that does (feasible, not certified S, with a
 biactive pair) is the first step. For the cost, time one branch LP at
 `n = 54 728` on a planar model and compare with 105 s.
+
+## Active-set SQP (exact Hessian): refuted negative-curvature steps cost iterations (gh#1295)
+
+*Recorded 2026-12-05 with the gh#1295 fix. Measured with
+`scripts/sweep-fixtures.sh <bin> <out> algorithm=active-set-sqp` against
+`742c7af`.*
+
+**What is wrong.** When an exact-Hessian step has negative curvature
+(`pᵀHp < 0`) and the ℓ1 merit at `x + p` falls short of 10% of the model's
+predicted decrease (`model_predicts_step`), gh#1295 does not take the step.
+With rows, it re-solves the step QP on the unmodified `H` inside a box
+`‖p‖∞ ≤ Δ` (`trust_region_step_qp`: `Δ = ‖p‖∞/2`, shrinking by 4× until the
+merit ratio reaches 10%, at most six QPs). If no radius works, it falls back
+to the step on `H + δI` (δ = `2·max(0, −λ_min)`, capped by Gershgorin). The
+convexified QP also stands in for an uncertified-unbounded step QP and for
+one that spins to its budget without a working-set change. Where `main`'s
+long refuted step happened to lead somewhere good, both replacements are
+slower: the box loses a radius per refusal, and a convexified step is about
+`‖g‖/δ` long.
+
+**How big.** `issue981_cstr_dup_row` under `algorithm=active-set-sqp`:
+14 → 22 iterations, same `SolveSucceeded` and objective. Its step QPs
+propose `‖p‖∞ ≈ 60` with merit ratio ≈ −18 (θ 0.1 → 22 at the full step),
+every bit as refuted as the issue's model (ratio −87, θ 0.53 → 68). On
+`main` the filter backtracked along those steps (`α = 0.5, 0.125, 0.25`)
+and they happened to lead to the solution. On the issue's model the same
+behaviour walked off the circle for good. Smaller costs on the same sweep:
+`cute_gilbert_n400` 25 → 28; `cc:design_cent_3` keeps its verdict and
+status, but its lowered solves total 219 iterations against 8. Gains:
+`csfi2` 14 → 13; `mpcc_worse_local_solution`
+`Search_Direction_Becomes_Too_Small` after 2 iterations at −10.249 →
+`Solve_Succeeded` after 6 at −84.326, the L-BFGS leg's answer. `eigena2` and
+`eigenb2` still end uncertified, but now at their optima (82.49999985
+against 82.5096; 1.6 after 121 iterations against 1.60130 after 200).
+The default `solver_selection=auto` sweep does not move. Neither does the
+L-BFGS leg: the change is exact-Hessian only.
+
+Releasing the bounds the trust-region box made active (gh#1297 review: the
+NLP has no such bounds, so their multipliers and working-set entries were
+wrong) costs 2 of those 8 iterations: 20 without the release, 22 with it.
+
+**What was tried.** Convexifying every `pᵀHp < 0` step: `manyineq_concave_qp`
+1 → 40 and `mu_fallback_point_floor` 1 → 7. The merit-ratio gate fixed both:
+there the model is exact and the ratio is 1. Convexifying every *refuted*
+step, with no trust region: `issue981_cstr_dup_row` 14 → 92. The
+reflected-eigenvalue shift in place of Gershgorin made no difference there,
+because that Hessian's Gershgorin bound and `2|λ_min|` nearly coincide. The
+trust region on bound-only models (`m = 0`): gh#1173's `palmer5e` unit test
+stopped at another stationary point (`f = 2.13`), and gh#416's indefinite
+Rosenbrock under `l1-elastic` ended `MaxIter`. So it applies only with
+rows. The same box in place of the convexified step for an
+uncertified-unbounded step QP (`Δ = max(1, ‖x‖∞)`) was tried only alongside
+the `m = 0` trust region, so its own effect is unmeasured. It took one family
+instance under `l1-elastic` (f26) from `MaxIter` to 17 iterations.
+
+**How to tell whether a fix works.** `issue981_cstr_dup_row` back near 14
+iterations under `algorithm=active-set-sqp` (pinned at ≤ 30 in
+`crates/pounce-cli/tests/issue1295_sqp_negative_curvature_step.rs`), with
+that file still green and the issue's 60-instance family (random
+`n = 2..4`, the circle and `x₀x₁ ≥ −1`, feasible start) still solved by the
+default SQP. A radius carried between iterations, rather than restarted
+from the refuted step each time, is the next thing to try.

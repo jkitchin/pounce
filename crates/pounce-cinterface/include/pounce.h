@@ -396,6 +396,19 @@ bool GetIpoptCurrentViolations(
     ipnumber*    nlp_constraint_violation,
     ipnumber*    compl_g);
 
+/** Pounce extension (gh#1291). Which trajectory of the running solve this
+ *  is: 0 during the first, one more for each re-solve POUNCE starts after it
+ *  inside the same IpoptSolve (second-opinion ladder, mu_strategy_fallback,
+ *  dual_divergence_retry, the scale audit's re-solve). Each re-solve restarts
+ *  the algorithm through your callbacks, so state kept across eval_* calls
+ *  on the assumption "one IpoptSolve is one trajectory" can test this for a
+ *  change. Valid inside any callback; 0 outside a solve. A solve started
+ *  from inside another solve's callback counts from 0 and leaves the outer
+ *  solve's index as it was. The option
+ *  second_opinion=single-trajectory turns every such re-solve off, which
+ *  keeps it at 0, as upstream Ipopt behaves. */
+ipindex GetPounceTrajectory(void);
+
 /* -----------------------------------------------------------------
  * Library info
  * ----------------------------------------------------------------- */
@@ -1421,6 +1434,49 @@ enum ApplicationReturnStatus IpoptSolverSolve(
  */
 Index IpoptSolverGetKktDim(IpoptSolver solver);
 
+/* Post-solve statistics for a session.
+ *
+ * GetIpoptIterCount and the other post-solve accessors take an
+ * IpoptProblem, which IpoptCreateSolver consumed. These are the same
+ * accessors for the session's most recent IpoptSolverSolve, and report
+ * exactly what the plain ones would for that solve. They do not need a
+ * converged factor: a solve that stopped at max_iter still has its
+ * statistics. They read as never solved (zeros; FALSE from
+ * IpoptSolverGetLinearSolverStats) before any solve, on a NULL handle,
+ * and after a solve that never ran: refused up front (a NULL `x`, say,
+ * returning Invalid_Problem_Definition) or aborted by an internal panic
+ * (Internal_Error). A refused solve does not leave the previous solve's
+ * numbers behind. Available from POUNCE 0.21. */
+
+/** Iterations of the most recent solve. */
+Index  IpoptSolverGetIterCount(IpoptSolver solver);
+
+/** Wall-clock seconds of the most recent solve. */
+Number IpoptSolverGetSolveTime(IpoptSolver solver);
+
+/** Final primal infeasibility of the most recent solve. */
+Number IpoptSolverGetPrimalInf(IpoptSolver solver);
+
+/** Final dual infeasibility of the most recent solve. */
+Number IpoptSolverGetDualInf(IpoptSolver solver);
+
+/** Final complementarity error of the most recent solve. */
+Number IpoptSolverGetComplInf(IpoptSolver solver);
+
+/** As GetPounceRestorationStats; any pointer may be NULL. */
+void IpoptSolverGetRestorationStats(
+    IpoptSolver solver,
+    Index*      calls,
+    Index*      inner_iters,
+    Index*      outer_iters,
+    Number*     wall_secs);
+
+/** As GetPounceLinearSolverStats: FALSE, leaving `stats` untouched,
+ *  before any solve or when the backend reported no summary. */
+Bool IpoptSolverGetLinearSolverStats(
+    IpoptSolver              solver,
+    PounceLinearSolverStats* stats);
+
 /**
  * Apply the converged KKT factor to `rhs` (length = KKT dim).
  * Writes the result into `lhs`. Returns 1 (TRUE) on success,
@@ -1453,7 +1509,12 @@ Bool IpoptSolverKktSolveScaled(
 /**
  * Parametric step: given perturbations `deltas` on the constraints
  * named by `pin_indices` (length `n_pins`), write the predicted
- * primal step `dx` into `dx_out` (length n).
+ * primal step `dx` into `dx_out` (length n), in the problem's variable
+ * order. A variable fixed by equal bounds (x_L == x_U) reads 0,
+ * whichever fixed_variable_treatment ran. Before pounce 0.21 the output
+ * skipped variables the solve removed (fixed ones, under the default
+ * make_parameter), so with one present every later entry was shifted
+ * onto its neighbour's slot.
  */
 Bool IpoptSolverParametricStep(
     IpoptSolver    solver,

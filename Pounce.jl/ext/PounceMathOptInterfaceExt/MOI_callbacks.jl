@@ -42,7 +42,7 @@ struct CallbackFunction <: MOI.AbstractCallback end
 MOI.supports(::Optimizer, ::CallbackFunction) = true
 
 function MOI.set(model::Optimizer, ::CallbackFunction, f::Union{Function,Nothing})
-    if model.native.problem !== nothing && model.native.problem.solving
+    if _is_solving(model)
         error("Cannot change the intermediate callback during a solve")
     end
     model.callback = f
@@ -100,6 +100,15 @@ function MOI.get(model::Optimizer, attr::MOI.CallbackVariablePrimal, x::MOI.Vari
     MOI.throw_if_not_valid(model, x)
     if _is_parameter(x)
         return model.data.nlp_model[model.data.parameters[x]]
+    end
+    if model.result.session !== nothing
+        throw(
+            MOI.GetAttributeNotAllowed(
+                attr,
+                "Primal inspection needs the problem handle, which a sensitivity " *
+                "solve's session has consumed",
+            ),
+        )
     end
     if !state.has_primal
         inner = model.native.problem::Pounce.IpoptProblem

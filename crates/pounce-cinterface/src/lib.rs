@@ -1424,6 +1424,24 @@ fn parse_pkg_version(v: &str) -> (c_int, c_int, c_int) {
 // [`IpoptApplication::statistics`].
 // ----------------------------------------------------------------------
 
+/// Which trajectory of the running solve this is (gh#1291): `0` during the
+/// first, one more for each re-solve POUNCE starts after it within the same
+/// `IpoptSolve` (the second-opinion ladder, the `mu_strategy_fallback` and
+/// `dual_divergence_retry` re-solves, the scale audit's re-solve). Callable
+/// from any callback; a change between two calls is a new trajectory. `0`
+/// outside a solve. A solve started from inside another solve's callback
+/// counts its own trajectories from `0` and leaves the outer one's index as it
+/// was. `second_opinion=single-trajectory` keeps it at `0` on the plain NLP
+/// path.
+///
+/// # Safety
+///
+/// Takes no arguments and reads only thread-local state; safe from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn GetPounceTrajectory() -> Index {
+    pounce_nlp::trajectory::current() as Index
+}
+
 /// Number of IPM iterations in the most recent solve, or `0` if the
 /// problem has not been solved yet.
 ///

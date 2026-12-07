@@ -538,6 +538,39 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         Ok(dx_full)
     }
 
+    /// [`Self::parametric_step`] in the model's own variable order: the
+    /// `n_full_x`-long step, with every variable the engine removed
+    /// because its bounds coincide reading 0, since it cannot move.
+    ///
+    /// Only a *removed* variable is guaranteed 0. Under
+    /// `fixed_variable_treatment=relax_bounds`, chosen or reached by the
+    /// adapter's automatic fallback when removal would leave fewer
+    /// variables than equality rows, a fixed variable stays in var-x and
+    /// its slot is the linear solve's value: near 0, not exactly.
+    /// `pounce_sensitivity::Solver::parametric_step_full_x`, which the C
+    /// and Python session calls return, zeroes `x_L == x_U` slots from
+    /// the TNLP's own bounds.
+    ///
+    /// [`Self::parametric_step`] is indexed over the engine's kept
+    /// variables (var-x). The two agree only when nothing is removed;
+    /// with a removed variable, reading the var-x step in model order
+    /// shifts every later entry onto its neighbour's answer (gh#450's
+    /// class), which is what the C session API did.
+    pub fn parametric_step_full_x(
+        &self,
+        pin_constraint_indices: &[Index],
+        deltas: &[Number],
+    ) -> Result<Vec<Number>, SolverError> {
+        let dx_var = self.parametric_step(pin_constraint_indices, deltas)?;
+        let maps = self.maps()?;
+        let mut full = vec![0.0; maps.n_full_x];
+        // a scatter through the removed-variable map, never `i` itself
+        for (i, dx) in dx_var.iter().enumerate() {
+            full[maps.var_x_to_full_x[i]] = *dx;
+        }
+        Ok(full)
+    }
+
     /// Full KKT-space parametric step for a set of pinned equality
     /// constraints: the same computation as [`Self::parametric_step`],
     /// returned WITHOUT truncating to the primal block. The layout is

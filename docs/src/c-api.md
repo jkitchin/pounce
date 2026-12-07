@@ -88,6 +88,14 @@ All of these read the most recent solve on the handle and answer "nothing"
 - `GetIpoptIterCount`, `GetIpoptSolveTime`, `GetIpoptPrimalInf`,
   `GetIpoptDualInf`, `GetIpoptComplInf`: iteration count, wall time, and the
   final primal infeasibility, dual infeasibility and complementarity error.
+- `GetPounceTrajectory`: which trajectory of the running solve a callback is
+  called from: `0` during the first, one more for each re-solve POUNCE starts
+  inside the same `IpoptSolve` (second-opinion ladder, `mu_strategy_fallback`,
+  `dual_divergence_retry`, the scale audit's re-solve). `0` outside a solve;
+  a solve started from inside another solve's callback counts from `0` and
+  leaves the outer solve's index as it was. `second_opinion=single-trajectory`
+  keeps it at `0`, except with declared complementarity pairs, whose driver
+  is a sequence of solves by design.
 - `GetPounceRestorationStats`: restoration calls, inner and outer
   iterations, and wall time.
 - `GetPounceFdHessianStats`: the finite-difference Hessian census (pattern
@@ -374,7 +382,14 @@ between operations. `IpoptSolverSolve` solves; `IpoptSolverGetKktDim`,
 `IpoptSolverKktSolve` (natural units) and `IpoptSolverKktSolveScaled` (the
 solver's internal scaling) back-solve against the factor;
 `IpoptSolverParametricStep` and `IpoptSolverReducedHessian` answer
-first-order sensitivity questions; `IpoptFreeSolver` releases it. A session
+first-order sensitivity questions; `IpoptFreeSolver` releases it. Because the
+problem handle is gone, the post-solve statistics have session versions:
+`IpoptSolverGetIterCount`, `IpoptSolverGetSolveTime`,
+`IpoptSolverGetPrimalInf`, `IpoptSolverGetDualInf`, `IpoptSolverGetComplInf`,
+`IpoptSolverGetRestorationStats` and `IpoptSolverGetLinearSolverStats` report
+exactly what their `GetIpopt*` / `GetPounce*` counterparts would for the
+session's most recent solve (from 0.21). They need no converged factor, so a
+solve stopped at `max_iter` still reports how far it got. A session
 solve does not run the second-opinion ladder that `IpoptSolve` does. The
 walkthrough is [Sessions](sessions.md). A problem with complementarity pairs
 is refused: `IpoptCreateSolver` returns `NULL` and leaves the handle with

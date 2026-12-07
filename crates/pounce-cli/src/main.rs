@@ -3385,9 +3385,9 @@ fn build_debugger(
 ///   a solve (pounce#186), not launch a second one. An explicitly tightened
 ///   `tol` is deliberately *not* a suppressor — that is an accuracy request,
 ///   and trying the engine that can meet it is exactly the right response.
-/// * **`ProblemClass::Lp`** — `P = 0`, per the issue. A convex QP that stalls
-///   is a different (and unmeasured) population; leave it to the engine that
-///   was chosen for it.
+/// * **`ProblemClass::Lp` or `ProblemClass::ConvexQp`** — gh #535 gated this
+///   on `Lp`; a convex QP that fails to certify is the same situation (see
+///   the comment in the body: `scaled_feasible_a`).
 /// * **the status** — the three that mean "no certificate": a reduced-accuracy
 ///   exit, an exhausted budget, and a numerical failure. `Optimal` needs no
 ///   help, and `PrimalInfeasible` / `DualInfeasible` are verdicts the convex
@@ -3405,15 +3405,14 @@ fn build_debugger(
 ///   stall, and rerouting it would answer "stop after `max_wall_time`" with a
 ///   second solve.
 ///
-/// Note what this deliberately is **not**: the issue's "never-regress" variant,
-/// which would keep whichever of the two results certifies at the lower KKT
-/// error. That needs both verdicts in hand at reporting time, and the CLI's
-/// standing rule — the one `run_convex_socp` follows and gh #508 re-litigated
-/// for the NLP retry ladder — is that one solve prints one verdict. So the
-/// decision is taken *before* any status line, `.sol` or JSON report is
-/// emitted, and the NLP solve owns the whole report. The gates above are what
-/// bound the downside: this only ever runs on an LP that already failed to
-/// certify under a default budget.
+/// The decision is taken *before* any status line, `.sol` or JSON report is
+/// emitted, so the run still prints one verdict. Which answer that verdict
+/// carries is decided afterwards by [`convex_candidate_wins`] (gh #1183): both
+/// answers are measured on one relative-KKT ruler and the more accurate one is
+/// reported, with the loser recorded in the report's `convex_fallback` block.
+/// `run_convex_socp` reroutes on `NumericalFailure` alone and does no such
+/// arbitration. The gates above are what bound the downside: this only ever
+/// runs on a model that already failed to certify under a default budget.
 fn lp_declines_to_nlp(
     class: pounce_cli::dispatch::ProblemClass,
     status: pounce_convex::QpStatus,

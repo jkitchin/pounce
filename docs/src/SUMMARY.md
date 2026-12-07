@@ -8,6 +8,7 @@
 - [Docker & Containers](docker.md)
 - [Quick Start](quick-start.md)
 - [Choosing a Solver](choosing-a-solver.md)
+- [How POUNCE Solves a Model](flowsheet.md)
 
 # Command-Line Interface
 

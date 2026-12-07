@@ -109,14 +109,18 @@ pub struct SensResult {
     /// type-level note: this is the only signal that separates a
     /// sensitivity failure from a not-requested computation.
     pub error: Option<String>,
-    /// Final primal iterate `x*`. Length `n_x`. None when the solve
+    /// Final primal iterate `x*`. Length `n`, in the model's variable
+    /// order (a variable fixed by equal bounds at its fixed value). None when the solve
     /// failed before convergence. In the user's own units: a
     /// `user-scaling` change of variables is undone here, so this is
     /// `x`, never the algorithm's `x̃ = d ⊙ x` (gh#486).
     pub x: Option<Vec<Number>>,
     /// Final objective `f(x*)`. None when the solve failed.
     pub obj_val: Option<Number>,
-    /// Δx for the requested perturbation. Length `n_x`. Only present
+    /// Δx for the requested perturbation. Length `n`, in the model's
+    /// variable order; a variable fixed by equal bounds reads 0. (It was
+    /// the solver's kept variables only, so with a fixed variable present
+    /// every later entry sat on its neighbour's slot.) Only present
     /// when [`SensSolve::with_deltas`] was called and the solve
     /// converged.
     pub dx: Option<Vec<Number>>,
@@ -380,8 +384,13 @@ impl SensSolve {
             // Always capture x and obj_val so the caller gets them
             // even when only the reduced Hessian was requested. `x` is
             // unscaled below, once the backsolver has read the change
-            // of variables off the NLP (gh#486).
-            outbox_cb.borrow_mut().x = Some(dense_to_vec(&*curr.x));
+            // of variables off the NLP (gh#486). Lifted to the model's
+            // own order, so a variable the solve removed as fixed is
+            // present at its fixed value: the iterate is var-x, and
+            // reported as is it would be shorter than `n` with every
+            // entry after a fixed variable on its neighbour's slot.
+            let x_full = nlp.borrow().finalize_solution_x(&*curr.x);
+            outbox_cb.borrow_mut().x = Some(x_full);
             outbox_cb.borrow_mut().obj_val = Some(cq.borrow_mut().curr_f());
 
             // Phase 5c §6 — also capture user-space multipliers +
@@ -452,7 +461,7 @@ impl SensSolve {
             // multipliers are untouched by a change of variables.
             let d_var = backsolver.variable_scaling().map(|d| d.to_vec());
             let d_full = backsolver.variable_scaling_full().map(|d| d.to_vec());
-            if let Some(d) = &d_var {
+            if let Some(d) = &d_full {
                 if let Some(x) = outbox_cb.borrow_mut().x.as_mut() {
                     for (xi, &di) in x.iter_mut().zip(d.iter()) {
                         *xi /= di;
@@ -634,7 +643,19 @@ impl SensSolve {
                         }
                     }
                 }
-                let dx_primal = dx_full[..n_x].to_vec();
+                // `dx_full[..n_x]` is var-x: scatter it into the model's
+                // order, a removed fixed variable reading 0. Read as is
+                // it was shorter than `n`, every entry after a fixed
+                // variable on its neighbour's slot (the defect the C and
+                // Python session steps had).
+                let dx_primal = {
+                    let nl = nlp.borrow();
+                    let mut out = vec![0.0; nl.n_full_x() as usize];
+                    for (i, &v) in dx_full[..n_x].iter().enumerate() {
+                        out[nl.var_x_to_full_x(i as Index) as usize] = v;
+                    }
+                    out
+                };
                 outbox_cb.borrow_mut().dx = Some(dx_primal);
                 outbox_cb.borrow_mut().dx_full = Some(dx_full);
             }
@@ -665,6 +686,7 @@ impl SensSolve {
             }
         }));
 
+        let tnlp_bounds = Rc::clone(&tnlp);
         let status = crate::optimize_tnlp_for_sensitivity(app, tnlp);
         if let Some(last) = current.take() {
             let done = std::mem::take(&mut *outbox.borrow_mut());
@@ -677,12 +699,18 @@ impl SensSolve {
             .find(|(id, _)| Some(*id) == reported)
             .map(|(_, o)| o)
             .unwrap_or_default();
+        // A fixed variable `relax_bounds` kept in the solve carries the
+        // linear solve's near-zero value; the model says it cannot move.
+        let dx = out.dx.clone().map(|mut dx| {
+            crate::solver::zero_fixed_columns(&mut dx, &tnlp_bounds);
+            dx
+        });
         SensResult {
             status,
             error: out.error.clone(),
             x: out.x.clone(),
             obj_val: out.obj_val,
-            dx: out.dx.clone(),
+            dx,
             dx_full: out.dx_full.clone(),
             reduced_hessian: out.reduced_hessian.clone(),
             reduced_hessian_scaled: out.reduced_hessian_scaled.clone(),

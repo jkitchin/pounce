@@ -47,6 +47,14 @@
 #   diff /tmp/base.txt /tmp/new.txt
 set -uo pipefail
 
+# `timeout` bounds each fixture's solve. Without it every solve fails to start,
+# every line reads NO_JSON, and a diff of two such runs is empty without having
+# tested anything (macOS ships no `timeout`; coreutils provides one).
+command -v timeout >/dev/null || {
+  echo "sweep-minima.sh: needs timeout(1) (macOS: brew install coreutils)" >&2
+  exit 2
+}
+
 BIN="${1:?usage: sweep-minima.sh <pounce-binary> <outfile> [opts...]}"
 OUT="${2:?usage: sweep-minima.sh <pounce-binary> <outfile> [opts...]}"
 shift 2

@@ -321,6 +321,15 @@ pub struct SolveStatistics {
     pub obj_scale_acceptable_refused: bool,
     pub final_unscaled_constr_viol: Number,
     pub final_unscaled_compl: Number,
+    /// `max_i |s_i z_i − mu_target|`, unscaled: the complementarity residual
+    /// of the barrier problem the termination test was defined against
+    /// (gh#1291, upstream `unscaled_curr_complementarity(mu_target_, NORM_MAX)`).
+    /// Equal to [`Self::final_unscaled_compl`] at the default `mu_target = 0`.
+    /// The POUNCE audits that read complementarity as a *residual* (the
+    /// gh#983 scale audit, the gh#884 runaway test) read this, so a
+    /// positive `mu_target` — complementarity held at `mu_target` on
+    /// purpose — is not mistaken for an inaccurate answer.
+    pub final_unscaled_compl_to_target: Number,
     pub final_unscaled_kkt_error: Number,
     /// `final_kkt_error` with each constraint row's residual counted only
     /// where it rises above what that row can represent in floating point —
@@ -601,6 +610,7 @@ impl Default for SolveStatistics {
             final_declared_box_viol: Number::NAN,
             final_unscaled_constr_viol: Number::NAN,
             final_unscaled_compl: Number::NAN,
+            final_unscaled_compl_to_target: Number::NAN,
             final_unscaled_kkt_error: Number::NAN,
             final_kkt_error_above_noise: Number::NAN,
             final_mu: 0.0,

@@ -20,7 +20,7 @@ use crate::sqp::bfgs::DampedBfgs;
 use crate::sqp::filter::{SqpFilter, filter_line_search};
 use crate::sqp::iterates::SqpIterates;
 use crate::sqp::lbfgs::LBfgs;
-use crate::sqp::line_search::l1_merit_line_search;
+use crate::sqp::line_search::{inf_norm, l1_merit_line_search};
 use crate::sqp::options::{SqpGlobalization, SqpHessianSource, SqpOptions};
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
@@ -749,9 +749,11 @@ impl SqpAlgorithm {
             // average, `s_d = 1` and nothing changes, which covers the #358
             // sweep above.
             let s_d = dual_scale(&iter.lambda_g, &iter.lambda_x, &xl, &xu);
+            // Complementarity is held to the same scaled `tol` (gh#1309).
             if kkt.stationarity / s_d <= self.opts.tol
                 && kkt.stationarity <= self.opts.dual_inf_tol
                 && kkt.constr_viol <= self.opts.constr_viol_tol
+                && kkt.complementarity / s_d <= self.opts.tol
             {
                 // First-order KKT is necessary and not sufficient. Before
                 // reporting success on an indefinite Lagrangian, look for a
@@ -879,6 +881,20 @@ impl SqpAlgorithm {
             let qp_time_limit =
                 qp_time_limit_now(self.opts.deadline.as_ref(), self.qp_opts.time_limit);
 
+            // The proximal shift the step QP carries, and the unshifted exact
+            // Hessian, kept for the gh#1295 rescue steps below: they test the
+            // step against `H` and re-solve on `H + ρI` like the step QP, so
+            // `∇²L` is evaluated once per iteration.
+            let rho_qp = if in_local_phase(
+                self.opts.local_phase_tol,
+                kkt.stationarity.max(kkt.constr_viol),
+            ) {
+                rho
+            } else {
+                0.0
+            };
+            let h_exact = (matches!(self.hessian, SqpHessianSource::Exact) && low_rank.is_none())
+                .then(|| hess_lag.clone());
             let qp_data = match low_rank.as_ref() {
                 Some(b) => SqpQpData::build_low_rank(
                     &iter.x, &grad_f, &c_vals, &bl_c, &bu_c, &xl, &xu, jac_c, b,
@@ -896,17 +912,7 @@ impl SqpAlgorithm {
                     // negative-curvature check above has already seen the
                     // unshifted Hessian, and the next model-error measure
                     // needs it too.
-                    add_diagonal(
-                        hess_lag,
-                        if in_local_phase(
-                            self.opts.local_phase_tol,
-                            kkt.stationarity.max(kkt.constr_viol),
-                        ) {
-                            rho
-                        } else {
-                            0.0
-                        },
-                    ),
+                    add_diagonal(hess_lag, rho_qp),
                     self.hessian_inertia(),
                 ),
             };
@@ -919,6 +925,9 @@ impl SqpAlgorithm {
                 Some(sigma) if low_rank.is_none() => qp_data.stabilize(sigma, &iter.lambda_g),
                 _ => qp_data,
             };
+            // The gh#1295 rescue QPs are posed unstabilized, so none is tried
+            // on a stabilized step (crossover only; off by default).
+            let stabilized = qp_data.stabilization().is_some();
 
             // Scale-relative inner-QP tolerances (issue #358 tail).
             //
@@ -959,6 +968,14 @@ impl SqpAlgorithm {
                 self.qp_opts.opt_tol = base.opt_tol * scale;
                 self.qp_opts.feas_tol = base.feas_tol * scale;
             }
+            // The gh#1295 rescue QPs get the same scaled tolerances. Their
+            // time limit is taken afresh from the deadline at each solve
+            // (`rescue_qp_opts`), since up to seven of them can follow the
+            // step QP in one iteration.
+            let rescue_opts = QpOptions {
+                time_limit: base.time_limit,
+                ..self.qp_opts.clone()
+            };
 
             // Warm-start from the previous QP's working set when
             // available. Pounce-qp's `solve_with_working_set`
@@ -1201,6 +1218,8 @@ impl SqpAlgorithm {
             // is a step, and it is only reached here where the alternative
             // is no step at all.
             let mut ray_certified = false;
+            // Set when the step below is already the convexified one.
+            let mut convexified = false;
             if sol.status == QpStatus::Unbounded {
                 ray_certified = sol.unbounded_ray.as_ref().is_some_and(|d| {
                     ray_certifies_unbounded(
@@ -1221,19 +1240,62 @@ impl SqpAlgorithm {
                         "unbounded step QP whose recession ray does not survive \
                          re-testing against the NLP — re-solving for the δ-shifted \
                          proximal step (gh #423)");
-                    let prox_opts = QpOptions {
-                        certify_recession_ray: false,
-                        ..self.qp_opts.clone()
+                    // Exact Hessian with rows: the convexified QP first
+                    // (gh#1295), and the proximal re-solve only if it fails.
+                    // The proximal iteration has nothing to converge to when
+                    // the step QP is unbounded and has rows (see the ray
+                    // fallback below), so it spun to its 200-refactor budget
+                    // before every rescue: `design_cent_3` (declared pairs)
+                    // spent its whole 120 s that way. The convexified step
+                    // keeps the linearized constraints, which the ray
+                    // ignores, and exists whenever the step QP is feasible.
+                    // `m = 0` keeps gh#423's proximal step.
+                    let convex = if m > 0
+                        && !stabilized
+                        && let Some(h) = h_exact.as_ref()
+                    {
+                        let (tried, convex) = convexified_step_qp(
+                            nlp,
+                            &mut self.qp_solver,
+                            &rescue_opts,
+                            self.opts.deadline.as_ref(),
+                            self.ipm_cold_start.then_some(&self.ipm_seed),
+                            &iter.x,
+                            &grad_f,
+                            &c_vals,
+                            (&bl_c, &bu_c, &xl, &xu),
+                            add_diagonal(h.clone(), rho_qp),
+                        );
+                        n_qp_solves += u32::from(tried);
+                        convex
+                    } else {
+                        None
                     };
-                    let prox = solve_step_qp(
-                        &mut self.qp_solver,
-                        &qp_data,
-                        None,
-                        &prox_opts,
-                        self.ipm_cold_start.then_some(&self.ipm_seed),
-                    )?;
-                    n_qp_solves += 1;
-                    if prox.status == QpStatus::Optimal {
+                    let prox = if convex.is_some() {
+                        None
+                    } else {
+                        let prox_opts = QpOptions {
+                            certify_recession_ray: false,
+                            ..self.qp_opts.clone()
+                        };
+                        n_qp_solves += 1;
+                        Some(solve_step_qp(
+                            &mut self.qp_solver,
+                            &qp_data,
+                            None,
+                            &prox_opts,
+                            self.ipm_cold_start.then_some(&self.ipm_seed),
+                        )?)
+                    };
+                    let prox_status = prox.as_ref().map(|p| p.status);
+                    if let Some((cs, data, delta)) = convex {
+                        tracing::debug!(target: "pounce::sqp",
+                            "taking the convexified (δ = {delta:.3e}) step (gh#1295)");
+                        n_qp_working_set_changes += cs.stats.n_working_set_changes;
+                        sol = cs;
+                        qp_data = data;
+                        convexified = true;
+                    } else if let Some(prox) = prox.filter(|p| p.status == QpStatus::Optimal) {
                         sol = prox;
                     } else if let Some(d) = sol
                         .unbounded_ray
@@ -1255,7 +1317,7 @@ impl SqpAlgorithm {
                         tracing::debug!(target: "pounce::sqp",
                             "proximal re-solve ended {:?}; stepping along the step \
                              QP's unit descent ray and letting the line search \
-                             size it (gh#1173)", prox.status);
+                             size it (gh#1173)", prox_status);
                         // `Optimal` here only routes the step to the line
                         // search; nothing downstream reads it as "the QP
                         // certified these multipliers". With the current
@@ -1289,6 +1351,47 @@ impl SqpAlgorithm {
             // `Infeasible_Problem_Detected` at iteration 0, and the
             // second-opinion ladder agreed three times, since every re-solve
             // starts from the same linearization (gh#1061 sweep).
+            // A step QP that spun (gh#416's signature: its budget spent with no
+            // working-set change, or a direction that overflowed) under an
+            // exact Hessian. §4.5's shifted directions can keep positive
+            // curvature along themselves on an indefinite working set, so the
+            // model cap stays finite and the loop walks toward a model that
+            // is unbounded without certifying it. Rather than stop, take the
+            // convexified step (gh#1295): an instance of the issue's family
+            // reached such an iterate after a convexified step and ended
+            // `Maximum_Iterations_Exceeded` at iteration 5. A budget spent on
+            // real pivoting (`DUALC1`-type, many working-set changes) is
+            // left to `QpIterationLimit`.
+            if matches!(sol.status, QpStatus::MaxIter | QpStatus::NumericalError)
+                && sol.stats.n_working_set_changes == 0
+                && !stabilized
+                && !convexified
+                && let Some(h) = h_exact.as_ref()
+            {
+                let (tried, convex) = convexified_step_qp(
+                    nlp,
+                    &mut self.qp_solver,
+                    &rescue_opts,
+                    self.opts.deadline.as_ref(),
+                    self.ipm_cold_start.then_some(&self.ipm_seed),
+                    &iter.x,
+                    &grad_f,
+                    &c_vals,
+                    (&bl_c, &bu_c, &xl, &xu),
+                    add_diagonal(h.clone(), rho_qp),
+                );
+                n_qp_solves += u32::from(tried);
+                if let Some((cs, data, delta)) = convex {
+                    tracing::debug!(target: "pounce::sqp",
+                        "step QP ended {:?} without changing its working set; taking the \
+                         convexified (δ = {delta:.3e}) step (gh#1295)", sol.status);
+                    n_qp_working_set_changes += cs.stats.n_working_set_changes;
+                    sol = cs;
+                    qp_data = data;
+                    convexified = true;
+                }
+            }
+
             let elastic_step = sol.status == QpStatus::Infeasible && {
                 let zero = vec![0.0; n];
                 let before = linearized_l1_violation(&qp_data, &zero);
@@ -1432,64 +1535,133 @@ impl SqpAlgorithm {
             // quasi-Newton `B` is positive definite already. Exactly feasible
             // iterates only: near feasibility an uphill step can be the price
             // of restoring `θ`, which the h-type test is there to judge.
-            if matches!(self.hessian, SqpHessianSource::Exact)
+            let exact_full = matches!(self.hessian, SqpHessianSource::Exact)
                 && low_rank.is_none()
-                && sol.status == QpStatus::Optimal
+                && !convexified
+                && sol.status == QpStatus::Optimal;
+            let uphill = exact_full
                 && kkt.constr_viol == 0.0
                 && grad_f
                     .iter()
                     .zip(sol.x.iter())
                     .map(|(g, d)| g * d)
                     .sum::<Number>()
-                    > 0.0
+                    > 0.0;
+            // Negative curvature along the step (gh#1295). A convex QP's
+            // optimum has `pᵀBp ≥ 0`. A step with `pᵀHp < 0` is a stationary
+            // point of a nonconvex model that the model would have run past
+            // if nothing had stopped it, so its length is set by whichever
+            // linearized row happens to block it, not by the model's
+            // curvature. On the issue's circle `x₀² + x₁² = R²` with an
+            // inactive `x₀x₁ ≥ −1`, the circle's multiplier made `∇²L`
+            // indefinite on the tangent at iteration 3: without the
+            // inequality the step QP is unbounded and was convexified by the
+            // fallback above it; with it the linearized `x₀x₁ ≥ −1` stopped
+            // the ray at `‖p‖ = 5.9` with `λ = 163`, and the solve never got
+            // back onto the circle (`SearchDirectionBecomesTooSmall` at
+            // `θ = 0.46`, both globalizations). Taken convexified, the step
+            // descends the model the QP can trust; the line search sizes it.
+            //
+            // Only when the NLP refutes the model at `x + p`
+            // ([`model_predicts_step`]): a blocked negative-curvature step is
+            // the right one wherever the model holds out to the blocker, as
+            // on linear rows. Convexifying every such step took
+            // `manyineq_concave_qp` from 1 iteration to 40 and
+            // `mu_fallback_point_floor` from 1 to 7.
+            //
+            // The step's own curvature, not the reduced Hessian's: the QP's
+            // final working set (both rows active on two variables) leaves no
+            // null space to test, and the gh#856 objection to judging the
+            // NLP from a step QP's second-order verdict does not apply, since
+            // nothing is refuted here: only the step changes.
+            let neg_curv = exact_full
+                && !uphill
+                && !stabilized
+                && h_exact.as_ref().is_some_and(|h| {
+                    step_has_negative_curvature(h, &sol.x)
+                        && !model_predicts_step(
+                            nlp,
+                            &iter.x,
+                            &sol.x,
+                            &sol.lambda_g,
+                            f_curr,
+                            &grad_f,
+                            &c_vals,
+                            h,
+                            (&bl_c, &bu_c, &xl, &xu),
+                        )
+                });
+            // A refuted negative-curvature step with rows first gets the
+            // trust region on the unmodified model, which keeps its
+            // direction; the convexified step is the fallback. Without rows
+            // nothing blocked the step but bounds, and gh#1173's convexified
+            // step stays: on bound-only models (`palmer5e`, the indefinite
+            // Rosenbrock of gh#416) the box led to another stationary point
+            // or to `MaxIter`.
+            // The radius of a trust-region step taken, so that the bounds its
+            // box adds are released again once the step is adopted.
+            let mut trust_region: Option<Number> = None;
+            if neg_curv
+                && m > 0
+                && let Some(h) = h_exact.as_ref()
             {
-                let mut h = nlp.eval_hess_lag(&iter.x, &iter.lambda_g);
-                let mut row_sum = vec![0.0; n];
-                for k in 0..h.vals.len() {
-                    let (i, j) = ((h.irow[k] - 1) as usize, (h.jcol[k] - 1) as usize);
-                    let a = h.vals[k].abs();
-                    row_sum[i] += a;
-                    if i != j {
-                        row_sum[j] += a;
-                    }
+                let (solves, tr) = trust_region_step_qp(
+                    nlp,
+                    &mut self.qp_solver,
+                    &rescue_opts,
+                    self.opts.deadline.as_ref(),
+                    self.ipm_cold_start.then_some(&self.ipm_seed),
+                    &iter.x,
+                    f_curr,
+                    &grad_f,
+                    &c_vals,
+                    (&bl_c, &bu_c, &xl, &xu),
+                    h,
+                    &add_diagonal(h.clone(), rho_qp),
+                    TR_INITIAL_FRACTION * inf_norm(&sol.x),
+                );
+                n_qp_solves += solves;
+                if let Some((ts, data, delta)) = tr {
+                    tracing::debug!(target: "pounce::sqp",
+                        "step has negative curvature and the NLP refutes it; taking the \
+                         trust-region step (Δ = {delta:.3e}, {solves} QPs) (gh#1295)");
+                    n_qp_working_set_changes += ts.stats.n_working_set_changes;
+                    sol = ts;
+                    qp_data = data;
+                    trust_region = Some(delta);
                 }
-                let delta = row_sum.iter().fold(0.0_f64, |a, &b| a.max(b));
-                if delta.is_finite() && delta > 0.0 {
-                    for i in 0..n {
-                        h.irow.push(i as Index + 1);
-                        h.jcol.push(i as Index + 1);
-                        h.vals.push(delta);
-                    }
-                    let convex = SqpQpData::build(
-                        &iter.x,
-                        &grad_f,
-                        &c_vals,
-                        &bl_c,
-                        &bu_c,
-                        &xl,
-                        &xu,
-                        nlp.eval_jac_c(&iter.x),
-                        h,
-                        HessianInertia::Psd,
-                    );
-                    n_qp_solves += 1;
-                    if let Ok(cs) = solve_step_qp(
-                        &mut self.qp_solver,
-                        &convex,
-                        None,
-                        &self.qp_opts,
-                        self.ipm_cold_start.then_some(&self.ipm_seed),
-                    ) {
-                        let gp: Number = grad_f.iter().zip(cs.x.iter()).map(|(g, d)| g * d).sum();
-                        if cs.status == QpStatus::Optimal && gp < 0.0 {
-                            tracing::debug!(target: "pounce::sqp",
-                                "uphill step QP at a feasible iterate; taking the \
-                                 convexified (δ = {delta:.3e}) step instead, \
-                                 ∇fᵀp = {gp:.3e} (gh#1173)");
-                            n_qp_working_set_changes += cs.stats.n_working_set_changes;
-                            sol = cs;
-                            qp_data = convex;
-                        }
+            }
+            if (uphill || neg_curv)
+                && trust_region.is_none()
+                && let Some(h) = h_exact.as_ref()
+            {
+                let (tried, convex) = convexified_step_qp(
+                    nlp,
+                    &mut self.qp_solver,
+                    &rescue_opts,
+                    self.opts.deadline.as_ref(),
+                    self.ipm_cold_start.then_some(&self.ipm_seed),
+                    &iter.x,
+                    &grad_f,
+                    &c_vals,
+                    (&bl_c, &bu_c, &xl, &xu),
+                    add_diagonal(h.clone(), rho_qp),
+                );
+                n_qp_solves += u32::from(tried);
+                if let Some((cs, data, delta)) = convex {
+                    let gp: Number = grad_f.iter().zip(cs.x.iter()).map(|(g, d)| g * d).sum();
+                    // From a feasible iterate the convex optimum descends
+                    // (`p = 0` is feasible); from an infeasible one it may
+                    // climb to restore `θ`, which the h-type test judges.
+                    if gp < 0.0 || (neg_curv && gp.is_finite()) {
+                        tracing::debug!(target: "pounce::sqp",
+                            "step QP {} at x; taking the convexified (δ = {delta:.3e}) \
+                             step instead, ∇fᵀp = {gp:.3e} (gh#1173, gh#1295)",
+                            if uphill { "uphill at a feasible iterate" }
+                            else { "step has negative curvature" });
+                        n_qp_working_set_changes += cs.stats.n_working_set_changes;
+                        sol = cs;
+                        qp_data = data;
                     }
                 }
             }
@@ -1654,7 +1826,7 @@ impl SqpAlgorithm {
                     working_set: Some(sol.working),
                 });
             }
-            iter.x = ls.x_new;
+            let x_prev = std::mem::replace(&mut iter.x, ls.x_new);
             // Captured before the match below moves `sol.working` and
             // `ls.soc_duals` out from under them. Both are cheap Copy reads;
             // taking them here rather than after is what keeps the row's
@@ -1673,8 +1845,25 @@ impl SqpAlgorithm {
                     iter.lambda_g = soc_lg;
                     iter.lambda_x = soc_lx;
                     iter.working = soc_working.take().or(Some(sol.working));
+                    // The SOC re-solves the trust-region QP, box included.
+                    if let (Some(delta), Some(w)) = (trust_region, iter.working.as_mut()) {
+                        release_box_bounds(&x_prev, delta, &xl, &xu, &mut iter.lambda_x, w);
+                    }
                 }
                 None => {
+                    // A trust-region step's box is not the NLP's: a bound it
+                    // made active carries no multiplier the NLP has, and must
+                    // not warm-start the next step QP.
+                    if let Some(delta) = trust_region {
+                        release_box_bounds(
+                            &x_prev,
+                            delta,
+                            &xl,
+                            &xu,
+                            &mut sol.lambda_x,
+                            &mut sol.working,
+                        );
+                    }
                     for (l, &lq) in iter.lambda_g.iter_mut().zip(sol.lambda_g.iter()) {
                         *l = (1.0 - ls.alpha) * *l + ls.alpha * lq;
                     }
@@ -1921,6 +2110,10 @@ fn descent_ray_step(ray: &[Number], grad_f: &[Number], n: usize) -> Option<Vec<N
 pub(crate) struct KktError {
     pub stationarity: Number,
     pub constr_viol: Number,
+    /// Largest `|multiplier| × slack` over the rows and bounds, where a
+    /// multiplier is charged against the side its sign selects and in full
+    /// when that side is infinite (see `check_kkt`). Zero at a KKT point.
+    pub complementarity: Number,
 }
 
 /// Fraction of the linearized ℓ1 violation an elastic step must remove to be
@@ -2509,6 +2702,330 @@ fn negative_curvature_at_kkt_point(
         *di = (0..n_dof).map(|k| z[k * n + i] * evec[k]).sum();
     }
     Some(d)
+}
+
+/// The step QP re-posed on `B = H + δI`, with `δ` the largest Gershgorin row
+/// sum of the exact `H = ∇²L(x, λ)`, so `B ⪰ 0` (gh#1173). `h` is `H` when
+/// the caller already evaluated it. Returns whether a QP was solved, and its
+/// answer with the convexified data and `δ` when it ended `Optimal`.
+#[allow(clippy::too_many_arguments)]
+fn convexified_step_qp<N: SqpProblemSpec>(
+    nlp: &mut N,
+    solver: &mut ParametricActiveSetSolver,
+    qp_opts: &QpOptions,
+    deadline: Option<&pounce_common::timing::Deadline>,
+    seed: Option<&IpmSeed>,
+    x: &[Number],
+    grad_f: &[Number],
+    c_vals: &[Number],
+    (bl_c, bu_c, xl, xu): (&[Number], &[Number], &[Number], &[Number]),
+    mut h: Triplet,
+) -> (bool, Option<(pounce_qp::QpSolution, SqpQpData, Number)>) {
+    let n = x.len();
+    let delta = convexifying_shift(&h, n);
+    if !(delta.is_finite() && delta > 0.0) {
+        return (false, None);
+    }
+    for i in 0..n {
+        h.irow.push(i as Index + 1);
+        h.jcol.push(i as Index + 1);
+        h.vals.push(delta);
+    }
+    let convex = SqpQpData::build(
+        x,
+        grad_f,
+        c_vals,
+        bl_c,
+        bu_c,
+        xl,
+        xu,
+        nlp.eval_jac_c(x),
+        h,
+        HessianInertia::Psd,
+    );
+    match solve_step_qp(
+        solver,
+        &convex,
+        None,
+        &rescue_qp_opts(qp_opts, deadline),
+        seed,
+    ) {
+        Ok(cs) if cs.status == QpStatus::Optimal => (true, Some((cs, convex, delta))),
+        _ => (true, None),
+    }
+}
+
+/// The `δ` of `convexified_step_qp`'s `H + δI`: the reflected shift
+/// `2·max(0, −λ_min)` where `H` has real negative curvature, capped by the
+/// Gershgorin bound, and the Gershgorin bound otherwise.
+pub(super) fn convexifying_shift(h: &Triplet, n: usize) -> Number {
+    let mut row_sum = vec![0.0; n];
+    for k in 0..h.vals.len() {
+        let (i, j) = ((h.irow[k] - 1) as usize, (h.jcol[k] - 1) as usize);
+        let a = h.vals[k].abs();
+        row_sum[i] += a;
+        if i != j {
+            row_sum[j] += a;
+        }
+    }
+    let gershgorin = row_sum.iter().fold(0.0_f64, |a, &b| a.max(b));
+    // The reflected shift where `H` has real negative curvature; Gershgorin
+    // otherwise. A positive semidefinite `H` reflects to `δ = 0`, and a
+    // round-off `λ_min ≈ −1e-14` to a `δ` that leaves `H + δI` singular to
+    // working precision, either of which the QP would be told is `Psd`.
+    match reflected_shift(h, n) {
+        Some(r) if r >= REFLECTED_SHIFT_FLOOR * gershgorin => r.min(gershgorin),
+        _ => gershgorin,
+    }
+}
+
+/// `2·max(0, −λ_min(H))` from a dense eigensolve, for `n ≤ 512`: the shift
+/// that reflects `H`'s most negative eigenvalue, so `H + δI` has curvature
+/// `|λ_min|` where `H` had `λ_min`. `None` above the size limit or when the
+/// eigensolve fails; the caller falls back to the Gershgorin bound.
+fn reflected_shift(h: &Triplet, n: usize) -> Option<Number> {
+    const MAX_N: usize = 512;
+    if n == 0 || n > MAX_N {
+        return None;
+    }
+    let mut dense = vec![0.0; n * n];
+    for k in 0..h.vals.len() {
+        let (i, j, v) = (h.irow[k] as usize - 1, h.jcol[k] as usize - 1, h.vals[k]);
+        dense[i * n + j] += v;
+        if i != j {
+            dense[j * n + i] += v;
+        }
+    }
+    let (mut ev, mut evec) = (vec![0.0; n], vec![0.0; n * n]);
+    if !pounce_linalg::symmetric_eigen(&dense, n, &mut ev, &mut evec) {
+        return None;
+    }
+    let lam_min = ev.iter().fold(Number::INFINITY, |a, &b| a.min(b));
+    lam_min.is_finite().then(|| 2.0 * (-lam_min).max(0.0))
+}
+
+/// Fraction of the predicted ℓ1-merit decrease a negative-curvature step must
+/// achieve at `x + p` to be kept as the QP returned it (gh#1295).
+const NEG_CURV_TRUST_RATIO: Number = 0.1;
+
+/// Does the NLP itself bear out the step QP's model at the full step `p`?
+///
+/// Compares the decrease of `φ = f + ν·θ` (`ν = max(1, ‖λ_qp‖∞)`) at `x + p`
+/// with the model's prediction `−∇fᵀp − ½pᵀHp + ν·θ(x)`, which takes the
+/// linearized violation to zero. A negative-curvature step blocked by a
+/// constraint is the right step wherever the model is accurate out to the
+/// blocker: on linear rows and a quadratic objective it is exact, and
+/// `manyineq_concave_qp` reaches its vertex in one iteration that way (40
+/// convexified). On the issue's model the blocker was the linearization of
+/// `x₀x₁ ≥ −1` 5.9 away, where the circle's true violation is 30 times
+/// what the model claims; the ratio is negative there.
+#[allow(clippy::too_many_arguments)]
+fn model_predicts_step<N: SqpProblemSpec>(
+    nlp: &mut N,
+    x: &[Number],
+    p: &[Number],
+    lambda_qp: &[Number],
+    f_x: Number,
+    grad_f: &[Number],
+    c_x: &[Number],
+    h: &Triplet,
+    bounds: (&[Number], &[Number], &[Number], &[Number]),
+) -> bool {
+    merit_ratio(nlp, x, p, lambda_qp, f_x, grad_f, c_x, h, bounds)
+        .is_some_and(|r| r >= NEG_CURV_TRUST_RATIO)
+}
+
+/// `actual / predicted` decrease of `φ = f + ν·θ` at `x + p`, as
+/// [`model_predicts_step`] defines them; `None` when the model predicts no
+/// decrease or either side is not finite.
+#[allow(clippy::too_many_arguments)]
+fn merit_ratio<N: SqpProblemSpec>(
+    nlp: &mut N,
+    x: &[Number],
+    p: &[Number],
+    lambda_qp: &[Number],
+    f_x: Number,
+    grad_f: &[Number],
+    c_x: &[Number],
+    h: &Triplet,
+    (bl_c, bu_c, xl, xu): (&[Number], &[Number], &[Number], &[Number]),
+) -> Option<Number> {
+    let nu = lambda_qp.iter().fold(1.0_f64, |a, v| a.max(v.abs()));
+    let mut curv = 0.0;
+    for k in 0..h.vals.len() {
+        let (i, j, v) = (h.irow[k] as usize - 1, h.jcol[k] as usize - 1, h.vals[k]);
+        curv += if i == j {
+            v * p[i] * p[i]
+        } else {
+            2.0 * v * p[i] * p[j]
+        };
+    }
+    let gp: Number = grad_f.iter().zip(p).map(|(g, d)| g * d).sum();
+    let theta_x = crate::sqp::line_search::l1_violation(x, c_x, bl_c, bu_c, xl, xu);
+    let pred = -(gp + 0.5 * curv) + nu * theta_x;
+    let x_p: Vec<Number> = x.iter().zip(p).map(|(a, d)| a + d).collect();
+    let f_p = nlp.eval_f(&x_p);
+    let c_p = nlp.eval_c(&x_p);
+    let theta_p = crate::sqp::line_search::l1_violation(&x_p, &c_p, bl_c, bu_c, xl, xu);
+    let actual = (f_x + nu * theta_x) - (f_p + nu * theta_p);
+    tracing::debug!(target: "pounce::sqp",
+        "negative-curvature step: merit decrease {actual:.3e} against {pred:.3e} predicted \
+         (ratio {:.3e}; θ {theta_x:.3e} → {theta_p:.3e}, ‖p‖∞ {:.3e})",
+        actual / pred, p.iter().fold(0.0_f64, |a, v| a.max(v.abs())));
+    (pred.is_finite() && actual.is_finite() && pred > 0.0).then(|| actual / pred)
+}
+
+/// First trust-region radius, as a fraction of the refuted step's `‖p‖∞`.
+const TR_INITIAL_FRACTION: Number = 0.5;
+/// Factor the radius shrinks by after a trial the NLP refutes.
+const TR_SHRINK: Number = 0.25;
+/// Trials before giving up on the trust region for this iterate.
+const TR_MAX_TRIALS: u32 = 6;
+/// The smallest reflected shift `convexified_step_qp` uses, relative to the
+/// Gershgorin bound: below it `H + δI` has a condition number past 1e6, and
+/// the Gershgorin shift is taken instead.
+const REFLECTED_SHIFT_FLOOR: Number = 1e-6;
+
+/// The step QP re-solved on the **unmodified** `H` inside the box
+/// `‖p‖∞ ≤ Δ` (gh#1295), shrinking `Δ` until the NLP bears the model out at
+/// `x + p` ([`merit_ratio`] ≥ [`NEG_CURV_TRUST_RATIO`]).
+///
+/// The box keeps a negative-curvature direction, which is what makes it
+/// better than the convexified step where the solution lies far along that
+/// direction: `issue981_cstr_dup_row`'s refuted steps are 60 long and the
+/// convexified ones about 0.3, so it took 92 iterations against `main`'s 14.
+/// The box bounds the model's reach where it is wrong, which is what the
+/// issue's model needed. Returns the number of QPs solved and the accepted
+/// step with its data and radius; `None` when a box QP does not end
+/// `Optimal` (a small box can cut off the linearized constraints) or no
+/// radius is accepted, and the caller convexifies.
+#[allow(clippy::too_many_arguments)]
+fn trust_region_step_qp<N: SqpProblemSpec>(
+    nlp: &mut N,
+    solver: &mut ParametricActiveSetSolver,
+    qp_opts: &QpOptions,
+    deadline: Option<&pounce_common::timing::Deadline>,
+    seed: Option<&IpmSeed>,
+    x: &[Number],
+    f_x: Number,
+    grad_f: &[Number],
+    c_vals: &[Number],
+    (bl_c, bu_c, xl, xu): (&[Number], &[Number], &[Number], &[Number]),
+    h: &Triplet,
+    h_qp: &Triplet,
+    delta0: Number,
+) -> (u32, Option<(pounce_qp::QpSolution, SqpQpData, Number)>) {
+    let mut delta = delta0;
+    let mut solves = 0;
+    for _ in 0..TR_MAX_TRIALS {
+        if !(delta.is_finite() && delta > 0.0) {
+            break;
+        }
+        let xl_tr: Vec<Number> = xl
+            .iter()
+            .zip(x)
+            .map(|(&l, &xi)| l.max(xi - delta))
+            .collect();
+        let xu_tr: Vec<Number> = xu
+            .iter()
+            .zip(x)
+            .map(|(&u, &xi)| u.min(xi + delta))
+            .collect();
+        let data = SqpQpData::build(
+            x,
+            grad_f,
+            c_vals,
+            bl_c,
+            bu_c,
+            &xl_tr,
+            &xu_tr,
+            nlp.eval_jac_c(x),
+            h_qp.clone(),
+            HessianInertia::Indefinite,
+        );
+        solves += 1;
+        let opts = rescue_qp_opts(qp_opts, deadline);
+        let sol = match solve_step_qp(solver, &data, None, &opts, seed) {
+            Ok(sol) if sol.status == QpStatus::Optimal => sol,
+            _ => return (solves, None),
+        };
+        let ratio = merit_ratio(
+            nlp,
+            x,
+            &sol.x,
+            &sol.lambda_g,
+            f_x,
+            grad_f,
+            c_vals,
+            h,
+            (bl_c, bu_c, xl, xu),
+        );
+        if ratio.is_some_and(|r| r >= NEG_CURV_TRUST_RATIO) {
+            return (solves, Some((sol, data, delta)));
+        }
+        delta = TR_SHRINK * delta.min(inf_norm(&sol.x));
+    }
+    (solves, None)
+}
+
+/// `opts` with its time limit cut to what is left of `deadline` now, as the
+/// step QP's is at the top of the iteration (gh#1061).
+fn rescue_qp_opts(
+    opts: &QpOptions,
+    deadline: Option<&pounce_common::timing::Deadline>,
+) -> QpOptions {
+    QpOptions {
+        time_limit: qp_time_limit_now(deadline, opts.time_limit),
+        ..opts.clone()
+    }
+}
+
+/// Undo what a trust-region step's box (`x ± delta`, intersected with the
+/// NLP's bounds) left in a QP answer: a bound that only the box imposes is
+/// taken out of the working set and its multiplier set to zero. The NLP has
+/// no such bound, so its multiplier would enter the next stationarity test,
+/// and the bound would warm-start the next step QP as active.
+pub(super) fn release_box_bounds(
+    x: &[Number],
+    delta: Number,
+    xl: &[Number],
+    xu: &[Number],
+    lambda_x: &mut [Number],
+    working: &mut pounce_qp::WorkingSet,
+) {
+    use pounce_qp::BoundStatus;
+    for j in 0..x.len() {
+        let box_lower = x[j] - delta > xl[j];
+        let box_upper = x[j] + delta < xu[j];
+        let release = match working.bounds[j] {
+            BoundStatus::AtLower => box_lower,
+            BoundStatus::AtUpper => box_upper,
+            BoundStatus::Fixed => box_lower || box_upper,
+            BoundStatus::Inactive => false,
+        };
+        if release {
+            working.bounds[j] = BoundStatus::Inactive;
+            lambda_x[j] = 0.0;
+        }
+    }
+}
+
+/// Does the step QP's answer `p` curve down under `H`: `pᵀHp < 0`, beyond
+/// round-off relative to `‖H‖·‖p‖²`?
+fn step_has_negative_curvature(h: &Triplet, p: &[Number]) -> bool {
+    let mut q = 0.0;
+    let mut h_scale = 0.0_f64;
+    for k in 0..h.vals.len() {
+        let (i, j, v) = (h.irow[k] as usize - 1, h.jcol[k] as usize - 1, h.vals[k]);
+        h_scale = h_scale.max(v.abs());
+        q += if i == j {
+            v * p[i] * p[i]
+        } else {
+            2.0 * v * p[i] * p[j]
+        };
+    }
+    let pp: Number = p.iter().map(|v| v * v).sum();
+    q.is_finite() && q < -1e-8 * h_scale * pp
 }
 
 /// Iteration budget for one step QP.
@@ -3106,6 +3623,69 @@ pub(crate) fn check_kkt(
     }
     let stat_max = crate::sqp::line_search::inf_norm(&stat);
 
+    // Complementarity (gh#1309). Stationarity and feasibility alone do not
+    // make a KKT point: a multiplier must also vanish where its constraint has
+    // slack, and point the right way. Without this term a feasible point plus
+    // multipliers that merely cancel `∇f` passed as converged — a user-seeded
+    // `λ` from the previous solve after a bound moved, which ended that solve
+    // at iteration 0 on the old point, and the blended
+    // `(1 − α)λ_k + αλ_qp` multipliers a short step leaves behind.
+    //
+    // Sign convention (the stationarity above): `λ_g > 0` pairs with the
+    // row's upper bound and `λ_g < 0` with its lower, `λ_x > 0` with the
+    // variable's lower bound and `λ_x < 0` with its upper. A multiplier on a
+    // side whose bound is infinite has no slack to be complementary to and
+    // is charged in full. Violated sides contribute nothing here; the
+    // violation is `constr_viol`'s.
+    let side = |lam: Number, slack_pos: Number, fin_pos: bool, slack_neg: Number, fin_neg: bool| {
+        if lam > 0.0 {
+            if fin_pos {
+                lam * slack_pos.max(0.0)
+            } else {
+                lam
+            }
+        } else if lam < 0.0 {
+            if fin_neg {
+                -lam * slack_neg.max(0.0)
+            } else {
+                -lam
+            }
+        } else {
+            0.0
+        }
+    };
+    // A non-finite multiplier makes this term `NaN` and nothing else: the
+    // primal flag above is about the iterate, and stationarity already
+    // carries a `NaN` dual through `inf_norm`.
+    let mut compl = 0.0_f64;
+    let mut dual_nonfinite = false;
+    for i in 0..m {
+        let up = bu_c[i] < NLP_UPPER_BOUND_INF;
+        let lo = bl_c[i] > NLP_LOWER_BOUND_INF;
+        let r = side(
+            iter.lambda_g[i],
+            bu_c[i] - c_vals[i],
+            up,
+            c_vals[i] - bl_c[i],
+            lo,
+        );
+        dual_nonfinite |= !iter.lambda_g[i].is_finite();
+        compl = compl.max(r);
+    }
+    for j in 0..n {
+        let lo = xl[j] > NLP_LOWER_BOUND_INF;
+        let up = xu[j] < NLP_UPPER_BOUND_INF;
+        let r = side(
+            iter.lambda_x[j],
+            iter.x[j] - xl[j],
+            lo,
+            xu[j] - iter.x[j],
+            up,
+        );
+        dual_nonfinite |= !iter.lambda_x[j].is_finite();
+        compl = compl.max(r);
+    }
+
     // An iterate or a constraint value that is not finite makes every residual
     // computed from it meaningless, whichever way the arithmetic happens to
     // reduce: `+inf - inf` is `NaN`, but `(bl - inf).max(0.0)` is a tidy `0.0`
@@ -3116,12 +3696,14 @@ pub(crate) fn check_kkt(
         return KktError {
             stationarity: Number::NAN,
             constr_viol: Number::NAN,
+            complementarity: Number::NAN,
         };
     }
 
     KktError {
         stationarity: stat_max,
         constr_viol: viol,
+        complementarity: if dual_nonfinite { Number::NAN } else { compl },
     }
 }
 
@@ -3248,6 +3830,9 @@ mod kkt_nan_tests {
         // Feasibility genuinely holds at this x, and saying so is correct —
         // the flag is about the *primal* iterate, not about the duals.
         assert_eq!(k.constr_viol, 0.0);
+        // gh#1309: and the complementarity term must not reduce it to 0.0
+        // either (neither `λ > 0` nor `λ < 0` holds for a `NaN`).
+        assert!(k.complementarity.is_nan());
     }
 }
 

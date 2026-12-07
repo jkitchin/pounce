@@ -47,7 +47,19 @@ pub use qp::{PyQpFactorization, PyQpProblem, PyQpSensitivity};
 pub use solver::PySolver;
 pub use sparse_lu::PySparseLu;
 
-/// Python module entry point. The crate name (`_pounce`) and the
+/// Which trajectory of the running solve this is (gh#1291): ``0`` during the
+/// first, one more for each re-solve POUNCE starts after it within the same
+/// ``solve`` call. Call it from any callback; a change between two calls is a
+/// new trajectory, whose iterates owe nothing to the previous one's.
+/// ``0`` outside a solve; a solve started from inside another solve's
+/// callback counts from ``0`` and leaves the outer solve's index as it was.
+/// ``second_opinion="single-trajectory"`` turns every such re-solve off on
+/// the plain NLP path.
+#[pyfunction]
+fn current_trajectory() -> i64 {
+    pounce_nlp::trajectory::current() as i64
+}
+
 /// Print the pounce logo and copyright banner to stdout, matching the CLI's
 /// header, so the Python in-process tee opens with the same banner (#206).
 /// The engine emits the rest of the log (problem statistics, iteration table,
@@ -74,6 +86,7 @@ fn print_banner() {
     pounce_solve_report::console::print_banner(tag);
 }
 
+/// Python module entry point. The crate name (`_pounce`) and the
 /// `#[pymodule]` function name must agree; maturin uses the lib name
 /// from Cargo.toml to find this symbol.
 #[pymodule]
@@ -89,6 +102,7 @@ fn _pounce(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<sparse_lu::PySparseLu>()?;
     m.add_class::<dense_lu::PyDenseLu>()?;
     m.add_function(wrap_pyfunction!(read_nl, m)?)?;
+    m.add_function(wrap_pyfunction!(current_trajectory, m)?)?;
     m.add_function(wrap_pyfunction!(sens_port::_sens_covariance, m)?)?;
     m.add_function(wrap_pyfunction!(sens_port::_sens_information, m)?)?;
     m.add_function(wrap_pyfunction!(sens_port::_sym_eigen, m)?)?;

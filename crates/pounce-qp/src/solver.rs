@@ -255,12 +255,40 @@ impl ParametricActiveSetSolver {
         {
             Ok(()) => {
                 rhs.copy_from_slice(&rhs_local);
+                crate::deadline::record_inertia_rung(
+                    None,
+                    opts.inertia_shift_initial,
+                    opts.inertia_shift_factor,
+                );
                 return Ok(0.0);
             }
             Err(ref e) if e.is_recoverable_factorization_failure() => {}
             Err(e) => return Err(e),
         }
         let singular_unshifted = self.linsol.last_factor_singular();
+
+        // Warm start: begin one rung below the rung that last succeeded in this
+        // top-level solve, instead of at `inertia_shift_initial` (see
+        // `deadline::last_inertia_rung`). The unshifted attempt above still
+        // runs first, every time, so a reduced Hessian that has become PD is
+        // never shifted on memory alone. Rungs below the start are skipped as
+        // factorizations but their shifts are still added one by one, so the
+        // matrix factored at any rung is bit-for-bit the one the cold ladder
+        // would factor there: when the ladder would have stopped at the same
+        // rung, nothing about the step changes. The memory holds only since
+        // the last unshifted success (recorded above as `None`) and only for
+        // a ladder with these parameters. Not after a *singular*
+        // unshifted factor: that is the gh#1206 B6 rank-deficiency path below,
+        // which needs rung 1 to be factored.
+        let start_rung = if singular_unshifted || !opts.inertia_warm_start {
+            0
+        } else {
+            crate::deadline::last_inertia_rung(
+                opts.inertia_shift_initial,
+                opts.inertia_shift_factor,
+            )
+            .map_or(0, |k| k.saturating_sub(1))
+        };
 
         let mut current = 0.0;
         let mut next = opts.inertia_shift_initial;
@@ -299,6 +327,10 @@ impl ParametricActiveSetSolver {
             }
             kkt.add_h_diagonal_shift(n_h_rows, next - current);
             current = next;
+            if rung < start_rung {
+                next *= opts.inertia_shift_factor;
+                continue;
+            }
             let mut rhs_local = rhs_snapshot.clone();
             match self
                 .linsol
@@ -306,6 +338,11 @@ impl ParametricActiveSetSolver {
             {
                 Ok(()) => {
                     rhs.copy_from_slice(&rhs_local);
+                    crate::deadline::record_inertia_rung(
+                        Some(rung),
+                        opts.inertia_shift_initial,
+                        opts.inertia_shift_factor,
+                    );
                     return Ok(current);
                 }
                 Err(ref e) if e.is_recoverable_factorization_failure() => {
@@ -763,7 +800,21 @@ impl ParametricActiveSetSolver {
             }
 
             // ---- 3. Check ‖p‖ ----
-            let p_inf = rhs[..n].iter().map(|pi| pi.abs()).fold(0.0, f64::max);
+            let p_inf = step_inf_norm(&rhs[..n]);
+            if p_inf.is_nan() {
+                return Ok(numerical_breakdown(
+                    qp,
+                    x,
+                    working,
+                    Vec::new(),
+                    QpStats {
+                        n_working_set_changes: n_changes,
+                        n_refactor,
+                        time: started.elapsed(),
+                        ..Default::default()
+                    },
+                ));
+            }
 
             if p_inf <= opts.opt_tol {
                 // At KKT-stationary point for current W. Examine
@@ -1071,7 +1122,21 @@ impl ParametricActiveSetSolver {
                 ));
             }
 
-            let p_inf = rhs[..n].iter().map(|pi| pi.abs()).fold(0.0, f64::max);
+            let p_inf = step_inf_norm(&rhs[..n]);
+            if p_inf.is_nan() {
+                return Ok(numerical_breakdown(
+                    qp,
+                    x,
+                    working,
+                    vec![0.0; m],
+                    QpStats {
+                        n_working_set_changes: n_changes,
+                        n_refactor,
+                        time: started.elapsed(),
+                        ..Default::default()
+                    },
+                ));
+            }
 
             if p_inf <= opts.opt_tol {
                 // Check drop on bound multipliers in rhs[n+m..n+m+k].
@@ -1792,7 +1857,21 @@ impl ParametricActiveSetSolver {
                 ));
             }
 
-            let p_inf = rhs[..n].iter().map(|pi| pi.abs()).fold(0.0, f64::max);
+            let p_inf = step_inf_norm(&rhs[..n]);
+            if p_inf.is_nan() {
+                return Ok(numerical_breakdown(
+                    qp,
+                    x,
+                    working,
+                    vec![0.0; m],
+                    QpStats {
+                        n_working_set_changes: n_changes,
+                        n_refactor,
+                        time: started.elapsed(),
+                        ..Default::default()
+                    },
+                ));
+            }
             let floor = prev_was_null_step && p_inf > NULL_STEP_GAIN * prev_p_inf;
             prev_was_null_step = false;
             prev_p_inf = p_inf;
@@ -2006,18 +2085,20 @@ impl ParametricActiveSetSolver {
             // §4.5 companion: a δ-shifted direction is not minimized by
             // the unit step (see `model_step_cap`), so let the ratio test
             // run out to the model's own minimizer along `p`.
+            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, delta);
             let alpha_cap = drift_step_cap(
                 qp,
                 &working,
                 &p,
                 &a_times_x(qp.a, &p, qp.m),
                 None,
-                model_step_cap(qp.h, qp.g, &hx, &p, delta),
+                model_cap,
                 opts.feas_tol,
             );
 
             let (mut alpha, mut blocker) =
                 select_blocker(&candidates, opts, expand_tol, force_bland, alpha_cap);
+            alpha = unblocked_unbounded_step(&candidates, model_cap, alpha);
             // Only where the F2 certificate below would fire, so no other
             // step changes: re-ask "does anything block?" per unit of `p`.
             if candidates.is_empty()
@@ -4251,7 +4332,22 @@ impl ParametricActiveSetSolver {
             }
 
             let p: Vec<Number> = rhs[..n].to_vec();
-            let p_inf = p.iter().map(|pi| pi.abs()).fold(0.0, f64::max);
+            let p_inf = step_inf_norm(&p);
+            if p_inf.is_nan() {
+                return Ok(numerical_breakdown(
+                    qp,
+                    x,
+                    working,
+                    vec![0.0; m],
+                    QpStats {
+                        n_working_set_changes: n_changes,
+                        n_refactor,
+                        n_schur_updates,
+                        time: started.elapsed(),
+                        ..Default::default()
+                    },
+                ));
+            }
 
             if trace {
                 // True residual of the *active-set* KKT system at (p, λ).
@@ -4578,19 +4674,20 @@ impl ParametricActiveSetSolver {
             // lives in the cached base factor here rather than in a local,
             // and rank-2 updates never touch the H block, so `schur.shift()`
             // is the δ that produced this `p`.
-            let alpha_cap = model_step_cap(qp.h, qp.g, &hx, &p, schur.shift());
+            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, schur.shift());
             let alpha_cap = drift_step_cap(
                 qp,
                 &working,
                 &p,
                 &ap,
                 Some(&rhs_backup[n..]),
-                alpha_cap,
+                model_cap,
                 opts.feas_tol,
             );
 
             let (mut alpha, mut blocker) =
                 select_blocker(&candidates, opts, expand_tol, false, alpha_cap);
+            alpha = unblocked_unbounded_step(&candidates, model_cap, alpha);
             // Only where the F2 certificate below would fire, so no other
             // step changes: re-ask "does anything block?" per unit of `p`.
             if candidates.is_empty()
@@ -7050,6 +7147,76 @@ fn drift_step_cap(
     }
 }
 
+/// `‖p‖∞` of an active-set direction, `NaN` when any entry is not finite.
+///
+/// The loops compared `fold(0.0, f64::max)` with `opt_tol`, and `f64::max`
+/// ignores `NaN`, so a direction that had overflowed read as `‖p‖ = 0`:
+/// KKT-stationary, and the loop returned `Optimal` at a non-finite `x`
+/// (gh#1295; the gh#876 reduction in this crate). That happened to the
+/// active-set SQP's proximal re-solve, whose δ-shifted steps on a QP with
+/// `∇²L` negative definite on the working set's null space grow
+/// geometrically until they overflow; the SQP then took `p = ∞`.
+fn step_inf_norm(p: &[Number]) -> Number {
+    let mut m: Number = 0.0;
+    for &v in p {
+        if !v.is_finite() {
+            return Number::NAN;
+        }
+        m = m.max(v.abs());
+    }
+    m
+}
+
+/// The `NumericalError` outcome of an active-set loop whose direction is no
+/// longer finite (see [`step_inf_norm`]). No multipliers are claimed.
+fn numerical_breakdown(
+    qp: &QpProblem,
+    x: Vec<Number>,
+    working: WorkingSet,
+    lambda_g: Vec<Number>,
+    stats: QpStats,
+) -> QpSolution {
+    QpSolution {
+        obj: quad_objective(qp, &x),
+        lambda_x: vec![0.0; x.len()],
+        x,
+        lambda_g,
+        working,
+        status: QpStatus::NumericalError,
+        stats,
+        unbounded_ray: None,
+    }
+}
+
+/// The step length the ratio test settled on, put back to `+∞` when the
+/// model is unbounded along `p` and nothing blocks it (gh#1295).
+///
+/// [`drift_step_cap`] shortens a long step so the working set's rows do not
+/// drift along it, and it applies that to an infinite model cap too: a
+/// negative-curvature direction carrying round-off residual on its active
+/// rows (`‖A_W p‖ ≈ 1e-17·‖p‖`) came back with the finite cap
+/// `feas_tol / drift`. The two returns that read an infinite `α` -- the F2(b)
+/// recession-ray certificate, and the δ-shifted proximal step that
+/// `certify_recession_ray = false` asks for instead -- then saw neither, and
+/// the loop took step after step of up to 2.7e8 along a direction the model
+/// falls along forever, to `MaxIter` at `‖x‖ ≈ 1e11`. That was a 4-variable,
+/// 2-row SQP step QP whose `∇²L` is negative definite, in 12 of 60 instances
+/// of the issue's family.
+///
+/// The drift cap is about how far a *finite* step may run, which is still
+/// what it governs whenever a candidate blocks.
+fn unblocked_unbounded_step(
+    candidates: &[(BlockerTarget, Number, Number)],
+    model_cap: Number,
+    alpha: Number,
+) -> Number {
+    if candidates.is_empty() && model_cap == Number::INFINITY {
+        Number::INFINITY
+    } else {
+        alpha
+    }
+}
+
 /// `H = I` and `g = −x`: the objective of `min ½‖y − x‖²`, for projecting `x`
 /// onto a working set through the ordinary pinned-KKT machinery.
 fn projection_objective(x: &[Number]) -> (SymTMatrix, Vec<Number>) {
@@ -9046,5 +9213,141 @@ mod row_scaled_feasibility_tests {
     fn a_real_miss_on_a_large_row_is_still_a_violation() {
         assert_eq!(check(10.0, false), Some((1, 0)));
         assert_eq!(check(10.0, true), None);
+    }
+}
+
+/// The inertia-shift warm start (`deadline::last_inertia_rung`). Every case
+/// factors `H = diag(1, −λ)` with no constraints, so `δ > λ` is exactly what
+/// the ladder needs and `λ` picks the rung it must reach: λ = 1 needs rung 5
+/// (δ = 100; δ = 1 leaves `H + δI` singular), λ = 1e-5 needs rung 2 (δ = 1e-4).
+#[cfg(test)]
+mod inertia_warm_start_tests {
+    use super::ParametricActiveSetSolver;
+    use crate::kkt::KktTriplet;
+    use crate::options::QpOptions;
+    use pounce_feral::FeralSolverInterface;
+
+    fn kkt(lambda: f64) -> KktTriplet {
+        KktTriplet {
+            dim: 2,
+            irn: vec![1, 2],
+            jcn: vec![1, 2],
+            vals: vec![1.0, -lambda],
+        }
+    }
+
+    /// One ladder call: the shift it settled on, the factorizations it spent,
+    /// and the solution bits it wrote into the right-hand side.
+    fn ladder_with(
+        s: &mut ParametricActiveSetSolver,
+        lambda: f64,
+        opts: &QpOptions,
+    ) -> (f64, u64, Vec<u64>) {
+        let before = s.linsol_time_split();
+        let mut rhs = vec![1.0, 1.0];
+        let delta = s
+            .factorize_with_inertia_control(kkt(lambda), &mut rhs, 0, 2, opts)
+            .expect("the ladder reaches a PD shift");
+        let spent = s.linsol_time_split().since(&before).n_factor;
+        (delta, spent, rhs.iter().map(|v| v.to_bits()).collect())
+    }
+
+    /// The SQP's step-QP options, which turn the warm start on.
+    fn ladder(s: &mut ParametricActiveSetSolver, lambda: f64) -> (f64, u64, Vec<u64>) {
+        ladder_with(s, lambda, &QpOptions::sqp_subproblem())
+    }
+
+    /// The ladder's δ is `1e-8 · 100^k` by repeated multiplication, so rung 5
+    /// is `99.99999999999999`, not `100`.
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-12 * b.abs().max(1.0)
+    }
+
+    fn solver() -> ParametricActiveSetSolver {
+        ParametricActiveSetSolver::new(Box::new(FeralSolverInterface::new()))
+    }
+
+    /// The case it exists for: the same indefinite KKT, factored again in the
+    /// same solve, costs the unshifted attempt, the rung below and the rung
+    /// that works (3) instead of the whole climb (7), and lands on the same
+    /// shift with a bit-identical solution, because the skipped rungs' shifts
+    /// are replayed rather than jumped over.
+    #[test]
+    fn a_repeat_starts_one_rung_below_and_matches_the_cold_ladder_bit_for_bit() {
+        let opts = QpOptions::default();
+        let _scope = crate::deadline::enter(&opts);
+        let mut s = solver();
+        let (d1, n1, x1) = ladder(&mut s, 1.0);
+        assert!(
+            close(d1, 100.0) && n1 == 7,
+            "cold: unshifted + rungs 0..=5: {d1} {n1}"
+        );
+        let (d2, n2, x2) = ladder(&mut s, 1.0);
+        assert!(
+            d2.to_bits() == d1.to_bits() && n2 == 3,
+            "warm: unshifted + rungs 4, 5: {d2} {n2}"
+        );
+        assert_eq!(x1, x2, "the warm factor must be the cold factor");
+    }
+
+    /// The other branch: when the needed shift falls, the start comes down one
+    /// rung per call. It can therefore return a larger shift than the cold
+    /// ladder would for a few calls (here δ = 1 and 0.01 where cold says
+    /// 1e-4), and never one that fails: each rung it returns factored with
+    /// the right inertia.
+    #[test]
+    fn a_falling_shift_is_tracked_down_one_rung_per_call() {
+        let opts = QpOptions::default();
+        let _scope = crate::deadline::enter(&opts);
+        let mut s = solver();
+        assert!(close(ladder(&mut s, 1.0).0, 100.0));
+        let walk: Vec<f64> = (0..4).map(|_| ladder(&mut s, 1e-5).0).collect();
+        let want = [1.0, 1e-2, 1e-4, 1e-4];
+        assert!(walk.iter().zip(want).all(|(&a, b)| close(a, b)), "{walk:?}");
+        let mut cold = solver();
+        assert!(close(ladder(&mut cold, 1e-5).0, 1e-4), "cold reference");
+    }
+
+    /// A positive-definite matrix is factored unshifted whatever the memory
+    /// says: the unshifted attempt always runs first. And doing so clears
+    /// the memory, so the next indefinite matrix climbs from the bottom.
+    #[test]
+    fn memory_never_shifts_a_matrix_that_factors_unshifted() {
+        let opts = QpOptions::default();
+        let _scope = crate::deadline::enter(&opts);
+        let mut s = solver();
+        assert!(close(ladder(&mut s, 1.0).0, 100.0));
+        assert_eq!(ladder(&mut s, -1.0).0, 0.0, "diag(1, 1) needs no shift");
+        let (d, n, _) = ladder(&mut s, 1e-5);
+        assert!(close(d, 1e-4) && n == 4, "cold again: {d} {n}");
+    }
+
+    /// Outside a top-level solve's scope nothing is remembered, and the
+    /// memory dies with the scope: a new solve starts cold.
+    #[test]
+    fn the_memory_lives_exactly_one_top_level_solve() {
+        let mut s = solver();
+        assert_eq!(ladder(&mut s, 1.0).1, 7);
+        assert_eq!(ladder(&mut s, 1.0).1, 7, "no scope, no memory");
+        let opts = QpOptions::default();
+        {
+            let _scope = crate::deadline::enter(&opts);
+            assert_eq!(ladder(&mut s, 1.0).1, 7);
+            assert_eq!(ladder(&mut s, 1.0).1, 3);
+        }
+        let _scope = crate::deadline::enter(&opts);
+        assert_eq!(ladder(&mut s, 1.0).1, 7, "a new solve starts cold");
+    }
+
+    /// Off by default, and so on the convex `qp-active-set` engine: every call
+    /// climbs from the bottom as it always did, in a scope or not.
+    #[test]
+    fn the_default_options_keep_the_cold_ladder() {
+        let opts = QpOptions::default();
+        assert!(!opts.inertia_warm_start && QpOptions::sqp_subproblem().inertia_warm_start);
+        let _scope = crate::deadline::enter(&opts);
+        let mut s = solver();
+        assert_eq!(ladder_with(&mut s, 1.0, &opts).1, 7);
+        assert_eq!(ladder_with(&mut s, 1.0, &opts).1, 7);
     }
 }

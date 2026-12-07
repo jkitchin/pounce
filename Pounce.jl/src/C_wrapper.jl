@@ -25,10 +25,20 @@ mutable struct IpoptProblem
     callback_error::Any
     solving::Bool
     solved::Bool
+    # Set when IpoptCreateSolver took over the native handle. The Julia object
+    # lives on as the session's callback root; its handle stays C_NULL.
+    consumed::Bool
+end
+
+function _handle_gone_error(p::IpoptProblem)
+    p.consumed && error(
+        "This POUNCE problem was consumed by IpoptCreateSolver; use its IpoptSolver session",
+    )
+    return error("POUNCE problem has been freed")
 end
 
 function Base.unsafe_convert(::Type{Ptr{Cvoid}}, p::IpoptProblem)
-    p.ipopt_problem != C_NULL || error("POUNCE problem has been freed")
+    p.ipopt_problem != C_NULL || _handle_gone_error(p)
     return p.ipopt_problem
 end
 
@@ -309,6 +319,7 @@ function CreateIpoptProblem(
         "exact",
         nothing,
         nothing,
+        false,
         false,
         false,
     )
@@ -593,7 +604,11 @@ function _with_solve_thread(f)
     end
 end
 
-function IpoptSolve(prob::IpoptProblem)
+# Shared by IpoptSolve and IpoptSolverSolve: buffer checks, the Hessian guard,
+# thread pinning, SIGINT masking, and rethrowing a captured callback error.
+# `call` runs the native solve and returns its status; `prob` is the callback
+# root passed as user_data either way.
+function _run_native_solve(call::Function, prob::IpoptProblem)
     prob.solving && error("A POUNCE problem cannot be solved recursively")
     for v in (prob.x, prob.mult_x_L, prob.mult_x_U)
         _check_length(v, prob.n)
@@ -613,19 +628,10 @@ function IpoptSolve(prob::IpoptProblem)
     prob.solving = true
     p_objval = Ref{Cdouble}(NaN)
     try
-        GC.@preserve prob begin
+        GC.@preserve prob p_objval begin
             _with_solve_thread() do
                 disable_sigint() do
-                    prob.status = @ccall libpounce.IpoptSolve(
-                        prob::Ptr{Cvoid},
-                        prob.x::Ptr{Cdouble},
-                        prob.g::Ptr{Cdouble},
-                        p_objval::Ptr{Cdouble},
-                        prob.mult_g::Ptr{Cdouble},
-                        prob.mult_x_L::Ptr{Cdouble},
-                        prob.mult_x_U::Ptr{Cdouble},
-                        pointer_from_objref(prob)::Ptr{Cvoid},
-                    )::Cint
+                    prob.status = call(p_objval)
                 end
             end
         end
@@ -638,6 +644,22 @@ function IpoptSolve(prob::IpoptProblem)
     end
     prob.solved = true
     return prob.status
+end
+
+function IpoptSolve(prob::IpoptProblem)
+    Base.unsafe_convert(Ptr{Cvoid}, prob) # Reject a freed or consumed handle first.
+    return _run_native_solve(prob) do p_objval
+        @ccall libpounce.IpoptSolve(
+            prob::Ptr{Cvoid},
+            prob.x::Ptr{Cdouble},
+            prob.g::Ptr{Cdouble},
+            p_objval::Ptr{Cdouble},
+            prob.mult_g::Ptr{Cdouble},
+            prob.mult_x_L::Ptr{Cdouble},
+            prob.mult_x_U::Ptr{Cdouble},
+            pointer_from_objref(prob)::Ptr{Cvoid},
+        )::Cint
+    end
 end
 
 function GetIpoptCurrentIterate(
@@ -753,3 +775,25 @@ end
    Internal_Error                     = -199
 )
 #!format:on
+
+"""Value type of an option not registered by the loaded library."""
+const POUNCE_OPTION_UNKNOWN = Cint(0)
+"""Value type of a numeric option (`AddIpoptNumOption`)."""
+const POUNCE_OPTION_NUMBER = Cint(1)
+"""Value type of an integer option (`AddIpoptIntOption`)."""
+const POUNCE_OPTION_INTEGER = Cint(2)
+"""Value type of a string option (`AddIpoptStrOption`)."""
+const POUNCE_OPTION_STRING = Cint(3)
+
+"""
+    GetPounceOptionType(keyword::AbstractString) -> Cint
+
+The value type the loaded library registers `keyword` with:
+`POUNCE_OPTION_NUMBER`, `POUNCE_OPTION_INTEGER` or `POUNCE_OPTION_STRING`, or
+`POUNCE_OPTION_UNKNOWN` for an option this build does not have. It is a property
+of the build, so no problem is needed. Use it to pick the setter for a value
+whose Julia type does not say, such as `tol = 1`.
+"""
+function GetPounceOptionType(keyword::AbstractString)
+    return @ccall libpounce.GetPounceOptionType(C_NULL::Ptr{Cvoid}, keyword::Cstring)::Cint
+end

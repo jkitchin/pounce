@@ -110,8 +110,7 @@
 //! `pounce_nlp::orig_ipopt_nlp` helpers at the same point (`ipm_scaling`
 //! has the details): `none` is `1`; `user-scaling` and `curvature-based`
 //! are the TNLP's `g_scaling` floored at `nlp_scaling_min_value`;
-//! `gradient-based` — and `equilibration-based`, which the NLP arm runs as
-//! gradient-based — is the row-max rule over the full Jacobian sampled at
+//! `gradient-based` is the row-max rule over the full Jacobian sampled at
 //! the TNLP's starting point with only fixed variables lifted, applied only
 //! when some row exceeds `nlp_scaling_max_gradient` (or a constraint target
 //! gradient is set). The one thing not reproduced is a wrapper the
@@ -1066,9 +1065,9 @@ struct IpmScaling {
 ///
 /// * The method is resolved the way `IpoptApplication` resolves it:
 ///   `none`; `user-scaling` and `curvature-based` both read the TNLP's
-///   `get_scaling_parameters`; anything else — `gradient-based` and the
-///   registered-but-unimplemented `equilibration-based` — runs
-///   gradient-based.
+///   `get_scaling_parameters`; anything else — `gradient-based`, the only
+///   other value the option layer lets through (`equilibration-based` is
+///   refused, gh#1291) — runs gradient-based.
 /// * Gradient-based samples `∇f` and the **full** Jacobian (fixed columns
 ///   included) at the TNLP's starting point with only the fixed variables
 ///   lifted — not at the projected start the LM iterates from.
@@ -1268,6 +1267,8 @@ pub fn run(
     run_opts: RunOptions,
 ) -> SquareSystemOutcome {
     use pounce_nlp::solve_statistics::IterRecord;
+    // A new trajectory through the user's TNLP (gh#1291).
+    pounce_nlp::trajectory::begin();
     let wall0 = pounce_common::utils::wallclock_time();
     let cpu0 = pounce_common::utils::cpu_time();
     let deadline = pounce_common::timing::Deadline::new(
@@ -1490,6 +1491,7 @@ pub fn run(
         final_unscaled_dual_inf: 0.0,
         final_unscaled_constr_viol: unscaled,
         final_unscaled_compl: 0.0,
+        final_unscaled_compl_to_target: 0.0,
         final_unscaled_kkt_error: unscaled,
         final_kkt_error_above_noise: scaled,
         final_declared_constr_viol: unscaled,

@@ -28,6 +28,7 @@ from .link import (
     status_to_gams,
 )
 from .register import (
+    GamsConfigMergeError,
     check_gamsapi,
     gams_user_config_dir,
     gamsconfig_snippet,
@@ -46,6 +47,7 @@ __all__ = [
     "solve_from_control_file",
     "solve_view",
     "status_to_gams",
+    "GamsConfigMergeError",
     "check_gamsapi",
     "gams_user_config_dir",
     "gamsconfig_snippet",

@@ -101,9 +101,11 @@ Results become unavailable immediately after an edit, even before the native
 update occurs. Parameter edits in the same batch preserve the pending bounds.
 
 The native handle retains its options, scaling and nonlinear-variable hints.
-Each solve still constructs a new solver: this does not retain factorizations
-or automatically warm-start. Set primal/dual starts and `warm_start_init_point`
-explicitly when desired. There is no measured speedup claim here.
+Each solve still constructs a new solver: this does not retain factorizations,
+and the interior-point method does not warm-start automatically. Set
+primal/dual starts and `warm_start_init_point` explicitly when desired. There
+is no measured speedup claim here. The active-set SQP arm is the exception:
+see the next section.
 
 Changing a complementarity variable between lower-only, upper-only, boxed,
 fixed and free requires rebuilding from the original declarations. Ordinary
@@ -136,6 +138,76 @@ native bounds. Unlike MOI's result invalidation, low-level diagnostics remain
 readable after an update and still describe the preceding solve. Bound APIs
 cannot be used inside a callback or after freeing a problem.
 
+## SQP working-set warm start
+
+Under `algorithm=active-set-sqp`, a successful solve leaves its QP working set
+(which bounds and rows were active) and its primal solution for the next
+`optimize!`. When only variable bounds, constraint right-hand sides or parameter
+values changed in between, that solve starts from them, which typically cuts the
+SQP iterations of a sequence of nearby re-solves:
+
+```julia
+model = Model(Pounce.Optimizer)
+set_attribute(model, "algorithm", "active-set-sqp")
+@variable(model, -3 <= x[1:30] <= 3)
+@constraint(model, c[i = 1:29], x[i] + x[i+1] <= 1.0)
+@constraint(model, sum(x[i]^2 for i in 1:30) <= 30)
+@objective(model, Min, sum((x[i] - 2sin(i))^2 + 0.05x[i]^4 for i in 1:30))
+optimize!(model)                                    # cold: 5 SQP iterations
+set_normalized_rhs.(c[1:2:end], 1.03)
+optimize!(model)                                    # warm: 2, same optimum
+get_attribute(model, Pounce.WorkingSetWarmStarted()) # true
+```
+
+- Statuses the new bounds no longer support are demoted before staging: an
+  active-at-lower status on a bound that became infinite becomes inactive, a
+  row that became an equality is marked as one, and one that stopped being an
+  equality becomes inactive. The library refuses a working set that makes a
+  false claim about the model, so one stale entry would otherwise cost all of
+  it.
+- Variables without a `set_start_value` start from the previous solution,
+  clamped to their bounds. Your start values win.
+- The previous multipliers are not passed, and with `warm_start_init_point=yes`
+  set no working set is staged. On native POUNCE up to 0.20, with multipliers
+  seeded under that option, the SQP can stop at iteration 0 and report success
+  at the previous point after a right-hand side moved (gh#1309, fixed on
+  `main`).
+- Adding or deleting a variable or constraint, changing a function, flipping
+  the objective sense, or `MOI.empty!` drops the saved state, and the next solve is cold. So does a
+  solve that did not succeed, or one with no working set to report (it
+  converged at iteration 0, or fell back to the interior-point method).
+- `set_attribute(model, Pounce.WarmStartWorkingSet(), false)` turns it off.
+
+Low-level users have `Pounce.IpoptGetWorkingSet(prob)`, which returns
+`(bounds, constraints)` status vectors or `nothing`,
+`Pounce.IpoptSetWarmStartWorkingSet(prob, bounds, constraints)`, which returns
+`false` when the library refuses the set, and
+`Pounce.IpoptClearWarmStartWorkingSet(prob)`. The statuses are
+`Pounce.POUNCE_WS_INACTIVE`, `_AT_LOWER`, `_AT_UPPER` and `_FIXED_OR_EQ`, in the
+problem's own variable and row order. `Pounce.supports_working_set()` reports
+whether the library has the entry points. See
+[the warm-start guide](active-set-sqp-warm-start.md) for what the SQP does with
+them.
+
+## Names and metadata
+
+JuMP names (`set_name`, `variable_by_name`, `constraint_by_name`) are supported
+and forwarded to POUNCE as its `idx_names` metadata; rows of a multi-row
+constraint are named `name[k]`. `Pounce.VariableMetadata(key)` and
+`Pounce.ConstraintMetadata(key)` attach integer or string values. Integer
+keys reach a custom linear solver (`linear_solver=custom`, see the C API's
+`PounceLinearSolver`) in KKT row order; string keys do not:
+
+```julia
+set_attribute(model, "linear_solver", "custom")
+set_attribute(model, "custom_linear_solver_lib", "/path/to/libmysolver.so")
+MOI.set(model, Pounce.VariableMetadata("block"), x[1], 1)
+MOI.set(model, Pounce.ConstraintMetadata("block"), con, 2)
+```
+
+Editing names or metadata keeps the current result and the native handle.
+Requires native POUNCE 0.18 or later (`Pounce.supports_metadata()`).
+
 ## Comparing with Ipopt
 
 Pounce and Ipopt.jl can coexist in one Julia process. Construct otherwise
@@ -158,6 +230,54 @@ and its Julia dependency graph. It compares parameter updates, explicit starts,
 and recovery with Ipopt, including independent current/KCL reconstruction.
 Its README defines the timing boundaries, residual checks, and reproduction
 commands; the results do not establish performance on large OPF networks.
+
+## NLPModels.jl models
+
+`Pounce.pounce(nlp)` solves an NLPModels.jl `AbstractNLPModel` when NLPModels and
+SolverCore are loaded, with NLPModelsIpopt's interface:
+
+```julia
+using NLPModels, NLPModelsTest, SolverCore
+import Pounce
+nlp = NLPModelsTest.HS14()
+stats = Pounce.pounce(nlp; print_level = 0)
+stats.status       # :first_order
+stats.objective    # 1.3934649...
+
+solver = Pounce.PounceSolver(nlp)                  # reusable
+stats = SolverCore.solve!(solver, nlp; tol = 1e-10, print_level = 0)
+SolverCore.reset!(solver, nlp_with_new_bounds)    # bounds updated in place
+```
+
+What differs from NLPModelsIpopt:
+
+- Options are converted to the type POUNCE registers them with
+  (`GetPounceOptionType`), so `tol = 1` and `max_iter = 100.0` work, and an
+  unknown or mistyped option is an `ArgumentError` rather than a warning.
+- `stats.iter`, `primal_feas` and `dual_feas` are read from the library after
+  the solve, not counted in the callback, so they describe the attempt whose
+  answer is reported.
+- A reused solver gets a fresh native handle whenever the options change, so an
+  option set for one `solve!` does not persist into the next; with unchanged
+  options the handle is kept. `reset!` applies new bounds in place where the
+  library supports it, and rebuilds for a new sparsity structure.
+- Structure callbacks receive `Vector{Int}`, as the NLPModels API specifies.
+  NLPModelsIpopt passes `Int32` buffers, which models typed for `Int` (the
+  hand-written NLPModelsTest problems, for example) reject.
+
+The multipliers and statuses are NLPModelsIpopt's, and so is the callback:
+`callback(nlp, solver, stats)`, with `stats` (iteration, objective, residuals,
+iterate, multipliers) and the solver's `alg_mod`, `mu`, `d_norm`,
+`regularization_size`, `alpha_du`, `alpha_pr` and `ls_trials` updated before
+each call. A callback without that method is called with Ipopt's eleven
+arguments, chosen with `applicable` as NLPModelsIpopt chooses. Empty `zL0` and
+`zU0` are accepted for a model without bounds, whose `stats` carry them empty.
+
+The return codes NLPModelsIpopt leaves at `:unknown` are mapped: diverging
+iterates to `:unbounded`, restoration failure and an error in the step
+computation to `:stalled`, and the invalid-input codes (problem definition,
+option, number, too few degrees of freedom) to `:exception`. The native status
+is in `stats.solver_specific[:internal_msg]`.
 
 ## Native diagnostics
 
@@ -182,6 +302,68 @@ only if capture was enabled before solving. History defaults to off; changing
 it affects the next solve. Disabling it rebuilds the native handle at that point.
 Diagnostics obey result invalidation and are unavailable during callbacks.
 See the wrapper README for low-level entry points and complete field semantics.
+
+## Parametric sensitivity
+
+With `Pounce.EnableSensitivity()` set, one solve also answers how the solution
+and the optimal value move with the model's `Parameter`s, from the KKT
+factorization the solve already computed, with no re-solve:
+
+```julia
+model = Model(Pounce.Optimizer)
+set_attribute(model, Pounce.EnableSensitivity(), true)
+@variable(model, x)
+@variable(model, y >= 0)
+@variable(model, p in Parameter(3.0))
+@constraint(model, x + y == p)
+@objective(model, Min, (x - 1)^2 + 2y^2)
+optimize!(model)
+
+dual(ParameterRef(p))                    # df*/dp (−df*/dp for Max)
+Pounce.set_forward_parameter(model, p, 1.0)
+Pounce.forward_primal(model, x)          # dx/dp along the direction
+Pounce.reduced_hessian(model).matrix     # d²f*/dp²
+```
+
+- The parameter dual uses ParametricOptInterface's convention: `+df*/dp` for
+  `Min`, `-df*/dp` for `Max`. `MOI.get(model, Pounce.ForwardObjectiveValue())`
+  gives `Σⱼ (df*/dpⱼ) Δⱼ` along the direction for either sense.
+- `Pounce.ForwardConstraintSet()` (value `MOI.Parameter(Δ)`, on a parameter's
+  constraint) sets the direction and `Pounce.ForwardVariablePrimal()` reads the
+  step: DiffOpt.jl's forward-mode names. Set the direction through
+  `Pounce.set_forward_parameter`, which goes through `JuMP.backend(model)`:
+  JuMP's own `set_attribute` marks the model as modified, and outside
+  `direct_model` JuMP then refuses every result until the next `optimize!`.
+- `Pounce.ReducedHessian()` returns `d²f*/dp²` over every parameter, with the
+  same sign for both senses. For a least-squares fit, `σ² * inv(matrix)`
+  estimates the parameter covariance.
+
+Each parameter becomes a free column pinned by an equality row `x = p`, so the
+derivatives exist for parameters in nonlinear, quadratic and affine
+expressions alike. The results are first-order and blind to active-set
+changes: at a weakly active constraint the step is the average of the two
+one-sided steps. Every result raises `MOI.GetAttributeNotAllowed` when the
+solve left no converged factor (for example `ITERATION_LIMIT`).
+
+Sensitivity mode solves on a native session (see the README's *Sensitivity
+sessions*), which changes three things:
+
+- The session runs the interior-point method once. Plain `optimize!` retries a
+  failed solve with other settings, so a hard model can end with a different
+  status.
+- `optimize!` raises an error for settings whose factor would mean something
+  else: complementarity constraints, `hessian_approximation` other than
+  `exact`, `algorithm=active-set-sqp`, `solver_selection=qp-active-set`, the
+  ℓ₁ penalty options, a user-set `obj_scaling_factor`, a parameter among a
+  vector oracle's inputs, and `Pounce.RecordIterationHistory()`.
+- The session consumes the native problem, so `Pounce.SolveReport`, the
+  finite-difference Hessian statistics and `MOI.CallbackVariablePrimal` are
+  unavailable. Iteration count, solve time, residuals, restoration and
+  linear-solver statistics come from the session when the native library has
+  its statistics getters (`Pounce.supports_session_statistics()`).
+
+Every sensitivity solve builds a new native problem; in-place bound updates and
+handle reuse apply only with the setting off.
 
 ## Testing and callback details
 
