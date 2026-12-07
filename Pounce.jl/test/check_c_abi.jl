@@ -34,6 +34,26 @@ if occursin("PounceComplementarityStats", header)
         end
     end
 end
+if occursin("PounceQpResiduals", header)
+    for (name, T) in (
+        ("PounceQpResiduals", Pounce._CQpResiduals),
+        ("PounceQpCertificate", Pounce._CQpCertificate),
+    )
+        push!(expressions, "sizeof($name)")
+        push!(expected, sizeof(T))
+        for (i, field) in enumerate(fieldnames(T))
+            push!(expressions, "offsetof($name, $field)")
+            push!(expected, fieldoffset(T, i))
+        end
+    end
+    for name in names(Pounce; all = true)
+        s = string(name)
+        if startswith(s, "POUNCE_QP_") || startswith(s, "POUNCE_CONE_")
+            push!(expressions, "(size_t)$s")
+            push!(expected, getfield(Pounce, name))
+        end
+    end
+end
 if occursin("POUNCE_META_VARIABLES", header)
     for name in ("POUNCE_META_VARIABLES", "POUNCE_META_CONSTRAINTS")
         push!(expressions, "(size_t)$name")

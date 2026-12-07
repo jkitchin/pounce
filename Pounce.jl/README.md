@@ -43,8 +43,10 @@ Native 0.17 through 0.20 compatibility covers the existing NLP bindings and diag
 0.18's variable/constraint metadata calls (`SetPounce*MetaData`, unchanged in 0.19
 and 0.20) are bound but optional: `Pounce.supports_metadata()` detects them.
 Native complementarity is supported when the optional finalized C API is available;
-`Pounce.supports_complementarity()` detects it. Convex/conic entry points are not
-yet bound. Older supported libraries still load normally.
+`Pounce.supports_complementarity()` detects it. 0.17's matrix-form convex QP /
+conic handle (`PounceQp*`, unchanged through 0.20) is bound at the C level and
+optional: `Pounce.supports_qp()` detects it (see *Convex QP and conic problems*).
+Older supported libraries still load normally.
 The existing linear-solver statistics struct is unchanged; it does not acquire
 the `struct_size` field used by the new native output structs.
 
@@ -465,6 +467,41 @@ allowing the solver to backtrack. Other exceptions, including interrupts, are
 caught at the C boundary and rethrown after the solver returns. Exceptions in
 the intermediate callback always propagate this way. No Julia exception
 unwinds through Rust.
+
+### Convex QP and conic problems
+
+`Pounce.PounceCreateQp(n, m_eq, m_ineq)` binds native POUNCE's matrix-form
+convex solver (the engine behind Python's `solve_qp` and `solve_socp`):
+
+    minimize    1/2 x'P x + c'x
+    subject to  A x = b,   G x <= h  (h - G x in K with cones),   lb <= x <= ub
+
+```julia
+qp = Pounce.PounceCreateQp(2, 1, 1)
+Pounce.PounceQpSetObjective(qp, Int[], Int[], Float64[], [-1.0, -2.0])  # P empty
+Pounce.PounceQpSetEqualities(qp, [1, 1], [1, 2], [1.0, -1.0], [0.0])
+Pounce.PounceQpSetInequalities(qp, [1, 1], [1, 2], [1.0, 1.0], [1.0])
+Pounce.PounceQpSetBounds(qp, [0.0, 0.0], nothing)
+Pounce.PounceQpSolve(qp) == Pounce.POUNCE_QP_STATUS_OPTIMAL
+s = Pounce.PounceQpGetSolution(qp)   # (x, y, z, z_lb, z_ub, objective, iterations)
+```
+
+Matrices are one-based triplets; `P` is given as its lower triangle and
+duplicates are summed. The setters return `false`, changing nothing, when the
+library refuses their input, and throw `ArgumentError` for a vector of the wrong
+length. `Pounce.PounceQpAddCone(qp, kind, dim; alpha)` appends a
+`POUNCE_CONE_*` block (nonnegative, second-order, exponential, power, PSD) to
+the partition of the `G` rows and returns its one-based position; a PSD block
+holds the lower triangle column by column with off-diagonals scaled by `√2`.
+`PounceQpSolve` returns a `POUNCE_QP_STATUS_*` code, or raises
+`Pounce.NativeAPIError` when the model is incomplete, the cones do not
+partition `G`, or `P` is not certified positive semidefinite under the
+interior-point method. Multipliers satisfy
+`P x + c + A'y + G'z - z_lb + z_ub = 0` with `z, z_lb, z_ub >= 0`.
+`PounceQpGetResiduals`, `PounceQpGetCertificate` (infeasibility rays and HSDE
+scalars) and `PounceQpWriteSolveReport` describe the last solve; options go
+through `PounceQpSetNumOption` / `PounceQpSetStrOption`. Handles are freed by
+`PounceFreeQp` or the garbage collector. See `test/qp.jl`.
 
 ## Tests and development
 

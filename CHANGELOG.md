@@ -10,6 +10,19 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
+  wrapper binds the `PounceQp*` C API (native 0.17 and later, detected by
+  `Pounce.supports_qp()`): `PounceCreateQp`, the objective, equality,
+  inequality and bound setters, `PounceQpAddCone` for nonnegative,
+  second-order, exponential, power and PSD blocks, the option setters,
+  `PounceQpSolve`, and the solution, residual, certificate and solve-report
+  getters, with the `POUNCE_QP_STATUS_*`, `POUNCE_CONE_*` and
+  `POUNCE_QP_CERT_*` constants. Indices are one-based, array lengths are
+  checked before the library reads them, and a refused solve raises
+  `NativeAPIError`. Tested against closed-form answers for an LP, convex QPs on
+  both engines, one model per cone kind, both infeasibility certificates and an
+  indefinite `P`; the C ABI check covers the two result structs and the
+  constants. An MOI optimizer on top of it is a later change.
 - **Pounce.jl: NLPModels.jl front end.** With NLPModels and SolverCore
   loaded, `Pounce.pounce(nlp)` solves any `AbstractNLPModel` and returns a
   `SolverCore.GenericExecutionStats`; `Pounce.PounceSolver`, `solve!` and
