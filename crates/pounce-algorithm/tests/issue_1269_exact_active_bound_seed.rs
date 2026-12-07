@@ -195,6 +195,7 @@ impl TNLP for ActiveBound {
     }
 }
 
+#[derive(Clone)]
 struct Captured {
     x: [Number; 2],
     lambda: Vec<Number>,
@@ -481,4 +482,55 @@ fn a_pushed_multiplier_does_not_vouch_for_a_corrupted_lagrange_seed() {
         diag.eq_duals_rejected,
         "y = 1e6 against grad f ~ 3e3 must be refused as an input"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────
+// gh#1312: a negative entry within round-off of zero is unseeded, not a
+// reason to refuse the block. Same fixture: the round-off entry goes in the
+// z_U block, beside the active bound's 2000, so a refusal would discard that
+// multiplier and show as `inf_du ≈ 66.7` at the start (2000 scaled).
+// ─────────────────────────────────────────────────────────────────
+
+/// The issue's case: `-1e-15` at the inactive upper bound of `x1`. The block
+/// is kept, the start is as stationary as the clean seed's, and the restart
+/// costs no more than the clean one.
+#[test]
+fn issue1312_a_roundoff_negative_does_not_refuse_its_block() {
+    let clean = cold_solve();
+    let (_, it_clean, diag_clean) = warm_solve(&clean, "residual");
+    let mut seed = clean.clone();
+    seed.z_u[1] = -1e-15;
+    let (status, iters, diag) = warm_solve(&seed, "residual");
+    eprintln!(
+        "gh#1312: clean={it_clean} roundoff={iters} bound_duals={:?} inf_du={:e}",
+        diag.bound_duals, diag.dual_residual
+    );
+    assert!(matches!(status, ApplicationReturnStatus::SolveSucceeded));
+    assert_ne!(diag.bound_duals, BlockVerdict::Rejected);
+    assert_eq!(diag.bound_duals_rejected, 0);
+    assert!(
+        diag.dual_residual < 1e-6,
+        "the active bound's multiplier must survive, got inf_du={:e}",
+        diag.dual_residual
+    );
+    assert!(
+        (diag.dual_residual - diag_clean.dual_residual).abs() < 1e-9,
+        "the round-off entry must start like the clean seed: {:e} vs {:e}",
+        diag.dual_residual,
+        diag_clean.dual_residual
+    );
+    assert!(iters <= it_clean, "roundoff={iters} clean={it_clean}");
+}
+
+/// The other side of the threshold: a negative entry beyond round-off
+/// (`-1e-6` against a block whose largest entry is 2000, floor `-2e-9`) is
+/// still a sign error and still refuses the block, at an inactive bound as
+/// at the active one (`a_negative_active_bound_multiplier_is_refused`).
+#[test]
+fn issue1312_a_negative_beyond_roundoff_still_refuses_its_block() {
+    let mut seed = cold_solve();
+    seed.z_u[1] = -1e-6;
+    let (status, _iters, diag) = warm_solve(&seed, "residual");
+    assert!(matches!(status, ApplicationReturnStatus::SolveSucceeded));
+    assert_eq!(diag.bound_duals, BlockVerdict::Rejected);
 }
