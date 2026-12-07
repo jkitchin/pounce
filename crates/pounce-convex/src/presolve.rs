@@ -781,19 +781,71 @@ struct BaseMats {
 /// A layer's matrices as a restriction of `base`: its columns and rows are
 /// the listed base indices, in order; `None` keeps every index of that kind.
 ///
-/// Every layer but an aggregation hands on such a restriction of its own
-/// matrices: fixing, substituting, dropping, merging and forcing remove rows
-/// and columns but never rewrite a surviving coefficient (`dedup_rows` keeps
-/// one row of each parallel group verbatim; `build_rows` only merges
-/// duplicates and moves fixed columns into the right-hand side). Only an
-/// aggregation rewrites coefficients, and it starts a new base. Debug builds
-/// check this at every layer ([`Track::adopt`]).
+/// The catalog's reductions hand on such a restriction of their own matrices:
+/// fixing, substituting, dropping, merging and forcing remove rows and columns
+/// but never rewrite a surviving coefficient (`dedup_rows` keeps one row of
+/// each parallel group verbatim; `build_rows` only merges duplicates and moves
+/// fixed columns into the right-hand side). Aggregation and implied-free
+/// substitution do rewrite coefficients, of the rows that held an eliminated
+/// column; those rows' new contents go in `patch`, which overrides the base
+/// row. Debug builds check at every layer that the view reproduces the
+/// layer's output ([`Track::adopt`]).
 #[derive(Clone)]
 struct View {
     base: Arc<BaseMats>,
     cols: Option<Arc<Vec<u32>>>,
     eq: Option<Arc<Vec<u32>>>,
     ineq: Option<Arc<Vec<u32>>>,
+    patch: Option<Arc<Patch>>,
+}
+
+/// Rows a coefficient-rewriting layer changed, over its base's indices (rows
+/// and columns alike), linked to the patch of the view it was applied to.
+///
+/// # Why not a new base (gh#1246)
+///
+/// A rewriting layer used to start a new base: a full copy of the matrices,
+/// retained for the life of the chain. On `dlr1` (20 M nonzeros) that was
+/// about 590 MB per aggregation or substitution layer, even for one that
+/// eliminated 41 columns, and every other round has one. The chain hit its
+/// memory budget after 4 of the 32 layers it otherwise takes, handing the
+/// solver 1.24 M rows where the full chain reaches 0.89 M. A patch costs what
+/// the layer rewrote.
+///
+/// `P` is patched the same way, by the row index of its triplets as stored
+/// (an aggregation on a QP rewrites the Hessian rows of the columns it folds).
+struct Patch {
+    parent: Option<Arc<Patch>>,
+    /// Indexed by [`Patch::EQ`], [`Patch::INEQ`], [`Patch::P`].
+    rows: [HashMap<u32, Box<[(u32, f64)]>>; 3],
+}
+
+impl Patch {
+    const EQ: usize = 0;
+    const INEQ: usize = 1;
+    const P: usize = 2;
+
+    fn bytes(&self) -> usize {
+        self.rows
+            .iter()
+            .flat_map(|m| m.values())
+            .map(|r| 40 + 16 * r.len())
+            .sum()
+    }
+
+    /// The newest content of every patched row of one `kind`, over the whole
+    /// chain of patches.
+    fn rows(this: &Option<Arc<Patch>>, kind: usize) -> HashMap<u32, &[(u32, f64)]> {
+        let mut out: HashMap<u32, &[(u32, f64)]> = HashMap::new();
+        let mut cur = this.as_deref();
+        while let Some(p) = cur {
+            for (&r, entries) in &p.rows[kind] {
+                out.entry(r).or_insert(&entries[..]);
+            }
+            cur = p.parent.as_deref();
+        }
+        out
+    }
 }
 
 /// A layer's dense data plus the view of its matrices: everything needed to
@@ -812,8 +864,9 @@ struct State {
 ///
 /// Indices in `gone_*` are in the layer's input space, ascending, with the
 /// dropped entry's data and base index; `d_*` are the surviving entries whose
-/// value changed, by reduced index, with the value before ([`Diffs`]). `prev_view` is set when
-/// the output starts a new base (an aggregation), and is the input's view.
+/// value changed, by reduced index, with the value before ([`Diffs`]).
+/// `prev_view` is set when the layer rewrites coefficients (an aggregation or
+/// a substitution), and is the input's view: the output's adds a [`Patch`].
 #[derive(Clone, Default)]
 struct Undo {
     gone_cols: Vec<u32>,
@@ -895,6 +948,7 @@ impl View {
             cols: None,
             eq: None,
             ineq: None,
+            patch: None,
         }
     }
 
@@ -926,21 +980,47 @@ impl View {
                 .filter_map(|t| Some(Triplet::new(at(rows, t.row)?, at(&col, t.col)?, t.val)))
                 .collect()
         };
+        // A patched row replaces the base row of the same index: the base
+        // row's triplets are skipped and the patch's appended, in row order.
+        let restrict_patched = |ts: &[Triplet], rows: &Option<Vec<u32>>, kind: usize| {
+            let patched = Patch::rows(&v.patch, kind);
+            if patched.is_empty() {
+                return restrict(ts, rows);
+            }
+            let mut out: Vec<Triplet> = ts
+                .iter()
+                .filter(|t| !patched.contains_key(&(t.row as u32)))
+                .filter_map(|t| Some(Triplet::new(at(rows, t.row)?, at(&col, t.col)?, t.val)))
+                .collect();
+            let mut keys: Vec<u32> = patched.keys().copied().collect();
+            keys.sort_unstable();
+            for r in keys {
+                let Some(row) = at(rows, r as usize) else {
+                    continue;
+                };
+                for &(c, val) in patched[&r] {
+                    if let Some(c) = at(&col, c as usize) {
+                        out.push(Triplet::new(row, c, val));
+                    }
+                }
+            }
+            out
+        };
         QpProblem {
             n: st.c.len(),
             p_lower: if no_objective {
                 Vec::new()
             } else {
-                restrict(&base.p_lower, &col)
+                restrict_patched(&base.p_lower, &col, Patch::P)
             },
             c: if no_objective {
                 vec![0.0; st.c.len()]
             } else {
                 st.c.clone()
             },
-            a: restrict(&base.a, &eq),
+            a: restrict_patched(&base.a, &eq, Patch::EQ),
             b: st.b.clone(),
-            g: restrict(&base.g, &ineq),
+            g: restrict_patched(&base.g, &ineq, Patch::INEQ),
             h: st.h.clone(),
             lb: st.lb.clone(),
             ub: st.ub.clone(),
@@ -1019,26 +1099,104 @@ impl Undo {
             gone_ineq,
             prev_view: rewrites.then(|| view.clone()),
         };
-        let next_view = if rewrites {
-            View::of(next)
-        } else {
-            let compose = |map: &Option<Arc<Vec<u32>>>, kept: &[usize], len: usize| {
-                if kept.len() == len {
-                    return map.clone();
-                }
-                Some(Arc::new(match map {
-                    None => kept.iter().map(|&k| k as u32).collect(),
-                    Some(m) => kept.iter().map(|&k| m[k]).collect(),
-                }))
-            };
-            View {
-                base: Arc::clone(&view.base),
-                cols: compose(&view.cols, kept[0], orig.n),
-                eq: compose(&view.eq, kept[1], orig.m_eq()),
-                ineq: compose(&view.ineq, kept[2], orig.m_ineq()),
+        let compose = |map: &Option<Arc<Vec<u32>>>, kept: &[usize], len: usize| {
+            if kept.len() == len {
+                return map.clone();
             }
+            Some(Arc::new(match map {
+                None => kept.iter().map(|&k| k as u32).collect(),
+                Some(m) => kept.iter().map(|&k| m[k]).collect(),
+            }))
+        };
+        let patch = if rewrites {
+            Self::patch_of(orig, view, next, kept)
+        } else {
+            view.patch.clone()
+        };
+        let next_view = View {
+            base: Arc::clone(&view.base),
+            cols: compose(&view.cols, kept[0], orig.n),
+            eq: compose(&view.eq, kept[1], orig.m_eq()),
+            ineq: compose(&view.ineq, kept[2], orig.m_ineq()),
+            patch,
         };
         (undo, next_view)
+    }
+
+    /// The patch a coefficient-rewriting layer adds to `view`: every row of
+    /// `next` that differs from its input row restricted to the kept columns
+    /// (which is what the view would reproduce without it), and `P` when that
+    /// differs. In base indices.
+    fn patch_of(
+        orig: &QpProblem,
+        view: &View,
+        next: &QpProblem,
+        kept: [&[usize]; 3],
+    ) -> Option<Arc<Patch>> {
+        let mut col_new = vec![u32::MAX; orig.n];
+        for (j, &c) in kept[0].iter().enumerate() {
+            col_new[c] = j as u32;
+        }
+        let base_col = |j: usize| -> u32 {
+            let c = kept[0][j];
+            match &view.cols {
+                None => c as u32,
+                Some(m) => m[c],
+            }
+        };
+        let canon = |mut v: Vec<(usize, f64)>| {
+            let k = merge_sort_slice(&mut v);
+            v.truncate(k);
+            v
+        };
+        let rows_changed = |before: &[Triplet],
+                            after: &[Triplet],
+                            m_in: usize,
+                            kept_rows: &[usize],
+                            map: &Option<Arc<Vec<u32>>>|
+         -> HashMap<u32, Box<[(u32, f64)]>> {
+            let (b, a) = (
+                RowLists::of(before, m_in),
+                RowLists::of(after, kept_rows.len()),
+            );
+            let mut out = HashMap::new();
+            for (r, &k) in kept_rows.iter().enumerate() {
+                let was = canon(
+                    b[k].iter()
+                        .filter(|&&(c, _)| col_new[c] != u32::MAX)
+                        .map(|&(c, v)| (col_new[c] as usize, v))
+                        .collect(),
+                );
+                let now = canon(a[r].to_vec());
+                let same = was.len() == now.len()
+                    && was
+                        .iter()
+                        .zip(&now)
+                        .all(|(x, y)| x.0 == y.0 && x.1.to_bits() == y.1.to_bits());
+                if !same {
+                    let base_row = match map {
+                        None => k as u32,
+                        Some(m) => m[k],
+                    };
+                    let entries: Box<[(u32, f64)]> =
+                        a[r].iter().map(|&(c, v)| (base_col(c), v)).collect();
+                    out.insert(base_row, entries);
+                }
+            }
+            out
+        };
+        let eq = rows_changed(&orig.a, &next.a, orig.m_eq(), kept[1], &view.eq);
+        let ineq = rows_changed(&orig.g, &next.g, orig.m_ineq(), kept[2], &view.ineq);
+        // `P`'s rows are its columns: a row of `next`'s `P` comes from the
+        // input row of the column it keeps, at that column's base index.
+        let p = rows_changed(&orig.p_lower, &next.p_lower, orig.n, kept[0], &view.cols);
+        if eq.is_empty() && ineq.is_empty() && p.is_empty() {
+            return view.patch.clone();
+        }
+        Some(Arc::new(Patch {
+            parent: view.patch.clone(),
+            rows: [eq, ineq, p],
+        }))
     }
 
     /// The layer's input, rebuilt from its output `st` (dimensions `dims` of
@@ -1098,6 +1256,7 @@ impl Undo {
                 cols: expand_map(&st.view.cols, &self.gone_cols, &self.gone_cols_base, n),
                 eq: expand_map(&st.view.eq, &self.gone_eq, &self.gone_eq_base, m_eq),
                 ineq: expand_map(&st.view.ineq, &self.gone_ineq, &self.gone_ineq_base, m_ineq),
+                patch: st.view.patch.clone(),
             },
         };
         let (lb, ub) = if box_present {
@@ -1147,10 +1306,9 @@ impl Undo {
 /// input problem, and never less than 256 MiB. Past it the loop stops with
 /// [`FixpointExit::MemoryCap`].
 ///
-/// With [`Undo`] records a layer retains only what its round changed, so on
-/// every model measured the chain stays far below this; it is a backstop
-/// against a model whose every round rewrites most of it (an aggregation
-/// layer starts a new base, a full copy of the matrices).
+/// With [`Undo`] records and [`Patch`]es a layer retains only what its round
+/// changed, so on every model measured the chain stays far below this; it is
+/// a backstop against a model whose every round rewrites most of its rows.
 fn chain_memory_budget(prob: &QpProblem) -> usize {
     (3 * problem_bytes(prob)).max(256 << 20)
 }
@@ -1178,7 +1336,8 @@ impl Track {
 
     /// Record what `layer` changed in reducing `orig` to `next`, drop the
     /// layer's index maps (the record rebuilds them), and move the track on
-    /// to `next`. `rewrites` marks an aggregation, whose output starts a base.
+    /// to `next`. `rewrites` marks a layer that rewrites coefficients (an
+    /// aggregation or a substitution), whose changed rows go in a [`Patch`].
     fn adopt(&mut self, layer: &mut Presolve, orig: &QpProblem, next: &QpProblem, rewrites: bool) {
         let (undo, next_view) = Undo::record(
             orig,
@@ -1214,8 +1373,12 @@ impl Track {
         self.retained += undo.bytes()
             + layer.stack.len() * std::mem::size_of::<Reduction>()
             + layer.tightened.len() * std::mem::size_of::<Tightening>();
-        if rewrites {
-            self.retained += problem_bytes(next);
+        // A rewriting layer retains the rows it patched (gh#1246), not a copy.
+        if rewrites
+            && let Some(p) = &next_view.patch
+            && !self.view.patch.as_ref().is_some_and(|q| Arc::ptr_eq(p, q))
+        {
+            self.retained += p.bytes();
         }
         layer.kept_cols = Vec::new();
         layer.kept_eq = Vec::new();
@@ -1797,7 +1960,7 @@ fn presolve_fixpoint_within(
                     // one, and still removed if the rows imply it).
                     declared.remap(&ps.kept_cols, Some((&*current, &ps.reduced)));
                     let next = ps.take_reduced();
-                    // An aggregation rewrites coefficients: `next` starts a base.
+                    // An aggregation rewrites coefficients: its rows go in a patch.
                     track.adopt(&mut ps, &current, &next, true);
                     current = std::borrow::Cow::Owned(next);
                     chain.push(ps);
@@ -5854,6 +6017,62 @@ mod chain_memory_tests {
         let plain = crate::solve_qp_ipm(&prob, &o, backend);
         let red = crate::solve_qp_ipm(&ps.reduced, &o, backend);
         let sol = ps.postsolve(&red);
+        assert_eq!(plain.status, QpStatus::Optimal);
+        assert_eq!(sol.status, QpStatus::Optimal);
+        assert!((plain.obj - sol.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));
+    }
+
+    /// A coefficient-rewriting layer retains the rows it rewrote, not a copy
+    /// of the matrices. `pairs` doubleton equalities `x_{2k} = x_{2k+1}` are
+    /// aggregated away, rewriting only the few inequality rows that hold an
+    /// eliminated column; the many other rows are left alone.
+    fn mostly_untouched(rows: usize, pairs: usize) -> QpProblem {
+        let n = 3 * rows;
+        let (mut a, mut b, mut g, mut h) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for k in 0..pairs {
+            a.push(Triplet::new(k, 2 * k, 1.0));
+            a.push(Triplet::new(k, 2 * k + 1, -1.0));
+            b.push(0.0);
+        }
+        for r in 0..rows {
+            for j in 0..3 {
+                g.push(Triplet::new(r, 3 * r + j, 1.0 + j as f64));
+            }
+            h.push(4.0);
+        }
+        QpProblem {
+            n,
+            p_lower: (0..n).map(|j| Triplet::new(j, j, 1.0)).collect(),
+            c: (0..n).map(|j| -1.0 - (j % 5) as f64).collect(),
+            a,
+            b,
+            g,
+            h,
+            lb: vec![0.0; n],
+            // No row implies a tighter box (the best is 4/3), so bound
+            // tightening does not fire and the budget meets the aggregation.
+            ub: vec![1.0; n],
+        }
+    }
+
+    /// Under a budget with no room for a second copy of the problem, a chain
+    /// with an aggregation layer still reaches its fixpoint. Before gh#1246's
+    /// patches the aggregation started a new base, a full copy, and this
+    /// stopped at `MemoryCap`.
+    #[test]
+    fn a_rewriting_layer_retains_its_rows_not_a_copy() {
+        let prob = mostly_untouched(3000, 20);
+        let budget = problem_bytes(&prob) + problem_bytes(&prob) / 4;
+        let ps = fixpoint(&prob, budget);
+        let st = ps.stats();
+        assert!(st.aggregated_vars > 0, "the aggregation must fire: {st:?}");
+        assert_ne!(st.exit, FixpointExit::MemoryCap, "{st:?}");
+        let o = crate::QpOptions::default();
+        let backend = || -> Box<dyn pounce_linsol::SparseSymLinearSolverInterface> {
+            Box::new(pounce_feral::FeralSolverInterface::new())
+        };
+        let plain = crate::solve_qp_ipm(&prob, &o, backend);
+        let sol = ps.postsolve(&crate::solve_qp_ipm(&ps.reduced, &o, backend));
         assert_eq!(plain.status, QpStatus::Optimal);
         assert_eq!(sol.status, QpStatus::Optimal);
         assert!((plain.obj - sol.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));

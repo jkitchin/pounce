@@ -10,7 +10,13 @@
 //!
 //! ```text
 //! cargo run --release -p pounce-convex --example presolve_memory -- [cols] [chain]
+//! cargo run --release -p pounce-convex --example presolve_memory -- model.mps
 //! ```
+//!
+//! Given an `.mps` / `.qps` file instead, it presolves that LP or QP. Rows are
+//! mapped the plain way (`l = u` an equality, each finite side of anything else
+//! an inequality), which is close to, but not exactly, what the CLI's
+//! extraction builds; it measures presolve, not the CLI.
 //!
 //! Linux only: peak memory is read from `/proc/self/status` (`VmHWM`), after
 //! resetting it through `/proc/self/clear_refs`.
@@ -131,14 +137,119 @@ fn checksum(p: &QpProblem) -> u64 {
     h
 }
 
-fn main() {
-    let args: Vec<usize> = std::env::args()
-        .skip(1)
-        .filter_map(|a| a.parse().ok())
+/// An `.mps` / `.qps` file as a [`QpProblem`].
+fn read(path: &str) -> QpProblem {
+    let text = std::fs::read_to_string(path).expect("read the model file");
+    let m = pounce_qp::qps::parse_qps(&text).expect("parse the model file");
+    drop(text);
+    let sign = if m.minimize { 1.0 } else { -1.0 };
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m.m];
+    for k in 0..m.a_val.len() {
+        rows[m.a_irow[k] as usize - 1].push((m.a_jcol[k] as usize - 1, m.a_val[k]));
+    }
+    let (mut a, mut b, mut g, mut h) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, row) in rows.iter().enumerate() {
+        let (l, u) = (m.bl[i], m.bu[i]);
+        if l == u {
+            let r = b.len();
+            a.extend(row.iter().map(|&(c, v)| Triplet::new(r, c, v)));
+            b.push(u);
+            continue;
+        }
+        if u < 1e20 {
+            let r = h.len();
+            g.extend(row.iter().map(|&(c, v)| Triplet::new(r, c, v)));
+            h.push(u);
+        }
+        if l > -1e20 {
+            let r = h.len();
+            g.extend(row.iter().map(|&(c, v)| Triplet::new(r, c, -v)));
+            h.push(-l);
+        }
+    }
+    let p_lower = (0..m.h_val.len())
+        .map(|k| {
+            let (i, j) = (m.h_irow[k] as usize - 1, m.h_jcol[k] as usize - 1);
+            Triplet::new(i.max(j), i.min(j), sign * m.h_val[k])
+        })
         .collect();
+    QpProblem {
+        n: m.n,
+        p_lower,
+        c: m.g.iter().map(|v| sign * v).collect(),
+        a,
+        b,
+        g,
+        h,
+        lb: m.xl.clone(),
+        ub: m.xu.clone(),
+    }
+}
+
+/// `--solve`: solve the reduced problem with the convex IPM at its defaults,
+/// postsolve, and print the KKT residuals of the postsolved point against the
+/// original problem, beside those of a solve without presolve.
+fn solve_and_check(prob: &QpProblem, ps: &pounce_convex::presolve::Presolve) {
+    let o = pounce_convex::QpOptions::default();
+    let backend = || -> Box<dyn pounce_linsol::SparseSymLinearSolverInterface> {
+        Box::new(pounce_feral::FeralSolverInterface::new())
+    };
+    let show = |what: &str, sol: &pounce_convex::QpSolution, secs: f64| {
+        let r = sol.kkt_residuals_above_floor(prob);
+        println!(
+            "{what}: {:?} in {} its, {secs:.1} s, obj {:.12e}; above floor: primal {:.2e} \
+             bound {:.2e} dual {:.2e} compl {:.2e}",
+            sol.status,
+            sol.iters,
+            sol.obj,
+            r.primal_infeasibility,
+            r.bound_violation,
+            r.dual_infeasibility,
+            r.complementarity
+        );
+    };
+    let t = Instant::now();
+    let red = pounce_convex::solve_qp_ipm(&ps.reduced, &o, backend);
+    let sol = ps.postsolve(&red);
+    show("postsolved", &sol, t.elapsed().as_secs_f64());
+    show("reduced   ", &red, 0.0);
+    if ps.reduced.n == prob.n {
+        // Same columns: where did postsolve move the point, and how does the
+        // reduced point sit against the original box?
+        let (mut moved, mut worst, mut above_ub, mut below_lb) = (0, 0.0f64, 0.0f64, 0.0f64);
+        for j in 0..prob.n {
+            let d = (sol.x[j] - red.x[j]).abs();
+            if d > 0.0 {
+                moved += 1;
+                worst = worst.max(d);
+            }
+            above_ub = above_ub.max(red.x[j] - prob.ub_of(j));
+            below_lb = below_lb.max(prob.lb_of(j) - red.x[j]);
+        }
+        println!(
+            "postsolve moved {moved} of x (largest {worst:.2e}); reduced x vs original box: \
+             above ub by {above_ub:.2e}, below lb by {below_lb:.2e}"
+        );
+    }
+    let t = Instant::now();
+    let plain = pounce_convex::solve_qp_ipm(prob, &o, backend);
+    show("unreduced ", &plain, t.elapsed().as_secs_f64());
+}
+
+fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let file = raw
+        .iter()
+        .find(|a| a.to_ascii_lowercase().ends_with("ps"))
+        .cloned();
+    let args: Vec<usize> = raw.iter().filter_map(|a| a.parse().ok()).collect();
     let n = args.first().copied().unwrap_or(1_000_000);
     let chain = args.get(1).copied().unwrap_or(40);
-    let prob = build(n, chain);
+    let prob = match &file {
+        Some(f) => read(f),
+        None => build(n, chain),
+    };
+    let n = prob.n;
     let nnz = prob.a.len() + prob.g.len() + prob.p_lower.len();
     let input = nnz * std::mem::size_of::<Triplet>()
         + 8 * (prob.c.len() + prob.b.len() + prob.h.len() + prob.lb.len() + prob.ub.len());
@@ -156,8 +267,12 @@ fn main() {
         prob.h.len(),
         input as f64 / 1e6
     );
+    let solve = raw.iter().any(|a| a == "--solve");
     match out {
         PresolveOutcome::Reduced(ps) => {
+            if solve {
+                solve_and_check(&prob, &ps);
+            }
             let s = ps.stats();
             println!("checksum: {:016x}", checksum(&ps.reduced));
             println!(
