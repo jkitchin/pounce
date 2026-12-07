@@ -227,6 +227,19 @@ changes.
     23 s.
 
 ### Fixed
+- **A warm start from a converged answer no longer rebuilds binding
+  multipliers from the default barrier (gh#1308 review).** With
+  `warm_start_init_point=yes` and `mu_init` left at its default 0.1, the
+  multiplier of an active inequality's slack (which no API can supply), and any
+  bound multiplier left at zero, was rebuilt as `0.1 / slack` against a slack
+  the bound push had set, even where stationarity gave its value. On a
+  three-variable model with an active upper bound, active lower bound and
+  active inequality, that started the restart at `inf_du` 49 to 98 and took 5
+  to 6 iterations, in either sense of the objective. At a bound stationarity
+  marks as binding, the multiplier it implies is now kept, and the restart
+  starts stationary and takes 4. An explicitly set `mu_init`, as the
+  complementarity driver and `pounce.WarmStart` use, keeps the previous
+  behaviour.
 - **An interior-point warm start no longer throws away a bound-multiplier
   block over a round-off negative (gh#1312).** Under
   `warm_start_init_point=yes`, any negative supplied bound multiplier made

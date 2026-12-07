@@ -9187,6 +9187,7 @@ impl IpoptApplication {
         if let Some(v) = read_num("warm_start_target_mu") {
             builder.warm.target_mu = v;
         }
+        builder.warm.mu_init_set = read_num("mu_init").is_some();
         // gh#606: residual-adaptive recentering. `warm_start_entire_iterate`
         // and `warm_start_same_structure` used to be parsed here into
         // fields nothing read; they are refused by

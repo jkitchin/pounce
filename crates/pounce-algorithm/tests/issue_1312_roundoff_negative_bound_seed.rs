@@ -252,3 +252,51 @@ fn a_clearly_negative_entry_still_refuses_the_block() {
     assert_eq!(d.bound_duals, BlockVerdict::Rejected);
     assert!(d.bound_duals_rejected > 0);
 }
+
+/// Runs a warm start with a file journal at `print_level` 4 and returns
+/// what the journal recorded.
+fn warm_journal(seed: &Seed, tag: &str) -> String {
+    let path = std::env::temp_dir().join(format!("pounce-gh1312-{tag}-{}.log", std::process::id()));
+    let path_str = path.to_str().unwrap().to_string();
+    {
+        let mut app = app(true);
+        assert!(app.open_output_file(&path_str, 4));
+        let m = Rc::new(RefCell::new(Model {
+            x0: Some(seed.x.clone()),
+            lambda0: Some(seed.lambda.clone()),
+            z_l0: Some(seed.z_l.clone()),
+            z_u0: Some(seed.z_u.clone()),
+            out: None,
+        }));
+        let status = app.optimize_tnlp(m as Rc<RefCell<dyn TNLP>>);
+        assert!(matches!(status, ApplicationReturnStatus::SolveSucceeded));
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    text
+}
+
+/// A refused block is reported in the solver's output, not only in
+/// `warm_start_diagnostics()`: the cost of a refusal is a slower solve,
+/// and nothing else on the console says why.
+#[test]
+fn a_refused_block_is_reported_in_the_journal() {
+    let mut seed = cold();
+    seed.z_l[0] = -1e-3;
+    let text = warm_journal(&seed, "refused");
+    assert!(
+        text.contains("warm start refused"),
+        "no refusal warning in the journal:\n{text}"
+    );
+}
+
+/// The other branch: a kept block prints no such warning.
+#[test]
+fn a_kept_block_prints_no_refusal_warning() {
+    let seed = cold();
+    let text = warm_journal(&seed, "kept");
+    assert!(
+        !text.contains("warm start refused"),
+        "refusal warning on a kept block:\n{text}"
+    );
+}
