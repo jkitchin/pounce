@@ -253,6 +253,9 @@ const QUIET = (print_level = 0, tol = 1e-10)
         @test_throws ArgumentError Pounce.pounce(nlp; mu_strategy = 1)
         @test_throws ArgumentError Pounce.pounce(nlp; max_iter = 2.5)
         @test_throws ArgumentError Pounce.pounce(nlp; tol = "small")
+        # An integer the C setter cannot take is refused, not truncated.
+        @test_throws ArgumentError Pounce.pounce(nlp; max_iter = 2^40)
+        @test_throws ArgumentError Pounce.pounce(nlp; max_iter = -2^40)
         # A maximization negates a given obj_scaling_factor.
         solver = Pounce.PounceSolver(PounceTestNLP(; minimize = false))
         stats = SolverCore.solve!(solver, solver.nlp; obj_scaling_factor = 2, QUIET...)
@@ -317,6 +320,37 @@ const QUIET = (print_level = 0, tol = 1e-10)
         SolverCore.solve!(solver, nlp; x0 = solved.solution, y0 = solved.multipliers, QUIET...)
         @test !haskey(solver.options, "warm_start_init_point")
         @test_throws ArgumentError Pounce.pounce(nlp; x0 = [1.0, 2.0])
+        # This model has bounds, so empty bound multipliers are a mistake.
+        @test_throws ArgumentError Pounce.pounce(nlp; zL0 = Float64[])
+    end
+
+    @testset "Starting from the stats of a model without bounds" begin
+        # Equality-constrained, no bounds: `stats` has empty bound
+        # multipliers, and NLPModelsIpopt takes them back as a start.
+        nlp = NLPModelsTest.HS6()
+        @test !NLPModels.has_bounds(nlp.meta) && NLPModels.get_ncon(nlp) == 1
+        solved = Pounce.pounce(nlp; QUIET...)
+        @test isempty(solved.multipliers_L) && isempty(solved.multipliers_U)
+        solver = Pounce.PounceSolver(nlp)
+        # Leave stale values in the buffers: an empty start must zero them.
+        fill!(solver.problem.mult_x_L, 7.0)
+        fill!(solver.problem.mult_x_U, 7.0)
+        warm = SolverCore.solve!(
+            solver,
+            nlp;
+            x0 = solved.solution,
+            y0 = solved.multipliers,
+            zL0 = solved.multipliers_L,
+            zU0 = solved.multipliers_U,
+            QUIET...,
+        )
+        @test solver.options["warm_start_init_point"] == "yes"
+        @test all(iszero, solver.problem.mult_x_L) && all(iszero, solver.problem.mult_x_U)
+        @test warm.status == :first_order
+        @test warm.solution ≈ solved.solution atol = 1e-8
+        @test warm.iter <= solved.iter
+        # A wrong, non-empty length is still refused.
+        @test_throws ArgumentError Pounce.pounce(nlp; zL0 = [0.0])
     end
 
     @testset "Callback" begin
@@ -340,6 +374,69 @@ const QUIET = (print_level = 0, tol = 1e-10)
         @test count[] == stats.iter + 1
         SolverCore.solve!(solver, nlp; QUIET...)
         @test count[] == stats.iter + 1
+    end
+
+    @testset "Callback, NLPModelsIpopt's documented form" begin
+        nlp = PounceTestNLP()
+        seen = Int[]
+        mus = Float64[]
+        callback = function (nlp_, solver, stats)
+            @test nlp_ === nlp
+            @test solver isa Pounce.PounceSolver
+            push!(seen, stats.iter)
+            push!(mus, solver.mu)
+            return stats.iter < 2
+        end
+        stats = Pounce.pounce(nlp; callback, QUIET...)
+        @test stats.status == :user
+        @test seen == [0, 1, 2]
+        @test all(isfinite, mus) && all(>(0), mus)
+
+        # Both senses: what the last call saw is the answer, and matches what
+        # NLPModelsIpopt's callback saw on the same model.
+        function last_seen(solve, nlp)
+            box = Ref{Any}(nothing)
+            cb = (nlp_, solver, s) -> begin
+                box[] = (
+                    iter = s.iter,
+                    objective = s.objective,
+                    x = copy(s.solution),
+                    y = copy(s.multipliers),
+                    zL = copy(s.multipliers_L),
+                    zU = copy(s.multipliers_U),
+                    dual = s.dual_feas,
+                    alg_mod = solver.alg_mod,
+                    ls_trials = solver.ls_trials,
+                )
+                true
+            end
+            stats = solve(nlp; callback = cb, QUIET...)
+            return stats, box[]
+        end
+        for minimize in (true, false)
+            p, lp = last_seen(Pounce.pounce, PounceTestNLP(; minimize))
+            i, li = last_seen(NLPModelsIpopt.ipopt, PounceTestNLP(; minimize))
+            @test p.status == i.status == :first_order
+            @test lp.iter == p.iter
+            @test lp.x ≈ p.solution atol = 1e-12
+            @test lp.y ≈ p.multipliers atol = 1e-10
+            @test lp.zL ≈ p.multipliers_L atol = 1e-10
+            @test lp.zU ≈ p.multipliers_U atol = 1e-10
+            @test lp.alg_mod == 0 && lp.ls_trials >= 0
+            @test lp.objective ≈ li.objective atol = 1e-8
+            @test lp.x ≈ li.x atol = 1e-7
+            @test lp.y ≈ li.y atol = 1e-6
+            @test lp.zL ≈ li.zL atol = 1e-6
+            @test lp.zU ≈ li.zU atol = 1e-6
+        end
+
+        # No constraints and no bounds: the iterate is filled, the empty
+        # multipliers are left alone.
+        nlp = NLPModelsTest.BROWNDEN()
+        calls = Ref(0)
+        stats = Pounce.pounce(nlp; callback = (n_, s_, st) -> (calls[] += 1; length(st.solution) == 4), QUIET...)
+        @test stats.status == :first_order
+        @test calls[] == stats.iter + 1
     end
 
     @testset "Statistics" begin

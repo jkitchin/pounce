@@ -15,7 +15,11 @@ changes.
   `SolverCore.GenericExecutionStats`; `Pounce.PounceSolver`, `solve!` and
   `reset!` give the reusable-solver interface. Keywords, callback, statuses and
   multiplier signs follow NLPModelsIpopt, checked against it on the same model
-  in both senses. It differs where NLPModelsIpopt is wrong or fragile: options
+  in both senses. The callback takes NLPModelsIpopt 0.11's documented form,
+  `callback(nlp, solver, stats)` with `stats` and the solver's iteration fields
+  updated first, and still accepts the Ipopt-style eleven arguments, chosen with
+  `applicable` as NLPModelsIpopt chooses. Empty `zL0`/`zU0` start a model
+  without bounds, so the `stats` of such a model warm-start it. It differs where NLPModelsIpopt is wrong or fragile: options
   are converted to their registered type (`tol = 1` works; an unknown option
   raises), iterations and residuals are read from the library rather than
   counted in the callback, options never leak from one `solve!` into the next,

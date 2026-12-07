@@ -173,8 +173,11 @@ stats.status, stats.solution, stats.multipliers
 ```
 
 - `x0`, `y0`, `zL0`, `zU0` are starting values; all four together turn on
-  `warm_start_init_point`. `callback` has NLPModelsIpopt's (Ipopt's)
-  signature, and returning `false` stops with `:user`. Other keywords are
+  `warm_start_init_point`; `zL0`/`zU0` may be empty for a model without
+  bounds. `callback(nlp, solver, stats)` sees `stats` and `solver.mu` and
+  friends updated to the current iteration, as in NLPModelsIpopt 0.11; the
+  older Ipopt-style eleven-argument form also works. Returning `false` stops
+  with `:user`. Other keywords are
   POUNCE options, converted to the type each option is registered with, so
   `tol = 1` works and an unknown option raises.
 - Multipliers are as NLPModelsIpopt reports them: `∇f + Jᵀy - zL + zU = 0` for

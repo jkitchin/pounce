@@ -212,10 +212,19 @@ What differs from NLPModelsIpopt:
   NLPModelsIpopt passes `Int32` buffers, which models typed for `Int` (the
   hand-written NLPModelsTest problems, for example) reject.
 
-The multipliers, statuses and callback signature are NLPModelsIpopt's.
-POUNCE-specific return codes map to SolverCore statuses: diverging iterates to
-`:unbounded`, restoration failure to `:stalled`, and invalid problem definitions
-to `:exception`, with the native status in `stats.solver_specific[:internal_msg]`.
+The multipliers and statuses are NLPModelsIpopt's, and so is the callback:
+`callback(nlp, solver, stats)`, with `stats` (iteration, objective, residuals,
+iterate, multipliers) and the solver's `alg_mod`, `mu`, `d_norm`,
+`regularization_size`, `alpha_du`, `alpha_pr` and `ls_trials` updated before
+each call. A callback without that method is called with Ipopt's eleven
+arguments, chosen with `applicable` as NLPModelsIpopt chooses. Empty `zL0` and
+`zU0` are accepted for a model without bounds, whose `stats` carry them empty.
+
+The return codes NLPModelsIpopt leaves at `:unknown` are mapped: diverging
+iterates to `:unbounded`, restoration failure and an error in the step
+computation to `:stalled`, and the invalid-input codes (problem definition,
+option, number, too few degrees of freedom) to `:exception`. The native status
+is in `stats.solver_specific[:internal_msg]`.
 
 ## Native diagnostics
 

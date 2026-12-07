@@ -68,6 +68,26 @@ mutable struct PounceSolver <: SolverCore.AbstractOptimizationSolver
     jac_cols::Vector{Int}
     hess_rows::Vector{Int}
     hess_cols::Vector{Int}
+    # The current iteration's native quantities, as NLPModelsIpopt's
+    # `IpoptSolver` holds them for a `callback(nlp, solver, stats)`.
+    alg_mod::Int
+    mu::Float64
+    d_norm::Float64
+    regularization_size::Float64
+    alpha_du::Float64
+    alpha_pr::Float64
+    ls_trials::Int
+end
+
+function _reset_iteration_info!(solver::PounceSolver)
+    solver.alg_mod = 0
+    solver.mu = NaN
+    solver.d_norm = NaN
+    solver.regularization_size = NaN
+    solver.alpha_du = NaN
+    solver.alpha_pr = NaN
+    solver.ls_trials = 0
+    return solver
 end
 
 function _check_model(nlp::NLPModels.AbstractNLPModel)
@@ -97,6 +117,13 @@ function PounceSolver(nlp::NLPModels.AbstractNLPModel)
         zeros(Int, s.nnzj),
         zeros(Int, s.nnzh),
         zeros(Int, s.nnzh),
+        0,
+        NaN,
+        NaN,
+        NaN,
+        NaN,
+        NaN,
+        0,
     )
     _build!(solver)
     return solver
@@ -216,11 +243,16 @@ keywords match NLPModelsIpopt's `ipopt`:
 
 - `x0`: the starting point (default `nlp.meta.x0`);
 - `y0`, `zL0`, `zU0`: starting multipliers. Giving all four of `x0`, `y0`,
-  `zL0`, `zU0` turns on `warm_start_init_point`;
-- `callback`: called at every iteration as
-  `callback(alg_mod, iter_count, obj_value, inf_pr, inf_du, mu, d_norm,
-  regularization_size, alpha_du, alpha_pr, ls_trials)`; returning `false` stops
-  the solve with status `:user`;
+  `zL0`, `zU0` turns on `warm_start_init_point`. `zL0` and `zU0` may be empty
+  when `nlp` has no bounds, as they are in the `stats` of such a model;
+- `callback`: called at every iteration as `callback(nlp, solver, stats)`, with
+  `stats` updated to the current iteration number, objective, residuals,
+  iterate and multipliers, and `solver` to `alg_mod`, `mu`, `d_norm`,
+  `regularization_size`, `alpha_du`, `alpha_pr` and `ls_trials`. Returning
+  `false` stops the solve with status `:user`. A callback without that method
+  is called Ipopt-style, `callback(alg_mod, iter_count, obj_value, inf_pr,
+  inf_du, mu, d_norm, regularization_size, alpha_du, alpha_pr, ls_trials)`. The
+  form is chosen as NLPModelsIpopt chooses it, with `applicable`;
 - any other keyword is a POUNCE option, converted to the type the option is
   registered with (so `tol = 1` works). An unknown option raises an error.
 
@@ -258,6 +290,10 @@ function _typed_option(name::String, value)
     if kind == Pounce.POUNCE_OPTION_NUMBER && value isa Real && !(value isa Bool)
         return Float64(value)
     elseif kind == Pounce.POUNCE_OPTION_INTEGER && value isa Real && !(value isa Bool) && isinteger(value)
+        # The C setter takes a C int.
+        typemin(Cint) <= value <= typemax(Cint) || throw(
+            ArgumentError("POUNCE option `$name` takes a 32-bit integer, got `$(repr(value))`"),
+        )
         return Int(value)
     elseif kind == Pounce.POUNCE_OPTION_STRING && (value isa AbstractString || value isa Symbol)
         return String(value)
@@ -307,13 +343,55 @@ function _options(nlp, kwargs)
     return options
 end
 
-function _start!(buffer::Vector{Float64}, kwargs, key::Symbol, default)
+function _start!(buffer::Vector{Float64}, kwargs, key::Symbol, default; empty_ok = false)
     value = get(kwargs, key, default)
     value === nothing && return
+    # A model without bounds has empty bound multipliers in its `stats`, and
+    # NLPModelsIpopt accepts them back as a start.
+    if empty_ok && isempty(value)
+        fill!(buffer, 0.0)
+        return
+    end
     length(value) == length(buffer) ||
         throw(ArgumentError("`$key` must have $(length(buffer)) entries"))
     copyto!(buffer, value)
     return
+end
+
+# NLPModelsIpopt's two callback forms, chosen as it chooses them: the
+# documented `callback(nlp, solver, stats)` when that method applies, the
+# Ipopt-style eleven arguments otherwise.
+function _callback(solver::PounceSolver, nlp, stats, callback)
+    callback === nothing && return nothing
+    legacy = !applicable(callback, nlp, solver, stats)
+    problem = solver.problem::Pounce.IpoptProblem
+    n, m = NLPModels.get_nvar(nlp), NLPModels.get_ncon(nlp)
+    x, zL, zU = zeros(n), zeros(n), zeros(n)
+    g, y = zeros(m), zeros(m)
+    bounds = NLPModels.has_bounds(nlp.meta)
+    return function (alg_mod, iter_count, obj_value, inf_pr, inf_du, mu, d_norm,
+                     regularization_size, alpha_du, alpha_pr, ls_trials)
+        SolverCore.set_iter!(stats, Int(iter_count))
+        SolverCore.set_objective!(stats, obj_value)
+        SolverCore.set_residuals!(stats, inf_pr, inf_du)
+        if !legacy
+            Pounce.GetIpoptCurrentIterate(problem, false, n, x, zL, zU, m, g, y)
+            SolverCore.set_solution!(stats, x)
+            SolverCore.set_constraint_multipliers!(stats, y)
+            bounds && SolverCore.set_bounds_multipliers!(stats, zL, zU)
+        end
+        solver.alg_mod = Int(alg_mod)
+        solver.mu = mu
+        solver.d_norm = d_norm
+        solver.regularization_size = regularization_size
+        solver.alpha_du = alpha_du
+        solver.alpha_pr = alpha_pr
+        solver.ls_trials = Int(ls_trials)
+        legacy && return callback(alg_mod, iter_count, obj_value, inf_pr, inf_du, mu,
+                                  d_norm, regularization_size, alpha_du, alpha_pr,
+                                  ls_trials)::Bool
+        return callback(nlp, solver, stats)::Bool
+    end
 end
 
 function SolverCore.solve!(
@@ -336,13 +414,11 @@ function SolverCore.solve!(
     solver.options = options
     _start!(problem.x, kwargs, :x0, NLPModels.get_x0(nlp))
     _start!(problem.mult_g, kwargs, :y0, nothing)
-    _start!(problem.mult_x_L, kwargs, :zL0, nothing)
-    _start!(problem.mult_x_U, kwargs, :zU0, nothing)
-    callback = get(kwargs, :callback, nothing)
-    Pounce.SetIntermediateCallback(
-        problem,
-        callback === nothing ? nothing : (args...) -> callback(args...)::Bool,
-    )
+    no_bounds = !NLPModels.has_bounds(nlp.meta)
+    _start!(problem.mult_x_L, kwargs, :zL0, nothing; empty_ok = no_bounds)
+    _start!(problem.mult_x_U, kwargs, :zU0, nothing; empty_ok = no_bounds)
+    _reset_iteration_info!(solver)
+    Pounce.SetIntermediateCallback(problem, _callback(solver, nlp, stats, get(kwargs, :callback, nothing)))
     start = time()
     Pounce.IpoptSolve(problem)
     status = Pounce.ApplicationReturnStatus(problem.status)
