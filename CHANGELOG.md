@@ -227,6 +227,14 @@ changes.
     23 s.
 
 ### Fixed
+- **Presolve no longer overwrites supplied bound multipliers with its
+  tightened-bound hints.** With `presolve_warm_z_bounds=yes` (the default),
+  a warm start through presolve replaced every supplied zero bound multiplier
+  on a bound Phase 1 tightened with `presolve_bound_mult_init_val` (1.0). At
+  an inactive derived bound that is a complementarity of 1 to 2, which gh#617's
+  coherence test refuses, so the whole block, true multipliers included, fell
+  back to `warm_start_mult_bound_push`. The hints are still computed and
+  reported by `z_warm_starts`, but a supplied value now always wins.
 - **A warm start from a converged answer no longer rebuilds binding
   multipliers from the default barrier (gh#1308 review).** With
   `warm_start_init_point=yes` and `mu_init` left at its default 0.1, the
