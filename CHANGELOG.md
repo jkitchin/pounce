@@ -707,6 +707,30 @@ changes.
     `convex_qp_qgfrdxpn` the substitution took that engine from optimal in
     6,115 iterations to the iteration limit.
   - Recorded as `implied_free_cols`.
+- **Convex presolve folds symmetric LPs (gh#1246, finding 3).** Columns that
+  every row treats alike, with the same cost and box, are interchangeable,
+  and so are rows that see such columns alike. Presolve now finds these
+  classes by colour refinement, solves one LP over the classes, and lifts the
+  answer back exactly: each column takes its class's value, and each row and
+  bound multiplier its class's divided by the class size. Coefficients are
+  compared bit for bit, never within a tolerance. The lift is linear, so an
+  infeasibility certificate lifts the same way.
+  - **On OSA-60**, after the other reductions, columns go 57,591 → 13,740 and
+    rows 10,209 → 2,416. The whole CLI solve goes from 8.0 s to 4.1 s at the
+    same optimum, in 46 iterations where it took 36. The `presolve` crate
+    reaches 15,000 columns on the same model.
+  - **Scope.** LPs only: with a quadratic term the folded objective is not
+    the original's. Interior-point route only (not under
+    `bound_relax_factor` or the active-set engine): the lifted point is a
+    class average, not a vertex. It runs once, last, and only when it would
+    remove at least 5% of the columns and rows. A model with no symmetry
+    costs about one refinement pass.
+  - **Fixture sweep:** empty on both legs. Only `lp_tuff` has a class to
+    fold (2 columns), below the 5% threshold. The fold is pinned by
+    `crates/pounce-convex/tests/issue1246_lp_folding.rs` instead, one fixture
+    per branch.
+  - Recorded as `folded_cols` and `folded_rows`, and in the CLI's presolve
+    line.
 - **Convex presolve removes convex-dominated columns (gh#1246, finding 3).**
   Take three linear columns with the same support that agree in every row but
   one. If one of them lies between the other two in that row and costs

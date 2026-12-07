@@ -194,8 +194,8 @@ fn solve_and_check(prob: &QpProblem, ps: &pounce_convex::presolve::Presolve) {
     let backend = || -> Box<dyn pounce_linsol::SparseSymLinearSolverInterface> {
         Box::new(pounce_feral::FeralSolverInterface::new())
     };
-    let show = |what: &str, sol: &pounce_convex::QpSolution, secs: f64| {
-        let r = sol.kkt_residuals_above_floor(prob);
+    let show = |what: &str, against: &QpProblem, sol: &pounce_convex::QpSolution, secs: f64| {
+        let r = sol.kkt_residuals_above_floor(against);
         println!(
             "{what}: {:?} in {} its, {secs:.1} s, obj {:.12e}; above floor: primal {:.2e} \
              bound {:.2e} dual {:.2e} compl {:.2e}",
@@ -211,8 +211,8 @@ fn solve_and_check(prob: &QpProblem, ps: &pounce_convex::presolve::Presolve) {
     let t = Instant::now();
     let red = pounce_convex::solve_qp_ipm(&ps.reduced, &o, backend);
     let sol = ps.postsolve(&red);
-    show("postsolved", &sol, t.elapsed().as_secs_f64());
-    show("reduced   ", &red, 0.0);
+    show("postsolved", prob, &sol, t.elapsed().as_secs_f64());
+    show("reduced   ", &ps.reduced, &red, 0.0);
     if ps.reduced.n == prob.n {
         // Same columns: where did postsolve move the point, and how does the
         // reduced point sit against the original box?
@@ -233,7 +233,7 @@ fn solve_and_check(prob: &QpProblem, ps: &pounce_convex::presolve::Presolve) {
     }
     let t = Instant::now();
     let plain = pounce_convex::solve_qp_ipm(prob, &o, backend);
-    show("unreduced ", &plain, t.elapsed().as_secs_f64());
+    show("unreduced ", prob, &plain, t.elapsed().as_secs_f64());
 }
 
 fn main() {
@@ -276,8 +276,15 @@ fn main() {
             let s = ps.stats();
             println!("checksum: {:016x}", checksum(&ps.reduced));
             println!(
-                "reduced: {} -> {} vars, {} -> {} rows, {} layers, exit {}",
-                s.orig_vars, s.reduced_vars, s.orig_rows, s.reduced_rows, s.rounds, s.exit
+                "reduced: {} -> {} vars, {} -> {} rows, {} layers, exit {}, folded {} vars / {} rows",
+                s.orig_vars,
+                s.reduced_vars,
+                s.orig_rows,
+                s.reduced_rows,
+                s.rounds,
+                s.exit,
+                s.folded_cols,
+                s.folded_rows
             );
         }
         PresolveOutcome::Infeasible(t) => println!("infeasible: {t}"),

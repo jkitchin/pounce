@@ -598,6 +598,13 @@ enum Reduction {
     /// the global bound recovery reads its multiplier off the reduced cost,
     /// which the strict margin makes nonnegative at every dual optimum.
     ConvexDominated { col: usize, value: f64 },
+    /// An **LP fold** (gh#1246): the whole layer solves one LP over the
+    /// classes of an equitable partition of the columns and rows, and lifts
+    /// its answer back. A whole pass in one entry, like
+    /// [`Reduction::Aggregate`], so it forms a layer of its own and
+    /// `Presolve::postsolve_once` hands it to `crate::fold::postsolve`. See
+    /// [`fold_once`].
+    Fold { plan: Box<crate::fold::FoldPlan> },
     /// An **implied bound side removed** (gh#1246): the rows of the problem,
     /// with the box as it stood when this side was examined, already imply
     /// `col`'s upper (`is_upper`) or lower bound, so the reduced problem
@@ -2047,6 +2054,20 @@ fn presolve_fixpoint_within(
             }
         }
     }
+    // LP folding (gh#1246, finding 3), once, on what the rest of presolve
+    // leaves: a fold merges interchangeable columns and rows, and the fewer
+    // of them there are the cheaper its refinement, so it goes last. Only on
+    // the interior-point route (see `crate::fold`), and not past the deadline.
+    if implied == ImpliedBounds::Drop
+        && !deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        && let Some(mut folded) = fold_once(&current, deadline)
+    {
+        let next = folded.take_reduced();
+        // A fold rewrites the coefficients of the rows it keeps.
+        track.adopt(&mut folded, &current, &next, true);
+        current = std::borrow::Cow::Owned(next);
+        chain.push(folded);
+    }
     // An empty chain means the first round found nothing, and that breaks as
     // `Fixpoint` before the layer cap or the deadline is consulted, so the
     // passthrough layer's own `Fixpoint` is the right exit.
@@ -2124,6 +2145,36 @@ fn aggregate_once(prob: &QpProblem) -> Option<Presolve> {
         orig: Orig::Unset,
         red_shape: None,
         stack: vec![Reduction::Aggregate {
+            plan: Box::new(plan),
+        }],
+        chain: Vec::new(),
+        discarded_infeasibility: None,
+        exit: FixpointExit::Fixpoint,
+        ray: false,
+    })
+}
+
+/// One LP-folding layer over `prob`, or `None` when `prob` has no symmetry
+/// to fold (gh#1246, finding 3). See [`crate::fold`].
+fn fold_once(prob: &QpProblem, deadline: Option<std::time::Instant>) -> Option<Presolve> {
+    let plan = crate::fold::plan(prob, deadline)?;
+    let reduced = crate::fold::reduce(prob, &plan)?;
+    let (n_hat, m_eq_hat, m_ineq_hat) = plan.dims();
+    Some(Presolve {
+        reduced,
+        layer_obj_offset: 0.0,
+        orig_n: prob.n,
+        orig_m_eq: prob.m_eq(),
+        orig_m_ineq: prob.m_ineq(),
+        kept_cols: crate::fold::FoldPlan::representatives(&plan.col_class, n_hat),
+        kept_eq: crate::fold::FoldPlan::representatives(&plan.eq_class, m_eq_hat),
+        kept_ineq: crate::fold::FoldPlan::representatives(&plan.ineq_class, m_ineq_hat),
+        tightened: Vec::new(),
+        undo: None,
+        tail: None,
+        orig: Orig::Unset,
+        red_shape: None,
+        stack: vec![Reduction::Fold {
             plan: Box::new(plan),
         }],
         chain: Vec::new(),
@@ -4560,6 +4611,11 @@ pub struct PresolveStats {
     /// Variables folded onto another by a two-variable equality row
     /// (doubleton aggregation). Each also consumes its row.
     pub aggregated_vars: usize,
+    /// Columns removed by LP folding: merged into a class of interchangeable
+    /// columns that the solver sees as one (gh#1246).
+    pub folded_cols: usize,
+    /// Rows removed by LP folding, likewise.
+    pub folded_rows: usize,
     /// Layers in the reduction chain — how many passes the fixpoint took.
     /// One round contributes one or two (the catalog pass, and an
     /// aggregation when one fired). `1` whenever the handle *is* a single
@@ -4742,12 +4798,21 @@ impl Presolve {
             s.tightened_bounds += ls.tightened_bounds;
             s.relaxed_bounds += ls.relaxed_bounds;
             s.aggregated_vars += ls.aggregated_vars;
+            s.folded_cols += ls.folded_cols;
+            s.folded_rows += ls.folded_rows;
         }
         // The implied-bound pass is a layer of the chain but not a round of
         // the fixpoint: `rounds` is what the `cap-truncated after N layers`
         // and deadline messages report, and it should not move by one
-        // because a bound was found redundant at the end.
-        let relax = self.chain.iter().filter(|l| l.is_relax_layer()).count();
+        // because a bound was found redundant at the end, or the result
+        // folded.
+        let relax = self
+            .chain
+            .iter()
+            .filter(|l| {
+                l.is_relax_layer() || matches!(l.stack.as_slice(), [Reduction::Fold { .. }])
+            })
+            .count();
         s.rounds = (self.chain.len() - relax).max(1);
         s
     }
@@ -4781,6 +4846,11 @@ impl Presolve {
                     // is the same reduction `FixedVar` performs, so it is
                     // counted in the same column.
                     s.fixed_vars += plan.report.n_constant_vars;
+                }
+                Reduction::Fold { plan } => {
+                    let (n, m_eq, m_ineq) = plan.dims();
+                    s.folded_cols += plan.col_class.len() - n;
+                    s.folded_rows += plan.eq_class.len() + plan.ineq_class.len() - m_eq - m_ineq;
                 }
             }
         }
@@ -4904,6 +4974,23 @@ impl Presolve {
                 }
             }
         }
+        // A fold's reduced multiplier is the sum over its class, which lifts
+        // back to the class's members when they share it (gh#1246).
+        if let [Reduction::Fold { plan }] = self.stack.as_slice() {
+            let (n, m_eq, m_ineq) = plan.dims();
+            y = crate::fold::gather_sum(&warm.y, &plan.eq_class, m_eq);
+            z = crate::fold::gather_sum(&warm.z, &plan.ineq_class, m_ineq);
+            let zl = crate::fold::gather_sum(&warm.z_lb, &plan.col_class, n);
+            let zu = crate::fold::gather_sum(&warm.z_ub, &plan.col_class, n);
+            for k in 0..n {
+                z_lb[k] = if red_lb_of(k) > -BOUND_INF {
+                    zl[k]
+                } else {
+                    0.0
+                };
+                z_ub[k] = if red_ub_of(k) < BOUND_INF { zu[k] } else { 0.0 };
+            }
+        }
         let kept_eq = {
             let mut kept = vec![false; self.orig_m_eq];
             for &o in self.kept(1).iter() {
@@ -4936,6 +5023,13 @@ impl Presolve {
             .filter(|(i, _)| !kept_ineq[*i])
             .map(|(_, &v)| v.abs())
             .sum();
+        // A fold drops no row's multiplier: it is summed into its class.
+        let folds = matches!(self.stack.as_slice(), [Reduction::Fold { .. }]);
+        let (dropped_eq_l1, dropped_ineq_l1) = if folds {
+            (0.0, 0.0)
+        } else {
+            (dropped_eq_l1, dropped_ineq_l1)
+        };
         Some((
             crate::ipm::QpWarmStart {
                 x,
@@ -5070,6 +5164,11 @@ impl Presolve {
         // single-elimination catalog.
         let mut out = if let [Reduction::Aggregate { plan }] = self.stack.as_slice() {
             crate::aggregate::postsolve(orig, plan, red, self.ray)
+        } else if let [Reduction::Fold { plan }] = self.stack.as_slice() {
+            // Every column of a fold is the solver's own value, copied to its
+            // class: none is computed, so none is clamped, and the lifted
+            // multipliers already satisfy the original stationarity.
+            return crate::fold::postsolve(plan, red);
         } else {
             self.postsolve_catalog(orig, red)
         };
@@ -5184,7 +5283,7 @@ impl Presolve {
                 // Unreachable: an aggregation layer returned above, before
                 // any of this. Left as a no-op rather than a panic so the
                 // arm can never be the thing that fails a solve.
-                Reduction::Aggregate { .. } => {}
+                Reduction::Aggregate { .. } | Reduction::Fold { .. } => {}
             }
         }
         for r in &self.stack {
