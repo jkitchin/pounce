@@ -17,8 +17,9 @@
 //! likewise over its columns. When a round splits nothing the partition is
 //! **equitable**: every column of class `P` has the same multiset of
 //! coefficients into every row class `Q`, and every row of `Q` the same into
-//! every column class `P`. Rounds compare the multisets through a hash, for
-//! speed, and the settled partition is then checked exactly, bit for bit:
+//! every column class `P`. Rounds compare the multisets through an
+//! order-free hash, kept up to date by difference so that a round costs only
+//! what moved in it, and the settled partition is then checked exactly, bit for bit:
 //! a hash collision makes the fold be refused, never wrong. No tolerance is
 //! used anywhere, so coefficients that differ in the last bit are different
 //! colours.
@@ -55,10 +56,10 @@
 use crate::qp::{BOUND_INF, NEG_INF, POS_INF, QpProblem, QpSolution, Triplet};
 use std::collections::HashMap;
 
-/// Most refinement rounds a fold may take. Each round costs one pass over
-/// the nonzeros; a partition still splitting after this many is abandoned,
-/// since a partition that is not yet equitable cannot be folded.
-const MAX_ROUNDS: usize = 200;
+/// Most refinement rounds a fold may take. A round costs what moved in it,
+/// not a pass over the model, but a partition still splitting after this
+/// many is abandoned, since one that is not yet equitable cannot be folded.
+const MAX_ROUNDS: usize = 1000;
 
 /// Smallest share of columns and rows a fold must remove to be attempted
 /// further. Refinement only ever splits classes, so once a round leaves more
@@ -106,6 +107,43 @@ impl FoldPlan {
     }
 }
 
+/// A cheap multiplicative hasher for [`number`]'s keys, which are integers
+/// (colours and bit patterns) and, in a refinement round, already a mixed
+/// 64-bit hash. std's SipHash defends against adversarial keys, which these
+/// are not, and on thk_63 (18 M nodes a round) it dominated the fold.
+#[derive(Default, Clone, Copy)]
+struct Fast(u64);
+
+impl std::hash::Hasher for Fast {
+    fn finish(&self) -> u64 {
+        mix(self.0)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(v as u64);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+
+impl std::hash::BuildHasher for Fast {
+    type Hasher = Fast;
+    fn build_hasher(&self) -> Fast {
+        Fast(0)
+    }
+}
+
 /// A coefficient as an exact, sign-of-zero-free key.
 fn key(v: f64) -> u64 {
     (v + 0.0).to_bits()
@@ -126,7 +164,7 @@ fn bound_key(v: f64, lower: bool) -> u64 {
 /// is deterministic and each class is numbered after its smallest member's
 /// predecessors: class ids ascend with their representatives.
 fn number<K: std::hash::Hash + Eq>(keys: impl Iterator<Item = K>) -> (Vec<u32>, usize) {
-    let mut ids: HashMap<K, u32> = HashMap::new();
+    let mut ids: HashMap<K, u32, Fast> = HashMap::default();
     let out = keys
         .map(|k| {
             let next = ids.len() as u32;
@@ -167,19 +205,134 @@ fn mix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Split `colour` by the multiset of `(neighbour colour, coefficient)` each
-/// node sees. Returns the new colouring and its class count.
+/// What a node contributes to its neighbour's hash: its colour and the
+/// coefficient between them. A node's hash is the wrapping sum of its
+/// neighbours' contributions, so it does not depend on their order and can be
+/// updated by difference when one neighbour changes colour.
+fn contrib(colour: u32, v: f64) -> u64 {
+    mix(mix(colour as u64) ^ key(v))
+}
+
+/// One side of the refinement (columns or rows): each node's colour and hash,
+/// and each class's size and the hash its members share.
 ///
-/// The multiset is compared through an order-free hash, so a round neither
-/// allocates nor sorts. A collision can only merge two nodes that should
-/// have been split; [`equitable`] catches that once refinement has settled.
-fn refine(colour: &[u32], adj: &[Vec<(u32, f64)>], other: &[u32]) -> (Vec<u32>, usize) {
-    number(adj.iter().zip(colour).map(|(list, &c)| {
-        let h = list.iter().fold(0u64, |h, &(k, v)| {
-            h.wrapping_add(mix(mix(other[k as usize] as u64) ^ key(v)))
-        });
-        (c, h)
-    }))
+/// The invariant, between splits: every member of a class has the class's
+/// hash, except the nodes marked dirty, whose hash changed since. So a split
+/// only has to look at dirty nodes: the rest of a class still agrees with
+/// its recorded hash.
+struct Side {
+    colour: Vec<u32>,
+    hash: Vec<u64>,
+    class_size: Vec<u32>,
+    /// `None` until the class has been split once (the initial colouring
+    /// says nothing about hashes).
+    class_hash: Vec<Option<u64>>,
+    dirty: Vec<u32>,
+    is_dirty: Vec<bool>,
+}
+
+impl Side {
+    fn new(colour: Vec<u32>, classes: usize, adj: &[Vec<(u32, f64)>], other: &[u32]) -> Side {
+        let hash = adj
+            .iter()
+            .map(|l| {
+                l.iter().fold(0u64, |h, &(k, v)| {
+                    h.wrapping_add(contrib(other[k as usize], v))
+                })
+            })
+            .collect();
+        let mut class_size = vec![0u32; classes];
+        for &c in &colour {
+            class_size[c as usize] += 1;
+        }
+        let n = colour.len();
+        Side {
+            colour,
+            hash,
+            class_size,
+            class_hash: vec![None; classes],
+            dirty: (0..n as u32).collect(),
+            is_dirty: vec![true; n],
+        }
+    }
+
+    fn classes(&self) -> usize {
+        self.class_size.len()
+    }
+
+    fn touch(&mut self, i: u32) {
+        if !self.is_dirty[i as usize] {
+            self.is_dirty[i as usize] = true;
+            self.dirty.push(i);
+        }
+    }
+
+    /// Split every class by its dirty members' hashes. Returns each node that
+    /// moved, with the colour it left. Nodes still agreeing with their
+    /// class's hash keep its colour; when none does, the largest group does.
+    fn split(&mut self) -> Vec<(u32, u32)> {
+        let dirty = std::mem::take(&mut self.dirty);
+        // (colour, hash, node), sorted so each class's dirty members, and
+        // within it each hash group, are contiguous.
+        let mut entries: Vec<(u32, u64, u32)> = dirty
+            .iter()
+            .map(|&i| {
+                self.is_dirty[i as usize] = false;
+                (self.colour[i as usize], self.hash[i as usize], i)
+            })
+            .collect();
+        drop(dirty);
+        entries.sort_unstable();
+        let mut moved = Vec::new();
+        for block in entries.chunk_by(|a, b| a.0 == b.0) {
+            let c = block[0].0 as usize;
+            let groups: Vec<&[(u32, u64, u32)]> = block.chunk_by(|a, b| a.1 == b.1).collect();
+            let unchanged = self.class_size[c] as usize - block.len();
+            // The group that keeps colour `c`: the one agreeing with the
+            // class's hash if any member does, else none while members that
+            // did not change remain, else the largest.
+            let keep = match groups
+                .iter()
+                .position(|g| Some(g[0].1) == self.class_hash[c])
+            {
+                Some(k) => Some(k),
+                None if unchanged > 0 => None,
+                None => (0..groups.len()).max_by_key(|&k| (groups[k].len(), std::cmp::Reverse(k))),
+            };
+            if let Some(k) = keep {
+                self.class_hash[c] = Some(groups[k][0].1);
+            }
+            for (k, g) in groups.iter().enumerate() {
+                if Some(k) == keep {
+                    continue;
+                }
+                let new = self.class_size.len() as u32;
+                self.class_size.push(g.len() as u32);
+                self.class_hash.push(Some(g[0].1));
+                self.class_size[c] -= g.len() as u32;
+                for &(_, _, i) in g.iter() {
+                    self.colour[i as usize] = new;
+                    moved.push((i, c as u32));
+                }
+            }
+        }
+        moved
+    }
+}
+
+/// Carry the colour changes of `moved` (nodes of one side, with the colour
+/// each left) into the hashes of their neighbours on the other side.
+fn propagate(moved: &[(u32, u32)], colour: &[u32], adj: &[Vec<(u32, f64)>], other: &mut Side) {
+    for &(i, old) in moved {
+        let new = colour[i as usize];
+        for &(k, v) in &adj[i as usize] {
+            let h = &mut other.hash[k as usize];
+            *h = h
+                .wrapping_sub(contrib(old, v))
+                .wrapping_add(contrib(new, v));
+            other.touch(k);
+        }
+    }
 }
 
 /// Is `colour` equitable over `adj`, compared exactly: does every node see
@@ -227,14 +380,14 @@ pub(crate) fn plan(prob: &QpProblem, deadline: Option<std::time::Instant>) -> Op
     let rows = grouped(entries(), m);
     let cols = grouped(entries().map(|(r, c, v)| (c, r, v)), n);
 
-    let (mut col, mut n_col) = number((0..n).map(|j| {
+    let (col, n_col) = number((0..n).map(|j| {
         (
             key(prob.c[j]),
             bound_key(prob.lb_of(j), true),
             bound_key(prob.ub_of(j), false),
         )
     }));
-    let (mut row, mut n_row) = number((0..m).map(|i| {
+    let (row, n_row) = number((0..m).map(|i| {
         if i < m_eq {
             (0u8, key(prob.b[i]))
         } else {
@@ -243,20 +396,31 @@ pub(crate) fn plan(prob: &QpProblem, deadline: Option<std::time::Instant>) -> Op
     }));
     let too_fine =
         |n_col: usize, n_row: usize| (n_col + n_row) as f64 > (1.0 - MIN_SHRINK) * (n + m) as f64;
+    // Each side's hashes read the other's initial colours; from here on they
+    // move only by difference, as nodes change colour.
+    let mut cs = Side::new(col, n_col, &cols, &row);
+    let mut rs = Side::new(row, n_row, &rows, &cs.colour);
     let mut settled = false;
     for _ in 0..MAX_ROUNDS {
-        if too_fine(n_col, n_row) || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if too_fine(cs.classes(), rs.classes())
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
             return None;
         }
-        let (next_col, next_n_col) = refine(&col, &cols, &row);
-        let (next_row, next_n_row) = refine(&row, &rows, &next_col);
-        let split = next_n_col > n_col || next_n_row > n_row;
-        (col, n_col, row, n_row) = (next_col, next_n_col, next_row, next_n_row);
-        if !split {
+        let moved_cols = cs.split();
+        propagate(&moved_cols, &cs.colour, &cols, &mut rs);
+        let moved_rows = rs.split();
+        propagate(&moved_rows, &rs.colour, &rows, &mut cs);
+        if moved_cols.is_empty() && moved_rows.is_empty() {
             settled = true;
             break;
         }
     }
+    let (n_col, n_row) = (cs.classes(), rs.classes());
+    // Renumber in order of first appearance, so class ids ascend with their
+    // smallest members, as the reduced problem's kept maps require.
+    let (col, _) = number(cs.colour.iter().copied());
+    let (row, _) = number(rs.colour.iter().copied());
     if !settled
         || too_fine(n_col, n_row)
         || !equitable(&col, n_col, &cols, &row)

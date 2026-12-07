@@ -719,12 +719,19 @@ changes.
     rows 10,209 → 2,416. The whole CLI solve goes from 8.0 s to 4.1 s at the
     same optimum, in 46 iterations where it took 36. The `presolve` crate
     reaches 15,000 columns on the same model.
+  - **On the large Mittelmann LPs.** On `dlr1`, folding removes 7.6 M
+    columns and 89 k rows, leaving 786 k columns and 797 k rows; presolve
+    takes 96 s. On `thk_63` it removes 1.25 M columns and 1.49 M rows, and
+    presolve goes from 69 s to 88 s. Refinement is incremental: each node's
+    hash is updated by difference when a neighbour changes class, so a round
+    costs what moved in it. The partition is checked exactly once it
+    settles; a hash collision refuses the fold, never corrupts it.
   - **Scope.** LPs only: with a quadratic term the folded objective is not
     the original's. Interior-point route only (not under
     `bound_relax_factor` or the active-set engine): the lifted point is a
     class average, not a vertex. It runs once, last, and only when it would
-    remove at least 5% of the columns and rows. A model with no symmetry
-    costs about one refinement pass.
+    remove at least 5% of the columns and rows. Refinement stops as soon as
+    it shows it cannot.
   - **Fixture sweep:** empty on both legs. Only `lp_tuff` has a class to
     fold (2 columns), below the 5% threshold. The fold is pinned by
     `crates/pounce-convex/tests/issue1246_lp_folding.rs` instead, one fixture

@@ -41,7 +41,13 @@ fn transport(k: usize, s: f64, d: f64, quadratic: bool) -> QpProblem {
             vec![]
         },
         c: (0..n)
-            .map(|a| if (a / k + a % k).is_multiple_of(2) { 1.0 } else { 2.0 })
+            .map(|a| {
+                if (a / k + a % k).is_multiple_of(2) {
+                    1.0
+                } else {
+                    2.0
+                }
+            })
             .collect(),
         a: vec![],
         b: vec![],
