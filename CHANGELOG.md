@@ -10,6 +10,37 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Convex presolve folds symmetric LPs (gh#1246, finding 3).** Columns that
+  every row treats alike, with the same cost and box, are interchangeable,
+  and so are rows that see such columns alike. Presolve now finds these
+  classes by colour refinement, solves one LP over the classes, and lifts the
+  answer back exactly: each column takes its class's value, and each row and
+  bound multiplier its class's divided by the class size. Coefficients are
+  compared bit for bit, never within a tolerance. The lift is linear, so an
+  infeasibility certificate lifts the same way.
+  - **On OSA-60**, after the other reductions, columns go 57,591 → 13,740 and
+    rows 10,209 → 2,416. The whole CLI solve goes from 8.0 s to 4.1 s at the
+    same optimum, in 46 iterations where it took 36. The `presolve` crate
+    reaches 15,000 columns on the same model.
+  - **On the large Mittelmann LPs.** On `dlr1`, folding removes 7.6 M
+    columns and 89 k rows, leaving 786 k columns and 797 k rows; presolve
+    takes 96 s. On `thk_63` it removes 1.25 M columns and 1.49 M rows, and
+    presolve goes from 69 s to 88 s. Refinement is incremental: each node's
+    hash is updated by difference when a neighbour changes class, so a round
+    costs what moved in it. The partition is checked exactly once it
+    settles; a hash collision refuses the fold, never corrupts it.
+  - **Scope.** LPs only: with a quadratic term the folded objective is not
+    the original's. Interior-point route only (not under
+    `bound_relax_factor` or the active-set engine): the lifted point is a
+    class average, not a vertex. It runs once, last, and only when it would
+    remove at least 5% of the columns and rows. Refinement stops as soon as
+    it shows it cannot.
+  - **Fixture sweep:** empty on both legs. Only `lp_tuff` has a class to
+    fold (2 columns), below the 5% threshold. The fold is pinned by
+    `crates/pounce-convex/tests/issue1246_lp_folding.rs` instead, one fixture
+    per branch.
+  - Recorded as `folded_cols` and `folded_rows`, and in the CLI's presolve
+    line.
 - **Pounce.jl: NLPModels.jl front end.** With NLPModels and SolverCore
   loaded, `Pounce.pounce(nlp)` solves any `AbstractNLPModel` and returns a
   `SolverCore.GenericExecutionStats`; `Pounce.PounceSolver`, `solve!` and
@@ -255,9 +286,10 @@ changes.
   - **One behaviour change.** A model that hit presolve's memory budget
     ("stopped at its memory budget" in the log) can now get further before
     it does, as on the models above.
-  - **Unchanged otherwise.** Below the memory budget the reduced problem is
-    bit-identical to 0.20.0's, and the fixture sweep diffs empty on both
-    legs.
+  - **Unchanged otherwise.** These memory changes alone, below the memory
+    budget, hand the solver a bit-identical reduced problem to 0.20.0's, and
+    the fixture sweep diffs empty on both legs. LP folding, listed under
+    Added, then changes the reduced problem of any model it folds.
 - **Postsolve no longer clamps the solver's own columns into their box
   (gh#1246, finding 5).** Postsolve clamped every column into its original
   box, including the ones the solver returned. An interior-point answer sits
@@ -270,6 +302,12 @@ changes.
   long with presolve on. Only the columns postsolve computes itself are now
   clamped. The solver's are reported as the solver returned them, and the
   postsolved point passes the check (primal 1.1e-11, dual 1.9e-9).
+  A consequence: when presolve dropped a bound side as implied by the rows,
+  the solver never saw that bound, and the postsolved point can now sit
+  about 1e-9 outside it, as an unreduced solve's can (measured on 300 random
+  LPs with a dropped side: up to 2.1e-9 outside, against 1.1e-9 for the
+  unreduced solve and exactly 0 before this change). Clamping those columns
+  would bring back the row residuals above.
   In the fixture sweep, `lp_etamacro` goes from 61 to 30 iterations on both
   legs: its KKT check failed by 7.3e-8 and it was solved again, and now it
   is not. `issue745_netlib_problem` reports its point 1.6e-17 outside one
@@ -732,37 +770,6 @@ changes.
     `convex_qp_qgfrdxpn` the substitution took that engine from optimal in
     6,115 iterations to the iteration limit.
   - Recorded as `implied_free_cols`.
-- **Convex presolve folds symmetric LPs (gh#1246, finding 3).** Columns that
-  every row treats alike, with the same cost and box, are interchangeable,
-  and so are rows that see such columns alike. Presolve now finds these
-  classes by colour refinement, solves one LP over the classes, and lifts the
-  answer back exactly: each column takes its class's value, and each row and
-  bound multiplier its class's divided by the class size. Coefficients are
-  compared bit for bit, never within a tolerance. The lift is linear, so an
-  infeasibility certificate lifts the same way.
-  - **On OSA-60**, after the other reductions, columns go 57,591 → 13,740 and
-    rows 10,209 → 2,416. The whole CLI solve goes from 8.0 s to 4.1 s at the
-    same optimum, in 46 iterations where it took 36. The `presolve` crate
-    reaches 15,000 columns on the same model.
-  - **On the large Mittelmann LPs.** On `dlr1`, folding removes 7.6 M
-    columns and 89 k rows, leaving 786 k columns and 797 k rows; presolve
-    takes 96 s. On `thk_63` it removes 1.25 M columns and 1.49 M rows, and
-    presolve goes from 69 s to 88 s. Refinement is incremental: each node's
-    hash is updated by difference when a neighbour changes class, so a round
-    costs what moved in it. The partition is checked exactly once it
-    settles; a hash collision refuses the fold, never corrupts it.
-  - **Scope.** LPs only: with a quadratic term the folded objective is not
-    the original's. Interior-point route only (not under
-    `bound_relax_factor` or the active-set engine): the lifted point is a
-    class average, not a vertex. It runs once, last, and only when it would
-    remove at least 5% of the columns and rows. Refinement stops as soon as
-    it shows it cannot.
-  - **Fixture sweep:** empty on both legs. Only `lp_tuff` has a class to
-    fold (2 columns), below the 5% threshold. The fold is pinned by
-    `crates/pounce-convex/tests/issue1246_lp_folding.rs` instead, one fixture
-    per branch.
-  - Recorded as `folded_cols` and `folded_rows`, and in the CLI's presolve
-    line.
 - **Convex presolve removes convex-dominated columns (gh#1246, finding 3).**
   Take three linear columns with the same support that agree in every row but
   one. If one of them lies between the other two in that row and costs

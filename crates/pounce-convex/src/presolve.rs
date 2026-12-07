@@ -5194,15 +5194,23 @@ impl Presolve {
         // where it belongs, as the row residual it actually is.
         //
         // Only the columns this layer *computed*. A kept column's value is the
-        // reduced solve's own, judged by that solve against a box that is this
-        // one or inside it, as an unreduced solve's would be, and an unreduced
-        // solve's point is not clamped. Clamping it anyway moves an ulp-level
-        // excursion into every row the column sits in (gh#1246 finding 5): on
-        // proteindesign122trx11p8, 52 363 columns at most `5.2e-15` below
-        // their zero lower bound, in 254 dense rows, turned a postsolved point
-        // with a `1.1e-11` primal residual into one at `2.1e-7`; it failed the
-        // KKT check and the whole model was solved again without presolve,
-        // doubling the solve time.
+        // reduced solve's own, and an unreduced solve's point is not clamped
+        // either. Clamping it anyway moves its excursion into every row the
+        // column sits in (gh#1246 finding 5): on proteindesign122trx11p8,
+        // 52 363 columns at most `5.2e-15` below their zero lower bound, in
+        // 254 dense rows, turned a postsolved point with a `1.1e-11` primal
+        // residual into one at `2.1e-7`; it failed the KKT check and the whole
+        // model was solved again without presolve, doubling the solve time.
+        //
+        // The reduced solve did not necessarily see this layer's box. Where
+        // `relax_implied_bounds` dropped a side as implied by the rows
+        // ([`Reduction::RedundantBound`]), the solve held the column to that
+        // side only through the rows, so the returned point can sit outside it
+        // by the rows' feasibility tolerance, not just by ulps: measured on 300
+        // random LPs with a dropped side, up to `2.1e-9` outside, against
+        // `1.1e-9` for an unreduced solve of the same models. That is accepted
+        // for the same reason: clamping those columns puts the excursion into
+        // the rows instead.
         let mut computed = vec![true; orig.n];
         for &c in self.kept(0).iter() {
             if c < orig.n {
