@@ -190,6 +190,18 @@ changes.
     23 s.
 
 ### Fixed
+- **Active-set SQP no longer certifies a point whose multipliers are not
+  complementary (gh#1309).** The SQP convergence test checked stationarity and
+  feasibility only. So under `warm_start_init_point=yes`, seeding the previous
+  solve's multipliers after a bound had moved ended the next solve at
+  iteration 0, returning the old point as `Solve_Succeeded`: the stale `λ`
+  still cancelled `∇f` at a point that was still feasible. Relaxing
+  `x₁ + x₂ ≤ 1` to `≤ 1.5` returned `(0.5, 0.5)` instead of `(0.75, 0.75)`.
+  The test now also requires each multiplier to vanish where its constraint
+  has slack, and charges in full a multiplier on a side whose bound is
+  infinite. Complementarity is held to the same scaled `tol` as
+  stationarity. A warm start from a genuine KKT point still certifies at
+  iteration 0.
 - **GAMS registration writes a `gamsconfig.yaml` that parses for any launcher
   path.** `gamsconfig_snippet()` wrote `scriptName` as a plain YAML scalar, so
   a path containing `: ` or starting with `- ` made the file unparseable, and
