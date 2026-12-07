@@ -59,14 +59,9 @@ function _apply_bound_updates!(model::Optimizer)
     return true
 end
 
-function _setup_inner(model::Optimizer)::Pounce.IpoptProblem
-    if model.native.problem !== nothing &&
-       model.native.revision == model.data.revision &&
-       model.native.options_revision == model.options_revision
-        if _apply_bound_updates!(model)
-            return model.native.problem
-        end
-    end
+# Row bounds in native row order: QP block, oracles, NLP block, complementarity.
+# Sensitivity mode's parameter pin rows, which come last, are not included.
+function _native_row_bounds(model::Optimizer)
     g_L, g_U = copy(model.data.qp_data.g_L), copy(model.data.qp_data.g_U)
     for (_, s) in model.data.vector_nonlinear_oracle_constraints
         append!(g_L, s.set.l)
@@ -78,6 +73,18 @@ function _setup_inner(model::Optimizer)::Pounce.IpoptProblem
     end
     append!(g_L, fill(-Inf, _num_complementarity_rows(model)))
     append!(g_U, fill(Inf, _num_complementarity_rows(model)))
+    return g_L, g_U
+end
+
+function _setup_inner(model::Optimizer)::Pounce.IpoptProblem
+    if model.native.problem !== nothing &&
+       model.native.revision == model.data.revision &&
+       model.native.options_revision == model.options_revision
+        if _apply_bound_updates!(model)
+            return model.native.problem
+        end
+    end
+    g_L, g_U = _native_row_bounds(model)
     # Sensitivity mode: parameter columns are free, and pinned by these rows.
     k = model.evaluator.num_pins
     p = _parameter_values(model, k)
@@ -304,10 +311,12 @@ function _optimize!(model::Optimizer)
         _solve_with_session!(model, inner)
         return
     end
+    _stage_working_set!(model, inner)
     Pounce.IpoptSolve(inner)
     model.result.problem = inner
     model.result.barrier_iterations = Pounce.GetIpoptIterCount(inner)
     model.result.native_solve_time = Pounce.GetIpoptSolveTime(inner)
+    _capture_working_set!(model, inner)
     return
 end
 

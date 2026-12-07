@@ -31,6 +31,8 @@ function __init__()
     setglobal!(Pounce, :ForwardObjectiveValue, ForwardObjectiveValue)
     setglobal!(Pounce, :ReducedHessian, ReducedHessian)
     setglobal!(Pounce, :ReducedHessianResult, ReducedHessianResult)
+    setglobal!(Pounce, :WarmStartWorkingSet, WarmStartWorkingSet)
+    setglobal!(Pounce, :WorkingSetWarmStarted, WorkingSetWarmStarted)
     setglobal!(Pounce, :MOI, MOI)
     return
 end

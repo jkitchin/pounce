@@ -143,6 +143,16 @@ Base.@kwdef mutable struct _SolveResult
     statistics_available::Bool = true
     forward_step::Union{Nothing,Vector{Float64}} = nothing
     reduced_hessian::Union{Nothing,Matrix{Float64}} = nothing
+    # Whether this solve was seeded with the previous SQP working set.
+    working_set_warm_started::Bool = false
+end
+
+# What an active-set SQP solve leaves for the next one: its working set, in the
+# native problem's variable and row order, and its primal solution.
+struct _WorkingSetCache
+    bounds::Vector{Cint}
+    constraints::Vector{Cint}
+    x::Vector{Float64}
 end
 
 """
@@ -163,6 +173,11 @@ Base.@kwdef mutable struct Optimizer <: MOI.AbstractOptimizer
     callback::Union{Nothing,Function} = nothing
     callback_state::_CallbackState = _CallbackState()
     sensitivity::Bool = false
+    # SQP working-set warm start (WarmStartWorkingSet). The cache outlives
+    # results, bound, right-hand-side and parameter changes; a structural
+    # change and MOI.empty! drop it.
+    warm_start_working_set::Bool = true
+    working_set::Union{Nothing,_WorkingSetCache} = nothing
 end
 
 # A sensitivity solve runs on a session, not on `model.native.problem`.
@@ -212,6 +227,8 @@ function _model_changed!(
     model.data.revision += 1
     if structure
         model.data.structure_revision += 1
+        # A working set is over the old variables and rows.
+        model.working_set = nothing
     end
     if structure || bounds
         model.data.bounds_revision += 1

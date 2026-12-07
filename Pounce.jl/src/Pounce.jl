@@ -8,6 +8,7 @@ global NativeResiduals, RestorationStatistics, FiniteDifferenceHessianStatistics
 global VariableMetadata, ConstraintMetadata
 global EnableSensitivity, ForwardConstraintSet, ForwardVariablePrimal, ForwardObjectiveValue
 global ReducedHessian, ReducedHessianResult
+global WarmStartWorkingSet, WorkingSetWarmStarted
 # Populated by the NLPModels extension when NLPModels and SolverCore are loaded.
 global PounceSolver
 
@@ -109,6 +110,7 @@ include("complementarity.jl")
 include("bounds.jl")
 include("metadata.jl")
 include("sensitivity.jl")
+include("working_set.jl")
 function column end
 
 """

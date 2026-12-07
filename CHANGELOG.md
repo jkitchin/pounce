@@ -44,6 +44,26 @@ changes.
   The low-level wrapper gains the session statistics getters
   (`IpoptSolverGetIterCount` and friends, gated on
   `Pounce.supports_session_statistics()`).
+- **Pounce.jl: automatic SQP working-set warm start.** Under
+  `algorithm=active-set-sqp`, a successful `optimize!` keeps its QP working set
+  and primal solution. The next solve stages them when only bounds, right-hand
+  sides or parameter values changed. Statuses the new bounds no longer support
+  are demoted first, because the library refuses a whole working set over one
+  false claim. A structural edit, a change of objective sense, `MOI.empty!`, a
+  solve that did not succeed, or `Pounce.WarmStartWorkingSet()` set to `false`
+  drops the saved state;
+  `Pounce.WorkingSetWarmStarted()` reports whether a solve used it. On a
+  30-variable chain re-solved after right-hand-side changes, each re-solve
+  takes 2 SQP iterations against 5 cold, reaching the same optimum. The
+  previous multipliers are deliberately not passed, and a user-set
+  `warm_start_init_point=yes` disables the warm start. With multipliers seeded
+  under that option alongside a staged working set, the native SQP stops at
+  iteration 0 and reports `Solve_Succeeded` at the previous point after a
+  right-hand side moved: on min (x1-2)² + (x2-2)² s.t. x1 + x2 <= u, re-solved
+  from u = 1 at u = 1.5, it returns (0.5, 0.5) instead of (0.75, 0.75). The
+  low-level wrapper gains `IpoptGetWorkingSet`, `IpoptSetWarmStartWorkingSet`,
+  `IpoptClearWarmStartWorkingSet`, the `POUNCE_WS_*` statuses and
+  `Pounce.supports_working_set()`.
 - **Post-solve statistics for C sessions.** `IpoptCreateSolver` consumes the
   `IpoptProblem`, so a session could not call `GetIpoptIterCount` or any other
   post-solve accessor. `IpoptSolverGetIterCount`, `IpoptSolverGetSolveTime`,
