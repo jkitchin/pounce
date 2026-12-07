@@ -79,6 +79,7 @@ from .base import (
     uses_homotopy,
     uses_lsq_init,
     uses_predictor,
+    warm_options,
 )
 
 #: Candidates a racing arm draws per step, and the per-candidate
@@ -461,7 +462,7 @@ class PounceAdapter(SolverAdapter):
             # enabling options still have to be installed on the Problem.
             ws = kwargs.pop("warm_start", None)
             if ws is not None:
-                for key, val in ws.options().items():
+                for key, val in warm_options(arm, ws.options()).items():
                     prob.add_option(key, val)
                 sk = ws.solve_kwargs()
                 sk.pop("working_set", None)

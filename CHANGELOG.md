@@ -252,8 +252,10 @@ changes.
   carry such entries routinely. A negative entry within
   `1e-12 · max(1, ‖z‖∞)` of zero is now unseeded, like an exact `0`, and
   rebuilt as `μ/slack`. Clearly negative entries still refuse their block.
-  A refused block now also prints a warning at `print_level >= 4`, where
-  before it was visible only in `warm_start_diagnostics()`.
+  A refused block now also adds a `warm_start_bound_duals_rejected` warning,
+  printed as `WARNING:` at `print_level >= 1` and listed in the solve's
+  `warnings`, where before it was visible only in
+  `warm_start_diagnostics()`.
 - **Active-set SQP no longer certifies a point whose multipliers are not
   complementary (gh#1309).** The SQP convergence test checked stationarity and
   feasibility only. So under `warm_start_init_point=yes`, seeding the previous
