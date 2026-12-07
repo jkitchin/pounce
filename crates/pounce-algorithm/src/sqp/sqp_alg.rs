@@ -749,9 +749,11 @@ impl SqpAlgorithm {
             // average, `s_d = 1` and nothing changes, which covers the #358
             // sweep above.
             let s_d = dual_scale(&iter.lambda_g, &iter.lambda_x, &xl, &xu);
+            // Complementarity is held to the same scaled `tol` (gh#1309).
             if kkt.stationarity / s_d <= self.opts.tol
                 && kkt.stationarity <= self.opts.dual_inf_tol
                 && kkt.constr_viol <= self.opts.constr_viol_tol
+                && kkt.complementarity / s_d <= self.opts.tol
             {
                 // First-order KKT is necessary and not sufficient. Before
                 // reporting success on an indefinite Lagrangian, look for a
@@ -2108,6 +2110,10 @@ fn descent_ray_step(ray: &[Number], grad_f: &[Number], n: usize) -> Option<Vec<N
 pub(crate) struct KktError {
     pub stationarity: Number,
     pub constr_viol: Number,
+    /// Largest `|multiplier| × slack` over the rows and bounds, where a
+    /// multiplier is charged against the side its sign selects and in full
+    /// when that side is infinite (see `check_kkt`). Zero at a KKT point.
+    pub complementarity: Number,
 }
 
 /// Fraction of the linearized ℓ1 violation an elastic step must remove to be
@@ -3617,6 +3623,69 @@ pub(crate) fn check_kkt(
     }
     let stat_max = crate::sqp::line_search::inf_norm(&stat);
 
+    // Complementarity (gh#1309). Stationarity and feasibility alone do not
+    // make a KKT point: a multiplier must also vanish where its constraint has
+    // slack, and point the right way. Without this term a feasible point plus
+    // multipliers that merely cancel `∇f` passed as converged — a user-seeded
+    // `λ` from the previous solve after a bound moved, which ended that solve
+    // at iteration 0 on the old point, and the blended
+    // `(1 − α)λ_k + αλ_qp` multipliers a short step leaves behind.
+    //
+    // Sign convention (the stationarity above): `λ_g > 0` pairs with the
+    // row's upper bound and `λ_g < 0` with its lower, `λ_x > 0` with the
+    // variable's lower bound and `λ_x < 0` with its upper. A multiplier on a
+    // side whose bound is infinite has no slack to be complementary to and
+    // is charged in full. Violated sides contribute nothing here; the
+    // violation is `constr_viol`'s.
+    let side = |lam: Number, slack_pos: Number, fin_pos: bool, slack_neg: Number, fin_neg: bool| {
+        if lam > 0.0 {
+            if fin_pos {
+                lam * slack_pos.max(0.0)
+            } else {
+                lam
+            }
+        } else if lam < 0.0 {
+            if fin_neg {
+                -lam * slack_neg.max(0.0)
+            } else {
+                -lam
+            }
+        } else {
+            0.0
+        }
+    };
+    // A non-finite multiplier makes this term `NaN` and nothing else: the
+    // primal flag above is about the iterate, and stationarity already
+    // carries a `NaN` dual through `inf_norm`.
+    let mut compl = 0.0_f64;
+    let mut dual_nonfinite = false;
+    for i in 0..m {
+        let up = bu_c[i] < NLP_UPPER_BOUND_INF;
+        let lo = bl_c[i] > NLP_LOWER_BOUND_INF;
+        let r = side(
+            iter.lambda_g[i],
+            bu_c[i] - c_vals[i],
+            up,
+            c_vals[i] - bl_c[i],
+            lo,
+        );
+        dual_nonfinite |= !iter.lambda_g[i].is_finite();
+        compl = compl.max(r);
+    }
+    for j in 0..n {
+        let lo = xl[j] > NLP_LOWER_BOUND_INF;
+        let up = xu[j] < NLP_UPPER_BOUND_INF;
+        let r = side(
+            iter.lambda_x[j],
+            iter.x[j] - xl[j],
+            lo,
+            xu[j] - iter.x[j],
+            up,
+        );
+        dual_nonfinite |= !iter.lambda_x[j].is_finite();
+        compl = compl.max(r);
+    }
+
     // An iterate or a constraint value that is not finite makes every residual
     // computed from it meaningless, whichever way the arithmetic happens to
     // reduce: `+inf - inf` is `NaN`, but `(bl - inf).max(0.0)` is a tidy `0.0`
@@ -3627,12 +3696,14 @@ pub(crate) fn check_kkt(
         return KktError {
             stationarity: Number::NAN,
             constr_viol: Number::NAN,
+            complementarity: Number::NAN,
         };
     }
 
     KktError {
         stationarity: stat_max,
         constr_viol: viol,
+        complementarity: if dual_nonfinite { Number::NAN } else { compl },
     }
 }
 
@@ -3759,6 +3830,9 @@ mod kkt_nan_tests {
         // Feasibility genuinely holds at this x, and saying so is correct —
         // the flag is about the *primal* iterate, not about the duals.
         assert_eq!(k.constr_viol, 0.0);
+        // gh#1309: and the complementarity term must not reduce it to 0.0
+        // either (neither `λ > 0` nor `λ < 0` holds for a `NaN`).
+        assert!(k.complementarity.is_nan());
     }
 }
 

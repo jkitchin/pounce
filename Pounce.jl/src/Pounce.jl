@@ -9,6 +9,8 @@ global VariableMetadata, ConstraintMetadata
 global EnableSensitivity, ForwardConstraintSet, ForwardVariablePrimal, ForwardObjectiveValue
 global ReducedHessian, ReducedHessianResult
 global WarmStartWorkingSet, WorkingSetWarmStarted
+# Populated by the NLPModels extension when NLPModels and SolverCore are loaded.
+global PounceSolver
 
 # Set at runtime, never serialize an absolute library path or a dlopen handle
 # into Julia's precompile cache. Calls name this library explicitly, so Ipopt.jl
@@ -136,5 +138,13 @@ The curvature `d²f*/dp²` of the optimal value in the JuMP parameters, with the
 parameters as `JuMP.VariableRef`s. Needs JuMP loaded.
 """
 function reduced_hessian end
+
+"""
+    pounce(nlp::NLPModels.AbstractNLPModel; kwargs...)
+
+Solve an NLPModels.jl model and return a `SolverCore.GenericExecutionStats`.
+Needs NLPModels and SolverCore loaded; see the method's documentation.
+"""
+function pounce end
 
 end # module Pounce

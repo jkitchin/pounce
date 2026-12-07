@@ -775,3 +775,25 @@ end
    Internal_Error                     = -199
 )
 #!format:on
+
+"""Value type of an option not registered by the loaded library."""
+const POUNCE_OPTION_UNKNOWN = Cint(0)
+"""Value type of a numeric option (`AddIpoptNumOption`)."""
+const POUNCE_OPTION_NUMBER = Cint(1)
+"""Value type of an integer option (`AddIpoptIntOption`)."""
+const POUNCE_OPTION_INTEGER = Cint(2)
+"""Value type of a string option (`AddIpoptStrOption`)."""
+const POUNCE_OPTION_STRING = Cint(3)
+
+"""
+    GetPounceOptionType(keyword::AbstractString) -> Cint
+
+The value type the loaded library registers `keyword` with:
+`POUNCE_OPTION_NUMBER`, `POUNCE_OPTION_INTEGER` or `POUNCE_OPTION_STRING`, or
+`POUNCE_OPTION_UNKNOWN` for an option this build does not have. It is a property
+of the build, so no problem is needed. Use it to pick the setter for a value
+whose Julia type does not say, such as `tol = 1`.
+"""
+function GetPounceOptionType(keyword::AbstractString)
+    return @ccall libpounce.GetPounceOptionType(C_NULL::Ptr{Cvoid}, keyword::Cstring)::Cint
+end

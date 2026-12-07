@@ -156,6 +156,44 @@ Changing the setting drops the current result; `MOI.empty!` keeps it. See
 `test/sensitivity_moi.jl`, which checks every result against finite-difference
 re-solves.
 
+## NLPModels.jl
+
+With NLPModels and SolverCore loaded, `Pounce.pounce(nlp)` solves any
+`AbstractNLPModel` (ADNLPModels, CUTEst, NLPModelsJuMP, hand-written models)
+and returns a `SolverCore.GenericExecutionStats`. The interface follows
+NLPModelsIpopt, so switching is one word:
+
+```julia
+using ADNLPModels, NLPModels, SolverCore
+import Pounce
+nlp = ADNLPModel(x -> (x[1] - 1)^2 + 100(x[2] - x[1]^2)^2, [-1.2, 1.0],
+                 x -> [x[1]^2 + x[2]^2], [-Inf], [1.0])
+stats = Pounce.pounce(nlp; print_level = 0)   # was: ipopt(nlp; print_level = 0)
+stats.status, stats.solution, stats.multipliers
+```
+
+- `x0`, `y0`, `zL0`, `zU0` are starting values; all four together turn on
+  `warm_start_init_point`; `zL0`/`zU0` may be empty for a model without
+  bounds. `callback(nlp, solver, stats)` sees `stats` and `solver.mu` and
+  friends updated to the current iteration, as in NLPModelsIpopt 0.11; the
+  older Ipopt-style eleven-argument form also works. Returning `false` stops
+  with `:user`. Other keywords are
+  POUNCE options, converted to the type each option is registered with, so
+  `tol = 1` works and an unknown option raises.
+- Multipliers are as NLPModelsIpopt reports them: `∇f + Jᵀy - zL + zU = 0` for
+  the declared objective, in both senses. A maximization is solved with
+  `obj_scaling_factor = -1`, and a given scaling factor is negated.
+- `stats.iter`, `primal_feas` and `dual_feas` come from the library after the
+  solve. `stats.solver_specific` has `:internal_msg`, `:native_solve_time`,
+  `:restoration` and `:linear_solver`.
+- For repeated solves, `solver = Pounce.PounceSolver(nlp)` then
+  `SolverCore.solve!(solver, nlp; kwargs...)`. `SolverCore.reset!(solver, nlp2)`
+  switches to a model of the same shape, applying new bounds in place when
+  `Pounce.supports_bound_updates()`. Changed options get a fresh native
+  handle, so an option never leaks into the next solve.
+- Models must have `Float64` data in `Vector` storage. Least-squares models
+  (`AbstractNLSModel`) are not handled yet.
+
 ## Options and starts
 
 With `hessian_approximation="limited-memory"`, the wrapper automatically tells

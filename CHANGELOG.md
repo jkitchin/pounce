@@ -10,6 +10,23 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Pounce.jl: NLPModels.jl front end.** With NLPModels and SolverCore
+  loaded, `Pounce.pounce(nlp)` solves any `AbstractNLPModel` and returns a
+  `SolverCore.GenericExecutionStats`; `Pounce.PounceSolver`, `solve!` and
+  `reset!` give the reusable-solver interface. Keywords, callback, statuses and
+  multiplier signs follow NLPModelsIpopt, checked against it on the same model
+  in both senses. The callback takes NLPModelsIpopt 0.11's documented form,
+  `callback(nlp, solver, stats)` with `stats` and the solver's iteration fields
+  updated first, and still accepts the Ipopt-style eleven arguments, chosen with
+  `applicable` as NLPModelsIpopt chooses. Empty `zL0`/`zU0` start a model
+  without bounds, so the `stats` of such a model warm-start it. It differs where NLPModelsIpopt is wrong or fragile: options
+  are converted to their registered type (`tol = 1` works; an unknown option
+  raises), iterations and residuals are read from the library rather than
+  counted in the callback, options never leak from one `solve!` into the next,
+  `reset!` updates bounds in place, and structure callbacks get `Vector{Int}`.
+  NLPModelsIpopt's `Int32` buffers make it fail on every hand-written
+  NLPModelsTest problem but one. The low-level wrapper gains
+  `GetPounceOptionType` and the `POUNCE_OPTION_*` constants.
 - **Pounce.jl: parametric sensitivity through MOI and JuMP.** With
   `Pounce.EnableSensitivity()`, each `MOI.Parameter` is lifted to a free column
   pinned by an equality row and the solve runs on a native sensitivity session,
@@ -210,6 +227,18 @@ changes.
     23 s.
 
 ### Fixed
+- **Active-set SQP no longer certifies a point whose multipliers are not
+  complementary (gh#1309).** The SQP convergence test checked stationarity and
+  feasibility only. So under `warm_start_init_point=yes`, seeding the previous
+  solve's multipliers after a bound had moved ended the next solve at
+  iteration 0, returning the old point as `Solve_Succeeded`: the stale `λ`
+  still cancelled `∇f` at a point that was still feasible. Relaxing
+  `x₁ + x₂ ≤ 1` to `≤ 1.5` returned `(0.5, 0.5)` instead of `(0.75, 0.75)`.
+  The test now also requires each multiplier to vanish where its constraint
+  has slack, and charges in full a multiplier on a side whose bound is
+  infinite. Complementarity is held to the same scaled `tol` as
+  stationarity. A warm start from a genuine KKT point still certifies at
+  iteration 0.
 - **GAMS registration writes a `gamsconfig.yaml` that parses for any launcher
   path.** `gamsconfig_snippet()` wrote `scriptName` as a plain YAML scalar, so
   a path containing `: ` or starting with `- ` made the file unparseable, and
