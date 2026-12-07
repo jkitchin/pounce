@@ -414,15 +414,17 @@ impl BoxRefinements {
     }
 
     /// Charge `layer`'s bound tightenings against the budget. A layer records
-    /// at most one [`Reduction::BoundTightening`] per `(column, side)`, so
+    /// at most one [`Tightening`] per `(column, side)`, so
     /// this is one decrement per box side actually refined.
     fn charge(&mut self, layer: &Presolve) {
-        for r in &layer.stack {
-            if let Reduction::BoundTightening { col, is_upper, .. } = *r {
-                let side = if is_upper { &mut self.ub } else { &mut self.lb };
-                if let Some(r) = side.get_mut(col) {
-                    *r = r.saturating_sub(1);
-                }
+        for t in &layer.tightened {
+            let side = if t.is_upper() {
+                &mut self.ub
+            } else {
+                &mut self.lb
+            };
+            if let Some(r) = side.get_mut(t.col()) {
+                *r = r.saturating_sub(1);
             }
         }
     }
@@ -433,6 +435,70 @@ impl BoxRefinements {
     fn remap(&mut self, kept_cols: &[usize]) {
         self.ub = kept_cols.iter().map(|&c| self.ub[c]).collect();
         self.lb = kept_cols.iter().map(|&c| self.lb[c]).collect();
+    }
+}
+
+/// A **tightened bound**: row `row` implies a bound on `col` strictly
+/// inside its declared box, so the box is shrunk in the reduced problem
+/// (the variable is *kept*, not removed). Postsolve handles the dual:
+/// if the tightened bound is active at the optimum while the original
+/// bound is slack, its multiplier is re-attributed to the source row
+/// (the multiplier on a non-real bound belongs to the constraint that
+/// implied it). See [`Presolve::postsolve`]'s global bound recovery.
+///
+/// Kept beside a layer's [`Reduction`] stack rather than in it (gh#1246). A
+/// chain retains every layer's records until postsolve, and on a model whose
+/// bounds propagate along long chains most of them are tightenings: often a
+/// share of the whole box per round, for 32 rounds. As a `Reduction` variant
+/// each one cost the enum's 40 bytes; here it is 16. The records keep the
+/// order they were derived in, which is the order postsolve adds their
+/// re-attributed multipliers to the source rows.
+#[derive(Clone, Copy)]
+struct Tightening {
+    col: u32,
+    /// The source row, with [`Tightening::UPPER`] and [`Tightening::EQUALITY`]
+    /// in its two high bits.
+    row_flags: u32,
+    /// Source-row coefficient `a_{row,col}`.
+    coef: f64,
+}
+
+impl Tightening {
+    /// Tightened the upper bound (else the lower).
+    const UPPER: u32 = 1 << 31;
+    /// The source row is an equality (else an inequality).
+    const EQUALITY: u32 = 1 << 30;
+
+    fn new(col: usize, row: usize, is_equality: bool, coef: f64, is_upper: bool) -> Self {
+        let (col, row) = (
+            u32::try_from(col).expect("column index exceeds u32"),
+            u32::try_from(row).expect("row index exceeds u32"),
+        );
+        assert!(row < Self::EQUALITY, "row index exceeds 2^30");
+        let mut row_flags = row;
+        if is_upper {
+            row_flags |= Self::UPPER;
+        }
+        if is_equality {
+            row_flags |= Self::EQUALITY;
+        }
+        Tightening {
+            col,
+            row_flags,
+            coef,
+        }
+    }
+    fn col(&self) -> usize {
+        self.col as usize
+    }
+    fn row(&self) -> usize {
+        (self.row_flags & !(Self::UPPER | Self::EQUALITY)) as usize
+    }
+    fn is_upper(&self) -> bool {
+        self.row_flags & Self::UPPER != 0
+    }
+    fn is_equality(&self) -> bool {
+        self.row_flags & Self::EQUALITY != 0
     }
 }
 
@@ -495,22 +561,6 @@ enum Reduction {
     /// which the sign conditions make valid by construction (recovered in
     /// the global bound pass from where the variable lands).
     DominatedColumn { col: usize, value: f64 },
-    /// A **tightened bound**: row `row` implies a bound on `col` strictly
-    /// inside its declared box, so the box is shrunk in the reduced problem
-    /// (the variable is *kept*, not removed). Postsolve handles the dual:
-    /// if the tightened bound is active at the optimum while the original
-    /// bound is slack, its multiplier is re-attributed to the source row
-    /// (the multiplier on a non-real bound belongs to the constraint that
-    /// implied it). See [`Presolve::postsolve`]'s global bound recovery.
-    BoundTightening {
-        col: usize,
-        row: usize,
-        is_equality: bool,
-        /// Source-row coefficient `a_{row,col}`.
-        coef: f64,
-        /// Tightened the upper bound? (else lower.)
-        is_upper: bool,
-    },
     /// **Doubleton-equality aggregation** (gh #494): a batch of two-variable
     /// equality rows `a₁·x + a₂·y = b`, each folding one of its columns onto
     /// the other as `x = α·y + β` with no anchoring requirement, iterated to
@@ -652,6 +702,9 @@ pub struct Presolve {
     kept_eq: Vec<usize>,
     /// `kept_ineq[reduced_ineq_row] = orig_ineq_row`.
     kept_ineq: Vec<usize>,
+    /// The bounds this layer tightened, in the order it derived them
+    /// ([`Tightening`]). Empty for every layer but a catalog pass.
+    tightened: Vec<Tightening>,
     /// For a chain layer, what its round changed ([`Undo`]); the layer's
     /// input and its `kept_*` maps are rebuilt from it, and those maps are
     /// not stored. Read the maps through [`Self::kept`].
@@ -758,8 +811,8 @@ struct State {
 /// What a chain layer changed, so its input can be rebuilt from its output.
 ///
 /// Indices in `gone_*` are in the layer's input space, ascending, with the
-/// dropped entry's data and base index; `d_*` are `(reduced index, before,
-/// after)` for surviving entries whose value changed. `prev_view` is set when
+/// dropped entry's data and base index; `d_*` are the surviving entries whose
+/// value changed, by reduced index, with the value before ([`Diffs`]). `prev_view` is set when
 /// the output starts a new base (an aggregation), and is the input's view.
 #[derive(Clone, Default)]
 struct Undo {
@@ -774,12 +827,35 @@ struct Undo {
     gone_ineq: Vec<u32>,
     gone_ineq_base: Vec<u32>,
     gone_h: Vec<f64>,
-    d_c: Vec<(u32, f64, f64)>,
-    d_lb: Vec<(u32, f64, f64)>,
-    d_ub: Vec<(u32, f64, f64)>,
-    d_b: Vec<(u32, f64, f64)>,
-    d_h: Vec<(u32, f64, f64)>,
+    d_c: Diffs,
+    d_lb: Diffs,
+    d_ub: Diffs,
+    d_b: Diffs,
+    d_h: Diffs,
     prev_view: Option<View>,
+}
+
+/// The entries of one vector a layer changed: reduced index and the value
+/// before the layer, as two arrays (12 bytes an entry).
+///
+/// The backward walk restores `before` and needs nothing else. These records
+/// are most of what a chain retains on a model whose bounds propagate along
+/// long chains — every round re-tightens a share of the box — so they once
+/// also carried the `after` value, which nothing read, as a padded
+/// `(u32, f64, f64)` of 24 bytes (gh#1246).
+#[derive(Clone, Default)]
+struct Diffs {
+    idx: Vec<u32>,
+    before: Vec<f64>,
+}
+
+impl Diffs {
+    fn len(&self) -> usize {
+        self.idx.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.idx.is_empty()
+    }
 }
 
 /// The reduced problem's dimensions, once the problem itself has moved on
@@ -906,14 +982,17 @@ impl Undo {
                 .collect()
         };
         let diff = |before: &[f64], after: &[f64], kept: &[usize], dflt_b: f64, dflt_a: f64| {
-            let mut d = Vec::new();
+            let mut d = Diffs::default();
             for (i, &k) in kept.iter().enumerate() {
                 let o = before.get(k).copied().unwrap_or(dflt_b);
                 let n = after.get(i).copied().unwrap_or(dflt_a);
                 if o.to_bits() != n.to_bits() {
-                    d.push((i as u32, o, n));
+                    d.idx.push(i as u32);
+                    d.before.push(o);
                 }
             }
+            d.idx.shrink_to_fit();
+            d.before.shrink_to_fit();
             d
         };
         let ninf = crate::qp::NEG_INF;
@@ -972,12 +1051,7 @@ impl Undo {
             || !self.d_ub.is_empty()
             || self.gone_lb.iter().any(|&v| v > -BOUND_INF)
             || self.gone_ub.iter().any(|&v| v < BOUND_INF);
-        let expand = |red: &[f64],
-                      gone: &[u32],
-                      vals: &[f64],
-                      len: usize,
-                      d: &[(u32, f64, f64)],
-                      dflt: f64| {
+        let expand = |red: &[f64], gone: &[u32], vals: &[f64], len: usize, d: &Diffs, dflt: f64| {
             let mut out = Vec::with_capacity(len);
             let (mut g, mut r) = (0, 0);
             let mut pos = Vec::with_capacity(len - gone.len()); // reduced index → input index
@@ -991,7 +1065,7 @@ impl Undo {
                     r += 1;
                 }
             }
-            for &(i, before, _) in d {
+            for (&i, &before) in d.idx.iter().zip(&d.before) {
                 out[pos[i as usize]] = before;
             }
             out
@@ -1061,7 +1135,7 @@ impl Undo {
     fn bytes(&self) -> usize {
         4 * (self.gone_cols.len() * 2 + self.gone_eq.len() * 2 + self.gone_ineq.len() * 2)
             + 8 * (self.gone_cols.len() * 3 + self.gone_eq.len() + self.gone_ineq.len())
-            + 20 * (self.d_c.len()
+            + 12 * (self.d_c.len()
                 + self.d_lb.len()
                 + self.d_ub.len()
                 + self.d_b.len()
@@ -1137,7 +1211,9 @@ impl Track {
                 "a presolve layer's undo record does not rebuild its input"
             );
         }
-        self.retained += undo.bytes() + layer.stack.len() * std::mem::size_of::<Reduction>();
+        self.retained += undo.bytes()
+            + layer.stack.len() * std::mem::size_of::<Reduction>()
+            + layer.tightened.len() * std::mem::size_of::<Tightening>();
         if rewrites {
             self.retained += problem_bytes(next);
         }
@@ -1148,6 +1224,7 @@ impl Track {
         // by doubling: without this a layer can hold up to twice its entries
         // (gh#1246).
         layer.stack.shrink_to_fit();
+        layer.tightened.shrink_to_fit();
         layer.undo = Some(Box::new(undo));
         layer.red_shape = Some(RedShape {
             n: next.n,
@@ -1693,10 +1770,7 @@ fn presolve_fixpoint_within(
             let bounds_only = ps.reduced.n == ps.orig_n
                 && ps.reduced.m_eq() == ps.orig_m_eq
                 && ps.reduced.m_ineq() == ps.orig_m_ineq
-                && ps
-                    .stack
-                    .iter()
-                    .all(|r| matches!(r, Reduction::BoundTightening { .. }));
+                && ps.stack.is_empty();
             if catalog_changed {
                 refinements.charge(&ps);
                 refinements.remap(&ps.kept_cols);
@@ -1843,6 +1917,7 @@ fn presolve_fixpoint_within(
         kept_cols: Vec::new(),
         kept_eq: Vec::new(),
         kept_ineq: Vec::new(),
+        tightened: Vec::new(),
         undo: None,
         tail: Some(track.view.clone()),
         // Never read: with a non-empty `chain`, postsolve rebuilds each
@@ -1880,6 +1955,7 @@ fn aggregate_once(prob: &QpProblem) -> Option<Presolve> {
         kept_cols: plan.vars_kept.clone(),
         kept_eq: plan.rows_kept.clone(),
         kept_ineq: (0..prob.m_ineq()).collect(),
+        tightened: Vec::new(),
         undo: None,
         tail: None,
         orig: Orig::Unset,
@@ -2196,6 +2272,7 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
         kept_cols,
         kept_eq,
         kept_ineq,
+        tightened: Vec::new(),
         undo: None,
         tail: None,
         orig: Orig::Unset,
@@ -2503,6 +2580,7 @@ fn convex_dominance_once(prob: &QpProblem) -> Option<Presolve> {
         kept_cols,
         kept_eq: (0..m_eq).collect(),
         kept_ineq: (0..m_ineq).collect(),
+        tightened: Vec::new(),
         undo: None,
         tail: None,
         orig: Orig::Unset,
@@ -2847,6 +2925,7 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
         kept_cols: (0..n).collect(),
         kept_eq: (0..m_eq).collect(),
         kept_ineq: (0..prob.m_ineq()).collect(),
+        tightened: Vec::new(),
         undo: None,
         tail: None,
         orig: Orig::Unset,
@@ -3697,30 +3776,19 @@ fn presolve_once(
     }
 
     // Record a reduction for each variable whose box was strictly tightened.
+    let mut tightened: Vec<Tightening> = Vec::new();
     for k in 0..n {
         if fixed[k].is_some() {
             continue;
         }
         if tub[k] < prob.ub_of(k) - BOUND_FEAS_TOL {
             if let Some((row, coef, is_eq)) = ub_src[k] {
-                stack.push(Reduction::BoundTightening {
-                    col: k,
-                    row,
-                    is_equality: is_eq,
-                    coef,
-                    is_upper: true,
-                });
+                tightened.push(Tightening::new(k, row, is_eq, coef, true));
             }
         }
         if tlb[k] > prob.lb_of(k) + BOUND_FEAS_TOL {
             if let Some((row, coef, is_eq)) = lb_src[k] {
-                stack.push(Reduction::BoundTightening {
-                    col: k,
-                    row,
-                    is_equality: is_eq,
-                    coef,
-                    is_upper: false,
-                });
+                tightened.push(Tightening::new(k, row, is_eq, coef, false));
             }
         }
     }
@@ -3857,10 +3925,10 @@ fn presolve_once(
     // makes iterating to a real fixpoint affordable, since on a
     // bound-propagation cascade nearly every round is of exactly this shape
     // (gh #527; this hashing pass was ~70% of presolve's cost on `bore3d`).
+    // Tightenings are kept apart from `stack`, so an empty stack is a round
+    // that did nothing but tighten.
     let rows_unchanged = structure_stable
-        && stack
-            .iter()
-            .all(|r| matches!(r, Reduction::BoundTightening { .. }))
+        && stack.is_empty()
         && !eq_dropped.contains(&true)
         && !ineq_dropped.contains(&true);
     let eq_rows = if rows_unchanged {
@@ -3943,6 +4011,7 @@ fn presolve_once(
         kept_cols,
         kept_eq,
         kept_ineq,
+        tightened,
         undo: None,
         tail: None,
         orig: Orig::Unset,
@@ -4478,6 +4547,7 @@ impl Presolve {
     /// row)? Used by [`presolve`] to detect the fixpoint.
     fn changed(&self) -> bool {
         !self.stack.is_empty()
+            || !self.tightened.is_empty()
             || self.red_dims().0 < self.orig_n
             || self.red_dims().1 + self.red_dims().2 < self.orig_m_eq + self.orig_m_ineq
     }
@@ -4530,6 +4600,7 @@ impl Presolve {
             rounds: 1,
             ..Default::default()
         };
+        s.tightened_bounds = self.tightened.len();
         for r in &self.stack {
             match r {
                 Reduction::FixedVar { .. } => s.fixed_vars += 1,
@@ -4539,7 +4610,6 @@ impl Presolve {
                 Reduction::DominatedColumn { .. } => s.dominated_cols += 1,
                 Reduction::ConvexDominated { .. } => s.convex_dominated_cols += 1,
                 Reduction::ImpliedFreeSub { .. } => s.implied_free_cols += 1,
-                Reduction::BoundTightening { .. } => s.tightened_bounds += 1,
                 Reduction::RedundantBound { .. } => s.relaxed_bounds += 1,
                 // A whole pass in one entry: report what its plan achieved.
                 Reduction::Aggregate { plan } => {
@@ -4928,7 +4998,7 @@ impl Presolve {
                 Reduction::FreeColSingleton { .. } | Reduction::ImpliedFreeSub { .. } => {}
                 // The variable is kept; only its box changed, so its primal
                 // comes from the reduced solution (already mapped above).
-                Reduction::BoundTightening { .. } | Reduction::RedundantBound { .. } => {}
+                Reduction::RedundantBound { .. } => {}
                 // Unreachable: an aggregation layer returned above, before
                 // any of this. Left as a no-op rather than a panic so the
                 // arm can never be the thing that fails a solve.
@@ -5073,39 +5143,31 @@ impl Presolve {
         for (newc, &oldc) in self.kept(0).iter().enumerate() {
             col_reduced[oldc] = newc;
         }
-        for r in &self.stack {
-            if let Reduction::BoundTightening {
-                col,
-                row,
-                is_equality,
-                coef,
-                is_upper,
-            } = r
-            {
-                let newc = col_reduced[*col];
-                if newc == usize::MAX {
-                    continue;
-                }
-                let delta = if *is_upper {
-                    let m = red.z_ub.get(newc).copied().unwrap_or(0.0);
-                    if m > 0.0 && (self.ray || x[*col] < orig.ub_of(*col) - BOUND_FEAS_TOL) {
-                        m / coef
-                    } else {
-                        0.0
-                    }
+        for t in &self.tightened {
+            let (col, row, coef) = (t.col(), t.row(), t.coef);
+            let newc = col_reduced[col];
+            if newc == usize::MAX {
+                continue;
+            }
+            let delta = if t.is_upper() {
+                let m = red.z_ub.get(newc).copied().unwrap_or(0.0);
+                if m > 0.0 && (self.ray || x[col] < orig.ub_of(col) - BOUND_FEAS_TOL) {
+                    m / coef
                 } else {
-                    let m = red.z_lb.get(newc).copied().unwrap_or(0.0);
-                    if m > 0.0 && (self.ray || x[*col] > orig.lb_of(*col) + BOUND_FEAS_TOL) {
-                        -m / coef
-                    } else {
-                        0.0
-                    }
-                };
-                if *is_equality {
-                    y[*row] += delta;
-                } else {
-                    z[*row] += delta;
+                    0.0
                 }
+            } else {
+                let m = red.z_lb.get(newc).copied().unwrap_or(0.0);
+                if m > 0.0 && (self.ray || x[col] > orig.lb_of(col) + BOUND_FEAS_TOL) {
+                    -m / coef
+                } else {
+                    0.0
+                }
+            };
+            if t.is_equality() {
+                y[row] += delta;
+            } else {
+                z[row] += delta;
             }
         }
 
@@ -5440,7 +5502,8 @@ mod dedup_memo_tests {
     //! gh #527 — the duplicate-row memoization must not change a reduction.
     //!
     //! Skipping `dedup_rows` on a structure-stable round is sound only because
-    //! an all-`BoundTightening` stack implies no column was fixed or
+    //! a stack holding nothing but tightenings (which live apart from it, in
+    //! `Presolve::tightened`) implies no column was fixed or
     //! substituted, so the rows this pass builds are byte-for-byte the rows
     //! the previous pass already deduped. That argument depends on every
     //! column-removing reduction pushing a stack entry, and on the two
@@ -5770,6 +5833,7 @@ mod chain_memory_tests {
             .map(|l| {
                 l.undo.as_ref().map_or(0, |u| u.bytes())
                     + l.stack.len() * std::mem::size_of::<Reduction>()
+                    + l.tightened.len() * std::mem::size_of::<Tightening>()
                     + (l.kept_cols.len() + l.kept_eq.len() + l.kept_ineq.len()) * 8
             })
             .sum();
@@ -5793,6 +5857,26 @@ mod chain_memory_tests {
         assert_eq!(plain.status, QpStatus::Optimal);
         assert_eq!(sol.status, QpStatus::Optimal);
         assert!((plain.obj - sol.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));
+    }
+
+    /// The per-entry records a long chain retains stay compact: a tightening
+    /// is 16 bytes, not the 40 of a `Reduction`, and the packed row and flags
+    /// round-trip.
+    #[test]
+    fn tightening_records_are_compact_and_round_trip() {
+        assert_eq!(std::mem::size_of::<Tightening>(), 16);
+        for (row, eq, up) in [
+            (0, false, false),
+            (7, true, false),
+            ((1 << 30) - 1, true, true),
+        ] {
+            let t = Tightening::new(3, row, eq, -2.5, up);
+            assert_eq!(
+                (t.col(), t.row(), t.is_equality(), t.is_upper()),
+                (3, row, eq, up)
+            );
+            assert_eq!(t.coef, -2.5);
+        }
     }
 
     /// Past its budget the loop stops with `MemoryCap`, and what it hands back
