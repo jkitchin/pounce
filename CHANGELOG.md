@@ -227,6 +227,23 @@ changes.
     23 s.
 
 ### Fixed
+- **Convex presolve uses less memory per round (gh#1246). This is a further
+  improvement, not a fix, for the large Mittelmann LPs that run out of memory
+  in presolve.** 0.20.0 stopped each layer from keeping a copy of the problem.
+  Each round still built several short-lived copies of the rows, and those
+  now cost less.
+  - **What changed.** Rows are grouped in one flat buffer, not one list per
+    row. Duplicate-row detection no longer copies every row. Scratch arrays
+    are freed before the reduced problem is built, and the fixpoint no longer
+    clones its input before the first round.
+  - **Measured.** On synthetic LPs of 0.8 M to 4 M nonzeros
+    (`cargo run --release -p pounce-convex --example presolve_memory`), peak
+    presolve memory goes from 10.4–12.1× to 7.0–9.1× the input's size, and
+    presolve takes 10–25% less time.
+  - **Not measured.** Not measured on `dlr1`, `dlr2`, `thk_48`, `thk_63` or
+    `Dual2_5000`, which are not available here.
+  - **Unchanged.** The reduced problem is bit-identical to 0.20.0's on those
+    models, and the fixture sweep diffs empty on both legs.
 - **An interior-point warm start no longer throws away a bound-multiplier
   block over a round-off negative (gh#1312).** Under
   `warm_start_init_point=yes`, any negative supplied bound multiplier made
