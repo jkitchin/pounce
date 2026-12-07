@@ -2262,7 +2262,7 @@ through `Problem::constraint_expression`.
 | `presolve_linear_eq_reduction`          | `no`    | Phase 6 — eliminate variables determined by linear equality rows (see below).   |
 | `presolve_licq_check`                   | `yes`   | Phase 3 — detect rank-deficient equality blocks before the IPM starts.         |
 | `presolve_licq_action`                  | `warn`  | What to do on degeneracy: `warn` (just report) or `auto_l1` (turn on ℓ₁).      |
-| `presolve_warm_z_bounds`                | `yes`   | Phase 4 — warm-start bound multipliers when bounds get tightened by Phase 1.   |
+| `presolve_warm_z_bounds`                | `yes`   | Phase 4: bound-multiplier hints for bounds Phase 1 tightened (reported, not served). |
 | `presolve_bound_mult_init_val`          | `1.0`   | Value used by Phase 4 for those warm-start hints.                              |
 | `presolve_max_passes`                   | `3`     | Fixed-point iteration cap across the bound-tightening passes.                  |
 | `presolve_print_level`                  | `0`     | Per-pass verbosity (0 silent, 5 per-pass, 8 per-transformation).               |

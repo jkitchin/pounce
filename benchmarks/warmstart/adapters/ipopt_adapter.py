@@ -168,6 +168,8 @@ class IpoptAdapter(SolverAdapter):
             return "least_square_init_primal is a pounce option"
         if arm == "warm-ipm-norecenter":
             return "warm_start_recentering is a pounce option"
+        if arm in ("warm-ipm-defaultmu", "warm-ipm-bare"):
+            return "a pounce warm-start initializer control, not an Ipopt comparison"
         return "not implemented by the Ipopt adapter"
 
     # -- one step --------------------------------------------------
