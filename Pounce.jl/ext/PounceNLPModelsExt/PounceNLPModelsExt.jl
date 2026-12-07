@@ -369,6 +369,12 @@ function _callback(solver::PounceSolver, nlp, stats, callback)
     x, zL, zU = zeros(n), zeros(n), zeros(n)
     g, y = zeros(m), zeros(m)
     bounds = NLPModels.has_bounds(nlp.meta)
+    # Before native 0.18 the C callback's `obj_value` was the internal
+    # objective times the total objective scale: negated for a maximization,
+    # and rescaled under gradient-based NLP scaling. The documented form
+    # reports the model's objective, so there it is evaluated at the iterate
+    # (one extra `obj` per iteration, counted in `nlp.counters`).
+    scaled_obj_value = Pounce.GetIpoptVersion() < v"0.18.0"
     return function (alg_mod, iter_count, obj_value, inf_pr, inf_du, mu, d_norm,
                      regularization_size, alpha_du, alpha_pr, ls_trials)
         SolverCore.set_iter!(stats, Int(iter_count))
@@ -377,6 +383,7 @@ function _callback(solver::PounceSolver, nlp, stats, callback)
         if !legacy
             Pounce.GetIpoptCurrentIterate(problem, false, n, x, zL, zU, m, g, y)
             SolverCore.set_solution!(stats, x)
+            scaled_obj_value && SolverCore.set_objective!(stats, NLPModels.obj(nlp, x))
             SolverCore.set_constraint_multipliers!(stats, y)
             bounds && SolverCore.set_bounds_multipliers!(stats, zL, zU)
         end
