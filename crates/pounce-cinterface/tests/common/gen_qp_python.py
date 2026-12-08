@@ -11,10 +11,10 @@ Each row solves one tiny model through Python's `pounce.qp.solve_qp` or
 * `result` -- what the parity test holds the C API to: `status`, `obj`,
   `iters`, `x`, `y`, `z`, `z_lb`, `z_ub`, the eight `residuals`, `tau`,
   `kappa` and `certificate_scale` (`None` -> JSON null), and `certificate`:
-  `solve_qp`'s verified ray (`y`, `z`, `z_lb`, `z_ub` or `d`), which is what
-  the handle returns from `PounceQpGetSolution` on an infeasible or
-  unbounded verdict (gh#1318). `None` when there is none, and always for
-  `solve_socp`, which reports none.
+  the verified ray Python reports beside the raw one (`y`, `z`, `z_lb`,
+  `z_ub` or `d`), which is what the handle returns from
+  `PounceQpGetSolution` on an infeasible or unbounded verdict (gh#1318).
+  `None` when there is none.
 
 Reals are written by Python's `json` (shortest round-trip `repr`), and the
 Rust side parses them with serde_json's `float_roundtrip`, so a value is

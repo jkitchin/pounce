@@ -50,7 +50,7 @@
 //! as `QpResult.certificate`). On those rows the ray's fields (`y`, `z`,
 //! `z_lb`, `z_ub` for a Farkas ray, `x` for a recession one) are held bitwise
 //! to [`certified`], the handle's documented rule applied to the direct
-//! solution, and, for `solve_qp` rows, to Python's `certificate`; every other
+//! solution, and to Python's `certificate`; every other
 //! field is held to Python's raw result and the direct solution as above.
 //!
 //! The PSD screen differs between the frontends (Python's numpy eigenvalue
@@ -481,10 +481,10 @@ fn run_row(name: &str) {
         s.obj,
         py["obj"]
     );
-    // Python's verified certificate, where `solve_qp` reports one: the same
-    // ray, by the same code, as the handle's.
+    // Python's verified certificate (`solve_qp` and `solve_socp` both report
+    // one): the same ray, by the same code, as the handle's.
     let py_cert = &py["certificate"];
-    if !ray_fields.is_empty() && !py_cert.is_null() {
+    if !ray_fields.is_empty() {
         assert_eq!(
             py_cert["verified"],
             Value::Bool(true),
@@ -505,7 +505,7 @@ fn run_row(name: &str) {
                 "{name}: {what} {c:?} vs {}",
                 py[what]
             );
-        } else if !py_cert.is_null() {
+        } else {
             let key = if what == "x" { "d" } else { what };
             assert_eq!(
                 bits(c),
