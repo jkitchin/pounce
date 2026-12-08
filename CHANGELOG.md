@@ -258,6 +258,30 @@ changes.
     23 s.
 
 ### Fixed
+- **The convex engines report an exact infeasibility ray (gh#1318).** Two of
+  gh#1318's three bad rays came from the engines, not the C handle, and were
+  repaired only where a checked certificate was built (Python's
+  `QpResult.certificate`, the CLI's `solution.certificate`, and the handle's
+  since #1319). The raw ray that `QpResult`, the CLI's solution and
+  `PounceQpGetSolution` return was still wrong:
+  - **HSDE Farkas ray.** The bound multipliers were the iterate's and missed
+    `Aᵀy + Gᵀz − z_lb + z_ub = 0` by 0.926 on a ray of norm 537.7 (0.17%), at
+    any `tol`. The box is carried as singleton rows, and the box proof
+    certifies the ray without reading their multipliers. On a
+    primal-infeasible verdict they are now derived from `(y, z)`, by the rule
+    `pounce_convex::certificate` already used.
+  - **Active-set engine.** A Farkas ray came back with zero bound multipliers,
+    and they are now filled by the same rule. A recession verdict was
+    certified on the engine's ray, but `x` held the point the engine stopped
+    at, `(1, 0)`, which leaves `x1 − x2 ≤ 1`. `x` now holds the ray that
+    earned the verdict, so the C handle no longer needs a re-solve for it.
+
+  Nothing else moves: the fixture sweep diffs empty on both legs, and on the
+  C/Python parity corpus one row changes (`qp_primal_infeasible`'s `z_ub`, and
+  the residuals computed from it). Pinned by
+  `crates/pounce-convex/tests/issue1318_engine_rays.rs` on the engines' own
+  output, and by `crates/pounce-cinterface/tests/issue1318_qp_certificate.rs`,
+  which now asserts that these raw rays are exact.
 - **Python: `solve_qp(method="active-set")` polishes its Farkas
   certificate.** Only the IPM path ran `polish_farkas` (gh#1181), while the
   CLI and the C handle (gh#1318) polish on both engines. So on an
