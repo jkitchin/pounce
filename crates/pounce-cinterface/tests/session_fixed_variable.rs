@@ -23,8 +23,8 @@
 //! free (its optimum `x_f = 1` does not depend on `p`), which is what makes
 //! every case below comparable to one closed form.
 //!
-//! `make_constraint` is not a case of its own: it is accepted but runs as
-//! `make_parameter` (`IpoptApplication::adapter_options`).
+//! `make_constraint` is not a case of its own: it is refused before the
+//! solve (gh#1326, `unimplemented_options::UNIMPLEMENTED_VALUES`).
 
 // Test code: a panicking unwrap/expect is the test failing, as intended.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -295,4 +295,65 @@ fn step_is_unchanged_with_nothing_fixed() {
     for l in &LAYOUTS {
         assert_step(l, step(l, false, None), "free");
     }
+}
+
+/// gh#1326: `make_constraint` used to be accepted and run as
+/// `make_parameter`. It is refused at solve time with `Invalid_Option`
+/// (-12) through the C API too.
+#[test]
+fn make_constraint_is_refused_not_run_as_make_parameter() {
+    let l = &LAYOUTS[0];
+    let mut xl = [-1e20; 3];
+    let mut xu = [1e20; 3];
+    xl[l.f] = 1.0;
+    xu[l.f] = 1.0;
+    let (gl, gu) = ([P], [P]);
+    let prob = unsafe {
+        CreateIpoptProblem(
+            3,
+            xl.as_ptr(),
+            xu.as_ptr(),
+            1,
+            gl.as_ptr(),
+            gu.as_ptr(),
+            1,
+            4,
+            0,
+            Some(eval_f),
+            Some(eval_g),
+            Some(eval_grad_f),
+            Some(eval_jac_g),
+            Some(eval_h),
+        )
+    };
+    assert!(!prob.is_null());
+    let level = CString::new("print_level").unwrap();
+    assert_eq!(unsafe { AddIpoptIntOption(prob, level.as_ptr(), 0) }, TRUE);
+    let (k, v) = (
+        CString::new("fixed_variable_treatment").unwrap(),
+        CString::new("make_constraint").unwrap(),
+    );
+    assert_eq!(
+        unsafe { AddIpoptStrOption(prob, k.as_ptr(), v.as_ptr()) },
+        TRUE,
+        "upstream's value must still parse"
+    );
+    let mut x = [1.0, 0.0, P];
+    let status = unsafe {
+        IpoptSolve(
+            prob,
+            x.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            l as *const Layout as *mut c_void,
+        )
+    };
+    unsafe { FreeIpoptProblem(prob) };
+    assert_eq!(
+        status, -12,
+        "make_constraint must be refused (Invalid_Option)"
+    );
 }

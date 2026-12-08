@@ -1584,8 +1584,12 @@ impl IpoptApplication {
     /// defaults coincide, so it only diverges for a caller who sets them, and
     /// nothing reported the difference.
     ///
-    /// `make_constraint` / `make_parameter_nodual` are not implemented and
-    /// fall back to `make_parameter`; the adapter auto-retries to
+    /// `make_parameter_nodual` sets the problem up as `make_parameter`, as
+    /// Ipopt does; its one difference, not reporting the fixed variables'
+    /// bound multipliers, is [`Self::reports_fixed_var_duals`].
+    /// `make_constraint` is not implemented and never reaches this match:
+    /// it is refused before the solve (`unimplemented_options::
+    /// UNIMPLEMENTED_VALUES`, gh#1326). The adapter auto-retries to
     /// `relax_bounds` when `make_parameter` would leave `n_x_var < n_c`
     /// (upstream `IpTNLPAdapter.cpp:623-633`).
     fn adapter_options(&self) -> (Number, Number, FixedVarTreatment) {
