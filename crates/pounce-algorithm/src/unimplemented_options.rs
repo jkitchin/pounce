@@ -498,9 +498,12 @@ pub const UNIMPLEMENTED_VALUES: &[UnimplementedValue] = &[
                   `MAKE_CONSTRAINT`), so the fixed variable starts at its given \
                   value and gets a constraint multiplier on that row instead of \
                   bound multipliers",
-        advice: "`fixed_variable_treatment=make_parameter` (the default) is what \
-                 this value used to run; `relax_bounds` keeps the fixed variables \
-                 in the problem with their bounds relaxed by `bound_relax_factor`",
+        advice: "drop the option, or pass `fixed_variable_treatment=make_parameter` \
+                 (the default), which is what this value used to run. Unlike \
+                 Ipopt's, pounce's `make_parameter` still reports the fixed \
+                 variables' bound multipliers, so nothing is lost by switching; \
+                 `relax_bounds` keeps the fixed variables in the problem with their \
+                 bounds relaxed by `bound_relax_factor`",
         issue: 1326,
     },
     // gh#981: the CG-penalty acceptor's *options* were refused (the
