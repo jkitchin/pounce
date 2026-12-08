@@ -626,7 +626,7 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
                 "l1-merit (Han-Powell) backtracking line search",
             ),
         ],
-        "Selects how the SQP outer loop accepts or rejects a trial step. The filter strategy maintains a Pareto-frontier list of (constraint-violation, objective) pairs (Fletcher-Leyffer 2002); the l1-elastic strategy uses a weighted-sum merit (Han-Powell with fixed weight \"sqp_l1_penalty\"). Only consulted when \"algorithm\" is \"active-set-sqp\".",
+        "Selects how the SQP outer loop accepts or rejects a trial step. The filter strategy maintains a Pareto-frontier list of (constraint-violation, objective) pairs (Fletcher-Leyffer 2002); the l1-elastic strategy uses the l1 merit f + ν·(l1 constraint violation) with a Han-Powell adaptive penalty: ν starts at \"sqp_l1_penalty\" and each iteration becomes max(ν, ‖λ_qp‖_∞ + \"sqp_l1_penalty_safety\"), clamped at \"sqp_l1_penalty_max\", so it never decreases during a solve. Only consulted when \"algorithm\" is \"active-set-sqp\".",
     )?;
     r.add_string_option(
         "sqp_hessian",
@@ -682,7 +682,7 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
         0.0,
         true,
         1.0,
-        "Penalty weight ν for the l1-merit line search (Han-Powell). Ignored when \"sqp_globalization\" is \"filter\". Only consulted when \"algorithm\" is \"active-set-sqp\".",
+        "Starting value of the penalty weight ν for the l1-merit line search (Han-Powell). ν is raised each iteration to dominate the QP multipliers (see \"sqp_l1_penalty_safety\") and never lowered, so this is a floor, not a fixed weight. Ignored when \"sqp_globalization\" is \"filter\". Only consulted when \"algorithm\" is \"active-set-sqp\".",
     )?;
     r.add_lower_bounded_number_option(
         "sqp_l1_penalty_safety",
