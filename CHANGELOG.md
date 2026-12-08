@@ -258,33 +258,50 @@ changes.
     23 s.
 
 ### Fixed
-- **Every infeasibility ray the C QP handle reports is a certificate
-  (gh#1318).** `PounceQpGetCertificate` set `kind` from the status alone, so on
-  the issue's two-variable LPs three of four engine settings reported a ray
-  that did not prove the verdict. Two causes were in the engines, and are fixed
-  there, so Python's raw `QpResult` vectors and the CLI get the same rays:
+- **The convex engines report an exact infeasibility ray (gh#1318).** Two of
+  gh#1318's three bad rays came from the engines, not the C handle, and were
+  repaired only where a checked certificate was built (Python's
+  `QpResult.certificate`, the CLI's `solution.certificate`, and the handle's
+  since #1319). The raw ray that `QpResult`, the CLI's solution and
+  `PounceQpGetSolution` return was still wrong:
   - **HSDE Farkas ray.** The bound multipliers were the iterate's and missed
     `Aᵀy + Gᵀz − z_lb + z_ub = 0` by 0.926 on a ray of norm 537.7 (0.17%), at
-    any `tol`. The box is carried as singleton rows, which the box proof
-    certifies without reading their multipliers. On a primal-infeasible
-    verdict they are now derived from `(y, z)`, by the rule
+    any `tol`. The box is carried as singleton rows, and the box proof
+    certifies the ray without reading their multipliers. On a
+    primal-infeasible verdict they are now derived from `(y, z)`, by the rule
     `pounce_convex::certificate` already used.
-  - **Active-set engine.** A Farkas ray came back with zero bound multipliers;
-    they are now filled by the same rule. A recession verdict was certified on
-    the engine's ray, but `x` held the point it stopped at, `(1, 0)`, which
-    leaves `x1 − x2 ≤ 1`. `x` now holds the ray that certified the verdict.
+  - **Active-set engine.** A Farkas ray came back with zero bound multipliers,
+    and they are now filled by the same rule. A recession verdict was
+    certified on the engine's ray, but `x` held the point the engine stopped
+    at, `(1, 0)`, which leaves `x1 − x2 ≤ 1`. `x` now holds the ray that
+    earned the verdict, so the C handle no longer needs a re-solve for it.
 
-  The third case was in the C handle. Presolve's own verdict has no ray, and
-  the handle reported a zero ray as `PRIMAL_INFEASIBLE`. The handle now runs
-  the same check Python's `solve_qp` and the CLI run (gh#1181): the lifted ray,
-  then the solution's own, then an unreduced IPM re-solve past presolve or
-  behind the active-set engine, then `polish_farkas`. A ray that verifies is
-  written into the solution at unit inf-norm, so `scale` reads 1. If none
-  verifies, `kind` is `POUNCE_QP_CERT_NONE` and the solution is the engine's.
-  The status never changes. Pinned per engine and kind, by
-  `crates/pounce-cinterface/tests/issue_1318_qp_certificates.rs` through the C
-  functions and by `crates/pounce-convex/tests/issue1318_engine_rays.rs` on
-  the engines' own output.
+  Nothing else moves: the fixture sweep diffs empty on both legs, and on the
+  C/Python parity corpus one row changes (`qp_primal_infeasible`'s `z_ub`, and
+  the residuals computed from it). Pinned by
+  `crates/pounce-convex/tests/issue1318_engine_rays.rs` on the engines' own
+  output, and by `crates/pounce-cinterface/tests/issue1318_qp_certificate.rs`,
+  which now asserts that these raw rays are exact.
+- **C API: the `PounceQp*` handle reports the checked infeasibility
+  certificate (gh#1318).** `PounceQpGetCertificate` reported only the
+  engine's raw ray, and on two-variable LPs three of four engine settings
+  returned one that is not a certificate: the HSDE Farkas ray missed
+  stationarity by 0.17% (independent of `tol`), the active-set Farkas ray had
+  no bound multipliers and its recession ray left the feasible set, and
+  presolve's verdict came with a zero ray. `PounceQpSolve` now builds the
+  certificate Python's `QpResult.certificate` and the CLI's
+  `solution.certificate` report (gh#1181): the verdict's ray, lifted through
+  presolve, checked against the caller's problem with the bound multipliers
+  re-derived from `y` and `z`, replaced by an unreduced interior-point
+  re-solve's when it does not check and presolve or the active-set engine
+  produced it, and, without cones, polished as the CLI polishes it. `PounceQpCertificate` gains `verified`, `source`,
+  `contradicted_by`, `value`, `margin` and the check's residuals (appended:
+  a caller passing the earlier `struct_size` still gets the fields up to
+  `kappa`, the first time an extensible struct has grown); the new
+  `PounceQpGetCertificateRay` returns the certificate's unit ray; the solve
+  report carries `solution.certificate`; and `PounceQpSetStrOption` takes
+  `qp_certificate` (`yes` | `check` | `no`). `PounceQpGetSolution`, `kind` and
+  `scale` are unchanged and still match Python bit for bit.
 - **Convex presolve uses less memory and no longer copies the problem on a
   rewriting layer (gh#1246).** 0.20.0 stopped each layer from keeping a copy
   of the problem, but each round still built several short-lived copies of

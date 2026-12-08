@@ -93,8 +93,7 @@
     },
     "tau": 1.241020582867243,
     "kappa": 1.1954826268312874e-09,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "lp_presolve_crossover": {
@@ -191,8 +190,7 @@
     },
     "tau": 1.0,
     "kappa": 1.0,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "lp_direct": {
@@ -288,8 +286,7 @@
     },
     "tau": null,
     "kappa": null,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "lp_active_set": {
@@ -385,8 +382,7 @@
     },
     "tau": null,
     "kappa": null,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "qp_ipm": {
@@ -479,8 +475,7 @@
     },
     "tau": 0.41331183059357757,
     "kappa": 6.864453315189707e-11,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "qp_ipm_tau": {
@@ -576,8 +571,7 @@
     },
     "tau": 0.3285746122724063,
     "kappa": 2.2790080967576226e-10,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "qp_ipm_reg_no_equilibrate": {
@@ -674,8 +668,7 @@
     },
     "tau": 0.4231050888085478,
     "kappa": 7.322158101484534e-13,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "qp_active_set_presolve": {
@@ -771,8 +764,7 @@
     },
     "tau": null,
     "kappa": null,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "qp_coupled": {
@@ -849,8 +841,7 @@
     },
     "tau": 0.26291723824130464,
     "kappa": 0.5258344764300259,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "indefinite_active_set": {
@@ -932,8 +923,7 @@
     },
     "tau": null,
     "kappa": null,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "qp_iteration_limit": {
@@ -1028,8 +1018,7 @@
     },
     "tau": 0.23266481055270016,
     "kappa": 0.8032444196676232,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "qp_primal_infeasible": {
@@ -1102,21 +1091,7 @@
     },
     "tau": 0.0025000000000001896,
     "kappa": 1.0002375141013966,
-    "certificate_scale": 400.0950056405297,
-    "certificate": {
-     "kind": "primal_infeasible",
-     "verified": true,
-     "y": [],
-     "z": [
-      1.0
-     ],
-     "z_lb": [
-      0.0
-     ],
-     "z_ub": [
-      1.0
-     ]
-    }
+    "certificate_scale": 400.0950056405297
    }
   },
   "qp_dual_infeasible": {
@@ -1179,14 +1154,7 @@
     },
     "tau": 0.0025000000000000022,
     "kappa": 1.0002375139167863,
-    "certificate_scale": 399.09500556861656,
-    "certificate": {
-     "kind": "dual_infeasible",
-     "verified": true,
-     "d": [
-      1.0
-     ]
-    }
+    "certificate_scale": 399.09500556861656
    }
   },
   "nonneg": {
@@ -1271,8 +1239,7 @@
     },
     "tau": 1.0008296787216058,
     "kappa": 7.812500000000041e-10,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "soc_distance": {
@@ -1379,8 +1346,7 @@
     },
     "tau": 0.7517435102633668,
     "kappa": 4.312914354767454e-09,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "soc_distance_tol": {
@@ -1489,8 +1455,7 @@
     },
     "tau": 0.751823005916609,
     "kappa": 1.07822858869187e-11,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "soc_projection": {
@@ -1596,8 +1561,7 @@
     },
     "tau": 0.10212712727166758,
     "kappa": 1.351212247909659e-10,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "nonneg_and_soc": {
@@ -1688,8 +1652,7 @@
     },
     "tau": 0.8119059020245218,
     "kappa": 3.4181090166971117e-10,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "exp_geometric_program": {
@@ -1796,8 +1759,7 @@
     },
     "tau": null,
     "kappa": null,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "soc_and_exp": {
@@ -1894,8 +1856,7 @@
     },
     "tau": null,
     "kappa": null,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "power": {
@@ -2004,8 +1965,7 @@
     },
     "tau": null,
     "kappa": null,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "psd": {
@@ -2088,8 +2048,7 @@
     },
     "tau": 0.7631997678429112,
     "kappa": 1.64369077410954e-10,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   },
   "soc_primal_infeasible": {
@@ -2183,25 +2142,7 @@
     },
     "tau": 0.002500000552972774,
     "kappa": 1.0001781329900716,
-    "certificate_scale": 400.0711647046439,
-    "certificate": {
-     "kind": "primal_infeasible",
-     "verified": true,
-     "y": [],
-     "z": [
-      1.0,
-      0.9999999999999999,
-      0.0
-     ],
-     "z_lb": [
-      0.0,
-      0.0
-     ],
-     "z_ub": [
-      0.0,
-      0.0
-     ]
-    }
+    "certificate_scale": 400.0711647046439
    }
   },
   "soc_dual_infeasible": {
@@ -2286,15 +2227,7 @@
     },
     "tau": 0.0007135610453010734,
     "kappa": 0.6875141356656489,
-    "certificate_scale": 1925.7312073782534,
-    "certificate": {
-     "kind": "dual_infeasible",
-     "verified": true,
-     "d": [
-      1.0,
-      0.5000000000674106
-     ]
-    }
+    "certificate_scale": 1925.7312073782534
    }
   },
   "soc_iteration_limit": {
@@ -2403,8 +2336,7 @@
     },
     "tau": 0.7521821788311365,
     "kappa": 0.013801325935255793,
-    "certificate_scale": null,
-    "certificate": null
+    "certificate_scale": null
    }
   }
  }

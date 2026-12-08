@@ -643,17 +643,15 @@ multiplier per `.nl` constraint (positive on its upper side, negative on
 its lower; a range row's two halves netted into one), `z_l`/`z_u` per
 variable, or `d` per variable — in minimize form, so a maximize model's
 `value` is `−∇fᵀd`. Python's `solve_qp` / `solve_socp` return it as
-`QpResult.certificate` (`solve_qp` takes `qp_certificate=` too). The C
-API's `PounceQpGetCertificate` reports the certificate's kind only when
-it verified, and `PounceQpGetSolution` then returns the verified, unit
-ray (gh#1318); it has no field for `value`, `margin` or a contradicting
-re-solve.
+`QpResult.certificate` (`solve_qp` takes `qp_certificate=` too).
 [`benchmarks/lp_infeas/check_certificates.py`](https://github.com/jkitchin/pounce/tree/main/benchmarks/lp_infeas/check_certificates.py)
 re-checks every report against its `.nl` with no pounce code.
 
-Not covered yet: the conic QCQP arm of the CLI (`cvx-qcqp`) — its
-multipliers are on second-order blocks of a reformulation, not on your
-quadratic rows. The NLP arm has no certificate to give:
+The C API's matrix-form handle reports the same checked certificate
+(`PounceQpGetCertificate`, `PounceQpGetCertificateRay`, and the report's
+`solution.certificate`; gh#1318). Not covered yet: the conic QCQP arm of the
+CLI (`cvx-qcqp`) — its multipliers are on second-order blocks of a
+reformulation, not on your quadratic rows. The NLP arm has no certificate to give:
 "locally infeasible" is a stationary point of the constraint violation.
 
 #### Degenerate LP duals are not unique
