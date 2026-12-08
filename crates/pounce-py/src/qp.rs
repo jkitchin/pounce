@@ -752,21 +752,22 @@ pub fn solve_qp<'py>(
             };
         }
         let lift = lift.as_ref().map(|(y, z)| (y.as_slice(), z.as_slice()));
-        let mut outcome = pounce_convex::certificate_or_resolve(&prob.inner, &[], sol, lift, || {
-            let left = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
-            (may_resolve
-                && differs
-                && inertia != HessianInertia::Indefinite
-                && left.is_none_or(|l| !l.is_zero()))
-            .then(|| {
-                let ro = QpOptions {
-                    time_limit: left,
-                    collect_iterates: false,
-                    ..o
-                };
-                solve_qp_ipm(&prob.inner, &ro, ipm_backend(&prob.inner, ro.tol))
-            })
-        });
+        let mut outcome =
+            pounce_convex::certificate_or_resolve(&prob.inner, &[], sol, lift, || {
+                let left = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
+                (may_resolve
+                    && differs
+                    && inertia != HessianInertia::Indefinite
+                    && left.is_none_or(|l| !l.is_zero()))
+                .then(|| {
+                    let ro = QpOptions {
+                        time_limit: left,
+                        collect_iterates: false,
+                        ..o
+                    };
+                    solve_qp_ipm(&prob.inner, &ro, ipm_backend(&prob.inner, ro.tol))
+                })
+            });
         outcome.certificate = outcome.certificate.map(|c| match c {
             pounce_convex::Certificate::PrimalInfeasible(f) => {
                 pounce_convex::Certificate::PrimalInfeasible(
