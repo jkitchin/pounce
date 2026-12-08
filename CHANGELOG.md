@@ -44,6 +44,27 @@ changes.
   costs 307 → 1329 in total. On the `cc:` lines the lowered solves inherit
   the option; no driver verdict changes. A local device that changes the
   path: it can lengthen a solve as well as shorten it.
+- **Pounce.jl: `Pounce.ConicOptimizer`, an MOI optimizer for conic and QP
+  models.** It solves linear and convex quadratic objectives with variable
+  bounds and `Zeros`, `Nonnegatives`, second-order, exponential, power and PSD
+  cone constraints on the native matrix-form solver (native 0.17 and later), in
+  one copy like SCS.jl. MOI's conic form maps onto POUNCE's with the multipliers
+  unchanged in both senses; PSD rows are reordered from MOI's scaled upper
+  triangle to POUNCE's lower triangle, and power-cone rows from `(x, y, z)` to
+  POUNCE's `(z, x, y)`. A model with no cone but the orthant runs the QP pipeline,
+  so the active-set engine and presolve options apply. Infeasibility
+  certificates are verified before they are reported. On a native with #1319
+  the certificate is the library's checked one, which covers presolve's
+  verdicts through an unreduced re-solve; otherwise the wrapper checks the raw
+  ray: a Farkas ray's bound multipliers are rebuilt from its row multipliers,
+  and a recession ray must decrease the objective and respect the linear rows
+  and bounds, each test relative to the data's scale. On natives before #1320
+  the interior-point ray missed `A'y = z_lb` by 0.17% on a two-variable LP and
+  the active-set ray omitted the bound multipliers and its recession ray
+  `(1, 0)` left the feasible set; on natives before #1319 presolve's verdict
+  comes with a zero ray, reported as no certificate. MOI's conformance suite
+  passes in full apart from `LogDetCone` and `RootDetCone`, which bridge to PSD
+  mixed with exponential or power cones, a mix the native solver refuses.
 - **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
   wrapper binds the `PounceQp*` C API (native 0.17 and later, detected by
   `Pounce.supports_qp()`): `PounceCreateQp`, the objective, equality,

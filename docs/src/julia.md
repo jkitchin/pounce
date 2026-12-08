@@ -387,8 +387,29 @@ second-order, exponential, power and PSD (scaled svec, off-diagonals times
 `√2`). An infeasible or unbounded model returns its status with a certificate
 from `PounceQpGetCertificate`; a model the library cannot start (incomplete,
 cones that do not partition `G`, an indefinite `P` under the interior-point
-method) raises `Pounce.NativeAPIError`. There is no MOI optimizer for this
-handle yet: JuMP models go through `Pounce.Optimizer`, the NLP interface.
+method) raises `Pounce.NativeAPIError`. JuMP models reach it through `Pounce.ConicOptimizer`:
+
+```julia
+model = Model(Pounce.ConicOptimizer)
+@variable(model, t)
+@variable(model, y[1:2])
+@constraint(model, [t; y .- [2.0, -1.0]] in SecondOrderCone())
+@constraint(model, sum(y) == 0)
+@objective(model, Min, t)
+optimize!(model)                            # value(t) ≈ 1/√2
+```
+
+It accepts linear and convex quadratic objectives, variable bounds, and
+`Zeros`, `Nonnegatives`, `SecondOrderCone`, `ExponentialCone`, `PowerCone` and
+PSD constraints, with JuMP's bridges covering scalar rows, `PSDCone()`, rotated
+second-order and norm cones. A model with no cone besides `Nonnegatives` solves
+on the QP pipeline, where `method = "active-set"` and the `qp_*` options apply.
+Infeasibility certificates are checked before they are reported: on a native
+with jkitchin/pounce#1319 they are the library's own checked certificates,
+otherwise rays the wrapper checks itself. A model the
+native solver refuses (a nonconvex objective under the interior-point method,
+PSD cones mixed with exponential or power cones) ends `INVALID_MODEL` with the
+reason in `raw_status`. Nonlinear models stay with `Pounce.Optimizer`.
 
 ## Testing and callback details
 
