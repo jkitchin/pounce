@@ -686,8 +686,17 @@ fn recession_candidate(
     }
     let d: Vec<f64> = d.iter().map(|v| v / scale).collect();
 
-    // Each residual entry relative to the magnitude of the terms it is a sum
-    // of: ρ = max_i |(Md)_i| / (|M||d|)_i over the rows of `M`.
+    // Each residual entry relative to its row's scale: ρ = max_i |(Md)_i| /
+    // max((|M||d|)_i, max_j |M_ij|) over the rows of `M` (`‖d‖∞ = 1`, so the
+    // second term is `‖M_i‖∞‖d‖∞`). The first term alone is the magnitude of
+    // the terms the entry sums, which is the rounding scale but not the
+    // row's: a row that `d` touches only through one small component has the
+    // residual as its only term, and it would read as a 100% violation
+    // however small it is. `min −d₀ + d₁` over `d ≥ 0`, `d₁ ≤ 1` came back
+    // from the IPM as `d = (1, 5.0e-9)` and was refused at margin `≈ 1`
+    // (PR #1317 review). The row's own largest coefficient puts it on the
+    // data's scale and still refuses a violation that is large for that row,
+    // whatever the other rows' scales (a global norm would not).
     let rel = |num: &[f64], den: &[f64]| -> f64 {
         num.iter().zip(den).fold(0.0_f64, |m, (&v, &mag)| {
             if v == 0.0 {
@@ -704,24 +713,39 @@ fn recession_candidate(
     let mut pd = vec![0.0; n];
     prob.p_mul(&d, &mut pd);
     let mut pmag = vec![0.0; n];
+    let mut prow = vec![0.0_f64; n];
     for t in &prob.p_lower {
         pmag[t.row] += (t.val * d[t.col]).abs();
+        prow[t.row] = prow[t.row].max(t.val.abs());
         if t.row != t.col {
             pmag[t.col] += (t.val * d[t.row]).abs();
+            prow[t.col] = prow[t.col].max(t.val.abs());
         }
     }
     let mut ad = vec![0.0; prob.m_eq()];
     prob.a_mul(&d, &mut ad);
     let mut amag = vec![0.0; prob.m_eq()];
+    let mut arow = vec![0.0_f64; prob.m_eq()];
     for t in &prob.a {
         amag[t.row] += (t.val * d[t.col]).abs();
+        arow[t.row] = arow[t.row].max(t.val.abs());
     }
     let mut gd = vec![0.0; prob.m_ineq()];
     prob.g_mul(&d, &mut gd);
     let mut gmag = vec![0.0; prob.m_ineq()];
+    let mut grow = vec![0.0_f64; prob.m_ineq()];
     for t in &prob.g {
         gmag[t.row] += (t.val * d[t.col]).abs();
+        grow[t.row] = grow[t.row].max(t.val.abs());
     }
+    let row_scale = |mag: &[f64], row: &[f64]| -> Vec<f64> {
+        mag.iter().zip(row).map(|(m, r)| m.max(*r)).collect()
+    };
+    let (pmag, amag, gmag) = (
+        row_scale(&pmag, &prow),
+        row_scale(&amag, &arow),
+        row_scale(&gmag, &grow),
+    );
     let orthant = cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_)));
     let neg_gd: Vec<f64> = gd.iter().map(|v| -v).collect();
     let (cone_violation, rho_cone) = if orthant {
@@ -729,7 +753,7 @@ fn recession_candidate(
         (inf_norm(&pos), rel(&pos, &gmag))
     } else {
         // A conic block's membership is not a per-row property; measure it
-        // against the block's own magnitude, the largest `(|G||d|)_i` in it.
+        // against the largest row scale of `G` (over all rows, not per block).
         let v = primal_cone_violation(cones, &neg_gd);
         let mag = inf_norm(&gmag);
         let rho = if v == 0.0 {
@@ -1018,6 +1042,83 @@ mod tests {
         let c = recession_certificate(&curved, &[], &[1.0, 1.0]).unwrap();
         assert!(!c.verified, "{c:?}");
         assert_eq!(c.hessian_residual, 1.0);
+    }
+
+    /// `min −d₀ + d₁` over `d ≥ 0` and one more row touching only `d₁`. The
+    /// IPM's ray is `d = (1, 5.0e-9)` (PR #1317 review): the row's residual is
+    /// its only term, and measured against that term alone it read as a 100%
+    /// violation, refusing a genuine certificate at margin `≈ 1`. Against the
+    /// row's own scale it is `5e-9`. The same ray verifies through an
+    /// inequality row (`d₁ ≤ 1`), an equality row (`d₁ = 0`) and a curvature
+    /// row (`½ d₁²`); a violation that is large for the row is still refused.
+    #[test]
+    fn a_tiny_single_term_row_residual_is_read_on_the_rows_scale() {
+        let base = QpProblem {
+            n: 2,
+            p_lower: vec![],
+            c: vec![-1.0, 1.0],
+            a: vec![],
+            b: vec![],
+            g: vec![Triplet::new(0, 1, 1.0)],
+            h: vec![1.0],
+            lb: vec![0.0, 0.0],
+            ub: vec![POS_INF, POS_INF],
+        };
+        let ray = [1.0, 5.0e-9];
+        let c = recession_certificate(&base, &[], &ray).unwrap();
+        assert!(c.verified, "inequality row: {c:?}");
+        assert_eq!(c.cone_violation, 5.0e-9);
+
+        let eq = QpProblem {
+            a: vec![Triplet::new(0, 1, 1.0)],
+            b: vec![0.0],
+            g: vec![],
+            h: vec![],
+            ..base.clone()
+        };
+        let c = recession_certificate(&eq, &[], &ray).unwrap();
+        assert!(c.verified, "equality row: {c:?}");
+        assert_eq!(c.equality_residual, 5.0e-9);
+
+        let curved = QpProblem {
+            p_lower: vec![Triplet::new(1, 1, 1.0)],
+            g: vec![],
+            h: vec![],
+            ..base.clone()
+        };
+        let c = recession_certificate(&curved, &[], &ray).unwrap();
+        assert!(c.verified, "curvature row: {c:?}");
+        assert_eq!(c.hessian_residual, 5.0e-9);
+
+        // Half the ray's length into the row: refused.
+        let c = recession_certificate(&base, &[], &[1.0, 0.5]).unwrap();
+        assert!(!c.verified, "{c:?}");
+    }
+
+    /// The row scale is each row's own, not the matrix's: a `1e6` row
+    /// elsewhere must not make a `1e-3` violation of a unit row look small.
+    /// Against `‖G‖∞` the ratio would be `1e-9` and the ray accepted at
+    /// margin `1e9`; against the row's own scale it is `1e-3`, margin `1e3`.
+    #[test]
+    fn another_rows_scale_does_not_excuse_a_violation() {
+        let p = QpProblem {
+            n: 2,
+            p_lower: vec![],
+            c: vec![-1.0, 0.0],
+            a: vec![],
+            b: vec![],
+            // −1e6 d₀ ≤ 0 holds along the ray; d₁ ≤ 1 is violated by d₁.
+            g: vec![Triplet::new(0, 0, -1.0e6), Triplet::new(1, 1, 1.0)],
+            h: vec![0.0, 1.0],
+            lb: vec![],
+            ub: vec![],
+        };
+        let c = recession_certificate(&p, &[], &[1.0, 1.0e-3]).unwrap();
+        assert!(!c.verified, "{c:?}");
+        assert!(c.margin < FARKAS_MARGIN_MIN, "{c:?}");
+        // The same ray without the violation verifies.
+        let c = recession_certificate(&p, &[], &[1.0, 0.0]).unwrap();
+        assert!(c.verified, "{c:?}");
     }
 
     #[test]

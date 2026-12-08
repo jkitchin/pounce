@@ -328,6 +328,25 @@ changes.
   Parametric sensitivity refuses the treatment with a clear error for now;
   supporting it, and `presolve_linear_eq_reduction` (which removes fixed
   variables before the adapter sees them), are the follow-up.
+- **A genuine recession certificate was refused when a row touched it only
+  through one tiny component** (found in the #1317 review). The convex
+  certificate check measured each row's residual against the terms that row
+  sums. A row the ray reaches through a single small component has the
+  residual as its only term, so it read as a 100% violation however small.
+  `min −v₁ + v₂` over `v ≥ 0` and `v₂ <= 1` is unbounded. Its ray
+  `d = (1, 5.0e-9)` was reported with `verified = false` at margin ≈ 1, with or
+  without presolve. Under presolve the raw ray is zero, so `Pounce.ConicOptimizer`
+  reported `UNKNOWN_RESULT_STATUS`. Each row of `P`, `A` and `G` is now
+  measured against the larger of those terms and the row's largest coefficient.
+  The ray verifies, and `Pounce.ConicOptimizer` reports the native certificate
+  with or without presolve.
+  - The scale is per row, not the matrix's. A `1e-3` violation of a unit row
+    is still refused next to a `1e6` row.
+  - The Farkas check is unchanged.
+  - The fixture sweep is empty, 316 lines. It records no certificate verdicts,
+    so it says nothing about this change. The corpus's one unbounded convex
+    fixture, `farkas_far_feasible_no_box`, reports the same certificate and
+    margin before and after.
 - **`sqp_globalization` and `sqp_l1_penalty` help text described a fixed
   l1 penalty.** Under `sqp_globalization=l1-elastic` the penalty is
   adaptive: it starts at `sqp_l1_penalty`, rises each iteration to
