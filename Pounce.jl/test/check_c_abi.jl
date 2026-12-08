@@ -49,11 +49,13 @@ if occursin("PounceQpResiduals", header)
     # bytes, the rest keep their "not reported" values).
     T = Pounce._CQpCertificate
     grown = occursin("contradicted_by", header)
-    first = findfirst(==(:verified), fieldnames(T))
+    # Not `first`: a top-level assignment to that name collides with
+    # `Base.first` (an error on Julia 1.10, a silent no-op elsewhere).
+    appended = findfirst(==(:verified), fieldnames(T))
     push!(expressions, "sizeof(PounceQpCertificate)")
-    push!(expected, grown ? sizeof(T) : fieldoffset(T, first))
+    push!(expected, grown ? sizeof(T) : fieldoffset(T, appended))
     for (i, field) in enumerate(fieldnames(T))
-        (grown || i < first) || continue
+        (grown || i < appended) || continue
         push!(expressions, "offsetof(PounceQpCertificate, $field)")
         push!(expected, fieldoffset(T, i))
     end
