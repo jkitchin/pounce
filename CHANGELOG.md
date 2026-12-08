@@ -258,6 +258,13 @@ changes.
     23 s.
 
 ### Fixed
+- **Python: `solve_qp(method="active-set")` polishes its Farkas
+  certificate.** Only the IPM path ran `polish_farkas` (gh#1181), while the
+  CLI and the C handle (gh#1318) polish on both engines. So on an
+  active-set primal-infeasible solve, `QpResult.certificate` could carry a
+  stationarity residual on free columns that the other two frontends
+  project out through the equality rows. Both engines now share one
+  certificate step.
 - **C API: the `PounceQp*` handle reports the checked infeasibility
   certificate (gh#1318).** `PounceQpGetCertificate` reported only the
   engine's raw ray, and on two-variable LPs three of four engine settings
