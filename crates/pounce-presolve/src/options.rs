@@ -53,8 +53,9 @@ pub struct PresolveOptions {
     /// `presolve_licq_action` — what to do on degenerate equality
     /// rows. Phase 3 honours `auto_l1`; Phase 0 just stores it.
     pub licq_action: LicqAction,
-    /// `presolve_warm_z_bounds` — Phase 4: hint bound-multiplier
-    /// warm starts for variables whose bounds were tightened.
+    /// `presolve_warm_z_bounds` — Phase 4: compute bound-multiplier hints
+    /// for variables whose bounds were tightened (reported by
+    /// `z_warm_starts`; not written into a served warm start).
     pub warm_z_bounds: bool,
     /// `presolve_bound_mult_init_val` — value used for those hints.
     pub bound_mult_init_val: Number,
@@ -343,9 +344,11 @@ pub fn register_options(reg: &RegisteredOptions) -> Result<(), SolverException> 
         true,
         "When a variable's lower (upper) bound is moved by Phase 1 \
          tightening, that side is likely active at the optimum. With \
-         this option on and `init_z=yes` requested, the wrapper sets \
-         z_l (z_u) for those variables to `presolve_bound_mult_init_val` \
-         instead of the global default.",
+         this option on, presolve records `presolve_bound_mult_init_val` \
+         as a hint for those multipliers, reported by `z_warm_starts`. \
+         The hint is not written into a warm start's served multipliers: \
+         a supplied value always wins, and an unseeded one is rebuilt by \
+         the warm-start initializer.",
     )?;
 
     reg.add_lower_bounded_number_option(

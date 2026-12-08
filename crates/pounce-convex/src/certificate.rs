@@ -327,6 +327,80 @@ pub struct CertificateOutcome {
     pub contradicted_by: Option<QpStatus>,
 }
 
+/// `q = Aᵀy + Gᵀz` split onto the variable box, the rule in the module docs:
+/// `z_lb = q⁺` where `lb` is finite, `z_ub = q⁻` where `ub` is finite, and
+/// whatever no finite bound absorbs left in `r`. A `q_j` below its own
+/// rounding (`γ·Σ|terms|`) counts as zero: absorbing rounding noise into an
+/// infinite bound's multiplier would be a residual of pure noise, and into a
+/// finite one would charge noise to the value.
+struct BoundSplit {
+    z_lb: Vec<f64>,
+    z_ub: Vec<f64>,
+    r: Vec<f64>,
+    /// `|A|ᵀ|y| + |G|ᵀ|z|`, the magnitude each `q_j` cancels from.
+    colmag: Vec<f64>,
+}
+
+fn split_onto_bounds(prob: &QpProblem, y: &[f64], z: &[f64]) -> BoundSplit {
+    let n = prob.n;
+    let mut q = vec![0.0; n];
+    prob.at_mul(y, &mut q);
+    prob.gt_mul(z, &mut q);
+    let mut colmag = vec![0.0; n];
+    let mut collen = vec![0usize; n];
+    for t in &prob.a {
+        colmag[t.col] += (t.val * y[t.row]).abs();
+        collen[t.col] += 1;
+    }
+    for t in &prob.g {
+        colmag[t.col] += (t.val * z[t.row]).abs();
+        collen[t.col] += 1;
+    }
+    let mut z_lb = vec![0.0; n];
+    let mut z_ub = vec![0.0; n];
+    let mut r = vec![0.0; n];
+    for j in 0..n {
+        let qj = q[j];
+        if qj.abs() <= gamma(collen[j]) * colmag[j] {
+            continue;
+        }
+        if qj > 0.0 {
+            if has_lb(prob, j) {
+                z_lb[j] = qj;
+            } else {
+                r[j] = qj;
+            }
+        } else if has_ub(prob, j) {
+            z_ub[j] = -qj;
+        } else {
+            r[j] = qj;
+        }
+    }
+    BoundSplit {
+        z_lb,
+        z_ub,
+        r,
+        colmag,
+    }
+}
+
+/// The bound multipliers `(z_lb, z_ub)` that complete the Farkas ray
+/// `(y, z)` on `prob`'s box: `q = Aᵀy + Gᵀz` split as the module docs say,
+/// on the ray's own scale (not normalized).
+///
+/// For an engine reporting a `PrimalInfeasible` verdict (gh#1318). Its own
+/// bound multipliers are an iterate's, or missing: the HSDE carries the box as
+/// singleton rows and certifies through [`crate::ipm`]'s box proof, which
+/// never needs those rows' multipliers to be exact, and the active-set engine
+/// certifies `(y, z)` alone. Given `(y, z)` these are the best box multipliers
+/// there are, so a caller reading the ray from the solution gets one that
+/// satisfies `Aᵀy + Gᵀz − z_lb + z_ub = 0` wherever a finite bound can absorb
+/// it.
+pub fn farkas_bound_multipliers(prob: &QpProblem, y: &[f64], z: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let s = split_onto_bounds(prob, y, z);
+    (s.z_lb, s.z_ub)
+}
+
 /// Build and check the Farkas certificate from the ray `(y, z)`.
 pub fn farkas_certificate(
     prob: &QpProblem,
@@ -358,46 +432,12 @@ pub fn farkas_certificate(
     let y: Vec<f64> = y.iter().map(|v| v / scale).collect();
     let z: Vec<f64> = z.iter().map(|v| v / scale).collect();
 
-    // q = Aᵀy + Gᵀz, and the column magnitudes it cancels from.
-    let mut q = vec![0.0; n];
-    prob.at_mul(&y, &mut q);
-    prob.gt_mul(&z, &mut q);
-    let mut colmag = vec![0.0; n];
-    let mut collen = vec![0usize; n];
-    for t in &prob.a {
-        colmag[t.col] += (t.val * y[t.row]).abs();
-        collen[t.col] += 1;
-    }
-    for t in &prob.g {
-        colmag[t.col] += (t.val * z[t.row]).abs();
-        collen[t.col] += 1;
-    }
-
-    // Absorb q into the bound multipliers where the bound is finite.
-    let mut z_lb = vec![0.0; n];
-    let mut z_ub = vec![0.0; n];
-    let mut r = vec![0.0; n];
-    for j in 0..n {
-        let qj = q[j];
-        // A column whose `q_j` is below its own rounding is zero: absorbing
-        // rounding noise into an infinite bound's multiplier would be a
-        // residual of pure noise, and into a finite one would charge noise to
-        // the value.
-        if qj.abs() <= gamma(collen[j]) * colmag[j] {
-            continue;
-        }
-        if qj > 0.0 {
-            if has_lb(prob, j) {
-                z_lb[j] = qj;
-            } else {
-                r[j] = qj;
-            }
-        } else if has_ub(prob, j) {
-            z_ub[j] = -qj;
-        } else {
-            r[j] = qj;
-        }
-    }
+    let BoundSplit {
+        z_lb,
+        z_ub,
+        r,
+        colmag,
+    } = split_onto_bounds(prob, &y, &z);
 
     let mut value = 0.0;
     let mut value_mag = 0.0;

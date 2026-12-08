@@ -49,6 +49,53 @@ changes.
   The column's Hessian callback differentiates forward over reverse, 18x
   faster per call than the forward-over-forward it shipped with.
   Docs: `docs/src/startup-column.md`.
+- **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
+  wrapper binds the `PounceQp*` C API (native 0.17 and later, detected by
+  `Pounce.supports_qp()`): `PounceCreateQp`, the objective, equality,
+  inequality and bound setters, `PounceQpAddCone` for nonnegative,
+  second-order, exponential, power and PSD blocks, the option setters,
+  `PounceQpSolve`, and the solution, residual, certificate and solve-report
+  getters, with the `POUNCE_QP_STATUS_*`, `POUNCE_CONE_*` and
+  `POUNCE_QP_CERT_*` constants. `PounceQpGetCertificate` reads the checked
+  certificate's fields from natives that report them (#1319) and leaves them
+  at "not reported" on older ones, and `PounceQpGetCertificateRay` (optional,
+  `supports_qp_certificate_ray()`) returns its unit ray. Indices are one-based, array lengths are
+  checked before the library reads them, and a refused solve raises
+  `NativeAPIError`. Tested against closed-form answers for an LP, convex QPs on
+  both engines, one model per cone kind, both infeasibility certificates and an
+  indefinite `P`; the C ABI check covers the two result structs and the
+  constants. An MOI optimizer on top of it is a later change.
+- **Convex presolve folds symmetric LPs (gh#1246, finding 3).** Columns that
+  every row treats alike, with the same cost and box, are interchangeable,
+  and so are rows that see such columns alike. Presolve now finds these
+  classes by colour refinement, solves one LP over the classes, and lifts the
+  answer back exactly: each column takes its class's value, and each row and
+  bound multiplier its class's divided by the class size. Coefficients are
+  compared bit for bit, never within a tolerance. The lift is linear, so an
+  infeasibility certificate lifts the same way.
+  - **On OSA-60**, after the other reductions, columns go 57,591 → 13,740 and
+    rows 10,209 → 2,416. The whole CLI solve goes from 8.0 s to 4.1 s at the
+    same optimum, in 46 iterations where it took 36. The `presolve` crate
+    reaches 15,000 columns on the same model.
+  - **On the large Mittelmann LPs.** On `dlr1`, folding removes 6.06 M
+    columns and 35.7 k rows, leaving 667 k columns and 663 k rows. On
+    `thk_63` it removes 1.25 M columns and 1.49 M rows, and presolve goes
+    from 69 s to 88 s. On `dlr2` it leaves 2.87 M of 38.9 M columns. Refinement is incremental: each node's
+    hash is updated by difference when a neighbour changes class, so a round
+    costs what moved in it. The partition is checked exactly once it
+    settles; a hash collision refuses the fold, never corrupts it.
+  - **Scope.** LPs only: with a quadratic term the folded objective is not
+    the original's. Interior-point route only (not under
+    `bound_relax_factor` or the active-set engine): the lifted point is a
+    class average, not a vertex. It runs once, last, and only when it would
+    remove at least 5% of the columns and rows. Refinement stops as soon as
+    it shows it cannot.
+  - **Fixture sweep:** empty on both legs. Only `lp_tuff` has a class to
+    fold (2 columns), below the 5% threshold. The fold is pinned by
+    `crates/pounce-convex/tests/issue1246_lp_folding.rs` instead, one fixture
+    per branch.
+  - Recorded as `folded_cols` and `folded_rows`, and in the CLI's presolve
+    line.
 - **Pounce.jl: NLPModels.jl front end.** With NLPModels and SolverCore
   loaded, `Pounce.pounce(nlp)` solves any `AbstractNLPModel` and returns a
   `SolverCore.GenericExecutionStats`; `Pounce.PounceSolver`, `solve!` and
@@ -226,6 +273,21 @@ changes.
   and leaves the outer solve's index alone.
 
 ### Changed
+- **Convex presolve skips the aggregation planner when it cannot find
+  anything new (gh#1246).** Each presolve round ran the doubleton-aggregation
+  planner over every equality row. On a round that only narrowed bounds,
+  after an attempt that found nothing, it is now skipped. Such a round leaves
+  the equality rows alone. It can change the planner's answer only by
+  collapsing a column's box, and then the planner runs.
+  - **Exact.** The reduced problem is bit-identical with and without the
+    skip on all 11 MPS models measured, from `pds-06` to `Dual2_5000`. The
+    fixture sweep diffs empty on both legs.
+  - **Speed.** Presolve takes 197 s instead of 268 s on `Dual2_5000`, whose
+    32 rounds only tighten bounds over 30 M equality rows, and 123 s instead
+    of 149 s on `dlr2`. On smaller models it saves little.
+  - **Still slow.** Each bounds-only round is still a full pass over the
+    model, so `Dual2_5000` spends over three minutes in presolve and is not
+    reduced; see `dev-notes/known-limitations.md`.
 - **Breaking for scripts that pass them: two option values are now refused
   (gh#1291).** `nlp_scaling_method=equilibration-based` and
   `alpha_for_y=acceptor` used to be accepted and then run as something else
@@ -301,6 +363,142 @@ changes.
   or iteration count moves (ladder total 76972 to 76804); in the fixture
   sweep one line moves, `lbfgs cc:design_cent_3`, 9550 to 5383 ladder
   iterations with the same answer.
+- **The convex engines report an exact infeasibility ray (gh#1318).** Two of
+  gh#1318's three bad rays came from the engines, not the C handle, and were
+  repaired only where a checked certificate was built (Python's
+  `QpResult.certificate`, the CLI's `solution.certificate`, and the handle's
+  since #1319). The raw ray that `QpResult`, the CLI's solution and
+  `PounceQpGetSolution` return was still wrong:
+  - **HSDE Farkas ray.** The bound multipliers were the iterate's and missed
+    `Aᵀy + Gᵀz − z_lb + z_ub = 0` by 0.926 on a ray of norm 537.7 (0.17%), at
+    any `tol`. The box is carried as singleton rows, and the box proof
+    certifies the ray without reading their multipliers. On a
+    primal-infeasible verdict they are now derived from `(y, z)`, by the rule
+    `pounce_convex::certificate` already used.
+  - **Active-set engine.** A Farkas ray came back with zero bound multipliers,
+    and they are now filled by the same rule. A recession verdict was
+    certified on the engine's ray, but `x` held the point the engine stopped
+    at, `(1, 0)`, which leaves `x1 − x2 ≤ 1`. `x` now holds the ray that
+    earned the verdict, so the C handle no longer needs a re-solve for it.
+
+  Nothing else moves: the fixture sweep diffs empty on both legs, and on the
+  C/Python parity corpus one row changes (`qp_primal_infeasible`'s `z_ub`, and
+  the residuals computed from it). Pinned by
+  `crates/pounce-convex/tests/issue1318_engine_rays.rs` on the engines' own
+  output, and by `crates/pounce-cinterface/tests/issue1318_qp_certificate.rs`,
+  which now asserts that these raw rays are exact.
+- **Python: `solve_qp(method="active-set")` polishes its Farkas
+  certificate.** Only the IPM path ran `polish_farkas` (gh#1181), while the
+  CLI and the C handle (gh#1318) polish on both engines. So on an
+  active-set primal-infeasible solve, `QpResult.certificate` could carry a
+  stationarity residual on free columns that the other two frontends
+  project out through the equality rows. Both engines now share one
+  certificate step.
+- **C API: the `PounceQp*` handle reports the checked infeasibility
+  certificate (gh#1318).** `PounceQpGetCertificate` reported only the
+  engine's raw ray, and on two-variable LPs three of four engine settings
+  returned one that is not a certificate: the HSDE Farkas ray missed
+  stationarity by 0.17% (independent of `tol`), the active-set Farkas ray had
+  no bound multipliers and its recession ray left the feasible set, and
+  presolve's verdict came with a zero ray. `PounceQpSolve` now builds the
+  certificate Python's `QpResult.certificate` and the CLI's
+  `solution.certificate` report (gh#1181): the verdict's ray, lifted through
+  presolve, checked against the caller's problem with the bound multipliers
+  re-derived from `y` and `z`, replaced by an unreduced interior-point
+  re-solve's when it does not check and presolve or the active-set engine
+  produced it, and, without cones, polished as the CLI polishes it. `PounceQpCertificate` gains `verified`, `source`,
+  `contradicted_by`, `value`, `margin` and the check's residuals (appended:
+  a caller passing the earlier `struct_size` still gets the fields up to
+  `kappa`, the first time an extensible struct has grown); the new
+  `PounceQpGetCertificateRay` returns the certificate's unit ray; the solve
+  report carries `solution.certificate`; and `PounceQpSetStrOption` takes
+  `qp_certificate` (`yes` | `check` | `no`). `PounceQpGetSolution`, `kind` and
+  `scale` are unchanged and still match Python bit for bit.
+- **Convex presolve uses less memory and no longer copies the problem on a
+  rewriting layer (gh#1246).** 0.20.0 stopped each layer from keeping a copy
+  of the problem, but each round still built several short-lived copies of
+  the rows. A layer that rewrites rows (aggregation, implied-free
+  substitution) also still kept a full copy of the matrices.
+  - **What changed.** Rows are grouped in one flat buffer, not one list per
+    row. Duplicate-row detection no longer copies every row. Scratch arrays
+    are freed before the reduced problem is built, and the fixpoint no longer
+    clones its input before the first round. A rewriting layer now keeps
+    only the rows it changed, as a patch over the shared matrices, not a new
+    copy of them.
+  - **What a layer keeps.** The records each layer keeps until postsolve are
+    smaller: a tightened bound takes 16 bytes instead of 40, and the record
+    of a changed value 12 instead of 24.
+  - **Measured, synthetic.** On synthetic LPs of 0.8 M to 4 M nonzeros
+    (`cargo run --release -p pounce-convex --example presolve_memory`), peak
+    presolve memory goes from 9.9-12.1x to 6.1-8.4x the input's size.
+  - **Measured, Mittelmann.** On `dlr1` presolve used to stop at its memory
+    budget after 4 layers (6.4 GB peak). Each rewriting layer had copied
+    about 590 MB. It now runs to the 32-layer cap and leaves 667 k of
+    9.14 M columns and 663 k of 1.74 M rows. On `thk_63` and `thk_48` it
+    stopped at the budget after 6 layers. It now reaches a genuine fixpoint
+    in 8 and 12 layers.
+  - **Measured on the two largest.** `dlr2` (38.9 M columns, 78 M
+    nonzeros) and `Dual2_5000` (33 M columns, 93 M nonzeros) now get
+    through presolve on a 64 GB machine. Their whole-process peaks, reading
+    the MPS file included, are 24.8 GB and 29.2 GB. `dlr2` is left with
+    2.87 M columns. `Dual2_5000` is not reduced at all; see
+    `dev-notes/known-limitations.md`.
+  - **Correction.** The row counts and peaks first given here for `dlr1`
+    (1.24 M → 0.89 M rows, 5.8 GB) came from the `presolve_memory` example
+    while it misread MPS files. It took the parser's `±1e19` for a finite
+    bound, so it gave every unbounded column a finite box and added a second
+    row for every one-sided row. The example now reads them as absent, and
+    its reduced problem on `pds-06` matches the CLI's.
+  - **One behaviour change.** A model that hit presolve's memory budget
+    ("stopped at its memory budget" in the log) can now get further before
+    it does, as on the models above.
+  - **Unchanged otherwise.** These memory changes alone, below the memory
+    budget, hand the solver a bit-identical reduced problem to 0.20.0's, and
+    the fixture sweep diffs empty on both legs. LP folding, listed under
+    Added, then changes the reduced problem of any model it folds.
+- **Postsolve no longer clamps the solver's own columns into their box
+  (gh#1246, finding 5).** Postsolve clamped every column into its original
+  box, including the ones the solver returned. An interior-point answer sits
+  within round-off of its active bounds, sometimes a few ulps outside. Moving
+  such a column back onto its bound changes every row it appears in. On
+  `proteindesign122trx11p8`, 52 363 columns were at most 5.2e-15 below their
+  lower bound. Clamping them took the row residual from 1.1e-11 to 2.1e-7
+  through 254 dense rows. The CLI's post-presolve KKT check then failed, and
+  the model was solved again without presolve. That is why it took twice as
+  long with presolve on. Only the columns postsolve computes itself are now
+  clamped. The solver's are reported as the solver returned them, and the
+  postsolved point passes the check (primal 1.1e-11, dual 1.9e-9).
+  A consequence: when presolve dropped a bound side as implied by the rows,
+  the solver never saw that bound, and the postsolved point can now sit
+  about 1e-9 outside it, as an unreduced solve's can (measured on 300 random
+  LPs with a dropped side: up to 2.1e-9 outside, against 1.1e-9 for the
+  unreduced solve and exactly 0 before this change). Clamping those columns
+  would bring back the row residuals above.
+  In the fixture sweep, `lp_etamacro` goes from 61 to 30 iterations on both
+  legs: its KKT check failed by 7.3e-8 and it was solved again, and now it
+  is not. `issue745_netlib_problem` reports its point 1.6e-17 outside one
+  bound instead of on it, and its objective at 0 moves by 1.6e-9.
+- **Presolve no longer overwrites supplied bound multipliers with its
+  tightened-bound hints.** With `presolve_warm_z_bounds=yes` (the default),
+  a warm start through presolve replaced every supplied zero bound multiplier
+  on a bound Phase 1 tightened with `presolve_bound_mult_init_val` (1.0). At
+  an inactive derived bound that is a complementarity of 1 to 2, which gh#617's
+  coherence test refuses, so the whole block, true multipliers included, fell
+  back to `warm_start_mult_bound_push`. The hints are still computed and
+  reported by `z_warm_starts`, but a supplied value now always wins.
+- **A warm start from a converged answer no longer rebuilds binding
+  multipliers from the default barrier (gh#1308 review).** With
+  `warm_start_init_point=yes` and `mu_init` left at its default 0.1, the
+  multiplier of an active inequality's slack (which no API can supply), and any
+  bound multiplier left at zero, was rebuilt as `0.1 / slack` against a slack
+  the bound push had set, even where stationarity gave its value. On a
+  three-variable model with an active upper bound, active lower bound and
+  active inequality, that started the restart at `inf_du` 49 to 98 and took 5
+  to 6 iterations, in either sense of the objective. At a bound stationarity
+  marks as binding, the multiplier it implies is now kept, and the restart
+  starts stationary and takes 4. An explicitly set `mu_init`, as the
+  complementarity driver and `pounce.WarmStart` use, keeps the previous
+  behaviour.
 - **An interior-point warm start no longer throws away a bound-multiplier
   block over a round-off negative (gh#1312).** Under
   `warm_start_init_point=yes`, any negative supplied bound multiplier made
@@ -313,6 +511,10 @@ changes.
   carry such entries routinely. A negative entry within
   `1e-12 · max(1, ‖z‖∞)` of zero is now unseeded, like an exact `0`, and
   rebuilt as `μ/slack`. Clearly negative entries still refuse their block.
+  A refused block now also adds a `warm_start_bound_duals_rejected` warning,
+  printed as `WARNING:` at `print_level >= 1` and listed in the solve's
+  `warnings`, where before it was visible only in
+  `warm_start_diagnostics()`.
 - **Active-set SQP no longer certifies a point whose multipliers are not
   complementary (gh#1309).** The SQP convergence test checked stationarity and
   feasibility only. So under `warm_start_init_point=yes`, seeding the previous

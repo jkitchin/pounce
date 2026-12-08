@@ -28,9 +28,9 @@ file, and `Pounce.GetIpoptVersion()` reports its compiled POUNCE version.
 Pounce.jl 0.1 accepts native POUNCE 0.15.x through 0.20.x and checks the required C symbols
 at import. Other native minor versions require a wrapper ABI review.
 The existing NLP bindings and diagnostics work across these versions. Native
-0.17's complementarity API is optional and detected at runtime (see below).
-Convex/conic entry points, and 0.18's metadata calls and custom linear solver
-table, are not yet exposed; see the [C API](c-api.md).
+0.17's complementarity API and matrix-form QP / conic handle, and 0.18's
+metadata calls, are optional and detected at runtime (see below). The custom
+linear solver table is not yet exposed; see the [C API](c-api.md).
 The existing linear-solver statistics struct remains unchanged, without the
 `struct_size` field used by the new native output structs.
 There is no registered Julia package or bundled JLL binary yet.
@@ -364,6 +364,31 @@ sessions*), which changes three things:
 
 Every sensitivity solve builds a new native problem; in-place bound updates and
 handle reuse apply only with the setting off.
+
+## Convex QP and conic problems
+
+With native 0.17 or later (`Pounce.supports_qp()`), the low-level wrapper binds
+the matrix-form convex solver behind Python's `solve_qp` and `solve_socp`:
+minimize `1/2 x'P x + c'x` subject to `A x = b`, `G x <= h` (or `h - G x` in a
+product of cones) and `lb <= x <= ub`.
+
+```julia
+qp = Pounce.PounceCreateQp(3, 1, 3)        # min t s.t. (t, x1-2, x2+1) in Q3, x1 + x2 = 0
+Pounce.PounceQpSetObjective(qp, Int[], Int[], Float64[], [1.0, 0.0, 0.0])
+Pounce.PounceQpSetEqualities(qp, [1, 1], [2, 3], [1.0, 1.0], [0.0])
+Pounce.PounceQpSetInequalities(qp, [1, 2, 3], [1, 2, 3], [-1.0, -1.0, -1.0], [0.0, -2.0, 1.0])
+Pounce.PounceQpAddCone(qp, Pounce.POUNCE_CONE_SOC, 3)
+Pounce.PounceQpSolve(qp)                    # Pounce.POUNCE_QP_STATUS_OPTIMAL
+Pounce.PounceQpGetSolution(qp).x            # ≈ [1/√2, 1.5, -1.5]
+```
+
+Indices are one-based and `P` is its lower triangle. Cones are nonnegative,
+second-order, exponential, power and PSD (scaled svec, off-diagonals times
+`√2`). An infeasible or unbounded model returns its status with a certificate
+from `PounceQpGetCertificate`; a model the library cannot start (incomplete,
+cones that do not partition `G`, an indefinite `P` under the interior-point
+method) raises `Pounce.NativeAPIError`. There is no MOI optimizer for this
+handle yet: JuMP models go through `Pounce.Optimizer`, the NLP interface.
 
 ## Testing and callback details
 

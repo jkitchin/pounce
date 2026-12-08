@@ -4383,7 +4383,8 @@ fn run_convex_qp(
                         "Presolve: {} → {} vars, {} → {} rows (fixed {}, \
                          free-fixed {}, substituted {}, aggregated {}, \
                          forcing {}, dominated {}, convex-dominated {}, \
-                         implied-free {}, tightened {}, implied bounds dropped {}{})",
+                         implied-free {}, tightened {}, implied bounds dropped {}, \
+                         folded {} vars / {} rows{})",
                         st.orig_vars,
                         st.reduced_vars,
                         st.orig_rows,
@@ -4398,6 +4399,8 @@ fn run_convex_qp(
                         st.implied_free_cols,
                         st.tightened_bounds,
                         st.relaxed_bounds,
+                        st.folded_cols,
+                        st.folded_rows,
                         exit,
                     ));
                 }

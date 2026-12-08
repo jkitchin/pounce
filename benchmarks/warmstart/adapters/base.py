@@ -103,6 +103,9 @@ ARMS: List[str] = [
     "warm-qp-ipm",
     # pounce#611 additions, completing the issue's initialization list.
     "warm-ipm-norecenter",
+    # PR #1314 review: the warm-start callers that do not set `mu_init`.
+    "warm-ipm-defaultmu",
+    "warm-ipm-bare",
     "cold-ipm-lsq",
     "race-fixed",
     "race-halving",
@@ -124,6 +127,28 @@ PRIMAL_ONLY_ARMS = ("values-ipm",)
 #: control: paired against ``warm-ipm``, the difference is exactly what
 #: residual-adaptive recentering bought (or cost).
 NO_RECENTER_ARMS = ("warm-ipm-norecenter",)
+
+#: Arms that seed the full primal-dual point but leave ``mu_init`` at its
+#: registered default (PR #1314 review). ``pounce.WarmStart`` always sets
+#: ``mu_init``, so ``warm-ipm`` never reaches the warm-start initializer's
+#: default-``mu_init`` branch; Pounce.jl, the C API and Ipopt-style callers
+#: who set ``warm_start_init_point=yes`` alone do.
+#:
+#: ``warm-ipm-defaultmu`` keeps every other ``WarmStart`` option (the
+#: tightened pushes); ``warm-ipm-bare`` keeps only
+#: ``warm_start_init_point``, so the pushes are the registered defaults too,
+#: as a caller who sets nothing else gets.
+DEFAULT_MU_ARMS = ("warm-ipm-defaultmu", "warm-ipm-bare")
+
+
+def warm_options(arm: str, opts: dict) -> dict:
+    """The ``WarmStart`` options an arm actually installs."""
+    if arm == "warm-ipm-defaultmu":
+        return {k: v for k, v in opts.items() if k != "mu_init"}
+    if arm == "warm-ipm-bare":
+        keep = ("warm_start_init_point", "warm_start_recentering")
+        return {k: v for k, v in opts.items() if k in keep}
+    return opts
 
 #: Arms using the safeguarded least-squares normal step for the primal
 #: initialization (``least_square_init_primal=yes``, off by default).

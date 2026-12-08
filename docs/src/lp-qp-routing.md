@@ -596,7 +596,10 @@ checked against the problem you passed, independently of the solver:
   multiplier non-negative and zero on an infinite bound. The bound
   multipliers are derived from `(y, z)` column by column — the part of
   `Aᵀy + Gᵀz` each finite bound can absorb — rather than read off the
-  engine.
+  engine. Since gh#1318 the engines report their own `z_lb`, `z_ub` by the
+  same rule on a primal-infeasible verdict: the HSDE's were the iterate's
+  (off by 0.17% of the ray on a two-variable LP, at any `tol`) and the
+  active-set engine's were zero.
 - **Unbounded** — a recession direction `d` with `Pd = 0`, `Ad = 0`,
   `−Gd` in the cone, `d` respecting every finite bound's sign, and
   `cᵀd < 0`.
@@ -644,10 +647,11 @@ variable, or `d` per variable — in minimize form, so a maximize model's
 [`benchmarks/lp_infeas/check_certificates.py`](https://github.com/jkitchin/pounce/tree/main/benchmarks/lp_infeas/check_certificates.py)
 re-checks every report against its `.nl` with no pounce code.
 
-Not covered yet: the conic QCQP arm of the CLI (`cvx-qcqp`) — its
-multipliers are on second-order blocks of a reformulation, not on your
-quadratic rows — and the C API's `PounceQpGetCertificate`, which still
-reports only the scale and `τ`/`κ`. The NLP arm has no certificate to give:
+The C API's matrix-form handle reports the same checked certificate
+(`PounceQpGetCertificate`, `PounceQpGetCertificateRay`, and the report's
+`solution.certificate`; gh#1318). Not covered yet: the conic QCQP arm of the
+CLI (`cvx-qcqp`) — its multipliers are on second-order blocks of a
+reformulation, not on your quadratic rows. The NLP arm has no certificate to give:
 "locally infeasible" is a stationary point of the constraint violation.
 
 #### Degenerate LP duals are not unique

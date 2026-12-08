@@ -414,15 +414,17 @@ impl BoxRefinements {
     }
 
     /// Charge `layer`'s bound tightenings against the budget. A layer records
-    /// at most one [`Reduction::BoundTightening`] per `(column, side)`, so
+    /// at most one [`Tightening`] per `(column, side)`, so
     /// this is one decrement per box side actually refined.
     fn charge(&mut self, layer: &Presolve) {
-        for r in &layer.stack {
-            if let Reduction::BoundTightening { col, is_upper, .. } = *r {
-                let side = if is_upper { &mut self.ub } else { &mut self.lb };
-                if let Some(r) = side.get_mut(col) {
-                    *r = r.saturating_sub(1);
-                }
+        for t in &layer.tightened {
+            let side = if t.is_upper() {
+                &mut self.ub
+            } else {
+                &mut self.lb
+            };
+            if let Some(r) = side.get_mut(t.col()) {
+                *r = r.saturating_sub(1);
             }
         }
     }
@@ -433,6 +435,70 @@ impl BoxRefinements {
     fn remap(&mut self, kept_cols: &[usize]) {
         self.ub = kept_cols.iter().map(|&c| self.ub[c]).collect();
         self.lb = kept_cols.iter().map(|&c| self.lb[c]).collect();
+    }
+}
+
+/// A **tightened bound**: row `row` implies a bound on `col` strictly
+/// inside its declared box, so the box is shrunk in the reduced problem
+/// (the variable is *kept*, not removed). Postsolve handles the dual:
+/// if the tightened bound is active at the optimum while the original
+/// bound is slack, its multiplier is re-attributed to the source row
+/// (the multiplier on a non-real bound belongs to the constraint that
+/// implied it). See [`Presolve::postsolve`]'s global bound recovery.
+///
+/// Kept beside a layer's [`Reduction`] stack rather than in it (gh#1246). A
+/// chain retains every layer's records until postsolve, and on a model whose
+/// bounds propagate along long chains most of them are tightenings: often a
+/// share of the whole box per round, for 32 rounds. As a `Reduction` variant
+/// each one cost the enum's 40 bytes; here it is 16. The records keep the
+/// order they were derived in, which is the order postsolve adds their
+/// re-attributed multipliers to the source rows.
+#[derive(Clone, Copy)]
+struct Tightening {
+    col: u32,
+    /// The source row, with [`Tightening::UPPER`] and [`Tightening::EQUALITY`]
+    /// in its two high bits.
+    row_flags: u32,
+    /// Source-row coefficient `a_{row,col}`.
+    coef: f64,
+}
+
+impl Tightening {
+    /// Tightened the upper bound (else the lower).
+    const UPPER: u32 = 1 << 31;
+    /// The source row is an equality (else an inequality).
+    const EQUALITY: u32 = 1 << 30;
+
+    fn new(col: usize, row: usize, is_equality: bool, coef: f64, is_upper: bool) -> Self {
+        let (col, row) = (
+            u32::try_from(col).expect("column index exceeds u32"),
+            u32::try_from(row).expect("row index exceeds u32"),
+        );
+        assert!(row < Self::EQUALITY, "row index exceeds 2^30");
+        let mut row_flags = row;
+        if is_upper {
+            row_flags |= Self::UPPER;
+        }
+        if is_equality {
+            row_flags |= Self::EQUALITY;
+        }
+        Tightening {
+            col,
+            row_flags,
+            coef,
+        }
+    }
+    fn col(&self) -> usize {
+        self.col as usize
+    }
+    fn row(&self) -> usize {
+        (self.row_flags & !(Self::UPPER | Self::EQUALITY)) as usize
+    }
+    fn is_upper(&self) -> bool {
+        self.row_flags & Self::UPPER != 0
+    }
+    fn is_equality(&self) -> bool {
+        self.row_flags & Self::EQUALITY != 0
     }
 }
 
@@ -495,22 +561,6 @@ enum Reduction {
     /// which the sign conditions make valid by construction (recovered in
     /// the global bound pass from where the variable lands).
     DominatedColumn { col: usize, value: f64 },
-    /// A **tightened bound**: row `row` implies a bound on `col` strictly
-    /// inside its declared box, so the box is shrunk in the reduced problem
-    /// (the variable is *kept*, not removed). Postsolve handles the dual:
-    /// if the tightened bound is active at the optimum while the original
-    /// bound is slack, its multiplier is re-attributed to the source row
-    /// (the multiplier on a non-real bound belongs to the constraint that
-    /// implied it). See [`Presolve::postsolve`]'s global bound recovery.
-    BoundTightening {
-        col: usize,
-        row: usize,
-        is_equality: bool,
-        /// Source-row coefficient `a_{row,col}`.
-        coef: f64,
-        /// Tightened the upper bound? (else lower.)
-        is_upper: bool,
-    },
     /// **Doubleton-equality aggregation** (gh #494): a batch of two-variable
     /// equality rows `a₁·x + a₂·y = b`, each folding one of its columns onto
     /// the other as `x = α·y + β` with no anchoring requirement, iterated to
@@ -548,6 +598,13 @@ enum Reduction {
     /// the global bound recovery reads its multiplier off the reduced cost,
     /// which the strict margin makes nonnegative at every dual optimum.
     ConvexDominated { col: usize, value: f64 },
+    /// An **LP fold** (gh#1246): the whole layer solves one LP over the
+    /// classes of an equitable partition of the columns and rows, and lifts
+    /// its answer back. A whole pass in one entry, like
+    /// [`Reduction::Aggregate`], so it forms a layer of its own and
+    /// `Presolve::postsolve_once` hands it to `crate::fold::postsolve`. See
+    /// [`fold_once`].
+    Fold { plan: Box<crate::fold::FoldPlan> },
     /// An **implied bound side removed** (gh#1246): the rows of the problem,
     /// with the box as it stood when this side was examined, already imply
     /// `col`'s upper (`is_upper`) or lower bound, so the reduced problem
@@ -652,6 +709,9 @@ pub struct Presolve {
     kept_eq: Vec<usize>,
     /// `kept_ineq[reduced_ineq_row] = orig_ineq_row`.
     kept_ineq: Vec<usize>,
+    /// The bounds this layer tightened, in the order it derived them
+    /// ([`Tightening`]). Empty for every layer but a catalog pass.
+    tightened: Vec<Tightening>,
     /// For a chain layer, what its round changed ([`Undo`]); the layer's
     /// input and its `kept_*` maps are rebuilt from it, and those maps are
     /// not stored. Read the maps through [`Self::kept`].
@@ -728,19 +788,71 @@ struct BaseMats {
 /// A layer's matrices as a restriction of `base`: its columns and rows are
 /// the listed base indices, in order; `None` keeps every index of that kind.
 ///
-/// Every layer but an aggregation hands on such a restriction of its own
-/// matrices: fixing, substituting, dropping, merging and forcing remove rows
-/// and columns but never rewrite a surviving coefficient (`dedup_rows` keeps
-/// one row of each parallel group verbatim; `build_rows` only merges
-/// duplicates and moves fixed columns into the right-hand side). Only an
-/// aggregation rewrites coefficients, and it starts a new base. Debug builds
-/// check this at every layer ([`Track::adopt`]).
+/// The catalog's reductions hand on such a restriction of their own matrices:
+/// fixing, substituting, dropping, merging and forcing remove rows and columns
+/// but never rewrite a surviving coefficient (`dedup_rows` keeps one row of
+/// each parallel group verbatim; `build_rows` only merges duplicates and moves
+/// fixed columns into the right-hand side). Aggregation and implied-free
+/// substitution do rewrite coefficients, of the rows that held an eliminated
+/// column; those rows' new contents go in `patch`, which overrides the base
+/// row. Debug builds check at every layer that the view reproduces the
+/// layer's output ([`Track::adopt`]).
 #[derive(Clone)]
 struct View {
     base: Arc<BaseMats>,
     cols: Option<Arc<Vec<u32>>>,
     eq: Option<Arc<Vec<u32>>>,
     ineq: Option<Arc<Vec<u32>>>,
+    patch: Option<Arc<Patch>>,
+}
+
+/// Rows a coefficient-rewriting layer changed, over its base's indices (rows
+/// and columns alike), linked to the patch of the view it was applied to.
+///
+/// # Why not a new base (gh#1246)
+///
+/// A rewriting layer used to start a new base: a full copy of the matrices,
+/// retained for the life of the chain. On `dlr1` (20 M nonzeros) that was
+/// about 590 MB per aggregation or substitution layer, even for one that
+/// eliminated 41 columns, and every other round has one. The chain hit its
+/// memory budget after 4 of the 32 layers it otherwise takes, handing the
+/// solver 1.24 M rows where the full chain reaches 0.89 M. A patch costs what
+/// the layer rewrote.
+///
+/// `P` is patched the same way, by the row index of its triplets as stored
+/// (an aggregation on a QP rewrites the Hessian rows of the columns it folds).
+struct Patch {
+    parent: Option<Arc<Patch>>,
+    /// Indexed by [`Patch::EQ`], [`Patch::INEQ`], [`Patch::P`].
+    rows: [HashMap<u32, Box<[(u32, f64)]>>; 3],
+}
+
+impl Patch {
+    const EQ: usize = 0;
+    const INEQ: usize = 1;
+    const P: usize = 2;
+
+    fn bytes(&self) -> usize {
+        self.rows
+            .iter()
+            .flat_map(|m| m.values())
+            .map(|r| 40 + 16 * r.len())
+            .sum()
+    }
+
+    /// The newest content of every patched row of one `kind`, over the whole
+    /// chain of patches.
+    fn rows(this: &Option<Arc<Patch>>, kind: usize) -> HashMap<u32, &[(u32, f64)]> {
+        let mut out: HashMap<u32, &[(u32, f64)]> = HashMap::new();
+        let mut cur = this.as_deref();
+        while let Some(p) = cur {
+            for (&r, entries) in &p.rows[kind] {
+                out.entry(r).or_insert(&entries[..]);
+            }
+            cur = p.parent.as_deref();
+        }
+        out
+    }
 }
 
 /// A layer's dense data plus the view of its matrices: everything needed to
@@ -758,9 +870,10 @@ struct State {
 /// What a chain layer changed, so its input can be rebuilt from its output.
 ///
 /// Indices in `gone_*` are in the layer's input space, ascending, with the
-/// dropped entry's data and base index; `d_*` are `(reduced index, before,
-/// after)` for surviving entries whose value changed. `prev_view` is set when
-/// the output starts a new base (an aggregation), and is the input's view.
+/// dropped entry's data and base index; `d_*` are the surviving entries whose
+/// value changed, by reduced index, with the value before ([`Diffs`]).
+/// `prev_view` is set when the layer rewrites coefficients (an aggregation or
+/// a substitution), and is the input's view: the output's adds a [`Patch`].
 #[derive(Clone, Default)]
 struct Undo {
     gone_cols: Vec<u32>,
@@ -774,12 +887,35 @@ struct Undo {
     gone_ineq: Vec<u32>,
     gone_ineq_base: Vec<u32>,
     gone_h: Vec<f64>,
-    d_c: Vec<(u32, f64, f64)>,
-    d_lb: Vec<(u32, f64, f64)>,
-    d_ub: Vec<(u32, f64, f64)>,
-    d_b: Vec<(u32, f64, f64)>,
-    d_h: Vec<(u32, f64, f64)>,
+    d_c: Diffs,
+    d_lb: Diffs,
+    d_ub: Diffs,
+    d_b: Diffs,
+    d_h: Diffs,
     prev_view: Option<View>,
+}
+
+/// The entries of one vector a layer changed: reduced index and the value
+/// before the layer, as two arrays (12 bytes an entry).
+///
+/// The backward walk restores `before` and needs nothing else. These records
+/// are most of what a chain retains on a model whose bounds propagate along
+/// long chains — every round re-tightens a share of the box — so they once
+/// also carried the `after` value, which nothing read, as a padded
+/// `(u32, f64, f64)` of 24 bytes (gh#1246).
+#[derive(Clone, Default)]
+struct Diffs {
+    idx: Vec<u32>,
+    before: Vec<f64>,
+}
+
+impl Diffs {
+    fn len(&self) -> usize {
+        self.idx.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.idx.is_empty()
+    }
 }
 
 /// The reduced problem's dimensions, once the problem itself has moved on
@@ -819,6 +955,7 @@ impl View {
             cols: None,
             eq: None,
             ineq: None,
+            patch: None,
         }
     }
 
@@ -850,21 +987,47 @@ impl View {
                 .filter_map(|t| Some(Triplet::new(at(rows, t.row)?, at(&col, t.col)?, t.val)))
                 .collect()
         };
+        // A patched row replaces the base row of the same index: the base
+        // row's triplets are skipped and the patch's appended, in row order.
+        let restrict_patched = |ts: &[Triplet], rows: &Option<Vec<u32>>, kind: usize| {
+            let patched = Patch::rows(&v.patch, kind);
+            if patched.is_empty() {
+                return restrict(ts, rows);
+            }
+            let mut out: Vec<Triplet> = ts
+                .iter()
+                .filter(|t| !patched.contains_key(&(t.row as u32)))
+                .filter_map(|t| Some(Triplet::new(at(rows, t.row)?, at(&col, t.col)?, t.val)))
+                .collect();
+            let mut keys: Vec<u32> = patched.keys().copied().collect();
+            keys.sort_unstable();
+            for r in keys {
+                let Some(row) = at(rows, r as usize) else {
+                    continue;
+                };
+                for &(c, val) in patched[&r] {
+                    if let Some(c) = at(&col, c as usize) {
+                        out.push(Triplet::new(row, c, val));
+                    }
+                }
+            }
+            out
+        };
         QpProblem {
             n: st.c.len(),
             p_lower: if no_objective {
                 Vec::new()
             } else {
-                restrict(&base.p_lower, &col)
+                restrict_patched(&base.p_lower, &col, Patch::P)
             },
             c: if no_objective {
                 vec![0.0; st.c.len()]
             } else {
                 st.c.clone()
             },
-            a: restrict(&base.a, &eq),
+            a: restrict_patched(&base.a, &eq, Patch::EQ),
             b: st.b.clone(),
-            g: restrict(&base.g, &ineq),
+            g: restrict_patched(&base.g, &ineq, Patch::INEQ),
             h: st.h.clone(),
             lb: st.lb.clone(),
             ub: st.ub.clone(),
@@ -906,14 +1069,17 @@ impl Undo {
                 .collect()
         };
         let diff = |before: &[f64], after: &[f64], kept: &[usize], dflt_b: f64, dflt_a: f64| {
-            let mut d = Vec::new();
+            let mut d = Diffs::default();
             for (i, &k) in kept.iter().enumerate() {
                 let o = before.get(k).copied().unwrap_or(dflt_b);
                 let n = after.get(i).copied().unwrap_or(dflt_a);
                 if o.to_bits() != n.to_bits() {
-                    d.push((i as u32, o, n));
+                    d.idx.push(i as u32);
+                    d.before.push(o);
                 }
             }
+            d.idx.shrink_to_fit();
+            d.before.shrink_to_fit();
             d
         };
         let ninf = crate::qp::NEG_INF;
@@ -940,26 +1106,104 @@ impl Undo {
             gone_ineq,
             prev_view: rewrites.then(|| view.clone()),
         };
-        let next_view = if rewrites {
-            View::of(next)
-        } else {
-            let compose = |map: &Option<Arc<Vec<u32>>>, kept: &[usize], len: usize| {
-                if kept.len() == len {
-                    return map.clone();
-                }
-                Some(Arc::new(match map {
-                    None => kept.iter().map(|&k| k as u32).collect(),
-                    Some(m) => kept.iter().map(|&k| m[k]).collect(),
-                }))
-            };
-            View {
-                base: Arc::clone(&view.base),
-                cols: compose(&view.cols, kept[0], orig.n),
-                eq: compose(&view.eq, kept[1], orig.m_eq()),
-                ineq: compose(&view.ineq, kept[2], orig.m_ineq()),
+        let compose = |map: &Option<Arc<Vec<u32>>>, kept: &[usize], len: usize| {
+            if kept.len() == len {
+                return map.clone();
             }
+            Some(Arc::new(match map {
+                None => kept.iter().map(|&k| k as u32).collect(),
+                Some(m) => kept.iter().map(|&k| m[k]).collect(),
+            }))
+        };
+        let patch = if rewrites {
+            Self::patch_of(orig, view, next, kept)
+        } else {
+            view.patch.clone()
+        };
+        let next_view = View {
+            base: Arc::clone(&view.base),
+            cols: compose(&view.cols, kept[0], orig.n),
+            eq: compose(&view.eq, kept[1], orig.m_eq()),
+            ineq: compose(&view.ineq, kept[2], orig.m_ineq()),
+            patch,
         };
         (undo, next_view)
+    }
+
+    /// The patch a coefficient-rewriting layer adds to `view`: every row of
+    /// `next` that differs from its input row restricted to the kept columns
+    /// (which is what the view would reproduce without it), and `P` when that
+    /// differs. In base indices.
+    fn patch_of(
+        orig: &QpProblem,
+        view: &View,
+        next: &QpProblem,
+        kept: [&[usize]; 3],
+    ) -> Option<Arc<Patch>> {
+        let mut col_new = vec![u32::MAX; orig.n];
+        for (j, &c) in kept[0].iter().enumerate() {
+            col_new[c] = j as u32;
+        }
+        let base_col = |j: usize| -> u32 {
+            let c = kept[0][j];
+            match &view.cols {
+                None => c as u32,
+                Some(m) => m[c],
+            }
+        };
+        let canon = |mut v: Vec<(usize, f64)>| {
+            let k = merge_sort_slice(&mut v);
+            v.truncate(k);
+            v
+        };
+        let rows_changed = |before: &[Triplet],
+                            after: &[Triplet],
+                            m_in: usize,
+                            kept_rows: &[usize],
+                            map: &Option<Arc<Vec<u32>>>|
+         -> HashMap<u32, Box<[(u32, f64)]>> {
+            let (b, a) = (
+                RowLists::of(before, m_in),
+                RowLists::of(after, kept_rows.len()),
+            );
+            let mut out = HashMap::new();
+            for (r, &k) in kept_rows.iter().enumerate() {
+                let was = canon(
+                    b[k].iter()
+                        .filter(|&&(c, _)| col_new[c] != u32::MAX)
+                        .map(|&(c, v)| (col_new[c] as usize, v))
+                        .collect(),
+                );
+                let now = canon(a[r].to_vec());
+                let same = was.len() == now.len()
+                    && was
+                        .iter()
+                        .zip(&now)
+                        .all(|(x, y)| x.0 == y.0 && x.1.to_bits() == y.1.to_bits());
+                if !same {
+                    let base_row = match map {
+                        None => k as u32,
+                        Some(m) => m[k],
+                    };
+                    let entries: Box<[(u32, f64)]> =
+                        a[r].iter().map(|&(c, v)| (base_col(c), v)).collect();
+                    out.insert(base_row, entries);
+                }
+            }
+            out
+        };
+        let eq = rows_changed(&orig.a, &next.a, orig.m_eq(), kept[1], &view.eq);
+        let ineq = rows_changed(&orig.g, &next.g, orig.m_ineq(), kept[2], &view.ineq);
+        // `P`'s rows are its columns: a row of `next`'s `P` comes from the
+        // input row of the column it keeps, at that column's base index.
+        let p = rows_changed(&orig.p_lower, &next.p_lower, orig.n, kept[0], &view.cols);
+        if eq.is_empty() && ineq.is_empty() && p.is_empty() {
+            return view.patch.clone();
+        }
+        Some(Arc::new(Patch {
+            parent: view.patch.clone(),
+            rows: [eq, ineq, p],
+        }))
     }
 
     /// The layer's input, rebuilt from its output `st` (dimensions `dims` of
@@ -972,12 +1216,7 @@ impl Undo {
             || !self.d_ub.is_empty()
             || self.gone_lb.iter().any(|&v| v > -BOUND_INF)
             || self.gone_ub.iter().any(|&v| v < BOUND_INF);
-        let expand = |red: &[f64],
-                      gone: &[u32],
-                      vals: &[f64],
-                      len: usize,
-                      d: &[(u32, f64, f64)],
-                      dflt: f64| {
+        let expand = |red: &[f64], gone: &[u32], vals: &[f64], len: usize, d: &Diffs, dflt: f64| {
             let mut out = Vec::with_capacity(len);
             let (mut g, mut r) = (0, 0);
             let mut pos = Vec::with_capacity(len - gone.len()); // reduced index → input index
@@ -991,7 +1230,7 @@ impl Undo {
                     r += 1;
                 }
             }
-            for &(i, before, _) in d {
+            for (&i, &before) in d.idx.iter().zip(&d.before) {
                 out[pos[i as usize]] = before;
             }
             out
@@ -1024,6 +1263,7 @@ impl Undo {
                 cols: expand_map(&st.view.cols, &self.gone_cols, &self.gone_cols_base, n),
                 eq: expand_map(&st.view.eq, &self.gone_eq, &self.gone_eq_base, m_eq),
                 ineq: expand_map(&st.view.ineq, &self.gone_ineq, &self.gone_ineq_base, m_ineq),
+                patch: st.view.patch.clone(),
             },
         };
         let (lb, ub) = if box_present {
@@ -1061,7 +1301,7 @@ impl Undo {
     fn bytes(&self) -> usize {
         4 * (self.gone_cols.len() * 2 + self.gone_eq.len() * 2 + self.gone_ineq.len() * 2)
             + 8 * (self.gone_cols.len() * 3 + self.gone_eq.len() + self.gone_ineq.len())
-            + 20 * (self.d_c.len()
+            + 12 * (self.d_c.len()
                 + self.d_lb.len()
                 + self.d_ub.len()
                 + self.d_b.len()
@@ -1073,10 +1313,9 @@ impl Undo {
 /// input problem, and never less than 256 MiB. Past it the loop stops with
 /// [`FixpointExit::MemoryCap`].
 ///
-/// With [`Undo`] records a layer retains only what its round changed, so on
-/// every model measured the chain stays far below this; it is a backstop
-/// against a model whose every round rewrites most of it (an aggregation
-/// layer starts a new base, a full copy of the matrices).
+/// With [`Undo`] records and [`Patch`]es a layer retains only what its round
+/// changed, so on every model measured the chain stays far below this; it is
+/// a backstop against a model whose every round rewrites most of its rows.
 fn chain_memory_budget(prob: &QpProblem) -> usize {
     (3 * problem_bytes(prob)).max(256 << 20)
 }
@@ -1104,7 +1343,8 @@ impl Track {
 
     /// Record what `layer` changed in reducing `orig` to `next`, drop the
     /// layer's index maps (the record rebuilds them), and move the track on
-    /// to `next`. `rewrites` marks an aggregation, whose output starts a base.
+    /// to `next`. `rewrites` marks a layer that rewrites coefficients (an
+    /// aggregation or a substitution), whose changed rows go in a [`Patch`].
     fn adopt(&mut self, layer: &mut Presolve, orig: &QpProblem, next: &QpProblem, rewrites: bool) {
         let (undo, next_view) = Undo::record(
             orig,
@@ -1137,13 +1377,24 @@ impl Track {
                 "a presolve layer's undo record does not rebuild its input"
             );
         }
-        self.retained += undo.bytes() + layer.stack.len() * std::mem::size_of::<Reduction>();
-        if rewrites {
-            self.retained += problem_bytes(next);
+        self.retained += undo.bytes()
+            + layer.stack.len() * std::mem::size_of::<Reduction>()
+            + layer.tightened.len() * std::mem::size_of::<Tightening>();
+        // A rewriting layer retains the rows it patched (gh#1246), not a copy.
+        if rewrites
+            && let Some(p) = &next_view.patch
+            && !self.view.patch.as_ref().is_some_and(|q| Arc::ptr_eq(p, q))
+        {
+            self.retained += p.bytes();
         }
         layer.kept_cols = Vec::new();
         layer.kept_eq = Vec::new();
         layer.kept_ineq = Vec::new();
+        // The stack is retained for the life of the chain, and a pass grows it
+        // by doubling: without this a layer can hold up to twice its entries
+        // (gh#1246).
+        layer.stack.shrink_to_fit();
+        layer.tightened.shrink_to_fit();
         layer.undo = Some(Box::new(undo));
         layer.red_shape = Some(RedShape {
             n: next.n,
@@ -1255,6 +1506,50 @@ pub(crate) fn group_by_row(triplets: &[Triplet], m: usize) -> Vec<Vec<(usize, f6
     out
 }
 
+/// Nonzero entries grouped by row, stored flat (compressed sparse rows):
+/// `rows[r]` is row `r`'s `(col, val)` list, in triplet order, exactly as
+/// [`group_by_row`] returns it.
+///
+/// One allocation for the entries and one for the offsets, where
+/// [`group_by_row`] makes one `Vec` per row, each with its own header,
+/// allocator overhead and doubling slack. On short rows that overhead is as
+/// large as the entries themselves, and [`presolve_once`] groups both `A` and
+/// `G` every round (gh#1246, presolve memory on the large Mittelmann LPs).
+pub(crate) struct RowLists {
+    start: Vec<usize>,
+    entries: Vec<(usize, f64)>,
+}
+
+impl RowLists {
+    pub(crate) fn of(triplets: &[Triplet], m: usize) -> Self {
+        let mut start = vec![0usize; m + 1];
+        for t in triplets {
+            if t.val != ZERO_TOL {
+                start[t.row + 1] += 1;
+            }
+        }
+        for r in 0..m {
+            start[r + 1] += start[r];
+        }
+        let mut fill = start.clone();
+        let mut entries = vec![(0usize, 0.0f64); start[m]];
+        for t in triplets {
+            if t.val != ZERO_TOL {
+                entries[fill[t.row]] = (t.col, t.val);
+                fill[t.row] += 1;
+            }
+        }
+        RowLists { start, entries }
+    }
+}
+
+impl std::ops::Index<usize> for RowLists {
+    type Output = [(usize, f64)];
+    fn index(&self, r: usize) -> &[(usize, f64)] {
+        &self.entries[self.start[r]..self.start[r + 1]]
+    }
+}
+
 /// Minimum and maximum of `Σ a_j x_j` over the variable box, given each
 /// variable's effective lower/upper bound. An infinite contribution
 /// makes the corresponding extreme `±∞`.
@@ -1328,8 +1623,11 @@ where
 /// A single constraint row in the reduced column space, tagged with its
 /// original row index. Used for duplicate detection and final assembly.
 struct Row {
-    /// `(reduced_col, value)` pairs, sorted by column, duplicates merged.
-    coeffs: Vec<(usize, f64)>,
+    /// Where the row's `(reduced_col, value)` pairs sit in its
+    /// [`RowSet::coeffs`]: `start..start + len`, sorted by column, duplicates
+    /// merged.
+    start: usize,
+    len: usize,
     rhs: f64,
     orig: usize,
     /// Magnitude of the largest term that went into `rhs` — the original
@@ -1338,6 +1636,23 @@ struct Row {
     /// row's residual must be judged against (see [`build_rows`]); a row
     /// that keeps coefficients never consults it.
     scale: f64,
+}
+
+/// The reduced rows of one kind, their coefficients in one flat buffer.
+///
+/// A `Vec` per row cost a header, an allocation and growth slack per row, on
+/// top of the coefficients themselves, and these rows are alive at the round's
+/// memory peak, alongside the problem being reduced and the one being built
+/// (gh#1246).
+struct RowSet {
+    coeffs: Vec<(usize, f64)>,
+    rows: Vec<Row>,
+}
+
+impl RowSet {
+    fn coeffs(&self, row: &Row) -> &[(usize, f64)] {
+        &self.coeffs[row.start..row.start + row.len]
+    }
 }
 
 /// Run presolve on `prob`, iterating the reduction passes to a **fixpoint**
@@ -1583,7 +1898,11 @@ fn presolve_fixpoint_within(
     // real memory cost is not a trade worth making blind.
     const MAX_ROUNDS: usize = 32;
     let mut chain: Vec<Presolve> = Vec::new();
-    let mut current = prob.clone();
+    // Borrowed until the first layer replaces it: a clone here put a third
+    // copy of the input (beside the caller's and the track's base) in memory
+    // through the first round, which on a large model is the round with the
+    // most to reduce (gh#1246).
+    let mut current: std::borrow::Cow<'_, QpProblem> = std::borrow::Cow::Borrowed(prob);
     // What each layer keeps of its input, and what the chain retains, which
     // `budget` bounds (gh#1246).
     let mut track = Track::of(prob);
@@ -1607,24 +1926,44 @@ fn presolve_fixpoint_within(
     // (gh#1246).
     let mut dominance_stages = 0usize;
     let mut substitution_layers = 0usize;
+    // The box width under which the aggregation planner pins a column.
+    let pin_tol = pounce_presolve::linear_eq_plan::PlanConfig::default().eq_tol;
     'stages: loop {
+        // Whether the last aggregation attempt on `current` found nothing, with
+        // nothing since that could change that but narrowed boxes. Each stage
+        // starts from a problem convex dominance rewrote, so it starts unknown.
+        let mut aggregation_idle = false;
         loop {
-            let mut ps = match presolve_once(&current, &[], catalog, &refinements, structure_stable)
-            {
-                infeasible @ PresolveOutcome::Infeasible(_) => return infeasible,
-                PresolveOutcome::Unbounded => return PresolveOutcome::Unbounded,
-                PresolveOutcome::Reduced(ps) => ps,
-            };
+            let mut ps =
+                match presolve_once(&*current, &[], catalog, &refinements, structure_stable) {
+                    infeasible @ PresolveOutcome::Infeasible(_) => return infeasible,
+                    PresolveOutcome::Unbounded => return PresolveOutcome::Unbounded,
+                    PresolveOutcome::Reduced(ps) => ps,
+                };
             let catalog_changed = ps.changed();
             // A round that only narrowed boxes leaves every row exactly as the
             // previous pass deduped it (gh #527).
             let bounds_only = ps.reduced.n == ps.orig_n
                 && ps.reduced.m_eq() == ps.orig_m_eq
                 && ps.reduced.m_ineq() == ps.orig_m_ineq
-                && ps
-                    .stack
-                    .iter()
-                    .all(|r| matches!(r, Reduction::BoundTightening { .. }));
+                && ps.stack.is_empty();
+            // Whether this round can have changed the aggregation planner's
+            // answer, given that its last attempt found nothing (see
+            // `aggregation_idle`). A round that only narrowed boxes leaves the
+            // equality rows and `b` the planner reads exactly as they were, and
+            // the planner reads the box in one way that decides whether it
+            // finds anything: it pins a column whose box has collapsed within
+            // its `eq_tol`, which can turn a longer row into a doubleton. The
+            // catalog never fixes a column for its box alone, so only a column
+            // tightened this round can newly be pinned.
+            let may_aggregate_anew = !aggregation_idle
+                || !bounds_only
+                || collapses_a_box(
+                    &ps.reduced,
+                    ps.tightened.iter().map(Tightening::col),
+                    pin_tol,
+                )
+                || aggregation_skip_disabled();
             if catalog_changed {
                 refinements.charge(&ps);
                 refinements.remap(&ps.kept_cols);
@@ -1633,7 +1972,7 @@ fn presolve_fixpoint_within(
                 declared.remap(&ps.kept_cols, None);
                 let next = ps.take_reduced();
                 track.adopt(&mut ps, &current, &next, false);
-                current = next;
+                current = std::borrow::Cow::Owned(next);
                 chain.push(ps);
             } else if passthrough.is_none() {
                 passthrough = Some(ps);
@@ -1642,18 +1981,32 @@ fn presolve_fixpoint_within(
             // catalog each round, so the cheap single-column reductions have
             // already shrunk the rows it plans over, and the round that follows
             // gets a crack at whatever the aggregation exposes.
-            let aggregated = match aggregate_once(&current) {
+            //
+            // Skipped, exactly, when it cannot find anything new: its last
+            // attempt came back empty and this round only narrowed boxes
+            // without collapsing one (`may_aggregate_anew`). On Dual2_5000
+            // (30 M equality rows, nothing to aggregate) every one of the 32
+            // rounds only tightens bounds, and the planner's pass over every
+            // row was the largest single cost of each 8 s round.
+            let attempt = if may_aggregate_anew {
+                aggregate_once(&*current)
+            } else {
+                note_aggregation_skipped();
+                None
+            };
+            aggregation_idle = attempt.is_none();
+            let aggregated = match attempt {
                 Some(mut ps) => {
                     refinements.remap(&ps.kept_cols);
                     // An aggregation transfers an eliminated column's box onto the
                     // survivor it is folded into; a side that appears that way is
                     // treated as declared (it is kept in preference to a tightened
                     // one, and still removed if the rows imply it).
-                    declared.remap(&ps.kept_cols, Some((&current, &ps.reduced)));
+                    declared.remap(&ps.kept_cols, Some((&*current, &ps.reduced)));
                     let next = ps.take_reduced();
-                    // An aggregation rewrites coefficients: `next` starts a base.
+                    // An aggregation rewrites coefficients: its rows go in a patch.
                     track.adopt(&mut ps, &current, &next, true);
-                    current = next;
+                    current = std::borrow::Cow::Owned(next);
                     chain.push(ps);
                     true
                 }
@@ -1668,17 +2021,19 @@ fn presolve_fixpoint_within(
             let mut substituted = false;
             if implied == ImpliedBounds::Drop
                 && substitution_layers < MAX_SUBSTITUTION_LAYERS
-                && let Some(mut ps) = implied_free_once(&current)
+                && let Some(mut ps) = implied_free_once(&*current)
             {
                 refinements.remap(&ps.kept_cols);
                 declared.remap(&ps.kept_cols, None);
                 let next = ps.take_reduced();
                 track.adopt(&mut ps, &current, &next, true);
-                current = next;
+                current = std::borrow::Cow::Owned(next);
                 chain.push(ps);
                 substitution_layers += 1;
                 structure_stable = false;
                 substituted = true;
+                // A substitution rewrites rows the planner has not seen.
+                aggregation_idle = false;
             }
             if !catalog_changed && !aggregated && !substituted {
                 exit = FixpointExit::Fixpoint; // nothing found anything
@@ -1702,11 +2057,11 @@ fn presolve_fixpoint_within(
         let out_of_time = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
         if implied == ImpliedBounds::Drop
             && !out_of_time()
-            && let Some(mut relaxed) = relax_implied_bounds(&current, &declared)
+            && let Some(mut relaxed) = relax_implied_bounds(&*current, &declared)
         {
             let next = relaxed.take_reduced();
             track.adopt(&mut relaxed, &current, &next, false);
-            current = next;
+            current = std::borrow::Cow::Owned(next);
             chain.push(relaxed);
         }
         // Convex dominance (gh#1246) runs on the problem with its implied bounds
@@ -1722,21 +2077,35 @@ fn presolve_fixpoint_within(
         {
             break 'stages;
         }
-        match convex_dominance_once(&current) {
+        match convex_dominance_once(&*current) {
             None => break 'stages,
             Some(mut dominated) => {
                 let next = dominated.take_reduced();
                 track.adopt(&mut dominated, &current, &next, false);
-                current = next;
+                current = std::borrow::Cow::Owned(next);
                 chain.push(dominated);
                 dominance_stages += 1;
                 refinements = BoxRefinements::new(current.n);
                 // The box of the problem the next stage starts from is what the
                 // user's model now is; a side tightened from here on is derived.
-                declared = DeclaredSides::of(&current);
+                declared = DeclaredSides::of(&*current);
                 structure_stable = false;
             }
         }
+    }
+    // LP folding (gh#1246, finding 3), once, on what the rest of presolve
+    // leaves: a fold merges interchangeable columns and rows, and the fewer
+    // of them there are the cheaper its refinement, so it goes last. Only on
+    // the interior-point route (see `crate::fold`), and not past the deadline.
+    if implied == ImpliedBounds::Drop
+        && !deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        && let Some(mut folded) = fold_once(&current, deadline)
+    {
+        let next = folded.take_reduced();
+        // A fold rewrites the coefficients of the rows it keeps.
+        track.adopt(&mut folded, &current, &next, true);
+        current = std::borrow::Cow::Owned(next);
+        chain.push(folded);
     }
     // An empty chain means the first round found nothing, and that breaks as
     // `Fixpoint` before the layer cap or the deadline is consulted, so the
@@ -1752,7 +2121,7 @@ fn presolve_fixpoint_within(
     // it out of the layer it came from (gh#1243).
     if chain.len() == 1 {
         let mut only = chain.pop().expect("chain has one layer");
-        only.reduced = current;
+        only.reduced = current.into_owned();
         only.red_shape = None;
         // A chain of one is returned as the layer itself, which then needs
         // its input (its `Undo` record still answers `kept`).
@@ -1761,7 +2130,7 @@ fn presolve_fixpoint_within(
         return PresolveOutcome::Reduced(only);
     }
     PresolveOutcome::Reduced(Presolve {
-        reduced: current,
+        reduced: current.into_owned(),
         // The wrapper substitutes nothing itself; each layer in `chain`
         // carries its own offset and `Presolve::obj_offset` sums them.
         layer_obj_offset: 0.0,
@@ -1771,6 +2140,7 @@ fn presolve_fixpoint_within(
         kept_cols: Vec::new(),
         kept_eq: Vec::new(),
         kept_ineq: Vec::new(),
+        tightened: Vec::new(),
         undo: None,
         tail: Some(track.view.clone()),
         // Never read: with a non-empty `chain`, postsolve rebuilds each
@@ -1796,6 +2166,43 @@ fn presolve_fixpoint_within(
 /// [`Presolve::reduced_cones`] reads the surviving partition off the kept
 /// rows. The conic path therefore opts out of this reduction entirely, as
 /// it already does of the fixpoint iteration.
+/// Has any of `cols` a box in `prob` the aggregation planner would pin: both
+/// sides finite and `hi − lo ≤ pin_tol·max(|lo|, |hi|, 1)`, the planner's own
+/// test (`linear_eq_plan::build_plan`, shape 1)? Such a column turns a longer
+/// equality row into one the planner can consume, so a round that collapses a
+/// box must not skip the aggregation (gh#1246).
+fn collapses_a_box(prob: &QpProblem, cols: impl Iterator<Item = usize>, pin_tol: f64) -> bool {
+    cols.into_iter().any(|j| {
+        let (lo, hi) = (prob.lb_of(j), prob.ub_of(j));
+        lo > -BOUND_INF && hi < BOUND_INF && hi - lo <= pin_tol * lo.abs().max(hi.abs()).max(1.0)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hooks for the aggregation skip: switch it off, and count how
+    /// often it fired, so a test can check it is exact on a model where it
+    /// does fire.
+    static AGG_SKIP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AGG_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn aggregation_skip_disabled() -> bool {
+    #[cfg(test)]
+    {
+        AGG_SKIP_OFF.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn note_aggregation_skipped() {
+    #[cfg(test)]
+    AGG_SKIPPED.with(|c| c.set(c.get() + 1));
+}
+
 fn aggregate_once(prob: &QpProblem) -> Option<Presolve> {
     let plan = crate::aggregate::plan(prob)?;
     let (reduced, obj_offset) = crate::aggregate::reduce(prob, &plan)?;
@@ -1808,11 +2215,42 @@ fn aggregate_once(prob: &QpProblem) -> Option<Presolve> {
         kept_cols: plan.vars_kept.clone(),
         kept_eq: plan.rows_kept.clone(),
         kept_ineq: (0..prob.m_ineq()).collect(),
+        tightened: Vec::new(),
         undo: None,
         tail: None,
         orig: Orig::Unset,
         red_shape: None,
         stack: vec![Reduction::Aggregate {
+            plan: Box::new(plan),
+        }],
+        chain: Vec::new(),
+        discarded_infeasibility: None,
+        exit: FixpointExit::Fixpoint,
+        ray: false,
+    })
+}
+
+/// One LP-folding layer over `prob`, or `None` when `prob` has no symmetry
+/// to fold (gh#1246, finding 3). See [`crate::fold`].
+fn fold_once(prob: &QpProblem, deadline: Option<std::time::Instant>) -> Option<Presolve> {
+    let plan = crate::fold::plan(prob, deadline)?;
+    let reduced = crate::fold::reduce(prob, &plan)?;
+    let (n_hat, m_eq_hat, m_ineq_hat) = plan.dims();
+    Some(Presolve {
+        reduced,
+        layer_obj_offset: 0.0,
+        orig_n: prob.n,
+        orig_m_eq: prob.m_eq(),
+        orig_m_ineq: prob.m_ineq(),
+        kept_cols: crate::fold::FoldPlan::representatives(&plan.col_class, n_hat),
+        kept_eq: crate::fold::FoldPlan::representatives(&plan.eq_class, m_eq_hat),
+        kept_ineq: crate::fold::FoldPlan::representatives(&plan.ineq_class, m_ineq_hat),
+        tightened: Vec::new(),
+        undo: None,
+        tail: None,
+        orig: Orig::Unset,
+        red_shape: None,
+        stack: vec![Reduction::Fold {
             plan: Box::new(plan),
         }],
         chain: Vec::new(),
@@ -2124,6 +2562,7 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
         kept_cols,
         kept_eq,
         kept_ineq,
+        tightened: Vec::new(),
         undo: None,
         tail: None,
         orig: Orig::Unset,
@@ -2431,6 +2870,7 @@ fn convex_dominance_once(prob: &QpProblem) -> Option<Presolve> {
         kept_cols,
         kept_eq: (0..m_eq).collect(),
         kept_ineq: (0..m_ineq).collect(),
+        tightened: Vec::new(),
         undo: None,
         tail: None,
         orig: Orig::Unset,
@@ -2541,13 +2981,18 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
     let m = m_eq + prob.m_ineq();
     // Rows as `lo ≤ Σ a_j x_j ≤ hi`: equalities `b ≤ · ≤ b`, inequalities
     // `−∞ ≤ · ≤ h`.
-    let a_rows = group_by_row(&prob.a, m_eq);
-    let g_rows = group_by_row(&prob.g, prob.m_ineq());
-    let rows: Vec<&[(usize, f64)]> = a_rows
-        .iter()
-        .chain(g_rows.iter())
-        .map(Vec::as_slice)
-        .collect();
+    // Flat row lists, and a flat column-major copy below, rather than a `Vec`
+    // per row and per column: this pass runs on the whole problem at the end
+    // of the fixpoint, on top of everything the chain retains (gh#1246).
+    let a_rows = RowLists::of(&prob.a, m_eq);
+    let g_rows = RowLists::of(&prob.g, prob.m_ineq());
+    let rows = |r: usize| -> &[(usize, f64)] {
+        if r < m_eq {
+            &a_rows[r]
+        } else {
+            &g_rows[r - m_eq]
+        }
+    };
     let lo = |r: usize| {
         if r < m_eq {
             prob.b[r]
@@ -2575,17 +3020,34 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
     let mut lb: Vec<f64> = (0..n).map(|c| norm(prob.lb_of(c))).collect();
     let mut ub: Vec<f64> = (0..n).map(|c| norm(prob.ub_of(c))).collect();
 
-    // Column → (row, coefficient), and per row its largest |coefficient|.
-    let mut col_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    // Column → (row, coefficient), in row order, and per row its largest
+    // |coefficient|.
+    let mut col_start = vec![0usize; n + 1];
     let mut row_max = vec![0.0_f64; m];
-    for (r, entries) in rows.iter().enumerate() {
-        for &(c, a) in entries.iter() {
+    for r in 0..m {
+        for &(c, a) in rows(r) {
             if a != 0.0 && c < n {
-                col_rows[c].push((r, a));
+                col_start[c + 1] += 1;
                 row_max[r] = row_max[r].max(a.abs());
             }
         }
     }
+    for c in 0..n {
+        col_start[c + 1] += col_start[c];
+    }
+    let mut col_entries = vec![(0usize, 0.0f64); col_start[n]];
+    {
+        let mut fill = col_start.clone();
+        for r in 0..m {
+            for &(c, a) in rows(r) {
+                if a != 0.0 && c < n {
+                    col_entries[fill[c]] = (r, a);
+                    fill[c] += 1;
+                }
+            }
+        }
+    }
+    let col_rows = |c: usize| &col_entries[col_start[c]..col_start[c + 1]];
 
     // Row activity as a finite part plus a count of infinite terms, for the
     // minimum and the maximum, and the magnitude of the finite terms the sums
@@ -2602,8 +3064,8 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
             (a * u, a * l)
         }
     };
-    for (r, entries) in rows.iter().enumerate() {
-        for &(c, a) in entries.iter() {
+    for r in 0..m {
+        for &(c, a) in rows(r) {
             if a == 0.0 || c >= n {
                 continue;
             }
@@ -2635,7 +3097,7 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
      -> bool {
         let bound = if is_upper { ub[k] } else { lb[k] };
         let tol = BOUND_FEAS_TOL * (1.0 + bound.abs());
-        for &(r, a) in &col_rows[k] {
+        for &(r, a) in col_rows(k) {
             if a.abs() < RELAX_MIN_COEF_RATIO * row_max[r] {
                 continue;
             }
@@ -2706,7 +3168,7 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
                 }
                 // Remove the side, and move its term in every row it enters
                 // from the finite part of the activity to the infinite count.
-                for &(r, a) in &col_rows[k] {
+                for &(r, a) in col_rows(k) {
                     let term = a * bound;
                     // The upper side feeds the max activity when `a > 0`, the
                     // min when `a < 0`; the lower side the other way round.
@@ -2730,6 +3192,9 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
     if stack.is_empty() {
         return None;
     }
+    // The working arrays are dead; free them before the copy of the problem.
+    drop((a_rows, g_rows, col_start, col_entries, row_max));
+    drop((min_fin, max_fin, min_inf, max_inf, scale));
     let mut reduced = prob.clone();
     reduced.lb = if lb.iter().all(|v| !v.is_finite()) && ub.iter().all(|v| !v.is_finite()) {
         Vec::new()
@@ -2750,6 +3215,7 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
         kept_cols: (0..n).collect(),
         kept_eq: (0..m_eq).collect(),
         kept_ineq: (0..prob.m_ineq()).collect(),
+        tightened: Vec::new(),
         undo: None,
         tail: None,
         orig: Orig::Unset,
@@ -3073,8 +3539,8 @@ fn presolve_once(
     let eff_ub = |c: usize| fixed[c].unwrap_or_else(|| prob.ub_of(c));
 
     // Group nonzeros by row once, reused for inequalities and equalities.
-    let g_by_row = group_by_row(&prob.g, m_ineq);
-    let a_by_row = group_by_row(&prob.a, m_eq);
+    let g_by_row = RowLists::of(&prob.g, m_ineq);
+    let a_by_row = RowLists::of(&prob.a, m_eq);
 
     // Inequality `g·x ≤ h`:
     //   max-activity ≤ h  ⇒ redundant (always satisfied) → drop;
@@ -3600,30 +4066,19 @@ fn presolve_once(
     }
 
     // Record a reduction for each variable whose box was strictly tightened.
+    let mut tightened: Vec<Tightening> = Vec::new();
     for k in 0..n {
         if fixed[k].is_some() {
             continue;
         }
         if tub[k] < prob.ub_of(k) - BOUND_FEAS_TOL {
             if let Some((row, coef, is_eq)) = ub_src[k] {
-                stack.push(Reduction::BoundTightening {
-                    col: k,
-                    row,
-                    is_equality: is_eq,
-                    coef,
-                    is_upper: true,
-                });
+                tightened.push(Tightening::new(k, row, is_eq, coef, true));
             }
         }
         if tlb[k] > prob.lb_of(k) + BOUND_FEAS_TOL {
             if let Some((row, coef, is_eq)) = lb_src[k] {
-                stack.push(Reduction::BoundTightening {
-                    col: k,
-                    row,
-                    is_equality: is_eq,
-                    coef,
-                    is_upper: false,
-                });
+                tightened.push(Tightening::new(k, row, is_eq, coef, false));
             }
         }
     }
@@ -3663,6 +4118,16 @@ fn presolve_once(
             stack.push(Reduction::FreeColumnFixed { col: c, value });
         }
     }
+
+    // Everything below rebuilds the reduced problem, which is where a round's
+    // memory peaks: the row lists and the per-column scratch of the screens
+    // above are dead by now, and holding them to the end of the function kept
+    // them alive through that peak (gh#1246).
+    drop(g_by_row);
+    drop(a_by_row);
+    drop(ub_src);
+    drop(lb_src);
+    drop(col_eq_single);
 
     // --- column map over surviving columns ---
     let mut kept_cols = Vec::new();
@@ -3750,10 +4215,10 @@ fn presolve_once(
     // makes iterating to a real fixpoint affordable, since on a
     // bound-propagation cascade nearly every round is of exactly this shape
     // (gh #527; this hashing pass was ~70% of presolve's cost on `bore3d`).
+    // Tightenings are kept apart from `stack`, so an empty stack is a round
+    // that did nothing but tighten.
     let rows_unchanged = structure_stable
-        && stack
-            .iter()
-            .all(|r| matches!(r, Reduction::BoundTightening { .. }))
+        && stack.is_empty()
         && !eq_dropped.contains(&true)
         && !ineq_dropped.contains(&true);
     let eq_rows = if rows_unchanged {
@@ -3775,23 +4240,26 @@ fn presolve_once(
     // --- flatten surviving rows to triplets + kept-row maps ---
     // Exact capacity: the reduced problem lives through the whole solve, and
     // a `Vec` grown by doubling can carry up to twice its triplets (gh#1243).
-    let mut kept_eq = Vec::with_capacity(eq_rows.len());
-    let mut new_a = Vec::with_capacity(eq_rows.iter().map(|r| r.coeffs.len()).sum());
-    let mut new_b = vec![0.0; eq_rows.len()];
-    for (newr, row) in eq_rows.iter().enumerate() {
+    let mut kept_eq = Vec::with_capacity(eq_rows.rows.len());
+    let mut new_a = Vec::with_capacity(eq_rows.rows.iter().map(|r| r.len).sum());
+    let mut new_b = vec![0.0; eq_rows.rows.len()];
+    for (newr, row) in eq_rows.rows.iter().enumerate() {
         kept_eq.push(row.orig);
         new_b[newr] = row.rhs;
-        for &(c, v) in &row.coeffs {
+        for &(c, v) in eq_rows.coeffs(row) {
             new_a.push(Triplet::new(newr, c, v));
         }
     }
-    let mut kept_ineq = Vec::with_capacity(ineq_rows.len());
-    let mut new_g = Vec::with_capacity(ineq_rows.iter().map(|r| r.coeffs.len()).sum());
-    let mut new_h = vec![0.0; ineq_rows.len()];
-    for (newr, row) in ineq_rows.iter().enumerate() {
+    // The equality rows are flattened; free them before the inequalities'
+    // triplets are allocated.
+    drop(eq_rows);
+    let mut kept_ineq = Vec::with_capacity(ineq_rows.rows.len());
+    let mut new_g = Vec::with_capacity(ineq_rows.rows.iter().map(|r| r.len).sum());
+    let mut new_h = vec![0.0; ineq_rows.rows.len()];
+    for (newr, row) in ineq_rows.rows.iter().enumerate() {
         kept_ineq.push(row.orig);
         new_h[newr] = row.rhs;
-        for &(c, v) in &row.coeffs {
+        for &(c, v) in ineq_rows.coeffs(row) {
             new_g.push(Triplet::new(newr, c, v));
         }
     }
@@ -3833,6 +4301,7 @@ fn presolve_once(
         kept_cols,
         kept_eq,
         kept_ineq,
+        tightened,
         undo: None,
         tail: None,
         orig: Orig::Unset,
@@ -3868,47 +4337,68 @@ fn build_rows(
     col_new: &[usize],
     is_equality: bool,
     protected: &[bool],
-) -> Result<Vec<Row>, InfeasibleTrigger> {
+) -> Result<RowSet, InfeasibleTrigger> {
     // A coupled cone row (second-order / exp / power / PSD) is kept verbatim
     // even when substitution empties its coefficients: an empty `G` row with
     // `s = h` is a legal cone slack (e.g. `h<0` is in `K_exp`), so it must
     // neither trip the orthant `0 ≤ rhs` feasibility check nor be dropped —
     // dropping one row of a fixed-layout block desyncs `reduced_cones`.
     let is_protected = |i: usize| protected.get(i).copied().unwrap_or(false);
-    let mut acc: Vec<Option<Row>> = (0..m)
-        .map(|r| {
-            if dropped[r] {
-                None
-            } else {
-                Some(Row {
-                    coeffs: Vec::new(),
-                    rhs: base_rhs[r],
-                    orig: r,
-                    scale: base_rhs[r].abs(),
-                })
-            }
+    // Pass one: count each row's surviving entries and fold the fixed ones
+    // into its right-hand side, in triplet order.
+    let mut acc: Vec<Row> = (0..m)
+        .map(|r| Row {
+            start: 0,
+            len: 0,
+            rhs: base_rhs[r],
+            orig: r,
+            scale: base_rhs[r].abs(),
         })
         .collect();
-
     for t in triplets {
         if dropped[t.row] || t.val == ZERO_TOL {
             continue;
         }
-        let row = acc[t.row].as_mut().expect("non-dropped row");
+        let row = &mut acc[t.row];
         if let Some(v) = fixed[t.col] {
             let term = t.val * v;
             row.rhs -= term;
             row.scale = row.scale.max(term.abs());
         } else {
-            row.coeffs.push((col_new[t.col], t.val));
+            row.len += 1;
         }
     }
+    let mut total = 0;
+    for row in acc.iter_mut() {
+        row.start = total;
+        total += row.len;
+    }
+    // Pass two: place each row's entries, in triplet order, as the per-row
+    // `Vec` this replaced pushed them.
+    let mut coeffs = vec![(0usize, 0.0f64); total];
+    let mut fill: Vec<usize> = acc.iter().map(|r| r.start).collect();
+    for t in triplets {
+        if dropped[t.row] || t.val == ZERO_TOL || fixed[t.col].is_some() {
+            continue;
+        }
+        coeffs[fill[t.row]] = (col_new[t.col], t.val);
+        fill[t.row] += 1;
+    }
+    drop(fill);
 
+    // Sort and merge each row in place, and compact the survivors to the
+    // front of the buffer.
     let mut out = Vec::new();
-    for row in acc.into_iter().flatten() {
-        let mut row = row;
-        merge_sort_coeffs(&mut row.coeffs);
-        if row.coeffs.is_empty() {
+    let mut write = 0;
+    for (r, mut row) in acc.into_iter().enumerate() {
+        if dropped[r] {
+            continue;
+        }
+        let len = merge_sort_slice(&mut coeffs[row.start..row.start + row.len]);
+        coeffs.copy_within(row.start..row.start + len, write);
+        row.start = write;
+        row.len = len;
+        if row.len == 0 {
             // A protected cone row stays verbatim — `0·x ≤ h` is the cone
             // slack `s = h`, not an orthant feasibility check.
             if is_protected(row.orig) {
@@ -3942,9 +4432,37 @@ fn build_rows(
             // Feasible empty row: drop it (no coefficients, no dual).
             continue;
         }
+        write += len;
         out.push(row);
     }
-    Ok(out)
+    coeffs.truncate(write);
+    coeffs.shrink_to_fit();
+    Ok(RowSet { coeffs, rows: out })
+}
+
+/// [`merge_sort_coeffs`] on a slice, in place: the merged entries are moved
+/// to the front and their count returned. The same stable sort and the same
+/// summation order, so the same values to the bit.
+fn merge_sort_slice(coeffs: &mut [(usize, f64)]) -> usize {
+    coeffs.sort_by_key(|&(c, _)| c);
+    let mut w = 0;
+    for i in 0..coeffs.len() {
+        let (c, v) = coeffs[i];
+        if w > 0 && coeffs[w - 1].0 == c {
+            coeffs[w - 1].1 += v;
+        } else {
+            coeffs[w] = (c, v);
+            w += 1;
+        }
+    }
+    let mut k = 0;
+    for i in 0..w {
+        if coeffs[i].1 != 0.0 {
+            coeffs[k] = coeffs[i];
+            k += 1;
+        }
+    }
+    k
 }
 
 /// Sort coefficients by column and merge any duplicate columns (a
@@ -3974,40 +4492,41 @@ const PARALLEL_TOL: f64 = 1e-9;
 /// **magnitude** so only *positive* multiples — same inequality direction
 /// — normalize alike; for equalities we divide by the **signed** pivot so
 /// `±` multiples (the same constraint either way) match.
-fn pivot_divisor(row: &Row, is_equality: bool) -> f64 {
+fn pivot_divisor(coeffs: &[(usize, f64)], is_equality: bool) -> f64 {
     // Empty (coupled cone) rows are never grouped/merged, so any nonzero
     // divisor is fine; guard the index to keep normalization panic-free.
-    let p = row.coeffs.first().map_or(1.0, |&(_, v)| v);
+    let p = coeffs.first().map_or(1.0, |&(_, v)| v);
     if is_equality { p } else { p.abs() }
 }
 
-/// Normalized coefficient values (parallel detection): `coeffs / divisor`.
-fn normalized_coeffs(row: &Row, is_equality: bool) -> Vec<(usize, f64)> {
-    let d = pivot_divisor(row, is_equality);
-    row.coeffs.iter().map(|&(c, v)| (c, v / d)).collect()
-}
-
-/// Hash a normalized coefficient pattern. Values are quantized so exact
-/// scalar multiples hash together; the hash is only a *filter* (a quantize
-/// boundary can split a true pair into different buckets, which merely
-/// misses a reduction — never a wrong merge, since membership is confirmed
-/// by [`approx_parallel`]).
-fn parallel_signature(norm: &[(usize, f64)]) -> u64 {
+/// Hash a row's normalized coefficient pattern, `coeffs / divisor`. Values
+/// are quantized so exact scalar multiples hash together; the hash is only a
+/// *filter* (a quantize boundary can split a true pair into different
+/// buckets, which merely misses a reduction — never a wrong merge, since
+/// membership is confirmed by [`approx_parallel`]).
+///
+/// The normalized values are computed on the fly rather than stored: keeping
+/// them was a second copy of every row's coefficients, alive through the
+/// whole pass (gh#1246).
+fn parallel_signature(coeffs: &[(usize, f64)], is_equality: bool) -> u64 {
+    let d = pivot_divisor(coeffs, is_equality);
     let mut h = DefaultHasher::new();
-    norm.len().hash(&mut h);
-    for &(c, v) in norm {
+    coeffs.len().hash(&mut h);
+    for &(c, v) in coeffs {
         c.hash(&mut h);
-        ((v / PARALLEL_TOL).round() as i64).hash(&mut h);
+        ((v / d / PARALLEL_TOL).round() as i64).hash(&mut h);
     }
     h.finish()
 }
 
-/// Confirm two normalized patterns are equal to `PARALLEL_TOL` (same
+/// Confirm two rows' normalized patterns are equal to `PARALLEL_TOL` (same
 /// columns, matching values). Conservative: only true scalar multiples
 /// pass, so a wrong merge is impossible.
-fn approx_parallel(a: &[(usize, f64)], b: &[(usize, f64)]) -> bool {
+fn approx_parallel(a: &[(usize, f64)], b: &[(usize, f64)], is_equality: bool) -> bool {
+    let (da, db) = (pivot_divisor(a, is_equality), pivot_divisor(b, is_equality));
     a.len() == b.len()
         && a.iter().zip(b).all(|(&(ca, va), &(cb, vb))| {
+            let (va, vb) = (va / da, vb / db);
             ca == cb && (va - vb).abs() <= PARALLEL_TOL * (1.0 + va.abs().max(vb.abs()))
         })
 }
@@ -4027,43 +4546,47 @@ fn approx_parallel(a: &[(usize, f64)], b: &[(usize, f64)]) -> bool {
 ///   restrictive** original row (smallest normalized rhs `h / |pivot|`)
 ///   and drop the looser ones, which it implies.
 fn dedup_rows(
-    rows: Vec<Row>,
+    set: RowSet,
     is_equality: bool,
     protected: &[bool],
-) -> Result<Vec<Row>, InfeasibleTrigger> {
-    if rows.len() < 2 {
-        return Ok(rows);
+) -> Result<RowSet, InfeasibleTrigger> {
+    if set.rows.len() < 2 {
+        return Ok(set);
     }
+    let rows = &set.rows;
+    let co = |i: usize| set.coeffs(&rows[i]);
     // A row is protected (never merged) when its *original* index is marked
     // — used to keep coupled cone rows verbatim.
     let is_protected = |i: usize| protected.get(rows[i].orig).copied().unwrap_or(false);
 
-    // Parallel: normalize + hash each row (PaPILO-style hashing-based
-    // pairing, generalized to scalar multiples).
-    let norms: Vec<Vec<(usize, f64)>> = rows
+    // Parallel: hash each row's normalized pattern (PaPILO-style
+    // hashing-based pairing, generalized to scalar multiples).
+    //
+    // Rows are grouped by sorting `(signature, index)` pairs, so a bucket is a
+    // run of equal signatures with its rows in index order — the order a
+    // `HashMap<u64, Vec<usize>>` built by a forward scan gave them, without
+    // one `Vec` per row (gh#1246). Protected rows are excluded from grouping,
+    // so they are never dropped and never drop others.
+    assert!(u32::try_from(rows.len()).is_ok(), "row index exceeds u32");
+    let mut sigs: Vec<(u64, u32)> = rows
         .par_iter()
-        .map(|r| normalized_coeffs(r, is_equality))
+        .enumerate()
+        .filter(|&(i, _)| !is_protected(i))
+        .map(|(i, r)| (parallel_signature(set.coeffs(r), is_equality), i as u32))
         .collect();
-    let sigs: Vec<u64> = norms.par_iter().map(|n| parallel_signature(n)).collect();
-
-    // Group row indices by signature (serial; small). Protected rows are
-    // excluded from grouping, so they are never dropped and never drop
-    // others.
-    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, &s) in sigs.iter().enumerate() {
-        if !is_protected(i) {
-            buckets.entry(s).or_default().push(i);
-        }
-    }
+    sigs.par_sort_unstable();
 
     // Normalized rhs of a row, for the tightness / consistency decisions.
-    let norm_rhs = |i: usize| rows[i].rhs / pivot_divisor(&rows[i], is_equality);
+    let norm_rhs = |i: usize| rows[i].rhs / pivot_divisor(co(i), is_equality);
 
     let mut keep = vec![true; rows.len()];
-    for idxs in buckets.values() {
-        if idxs.len() < 2 {
+    let mut idxs: Vec<usize> = Vec::new();
+    for bucket in sigs.chunk_by(|p, q| p.0 == q.0) {
+        if bucket.len() < 2 {
             continue;
         }
+        idxs.clear();
+        idxs.extend(bucket.iter().map(|&(_, i)| i as usize));
         // Within a signature bucket, partition into confirmed-parallel
         // groups (guards against quantization collisions).
         let mut handled = vec![false; idxs.len()];
@@ -4074,7 +4597,7 @@ fn dedup_rows(
             let mut group = vec![idxs[a]];
             handled[a] = true;
             for b in (a + 1)..idxs.len() {
-                if !handled[b] && approx_parallel(&norms[idxs[a]], &norms[idxs[b]]) {
+                if !handled[b] && approx_parallel(co(idxs[a]), co(idxs[b]), is_equality) {
                     handled[b] = true;
                     group.push(idxs[b]);
                 }
@@ -4119,11 +4642,13 @@ fn dedup_rows(
         }
     }
 
-    Ok(rows
+    let RowSet { coeffs, rows } = set;
+    let rows = rows
         .into_iter()
         .zip(keep)
         .filter_map(|(r, k)| if k { Some(r) } else { None })
-        .collect())
+        .collect();
+    Ok(RowSet { coeffs, rows })
 }
 
 /// Summary of what presolve removed, for logging and tests.
@@ -4162,6 +4687,11 @@ pub struct PresolveStats {
     /// Variables folded onto another by a two-variable equality row
     /// (doubleton aggregation). Each also consumes its row.
     pub aggregated_vars: usize,
+    /// Columns removed by LP folding: merged into a class of interchangeable
+    /// columns that the solver sees as one (gh#1246).
+    pub folded_cols: usize,
+    /// Rows removed by LP folding, likewise.
+    pub folded_rows: usize,
     /// Layers in the reduction chain — how many passes the fixpoint took.
     /// One round contributes one or two (the catalog pass, and an
     /// aggregation when one fired). `1` whenever the handle *is* a single
@@ -4312,6 +4842,7 @@ impl Presolve {
     /// row)? Used by [`presolve`] to detect the fixpoint.
     fn changed(&self) -> bool {
         !self.stack.is_empty()
+            || !self.tightened.is_empty()
             || self.red_dims().0 < self.orig_n
             || self.red_dims().1 + self.red_dims().2 < self.orig_m_eq + self.orig_m_ineq
     }
@@ -4343,12 +4874,21 @@ impl Presolve {
             s.tightened_bounds += ls.tightened_bounds;
             s.relaxed_bounds += ls.relaxed_bounds;
             s.aggregated_vars += ls.aggregated_vars;
+            s.folded_cols += ls.folded_cols;
+            s.folded_rows += ls.folded_rows;
         }
         // The implied-bound pass is a layer of the chain but not a round of
         // the fixpoint: `rounds` is what the `cap-truncated after N layers`
         // and deadline messages report, and it should not move by one
-        // because a bound was found redundant at the end.
-        let relax = self.chain.iter().filter(|l| l.is_relax_layer()).count();
+        // because a bound was found redundant at the end, or the result
+        // folded.
+        let relax = self
+            .chain
+            .iter()
+            .filter(|l| {
+                l.is_relax_layer() || matches!(l.stack.as_slice(), [Reduction::Fold { .. }])
+            })
+            .count();
         s.rounds = (self.chain.len() - relax).max(1);
         s
     }
@@ -4364,6 +4904,7 @@ impl Presolve {
             rounds: 1,
             ..Default::default()
         };
+        s.tightened_bounds = self.tightened.len();
         for r in &self.stack {
             match r {
                 Reduction::FixedVar { .. } => s.fixed_vars += 1,
@@ -4373,7 +4914,6 @@ impl Presolve {
                 Reduction::DominatedColumn { .. } => s.dominated_cols += 1,
                 Reduction::ConvexDominated { .. } => s.convex_dominated_cols += 1,
                 Reduction::ImpliedFreeSub { .. } => s.implied_free_cols += 1,
-                Reduction::BoundTightening { .. } => s.tightened_bounds += 1,
                 Reduction::RedundantBound { .. } => s.relaxed_bounds += 1,
                 // A whole pass in one entry: report what its plan achieved.
                 Reduction::Aggregate { plan } => {
@@ -4382,6 +4922,11 @@ impl Presolve {
                     // is the same reduction `FixedVar` performs, so it is
                     // counted in the same column.
                     s.fixed_vars += plan.report.n_constant_vars;
+                }
+                Reduction::Fold { plan } => {
+                    let (n, m_eq, m_ineq) = plan.dims();
+                    s.folded_cols += plan.col_class.len() - n;
+                    s.folded_rows += plan.eq_class.len() + plan.ineq_class.len() - m_eq - m_ineq;
                 }
             }
         }
@@ -4505,6 +5050,23 @@ impl Presolve {
                 }
             }
         }
+        // A fold's reduced multiplier is the sum over its class, which lifts
+        // back to the class's members when they share it (gh#1246).
+        if let [Reduction::Fold { plan }] = self.stack.as_slice() {
+            let (n, m_eq, m_ineq) = plan.dims();
+            y = crate::fold::gather_sum(&warm.y, &plan.eq_class, m_eq);
+            z = crate::fold::gather_sum(&warm.z, &plan.ineq_class, m_ineq);
+            let zl = crate::fold::gather_sum(&warm.z_lb, &plan.col_class, n);
+            let zu = crate::fold::gather_sum(&warm.z_ub, &plan.col_class, n);
+            for k in 0..n {
+                z_lb[k] = if red_lb_of(k) > -BOUND_INF {
+                    zl[k]
+                } else {
+                    0.0
+                };
+                z_ub[k] = if red_ub_of(k) < BOUND_INF { zu[k] } else { 0.0 };
+            }
+        }
         let kept_eq = {
             let mut kept = vec![false; self.orig_m_eq];
             for &o in self.kept(1).iter() {
@@ -4537,6 +5099,13 @@ impl Presolve {
             .filter(|(i, _)| !kept_ineq[*i])
             .map(|(_, &v)| v.abs())
             .sum();
+        // A fold drops no row's multiplier: it is summed into its class.
+        let folds = matches!(self.stack.as_slice(), [Reduction::Fold { .. }]);
+        let (dropped_eq_l1, dropped_ineq_l1) = if folds {
+            (0.0, 0.0)
+        } else {
+            (dropped_eq_l1, dropped_ineq_l1)
+        };
         Some((
             crate::ipm::QpWarmStart {
                 x,
@@ -4671,6 +5240,11 @@ impl Presolve {
         // single-elimination catalog.
         let mut out = if let [Reduction::Aggregate { plan }] = self.stack.as_slice() {
             crate::aggregate::postsolve(orig, plan, red, self.ray)
+        } else if let [Reduction::Fold { plan }] = self.stack.as_slice() {
+            // Every column of a fold is the solver's own value, copied to its
+            // class: none is computed, so none is clamped, and the lifted
+            // multipliers already satisfy the original stationarity.
+            return crate::fold::postsolve(plan, red);
         } else {
             self.postsolve_catalog(orig, red)
         };
@@ -4694,8 +5268,35 @@ impl Presolve {
         // reported on an otherwise converged solve. The box is part of the
         // model; put the value back inside it and let the excursion show up
         // where it belongs, as the row residual it actually is.
+        //
+        // Only the columns this layer *computed*. A kept column's value is the
+        // reduced solve's own, and an unreduced solve's point is not clamped
+        // either. Clamping it anyway moves its excursion into every row the
+        // column sits in (gh#1246 finding 5): on proteindesign122trx11p8,
+        // 52 363 columns at most `5.2e-15` below their zero lower bound, in
+        // 254 dense rows, turned a postsolved point with a `1.1e-11` primal
+        // residual into one at `2.1e-7`; it failed the KKT check and the whole
+        // model was solved again without presolve, doubling the solve time.
+        //
+        // The reduced solve did not necessarily see this layer's box. Where
+        // `relax_implied_bounds` dropped a side as implied by the rows
+        // ([`Reduction::RedundantBound`]), the solve held the column to that
+        // side only through the rows, so the returned point can sit outside it
+        // by the rows' feasibility tolerance, not just by ulps: measured on 300
+        // random LPs with a dropped side, up to `2.1e-9` outside, against
+        // `1.1e-9` for an unreduced solve of the same models. That is accepted
+        // for the same reason: clamping those columns puts the excursion into
+        // the rows instead.
+        let mut computed = vec![true; orig.n];
+        for &c in self.kept(0).iter() {
+            if c < orig.n {
+                computed[c] = false;
+            }
+        }
         for i in 0..out.x.len().min(orig.n) {
-            out.x[i] = clamp_into_box(out.x[i], orig.lb_of(i), orig.ub_of(i));
+            if computed[i] {
+                out.x[i] = clamp_into_box(out.x[i], orig.lb_of(i), orig.ub_of(i));
+            }
         }
         // Per layer, not once at the end: a bound can exist in *this* layer's
         // space and not survive outward (an aggregation pins a column to a
@@ -4762,11 +5363,11 @@ impl Presolve {
                 Reduction::FreeColSingleton { .. } | Reduction::ImpliedFreeSub { .. } => {}
                 // The variable is kept; only its box changed, so its primal
                 // comes from the reduced solution (already mapped above).
-                Reduction::BoundTightening { .. } | Reduction::RedundantBound { .. } => {}
+                Reduction::RedundantBound { .. } => {}
                 // Unreachable: an aggregation layer returned above, before
                 // any of this. Left as a no-op rather than a panic so the
                 // arm can never be the thing that fails a solve.
-                Reduction::Aggregate { .. } => {}
+                Reduction::Aggregate { .. } | Reduction::Fold { .. } => {}
             }
         }
         for r in &self.stack {
@@ -4907,39 +5508,31 @@ impl Presolve {
         for (newc, &oldc) in self.kept(0).iter().enumerate() {
             col_reduced[oldc] = newc;
         }
-        for r in &self.stack {
-            if let Reduction::BoundTightening {
-                col,
-                row,
-                is_equality,
-                coef,
-                is_upper,
-            } = r
-            {
-                let newc = col_reduced[*col];
-                if newc == usize::MAX {
-                    continue;
-                }
-                let delta = if *is_upper {
-                    let m = red.z_ub.get(newc).copied().unwrap_or(0.0);
-                    if m > 0.0 && (self.ray || x[*col] < orig.ub_of(*col) - BOUND_FEAS_TOL) {
-                        m / coef
-                    } else {
-                        0.0
-                    }
+        for t in &self.tightened {
+            let (col, row, coef) = (t.col(), t.row(), t.coef);
+            let newc = col_reduced[col];
+            if newc == usize::MAX {
+                continue;
+            }
+            let delta = if t.is_upper() {
+                let m = red.z_ub.get(newc).copied().unwrap_or(0.0);
+                if m > 0.0 && (self.ray || x[col] < orig.ub_of(col) - BOUND_FEAS_TOL) {
+                    m / coef
                 } else {
-                    let m = red.z_lb.get(newc).copied().unwrap_or(0.0);
-                    if m > 0.0 && (self.ray || x[*col] > orig.lb_of(*col) + BOUND_FEAS_TOL) {
-                        -m / coef
-                    } else {
-                        0.0
-                    }
-                };
-                if *is_equality {
-                    y[*row] += delta;
-                } else {
-                    z[*row] += delta;
+                    0.0
                 }
+            } else {
+                let m = red.z_lb.get(newc).copied().unwrap_or(0.0);
+                if m > 0.0 && (self.ray || x[col] > orig.lb_of(col) + BOUND_FEAS_TOL) {
+                    -m / coef
+                } else {
+                    0.0
+                }
+            };
+            if t.is_equality() {
+                y[row] += delta;
+            } else {
+                z[row] += delta;
             }
         }
 
@@ -5159,6 +5752,55 @@ mod issue745_polish_tests {
         (g.abs(), comp)
     }
 
+    /// gh#1246 finding 5: postsolve clamps into the box only the columns it
+    /// computed. `x0` is fixed by `3·x0 = 0.3`, recovered as `0.3 / 3`, one
+    /// ulp below its lower bound `0.1`, and clamped. `x1` is kept: the value
+    /// the reduced solve returned, `-1e-15` against a zero lower bound, is the
+    /// solver's own and passes through, as an unreduced solve's would.
+    #[test]
+    fn only_computed_columns_are_clamped() {
+        let prob = QpProblem {
+            n: 4,
+            // A Hessian on x1..x3 keeps the column-removing rules off them.
+            p_lower: (1..4).map(|j| Triplet::new(j, j, 1.0)).collect(),
+            c: vec![0.0, 1.0, 2.0, 3.0],
+            a: vec![
+                Triplet::new(0, 0, 3.0),
+                Triplet::new(1, 1, 1.0),
+                Triplet::new(1, 2, 1.0),
+                Triplet::new(1, 3, 1.0),
+            ],
+            b: vec![0.3, 1.0],
+            g: vec![],
+            h: vec![],
+            lb: vec![0.1, 0.0, 0.0, 0.0],
+            ub: vec![BOUND_INF; 4],
+        };
+        assert!(
+            0.3 / 3.0 < 0.1,
+            "the recovered value must fall below the bound"
+        );
+        let ps = match presolve(&prob) {
+            PresolveOutcome::Reduced(ps) => ps,
+            _ => panic!("feasible and bounded"),
+        };
+        assert_eq!(ps.reduced.n, 3, "x0 eliminated, x1..x3 kept");
+        let red = QpSolution {
+            status: QpStatus::Optimal,
+            x: vec![-1e-15, 0.5, 0.5],
+            y: vec![0.0; ps.reduced.m_eq()],
+            z: vec![0.0; ps.reduced.m_ineq()],
+            z_lb: vec![0.0; 3],
+            z_ub: vec![0.0; 3],
+            obj: 0.0,
+            iters: 0,
+            iterates: vec![],
+        };
+        let sol = ps.postsolve(&red);
+        assert_eq!(sol.x[0], 0.1, "a computed column is clamped into its box");
+        assert_eq!(sol.x[1], -1e-15, "a kept column is the solver's, untouched");
+    }
+
     /// The filed numbers: a variable `1.5531e-6` off a zero lower bound whose
     /// reduced cost is `1.2486e-3`. `at_bound`'s `1e-6` window calls that
     /// interior, drops the multiplier, and reports the whole reduced cost as
@@ -5274,7 +5916,8 @@ mod dedup_memo_tests {
     //! gh #527 — the duplicate-row memoization must not change a reduction.
     //!
     //! Skipping `dedup_rows` on a structure-stable round is sound only because
-    //! an all-`BoundTightening` stack implies no column was fixed or
+    //! a stack holding nothing but tightenings (which live apart from it, in
+    //! `Presolve::tightened`) implies no column was fixed or
     //! substituted, so the rows this pass builds are byte-for-byte the rows
     //! the previous pass already deduped. That argument depends on every
     //! column-removing reduction pushing a stack entry, and on the two
@@ -5604,6 +6247,7 @@ mod chain_memory_tests {
             .map(|l| {
                 l.undo.as_ref().map_or(0, |u| u.bytes())
                     + l.stack.len() * std::mem::size_of::<Reduction>()
+                    + l.tightened.len() * std::mem::size_of::<Tightening>()
                     + (l.kept_cols.len() + l.kept_eq.len() + l.kept_ineq.len()) * 8
             })
             .sum();
@@ -5629,6 +6273,82 @@ mod chain_memory_tests {
         assert!((plain.obj - sol.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));
     }
 
+    /// A coefficient-rewriting layer retains the rows it rewrote, not a copy
+    /// of the matrices. `pairs` doubleton equalities `x_{2k} = x_{2k+1}` are
+    /// aggregated away, rewriting only the few inequality rows that hold an
+    /// eliminated column; the many other rows are left alone.
+    fn mostly_untouched(rows: usize, pairs: usize) -> QpProblem {
+        let n = 3 * rows;
+        let (mut a, mut b, mut g, mut h) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for k in 0..pairs {
+            a.push(Triplet::new(k, 2 * k, 1.0));
+            a.push(Triplet::new(k, 2 * k + 1, -1.0));
+            b.push(0.0);
+        }
+        for r in 0..rows {
+            for j in 0..3 {
+                g.push(Triplet::new(r, 3 * r + j, 1.0 + j as f64));
+            }
+            h.push(4.0);
+        }
+        QpProblem {
+            n,
+            p_lower: (0..n).map(|j| Triplet::new(j, j, 1.0)).collect(),
+            c: (0..n).map(|j| -1.0 - (j % 5) as f64).collect(),
+            a,
+            b,
+            g,
+            h,
+            lb: vec![0.0; n],
+            // No row implies a tighter box (the best is 4/3), so bound
+            // tightening does not fire and the budget meets the aggregation.
+            ub: vec![1.0; n],
+        }
+    }
+
+    /// Under a budget with no room for a second copy of the problem, a chain
+    /// with an aggregation layer still reaches its fixpoint. Before gh#1246's
+    /// patches the aggregation started a new base, a full copy, and this
+    /// stopped at `MemoryCap`.
+    #[test]
+    fn a_rewriting_layer_retains_its_rows_not_a_copy() {
+        let prob = mostly_untouched(3000, 20);
+        let budget = problem_bytes(&prob) + problem_bytes(&prob) / 4;
+        let ps = fixpoint(&prob, budget);
+        let st = ps.stats();
+        assert!(st.aggregated_vars > 0, "the aggregation must fire: {st:?}");
+        assert_ne!(st.exit, FixpointExit::MemoryCap, "{st:?}");
+        let o = crate::QpOptions::default();
+        let backend = || -> Box<dyn pounce_linsol::SparseSymLinearSolverInterface> {
+            Box::new(pounce_feral::FeralSolverInterface::new())
+        };
+        let plain = crate::solve_qp_ipm(&prob, &o, backend);
+        let sol = ps.postsolve(&crate::solve_qp_ipm(&ps.reduced, &o, backend));
+        assert_eq!(plain.status, QpStatus::Optimal);
+        assert_eq!(sol.status, QpStatus::Optimal);
+        assert!((plain.obj - sol.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));
+    }
+
+    /// The per-entry records a long chain retains stay compact: a tightening
+    /// is 16 bytes, not the 40 of a `Reduction`, and the packed row and flags
+    /// round-trip.
+    #[test]
+    fn tightening_records_are_compact_and_round_trip() {
+        assert_eq!(std::mem::size_of::<Tightening>(), 16);
+        for (row, eq, up) in [
+            (0, false, false),
+            (7, true, false),
+            ((1 << 30) - 1, true, true),
+        ] {
+            let t = Tightening::new(3, row, eq, -2.5, up);
+            assert_eq!(
+                (t.col(), t.row(), t.is_equality(), t.is_upper()),
+                (3, row, eq, up)
+            );
+            assert_eq!(t.coef, -2.5);
+        }
+    }
+
     /// Past its budget the loop stops with `MemoryCap`, and what it hands back
     /// is a sound, less reduced problem that still postsolves to the answer.
     #[test]
@@ -5648,5 +6368,392 @@ mod chain_memory_tests {
         let sol = capped.postsolve(&crate::solve_qp_ipm(&capped.reduced, &o, backend));
         assert_eq!(sol.status, QpStatus::Optimal);
         assert!((plain.obj - sol.obj).abs() <= 1e-6 * (1.0 + plain.obj.abs()));
+    }
+}
+
+#[cfg(test)]
+mod flat_rows_tests {
+    //! gh#1246: the flat row storage that replaced a `Vec` per row must hand
+    //! every pass exactly what the per-row form did, to the bit — the
+    //! reduction, and so the solver's trajectory, is not meant to move.
+    use super::*;
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    /// Triplets in a scrambled order, with duplicate entries, exact zeros
+    /// and pairs that cancel to zero, over rows of varying length (some
+    /// empty).
+    fn triplets(seed: u64, m: usize, n: usize) -> Vec<Triplet> {
+        let mut s = seed;
+        let mut out = Vec::new();
+        for _ in 0..m * 4 {
+            let r = (lcg(&mut s) % m as u64) as usize;
+            let c = (lcg(&mut s) % n as u64) as usize;
+            let v = match lcg(&mut s) % 6 {
+                0 => 0.0,
+                1 => 0.1,
+                2 => -0.1,
+                _ => (lcg(&mut s) % 1000) as f64 / 7.0 - 70.0,
+            };
+            out.push(Triplet::new(r, c, v));
+        }
+        out
+    }
+
+    #[test]
+    fn row_lists_match_group_by_row() {
+        for seed in 0..20 {
+            let (m, n) = (1 + seed as usize % 13, 9);
+            let t = triplets(seed, m, n);
+            let flat = RowLists::of(&t, m);
+            let nested = group_by_row(&t, m);
+            for r in 0..m {
+                assert_eq!(&flat[r], nested[r].as_slice(), "seed {seed} row {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_sort_slice_matches_merge_sort_coeffs() {
+        for seed in 0..200 {
+            let mut s = seed;
+            let len = (lcg(&mut s) % 12) as usize;
+            let row: Vec<(usize, f64)> = (0..len)
+                .map(|_| {
+                    let c = (lcg(&mut s) % 5) as usize;
+                    let v = match lcg(&mut s) % 4 {
+                        0 => 0.1,
+                        1 => -0.1,
+                        _ => (lcg(&mut s) % 100) as f64 / 3.0 - 16.0,
+                    };
+                    (c, v)
+                })
+                .collect();
+            let mut want = row.clone();
+            merge_sort_coeffs(&mut want);
+            let mut got = row.clone();
+            let k = merge_sort_slice(&mut got);
+            assert_eq!(k, want.len(), "seed {seed}");
+            for (g, w) in got[..k].iter().zip(&want) {
+                assert_eq!(g.0, w.0, "seed {seed}");
+                assert_eq!(g.1.to_bits(), w.1.to_bits(), "seed {seed}");
+            }
+        }
+    }
+
+    /// `build_rows` against the per-row construction it replaced: each row's
+    /// entries pushed in triplet order, fixed columns folded into the
+    /// right-hand side, then sorted and merged.
+    #[test]
+    fn build_rows_matches_per_row_construction() {
+        for seed in 0..40 {
+            let (m, n) = (2 + seed as usize % 9, 8);
+            let t = triplets(seed, m, n);
+            let mut s = seed + 1000;
+            let dropped: Vec<bool> = (0..m).map(|_| lcg(&mut s) % 5 == 0).collect();
+            let rhs: Vec<f64> = (0..m).map(|_| (lcg(&mut s) % 50) as f64).collect();
+            let fixed: Vec<Option<f64>> = (0..n)
+                .map(|_| (lcg(&mut s) % 4 == 0).then(|| (lcg(&mut s) % 7) as f64 - 3.0))
+                .collect();
+            let mut col_new = vec![usize::MAX; n];
+            let mut k = 0;
+            for c in 0..n {
+                if fixed[c].is_none() {
+                    col_new[c] = k;
+                    k += 1;
+                }
+            }
+            for is_eq in [false, true] {
+                let mut want: Vec<(usize, f64, f64, Vec<(usize, f64)>)> = Vec::new();
+                let mut acc: Vec<(f64, f64, Vec<(usize, f64)>)> =
+                    (0..m).map(|r| (rhs[r], rhs[r].abs(), Vec::new())).collect();
+                for tr in &t {
+                    if dropped[tr.row] || tr.val == ZERO_TOL {
+                        continue;
+                    }
+                    let a = &mut acc[tr.row];
+                    if let Some(v) = fixed[tr.col] {
+                        let term = tr.val * v;
+                        a.0 -= term;
+                        a.1 = a.1.max(term.abs());
+                    } else {
+                        a.2.push((col_new[tr.col], tr.val));
+                    }
+                }
+                let mut infeasible = false;
+                for (r, (rh, sc, mut co)) in acc.into_iter().enumerate() {
+                    if dropped[r] {
+                        continue;
+                    }
+                    merge_sort_coeffs(&mut co);
+                    if co.is_empty() {
+                        let tol = EMPTY_ROW_TOL * (1.0 + sc);
+                        if (is_eq && rh.abs() > tol) || (!is_eq && rh < -tol) {
+                            infeasible = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    want.push((r, rh, sc, co));
+                }
+                let got = build_rows(&t, m, &dropped, &rhs, &fixed, &col_new, is_eq, &[]);
+                match got {
+                    Err(_) => assert!(infeasible, "seed {seed}: spurious infeasibility"),
+                    Ok(set) => {
+                        assert!(!infeasible, "seed {seed}: missed infeasibility");
+                        assert_eq!(set.rows.len(), want.len(), "seed {seed}");
+                        for (row, (r, rh, sc, co)) in set.rows.iter().zip(&want) {
+                            assert_eq!(row.orig, *r);
+                            assert_eq!(row.rhs.to_bits(), rh.to_bits());
+                            assert_eq!(row.scale.to_bits(), sc.to_bits());
+                            let g = set.coeffs(row);
+                            assert_eq!(g.len(), co.len());
+                            for (x, y) in g.iter().zip(co) {
+                                assert_eq!(x.0, y.0);
+                                assert_eq!(x.1.to_bits(), y.1.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod aggregation_skip_tests {
+    //! gh#1246: the fixpoint skips the doubleton-aggregation planner on a round
+    //! that only narrowed boxes, after an attempt that found nothing. The
+    //! argument is that such a round leaves the equality rows the planner
+    //! reads alone and can change its answer only by collapsing a box (which
+    //! it then pins); `collapses_a_box` catches that. As with the dedup memo
+    //! (`dedup_memo_tests`), the check is to run both ways and compare, on
+    //! fixtures where the skip is shown to fire.
+    //!
+    //! Each conjunct was broken in turn to see what notices:
+    //! - dropping the reset after a substitution, or carrying the idle flag
+    //!   across a dominance stage, fails the random corpus;
+    //! - dropping `!bounds_only` fails only
+    //!   `a_column_removal_after_an_idle_attempt_reopens_the_aggregation`,
+    //!   which exists for it.
+    //!
+    //! Dropping the collapsed-box check fails nothing, and no fixture tried
+    //! makes it change a result. A cascade that collapses a box makes the row
+    //! that implied it forcing in the next round. That round removes columns,
+    //! so `!bounds_only` reopens the planner one round later, on the same
+    //! problem. The check is kept as a guard, as the dedup memo keeps its
+    //! redundant conjuncts, and `only_a_collapsed_box_reopens_the_aggregation`
+    //! tests the predicate itself.
+
+    use super::*;
+
+    /// Reduce `prob` with the skip on or off; the reduced problem (exactly,
+    /// via `Debug`, which prints every float round-trip exact), the
+    /// aggregation count, and how often the skip fired.
+    fn reduce(prob: &QpProblem, skip: bool) -> Option<(String, usize, usize)> {
+        AGG_SKIP_OFF.with(|c| c.set(!skip));
+        AGG_SKIPPED.with(|c| c.set(0));
+        let out = match presolve_fixpoint(
+            prob,
+            Catalog::Full,
+            DedupMemo::Enabled,
+            None,
+            ImpliedBounds::Drop,
+        ) {
+            PresolveOutcome::Reduced(ps) => Some((
+                format!("{:?}", ps.reduced),
+                ps.stats().aggregated_vars,
+                AGG_SKIPPED.with(|c| c.get()),
+            )),
+            _ => None,
+        };
+        AGG_SKIP_OFF.with(|c| c.set(false));
+        out
+    }
+
+    /// Both ways agree on `prob`; returns how often the skip fired.
+    fn assert_same(label: &str, prob: &QpProblem) -> usize {
+        match (reduce(prob, true), reduce(prob, false)) {
+            (Some((on, agg_on, skipped)), Some((off, agg_off, never))) => {
+                assert_eq!(never, 0, "{label}: the switch did not turn the skip off");
+                assert_eq!(on, off, "{label}: reduced problems differ");
+                assert_eq!(agg_on, agg_off, "{label}: aggregation counts differ");
+                skipped
+            }
+            (None, None) => 0,
+            (a, b) => panic!(
+                "{label}: outcomes differ ({:?})",
+                (a.is_some(), b.is_some())
+            ),
+        }
+    }
+
+    /// The shape the skip is for: a bound cascade that runs one refinement
+    /// a round (`x₀ − 0.999·x₁ ≤ 1` and its mirror), beside an equality
+    /// block of three-term rows the planner reads every round and never
+    /// consumes. The skip must fire, and change nothing.
+    #[test]
+    fn a_bounds_only_cascade_reduces_identically_with_the_skip() {
+        let prob = QpProblem {
+            n: 6,
+            p_lower: vec![],
+            c: vec![0.0, 0.0, 1.0, 1.0, -1.0, 2.0],
+            a: vec![
+                Triplet::new(0, 3, 1.0),
+                Triplet::new(0, 4, 1.0),
+                Triplet::new(0, 5, 1.0),
+                Triplet::new(1, 3, 1.0),
+                Triplet::new(1, 4, -1.0),
+                Triplet::new(1, 5, 2.0),
+            ],
+            b: vec![3.0, 1.0],
+            g: vec![
+                Triplet::new(0, 0, 1.0),
+                Triplet::new(0, 1, -0.999),
+                Triplet::new(1, 1, 1.0),
+                Triplet::new(1, 0, -0.999),
+                Triplet::new(2, 2, -1.0),
+            ],
+            h: vec![1.0, 1.0, -1.0],
+            lb: vec![0.0; 6],
+            ub: vec![1e6, 1e6, f64::INFINITY, 10.0, 10.0, 10.0],
+        };
+        let skipped = assert_same("cascade beside an equality block", &prob);
+        assert!(skipped > 0, "the skip never fired, so this checked nothing");
+    }
+
+    /// Random small LPs with equality rows of two and three terms, so some
+    /// aggregate and some leave the planner idle; the skip must fire on
+    /// some of them and never change a reduction.
+    #[test]
+    fn the_aggregation_skip_never_changes_the_reduction() {
+        const COEF: [f64; 6] = [1.0, -1.0, 0.999, -0.999, 2.0, 0.5];
+        let mut s: u64 = 0x1246;
+        let mut next = |k: usize| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((s >> 33) as usize) % k
+        };
+        let mut fired = 0;
+        for case in 0..300 {
+            let n = 4 + next(8);
+            let m_eq = 1 + next(4);
+            let m_ineq = 2 + next(5);
+            let mut a = Vec::new();
+            for r in 0..m_eq {
+                for _ in 0..2 + next(2) {
+                    a.push(Triplet::new(r, next(n), COEF[next(6)]));
+                }
+            }
+            let mut g = Vec::new();
+            for r in 0..m_ineq {
+                for _ in 0..2 + next(2) {
+                    g.push(Triplet::new(r, next(n), COEF[next(6)]));
+                }
+            }
+            let prob = QpProblem {
+                n,
+                p_lower: vec![],
+                c: (0..n).map(|_| COEF[next(6)]).collect(),
+                a,
+                b: (0..m_eq).map(|_| next(5) as f64).collect(),
+                g,
+                h: (0..m_ineq).map(|_| 1.0 + next(20) as f64).collect(),
+                lb: vec![0.0; n],
+                ub: vec![1e5; n],
+            };
+            fired += assert_same(&format!("case {case}"), &prob);
+        }
+        assert!(fired > 0, "the skip never fired over the whole corpus");
+    }
+
+    /// The `bounds_only` conjunct. `x₀ + x₁ + x₂ = 3` is a three-term row the
+    /// planner leaves alone, and `x₂ + x₃ ≤ 0` becomes forcing only once a
+    /// chain of rounds has lifted `x₃`'s lower bound to 0 (`z₂ ≥ 0` pushes up
+    /// through `z₁`, `z₀` and on to `x₃`). The round that forces `x₂ = 0`
+    /// removes a column, not just a bound, and leaves `x₀ + x₁ = 3`: a
+    /// doubleton the planner must get to see, though its last attempt found
+    /// nothing. Skipping on that round would lose the aggregation.
+    #[test]
+    fn a_column_removal_after_an_idle_attempt_reopens_the_aggregation() {
+        let k = 3;
+        let n = 4 + k;
+        let mut g = vec![Triplet::new(0, 2, 1.0), Triplet::new(0, 3, 1.0)];
+        let mut h = vec![0.0];
+        let mut prev = 3;
+        for i in 0..k {
+            let z = 4 + i;
+            g.push(Triplet::new(1 + i, z, 1.0));
+            g.push(Triplet::new(1 + i, prev, -1.0));
+            h.push(0.0);
+            prev = z;
+        }
+        let mut lb = vec![0.0, 0.0, 0.0, -5.0];
+        let mut ub = vec![10.0; 4];
+        for i in 0..k {
+            lb.push(if i == k - 1 { 0.0 } else { -5.0 });
+            ub.push(10.0);
+        }
+        let prob = QpProblem {
+            n,
+            p_lower: vec![],
+            c: (0..n).map(|j| [1.0, 2.0, -1.0, 1.0][j % 4]).collect(),
+            a: vec![
+                Triplet::new(0, 0, 1.0),
+                Triplet::new(0, 1, 1.0),
+                Triplet::new(0, 2, 1.0),
+            ],
+            b: vec![3.0],
+            g,
+            h,
+            lb,
+            ub,
+        };
+        let skipped = assert_same("forcing row after an idle attempt", &prob);
+        assert!(skipped > 0, "the skip never fired, so this checked nothing");
+        let (_, aggregated, _) = reduce(&prob, true).expect("reduces");
+        assert_eq!(
+            aggregated, 1,
+            "the doubleton the forcing row leaves is aggregated"
+        );
+    }
+    /// The exception, tested directly: a box the planner would pin keeps the
+    /// planner running; one wider than its tolerance, or open on a side,
+    /// does not.
+    #[test]
+    fn only_a_collapsed_box_reopens_the_aggregation() {
+        let tol = pounce_presolve::linear_eq_plan::PlanConfig::default().eq_tol;
+        let prob = QpProblem {
+            n: 5,
+            p_lower: vec![],
+            c: vec![0.0; 5],
+            a: vec![],
+            b: vec![],
+            g: vec![],
+            h: vec![],
+            lb: vec![2.0, 2.0, 1e6, f64::NEG_INFINITY, 0.0],
+            ub: vec![2.0, 2.0 + 1e-9, 1e6 * (1.0 + 0.5 * tol), 3.0, 0.5 * tol],
+        };
+        // Exactly pinned; pinned within the planner's relative tolerance at
+        // scale 1e6; and within its absolute floor at zero.
+        for j in [0, 2, 4] {
+            assert!(
+                collapses_a_box(&prob, std::iter::once(j), tol),
+                "column {j}"
+            );
+        }
+        // Narrow but wider than the tolerance; and open below.
+        for j in [1, 3] {
+            assert!(
+                !collapses_a_box(&prob, std::iter::once(j), tol),
+                "column {j}"
+            );
+        }
+        assert!(collapses_a_box(&prob, [1, 3, 4].into_iter(), tol));
+        assert!(!collapses_a_box(&prob, std::iter::empty(), tol));
     }
 }

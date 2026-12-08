@@ -134,6 +134,108 @@ from `benchmarks/`).
 
 ---
 
+## Convex presolve: dropping implied bounds makes `neos-3555904-turama` 2–2.7× slower (gh#1246)
+
+### What is wrong
+
+`relax_implied_bounds` (gh#1246, finding 2) drops every bound side the rows
+imply. On the LP relaxation of MIPLIB's `neos-3555904-turama` (MARKER lines
+stripped, `BV` read as `[0, 1]`) that leaves some columns with no bound at
+all. The reduced problem is smaller (33 360 × 90 112 against 37 461 ×
+146 493), but each IPM iteration costs far more:
+
+| run | iterations | time |
+|---|---|---|
+| CLI, presolve on | 21 | 43 s |
+| CLI, `qp_presolve=no` | 21 | 16 s |
+| reduced solve, implied bounds dropped | 21 | 41.6 s |
+| reduced solve, no column left fully free | 22 | 8.3 s |
+
+Presolve itself takes 0.27 s. All on a 64 GB arm64 Mac, from `main` at
+`12d50ddf`.
+
+### Mechanism
+
+A column with no bound has a zero diagonal in the LP's KKT matrix. The
+matrix has the same order and pattern either way (n = 123 472, 560 580
+nonzeros), but FERAL's `Auto` preprocessing picks `ldlt_compress`, which
+pairs zero-diagonal entries before ordering. That doubles the predicted
+factor: nnz(L) is 4.34 M against 2.38 M, and the flop count 1.02e9 against
+5.1e8 (`POUNCE_FERAL_REPORT_SYMBOLIC=1`). With
+`POUNCE_FERAL_ORDERING_PREPROCESS=none` the factor is 2.38 M again and the
+solve takes 20.7 s. The rest of the gap, against 8.3 s at the same fill, is
+the numeric factorization of the near-zero pivots.
+
+### What was tried
+
+**Never leave a column fully free** (drop a side only when the column keeps
+the other). Measured on 371 LPs (`$POUNCE_BENCH_DATA/lp/nl`):
+
+- Time-neutral on the 363 models both rules solve to optimality: 93.9 s
+  against 95.5 s in total.
+- It turns 5 Optimal results into Acceptable. `co5`, `model4` and `model7`
+  run to 200+ iterations; `greenbea` and `maros` also stop at Acceptable.
+- It halves `datt256_lp`'s reduced solve (50 → 24 s) and fixes `turama`
+  (8.3 s).
+- It slows `proteindesign122trx11p8` from 17 s to 27 s (90 → 128
+  iterations).
+
+So it was not adopted. Changing FERAL's preprocess default reaches every
+solve, and recovers only half of the gap here, so that was not taken either.
+
+### How to tell whether a fix works
+
+The `turama` presolve-on CLI solve should take no longer than the
+presolve-off one. The 371-LP corpus should not lose any Optimal result, and
+`proteindesign122trx11p8` should not slow down. The per-model wall times come
+from the CLI's `Total seconds in POUNCE`. The symbolic report gives the fill.
+
+---
+
+## Convex presolve: rounds that only tighten bounds are full passes, so `Dual2_5000` spends minutes and is not reduced (gh#1246)
+
+### What is wrong
+
+On Mittelmann's `Dual2_5000` (33 M columns, 30 M equality rows, 93 M
+nonzeros) every presolve round only tightens bounds, by 5 000–105 000
+bounds each, until the 32-layer cap. The model is not reduced at all, and on
+the IPM route the final implied-bound pass drops what those rounds derived.
+Each round is a full pass over the model, about 8 s, so presolve takes
+197 s, including the aggregation skip that took it from 268 s. Peak memory is
+29.2 GB, reading the MPS file included.
+
+### What was tried
+
+**Stopping after k bounds-only rounds.** Measured over 571 models (the LP
+corpus, the CLI fixtures, Maros–Mészáros, the issue's MPS models and
+`dlr1`/`dlr2`/`thk_*`):
+
+- Runs of bounds-only rounds that were followed by a structural reduction
+  reach 28 rounds (`AUG3DQP`), 24 (`kb2`) and 20 (`etamacro`, the
+  `scfxm1` family).
+- Wasted trailing runs cover the same lengths.
+
+No k separates them.
+
+**Stopping when a round tightens a small fraction of the columns.**
+`dlr1` and `dlr2` have bounds-only rounds at 3.1–3.7e-4 of the columns
+that led to structural reductions. That is inside `Dual2_5000`'s band of
+1.5e-4–3.2e-3, so no fraction separates them either.
+
+**Skipping the aggregation planner on such rounds.** Adopted, since it is
+exact (see `aggregation_skip_tests` in `presolve.rs`). It was the largest
+single cost in a sampled round, ahead of `presolve_once` and the row
+building.
+
+### How to tell whether a fix works
+
+The fix would be incremental bound propagation: a round that only re-examines
+the rows touching the columns the last round tightened. The reduced problem
+must stay bit-identical (the `presolve_memory` example prints a checksum).
+`Dual2_5000`'s presolve should drop well below a minute.
+
+---
+
 ## Convex IPM: the largest Mittelmann LPs still need more memory than the factor (gh#1249)
 
 gh#1249 found five Mittelmann LPs (`L1_sixm250obs`, `L1_sixm1000obs`,

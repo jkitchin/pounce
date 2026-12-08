@@ -627,6 +627,11 @@ pub struct WarmStartOptions {
     /// measures the supplied point and adapts μ / the multiplier fills
     /// to it, or keeps the pre-gh#606 universal constants.
     pub recentering: WarmStartRecentering,
+    /// Whether the caller set `mu_init` (gh#1308 review). The bound-dual
+    /// reconstruction fills from `μ / slack` because the caller's barrier
+    /// is a statement about the point; the registered default is not, and
+    /// at a binding bound the stationarity split then takes precedence.
+    pub mu_init_set: bool,
 }
 
 /// Value of `warm_start_recentering` (gh#606).
@@ -670,6 +675,7 @@ impl Default for WarmStartOptions {
             bound_mult_init_val: InitOptions::default().bound_mult_init_val,
             constr_mult_init_max: InitOptions::default().constr_mult_init_max,
             recentering: WarmStartRecentering::Residual,
+            mu_init_set: false,
         }
     }
 }
