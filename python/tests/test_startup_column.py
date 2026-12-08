@@ -284,11 +284,18 @@ def test_the_mpcc_simulation_is_feasible_and_complementary(solved):
     assert info["status"] in (0, 1)
     c = tr.constraints(v)
     viol = np.maximum(tr.cl - c, 0) + np.maximum(c - tr.cu, 0)
-    assert viol.max() < 1e-9
-    assert max(abs(v[j] * c[r]) for r, j in tr.complementarity) < 1e-8
+    # Held to the solve's `tol` (1e-8), not to one machine's last bits.
+    # Measured: 2.7e-11 on x86-64 Linux at 4 threads or 1, and 1.5e-9 on CI's
+    # ubuntu-latest runner at 730bc015, from the same code; the last bits
+    # depend on the machine.
+    assert viol.max() < 1e-8, f"violation {viol.max():.3e} at row {int(np.argmax(viol))}"
+    compl = max(abs(v[j] * c[r]) for r, j in tr.complementarity)
+    assert compl < 1e-8, f"complementarity {compl:.3e}"
     # Moles are conserved through every regime.
     pts = tr.points(v)
-    assert np.allclose(pts[:, [0, 1, 10, 11]].sum(axis=1), COL.charge_mol + COL.dry_mol, atol=1e-9)
+    total = pts[:, [0, 1, 10, 11]].sum(axis=1)
+    drift = np.abs(total - (COL.charge_mol + COL.dry_mol)).max()
+    assert np.allclose(total, COL.charge_mol + COL.dry_mol, atol=1e-9), f"moles drift by {drift:.3e}"
 
 
 @pytest.mark.slow
