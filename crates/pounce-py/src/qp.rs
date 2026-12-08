@@ -739,6 +739,11 @@ pub fn solve_qp<'py>(
     // only when no ray before it checks, and only where it could find a
     // different one: after presolve, or behind the active-set engine. Never
     // on a `P` the caller reported indefinite, which the IPM cannot take.
+    // A Farkas ray is then polished on both engines, as the CLI and the C
+    // handle polish it (`polish_farkas`: the stationarity residual projected
+    // out through the equality rows, kept only when the re-checked ray
+    // verifies and is tighter). The active-set path used to skip it, so its
+    // certificate could differ from the CLI's on the same model.
     let certify = |sol: &QpSolution, lift: Option<(Vec<f64>, Vec<f64>)>, differs: bool| {
         if !want_cert {
             return pounce_convex::CertificateOutcome {
@@ -747,21 +752,31 @@ pub fn solve_qp<'py>(
             };
         }
         let lift = lift.as_ref().map(|(y, z)| (y.as_slice(), z.as_slice()));
-        pounce_convex::certificate_or_resolve(&prob.inner, &[], sol, lift, || {
-            let left = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
-            (may_resolve
-                && differs
-                && inertia != HessianInertia::Indefinite
-                && left.is_none_or(|l| !l.is_zero()))
-            .then(|| {
-                let ro = QpOptions {
-                    time_limit: left,
-                    collect_iterates: false,
-                    ..o
-                };
-                solve_qp_ipm(&prob.inner, &ro, ipm_backend(&prob.inner, ro.tol))
-            })
-        })
+        let mut outcome =
+            pounce_convex::certificate_or_resolve(&prob.inner, &[], sol, lift, || {
+                let left = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
+                (may_resolve
+                    && differs
+                    && inertia != HessianInertia::Indefinite
+                    && left.is_none_or(|l| !l.is_zero()))
+                .then(|| {
+                    let ro = QpOptions {
+                        time_limit: left,
+                        collect_iterates: false,
+                        ..o
+                    };
+                    solve_qp_ipm(&prob.inner, &ro, ipm_backend(&prob.inner, ro.tol))
+                })
+            });
+        outcome.certificate = outcome.certificate.map(|c| match c {
+            pounce_convex::Certificate::PrimalInfeasible(f) => {
+                pounce_convex::Certificate::PrimalInfeasible(
+                    pounce_convex::certificate::polish_farkas(&prob.inner, &[], f, backend),
+                )
+            }
+            other => other,
+        });
+        outcome
     };
 
     // `method` selects the engine, so that the *same* engine is reachable from
@@ -800,17 +815,7 @@ pub fn solve_qp<'py>(
                 // Taken before the certificate's re-solve can overwrite them.
                 let hs = pounce_convex::hsde_scalars::take();
                 let cross = pounce_convex::crossover::take_report();
-                let mut cert = certify(&sol, lift, presolve_on || warm.is_some());
-                // gh#1181 follow-up: project the stationarity residual out of
-                // a Farkas ray, as the CLI does (`polish_farkas`).
-                cert.certificate = cert.certificate.map(|c| match c {
-                    pounce_convex::Certificate::PrimalInfeasible(f) => {
-                        pounce_convex::Certificate::PrimalInfeasible(
-                            pounce_convex::certificate::polish_farkas(&prob.inner, &[], f, backend),
-                        )
-                    }
-                    other => other,
-                });
+                let cert = certify(&sol, lift, presolve_on || warm.is_some());
                 (sol, hs, pre, cross, cert)
             });
             let d = solution_dict_hsde(py, sol, Some(&prob.inner), &[], hs, o.tol)?;
