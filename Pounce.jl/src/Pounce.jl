@@ -97,6 +97,7 @@ function __init__()
     _library_handle[] = handle
     _supports_complementarity[] =
         all(s -> Libdl.dlsym_e(handle, s) != C_NULL, _complementarity_symbols)
+    _supports_qp[] = all(s -> Libdl.dlsym_e(handle, s) != C_NULL, _qp_symbols)
     global libpounce = path
     return
 end
@@ -111,6 +112,7 @@ include("bounds.jl")
 include("metadata.jl")
 include("sensitivity.jl")
 include("working_set.jl")
+include("qp.jl")
 function column end
 
 """

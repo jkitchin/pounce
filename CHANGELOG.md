@@ -10,6 +10,22 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
+  wrapper binds the `PounceQp*` C API (native 0.17 and later, detected by
+  `Pounce.supports_qp()`): `PounceCreateQp`, the objective, equality,
+  inequality and bound setters, `PounceQpAddCone` for nonnegative,
+  second-order, exponential, power and PSD blocks, the option setters,
+  `PounceQpSolve`, and the solution, residual, certificate and solve-report
+  getters, with the `POUNCE_QP_STATUS_*`, `POUNCE_CONE_*` and
+  `POUNCE_QP_CERT_*` constants. `PounceQpGetCertificate` reads the checked
+  certificate's fields from natives that report them (#1319) and leaves them
+  at "not reported" on older ones, and `PounceQpGetCertificateRay` (optional,
+  `supports_qp_certificate_ray()`) returns its unit ray. Indices are one-based, array lengths are
+  checked before the library reads them, and a refused solve raises
+  `NativeAPIError`. Tested against closed-form answers for an LP, convex QPs on
+  both engines, one model per cone kind, both infeasibility certificates and an
+  indefinite `P`; the C ABI check covers the two result structs and the
+  constants. An MOI optimizer on top of it is a later change.
 - **Convex presolve folds symmetric LPs (gh#1246, finding 3).** Columns that
   every row treats alike, with the same cost and box, are interchangeable,
   and so are rows that see such columns alike. Presolve now finds these
