@@ -1926,7 +1926,13 @@ fn presolve_fixpoint_within(
     // (gh#1246).
     let mut dominance_stages = 0usize;
     let mut substitution_layers = 0usize;
+    // The box width under which the aggregation planner pins a column.
+    let pin_tol = pounce_presolve::linear_eq_plan::PlanConfig::default().eq_tol;
     'stages: loop {
+        // Whether the last aggregation attempt on `current` found nothing, with
+        // nothing since that could change that but narrowed boxes. Each stage
+        // starts from a problem convex dominance rewrote, so it starts unknown.
+        let mut aggregation_idle = false;
         loop {
             let mut ps =
                 match presolve_once(&*current, &[], catalog, &refinements, structure_stable) {
@@ -1941,6 +1947,23 @@ fn presolve_fixpoint_within(
                 && ps.reduced.m_eq() == ps.orig_m_eq
                 && ps.reduced.m_ineq() == ps.orig_m_ineq
                 && ps.stack.is_empty();
+            // Whether this round can have changed the aggregation planner's
+            // answer, given that its last attempt found nothing (see
+            // `aggregation_idle`). A round that only narrowed boxes leaves the
+            // equality rows and `b` the planner reads exactly as they were, and
+            // the planner reads the box in one way that decides whether it
+            // finds anything: it pins a column whose box has collapsed within
+            // its `eq_tol`, which can turn a longer row into a doubleton. The
+            // catalog never fixes a column for its box alone, so only a column
+            // tightened this round can newly be pinned.
+            let may_aggregate_anew = !aggregation_idle
+                || !bounds_only
+                || collapses_a_box(
+                    &ps.reduced,
+                    ps.tightened.iter().map(Tightening::col),
+                    pin_tol,
+                )
+                || aggregation_skip_disabled();
             if catalog_changed {
                 refinements.charge(&ps);
                 refinements.remap(&ps.kept_cols);
@@ -1958,7 +1981,21 @@ fn presolve_fixpoint_within(
             // catalog each round, so the cheap single-column reductions have
             // already shrunk the rows it plans over, and the round that follows
             // gets a crack at whatever the aggregation exposes.
-            let aggregated = match aggregate_once(&*current) {
+            //
+            // Skipped, exactly, when it cannot find anything new: its last
+            // attempt came back empty and this round only narrowed boxes
+            // without collapsing one (`may_aggregate_anew`). On Dual2_5000
+            // (30 M equality rows, nothing to aggregate) every one of the 32
+            // rounds only tightens bounds, and the planner's pass over every
+            // row was the largest single cost of each 8 s round.
+            let attempt = if may_aggregate_anew {
+                aggregate_once(&*current)
+            } else {
+                note_aggregation_skipped();
+                None
+            };
+            aggregation_idle = attempt.is_none();
+            let aggregated = match attempt {
                 Some(mut ps) => {
                     refinements.remap(&ps.kept_cols);
                     // An aggregation transfers an eliminated column's box onto the
@@ -1995,6 +2032,8 @@ fn presolve_fixpoint_within(
                 substitution_layers += 1;
                 structure_stable = false;
                 substituted = true;
+                // A substitution rewrites rows the planner has not seen.
+                aggregation_idle = false;
             }
             if !catalog_changed && !aggregated && !substituted {
                 exit = FixpointExit::Fixpoint; // nothing found anything
@@ -2127,6 +2166,43 @@ fn presolve_fixpoint_within(
 /// [`Presolve::reduced_cones`] reads the surviving partition off the kept
 /// rows. The conic path therefore opts out of this reduction entirely, as
 /// it already does of the fixpoint iteration.
+/// Has any of `cols` a box in `prob` the aggregation planner would pin: both
+/// sides finite and `hi − lo ≤ pin_tol·max(|lo|, |hi|, 1)`, the planner's own
+/// test (`linear_eq_plan::build_plan`, shape 1)? Such a column turns a longer
+/// equality row into one the planner can consume, so a round that collapses a
+/// box must not skip the aggregation (gh#1246).
+fn collapses_a_box(prob: &QpProblem, cols: impl Iterator<Item = usize>, pin_tol: f64) -> bool {
+    cols.into_iter().any(|j| {
+        let (lo, hi) = (prob.lb_of(j), prob.ub_of(j));
+        lo > -BOUND_INF && hi < BOUND_INF && hi - lo <= pin_tol * lo.abs().max(hi.abs()).max(1.0)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hooks for the aggregation skip: switch it off, and count how
+    /// often it fired, so a test can check it is exact on a model where it
+    /// does fire.
+    static AGG_SKIP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AGG_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn aggregation_skip_disabled() -> bool {
+    #[cfg(test)]
+    {
+        AGG_SKIP_OFF.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn note_aggregation_skipped() {
+    #[cfg(test)]
+    AGG_SKIPPED.with(|c| c.set(c.get() + 1));
+}
+
 fn aggregate_once(prob: &QpProblem) -> Option<Presolve> {
     let plan = crate::aggregate::plan(prob)?;
     let (reduced, obj_offset) = crate::aggregate::reduce(prob, &plan)?;
@@ -6446,5 +6522,238 @@ mod flat_rows_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod aggregation_skip_tests {
+    //! gh#1246: the fixpoint skips the doubleton-aggregation planner on a round
+    //! that only narrowed boxes, after an attempt that found nothing. The
+    //! argument is that such a round leaves the equality rows the planner
+    //! reads alone and can change its answer only by collapsing a box (which
+    //! it then pins); `collapses_a_box` catches that. As with the dedup memo
+    //! (`dedup_memo_tests`), the check is to run both ways and compare, on
+    //! fixtures where the skip is shown to fire.
+    //!
+    //! Each conjunct was broken in turn to see what notices:
+    //! - dropping the reset after a substitution, or carrying the idle flag
+    //!   across a dominance stage, fails the random corpus;
+    //! - dropping `!bounds_only` fails only
+    //!   `a_column_removal_after_an_idle_attempt_reopens_the_aggregation`,
+    //!   which exists for it.
+    //!
+    //! Dropping the collapsed-box check fails nothing, and no fixture tried
+    //! makes it change a result. A cascade that collapses a box makes the row
+    //! that implied it forcing in the next round. That round removes columns,
+    //! so `!bounds_only` reopens the planner one round later, on the same
+    //! problem. The check is kept as a guard, as the dedup memo keeps its
+    //! redundant conjuncts, and `only_a_collapsed_box_reopens_the_aggregation`
+    //! tests the predicate itself.
+
+    use super::*;
+
+    /// Reduce `prob` with the skip on or off; the reduced problem (exactly,
+    /// via `Debug`, which prints every float round-trip exact), the
+    /// aggregation count, and how often the skip fired.
+    fn reduce(prob: &QpProblem, skip: bool) -> Option<(String, usize, usize)> {
+        AGG_SKIP_OFF.with(|c| c.set(!skip));
+        AGG_SKIPPED.with(|c| c.set(0));
+        let out = match presolve_fixpoint(
+            prob,
+            Catalog::Full,
+            DedupMemo::Enabled,
+            None,
+            ImpliedBounds::Drop,
+        ) {
+            PresolveOutcome::Reduced(ps) => Some((
+                format!("{:?}", ps.reduced),
+                ps.stats().aggregated_vars,
+                AGG_SKIPPED.with(|c| c.get()),
+            )),
+            _ => None,
+        };
+        AGG_SKIP_OFF.with(|c| c.set(false));
+        out
+    }
+
+    /// Both ways agree on `prob`; returns how often the skip fired.
+    fn assert_same(label: &str, prob: &QpProblem) -> usize {
+        match (reduce(prob, true), reduce(prob, false)) {
+            (Some((on, agg_on, skipped)), Some((off, agg_off, never))) => {
+                assert_eq!(never, 0, "{label}: the switch did not turn the skip off");
+                assert_eq!(on, off, "{label}: reduced problems differ");
+                assert_eq!(agg_on, agg_off, "{label}: aggregation counts differ");
+                skipped
+            }
+            (None, None) => 0,
+            (a, b) => panic!(
+                "{label}: outcomes differ ({:?})",
+                (a.is_some(), b.is_some())
+            ),
+        }
+    }
+
+    /// The shape the skip is for: a bound cascade that runs one refinement
+    /// a round (`x₀ − 0.999·x₁ ≤ 1` and its mirror), beside an equality
+    /// block of three-term rows the planner reads every round and never
+    /// consumes. The skip must fire, and change nothing.
+    #[test]
+    fn a_bounds_only_cascade_reduces_identically_with_the_skip() {
+        let prob = QpProblem {
+            n: 6,
+            p_lower: vec![],
+            c: vec![0.0, 0.0, 1.0, 1.0, -1.0, 2.0],
+            a: vec![
+                Triplet::new(0, 3, 1.0),
+                Triplet::new(0, 4, 1.0),
+                Triplet::new(0, 5, 1.0),
+                Triplet::new(1, 3, 1.0),
+                Triplet::new(1, 4, -1.0),
+                Triplet::new(1, 5, 2.0),
+            ],
+            b: vec![3.0, 1.0],
+            g: vec![
+                Triplet::new(0, 0, 1.0),
+                Triplet::new(0, 1, -0.999),
+                Triplet::new(1, 1, 1.0),
+                Triplet::new(1, 0, -0.999),
+                Triplet::new(2, 2, -1.0),
+            ],
+            h: vec![1.0, 1.0, -1.0],
+            lb: vec![0.0; 6],
+            ub: vec![1e6, 1e6, f64::INFINITY, 10.0, 10.0, 10.0],
+        };
+        let skipped = assert_same("cascade beside an equality block", &prob);
+        assert!(skipped > 0, "the skip never fired, so this checked nothing");
+    }
+
+    /// Random small LPs with equality rows of two and three terms, so some
+    /// aggregate and some leave the planner idle; the skip must fire on
+    /// some of them and never change a reduction.
+    #[test]
+    fn the_aggregation_skip_never_changes_the_reduction() {
+        const COEF: [f64; 6] = [1.0, -1.0, 0.999, -0.999, 2.0, 0.5];
+        let mut s: u64 = 0x1246;
+        let mut next = |k: usize| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((s >> 33) as usize) % k
+        };
+        let mut fired = 0;
+        for case in 0..300 {
+            let n = 4 + next(8);
+            let m_eq = 1 + next(4);
+            let m_ineq = 2 + next(5);
+            let mut a = Vec::new();
+            for r in 0..m_eq {
+                for _ in 0..2 + next(2) {
+                    a.push(Triplet::new(r, next(n), COEF[next(6)]));
+                }
+            }
+            let mut g = Vec::new();
+            for r in 0..m_ineq {
+                for _ in 0..2 + next(2) {
+                    g.push(Triplet::new(r, next(n), COEF[next(6)]));
+                }
+            }
+            let prob = QpProblem {
+                n,
+                p_lower: vec![],
+                c: (0..n).map(|_| COEF[next(6)]).collect(),
+                a,
+                b: (0..m_eq).map(|_| next(5) as f64).collect(),
+                g,
+                h: (0..m_ineq).map(|_| 1.0 + next(20) as f64).collect(),
+                lb: vec![0.0; n],
+                ub: vec![1e5; n],
+            };
+            fired += assert_same(&format!("case {case}"), &prob);
+        }
+        assert!(fired > 0, "the skip never fired over the whole corpus");
+    }
+
+    /// The `bounds_only` conjunct. `x₀ + x₁ + x₂ = 3` is a three-term row the
+    /// planner leaves alone, and `x₂ + x₃ ≤ 0` becomes forcing only once a
+    /// chain of rounds has lifted `x₃`'s lower bound to 0 (`z₂ ≥ 0` pushes up
+    /// through `z₁`, `z₀` and on to `x₃`). The round that forces `x₂ = 0`
+    /// removes a column, not just a bound, and leaves `x₀ + x₁ = 3`: a
+    /// doubleton the planner must get to see, though its last attempt found
+    /// nothing. Skipping on that round would lose the aggregation.
+    #[test]
+    fn a_column_removal_after_an_idle_attempt_reopens_the_aggregation() {
+        let k = 3;
+        let n = 4 + k;
+        let mut g = vec![Triplet::new(0, 2, 1.0), Triplet::new(0, 3, 1.0)];
+        let mut h = vec![0.0];
+        let mut prev = 3;
+        for i in 0..k {
+            let z = 4 + i;
+            g.push(Triplet::new(1 + i, z, 1.0));
+            g.push(Triplet::new(1 + i, prev, -1.0));
+            h.push(0.0);
+            prev = z;
+        }
+        let mut lb = vec![0.0, 0.0, 0.0, -5.0];
+        let mut ub = vec![10.0; 4];
+        for i in 0..k {
+            lb.push(if i == k - 1 { 0.0 } else { -5.0 });
+            ub.push(10.0);
+        }
+        let prob = QpProblem {
+            n,
+            p_lower: vec![],
+            c: (0..n).map(|j| [1.0, 2.0, -1.0, 1.0][j % 4]).collect(),
+            a: vec![
+                Triplet::new(0, 0, 1.0),
+                Triplet::new(0, 1, 1.0),
+                Triplet::new(0, 2, 1.0),
+            ],
+            b: vec![3.0],
+            g,
+            h,
+            lb,
+            ub,
+        };
+        let skipped = assert_same("forcing row after an idle attempt", &prob);
+        assert!(skipped > 0, "the skip never fired, so this checked nothing");
+        let (_, aggregated, _) = reduce(&prob, true).expect("reduces");
+        assert_eq!(
+            aggregated, 1,
+            "the doubleton the forcing row leaves is aggregated"
+        );
+    }
+    /// The exception, tested directly: a box the planner would pin keeps the
+    /// planner running; one wider than its tolerance, or open on a side,
+    /// does not.
+    #[test]
+    fn only_a_collapsed_box_reopens_the_aggregation() {
+        let tol = pounce_presolve::linear_eq_plan::PlanConfig::default().eq_tol;
+        let prob = QpProblem {
+            n: 5,
+            p_lower: vec![],
+            c: vec![0.0; 5],
+            a: vec![],
+            b: vec![],
+            g: vec![],
+            h: vec![],
+            lb: vec![2.0, 2.0, 1e6, f64::NEG_INFINITY, 0.0],
+            ub: vec![2.0, 2.0 + 1e-9, 1e6 * (1.0 + 0.5 * tol), 3.0, 0.5 * tol],
+        };
+        // Exactly pinned; pinned within the planner's relative tolerance at
+        // scale 1e6; and within its absolute floor at zero.
+        for j in [0, 2, 4] {
+            assert!(
+                collapses_a_box(&prob, std::iter::once(j), tol),
+                "column {j}"
+            );
+        }
+        // Narrow but wider than the tolerance; and open below.
+        for j in [1, 3] {
+            assert!(
+                !collapses_a_box(&prob, std::iter::once(j), tol),
+                "column {j}"
+            );
+        }
+        assert!(collapses_a_box(&prob, [1, 3, 4].into_iter(), tol));
+        assert!(!collapses_a_box(&prob, std::iter::empty(), tol));
     }
 }
