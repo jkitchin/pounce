@@ -137,6 +137,10 @@ fn checksum(p: &QpProblem) -> u64 {
     h
 }
 
+/// The parser writes an absent side as `±NLP_UPPER_BOUND_INF` (1e19), which the
+/// convex problem would take as a finite bound (its own sentinel is 1e20).
+const NLP_INF: f64 = pounce_common::types::NLP_UPPER_BOUND_INF;
+
 /// An `.mps` / `.qps` file as a [`QpProblem`].
 fn read(path: &str) -> QpProblem {
     let text = std::fs::read_to_string(path).expect("read the model file");
@@ -156,12 +160,12 @@ fn read(path: &str) -> QpProblem {
             b.push(u);
             continue;
         }
-        if u < 1e20 {
+        if u < NLP_INF {
             let r = h.len();
             g.extend(row.iter().map(|&(c, v)| Triplet::new(r, c, v)));
             h.push(u);
         }
-        if l > -1e20 {
+        if l > -NLP_INF {
             let r = h.len();
             g.extend(row.iter().map(|&(c, v)| Triplet::new(r, c, -v)));
             h.push(-l);
@@ -181,8 +185,16 @@ fn read(path: &str) -> QpProblem {
         b,
         g,
         h,
-        lb: m.xl.clone(),
-        ub: m.xu.clone(),
+        lb: m
+            .xl
+            .iter()
+            .map(|&v| if v <= -NLP_INF { f64::NEG_INFINITY } else { v })
+            .collect(),
+        ub: m
+            .xu
+            .iter()
+            .map(|&v| if v >= NLP_INF { f64::INFINITY } else { v })
+            .collect(),
     }
 }
 

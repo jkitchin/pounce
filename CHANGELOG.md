@@ -38,10 +38,10 @@ changes.
     rows 10,209 → 2,416. The whole CLI solve goes from 8.0 s to 4.1 s at the
     same optimum, in 46 iterations where it took 36. The `presolve` crate
     reaches 15,000 columns on the same model.
-  - **On the large Mittelmann LPs.** On `dlr1`, folding removes 7.6 M
-    columns and 89 k rows, leaving 786 k columns and 797 k rows; presolve
-    takes 96 s. On `thk_63` it removes 1.25 M columns and 1.49 M rows, and
-    presolve goes from 69 s to 88 s. Refinement is incremental: each node's
+  - **On the large Mittelmann LPs.** On `dlr1`, folding removes 6.06 M
+    columns and 35.7 k rows, leaving 667 k columns and 663 k rows. On
+    `thk_63` it removes 1.25 M columns and 1.49 M rows, and presolve goes
+    from 69 s to 88 s. On `dlr2` it leaves 2.87 M of 38.9 M columns. Refinement is incremental: each node's
     hash is updated by difference when a neighbour changes class, so a round
     costs what moved in it. The partition is checked exactly once it
     settles; a hash collision refuses the fold, never corrupts it.
@@ -234,6 +234,21 @@ changes.
   and leaves the outer solve's index alone.
 
 ### Changed
+- **Convex presolve skips the aggregation planner when it cannot find
+  anything new (gh#1246).** Each presolve round ran the doubleton-aggregation
+  planner over every equality row. On a round that only narrowed bounds,
+  after an attempt that found nothing, it is now skipped. Such a round leaves
+  the equality rows alone. It can change the planner's answer only by
+  collapsing a column's box, and then the planner runs.
+  - **Exact.** The reduced problem is bit-identical with and without the
+    skip on all 11 MPS models measured, from `pds-06` to `Dual2_5000`. The
+    fixture sweep diffs empty on both legs.
+  - **Speed.** Presolve takes 197 s instead of 268 s on `Dual2_5000`, whose
+    32 rounds only tighten bounds over 30 M equality rows, and 123 s instead
+    of 149 s on `dlr2`. On smaller models it saves little.
+  - **Still slow.** Each bounds-only round is still a full pass over the
+    model, so `Dual2_5000` spends over three minutes in presolve and is not
+    reduced; see `dev-notes/known-limitations.md`.
 - **Breaking for scripts that pass them: two option values are now refused
   (gh#1291).** `nlp_scaling_method=equilibration-based` and
   `alpha_for_y=acceptor` used to be accepted and then run as something else
@@ -274,6 +289,37 @@ changes.
     23 s.
 
 ### Fixed
+- **The convex engines report an exact infeasibility ray (gh#1318).** Two of
+  gh#1318's three bad rays came from the engines, not the C handle, and were
+  repaired only where a checked certificate was built (Python's
+  `QpResult.certificate`, the CLI's `solution.certificate`, and the handle's
+  since #1319). The raw ray that `QpResult`, the CLI's solution and
+  `PounceQpGetSolution` return was still wrong:
+  - **HSDE Farkas ray.** The bound multipliers were the iterate's and missed
+    `Aᵀy + Gᵀz − z_lb + z_ub = 0` by 0.926 on a ray of norm 537.7 (0.17%), at
+    any `tol`. The box is carried as singleton rows, and the box proof
+    certifies the ray without reading their multipliers. On a
+    primal-infeasible verdict they are now derived from `(y, z)`, by the rule
+    `pounce_convex::certificate` already used.
+  - **Active-set engine.** A Farkas ray came back with zero bound multipliers,
+    and they are now filled by the same rule. A recession verdict was
+    certified on the engine's ray, but `x` held the point the engine stopped
+    at, `(1, 0)`, which leaves `x1 − x2 ≤ 1`. `x` now holds the ray that
+    earned the verdict, so the C handle no longer needs a re-solve for it.
+
+  Nothing else moves: the fixture sweep diffs empty on both legs, and on the
+  C/Python parity corpus one row changes (`qp_primal_infeasible`'s `z_ub`, and
+  the residuals computed from it). Pinned by
+  `crates/pounce-convex/tests/issue1318_engine_rays.rs` on the engines' own
+  output, and by `crates/pounce-cinterface/tests/issue1318_qp_certificate.rs`,
+  which now asserts that these raw rays are exact.
+- **Python: `solve_qp(method="active-set")` polishes its Farkas
+  certificate.** Only the IPM path ran `polish_farkas` (gh#1181), while the
+  CLI and the C handle (gh#1318) polish on both engines. So on an
+  active-set primal-infeasible solve, `QpResult.certificate` could carry a
+  stationarity residual on free columns that the other two frontends
+  project out through the equality rows. Both engines now share one
+  certificate step.
 - **C API: the `PounceQp*` handle reports the checked infeasibility
   certificate (gh#1318).** `PounceQpGetCertificate` reported only the
   engine's raw ray, and on two-variable LPs three of four engine settings
@@ -313,12 +359,22 @@ changes.
     presolve memory goes from 9.9-12.1x to 6.1-8.4x the input's size.
   - **Measured, Mittelmann.** On `dlr1` presolve used to stop at its memory
     budget after 4 layers (6.4 GB peak). Each rewriting layer had copied
-    about 590 MB. It now runs to the 32-layer cap at 5.8 GB and removes
-    0.35 M more rows (1.24 M left, now 0.89 M), but presolve takes 88 s
-    where it took 15 s. On `thk_63` and `thk_48` it stopped at the budget
-    after 6 layers. It now reaches a genuine fixpoint in 8 and 12 layers, at
-    8.7 GB and 12.0 GB. `dlr2` and `Dual2_5000` were not measured: they do
-    not fit in the 15 GB the measurement had.
+    about 590 MB. It now runs to the 32-layer cap and leaves 667 k of
+    9.14 M columns and 663 k of 1.74 M rows. On `thk_63` and `thk_48` it
+    stopped at the budget after 6 layers. It now reaches a genuine fixpoint
+    in 8 and 12 layers.
+  - **Measured on the two largest.** `dlr2` (38.9 M columns, 78 M
+    nonzeros) and `Dual2_5000` (33 M columns, 93 M nonzeros) now get
+    through presolve on a 64 GB machine. Their whole-process peaks, reading
+    the MPS file included, are 24.8 GB and 29.2 GB. `dlr2` is left with
+    2.87 M columns. `Dual2_5000` is not reduced at all; see
+    `dev-notes/known-limitations.md`.
+  - **Correction.** The row counts and peaks first given here for `dlr1`
+    (1.24 M → 0.89 M rows, 5.8 GB) came from the `presolve_memory` example
+    while it misread MPS files. It took the parser's `±1e19` for a finite
+    bound, so it gave every unbounded column a finite box and added a second
+    row for every one-sided row. The example now reads them as absent, and
+    its reduced problem on `pds-06` matches the CLI's.
   - **One behaviour change.** A model that hit presolve's memory budget
     ("stopped at its memory budget" in the log) can now get further before
     it does, as on the models above.
