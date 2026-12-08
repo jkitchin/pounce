@@ -1106,10 +1106,13 @@ typedef struct PounceLinearSolver {
  *
  * A struct_size smaller than the struct's first released layout (0 from
  * "= {0}", or an uninitialized value) is refused: the getter returns FALSE
- * and writes nothing. Otherwise the getter writes min(struct_size, this
- * release's sizeof) bytes: it never writes struct_size, nor any byte past
- * this release's sizeof. PounceQpCertificate is the one struct that has
- * grown (gh#1318); its first layout ends at `kappa`.
+ * and writes nothing. Every size from there up is accepted, and the getter
+ * writes min(struct_size, this release's sizeof) bytes: it never writes
+ * struct_size, nor any byte past this release's sizeof. Pass a sizeof: a
+ * size between two releases' layouts is not refused, and gets the field it
+ * cuts through truncated. PounceQpCertificate is the one struct that has
+ * grown (gh#1318): its first layout ends at `kappa` (32 bytes on 64-bit
+ * targets), this release's at `bound_violation` (104).
  *
  * Growth rule: a later release only appends fields at the end (nothing is
  * removed, reordered or retyped), and writes min(struct_size, its sizeof)
@@ -1660,7 +1663,9 @@ typedef struct {
  *  problem the handle holds, with the bound multipliers re-derived from
  *  y and z; under qp_certificate=yes (the default), an unreduced IPM
  *  re-solve supplies the ray when that one does not check and presolve
- *  or the active-set engine produced it. A certificate is reported even
+ *  or the active-set engine produced it. Without cones a Farkas ray is
+ *  then polished, as the CLI does (its stationarity residual projected
+ *  out through the equality rows). A certificate is reported even
  *  when it does not verify (verified = 0): that is how a doubtful
  *  verdict shows.
  *

@@ -859,7 +859,11 @@ the options it ran with (as an `IpoptProblem`'s last solve survives
   through presolve, checked against your problem with the bound multipliers
   re-derived from `y`, `z`, and under `qp_certificate=yes` replaced by an
   unreduced interior-point re-solve's when it does not check and presolve or
-  the active-set engine produced it. `verified` is 1 or 0 (-1 without a
+  the active-set engine produced it. Without cones a Farkas ray is then
+  polished as the CLI polishes it (`polish_farkas`: the stationarity residual
+  projected out through the equality rows, kept only when the re-checked ray
+  verifies and is tighter). The re-solve is not part of the solve's reported
+  time (the report's `total_wallclock_time_secs`), as on the CLI. `verified` is 1 or 0 (-1 without a
   checked certificate: another status, `qp_certificate=no`, or a verdict that
   carries no ray); `source` is `POUNCE_QP_CERT_SOURCE_SOLVE` (0) or
   `POUNCE_QP_CERT_SOURCE_UNREDUCED_RESOLVE` (1); `value` is the Farkas value

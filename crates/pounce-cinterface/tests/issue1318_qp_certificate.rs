@@ -279,6 +279,82 @@ fn presolve_lifted_ray_is_the_certificate() {
     assert!(c.value < 0.0 && c.residual <= 1e-9, "{c:?}");
 }
 
+/// The Farkas ray is polished as Python's `solve_qp` and the CLI polish it
+/// (`polish_farkas`: the stationarity residual projected out through the
+/// equality rows; #1319 review). The model is pounce-convex's
+/// `angle_model`: a free column in two equality rows, where the HSDE ray
+/// leaves a residual (3.9e-11 when measured) that the relative check
+/// accepts. The C handle must give exactly what `certificate_or_resolve`
+/// followed by `polish_farkas` gives, and the fixture must be one where the
+/// polish changes the ray, or a handle that skipped it would pass.
+#[test]
+fn farkas_ray_is_polished_as_python_and_the_cli_polish_it() {
+    use pounce_convex::certificate::polish_farkas;
+    use pounce_convex::{
+        Certificate, NEG_INF, POS_INF, QpOptions, QpProblem, Triplet, certificate_or_resolve,
+        solve_qp_ipm,
+    };
+    fn feral() -> Box<dyn pounce_linsol::SparseSymLinearSolverInterface> {
+        Box::new(pounce_feral::FeralSolverInterface::new())
+    }
+    let a: [(usize, usize, f64); 4] = [(0, 0, 1.0), (0, 1, 1.0), (1, 0, -1.0), (1, 1, 1.0)];
+    let a_c: Vec<(Index, Index, f64)> = a
+        .iter()
+        .map(|&(i, j, v)| (i as Index, j as Index, v))
+        .collect();
+    let prob = QpProblem {
+        n: 2,
+        p_lower: vec![],
+        c: vec![0.0; 2],
+        a: a.iter().map(|&(i, j, v)| Triplet::new(i, j, v)).collect(),
+        b: vec![0.0; 2],
+        g: vec![Triplet::new(0, 1, -1.0)],
+        h: vec![-1.0],
+        lb: vec![NEG_INF; 2],
+        ub: vec![POS_INF; 2],
+    };
+    let sol = solve_qp_ipm(&prob, &QpOptions::default(), feral);
+    let Some(Certificate::PrimalInfeasible(raw)) =
+        certificate_or_resolve(&prob, &[], &sol, None, || None).certificate
+    else {
+        panic!("the angle model is no longer primal infeasible with a ray")
+    };
+    let want = polish_farkas(&prob, &[], raw.clone(), feral);
+    assert!(
+        raw.residual > 0.0 && want != raw,
+        "the polish no longer changes this ray: {raw:?}"
+    );
+
+    let qp = Qp::new(2, 2, 1, 0);
+    assert_eq!(qp.objective(&[], &[0.0, 0.0]), TRUE);
+    assert_eq!(qp.equalities(&a_c, &[0.0, 0.0]), TRUE);
+    assert_eq!(qp.inequalities(&[(0, 1, -1.0)], &[-1.0]), TRUE);
+    assert_eq!(qp.solve(), POUNCE_QP_STATUS_PRIMAL_INFEASIBLE);
+    let c = qp.certificate();
+    assert_eq!(c.verified, 1);
+    assert_eq!(c.residual.to_bits(), want.residual.to_bits(), "residual");
+    assert_eq!(c.value.to_bits(), want.value.to_bits(), "value");
+    assert_eq!(c.margin.to_bits(), want.margin.to_bits(), "margin");
+    let (mut y, mut z) = (vec![f64::NAN; 2], vec![f64::NAN; 1]);
+    let (mut z_lb, mut z_ub) = (vec![f64::NAN; 2], vec![f64::NAN; 2]);
+    let ok = unsafe {
+        PounceQpGetCertificateRay(
+            qp.h,
+            y.as_mut_ptr(),
+            z.as_mut_ptr(),
+            z_lb.as_mut_ptr(),
+            z_ub.as_mut_ptr(),
+            null_mut(),
+        )
+    };
+    assert_eq!(ok, TRUE);
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&y), bits(&want.y), "y");
+    assert_eq!(bits(&z), bits(&want.z), "z");
+    assert_eq!(bits(&z_lb), bits(&want.z_lb), "z_lb");
+    assert_eq!(bits(&z_ub), bits(&want.z_ub), "z_ub");
+}
+
 #[test]
 fn recession_rays_on_the_interior_point_paths() {
     for opts in [

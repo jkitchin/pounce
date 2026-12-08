@@ -268,9 +268,9 @@ changes.
   certificate Python's `QpResult.certificate` and the CLI's
   `solution.certificate` report (gh#1181): the verdict's ray, lifted through
   presolve, checked against the caller's problem with the bound multipliers
-  re-derived from `y` and `z`, and replaced by an unreduced interior-point
+  re-derived from `y` and `z`, replaced by an unreduced interior-point
   re-solve's when it does not check and presolve or the active-set engine
-  produced it. `PounceQpCertificate` gains `verified`, `source`,
+  produced it, and, without cones, polished as the CLI polishes it. `PounceQpCertificate` gains `verified`, `source`,
   `contradicted_by`, `value`, `margin` and the check's residuals (appended:
   a caller passing the earlier `struct_size` still gets the fields up to
   `kappa`, the first time an extensible struct has grown); the new

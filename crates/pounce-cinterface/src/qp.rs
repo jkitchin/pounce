@@ -32,6 +32,7 @@ use crate::errors::*;
 use crate::{
     Bool, ExtensibleOut, FALSE, Index, Number, TRUE, ffi_guard, struct_size_of, write_extensible,
 };
+use pounce_convex::certificate::polish_farkas;
 use pounce_convex::hsde_scalars::{self, HsdeScalars};
 use pounce_convex::pipeline::{
     EngineSwitches, check_ipm_inertia, demote_unverified_optimal, solve_presolved_with_ray,
@@ -925,12 +926,14 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
             (sol, "qp-active-set", None)
         }
     };
+    // The solve's own time, as the CLI charges it: before the certificate
+    // step, whose unreduced re-solve can take as long as the solve did.
+    let seconds = t0.elapsed().as_secs_f64();
     // Taken before the certificate's re-solve can overwrite them.
     let hsde = hsde_scalars::take();
     pounce_convex::crossover::clear_report();
     let certificate = certify(info, &prob, &o, &sol, lift, inertia, presolve_on, t0);
     pounce_convex::crossover::clear_report();
-    let seconds = t0.elapsed().as_secs_f64();
     let code = status_code(sol.status);
     info.last = Some(QpLast {
         residuals: residuals(&sol, &prob, &info.cones),
@@ -950,7 +953,11 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
 /// different ray (after presolve, or behind the active-set engine) — an
 /// unreduced, cold interior-point solve within what is left of
 /// `time_limit`. Never on a `P` reported indefinite, which the IPM cannot
-/// take.
+/// take. Then, without cones, a Farkas ray is polished
+/// ([`pounce_convex::certificate::polish_farkas`]: the stationarity
+/// residual projected out through the equality rows, kept only when the
+/// re-checked ray verifies and is tighter), as the CLI does on both engines
+/// and Python's `solve_qp` on the IPM; neither polishes a conic ray.
 #[allow(clippy::too_many_arguments)]
 fn certify(
     info: &PounceQpInfo,
@@ -971,7 +978,7 @@ fn certify(
     }
     let lift = lift.as_ref().map(|(y, z)| (y.as_slice(), z.as_slice()));
     let differs = presolve_on || s.method == Method::ActiveSet;
-    certificate_or_resolve(prob, &info.cones, sol, lift, || {
+    let mut outcome = certificate_or_resolve(prob, &info.cones, sol, lift, || {
         let left = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
         (s.certificate == CertificateMode::Resolve
             && differs
@@ -986,7 +993,16 @@ fn certify(
             };
             solve_qp_ipm(prob, &ro, backend)
         })
-    })
+    });
+    if info.cones.is_empty() {
+        outcome.certificate = outcome.certificate.map(|c| match c {
+            Certificate::PrimalInfeasible(f) => {
+                Certificate::PrimalInfeasible(polish_farkas(prob, &[], f, backend))
+            }
+            other => other,
+        });
+    }
+    outcome
 }
 
 /// The report's `solution.certificate`, in the shape the CLI writes
@@ -1523,5 +1539,85 @@ mod tests {
                 "{s:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod contradicted_by_tests {
+    //! `contradicted_by != -1` needs a false verdict that an unreduced
+    //! re-solve overturns, which no model at hand produces (#1319 review). The
+    //! two mappings that carry it to a C caller — the getter's
+    //! `POUNCE_QP_STATUS_*` and the report's `certificate_contradicted_by` —
+    //! are pinned here on a real solve's result with the outcome's
+    //! `contradicted_by` set by hand.
+    use super::*;
+
+    #[test]
+    fn contradicted_by_reaches_the_getter_and_the_report() {
+        // x >= 0, x <= -1: primal infeasible.
+        let qp = unsafe { PounceCreateQp(1, 0, 1, 0) };
+        let (row, col, val, c, h, lb) = ([0], [0], [1.0], [1.0], [-1.0], [0.0]);
+        let (p, n) = (std::ptr::null(), std::ptr::null());
+        unsafe {
+            assert_eq!(PounceQpSetObjective(qp, 0, p, p, n, c.as_ptr()), TRUE);
+            assert_eq!(
+                PounceQpSetInequalities(
+                    qp,
+                    1,
+                    row.as_ptr(),
+                    col.as_ptr(),
+                    val.as_ptr(),
+                    h.as_ptr()
+                ),
+                TRUE
+            );
+            assert_eq!(PounceQpSetBounds(qp, lb.as_ptr(), std::ptr::null()), TRUE);
+            assert_eq!(PounceQpSolve(qp), POUNCE_QP_STATUS_PRIMAL_INFEASIBLE);
+        }
+        fn read(qp: PounceQp) -> PounceQpCertificate {
+            let mut c = PounceQpCertificate {
+                struct_size: struct_size_of::<PounceQpCertificate>(),
+                ..Default::default()
+            };
+            assert_eq!(unsafe { PounceQpGetCertificate(qp, &mut c) }, TRUE);
+            c
+        }
+        assert_eq!(read(qp).contradicted_by, -1);
+        for (status, code, ars) in [
+            (
+                QpStatus::Optimal,
+                POUNCE_QP_STATUS_OPTIMAL,
+                "SolveSucceeded",
+            ),
+            (
+                QpStatus::OptimalInaccurate,
+                POUNCE_QP_STATUS_OPTIMAL_INACCURATE,
+                "SolvedToAcceptableLevel",
+            ),
+        ] {
+            unsafe { &mut *qp }
+                .last
+                .as_mut()
+                .unwrap()
+                .certificate
+                .contradicted_by = Some(status);
+            assert_eq!(read(qp).contradicted_by, code, "{status:?}");
+            let dir = std::env::temp_dir().join(format!("qp_contradicted_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("report.json");
+            let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(
+                unsafe { PounceQpWriteSolveReport(qp, cpath.as_ptr(), std::ptr::null()) },
+                TRUE
+            );
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(
+                v["solution"]["certificate_contradicted_by"], ars,
+                "{status:?}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        unsafe { PounceFreeQp(qp) };
     }
 }

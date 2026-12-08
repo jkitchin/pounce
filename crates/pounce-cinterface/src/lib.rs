@@ -159,12 +159,15 @@ pub(crate) const fn struct_size_of<T: ExtensibleOut>() -> Index {
 /// Write `value` into the caller's `out` under the `struct_size` contract.
 ///
 /// Returns `false`, writing nothing at all, when the caller's
-/// `struct_size` is smaller than [`ExtensibleOut::MIN_SIZE`], the oldest
-/// layout of `T` still accepted (a forgotten or garbage initializer: `0`,
-/// negative, or a size no release ever had). Otherwise copies
-/// `min(struct_size, size_of::<T>())` bytes of `value` after `struct_size`
-/// and returns `true`: a caller built against an older header gets its own
-/// fields and nothing past them; `struct_size` itself is read, never
+/// `struct_size` is smaller than [`ExtensibleOut::MIN_SIZE`], the size of
+/// `T`'s first layout (a forgotten or garbage initializer: `0`, negative,
+/// or anything too small to hold that layout). Every size from there up is
+/// accepted: the call copies `min(struct_size, size_of::<T>())` bytes of
+/// `value` after `struct_size` and returns `true`. A caller built against an
+/// older header gets its own fields and nothing past them; a size that falls
+/// between two releases' layouts (34 for `PounceQpCertificate`, whose layouts
+/// are 32 and 104 bytes) is not refused, and gets the field it cuts through
+/// truncated; `struct_size` itself is read, never
 /// written, and no byte past `size_of::<T>()` is touched, however large
 /// `struct_size` is (a caller built against a newer header keeps its newer
 /// fields as they were).
