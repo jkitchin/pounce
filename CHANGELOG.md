@@ -27,7 +27,23 @@ changes.
   (`crates/pounce-algorithm/tests/issue_1324_gondzio_mcc.rs`) it takes
   13 → 12 iterations at `barrier_tol_factor=10` and 16 → 8 at `1000`, same
   objective; the reporter measured 596 → 549 iterations over five
-  73k–127k-variable collocation NLPs.
+  73k–127k-variable collocation NLPs. pounce adds one gate to the published
+  method: no correction while the constraint violation exceeds `100μ`.
+  Without it the fixture sweep (`mu_strategy=monotone`, no vs yes) took
+  `cresc4` (exact) from 69 iterations to the iteration limit,
+  `cute_hs99exp` (lbfgs) likewise, and `dallass` (lbfgs) to
+  `ErrorInStepComputation`. With it, 22 of 316 fixture-legs move outside the
+  `cc:` lines. Wins: `autocorr_bern55-06` lbfgs 945 (acceptable) → 31,
+  `cute_palmer8e` lbfgs 622 → 375, `dallass` lbfgs 174 → 80,
+  `manyineq_concave_qp` exact 28 → 20, `hs13_bigstart` both legs, `ssebnln`
+  lbfgs acceptable → succeeded. Losses: `pooling_rt2stp` exact ends at a
+  worse local point (f −4391.8 → −1114.4, acceptable level); `deb7` exact
+  loses its base solve (`Restoration_Failed`) and is rescued by the
+  second-opinion ladder, 114 → 619 iterations in total; `autocorr_bern55-06`
+  exact succeeded/72 → acceptable/78; `cresc4` lbfgs's second-opinion rescue
+  costs 307 → 1329 in total. On the `cc:` lines the lowered solves inherit
+  the option; no driver verdict changes. A local device that changes the
+  path: it can lengthen a solve as well as shorten it.
 - **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
   wrapper binds the `PounceQp*` C API (native 0.17 and later, detected by
   `Pounce.supports_qp()`): `PounceCreateQp`, the objective, equality,
