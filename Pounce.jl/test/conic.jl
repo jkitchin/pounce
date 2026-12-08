@@ -246,6 +246,12 @@ end
         end
 
         @testset "Certificates are reported only when they verify" begin
+            # On a native with jkitchin/pounce#1319 the certificate is the
+            # library's checked one (:native); qp_certificate = "no" turns that
+            # off, and then, as on natives 0.17-0.20, it is a raw ray this
+            # wrapper checked (:wrapper).
+            native = Pounce.supports_qp_certificate_ray()
+            source(m) = unsafe_backend(m).result.certificate_source
             # Infeasible: x >= 0, 2x1 + x2 <= -1.
             function infeasible(; options...)
                 m = conic_jump(; options...)
@@ -258,8 +264,7 @@ end
             # by 0.17% and the active-set ray had z_lb = 0 outright; the bound
             # duals are rebuilt from the row dual, so the certificate is exact
             # on every native.
-            for opts in ((;), (method = "active-set",), (qp_hsde = "no",))
-                m, x, c = infeasible(; opts...)
+            function farkas_checks(m, x, c)
                 @test termination_status(m) == INFEASIBLE
                 @test dual_status(m) == INFEASIBILITY_CERTIFICATE
                 y = dual(c)
@@ -267,10 +272,43 @@ end
                 @test dual.(LowerBoundRef.(x)) ≈ -[2, 1] .* y atol = 1e-9
                 @test dual_objective_value(m) > 0
             end
-            # Presolve's ray is all zeros: no certificate.
-            m, _, _ = infeasible(qp_presolve = "yes")
+            for opts in ((;), (method = "active-set",), (qp_hsde = "no",))
+                m, x, c = infeasible(; opts...)
+                farkas_checks(m, x, c)
+                @test source(m) == (native ? :native : :wrapper)
+            end
+            if native
+                m, x, c = infeasible(qp_certificate = "no")
+                farkas_checks(m, x, c)
+                @test source(m) == :wrapper
+            end
+            # Presolve proves it infeasible by itself: its raw ray is zero, so
+            # the only certificate is the native's, from an unreduced re-solve.
+            m, x, c = infeasible(qp_presolve = "yes")
             @test termination_status(m) == INFEASIBLE
-            @test dual_status(m) == UNKNOWN_RESULT_STATUS
+            if native
+                farkas_checks(m, x, c)
+                @test source(m) == :native
+            else
+                @test dual_status(m) == UNKNOWN_RESULT_STATUS
+                @test source(m) == :none
+            end
+            # The #1317 review's case: x1 + x2 >= 3 over [0, 1]^2, presolved.
+            m = conic_jump(qp_presolve = "yes")
+            @variable(m, 0 <= w[1:2] <= 1)
+            @constraint(m, r, w[1] + w[2] >= 3)
+            optimize!(m)
+            @test termination_status(m) == INFEASIBLE
+            if native
+                @test dual_status(m) == INFEASIBILITY_CERTIFICATE
+                @test source(m) == :native
+                # >= row: dual >= 0; upper bounds carry it, z_ub = dual(r).
+                @test dual(r) > 0
+                @test dual.(UpperBoundRef.(w)) ≈ -fill(dual(r), 2) atol = 1e-9
+                @test dual_objective_value(m) > 0
+            else
+                @test dual_status(m) == UNKNOWN_RESULT_STATUS
+            end
 
             # Unbounded: min -x1 - x2, x >= 0, x1 - x2 <= 1, along (1, 1).
             function unbounded(; options...)
@@ -281,13 +319,37 @@ end
                 optimize!(m)
                 return m, x
             end
-            for opts in ((;), (qp_hsde = "no",))
+            unbounded_opts = Any[(;), (qp_hsde = "no",), (qp_presolve = "yes",)]
+            native && push!(unbounded_opts, (qp_certificate = "no",)) # #1319's option
+            for opts in unbounded_opts
                 m, x = unbounded(; opts...)
                 @test termination_status(m) == DUAL_INFEASIBLE
                 @test primal_status(m) == INFEASIBILITY_CERTIFICATE
                 r = value.(x)
                 @test maximum(abs, r) ≈ 1
                 @test all(r .>= -1e-6) && r[1] - r[2] <= 1e-6
+                @test objective_value(m) < 0
+                @test source(m) ==
+                      (native && !haskey(opts, :qp_certificate) ? :native : :wrapper)
+            end
+            # An unbounded verdict current presolve reaches by itself: min -v1
+            # over v >= 0, v1 + v2 >= 1. Its raw ray is zero, so on a native
+            # with #1319 the certificate is the unreduced re-solve's. (Native
+            # 0.17's presolve does not prove it, and its engine's raw ray is
+            # then certified here.)
+            m = conic_jump(qp_presolve = "yes")
+            @variable(m, v[1:2] >= 0)
+            @constraint(m, v[1] + v[2] >= 1)
+            @objective(m, Min, -v[1])
+            optimize!(m)
+            @test termination_status(m) == DUAL_INFEASIBLE
+            if native
+                @test primal_status(m) == INFEASIBILITY_CERTIFICATE
+                @test source(m) == :native
+            end
+            if primal_status(m) == INFEASIBILITY_CERTIFICATE
+                d = value.(v)
+                @test maximum(abs, d) ≈ 1 && all(d .>= -1e-9) && d[1] > 0
                 @test objective_value(m) < 0
             end
             # The active-set engine's ray was (1, 0) before #1320, which leaves
@@ -320,6 +382,17 @@ end
             @test ext._certify_primal_ray(u, [0.0, -1.0]) === nothing # leaves x >= 0
             @test ext._certify_primal_ray(u, [-1.0, -1.0]) === nothing # c'x > 0
             @test ext._certify_primal_ray(u, [0.0, 0.0]) === nothing
+            # Relative tests (#1317 review). A P = 1e-8 I bounds the objective
+            # along every direction, however small P x is in absolute terms.
+            q = native(c = [-1.0, -1.0], gr = [1, 1], gc = [1, 2], gv = [1.0, -1.0],
+                h = [1.0], lb = [0.0, 0.0])
+            q = ext._NativeConic(q.n, q.m_eq, q.ar, q.ac, q.av, q.b_eq, q.gr, q.gc, q.gv,
+                q.h, q.c, [(1, 1, 1e-8), (2, 2, 1e-8)], q.lb, q.ub, q.nonneg_rows)
+            @test ext._certify_primal_ray(q, [1.0, 1.0]) === nothing
+            # A genuine ray of a tiny c is accepted at that scale.
+            t = native(c = [-1e-12, -1e-12], gr = [1, 1], gc = [1, 2], gv = [1.0, -1.0],
+                h = [1.0], lb = [0.0, 0.0])
+            @test ext._certify_primal_ray(t, [1.0, 1.0]) ≈ [1.0, 1.0]
             # Infeasible: x >= 0, 2x1 + x2 <= -1.
             f = native(c = zeros(2), gr = [1, 1], gc = [1, 2], gv = [2.0, 1.0],
                 h = [-1.0], lb = [0.0, 0.0])

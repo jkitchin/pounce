@@ -134,13 +134,18 @@ value(λ), dual(c)          # λ_min = 1 and a dual matrix on its eigenvector
   any other cone moves the whole model to the conic interior-point method.
 - Options are the native handle's (`tol`, `max_iter`, `time_limit`, `method`,
   `hessian_inertia`, `qp_*`, ...), checked when set. `TimeLimitSec` is honoured.
-- Infeasibility certificates are reported only when they verify: the bound
-  multipliers of a Farkas ray are rebuilt from its row multipliers so that the
-  ray is exact, and a recession ray must decrease the objective and stay
-  feasible on the linear rows and bounds. Otherwise the status reads
-  `UNKNOWN_RESULT_STATUS` (seen with `qp_presolve = "yes"`, whose ray is zero,
-  and, on natives before jkitchin/pounce#1320, the active-set engine's
-  recession rays).
+- Infeasibility certificates are reported only when they verify. On a native
+  with jkitchin/pounce#1319 the certificate is the library's own checked one
+  (`Pounce.supports_qp_certificate_ray()`), the one Python and the CLI report;
+  it covers presolve's verdicts through an unreduced re-solve. Otherwise (natives
+  0.17-0.20, `qp_certificate = "no"`, or a native certificate that did not
+  verify) the wrapper checks the raw ray itself: the bound multipliers of a
+  Farkas ray are rebuilt from its row multipliers so that the ray is exact, and
+  a recession ray must decrease the objective and stay feasible on the linear
+  rows and bounds, each test relative to the data's scale. When neither passes
+  the status reads `UNKNOWN_RESULT_STATUS` (seen on older natives with
+  `qp_presolve = "yes"`, whose raw ray is zero, and before
+  jkitchin/pounce#1320 with the active-set engine's recession rays).
 - A model the native solver refuses ends `INVALID_MODEL`, with the reason in
   `raw_status`: a nonconvex quadratic objective under the interior-point method,
   or PSD cones mixed with exponential or power cones (which rules out

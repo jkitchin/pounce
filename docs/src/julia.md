@@ -404,7 +404,9 @@ It accepts linear and convex quadratic objectives, variable bounds, and
 PSD constraints, with JuMP's bridges covering scalar rows, `PSDCone()`, rotated
 second-order and norm cones. A model with no cone besides `Nonnegatives` solves
 on the QP pipeline, where `method = "active-set"` and the `qp_*` options apply.
-Infeasibility certificates are checked before they are reported. A model the
+Infeasibility certificates are checked before they are reported: on a native
+with jkitchin/pounce#1319 they are the library's own checked certificates,
+otherwise rays the wrapper checks itself. A model the
 native solver refuses (a nonconvex objective under the interior-point method,
 PSD cones mixed with exponential or power cones) ends `INVALID_MODEL` with the
 reason in `raw_status`. Nonlinear models stay with `Pounce.Optimizer`.

@@ -116,6 +116,10 @@ Base.@kwdef mutable struct _ConicResult
     native_row::Vector{Int} = Int[]
     primal_certified::Bool = false
     dual_certified::Bool = false
+    # Where a reported certificate came from: :native (the library's checked
+    # certificate, jkitchin/pounce#1319), :wrapper (a raw ray this wrapper
+    # checked), or :none.
+    certificate_source::Symbol = :none
 end
 
 """
@@ -136,9 +140,15 @@ rotated second-order cones, ...) onto these. Needs a native library with
 Options are `RawOptimizerAttribute`s of the native handle: `tol`, `max_iter`,
 `time_limit`, `tau`, `tau_max`, `qp_reg` (numbers), `method`,
 `hessian_inertia`, `qp_presolve`, `qp_hsde`, `qp_equilibrate`, `qp_crossover`
-(strings). A model the native solver refuses to start (an indefinite `P` under
-the interior-point method, PSD cones mixed with exponential or power cones)
-ends with `INVALID_MODEL` and the reason in `RawStatusString`.
+and, on natives with jkitchin/pounce#1319, `qp_certificate` (`yes` | `check` |
+`no`) (strings). A model the native solver refuses to start (an indefinite `P`
+under the interior-point method, PSD cones mixed with exponential or power
+cones) ends with `INVALID_MODEL` and the reason in `RawStatusString`.
+
+An infeasible or unbounded verdict reports the native's checked certificate
+(jkitchin/pounce#1319) when the library has one and it verified, and
+otherwise a ray this wrapper checks itself; `INFEASIBILITY_CERTIFICATE` is
+reported only for a ray that passed one of the two.
 """
 mutable struct ConicOptimizer <: MOI.AbstractOptimizer
     is_empty::Bool
@@ -170,6 +180,8 @@ end
 
 ### Optimizer attributes
 
+# The native QP / conic handle prints nothing, so `Silent` has nothing to turn
+# off; it is stored only so that MOI.get returns what was set.
 MOI.supports(::ConicOptimizer, ::MOI.Silent) = true
 MOI.get(model::ConicOptimizer, ::MOI.Silent) = model.silent
 MOI.set(model::ConicOptimizer, ::MOI.Silent, value::Bool) = (model.silent = value; nothing)
@@ -477,10 +489,16 @@ end
 
 const _CERT_TOL = 1e-7
 
+# The fallback checks, for a native without the checked certificate of
+# jkitchin/pounce#1319 (0.17-0.20), or when its certificate does not verify.
+#
 # A Farkas ray (y, z, z_lb, z_ub), or nothing when it does not verify. The cone
 # multipliers are the native ones; the bound multipliers are recomputed from
 # them, so that A_eq'y + G'z - z_lb + z_ub = 0 holds exactly, and the ray must
-# then prove infeasibility: -b_eq'y - h'z + lb'z_lb - ub'z_ub > 0.
+# then prove infeasibility: -b_eq'y - h'z + lb'z_lb - ub'z_ub > 0. Only the
+# Nonnegatives rows' z is checked against its dual cone (z >= 0); on second-
+# order, exponential, power and PSD rows z is taken as the conic IPM returned
+# it, as `_certify_primal_ray` takes a conic recession ray.
 function _certify_dual_ray(nat::_NativeConic, y, z)
     r = zeros(nat.n)
     _mul_t!(r, nat.ar, nat.ac, nat.av, y)
@@ -510,22 +528,43 @@ end
 # A recession ray x (unit infinity norm), or nothing when it does not verify:
 # c'x < 0, P x = 0, A_eq x = 0, x within the bounds' recession cone, and G x <= 0
 # on the Nonnegatives rows (other cones only arise on the conic IPM, whose rays
-# are taken as returned).
+# are taken as returned). Each test is relative to the largest entry of the data
+# it multiplies, so the check reads the same at any scale of c, P, A or G: an
+# absolute 1e-6 on P x would accept a direction along which P = 1e-8 I bounds
+# the objective, and an absolute floor on c'x would refuse a genuine ray of a
+# tiny c (#1317 review).
+const _RAY_TOL = 1e-6
 function _certify_primal_ray(nat::_NativeConic, x)
     norm = maximum(abs, x; init = 0.0)
     norm > 0 || return nothing
     x = x ./ norm
-    sum(nat.c .* x; init = 0.0) < -_CERT_TOL || return nothing
-    maximum(abs, _sym_mul(nat.P, x); init = 0.0) <= 1e-6 || return nothing
+    entry(v) = maximum(abs, v; init = 0.0)
+    cnorm = entry(nat.c)
+    cnorm > 0 || return nothing
+    sum(nat.c .* x; init = 0.0) < -_CERT_TOL * cnorm || return nothing
+    entry(_sym_mul(nat.P, x)) <= _RAY_TOL * entry(last.(nat.P)) || return nothing
     ax = _mul!(zeros(nat.m_eq), nat.ar, nat.ac, nat.av, x)
-    maximum(abs, ax; init = 0.0) <= 1e-6 || return nothing
+    entry(ax) <= _RAY_TOL * entry(nat.av) || return nothing
     for i = 1:nat.n
-        isfinite(nat.lb[i]) && x[i] < -1e-6 && return nothing
-        isfinite(nat.ub[i]) && x[i] > 1e-6 && return nothing
+        isfinite(nat.lb[i]) && x[i] < -_RAY_TOL && return nothing
+        isfinite(nat.ub[i]) && x[i] > _RAY_TOL && return nothing
     end
     gx = _mul!(zeros(length(nat.h)), nat.gr, nat.gc, nat.gv, x)
-    all(gx[i] <= 1e-6 for i in nat.nonneg_rows) || return nothing
+    gtol = _RAY_TOL * entry(nat.gv)
+    all(gx[i] <= gtol for i in nat.nonneg_rows) || return nothing
     return x
+end
+
+# The native's own checked certificate (jkitchin/pounce#1319): its unit ray
+# when the library reports one and it verified, else nothing. It is the same
+# certificate Python's `QpResult.certificate` and the CLI report: lifted
+# through presolve, re-solved unreduced when presolve or the active-set
+# engine left no usable ray, polished, and checked against the problem with
+# every cone's dual-cone condition.
+function _native_certificate(qp)
+    Pounce.supports_qp_certificate_ray() || return nothing
+    Pounce.PounceQpGetCertificate(qp).verified == 1 || return nothing
+    return Pounce.PounceQpGetCertificateRay(qp)
 end
 
 function _store_conic_result!(result, qp, status, nat::_NativeConic, A, b, constant)
@@ -536,14 +575,33 @@ function _store_conic_result!(result, qp, status, nat::_NativeConic, A, b, const
     n, m, m_eq = nat.n, length(b), nat.m_eq
     s = result.max_sense ? -1.0 : 1.0
     x, y, z, z_lb, z_ub = sol.x[1:n], sol.y, sol.z, sol.z_lb[1:n], sol.z_ub[1:n]
-    if status == Pounce.POUNCE_QP_STATUS_DUAL_INFEASIBLE
-        ray = _certify_primal_ray(nat, x)
-        result.primal_certified = ray !== nothing
-        ray === nothing || (x = ray)
-    elseif status == Pounce.POUNCE_QP_STATUS_PRIMAL_INFEASIBLE
-        ray = _certify_dual_ray(nat, y, z)
-        result.dual_certified = ray !== nothing
-        ray === nothing || ((y, z, z_lb, z_ub) = (ray.y, ray.z, ray.z_lb, ray.z_ub))
+    # An infeasible or unbounded verdict reports the native's checked
+    # certificate when there is one, and otherwise a ray this wrapper checks.
+    # Both are in the native problem's terms (a maximization already negated),
+    # so they map to MOI's duals exactly as the raw solution does.
+    if status in (Pounce.POUNCE_QP_STATUS_DUAL_INFEASIBLE,
+        Pounce.POUNCE_QP_STATUS_PRIMAL_INFEASIBLE)
+        native = _native_certificate(qp)
+        if native !== nothing
+            result.certificate_source = :native
+            if status == Pounce.POUNCE_QP_STATUS_DUAL_INFEASIBLE
+                x = native.d[1:n]
+                result.primal_certified = true
+            else
+                (y, z, z_lb, z_ub) = (native.y, native.z, native.z_lb[1:n], native.z_ub[1:n])
+                result.dual_certified = true
+            end
+        elseif status == Pounce.POUNCE_QP_STATUS_DUAL_INFEASIBLE
+            ray = _certify_primal_ray(nat, x)
+            result.primal_certified = ray !== nothing
+            ray === nothing || (x = ray; result.certificate_source = :wrapper)
+        else
+            ray = _certify_dual_ray(nat, y, z)
+            result.dual_certified = ray !== nothing
+            ray === nothing ||
+                ((y, z, z_lb, z_ub) = (ray.y, ray.z, ray.z_lb, ray.z_ub);
+                result.certificate_source = :wrapper)
+        end
     end
     primal_ray = result.primal_certified
     dual_ray = result.dual_certified
