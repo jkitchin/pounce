@@ -311,3 +311,63 @@ fn step_is_unchanged_with_nothing_fixed() {
         assert_step(l, step(l, false, None), "free");
     }
 }
+
+/// gh#1326: `make_constraint` solves through `IpoptSolve` (it was briefly
+/// refused with `Invalid_Option`, -12, by gh#1329). Its parity with Ipopt
+/// is in `issue1326_make_constraint.rs`.
+#[test]
+fn make_constraint_solves_through_the_c_api() {
+    let l = &LAYOUTS[0];
+    let mut xl = [-1e20; 3];
+    let mut xu = [1e20; 3];
+    xl[l.f] = 1.0;
+    xu[l.f] = 1.0;
+    let (gl, gu) = ([P], [P]);
+    let prob = unsafe {
+        CreateIpoptProblem(
+            3,
+            xl.as_ptr(),
+            xu.as_ptr(),
+            1,
+            gl.as_ptr(),
+            gu.as_ptr(),
+            1,
+            4,
+            0,
+            Some(eval_f),
+            Some(eval_g),
+            Some(eval_grad_f),
+            Some(eval_jac_g),
+            Some(eval_h),
+        )
+    };
+    assert!(!prob.is_null());
+    let level = CString::new("print_level").unwrap();
+    assert_eq!(unsafe { AddIpoptIntOption(prob, level.as_ptr(), 0) }, TRUE);
+    let (k, v) = (
+        CString::new("fixed_variable_treatment").unwrap(),
+        CString::new("make_constraint").unwrap(),
+    );
+    assert_eq!(
+        unsafe { AddIpoptStrOption(prob, k.as_ptr(), v.as_ptr()) },
+        TRUE,
+        "upstream's value must still parse"
+    );
+    let mut x = [1.0, 0.0, P];
+    let status = unsafe {
+        IpoptSolve(
+            prob,
+            x.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            l as *const Layout as *mut c_void,
+        )
+    };
+    unsafe { FreeIpoptProblem(prob) };
+    assert_eq!(status, 0, "make_constraint must solve");
+    assert!((x[l.a] - P / 2.0).abs() < 1e-6, "x = {x:?}");
+    assert!((x[l.b] - P).abs() < 1e-6 && x[l.f] == 1.0, "x = {x:?}");
+}

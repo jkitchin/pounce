@@ -344,6 +344,13 @@ pub struct AlgorithmBuilder {
     /// option-parser in `application.rs` is responsible for the
     /// cascading defaults (`mu_oracle = probing` etc.).
     pub mehrotra_algorithm: bool,
+    /// `gondzio_mcc` (gh#1324) — targeted multiple-centrality correction
+    /// of fraction-to-the-boundary truncated steps. Off by default.
+    /// [`Self::build_with_backend`] passes it to [`PdSearchDirCalc`] only
+    /// when `mu_strategy` is monotone and `mehrotra_algorithm` is off.
+    pub gondzio_mcc: bool,
+    /// `max_mcc` (gh#1324) — most corrections per iteration (default 2).
+    pub max_mcc: Index,
     /// `fast_step_computation` — when true, [`PdSearchDirCalc`] accepts
     /// the search direction without the residual check and allows an
     /// inexact linear solve. Mirrors upstream's flag of the same name,
@@ -1311,6 +1318,8 @@ impl Default for AlgorithmBuilder {
             line_search_method: LineSearchChoice::Filter,
             warm_start_init_point: false,
             mehrotra_algorithm: false,
+            gondzio_mcc: false,
+            max_mcc: 2,
             fast_step_computation: false,
             kappa_sigma: 1e10,
             ftb_centrality_floor: crate::ftb_floor::DEFAULT_FTB_CENTRALITY_FLOOR,
@@ -1412,6 +1421,17 @@ impl AlgorithmBuilder {
     /// pull in a linear-solver backend.
     pub fn build(&self) -> AlgorithmBundle {
         self.build_inner(None)
+    }
+
+    /// Whether the assembled [`PdSearchDirCalc`] runs the `gondzio_mcc`
+    /// corrector (gh#1324): the option, with `max_mcc > 0`, under
+    /// `mu_strategy = monotone` and without `mehrotra_algorithm` — i.e.
+    /// "will run".
+    pub fn effective_gondzio_mcc(&self) -> bool {
+        self.gondzio_mcc
+            && self.max_mcc > 0
+            && !self.mehrotra_algorithm
+            && matches!(self.mu_strategy, MuStrategyChoice::Monotone)
     }
 
     /// Same as [`Self::build`] but also constructs the
@@ -1566,6 +1586,8 @@ impl AlgorithmBuilder {
         }
         let mut search_dir = PdSearchDirCalc::new(pd_solver);
         search_dir.mehrotra_algorithm = self.mehrotra_algorithm;
+        search_dir.gondzio_mcc = self.effective_gondzio_mcc();
+        search_dir.max_mcc = self.max_mcc;
         search_dir.fast_step_computation = self.fast_step_computation;
         self.build_inner(Some(search_dir))
     }
@@ -2070,6 +2092,8 @@ mod tests {
                             line_search_method,
                             warm_start_init_point: false,
                             mehrotra_algorithm: false,
+                            gondzio_mcc: false,
+                            max_mcc: 2,
                             fast_step_computation: false,
                             kappa_sigma: 1e10,
                             ftb_centrality_floor: crate::ftb_floor::DEFAULT_FTB_CENTRALITY_FLOOR,

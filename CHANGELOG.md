@@ -10,6 +10,42 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`gondzio_mcc`**, an NLP-arm option, default `no` (off), with `max_mcc`
+  (default 2) (gh#1324). When the primal fraction-to-the-boundary step
+  length of the Newton step is below 0.75, the step is probed 0.25 further;
+  every bound pair whose complementarity product there leaves
+  `[0.1μ, 10μ]` gets a shift back into the box (clipped to `10μ`), and the
+  correction solving the current primal-dual system with only those
+  complementarity rows on the right-hand side (existing factorization, one
+  back-solve, no function evaluations) is added to the step (Gondzio 1996;
+  Colombo & Gondzio 2008). It is kept only if barrier descent is preserved,
+  the primal step grows by at least 0.0625 and the dual step shrinks by no
+  more than `max(0.05, α_D/2)`; up to `max_mcc` rounds. The corrected step
+  still goes through the ordinary line search. `mu_strategy=monotone` only,
+  never with `mehrotra_algorithm`, switched off in restoration; set under a
+  strategy that drops it, the solve carries a `gondzio_mcc_ignored` warning.
+  On the
+  issue's 200-interval Van der Pol collocation model
+  (`crates/pounce-algorithm/tests/issue_1324_gondzio_mcc.rs`) it takes
+  13 → 12 iterations at `barrier_tol_factor=10` and 16 → 8 at `1000`, same
+  objective; the reporter measured 596 → 549 iterations over five
+  73k–127k-variable collocation NLPs. pounce adds one gate to the published
+  method: no correction while the constraint violation exceeds `100μ`.
+  Without it the fixture sweep (`mu_strategy=monotone`, no vs yes) took
+  `cresc4` (exact) from 69 iterations to the iteration limit,
+  `cute_hs99exp` (lbfgs) likewise, and `dallass` (lbfgs) to
+  `ErrorInStepComputation`. With it, 22 of 316 fixture-legs move outside the
+  `cc:` lines. Wins: `autocorr_bern55-06` lbfgs 945 (acceptable) → 31,
+  `cute_palmer8e` lbfgs 622 → 375, `dallass` lbfgs 174 → 80,
+  `manyineq_concave_qp` exact 28 → 20, `hs13_bigstart` both legs, `ssebnln`
+  lbfgs acceptable → succeeded. Losses: `pooling_rt2stp` exact ends at a
+  worse local point (f −4391.8 → −1114.4, acceptable level); `deb7` exact
+  loses its base solve (`Restoration_Failed`) and is rescued by the
+  second-opinion ladder, 114 → 619 iterations in total; `autocorr_bern55-06`
+  exact succeeded/72 → acceptable/78; `cresc4` lbfgs's second-opinion rescue
+  costs 307 → 1329 in total. On the `cc:` lines the lowered solves inherit
+  the option; no driver verdict changes. A local device that changes the
+  path: it can lengthen a solve as well as shorten it.
 - **Pounce.jl: `Pounce.ConicOptimizer`, an MOI optimizer for conic and QP
   models.** It solves linear and convex quadratic objectives with variable
   bounds and `Zeros`, `Nonnegatives`, second-order, exponential, power and PSD
@@ -331,10 +367,10 @@ changes.
   report and the reduced re-measure read it `FIXED` rather than `UNBOUNDED`.
   `presolve_linear_eq_reduction` no longer folds box-fixed variables into
   constants under the treatment, which handed the adapter a problem without
-  them and silently undid it.
-  Parametric sensitivity refuses the treatment with a clear error for now;
-  supporting it, and `presolve_linear_eq_reduction` (which removes fixed
-  variables before the adapter sees them), are the follow-up.
+  them and silently undid it. Code ported from Ipopt.jl often sets `make_constraint` only so that fixed variables get
+  duals; POUNCE's default `make_parameter` already reports their bound
+  multipliers, so that line can be dropped (Pounce.jl's own MOI test suite no
+  longer sets it).
 - **A genuine recession certificate was refused when a row touched it only
   through one tiny component** (found in the #1317 review). The convex
   certificate check measured each row's residual against the terms that row

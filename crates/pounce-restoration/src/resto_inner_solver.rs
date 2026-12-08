@@ -727,6 +727,12 @@ fn run_inner_resto_impl(
     // point restoration handed back, taking the infeasibility verdict from
     // 603 to 777 iterations.
     alg_bundle.line_search.tail_soc = false;
+    // ...and out of the targeted centrality corrector (`gondzio_mcc`,
+    // gh#1324), for the same reason: it is a device for the user's barrier
+    // problems, and the resto sub-IPM stays upstream's.
+    if let Some(search_dir) = alg_bundle.search_dir.as_mut() {
+        search_dir.gondzio_mcc = false;
+    }
 
     // Replace the inner-bundle mu update with a resto-configured fresh
     // copy. Upstream `IpAlgBuilder.cpp:929` looks up

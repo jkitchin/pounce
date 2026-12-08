@@ -566,3 +566,24 @@ fn alpha_for_y_acceptor_is_refused_and_alpha_for_y_tol_is_not() {
         "`alpha_for_y_tol` is implemented; stderr:\n{err}"
     );
 }
+
+/// gh#1326: every value of `fixed_variable_treatment` solves a model that
+/// has a fixed variable, `make_constraint` included (it was briefly refused
+/// here, by gh#1329, before it was implemented).
+#[test]
+fn every_fixed_variable_treatment_value_solves() {
+    for v in [
+        "make_parameter",
+        "make_parameter_nodual",
+        "make_constraint",
+        "relax_bounds",
+    ] {
+        let opt = format!("fixed_variable_treatment={v}");
+        let (code, err) = run("fixed_var_qp.nl", &format!("fvt_{v}"), &[&opt]);
+        assert_eq!(code, Some(0), "`{v}` is implemented; stderr:\n{err}");
+        assert!(
+            !err.contains("issues/1326"),
+            "`{v}` was refused; stderr:\n{err}"
+        );
+    }
+}
