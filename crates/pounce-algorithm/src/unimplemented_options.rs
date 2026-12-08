@@ -1371,6 +1371,24 @@ mod tests {
         assert!(msg.contains("issues/981"), "{msg}");
     }
 
+    /// gh#1326: `fixed_variable_treatment=make_constraint` is implemented
+    /// (it was briefly refused here, by gh#1329, before that); no value of
+    /// the option is refused.
+    #[test]
+    fn every_fixed_variable_treatment_value_is_accepted() {
+        for v in [
+            "make_parameter",
+            "make_parameter_nodual",
+            "make_constraint",
+            "relax_bounds",
+        ] {
+            let (mut opts, _) = fixture();
+            opts.set_string_value("fixed_variable_treatment", v, true, false)
+                .unwrap();
+            assert_eq!(value_refusal(&opts), None, "{v} is implemented");
+        }
+    }
+
     /// The four constant-derivative hints left this table in gh #588 Q6.
     /// They must not block a solve — that was never in question — and
     /// they must no longer produce the "pounce does not exploit this"

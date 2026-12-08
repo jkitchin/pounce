@@ -494,6 +494,25 @@ fn warning_code(w: &str) -> &str {
     w.split(':').next().unwrap_or(w)
 }
 
+/// gh#1324: the warning for `gondzio_mcc=yes` that the assembled algorithm
+/// drops because `mu_strategy` is not monotone or `mehrotra_algorithm` is on.
+/// `None` when the option is off, takes effect, or is disabled by the user's
+/// own `max_mcc = 0`.
+fn gondzio_mcc_dropped_warning(b: &AlgorithmBuilder) -> Option<String> {
+    if !b.gondzio_mcc || b.max_mcc <= 0 || b.effective_gondzio_mcc() {
+        return None;
+    }
+    let why = if b.mehrotra_algorithm {
+        "mehrotra_algorithm=yes"
+    } else {
+        "mu_strategy is not monotone"
+    };
+    Some(format!(
+        "gondzio_mcc_ignored: gondzio_mcc=yes has no effect because {why}; the \
+         corrector runs only under mu_strategy=monotone without mehrotra_algorithm"
+    ))
+}
+
 /// Push `w` unless a warning with the same code is already attached
 /// (gh#983 review item 7: `unscaled_dual_inf_above_acceptable` was pushed
 /// twice, once by the downgrade and once by the caveat list).
@@ -7191,6 +7210,12 @@ impl IpoptApplication {
         // hookup lands as a follow-up; default builder is correct for
         // HS71-class problems.
         let mut builder = self.algorithm_builder_from_options();
+        // gh#1324 review item 2: `gondzio_mcc=yes` under a strategy that
+        // drops it must say so, not do nothing silently (the gh#518 pattern).
+        if let Some(w) = gondzio_mcc_dropped_warning(&builder) {
+            tracing::warn!(target: "pounce::algorithm", "{w}");
+            push_warning_once(&mut self.statistics.borrow_mut().warnings, w);
+        }
 
         // The objective element's support for the partitioned Hessian.
         // Every constraint element reads its support off a Jacobian row;
@@ -9018,6 +9043,13 @@ impl IpoptApplication {
         // `tail_soc` (gh#1211).
         if let Ok((v, true)) = self.options.get_bool_value("tail_soc", "") {
             builder.line_search.tail_soc = v;
+        }
+        // `gondzio_mcc` / `max_mcc` (gh#1324).
+        if let Ok((v, true)) = self.options.get_bool_value("gondzio_mcc", "") {
+            builder.gondzio_mcc = v;
+        }
+        if let Some(v) = read_int("max_mcc") {
+            builder.max_mcc = v;
         }
 
         // Inertia-correction / Jacobian-regularization constants (#191),
@@ -13247,6 +13279,30 @@ mod tests {
         assert!(!unscaled_dual_inf_is_roundoff(5.54e-3, f64::NAN));
         assert!(!unscaled_dual_inf_is_roundoff(5.54e-3, 0.0));
         assert!(!unscaled_dual_inf_is_roundoff(f64::NAN, 1e13));
+    }
+
+    /// gh#1324 review item 2: each branch of the dropped-option warning.
+    #[test]
+    fn gondzio_mcc_dropped_warning_branches() {
+        let mut b = AlgorithmBuilder::new();
+        assert_eq!(gondzio_mcc_dropped_warning(&b), None, "option off");
+        b.gondzio_mcc = true;
+        assert_eq!(gondzio_mcc_dropped_warning(&b), None, "takes effect");
+        b.mu_strategy = crate::alg_builder::MuStrategyChoice::Adaptive;
+        let w = gondzio_mcc_dropped_warning(&b).expect("adaptive drops it");
+        assert!(
+            w.starts_with("gondzio_mcc_ignored:") && w.contains("monotone"),
+            "{w}"
+        );
+        b.mehrotra_algorithm = true;
+        let w = gondzio_mcc_dropped_warning(&b).expect("mehrotra drops it");
+        assert!(w.contains("mehrotra_algorithm"), "{w}");
+        b.max_mcc = 0;
+        assert_eq!(
+            gondzio_mcc_dropped_warning(&b),
+            None,
+            "user's own max_mcc=0"
+        );
     }
 
     /// gh#983 review item 7: one warning per code.
