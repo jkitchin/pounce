@@ -65,6 +65,10 @@ pub(crate) mod mcc {
     /// ...and may shorten the dual step by at most `max(0.05, α_D/2)`.
     pub const MAX_DUAL_LOSS_ABS: Number = 0.05;
     pub const MAX_DUAL_LOSS_REL: Number = 0.5;
+    /// Correct only while the constraint violation is at most this
+    /// multiple of μ (a pounce addition to the published method; see
+    /// `apply_gondzio_mcc`).
+    pub const MAX_THETA_OVER_MU: Number = 100.0;
     /// Stop correcting once the primal step reaches this.
     pub const STOP_ALPHA: Number = 0.95;
 }
@@ -281,7 +285,9 @@ impl PdSearchDirCalc {
 
     /// Targeted Gondzio multiple-centrality correction (gh#1324).
     ///
-    /// When the primal fraction-to-the-boundary cap of `delta` is below
+    /// When the constraint violation is at most
+    /// [`mcc::MAX_THETA_OVER_MU`]` · μ` and the primal
+    /// fraction-to-the-boundary cap of `delta` is below
     /// [`mcc::TRIGGER_ALPHA`], probe step lengths `δ_α` longer, build the
     /// shift [`gondzio_shift`] on the pairs that leave the central-path box
     /// there, and solve `K Δ_c = (0, 0, 0, 0, t)` with the factorization
@@ -319,6 +325,15 @@ impl PdSearchDirCalc {
             return delta;
         }
         let mut gtd_cur = gtd(&delta);
+        // Only near the barrier problem's feasible set: far from it the
+        // step is limited by feasibility, not by complementarity imbalance,
+        // and a correction there changes the path without cause. Measured
+        // on the fixture corpus without this gate: `cresc4` (exact) went
+        // from 69 iterations to the iteration limit, `cute_hs99exp` (L-BFGS)
+        // likewise, and `dallass` (L-BFGS) to `ErrorInStepComputation`.
+        if cq.borrow().curr_constraint_violation() > mcc::MAX_THETA_OVER_MU * mu {
+            return delta;
+        }
 
         // Current slacks and bound multipliers do not change across rounds.
         let (slacks, mults) = {
