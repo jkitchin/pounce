@@ -1077,13 +1077,13 @@
      0.0
     ],
     "z_ub": [
-     400.09500564052644
+     400.0950056405297
     ],
     "residuals": {
      "complementarity": 400.09500563990434,
      "complementarity_raw": 400.0950056399271,
-     "dual_infeasibility": 0.9999999999512176,
-     "dual_infeasibility_raw": 0.9999999999967599,
+     "dual_infeasibility": 0.9999999999544577,
+     "dual_infeasibility_raw": 1.0,
      "kkt_error": 400.09500563990434,
      "kkt_error_raw": 400.0950056399271,
      "primal_infeasibility": 0.999999999998437,

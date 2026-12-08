@@ -86,6 +86,33 @@ def test_check_mode_never_resolves_and_no_mode_reports_nothing():
 
 
 @pytest.mark.parametrize("method", ["ipm", "active-set"])
+def test_farkas_ray_is_polished_on_both_engines(method):
+    # A free column x0 in two equality rows, x0 + x1 = 0 and -x0 + x1 = 0,
+    # beside x1 >= 1: infeasible, exact ray y = (1/2, 1/2), z = 1 (pounce-
+    # convex's `angle_model`). With presolve on, both engines take the ray from
+    # the unreduced IPM re-solve, which leaves 3.9e-11 on x0 (measured). Only
+    # the polish removes it, and the active-set path skipped the polish until
+    # it was moved into the shared certificate step: there this test read
+    # 3.9e-11, while the IPM, the CLI and the C handle (gh#1318) read 0.
+    m = dict(
+        c=np.zeros(2),
+        A=np.array([[1.0, 1.0], [-1.0, 1.0]]),
+        b=np.zeros(2),
+        G=np.array([[0.0, -1.0]]),
+        h=np.array([-1.0]),
+    )
+    res = solve_qp(None, **m, method=method, qp_presolve=True)
+    assert res.status == "primal_infeasible"
+    cert = res.certificate
+    # The re-solve's ray, or this fixture no longer reaches the polish.
+    assert cert["source"] == "unreduced_resolve", cert
+    check_farkas(m, cert)
+    assert cert["residual"] == 0.0, cert
+    np.testing.assert_array_equal(cert["y"], [0.5, 0.5])
+    np.testing.assert_array_equal(cert["z"], [1.0])
+
+
+@pytest.mark.parametrize("method", ["ipm", "active-set"])
 def test_unbounded_lp_carries_a_recession_direction(method):
     # min -x0 - 2 x1 + x2  s.t.  x0 - x1 = 0,  x0 + x1 - x2 >= 1,  x >= 0,
     # x2 <= 4: unbounded along d = (1, 1, 0).

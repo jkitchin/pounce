@@ -548,7 +548,8 @@ raw ray, HSDE scalars and, with native POUNCE from jkitchin/pounce#1319 on, the
 checked certificate: `verified`, `source`, `value`, its residuals) and
 `PounceQpWriteSolveReport` describe the last solve; `PounceQpGetCertificateRay`
 returns the checked certificate's unit ray when `Pounce.supports_qp_certificate_ray()`.
-The raw ray need not be a certificate (jkitchin/pounce#1318). Options go
+On natives before jkitchin/pounce#1320 the raw ray need not be a certificate
+(#1318). Options go
 through `PounceQpSetNumOption` / `PounceQpSetStrOption`. Handles are freed by
 `PounceFreeQp` or the garbage collector. See `test/qp.jl`.
 

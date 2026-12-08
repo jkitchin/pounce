@@ -5,22 +5,29 @@
 //!
 //! Before the fix the handle reported only the raw ray, and on two-variable
 //! LPs three of four engine settings returned one that is not a certificate.
-//! Every fixture below first asserts that its raw ray has the defect gh#1318
-//! measured, so a fixture that drifts onto a branch where the raw ray happens
-//! to be fine fails here instead of passing vacuously (CLAUDE.md, "A test is
-//! only evidence about the branch it reaches"). Branches:
+//! Two of those were engine defects, since fixed in the engines (#1320): the
+//! HSDE's Farkas bound multipliers were the iterate's (0.17% off), and the
+//! active-set engine's were zero and its recession `x` was the point it
+//! stopped at. Those raw rays are now asserted *exact*, so an engine that
+//! regresses fails here. The third was presolve's verdict, which has no ray
+//! at all; that one still reaches the handle's re-solve. Branches:
 //!
 //! | engine setting           | Farkas ray (infeasible LP)       | recession ray (unbounded LP)  |
 //! |--------------------------|----------------------------------|-------------------------------|
-//! | default (HSDE IPM)       | raw ray off stationarity; repaired | raw ray already valid       |
-//! | `qp_hsde=no` (direct IPM)| raw ray valid                    | raw ray valid                 |
-//! | `method=active-set`      | raw `z_lb = 0`; repaired         | raw ray leaves the feasible set; re-solved |
+//! | default (HSDE IPM)       | raw ray exact                    | raw ray valid                 |
+//! | `qp_hsde=no` (direct IPM)| raw ray exact                    | raw ray valid                 |
+//! | `method=active-set`      | raw ray exact                    | raw ray valid                 |
 //! | `qp_presolve=yes`        | raw ray zero; re-solved          | raw ray valid                 |
 //! | active-set + presolve    | raw ray zero; re-solved          | —                             |
 //! | presolve, engine verdict | presolve's lifted ray            | —                             |
 //!
 //! plus `qp_certificate=check` (never re-solves) and `=no` (none), a feasible
 //! model (no certificate), a conic verdict, and the JSON report.
+//!
+//! **Not reached:** a ray that is reported and fails the check (`verified =
+//! 0`). The active-set recession ray was the one fixture that did; since the
+//! engine fix it verifies, and no other model here produces an unverified
+//! ray.
 
 #[path = "common/qp_c.rs"]
 mod qp_c;
@@ -193,15 +200,15 @@ fn certificate_ray_is_refused_without_a_certificate() {
 }
 
 #[test]
-fn hsde_farkas_ray_is_repaired() {
+fn hsde_farkas_ray_is_exact() {
     let qp = infeasible(&[]);
-    // The raw ray misses stationarity in its bound multipliers (gh#1318: 0.17%).
+    // gh#1318: the raw ray missed stationarity in its bound multipliers by
+    // 0.17%, at any `tol`. The engine now derives them from `(y, z)`.
     let s = qp.solution();
-    let raw = (2.0 * s.z[0] - s.z_lb[0]).abs() / qp.certificate().scale;
-    assert!(
-        raw > 1e-4,
-        "the HSDE raw ray is now exact ({raw:e}): fixture off its branch"
-    );
+    for (j, g) in [(0, 2.0), (1, 1.0)] {
+        let raw = (g * s.z[0] - s.z_lb[j]).abs() / qp.certificate().scale;
+        assert!(raw < 1e-9, "column {j}: HSDE raw ray off by {raw:e}: {s:?}");
+    }
     assert_farkas("hsde", &qp, SOLVE);
     // The raw solution is left as the engine returned it (Python parity).
     assert_eq!(qp.solution().z_lb[0].to_bits(), s.z_lb[0].to_bits());
@@ -216,12 +223,13 @@ fn direct_ipm_farkas_ray_is_already_exact() {
 }
 
 #[test]
-fn active_set_farkas_ray_gets_its_bound_multipliers() {
+fn active_set_farkas_ray_carries_its_bound_multipliers() {
     let qp = infeasible(&[("method", "active-set")]);
+    // gh#1318: `z_lb` came back zero. The engine now fills it from `(y, z)`.
     let s = qp.solution();
     assert!(
-        s.z[0] > 0.0 && s.z_lb == [0.0, 0.0],
-        "raw active-set ray changed: {s:?}"
+        s.z[0] > 0.0 && s.z_lb == [2.0 * s.z[0], s.z[0]] && s.z_ub == [0.0, 0.0],
+        "raw active-set ray: {s:?}"
     );
     assert_farkas("active-set", &qp, SOLVE);
 }
@@ -373,27 +381,21 @@ fn recession_rays_on_the_interior_point_paths() {
 }
 
 #[test]
-fn active_set_recession_ray_is_replaced_by_a_resolve() {
+fn active_set_recession_ray_is_the_engines() {
     let qp = unbounded(&[("method", "active-set")]);
+    // gh#1318: `x` was the point the engine stopped at, `(1, 0)`, which leaves
+    // `x1 - x2 <= 1`. It now holds the ray that earned the verdict, so the
+    // handle certifies it without a re-solve.
     let x = qp.solution().x;
     assert!(
-        x[0] - x[1] > 0.5,
-        "raw active-set ray no longer leaves x1 - x2 <= 1: {x:?}"
+        x[0] - x[1] <= 0.0 && x[0] + x[1] > 0.0 && x[0] >= 0.0 && x[1] >= 0.0,
+        "raw active-set ray {x:?}"
     );
-    assert_recession("active-set", &qp, RESOLVE);
+    assert_recession("active-set", &qp, SOLVE);
 }
 
 #[test]
 fn check_mode_never_resolves() {
-    // The active-set ray is reported, checked and failed: verified = 0.
-    let qp = unbounded(&[("method", "active-set"), ("qp_certificate", "check")]);
-    let c = qp.certificate();
-    assert_eq!(
-        (c.kind, c.verified, c.source),
-        (POUNCE_QP_CERT_DUAL_INFEASIBLE, 0, SOLVE)
-    );
-    assert!(c.bound_violation > 0.0 || c.cone_violation > 0.0, "{c:?}");
-    assert!(recession_ray(&qp).is_some());
     // Presolve's verdict has no ray to check, and nothing re-solves.
     let qp = infeasible(&[("qp_presolve", "yes"), ("qp_certificate", "check")]);
     let c = qp.certificate();
@@ -479,7 +481,9 @@ fn report_carries_the_checked_certificate() {
     let cert = &v["solution"]["certificate"];
     assert_eq!(cert["kind"], "dual_infeasible");
     assert_eq!(cert["verified"], true);
-    assert_eq!(cert["source"], "unreduced_resolve");
+    // The engine's own ray (gh#1318's engine fix); the re-solve's source is
+    // pinned by `presolve_verdict_is_certified_by_an_unreduced_resolve`.
+    assert_eq!(cert["source"], "solve");
     assert!(cert["value"].as_f64().unwrap() < 0.0);
     assert_eq!(cert["d"].as_array().unwrap().len(), 2);
     assert!(v["solution"].get("certificate_contradicted_by").is_none());

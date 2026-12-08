@@ -441,8 +441,8 @@ that returned a status; `nothing` otherwise.
 - `kind` (a `POUNCE_QP_CERT_*` code, by the status) and `scale` describe the
   engine's **raw** ray: the solution's `y, z, z_lb, z_ub` (primal infeasible) or
   `x` (dual infeasible), carrying the embedding's `1/tau` scale; `scale` is its
-  infinity norm, NaN with kind NONE. The raw ray need not be a certificate
-  (jkitchin/pounce#1318). `tau` and `kappa` are NaN when the driver records none
+  infinity norm, NaN with kind NONE. On natives before jkitchin/pounce#1320
+  the raw ray need not be a certificate (#1318). `tau` and `kappa` are NaN when the driver records none
   (`qp_hsde=no`, the active-set engine, exponential and power cones).
 - The **checked** certificate (native POUNCE with jkitchin/pounce#1319): `verified`
   (1 or 0, and -1 without one: another status, `qp_certificate=no`, a verdict
