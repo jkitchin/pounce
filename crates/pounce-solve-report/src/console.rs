@@ -73,7 +73,8 @@ pub fn collect_stats(
     // `x_l_map` / `x_u_map` hold positions in `x_var` that carry a finite
     // lower / upper bound. A fixed var under `make_parameter` is absent from
     // both (it was dropped from `x_var`); under `relax_bounds` it lands in
-    // both — matching Ipopt's banner in either mode.
+    // both; under `make_constraint` it stays in `x_var` with neither, so it
+    // counts as free — matching Ipopt's banner in each mode (gh#1326).
     let nv = cls.n_x_var() as usize;
     let mut has_l = vec![false; nv];
     let mut has_u = vec![false; nv];
@@ -94,7 +95,8 @@ pub fn collect_stats(
     }
 
     // --- Constraint counts / inequality bound buckets, straight from the
-    // classification (equality = `c_map`, inequality = `d_map`).
+    // classification (equality = `c_map` plus the `make_constraint` rows,
+    // inequality = `d_map`).
     let n_eq = cls.n_c;
     let n_ineq = cls.n_d;
     let nd = cls.n_d as usize;
@@ -166,6 +168,9 @@ pub fn collect_stats(
             }
         }
     }
+
+    // `make_constraint` rows `x_i - x̄_i = 0` add one equality entry each.
+    nnz_jac_eq += cls.x_fixed_rows.len() as i32;
 
     // --- Hessian nnz over the reduced problem: drop any entry touching a
     // fixed-variable row or column. If the TNLP supplies no Hessian
@@ -1137,5 +1142,27 @@ mod inequality_tally_tests {
         assert_eq!(s.var_lower_only, 1);
         assert_eq!(s.var_free, 1);
         assert_eq!(s.nnz_jac_eq, 3, "all columns retained under relax_bounds");
+    }
+
+    #[test]
+    fn make_constraint_banner_counts_the_fixed_variable_as_free_and_its_row() {
+        // gh#1326, against Ipopt 3.14.20's banner: under make_constraint the
+        // fixed var stays, with no bounds (it counts as free), and one
+        // equality row pins it, adding one Jacobian entry.
+        let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(OneFixedVar));
+        let s = collect_stats(
+            &tnlp,
+            -BOUND_INF,
+            BOUND_INF,
+            FixedVarTreatment::MakeConstraint,
+        )
+        .expect("collect_stats succeeds");
+
+        assert_eq!(s.n, 3, "make_constraint keeps the fixed variable");
+        assert_eq!(s.var_both, 0, "the fixed var has no bounds");
+        assert_eq!(s.var_lower_only, 1);
+        assert_eq!(s.var_free, 2, "var 2 and the fixed var are free");
+        assert_eq!(s.n_eq, 2, "the user's equality row and the fixing row");
+        assert_eq!(s.nnz_jac_eq, 4, "all three columns plus the fixing row's 1");
     }
 }

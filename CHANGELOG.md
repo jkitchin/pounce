@@ -310,6 +310,24 @@ changes.
     23 s.
 
 ### Fixed
+- **`fixed_variable_treatment=make_constraint` is implemented (gh#1326).**
+  It was accepted and silently ran as `make_parameter`. It now does what Ipopt
+  3.14 does: each fixed variable stays in the problem without bounds, starts
+  at the user's starting value, and is pinned by an equality row `x_i − x̄_i = 0`
+  appended after the user's equality rows. `g` and `λ` report the user's rows
+  only, and the fixed variable's `z_L`/`z_U` come from its row (the same values
+  `make_parameter` reports). Checked against Ipopt 3.14.20 on two models, one
+  per multiplier side: the solution, multipliers, banner counts, iteration-0
+  infeasibility and iteration counts all match (18 against `make_parameter`'s
+  17, and 19 against 20). The appended rows are also handled by user row
+  scaling, the KKT block labels and custom-solver metadata, the debugger's row
+  names (`fix(<variable>)`), and the active-set SQP arm. Two latent defects
+  would have broken it: the SQP warm start sized its multiplier vector by the
+  user's row count and indexed past it, and the working-set row map refused a
+  c block with rows of its own, so `IpoptGetWorkingSet` returned FALSE.
+  Parametric sensitivity refuses the treatment with a clear error for now;
+  supporting it, and `presolve_linear_eq_reduction` (which removes fixed
+  variables before the adapter sees them), are the follow-up.
 - **`sqp_globalization` and `sqp_l1_penalty` help text described a fixed
   l1 penalty.** Under `sqp_globalization=l1-elastic` the penalty is
   adaptive: it starts at `sqp_l1_penalty`, rises each iteration to

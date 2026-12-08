@@ -406,6 +406,15 @@ pub trait IpoptNlp: Nlp {
         Some(full_idx)
     }
 
+    /// The `fixed_variable_treatment=make_constraint` rows (gh#1326): for
+    /// each, `(c-block row, algorithm column, user column)` of the fixed
+    /// variable it pins with `x - x̄ = 0`. These c-block rows have no user
+    /// row ([`Self::full_g_to_c_block`] never returns them). Empty by
+    /// default and under every other treatment.
+    fn make_constraint_rows(&self) -> Vec<(usize, usize, usize)> {
+        Vec::new()
+    }
+
     /// Map a 0-based **full-g** index (user-TNLP space, length
     /// `n_full_g()`) to a 0-based position in the c-block (algorithm-side
     /// equality multiplier vector `y_c`, length `m_eq()`). Returns

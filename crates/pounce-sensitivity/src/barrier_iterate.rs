@@ -199,6 +199,16 @@ impl BarrierIterate for PdSensBacksolver {
     fn model_maps(&self) -> Result<ModelMaps, String> {
         let (_, _, nlp) = self.activity_handles();
         let nl = nlp.borrow();
+        // gh#1326: `make_constraint` pins each fixed variable with an
+        // equality row that has no user row, which `ModelMaps::check`
+        // rejects as an unnamed engine row. Supporting it is a follow-up;
+        // until then refuse it in words a caller can act on.
+        if !nl.make_constraint_rows().is_empty() {
+            return Err("parametric sensitivity does not support \
+                        fixed_variable_treatment=make_constraint yet (gh#1326); \
+                        use make_parameter (the default) or relax_bounds"
+                .into());
+        }
         let n_x = self.block_dims()[0];
         let n_full_g = nl.n_full_g();
         let block = |p: Option<Index>| p.map(|p| p as usize);
