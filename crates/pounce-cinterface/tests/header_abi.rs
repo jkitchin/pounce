@@ -296,6 +296,11 @@ fn header_qp_codes_match_the_implementation() {
             "POUNCE_QP_CERT_DUAL_INFEASIBLE",
             POUNCE_QP_CERT_DUAL_INFEASIBLE,
         ),
+        ("POUNCE_QP_CERT_SOURCE_SOLVE", POUNCE_QP_CERT_SOURCE_SOLVE),
+        (
+            "POUNCE_QP_CERT_SOURCE_UNREDUCED_RESOLVE",
+            POUNCE_QP_CERT_SOURCE_UNREDUCED_RESOLVE,
+        ),
     ]
     .into_iter()
     .map(|(k, v)| (k, i64::from(v)))

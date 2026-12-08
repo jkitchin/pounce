@@ -622,6 +622,8 @@ fn attach_engine_reports(
                 pd.set_item("implied_free_cols", st.implied_free_cols)?;
                 pd.set_item("tightened_bounds", st.tightened_bounds)?;
                 pd.set_item("relaxed_bounds", st.relaxed_bounds)?;
+                pd.set_item("folded_cols", st.folded_cols)?;
+                pd.set_item("folded_rows", st.folded_rows)?;
                 pd.set_item("rounds", st.rounds)?;
                 pd.set_item("exit", st.exit.to_string())?;
             }

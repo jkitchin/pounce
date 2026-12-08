@@ -43,6 +43,37 @@ changes.
   both engines, one model per cone kind, both infeasibility certificates and an
   indefinite `P`; the C ABI check covers the two result structs and the
   constants. An MOI optimizer on top of it is a later change.
+- **Convex presolve folds symmetric LPs (gh#1246, finding 3).** Columns that
+  every row treats alike, with the same cost and box, are interchangeable,
+  and so are rows that see such columns alike. Presolve now finds these
+  classes by colour refinement, solves one LP over the classes, and lifts the
+  answer back exactly: each column takes its class's value, and each row and
+  bound multiplier its class's divided by the class size. Coefficients are
+  compared bit for bit, never within a tolerance. The lift is linear, so an
+  infeasibility certificate lifts the same way.
+  - **On OSA-60**, after the other reductions, columns go 57,591 → 13,740 and
+    rows 10,209 → 2,416. The whole CLI solve goes from 8.0 s to 4.1 s at the
+    same optimum, in 46 iterations where it took 36. The `presolve` crate
+    reaches 15,000 columns on the same model.
+  - **On the large Mittelmann LPs.** On `dlr1`, folding removes 7.6 M
+    columns and 89 k rows, leaving 786 k columns and 797 k rows; presolve
+    takes 96 s. On `thk_63` it removes 1.25 M columns and 1.49 M rows, and
+    presolve goes from 69 s to 88 s. Refinement is incremental: each node's
+    hash is updated by difference when a neighbour changes class, so a round
+    costs what moved in it. The partition is checked exactly once it
+    settles; a hash collision refuses the fold, never corrupts it.
+  - **Scope.** LPs only: with a quadratic term the folded objective is not
+    the original's. Interior-point route only (not under
+    `bound_relax_factor` or the active-set engine): the lifted point is a
+    class average, not a vertex. It runs once, last, and only when it would
+    remove at least 5% of the columns and rows. Refinement stops as soon as
+    it shows it cannot.
+  - **Fixture sweep:** empty on both legs. Only `lp_tuff` has a class to
+    fold (2 columns), below the 5% threshold. The fold is pinned by
+    `crates/pounce-convex/tests/issue1246_lp_folding.rs` instead, one fixture
+    per branch.
+  - Recorded as `folded_cols` and `folded_rows`, and in the CLI's presolve
+    line.
 - **Pounce.jl: NLPModels.jl front end.** With NLPModels and SolverCore
   loaded, `Pounce.pounce(nlp)` solves any `AbstractNLPModel` and returns a
   `SolverCore.GenericExecutionStats`; `Pounce.PounceSolver`, `solve!` and
@@ -260,6 +291,80 @@ changes.
     23 s.
 
 ### Fixed
+- **C API: the `PounceQp*` handle reports the checked infeasibility
+  certificate (gh#1318).** `PounceQpGetCertificate` reported only the
+  engine's raw ray, and on two-variable LPs three of four engine settings
+  returned one that is not a certificate: the HSDE Farkas ray missed
+  stationarity by 0.17% (independent of `tol`), the active-set Farkas ray had
+  no bound multipliers and its recession ray left the feasible set, and
+  presolve's verdict came with a zero ray. `PounceQpSolve` now builds the
+  certificate Python's `QpResult.certificate` and the CLI's
+  `solution.certificate` report (gh#1181): the verdict's ray, lifted through
+  presolve, checked against the caller's problem with the bound multipliers
+  re-derived from `y` and `z`, replaced by an unreduced interior-point
+  re-solve's when it does not check and presolve or the active-set engine
+  produced it, and, without cones, polished as the CLI polishes it. `PounceQpCertificate` gains `verified`, `source`,
+  `contradicted_by`, `value`, `margin` and the check's residuals (appended:
+  a caller passing the earlier `struct_size` still gets the fields up to
+  `kappa`, the first time an extensible struct has grown); the new
+  `PounceQpGetCertificateRay` returns the certificate's unit ray; the solve
+  report carries `solution.certificate`; and `PounceQpSetStrOption` takes
+  `qp_certificate` (`yes` | `check` | `no`). `PounceQpGetSolution`, `kind` and
+  `scale` are unchanged and still match Python bit for bit.
+- **Convex presolve uses less memory and no longer copies the problem on a
+  rewriting layer (gh#1246).** 0.20.0 stopped each layer from keeping a copy
+  of the problem, but each round still built several short-lived copies of
+  the rows. A layer that rewrites rows (aggregation, implied-free
+  substitution) also still kept a full copy of the matrices.
+  - **What changed.** Rows are grouped in one flat buffer, not one list per
+    row. Duplicate-row detection no longer copies every row. Scratch arrays
+    are freed before the reduced problem is built, and the fixpoint no longer
+    clones its input before the first round. A rewriting layer now keeps
+    only the rows it changed, as a patch over the shared matrices, not a new
+    copy of them.
+  - **What a layer keeps.** The records each layer keeps until postsolve are
+    smaller: a tightened bound takes 16 bytes instead of 40, and the record
+    of a changed value 12 instead of 24.
+  - **Measured, synthetic.** On synthetic LPs of 0.8 M to 4 M nonzeros
+    (`cargo run --release -p pounce-convex --example presolve_memory`), peak
+    presolve memory goes from 9.9-12.1x to 6.1-8.4x the input's size.
+  - **Measured, Mittelmann.** On `dlr1` presolve used to stop at its memory
+    budget after 4 layers (6.4 GB peak). Each rewriting layer had copied
+    about 590 MB. It now runs to the 32-layer cap at 5.8 GB and removes
+    0.35 M more rows (1.24 M left, now 0.89 M), but presolve takes 88 s
+    where it took 15 s. On `thk_63` and `thk_48` it stopped at the budget
+    after 6 layers. It now reaches a genuine fixpoint in 8 and 12 layers, at
+    8.7 GB and 12.0 GB. `dlr2` and `Dual2_5000` were not measured: they do
+    not fit in the 15 GB the measurement had.
+  - **One behaviour change.** A model that hit presolve's memory budget
+    ("stopped at its memory budget" in the log) can now get further before
+    it does, as on the models above.
+  - **Unchanged otherwise.** These memory changes alone, below the memory
+    budget, hand the solver a bit-identical reduced problem to 0.20.0's, and
+    the fixture sweep diffs empty on both legs. LP folding, listed under
+    Added, then changes the reduced problem of any model it folds.
+- **Postsolve no longer clamps the solver's own columns into their box
+  (gh#1246, finding 5).** Postsolve clamped every column into its original
+  box, including the ones the solver returned. An interior-point answer sits
+  within round-off of its active bounds, sometimes a few ulps outside. Moving
+  such a column back onto its bound changes every row it appears in. On
+  `proteindesign122trx11p8`, 52 363 columns were at most 5.2e-15 below their
+  lower bound. Clamping them took the row residual from 1.1e-11 to 2.1e-7
+  through 254 dense rows. The CLI's post-presolve KKT check then failed, and
+  the model was solved again without presolve. That is why it took twice as
+  long with presolve on. Only the columns postsolve computes itself are now
+  clamped. The solver's are reported as the solver returned them, and the
+  postsolved point passes the check (primal 1.1e-11, dual 1.9e-9).
+  A consequence: when presolve dropped a bound side as implied by the rows,
+  the solver never saw that bound, and the postsolved point can now sit
+  about 1e-9 outside it, as an unreduced solve's can (measured on 300 random
+  LPs with a dropped side: up to 2.1e-9 outside, against 1.1e-9 for the
+  unreduced solve and exactly 0 before this change). Clamping those columns
+  would bring back the row residuals above.
+  In the fixture sweep, `lp_etamacro` goes from 61 to 30 iterations on both
+  legs: its KKT check failed by 7.3e-8 and it was solved again, and now it
+  is not. `issue745_netlib_problem` reports its point 1.6e-17 outside one
+  bound instead of on it, and its objective at 0 moves by 1.6e-9.
 - **Presolve no longer overwrites supplied bound multipliers with its
   tightened-bound hints.** With `presolve_warm_z_bounds=yes` (the default),
   a warm start through presolve replaced every supplied zero bound multiplier

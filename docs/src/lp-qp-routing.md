@@ -644,10 +644,11 @@ variable, or `d` per variable — in minimize form, so a maximize model's
 [`benchmarks/lp_infeas/check_certificates.py`](https://github.com/jkitchin/pounce/tree/main/benchmarks/lp_infeas/check_certificates.py)
 re-checks every report against its `.nl` with no pounce code.
 
-Not covered yet: the conic QCQP arm of the CLI (`cvx-qcqp`) — its
-multipliers are on second-order blocks of a reformulation, not on your
-quadratic rows — and the C API's `PounceQpGetCertificate`, which still
-reports only the scale and `τ`/`κ`. The NLP arm has no certificate to give:
+The C API's matrix-form handle reports the same checked certificate
+(`PounceQpGetCertificate`, `PounceQpGetCertificateRay`, and the report's
+`solution.certificate`; gh#1318). Not covered yet: the conic QCQP arm of the
+CLI (`cvx-qcqp`) — its multipliers are on second-order blocks of a
+reformulation, not on your quadratic rows. The NLP arm has no certificate to give:
 "locally infeasible" is a stationary point of the constraint violation.
 
 #### Degenerate LP duals are not unique
