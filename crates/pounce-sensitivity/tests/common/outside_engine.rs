@@ -1572,6 +1572,7 @@ impl BarrierIterate for OutsideEngine {
             var_x_to_full_x,
             full_g_to_c,
             full_g_to_d: self.full_g_to_d.clone(),
+            pinned: vec![],
         })
     }
 

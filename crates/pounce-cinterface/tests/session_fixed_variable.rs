@@ -23,8 +23,9 @@
 //! free (its optimum `x_f = 1` does not depend on `p`), which is what makes
 //! every case below comparable to one closed form.
 //!
-//! `make_constraint` is not a case of its own: it is accepted but runs as
-//! `make_parameter` (`IpoptApplication::adapter_options`).
+//! `make_constraint` (gh#1326) keeps the fixed column as a variable pinned
+//! by an appended equality row the session has no user name for; its step
+//! is checked below like the other two.
 
 // Test code: a panicking unwrap/expect is the test failing, as intended.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -285,6 +286,20 @@ fn step_reads_exactly_zero_for_a_fixed_variable_kept_by_relax_bounds() {
         let dx = step(l, true, Some("relax_bounds"));
         assert_eq!(dx[l.f], 0.0, "the fixed slot under relax_bounds: {dx:?}");
         assert_step(l, dx, "relax_bounds");
+    }
+}
+
+/// `make_constraint` (gh#1326) keeps the fixed column, unbounded, and pins it
+/// with an equality row appended after the user's pin row. The session must
+/// accept that row (it has no user row, and the model maps used to refuse
+/// it as unnamed), leave the user's pin at its own c-block position, and
+/// read 0 for the fixed slot.
+#[test]
+fn step_with_a_fixed_variable_pinned_by_make_constraint() {
+    for l in &LAYOUTS {
+        let dx = step(l, true, Some("make_constraint"));
+        assert_eq!(dx[l.f], 0.0, "the fixed slot under make_constraint: {dx:?}");
+        assert_step(l, dx, "make_constraint");
     }
 }
 

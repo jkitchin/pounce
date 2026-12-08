@@ -325,9 +325,13 @@ changes.
   would have broken it: the SQP warm start sized its multiplier vector by the
   user's row count and indexed past it, and the working-set row map refused a
   c block with rows of its own, so `IpoptGetWorkingSet` returned FALSE.
-  Parametric sensitivity refuses the treatment with a clear error for now;
-  supporting it, and `presolve_linear_eq_reduction` (which removes fixed
-  variables before the adapter sees them), are the follow-up.
+  Parametric sensitivity supports it: the model maps name each appended row
+  by the variable it pins (they rejected it as an unnamed engine row), the
+  step reads 0 for the pinned variable as for any fixed one, and the activity
+  report and the reduced re-measure read it `FIXED` rather than `UNBOUNDED`.
+  `presolve_linear_eq_reduction` no longer folds box-fixed variables into
+  constants under the treatment, which handed the adapter a problem without
+  them and silently undid it.
 - **`sqp_globalization` and `sqp_l1_penalty` help text described a fixed
   l1 penalty.** Under `sqp_globalization=l1-elastic` the penalty is
   adaptive: it starts at `sqp_l1_penalty`, rises each iteration to

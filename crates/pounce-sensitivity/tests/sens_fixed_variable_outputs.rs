@@ -21,7 +21,11 @@
 //!   model's order diverge and the outputs must be scattered back;
 //! - `relax_bounds` keeps the column, so nothing is shifted, but its step
 //!   slot is the linear solve's near-zero value (measured `-1.11e-10` on
-//!   the C test's model) and must be zeroed from the bounds.
+//!   the C test's model) and must be zeroed from the bounds;
+//! - `make_constraint` (gh#1326) keeps the column too, unbounded, pinned by
+//!   an equality row appended after the user's pin row: the model maps must
+//!   accept that row, the user's pin must keep its own c-block position, and
+//!   the activity report must read the column `FIXED`, not `UNBOUNDED`.
 //!
 //! The `user-scaling` cases put a non-unit factor on every column, so
 //! `x`'s unscaling has to use the factors in the same (model) order as
@@ -40,6 +44,7 @@ use pounce_nlp::tnlp::{
     BoundsInfo, IndexStyle, IpoptCq, IpoptData, NlpInfo, ScalingRequest, Solution, SparsityRequest,
     StartingPoint, TNLP,
 };
+use pounce_sensitivity::activity::{FIXED, UNBOUNDED};
 use pounce_sensitivity::{SensSolve, Solver};
 
 const P: Number = 0.5;
@@ -281,4 +286,66 @@ fn session_step_is_in_model_order_with_a_removed_fixed_variable() {
 #[test]
 fn session_step_reads_exactly_zero_for_a_fixed_variable_kept_by_relax_bounds() {
     check_session("relax_bounds", false);
+}
+
+/// gh#1326: the pinned column, in both outputs, unscaled and scaled.
+#[test]
+fn sens_solve_and_session_with_a_fixed_variable_pinned_by_make_constraint() {
+    check_sens_solve("make_constraint", false);
+    check_sens_solve("make_constraint", true);
+    check_session("make_constraint", false);
+    check_session("make_constraint", true);
+}
+
+/// gh#1326: a pinned column is an engine variable with no bounds, which
+/// the classifier would call `UNBOUNDED`; the model fixed it, so the report
+/// and the reduced re-measure read `FIXED`, as for a removed column. The
+/// free column `x_a` stays `UNBOUNDED` (it has no bounds) — the control
+/// that the override is per pinned column, not blanket.
+#[test]
+fn activity_reads_fixed_for_a_column_pinned_by_make_constraint() {
+    for treatment in ["make_constraint", "make_parameter"] {
+        for l in LAYOUTS {
+            let what = format!("{treatment} {l:?}");
+            // The classifier reads unrelaxed slacks.
+            let mut a = app(treatment, false);
+            a.options_mut()
+                .set_numeric_value("bound_relax_factor", 0.0, true, false)
+                .unwrap();
+            let mut s = Solver::new(a, tnlp(l, false));
+            assert_converged(s.solve(), &what);
+            let report = s.classify_activity().unwrap();
+            assert_eq!(
+                report.var_status[l.f], FIXED,
+                "{what}: {:?}",
+                report.var_status
+            );
+            assert_eq!(
+                report.var_status[l.a], UNBOUNDED,
+                "{what}: {:?}",
+                report.var_status
+            );
+            let reduced = s.reduced_activity(&[l.f, l.a]).unwrap();
+            assert_eq!(reduced.status, vec![FIXED, UNBOUNDED], "{what}");
+        }
+    }
+}
+
+/// gh#1326: the bounded step builds a Schur complement over bound pins on
+/// top of the factor, which now carries the `make_constraint` row. Nothing
+/// in this model crosses a bound, so it must reproduce the plain step; the
+/// pinned column (unbounded in the engine, held by its row) reads ~0.
+#[test]
+fn the_bounded_step_carries_a_make_constraint_row() {
+    for l in LAYOUTS {
+        let what = format!("make_constraint {l:?}");
+        let mut s = Solver::new(app("make_constraint", false), tnlp(l, false));
+        assert_converged(s.solve(), &what);
+        let (dx, released, _) = s.parametric_step_bounded(&[0], &[DELTA], 10, None).unwrap();
+        assert!(released.is_empty(), "{what}: pins added {released:?}");
+        assert_eq!(dx.len(), 3, "{what}: dx = {dx:?}");
+        for (k, w) in want_dx(l).iter().enumerate() {
+            assert!((dx[k] - w).abs() < 1e-8, "{what}: dx = {dx:?}");
+        }
+    }
 }

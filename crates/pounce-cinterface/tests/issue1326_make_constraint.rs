@@ -24,14 +24,11 @@
 //! Branches: the interior-point arm in both multiplier signs, with and
 //! without user row scaling (whose factor vector must cover the extra row);
 //! the active-set SQP arm, its working-set getter and a warm start with
-//! multipliers (which indexed past its multiplier vector before this fix);
-//! and sensitivity, which refuses the treatment until its follow-up.
+//! multipliers (which indexed past its multiplier vector before this fix).
+//! Sensitivity under the treatment is in `session_fixed_variable.rs`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use pounce_cinterface::solver::{
-    IpoptCreateSolver, IpoptFreeSolver, IpoptSolverParametricStep, IpoptSolverSolve,
-};
 use pounce_cinterface::*;
 use std::ffi::{CString, c_void};
 
@@ -438,39 +435,5 @@ fn active_set_sqp_working_set_and_warm_start() {
     assert!(
         warm_iters <= 1,
         "a warm start at the solution took {warm_iters} iterations"
-    );
-}
-
-/// Sensitivity refuses the treatment, in words, until its follow-up.
-#[test]
-fn sensitivity_refuses_make_constraint() {
-    let m = Model { s: 1.0 };
-    let mut prob = problem(&[("fixed_variable_treatment", "make_constraint")]);
-    let solver = unsafe { IpoptCreateSolver(&mut prob) };
-    assert!(!solver.is_null());
-    let mut x = [0.0, 0.0, 2.0];
-    let n = std::ptr::null_mut();
-    let status = unsafe {
-        IpoptSolverSolve(
-            solver,
-            x.as_mut_ptr(),
-            n,
-            n,
-            n,
-            n,
-            n,
-            &m as *const Model as *mut c_void,
-        )
-    };
-    assert_eq!(status, 0);
-    let mut dx = [f64::NAN; 3];
-    let (pins, deltas) = ([0 as Index], [1e-2]);
-    let ok = unsafe {
-        IpoptSolverParametricStep(solver, 1, pins.as_ptr(), deltas.as_ptr(), dx.as_mut_ptr())
-    };
-    unsafe { IpoptFreeSolver(solver) };
-    assert_ne!(
-        ok, TRUE,
-        "a parametric step was reported under make_constraint: {dx:?}"
     );
 }
