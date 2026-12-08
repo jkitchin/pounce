@@ -183,7 +183,9 @@ POUNCE extensions:
   (a `POUNCE_QP_STATUS_*`, or a negative `POUNCE_ERR_*` before any
   engine runs); getters `PounceQpGetSolution`, `PounceQpGetResiduals`
   (`#[repr(C)]`, extensible `PounceQpResiduals`), `PounceQpGetCertificate`
-  (`PounceQpCertificate`, likewise); and `PounceQpWriteSolveReport`. It runs
+  (`PounceQpCertificate`, likewise; the checked certificate of gh#1318
+  beside the raw ray) and `PounceQpGetCertificateRay` (that certificate's
+  unit ray); and `PounceQpWriteSolveReport`. It runs
   `pounce_convex::pipeline`, the code Python's `solve_qp` / `solve_socp`
   run, and matches Python's results bit for bit on Linux x86_64
   (`tests/qp_python_parity.rs`). Standard form `min ½xᵀPx + cᵀx`,
