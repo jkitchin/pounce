@@ -289,6 +289,12 @@ changes.
     23 s.
 
 ### Fixed
+- **`sqp_globalization` and `sqp_l1_penalty` help text described a fixed
+  l1 penalty.** Under `sqp_globalization=l1-elastic` the penalty is
+  adaptive: it starts at `sqp_l1_penalty`, rises each iteration to
+  `‖λ_qp‖∞ + sqp_l1_penalty_safety` when that is larger, is capped at
+  `sqp_l1_penalty_max`, and never decreases. The help text now says so.
+  Documentation only; solver behaviour is unchanged.
 - **The convex engines report an exact infeasibility ray (gh#1318).** Two of
   gh#1318's three bad rays came from the engines, not the C handle, and were
   repaired only where a checked certificate was built (Python's
