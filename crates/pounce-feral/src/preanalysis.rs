@@ -114,9 +114,13 @@ impl Drop for FactorDeadline {
 
 /// Make FERAL factorizations on this thread stop once `deadline` has passed,
 /// until the returned guard is dropped: the symbolic analysis at its next safe
-/// point (a `feral::Interrupt`, gh#1265), and with the pre-analysis on, the
-/// numeric factor before it starts. A factorization already in its numeric
-/// phase runs to completion. A deadline passes this way, not as an argument, because the factor
+/// point (a `feral::Interrupt`, gh#1265), and the numeric factor before it
+/// starts, on a new pattern or a cached one (gh#1325). A factorization
+/// already in its numeric phase runs to completion: FERAL's numeric phase
+/// does not poll the interrupt.
+///
+/// Installed by the convex drivers' outermost deadline scope and, from
+/// `max_wall_time`, by the NLP application's `optimize_tnlp` (gh#1325). A deadline passes this way, not as an argument, because the factor
 /// is reached through `SparseSymLinearSolverInterface::factor`, whose
 /// signature every backend shares.
 ///

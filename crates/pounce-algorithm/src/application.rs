@@ -2374,6 +2374,21 @@ impl IpoptApplication {
         // on every exit already; this is the belt to that, for a solve on an
         // application a caught panic left behind.
         self.retry_keeps_declared_box.set(false);
+        // gh#1325: FERAL stops a factorization's symbolic analysis, and
+        // refuses to start a new one, once `max_wall_time` has run out. Only
+        // the convex arm installed that deadline before, so on the NLP path a
+        // factorization started however late in the budget. Measured from the
+        // run clock, like every other deadline of the run (gh#1176); a held
+        // clock is a re-solve inside a run whose scope is already in force,
+        // and scopes nest by tightening only. Wall time only: FERAL's
+        // interrupt is an `Instant`, and `max_cpu_time` keeps its
+        // between-factorization checks.
+        let _factor_deadline = pounce_feral::factor_deadline(
+            self.run_time_left()
+                .0
+                .and_then(|left| std::time::Duration::try_from_secs_f64(left.max(0.0)).ok())
+                .and_then(|left| std::time::Instant::now().checked_add(left)),
+        );
         let status = self.optimize_tnlp_dispatch(tnlp, derivative_test_tnlp);
         // gh#1249: a solve that failed after FERAL refused a factorization
         // over `POUNCE_FERAL_MAX_FACTOR_BYTES` failed for that reason, whatever

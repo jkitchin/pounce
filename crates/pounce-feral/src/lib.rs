@@ -1646,13 +1646,28 @@ impl FeralSolverInterface {
         }
         // gh#1265: the wall-clock deadline in force stops FERAL's symbolic
         // analysis at its next safe point. A deadline is absolute, so it is
-        // installed afresh on every call; a cached analysis (same pattern) is
-        // reused without consulting it, and the numeric phase never does.
+        // installed afresh on every call. FERAL reuses a cached analysis
+        // (same pattern) without consulting it, and its numeric phase never
+        // polls it (feral 0.25), so the check below is what stops a cached
+        // pattern's numeric factor from starting past the deadline (gh#1325).
         let interrupt = preanalysis::current_factor_deadline().map(feral::Interrupt::at);
         // gh#1249: FERAL's prediction for a new pattern, logged before the
         // numeric factor (off unless `report_symbolic` is set).
         if let Some(status) = self.run_preanalysis(interrupt.as_ref()) {
             return status;
+        }
+        // gh#1325: once the deadline has passed, no new factorization
+        // starts. Nothing the caller would wait for comes out of it, and on
+        // a cached pattern nothing else would stop it. The status is the one
+        // an interrupted analysis gives; the caller's own deadline check
+        // turns it into a time-limit exit.
+        if preanalysis::factor_deadline_passed() {
+            tracing::info!(
+                target: "pounce::linsol",
+                dim = self.dim,
+                "FERAL factorization not started: the wall-clock deadline passed"
+            );
+            return ESymSolverStatus::FatalError;
         }
         self.solver.set_interrupt(interrupt);
         let matrix = self.matrix.as_ref().expect("refresh_matrix stored one");

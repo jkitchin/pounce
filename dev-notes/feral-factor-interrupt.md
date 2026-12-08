@@ -136,3 +136,35 @@ With that in place a `max_wall_time=5` solve returns in ~5 s plus one
 supernode's worth of slack even when a single factorization would otherwise
 run for 44 s, and the proactive guard added for #254 becomes a cheap
 early-out on top of a hard mid-factorization bound.
+
+## Status (gh#1325)
+
+feral 0.25 added `Solver::set_interrupt` / `feral::Interrupt::at`, which
+stops the **symbolic** analysis at its next safe point (gh#1265). Its numeric
+driver still never polls the interrupt. That is the remaining feral-side
+change. Until it ships, the first factorization of a solve whose budget is
+shorter than that factorization runs to completion.
+
+The pounce side is done:
+
+- `IpoptApplication::optimize_tnlp` installs `pounce_feral::factor_deadline`
+  from what `max_wall_time` leaves of the run (`run_time_left`, gh#1176).
+  Before this only the convex drivers installed it, so on the NLP path even
+  the symbolic phase was not interruptible. Wall time only: the interrupt is
+  an `Instant`, and `max_cpu_time` keeps its between-factorization checks.
+- `FeralSolverInterface::factor` refuses to start a factorization once that
+  deadline has passed, on a new pattern or a cached one, and returns
+  `FatalError`. FERAL reuses a cached analysis without consulting the
+  interrupt, so this check is the only thing that stops it. The caller's
+  post-KKT `deadline_status()` check turns the failure into
+  `Maximum_WallTime_Exceeded`, as it already did for the between-operation
+  abort.
+- With a deadline armed that does not pass, nothing changes:
+  `crates/pounce-feral/tests/issue1249_preanalysis.rs` and
+  `crates/pounce-cli/tests/issue1325_nlp_factor_deadline.rs` hold the factor,
+  the inertia and the solve to the bit.
+
+When feral's numeric phase polls the interrupt, the mapping is already in
+place: `FactorStatus::FatalError(FeralError::Interrupted { .. })` maps to
+`ESymSolverStatus::FatalError` in `pounce-feral`, and the same deadline check
+ends the solve.
