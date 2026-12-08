@@ -199,10 +199,11 @@ static int infeasible(void)
         return fail(qp, "infeasible LP not reported PRIMAL_INFEASIBLE");
     cert.struct_size = sizeof cert;
     if (!PounceQpGetCertificate(qp, &cert)) return fail(qp, "no certificate");
-    printf("LP:   primal infeasible, Farkas ray scale %.3g\n", cert.scale);
-    if (cert.kind != POUNCE_QP_CERT_PRIMAL_INFEASIBLE
-        || !(cert.scale > 0.0 && isfinite(cert.scale)))
-        return fail(qp, "no primal-infeasibility certificate");
+    printf("LP:   primal infeasible, Farkas value %.3g, verified %d\n",
+           cert.value, (int)cert.verified);
+    if (cert.kind != POUNCE_QP_CERT_PRIMAL_INFEASIBLE || cert.verified != 1
+        || !(cert.value < 0.0))
+        return fail(qp, "no verified primal-infeasibility certificate");
     PounceFreeQp(qp);
     return 0;
 }

@@ -258,6 +258,26 @@ changes.
     23 s.
 
 ### Fixed
+- **C API: the `PounceQp*` handle reports the checked infeasibility
+  certificate (gh#1318).** `PounceQpGetCertificate` reported only the
+  engine's raw ray, and on two-variable LPs three of four engine settings
+  returned one that is not a certificate: the HSDE Farkas ray missed
+  stationarity by 0.17% (independent of `tol`), the active-set Farkas ray had
+  no bound multipliers and its recession ray left the feasible set, and
+  presolve's verdict came with a zero ray. `PounceQpSolve` now builds the
+  certificate Python's `QpResult.certificate` and the CLI's
+  `solution.certificate` report (gh#1181): the verdict's ray, lifted through
+  presolve, checked against the caller's problem with the bound multipliers
+  re-derived from `y` and `z`, replaced by an unreduced interior-point
+  re-solve's when it does not check and presolve or the active-set engine
+  produced it, and, without cones, polished as the CLI polishes it. `PounceQpCertificate` gains `verified`, `source`,
+  `contradicted_by`, `value`, `margin` and the check's residuals (appended:
+  a caller passing the earlier `struct_size` still gets the fields up to
+  `kappa`, the first time an extensible struct has grown); the new
+  `PounceQpGetCertificateRay` returns the certificate's unit ray; the solve
+  report carries `solution.certificate`; and `PounceQpSetStrOption` takes
+  `qp_certificate` (`yes` | `check` | `no`). `PounceQpGetSolution`, `kind` and
+  `scale` are unchanged and still match Python bit for bit.
 - **Convex presolve uses less memory and no longer copies the problem on a
   rewriting layer (gh#1246).** 0.20.0 stopped each layer from keeping a copy
   of the problem, but each round still built several short-lived copies of

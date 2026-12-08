@@ -144,7 +144,12 @@ pub(crate) fn ffi_guard<R>(fallback: R, body: impl FnOnce() -> R) -> R {
 /// Implementors must be `#[repr(C)]` with `struct_size: Index` as the first
 /// field, so it sits at offset 0 (asserted by
 /// `tests/c_examples_build_and_run.rs`).
-pub(crate) unsafe trait ExtensibleOut: Copy {}
+pub(crate) unsafe trait ExtensibleOut: Copy {
+    /// The size of the oldest layout still accepted: `size_of::<Self>()`
+    /// until a field is appended, then the size before the first appended
+    /// field, so a caller built against the older header keeps working.
+    const MIN_SIZE: usize = std::mem::size_of::<Self>();
+}
 
 /// This release's `sizeof(T)`, as the `struct_size` value a caller passes.
 pub(crate) const fn struct_size_of<T: ExtensibleOut>() -> Index {
@@ -154,46 +159,51 @@ pub(crate) const fn struct_size_of<T: ExtensibleOut>() -> Index {
 /// Write `value` into the caller's `out` under the `struct_size` contract.
 ///
 /// Returns `false`, writing nothing at all, when the caller's
-/// `struct_size` is smaller than this release's `size_of::<T>()` (a
-/// forgotten or garbage initializer: `0`, negative, or a size from a
-/// release that predates a field of `T` — there is none yet). Otherwise
-/// copies **exactly this release's bytes** of `value` after `struct_size`
-/// and returns `true`; `struct_size` itself is read, never written, and no
-/// byte past `size_of::<T>()` is touched, however large `struct_size` is
-/// (a caller built against a newer header keeps its newer fields as they
-/// were).
+/// `struct_size` is smaller than [`ExtensibleOut::MIN_SIZE`], the size of
+/// `T`'s first layout (a forgotten or garbage initializer: `0`, negative,
+/// or anything too small to hold that layout). Every size from there up is
+/// accepted: the call copies `min(struct_size, size_of::<T>())` bytes of
+/// `value` after `struct_size` and returns `true`. A caller built against an
+/// older header gets its own fields and nothing past them; a size that falls
+/// between two releases' layouts (34 for `PounceQpCertificate`, whose layouts
+/// are 32 and 104 bytes) is not refused, and gets the field it cuts through
+/// truncated; `struct_size` itself is read, never
+/// written, and no byte past `size_of::<T>()` is touched, however large
+/// `struct_size` is (a caller built against a newer header keeps its newer
+/// fields as they were).
 ///
 /// The copy is a bounded byte copy, not `*out = value`, on purpose: a
 /// whole-struct assignment is a contract about *this* release's size that
 /// would silently stay one when a field is appended. When appending a field
-/// to `T` in a later release, keep this function, and change the refusal
-/// below to the size of the oldest layout still accepted (the size *before*
-/// the first appended field), writing `min(struct_size, size_of::<T>())`
-/// bytes; never lower the floor to accept `struct_size` values a getter
-/// cannot tell from an uninitialized one.
+/// to `T`, set `T`'s [`ExtensibleOut::MIN_SIZE`] to the size *before* the
+/// first appended field (`PounceQpCertificate` was the first, gh#1318);
+/// never lower the floor to accept `struct_size` values a getter cannot tell
+/// from an uninitialized one.
 ///
 /// # Safety
 ///
 /// `out` must be non-NULL, aligned for `T`, readable for its first
 /// `size_of::<Index>()` bytes and, when the call is accepted, writable for
-/// `size_of::<T>()` bytes (the caller promised `struct_size` of them).
+/// `min(struct_size, size_of::<T>())` bytes (the caller promised
+/// `struct_size` of them).
 pub(crate) unsafe fn write_extensible<T: ExtensibleOut>(out: *mut T, value: &T) -> bool {
     const HEAD: usize = std::mem::size_of::<Index>();
     let size = std::mem::size_of::<T>();
     // SAFETY: `struct_size` is at offset 0 (the trait's contract) and the
     // caller guarantees the first `HEAD` bytes are readable.
     let claimed = unsafe { std::ptr::read(out.cast::<Index>()) };
-    if usize::try_from(claimed).map_or(true, |c| c < size) {
+    let Some(claimed) = usize::try_from(claimed).ok().filter(|&c| c >= T::MIN_SIZE) else {
         return false;
-    }
-    // SAFETY: `claimed >= size`, so the caller promised `size` writable
-    // bytes; `value` is a distinct Rust value, so the ranges cannot overlap.
-    // Only bytes `HEAD..size` are written: `struct_size` stays the caller's.
+    };
+    let len = claimed.min(size);
+    // SAFETY: the caller promised `claimed >= len` writable bytes; `value` is
+    // a distinct Rust value, so the ranges cannot overlap. Only bytes
+    // `HEAD..len` are written: `struct_size` stays the caller's.
     unsafe {
         std::ptr::copy_nonoverlapping(
             (value as *const T).cast::<u8>().add(HEAD),
             out.cast::<u8>().add(HEAD),
-            size - HEAD,
+            len - HEAD,
         );
     }
     true
