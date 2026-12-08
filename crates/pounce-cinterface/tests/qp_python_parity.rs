@@ -44,6 +44,15 @@
 //! certificate kinds and `certificate_scale` are compared. Every row asserts
 //! its status, so a model that drifts off its branch fails here.
 //!
+//! **Rays (gh#1318).** On an infeasible or unbounded verdict the handle
+//! returns the *verified* ray, at unit inf-norm, in place of the engine's raw
+//! one (Python keeps the raw one in `QpResult` and reports the verified one
+//! as `QpResult.certificate`). On those rows the ray's fields (`y`, `z`,
+//! `z_lb`, `z_ub` for a Farkas ray, `x` for a recession one) are held bitwise
+//! to [`certified`], the handle's documented rule applied to the direct
+//! solution, and, for `solve_qp` rows, to Python's `certificate`; every other
+//! field is held to Python's raw result and the direct solution as above.
+//!
 //! The PSD screen differs between the frontends (Python's numpy eigenvalue
 //! verdict, the handle's `certify_psd_lower_triangle`); every `P` here is far
 //! from the PSD border (eigenvalues 1, 2, 3 or −1), where both agree.
@@ -56,8 +65,8 @@ mod qp_c;
 use pounce_cinterface::*;
 use pounce_convex::pipeline::{EngineSwitches, demote_unverified_optimal, solve_presolved};
 use pounce_convex::{
-    ActiveSetOverrides, ConeSpec, HessianInertia, QpOptions, QpProblem, QpSolution, Triplet,
-    solve_qp_active_set_inertia, solve_qp_ipm, solve_socp_ipm,
+    ActiveSetOverrides, Certificate, ConeSpec, HessianInertia, QpOptions, QpProblem, QpSolution,
+    Triplet, solve_qp_active_set_inertia, solve_qp_ipm, solve_socp_ipm,
 };
 use pounce_feral::FeralSolverInterface;
 use pounce_linsol::SparseSymLinearSolverInterface;
@@ -390,8 +399,29 @@ fn run_row(name: &str) {
         qp_c::close(&format!("{name}: x"), &xs, x, 1e-4);
     }
 
+    // Which fields carry the ray, if any (gh#1318): those are the handle's
+    // verified ray, not the engine's.
+    let ray_fields: &[&str] = match code {
+        POUNCE_QP_STATUS_PRIMAL_INFEASIBLE => &["y", "z", "z_lb", "z_ub"],
+        POUNCE_QP_STATUS_DUAL_INFEASIBLE => &["x"],
+        _ => &[],
+    };
+    let is_ray = |what: &str| ray_fields.contains(&what);
+
     // 2. pounce_convex directly, on Python's QpProblem: bitwise everywhere.
-    let d = direct(entry, m, opts);
+    let raw = direct(entry, m, opts);
+    let row_cones = if entry == "socp" {
+        cones(m)
+    } else {
+        Vec::new()
+    };
+    let (d, kind) = certified(&python_problem(m), &row_cones, raw.clone());
+    if !ray_fields.is_empty() {
+        assert_ne!(
+            kind, POUNCE_QP_CERT_NONE,
+            "{name}: the row's ray must verify"
+        );
+    }
     assert_eq!(code, status_code_of(d.status), "{name}: direct status");
     assert_eq!(s.iters as usize, d.iters, "{name}: direct iterations");
     assert_eq!(s.obj.to_bits(), d.obj.to_bits(), "{name}: direct obj");
@@ -403,6 +433,19 @@ fn run_row(name: &str) {
         ("z_ub", &s.z_ub, &d.z_ub),
     ] {
         assert_eq!(bits(c), bits(r), "{name}: direct {what}");
+    }
+
+    // The fields the ray did not replace are the engine's, bitwise.
+    for (what, c, r) in [
+        ("x", &s.x, &raw.x),
+        ("y", &s.y, &raw.y),
+        ("z", &s.z, &raw.z),
+        ("z_lb", &s.z_lb, &raw.z_lb),
+        ("z_ub", &s.z_ub, &raw.z_ub),
+    ] {
+        if !is_ray(what) {
+            assert_eq!(bits(c), bits(r), "{name}: raw {what}");
+        }
     }
 
     // 1. Python.
@@ -438,6 +481,16 @@ fn run_row(name: &str) {
         s.obj,
         py["obj"]
     );
+    // Python's verified certificate, where `solve_qp` reports one: the same
+    // ray, by the same code, as the handle's.
+    let py_cert = &py["certificate"];
+    if !ray_fields.is_empty() && !py_cert.is_null() {
+        assert_eq!(
+            py_cert["verified"],
+            Value::Bool(true),
+            "{name}: Python certificate"
+        );
+    }
     for (what, c) in [
         ("x", &s.x),
         ("y", &s.y),
@@ -445,12 +498,22 @@ fn run_row(name: &str) {
         ("z_lb", &s.z_lb),
         ("z_ub", &s.z_ub),
     ] {
-        assert_eq!(
-            bits(c),
-            bits(&reals(&py[what])),
-            "{name}: {what} {c:?} vs {}",
-            py[what]
-        );
+        if !is_ray(what) {
+            assert_eq!(
+                bits(c),
+                bits(&reals(&py[what])),
+                "{name}: {what} {c:?} vs {}",
+                py[what]
+            );
+        } else if !py_cert.is_null() {
+            let key = if what == "x" { "d" } else { what };
+            assert_eq!(
+                bits(c),
+                bits(&reals(&py_cert[key])),
+                "{name}: ray {what} {c:?} vs Python's certificate {}",
+                py_cert[key]
+            );
+        }
     }
     let pr = &py["residuals"];
     for (what, c) in [
@@ -475,17 +538,43 @@ fn run_row(name: &str) {
         opt_bits(&py["kappa"]),
         "{name}: kappa"
     );
-    assert_eq!(
-        cert.scale.to_bits(),
-        opt_bits(&py["certificate_scale"]),
-        "{name}: certificate_scale"
-    );
-    let kind = match code {
-        POUNCE_QP_STATUS_PRIMAL_INFEASIBLE => POUNCE_QP_CERT_PRIMAL_INFEASIBLE,
-        POUNCE_QP_STATUS_DUAL_INFEASIBLE => POUNCE_QP_CERT_DUAL_INFEASIBLE,
+    // The raw ray's scale is Python's; the handle reports the unit ray.
+    if ray_fields.is_empty() {
+        assert_eq!(
+            cert.scale.to_bits(),
+            opt_bits(&py["certificate_scale"]),
+            "{name}: certificate_scale"
+        );
+    } else {
+        assert_eq!(
+            cert.scale.to_bits(),
+            pounce_convex::certificate_scale(&d).unwrap().to_bits(),
+            "{name}: certificate_scale of the reported ray"
+        );
+    }
+    assert_eq!(cert.kind, kind, "{name}: certificate kind");
+}
+
+/// The handle's rule for the ray it reports (gh#1318, `certify` in
+/// `src/qp.rs`): the solution's own ray, checked against the problem as
+/// posed and, when it is a Farkas ray, polished; written in at unit norm
+/// when it verifies. No re-solve: none of these rows is presolved or on the
+/// active-set engine, where the handle would try one.
+fn certified(prob: &QpProblem, cones: &[ConeSpec], mut sol: QpSolution) -> (QpSolution, i32) {
+    let out = pounce_convex::certificate_or_resolve(prob, cones, &sol, None, || None);
+    let kind = match out.certificate {
+        Some(Certificate::PrimalInfeasible(f)) if f.verified => {
+            let f = pounce_convex::certificate::polish_farkas(prob, cones, f, backend);
+            (sol.y, sol.z, sol.z_lb, sol.z_ub) = (f.y, f.z, f.z_lb, f.z_ub);
+            POUNCE_QP_CERT_PRIMAL_INFEASIBLE
+        }
+        Some(Certificate::DualInfeasible(r)) if r.verified => {
+            sol.x = r.d;
+            POUNCE_QP_CERT_DUAL_INFEASIBLE
+        }
         _ => POUNCE_QP_CERT_NONE,
     };
-    assert_eq!(cert.kind, kind, "{name}: certificate kind");
+    (sol, kind)
 }
 
 fn status_code_of(s: pounce_convex::QpStatus) -> i32 {
