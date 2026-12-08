@@ -28,10 +28,9 @@ pub const DEFAULT_NLP_UPPER_BOUND_INF: Number = 1.0e19;
 
 /// How a fixed variable (`x_l == x_u`) is handled during classification.
 /// Mirrors upstream's `FixedVariableTreatmentEnum` (`IpTNLPAdapter.hpp`).
-/// Upstream `MAKE_PARAMETER_NODUAL` classifies as `MakeParameter` (the
-/// application suppresses the fixed variables' bound multipliers).
-/// Upstream `MAKE_CONSTRAINT` has no counterpart: the option value is
-/// refused before an adapter is built (gh#1326).
+/// `make_parameter_nodual` is `MakeParameter` here, as it is upstream; it
+/// differs only in not reporting the fixed variables' bound multipliers,
+/// which `IpoptApplication::reports_fixed_var_duals` handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixedVarTreatment {
     /// Default: drop the fixed variable from `x_var` and splice its value
@@ -41,6 +40,13 @@ pub enum FixedVarTreatment {
     /// value; `bound_relax_factor` then widens those tight bounds.
     /// Upstream `RELAX_BOUNDS` (`IpTNLPAdapter.cpp:494-500`).
     RelaxBounds,
+    /// Keep the fixed variable in `x_var` **without bounds**, and append one
+    /// equality row `x_i - x̄_i = 0` per fixed variable after the user's
+    /// equality rows (upstream `MAKE_CONSTRAINT`, gh#1326). Measured on Ipopt
+    /// 3.14.20: the variable keeps the user's starting value, `g` / `λ`
+    /// report only the user's rows, and the row's multiplier becomes the
+    /// variable's `z_L` or `z_U`.
+    MakeConstraint,
 }
 
 impl Default for FixedVarTreatment {
@@ -79,8 +85,23 @@ pub struct BoundClassification {
     pub x_l_map: Vec<Index>,
     /// Same for finite upper bounds.
     pub x_u_map: Vec<Index>,
-    /// Equality constraint count and indices into `[0, n_full_g)`.
+    /// Fixed variables kept in `x_var` under `make_constraint`, each pinned
+    /// by an appended equality row (gh#1326): their indices in
+    /// `[0, n_full_x)`, in row order. Row `c_map.len() + k` of the c block
+    /// is `x[x_fixed_rows[k]] - x_fixed_row_vals[k] = 0`. Empty under the
+    /// other treatments. Distinct from `x_fixed_map`, whose entries
+    /// `lift_x_to_full` overwrites with the fixed value: these variables are
+    /// evaluated at the iterate's own value, as upstream does.
+    pub x_fixed_rows: Vec<Index>,
+    /// The fixed value of each entry of `x_fixed_rows`.
+    pub x_fixed_row_vals: Vec<Number>,
+    /// Equality row count of the c block: the user's equality rows
+    /// (`c_map.len()`) followed by the `make_constraint` rows
+    /// (`x_fixed_rows.len()`).
     pub n_c: Index,
+    /// The user's equality rows, as indices into `[0, n_full_g)`. The
+    /// `make_constraint` rows come after these in the c block and have no
+    /// user row.
     pub c_map: Vec<Index>,
     /// Inequality constraint count and indices into `[0, n_full_g)`.
     pub n_d: Index,
@@ -105,6 +126,12 @@ pub struct BoundClassification {
 impl BoundClassification {
     pub fn n_x_var(&self) -> Index {
         self.x_not_fixed_map.len() as Index
+    }
+    /// The user's equality rows: the c block's first rows, with a user row
+    /// each in `c_map`. The rest (`n_c - n_c_user()`) are `make_constraint`
+    /// rows.
+    pub fn n_c_user(&self) -> Index {
+        self.c_map.len() as Index
     }
     pub fn n_x_l(&self) -> Index {
         self.x_l_map.len() as Index
@@ -569,6 +596,8 @@ fn classify_bounds(
     let mut x_l_map: Vec<Index> = Vec::new();
     let mut x_u_map: Vec<Index> = Vec::new();
     let mut n_x_fixed: Index = 0;
+    let mut x_fixed_rows: Vec<Index> = Vec::new();
+    let mut x_fixed_row_vals: Vec<Number> = Vec::new();
 
     for i in 0..nx {
         let lo = x_l[i];
@@ -612,6 +641,17 @@ fn classify_bounds(
                     full_to_var[i] = var_idx;
                     x_l_map.push(var_idx);
                     x_u_map.push(var_idx);
+                    continue;
+                }
+                FixedVarTreatment::MakeConstraint => {
+                    // Keep the var in the active set with no bounds at all
+                    // (Ipopt 3.14.20 counts it as free); an appended
+                    // equality row pins it instead.
+                    let var_idx = x_not_fixed_map.len() as Index;
+                    x_not_fixed_map.push(i as Index);
+                    full_to_var[i] = var_idx;
+                    x_fixed_rows.push(i as Index);
+                    x_fixed_row_vals.push(lo);
                     continue;
                 }
             }
@@ -673,7 +713,7 @@ fn classify_bounds(
         }
     }
 
-    let n_c = c_map.len() as Index;
+    let n_c = (c_map.len() + x_fixed_rows.len()) as Index;
     let n_d = d_map.len() as Index;
 
     Ok(BoundClassification {
@@ -686,6 +726,8 @@ fn classify_bounds(
         full_to_var,
         x_l_map,
         x_u_map,
+        x_fixed_rows,
+        x_fixed_row_vals,
         n_c,
         c_map,
         n_d,

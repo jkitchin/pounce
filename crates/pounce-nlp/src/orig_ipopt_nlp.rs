@@ -287,6 +287,10 @@ pub fn user_row_scale(
     out
 }
 
+/// `jac_c_entry_in_g` marker for a `make_constraint` row's entry (gh#1326):
+/// the constant 1 of `x_i - x̄_i`, which has no slot in the user's Jacobian.
+const JAC_C_CONSTANT_ONE: Index = -1;
+
 /// Concrete `IpoptNlp` over a `TNLPAdapter`. Mirrors upstream
 /// `Ipopt::OrigIpoptNLP`.
 pub struct OrigIpoptNlp {
@@ -645,10 +649,13 @@ impl OrigIpoptNlp {
         // line-search-hot `eval_c` subtracts a cached constant instead of
         // re-fetching every bound (and allocating four full-size scratch
         // vectors) per cache miss. (Code review 2026-06 item M17.) -----
+        // The `make_constraint` rows `x_i - x̄_i = 0` follow the user's
+        // equality rows, with `x̄_i` as their right-hand side (gh#1326).
         let c_rhs: Vec<Number> = classification
             .c_map
             .iter()
             .map(|&g_idx| full_g_l[g_idx as usize])
+            .chain(classification.x_fixed_row_vals.iter().copied())
             .collect();
 
         // ---- Jacobian sparsity. Ask the TNLP for the full jacobian
@@ -732,6 +739,17 @@ impl OrigIpoptNlp {
                 jac_d_jcol_1based.push(col_1based);
                 jac_d_entry_in_g.push(k as Index);
             }
+        }
+
+        // `make_constraint` rows (gh#1326): row `n_c_user + k` is
+        // `x[x_fixed_rows[k]] - x̄`, one entry of 1 in that variable's column.
+        // It has no entry in the user's Jacobian; `JAC_C_CONSTANT_ONE` marks
+        // it for `eval_jac_c_internal`.
+        let n_c_user = classification.n_c_user();
+        for (k, &full_j) in classification.x_fixed_rows.iter().enumerate() {
+            jac_c_irow_1based.push(n_c_user + k as Index + 1);
+            jac_c_jcol_1based.push(full_to_var[full_j as usize] + 1);
+            jac_c_entry_in_g.push(JAC_C_CONSTANT_ONE);
         }
 
         let jac_c_space = GenTMatrixSpace::new(
@@ -1517,6 +1535,12 @@ impl OrigIpoptNlp {
                 }
             }
         }
+        // `make_constraint` rows `x_i - x̄_i` (gh#1326): their only entry is
+        // the 1 in `x_i`'s column, as upstream's row maximum reads it.
+        let n_c_user = cls.c_map.len();
+        for v in c_row_max.iter_mut().skip(n_c_user) {
+            *v = 1.0;
+        }
         Some((c_row_max, d_row_max))
     }
 
@@ -1619,7 +1643,14 @@ impl OrigIpoptNlp {
             min_value,
             constr_target_gradient,
         );
-        let dc: Vec<Number> = cls.c_map.iter().map(|&g| g_scale[g as usize]).collect();
+        // `make_constraint` rows have no user row to take a factor from:
+        // they keep 1 (gh#1326), and `dc` stays `n_c` long.
+        let dc: Vec<Number> = cls
+            .c_map
+            .iter()
+            .map(|&g| g_scale[g as usize])
+            .chain(std::iter::repeat_n(1.0, cls.x_fixed_rows.len()))
+            .collect();
         let dd: Vec<Number> = cls.d_map.iter().map(|&g| g_scale[g as usize]).collect();
         // Only install the vectors when not all-ones (matches the
         // `Option::None ↔ identity` convention used elsewhere).
@@ -1862,6 +1893,15 @@ impl OrigIpoptNlp {
     /// above it (per-variable scaling, presolve) transforms these the same
     /// way it transforms every other multiplier. Leaves the entries at zero
     /// if a callback declines to evaluate.
+    ///
+    /// Under `make_constraint` (gh#1326) the fixed variables stay in the
+    /// problem, unbounded, and each is pinned by an appended row whose
+    /// multiplier the algorithm does hold. Their stationarity row then reads
+    /// `∇f + Jᵀλ + y_row = 0`, so the same `∇f + Jᵀλ` split recovers what
+    /// upstream reads off `y_row` — which is why Ipopt 3.14 reports the same
+    /// `z_L`/`z_U` under both treatments. Their Jacobian columns were not
+    /// dropped (`jac_fixed_entries` does not hold them), so `∇f + Jᵀλ` is
+    /// evaluated in full for them rather than taken from the record.
     pub fn complete_fixed_var_bound_multipliers(
         &self,
         x: &[Number],
@@ -1869,26 +1909,35 @@ impl OrigIpoptNlp {
         z_l: &mut [Number],
         z_u: &mut [Number],
     ) {
-        let (fixed, tnlp) = {
+        let (fixed, rows, tnlp) = {
             let adapter = self.adapter.borrow();
-            let fixed = adapter.classification().x_fixed_map.clone();
-            (fixed, Rc::clone(adapter.tnlp()))
+            let cls = adapter.classification();
+            (
+                cls.x_fixed_map.clone(),
+                cls.x_fixed_rows.clone(),
+                Rc::clone(adapter.tnlp()),
+            )
         };
-        if fixed.is_empty() {
-            return;
-        }
-        let Some(s) = self
-            .recorded_fixed_lagrangian(x, lambda)
-            .or_else(|| lagrangian_gradient_full(&tnlp, x, lambda))
-        else {
-            return;
-        };
-        for j in fixed {
-            let j = j as usize;
-            if let (Some(&sj), Some(l), Some(u)) = (s.get(j), z_l.get_mut(j), z_u.get_mut(j)) {
-                *l = sj.max(0.0);
-                *u = (-sj).max(0.0);
+        let split = |s: &[Number], cols: &[Index], z_l: &mut [Number], z_u: &mut [Number]| {
+            for &j in cols {
+                let j = j as usize;
+                if let (Some(&sj), Some(l), Some(u)) = (s.get(j), z_l.get_mut(j), z_u.get_mut(j)) {
+                    *l = sj.max(0.0);
+                    *u = (-sj).max(0.0);
+                }
             }
+        };
+        if !fixed.is_empty()
+            && let Some(s) = self
+                .recorded_fixed_lagrangian(x, lambda)
+                .or_else(|| lagrangian_gradient_full(&tnlp, x, lambda))
+        {
+            split(&s, &fixed, z_l, z_u);
+        }
+        if !rows.is_empty()
+            && let Some(s) = lagrangian_gradient_full(&tnlp, x, lambda)
+        {
+            split(&s, &rows, z_l, z_u);
         }
     }
 
@@ -2328,6 +2377,24 @@ impl OrigIpoptNlp {
                     None => raw,
                 };
             }
+            // `make_constraint` rows: `x_i - x̄_i`, at the iterate's own
+            // value of the fixed variable (gh#1326).
+            if !cls.x_fixed_rows.is_empty() {
+                let xv = x
+                    .as_any()
+                    .downcast_ref::<DenseVector>()
+                    .expect("OrigIpoptNlp expects DenseVector for x")
+                    .expanded_values();
+                let n_c_user = cls.c_map.len();
+                for (k, &full_j) in cls.x_fixed_rows.iter().enumerate() {
+                    let i = n_c_user + k;
+                    let raw = xv[cls.full_to_var[full_j as usize] as usize] - self.c_rhs[i];
+                    cv[i] = match cs.as_ref() {
+                        Some(v) => raw * v[i],
+                        None => raw,
+                    };
+                }
+            }
         }
         let result: Rc<dyn Vector> = Rc::new(c);
         self.c_cache
@@ -2396,7 +2463,11 @@ impl OrigIpoptNlp {
             let irows = self.jac_c_space.irows();
             let vs = jac_c.values_mut();
             for (k, &src) in self.jac_c_entry_in_g.iter().enumerate() {
-                let raw = full_vals[src as usize];
+                let raw = if src == JAC_C_CONSTANT_ONE {
+                    1.0
+                } else {
+                    full_vals[src as usize]
+                };
                 vs[k] = match cs.as_ref() {
                     // irows are 1-based.
                     Some(v) => raw * v[(irows[k] - 1) as usize],
@@ -2883,10 +2954,17 @@ impl IpoptNlp for OrigIpoptNlp {
             .iter()
             .map(|&full_idx| pick(var_full, full_idx))
             .collect();
+        // A `make_constraint` row (gh#1326) is named after the variable it
+        // pins, `fix(<name>)`.
         let eq = cls
             .c_map
             .iter()
             .map(|&full_idx| pick(con_full, full_idx))
+            .chain(
+                cls.x_fixed_rows
+                    .iter()
+                    .map(|&full_idx| pick(var_full, full_idx).map(|n| format!("fix({n})"))),
+            )
             .collect();
         let ineq = cls
             .d_map
@@ -3167,6 +3245,23 @@ impl IpoptNlp for OrigIpoptNlp {
         }
         let v = cls.full_to_var[f];
         if v < 0 { None } else { Some(v) }
+    }
+
+    fn make_constraint_rows(&self) -> Vec<(usize, usize, usize)> {
+        let a = self.adapter.borrow();
+        let cls = a.classification();
+        let n_c_user = cls.c_map.len();
+        cls.x_fixed_rows
+            .iter()
+            .enumerate()
+            .map(|(k, &full)| {
+                (
+                    n_c_user + k,
+                    cls.full_to_var[full as usize] as usize,
+                    full as usize,
+                )
+            })
+            .collect()
     }
 
     fn full_g_to_c_block(&self, full_idx: Index) -> Option<Index> {
@@ -4005,6 +4100,40 @@ mod tests {
         // No inequalities.
         assert!(names.ineq.is_empty());
         assert!(names.any_present());
+    }
+
+    /// gh#1326: under `make_constraint` the fixed variable keeps its name in
+    /// `x_var`, and its pinning row follows the user's equality, named
+    /// `fix(<variable>)`.
+    #[test]
+    fn split_space_names_name_a_make_constraint_row_after_its_variable() {
+        use crate::tnlp_adapter::{
+            DEFAULT_NLP_LOWER_BOUND_INF, DEFAULT_NLP_UPPER_BOUND_INF, FixedVarTreatment,
+        };
+        let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(NamedFixedOneFree));
+        let adapter = Rc::new(RefCell::new(
+            TNLPAdapter::new_with_options(
+                tnlp,
+                DEFAULT_NLP_LOWER_BOUND_INF,
+                DEFAULT_NLP_UPPER_BOUND_INF,
+                FixedVarTreatment::MakeConstraint,
+            )
+            .unwrap(),
+        ));
+        let nlp = OrigIpoptNlp::new(Rc::clone(&adapter), Rc::new(NoScaling)).unwrap();
+        let names = nlp.split_space_names().expect("names present");
+        assert_eq!(
+            names.x_var,
+            vec![Some("fixed_x".to_string()), Some("free_x".to_string())]
+        );
+        assert_eq!(
+            names.eq,
+            vec![
+                Some("balance".to_string()),
+                Some("fix(fixed_x)".to_string())
+            ]
+        );
+        assert_eq!(nlp.m_eq(), 2);
     }
 
     #[test]

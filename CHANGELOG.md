@@ -315,19 +315,6 @@ changes.
   `acceptor`, and needs HSL MC19 for `equilibration-based`. To keep the old
   behaviour, pass what actually ran: `nlp_scaling_method=gradient-based`,
   `alpha_for_y=primal`.
-- **Breaking for scripts that pass it: `fixed_variable_treatment=make_constraint`
-  is now refused (gh#1326).** It used to be accepted and then run as
-  `make_parameter` without a word, so the fixed variables were removed from
-  the problem instead of kept with an equality row each as in Ipopt, and the
-  starting point, iterates and multipliers differed from Ipopt's. It now stops
-  the solve with an error naming the issue: the CLI exits with code 2, and the
-  Python, C, Rust and Julia entry points report an invalid option. To keep the
-  old behaviour, drop the option or pass `fixed_variable_treatment=make_parameter`
-  (the default). Code ported from Ipopt.jl often sets `make_constraint` so that
-  fixed variables get duals. In POUNCE you can drop that line: the default
-  `make_parameter` already reports the fixed variables' bound multipliers.
-  Pounce.jl's own MOI test suite set it for this reason and no longer does.
-  `make_parameter_nodual` and `relax_bounds` are unaffected.
 - **The active-set SQP's step QPs reuse their inertia shift.** When the
   reduced Hessian is indefinite, each active-set step of a step QP
   factors its KKT, fails, and retries with `H + δI` for growing δ. Every
@@ -359,6 +346,28 @@ changes.
     23 s.
 
 ### Fixed
+- **`fixed_variable_treatment=make_constraint` is implemented (gh#1326).**
+  It was accepted and silently ran as `make_parameter`. It now does what Ipopt
+  3.14 does: each fixed variable stays in the problem without bounds, starts
+  at the user's starting value, and is pinned by an equality row `x_i − x̄_i = 0`
+  appended after the user's equality rows. `g` and `λ` report the user's rows
+  only, and the fixed variable's `z_L`/`z_U` come from its row (the same values
+  `make_parameter` reports). Checked against Ipopt 3.14.20 on two models, one
+  per multiplier side: the solution, multipliers, banner counts, iteration-0
+  infeasibility and iteration counts all match (18 against `make_parameter`'s
+  17, and 19 against 20). The appended rows are also handled by user row
+  scaling, the KKT block labels and custom-solver metadata, the debugger's row
+  names (`fix(<variable>)`), and the active-set SQP arm. Two latent defects
+  would have broken it: the SQP warm start sized its multiplier vector by the
+  user's row count and indexed past it, and the working-set row map refused a
+  c block with rows of its own, so `IpoptGetWorkingSet` returned FALSE.
+  Parametric sensitivity refuses the treatment with a clear error for now;
+  supporting it, and `presolve_linear_eq_reduction` (which removes fixed
+  variables before the adapter sees them), are the follow-up. Code ported
+  from Ipopt.jl often sets `make_constraint` only so that fixed variables get
+  duals; POUNCE's default `make_parameter` already reports their bound
+  multipliers, so that line can be dropped (Pounce.jl's own MOI test suite no
+  longer sets it).
 - **A genuine recession certificate was refused when a row touched it only
   through one tiny component** (found in the #1317 review). The convex
   certificate check measured each row's residual against the terms that row

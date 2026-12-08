@@ -110,7 +110,8 @@ impl KktMetadata {
         con: &BTreeMap<String, Vec<Index>>,
     ) -> (Self, Vec<String>) {
         let n_x = cls.x_not_fixed_map.len();
-        let n_c = cls.c_map.len();
+        // The user's equality rows plus the `make_constraint` rows (gh#1326).
+        let n_c = cls.n_c as usize;
         let n_d = cls.d_map.len();
         let mut out = KktMetadata {
             n_x: n_x as Index,
@@ -136,6 +137,9 @@ impl KktMetadata {
             vals.extend(cls.x_not_fixed_map.iter().map(|&i| vat(i)));
             vals.extend(cls.d_map.iter().map(|&i| cat(i))); // slack
             vals.extend(cls.c_map.iter().map(|&i| cat(i))); // equality dual
+            // A `make_constraint` row's dual carries the value of the
+            // variable it pins.
+            vals.extend(cls.x_fixed_rows.iter().map(|&i| vat(i)));
             vals.extend(cls.d_map.iter().map(|&i| cat(i))); // inequality dual
             out.integers.insert(key.clone(), vals);
         }
@@ -519,6 +523,8 @@ mod tests {
             full_to_var: vec![0, -1, 1, 2],
             x_l_map: vec![],
             x_u_map: vec![],
+            x_fixed_rows: vec![],
+            x_fixed_row_vals: vec![],
             n_c: 2,
             c_map: vec![1, 3],
             n_d: 2,
@@ -547,5 +553,29 @@ mod tests {
         assert_eq!(m.integers["con_only"], [-1, -1, -1, 5, 7, 6, 8, 5, 7]);
         assert_eq!(dropped, ["short"]);
         assert!(!m.integers.contains_key("short"));
+    }
+
+    /// gh#1326: under `make_constraint`, x₁ stays and a pinning row follows
+    /// the user's equalities; its dual carries x₁'s value, and `n_c` counts it.
+    #[test]
+    fn make_constraint_row_takes_its_variable_s_value() {
+        let mut c = cls();
+        c.n_x_fixed = 0;
+        c.x_not_fixed_map = vec![0, 1, 2, 3];
+        c.x_fixed_map = vec![];
+        c.x_fixed_vals = vec![];
+        c.full_to_var = vec![0, 1, 2, 3];
+        c.x_fixed_rows = vec![1];
+        c.x_fixed_row_vals = vec![0.0];
+        c.n_c = 3;
+        let var = BTreeMap::from([("blk".to_string(), vec![10, 11, 12, 13])]);
+        let con = BTreeMap::from([("blk".to_string(), vec![20, 21, 22, 23])]);
+        let (m, _) = KktMetadata::from_model(&c, &var, &con);
+        assert_eq!((m.n_x, m.n_s, m.n_c, m.n_d, m.dim()), (4, 2, 3, 2, 11));
+        // [x0 x1 x2 x3 | s(r0) s(r2) | y_c(r1) y_c(r3) y_c(pin x1) | y_d(r0) y_d(r2)]
+        assert_eq!(
+            m.integers["blk"],
+            [10, 11, 12, 13, 20, 22, 21, 23, 11, 20, 22]
+        );
     }
 }

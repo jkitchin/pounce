@@ -297,11 +297,11 @@ fn step_is_unchanged_with_nothing_fixed() {
     }
 }
 
-/// gh#1326: `make_constraint` used to be accepted and run as
-/// `make_parameter`. It is refused at solve time with `Invalid_Option`
-/// (-12) through the C API too.
+/// gh#1326: `make_constraint` solves through `IpoptSolve` (it was briefly
+/// refused with `Invalid_Option`, -12, by gh#1329). Its parity with Ipopt
+/// is in `issue1326_make_constraint.rs`.
 #[test]
-fn make_constraint_is_refused_not_run_as_make_parameter() {
+fn make_constraint_solves_through_the_c_api() {
     let l = &LAYOUTS[0];
     let mut xl = [-1e20; 3];
     let mut xu = [1e20; 3];
@@ -352,8 +352,7 @@ fn make_constraint_is_refused_not_run_as_make_parameter() {
         )
     };
     unsafe { FreeIpoptProblem(prob) };
-    assert_eq!(
-        status, -12,
-        "make_constraint must be refused (Invalid_Option)"
-    );
+    assert_eq!(status, 0, "make_constraint must solve");
+    assert!((x[l.a] - P / 2.0).abs() < 1e-6, "x = {x:?}");
+    assert!((x[l.b] - P).abs() < 1e-6 && x[l.f] == 1.0, "x = {x:?}");
 }
