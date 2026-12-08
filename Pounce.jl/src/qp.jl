@@ -2,7 +2,7 @@
 # Licensed under MIT; see ../LICENSE.md.
 
 # Matrix-form convex QP / conic handle (pounce.h, "Matrix-form convex QP /
-# conic entry", gh#1147). Optional: the entry points are new in native 0.21, so
+# conic entry", gh#1147). Optional: the entry points are new in native 0.17, so
 # a library without them still loads; gate on `supports_qp()`.
 #
 #   minimize    1/2 x'P x + c'x
@@ -36,7 +36,7 @@ const _supports_qp = Ref(false)
 
 Whether the loaded library has the matrix-form convex QP / conic entry points
 (`PounceCreateQp` and the other `PounceQp*` calls). They are optional: a library
-without them (native 0.20 and earlier) still loads.
+without them (native 0.16 and earlier) still loads.
 """
 supports_qp() = _supports_qp[]
 
@@ -341,7 +341,8 @@ end
 
 Set a string option: `method` (`ipm` | `active-set`), `hessian_inertia`
 (`auto` | `psd` | `indefinite` | `unknown`), and the `yes` | `no` switches
-`qp_presolve`, `qp_hsde`, `qp_equilibrate`, `qp_crossover`. `false` on an
+`qp_presolve`, `qp_hsde`, `qp_equilibrate`, `qp_crossover`, and `qp_certificate`
+(`yes` | `check` | `no`; native POUNCE with jkitchin/pounce#1319). `false` on an
 unknown key or value.
 """
 function PounceQpSetStrOption(qp::PounceQpProblem, key::AbstractString, value::AbstractString)
@@ -441,8 +442,9 @@ that returned a status; `nothing` otherwise.
 - `kind` (a `POUNCE_QP_CERT_*` code, by the status) and `scale` describe the
   engine's **raw** ray: the solution's `y, z, z_lb, z_ub` (primal infeasible) or
   `x` (dual infeasible), carrying the embedding's `1/tau` scale; `scale` is its
-  infinity norm, NaN with kind NONE. On natives before jkitchin/pounce#1320
-  the raw ray need not be a certificate (#1318). `tau` and `kappa` are NaN when the driver records none
+  infinity norm, NaN with kind NONE. The raw ray need not be a certificate
+  (#1318; presolve's verdict, for one, carries a zero ray): read the checked
+  certificate below. `tau` and `kappa` are NaN when the driver records none
   (`qp_hsde=no`, the active-set engine, exponential and power cones).
 - The **checked** certificate (native POUNCE with jkitchin/pounce#1319): `verified`
   (1 or 0, and -1 without one: another status, `qp_certificate=no`, a verdict

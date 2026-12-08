@@ -1,7 +1,7 @@
 # Copyright (c) 2026: Frederik Geth
 # Licensed under MIT; see ../LICENSE.md.
 
-# Matrix-form convex QP / conic handle (PounceQp*). Optional: native 0.21+.
+# Matrix-form convex QP / conic handle (PounceQp*). Optional: native 0.17+.
 # The models and their closed-form answers follow
 # crates/pounce-cinterface/tests/qp_handle.rs and qp_cones_and_errors.rs.
 
