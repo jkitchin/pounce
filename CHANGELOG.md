@@ -315,6 +315,19 @@ changes.
   `acceptor`, and needs HSL MC19 for `equilibration-based`. To keep the old
   behaviour, pass what actually ran: `nlp_scaling_method=gradient-based`,
   `alpha_for_y=primal`.
+- **Breaking for scripts that pass it: `fixed_variable_treatment=make_constraint`
+  is now refused (gh#1326).** It used to be accepted and then run as
+  `make_parameter` without a word, so the fixed variables were removed from
+  the problem instead of kept with an equality row each as in Ipopt, and the
+  starting point, iterates and multipliers differed from Ipopt's. It now stops
+  the solve with an error naming the issue: the CLI exits with code 2, and the
+  Python, C, Rust and Julia entry points report an invalid option. To keep the
+  old behaviour, drop the option or pass `fixed_variable_treatment=make_parameter`
+  (the default). Code ported from Ipopt.jl often sets `make_constraint` so that
+  fixed variables get duals. In POUNCE you can drop that line: the default
+  `make_parameter` already reports the fixed variables' bound multipliers.
+  Pounce.jl's own MOI test suite set it for this reason and no longer does.
+  `make_parameter_nodual` and `relax_bounds` are unaffected.
 - **The active-set SQP's step QPs reuse their inertia shift.** When the
   reduced Hessian is indefinite, each active-set step of a step QP
   factors its KKT, fails, and retries with `H + δI` for growing δ. Every

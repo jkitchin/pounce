@@ -483,6 +483,29 @@ pub const UNIMPLEMENTED_VALUES: &[UnimplementedValue] = &[
                  rows are all of degree <= 2",
         issue: 1291,
     },
+    // gh#1326: `IpoptApplication::adapter_options` mapped every value but
+    // `relax_bounds` to `FixedVarTreatment::MakeParameter`, so this one ran
+    // as `make_parameter` -- a different problem dimension, starting point
+    // and multiplier layout from Ipopt's -- with no word to the user.
+    // (`make_parameter_nodual` is not here: Ipopt sets the problem up as
+    // `make_parameter` for it too, and `reports_fixed_var_duals` suppresses
+    // the fixed variables' bound multipliers as it asks.)
+    UnimplementedValue {
+        option: "fixed_variable_treatment",
+        value: "make_constraint",
+        feature: "keeping each fixed variable as an optimization variable and \
+                  adding an equality row `x_i = x_L,i` for it (Ipopt's \
+                  `MAKE_CONSTRAINT`), so the fixed variable starts at its given \
+                  value and gets a constraint multiplier on that row instead of \
+                  bound multipliers",
+        advice: "drop the option, or pass `fixed_variable_treatment=make_parameter` \
+                 (the default), which is what this value used to run. Unlike \
+                 Ipopt's, pounce's `make_parameter` still reports the fixed \
+                 variables' bound multipliers, so nothing is lost by switching; \
+                 `relax_bounds` keeps the fixed variables in the problem with their \
+                 bounds relaxed by `bound_relax_factor`",
+        issue: 1326,
+    },
     // gh#981: the CG-penalty acceptor's *options* were refused (the
     // first entry of `UNIMPLEMENTED_FEATURES`), but the value that
     // selects it was not — `application.rs` mapped it to
@@ -1369,6 +1392,28 @@ mod tests {
         assert!(msg.contains("line_search_method=cg-penalty"), "{msg}");
         assert!(msg.contains("Chen-Goldfarb"), "{msg}");
         assert!(msg.contains("issues/981"), "{msg}");
+    }
+
+    /// gh#1326: `fixed_variable_treatment=make_constraint` used to run as
+    /// `make_parameter` without a word. It is refused; the three values
+    /// pounce sets up as Ipopt does stay accepted.
+    #[test]
+    fn fixed_variable_treatment_make_constraint_is_refused_but_the_others_are_not() {
+        for ok in ["make_parameter", "make_parameter_nodual", "relax_bounds"] {
+            let (mut opts, _) = fixture();
+            opts.set_string_value("fixed_variable_treatment", ok, true, false)
+                .unwrap();
+            assert_eq!(value_refusal(&opts), None, "{ok} is implemented");
+        }
+        let (mut opts, _) = fixture();
+        opts.set_string_value("fixed_variable_treatment", "make_constraint", true, false)
+            .expect("upstream's value must still parse");
+        let msg = value_refusal(&opts).expect("make_constraint must be refused");
+        assert!(
+            msg.contains("fixed_variable_treatment=make_constraint"),
+            "{msg}"
+        );
+        assert!(msg.contains("issues/1326"), "{msg}");
     }
 
     /// The four constant-derivative hints left this table in gh #588 Q6.
