@@ -1424,10 +1424,12 @@ impl AlgorithmBuilder {
     }
 
     /// Whether the assembled [`PdSearchDirCalc`] runs the `gondzio_mcc`
-    /// corrector (gh#1324): the option, under `mu_strategy = monotone` and
-    /// without `mehrotra_algorithm`.
+    /// corrector (gh#1324): the option, with `max_mcc > 0`, under
+    /// `mu_strategy = monotone` and without `mehrotra_algorithm` — i.e.
+    /// "will run".
     pub fn effective_gondzio_mcc(&self) -> bool {
         self.gondzio_mcc
+            && self.max_mcc > 0
             && !self.mehrotra_algorithm
             && matches!(self.mu_strategy, MuStrategyChoice::Monotone)
     }

@@ -22,7 +22,9 @@ changes.
   the primal step grows by at least 0.0625 and the dual step shrinks by no
   more than `max(0.05, α_D/2)`; up to `max_mcc` rounds. The corrected step
   still goes through the ordinary line search. `mu_strategy=monotone` only,
-  never with `mehrotra_algorithm`, switched off in restoration. On the
+  never with `mehrotra_algorithm`, switched off in restoration; set under a
+  strategy that drops it, the solve carries a `gondzio_mcc_ignored` warning.
+  On the
   issue's 200-interval Van der Pol collocation model
   (`crates/pounce-algorithm/tests/issue_1324_gondzio_mcc.rs`) it takes
   13 → 12 iterations at `barrier_tol_factor=10` and 16 → 8 at `1000`, same

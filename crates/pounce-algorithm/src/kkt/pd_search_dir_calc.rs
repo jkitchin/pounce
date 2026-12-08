@@ -68,6 +68,13 @@ pub(crate) mod mcc {
     /// Correct only while the constraint violation is at most this
     /// multiple of μ (a pounce addition to the published method; see
     /// `apply_gondzio_mcc`).
+    ///
+    /// This mixes units: the violation is a 1-norm in the constraints' own
+    /// units and μ a complementarity scale, so the gate sits at a
+    /// different place on a model whose rows are rescaled. It is a
+    /// measured heuristic for an opt-in option (it removed the three
+    /// fixture-corpus failures listed at the gate), not a scale-invariant
+    /// test. Pinned by `pounce-cli/tests/issue_1324_gondzio_mcc_gate.rs`.
     pub const MAX_THETA_OVER_MU: Number = 100.0;
     /// Stop correcting once the primal step reaches this.
     pub const STOP_ALPHA: Number = 0.95;

@@ -236,6 +236,16 @@ fn gondzio_mcc_flows_through_to_assembled_search_dir() {
     });
     assert!(adaptive.gondzio_mcc);
     assert!(!adaptive.effective_gondzio_mcc());
+    // `max_mcc = 0` disables it too, so the flag means "will run".
+    let zero = builder_from(|app| {
+        app.options_mut()
+            .set_string_value("gondzio_mcc", "yes", true, false)
+            .unwrap();
+        app.options_mut()
+            .set_integer_value("max_mcc", 0, true, false)
+            .unwrap();
+    });
+    assert!(!zero.effective_gondzio_mcc());
 }
 
 #[test]

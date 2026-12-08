@@ -223,12 +223,22 @@ impl TNLP for VdpOcp {
 }
 
 fn solve(bounded: bool, btf: Number, mcc: Option<&str>) -> (ApplicationReturnStatus, i32, Number) {
+    let (s, it, f, _) = solve_with(bounded, btf, mcc, "monotone");
+    (s, it, f)
+}
+
+fn solve_with(
+    bounded: bool,
+    btf: Number,
+    mcc: Option<&str>,
+    mu_strategy: &str,
+) -> (ApplicationReturnStatus, i32, Number, Vec<String>) {
     let mut app = IpoptApplication::new();
     let o = app.options_mut();
     o.set_integer_value("print_level", 0, true, true).unwrap();
     o.set_string_value("linear_solver", "feral", true, true)
         .unwrap();
-    o.set_string_value("mu_strategy", "monotone", true, true)
+    o.set_string_value("mu_strategy", mu_strategy, true, true)
         .unwrap();
     o.set_numeric_value("barrier_tol_factor", btf, true, true)
         .unwrap();
@@ -241,8 +251,11 @@ fn solve(bounded: bool, btf: Number, mcc: Option<&str>) -> (ApplicationReturnSta
     let status = app.optimize_tnlp(Rc::clone(&prob) as Rc<RefCell<dyn TNLP>>);
     let iters = app.statistics().iteration_count;
     let obj = prob.borrow().final_obj;
-    eprintln!("bounded={bounded} btf={btf} mcc={mcc:?}: {status:?} iters={iters} obj={obj:.7}");
-    (status, iters, obj)
+    let warnings = app.statistics().warnings.clone();
+    eprintln!(
+        "bounded={bounded} btf={btf} mcc={mcc:?} mu={mu_strategy}: {status:?} iters={iters} obj={obj:.7}"
+    );
+    (status, iters, obj, warnings)
 }
 
 fn succeeded(s: ApplicationReturnStatus) -> bool {
@@ -286,4 +299,22 @@ fn unconstrained_problem_is_untouched() {
     assert_eq!(s0, s1);
     assert_eq!(it0, it1);
     assert_eq!(f0.to_bits(), f1.to_bits());
+}
+
+/// gh#1324 review item 2: under adaptive μ the option is dropped, and the
+/// solve says so with a `gondzio_mcc_ignored` warning instead of doing
+/// nothing silently. Under monotone μ, and when the option is off, there is
+/// no such warning.
+#[test]
+fn dropped_option_is_reported() {
+    let has = |w: &[String]| w.iter().any(|x| x.starts_with("gondzio_mcc_ignored:"));
+    let (_, _, _, w) = solve_with(true, 10.0, Some("yes"), "adaptive");
+    assert!(
+        has(&w),
+        "no gondzio_mcc_ignored warning under adaptive: {w:?}"
+    );
+    let (_, _, _, w) = solve_with(true, 10.0, Some("no"), "adaptive");
+    assert!(!has(&w), "{w:?}");
+    let (_, _, _, w) = solve_with(true, 10.0, Some("yes"), "monotone");
+    assert!(!has(&w), "{w:?}");
 }
