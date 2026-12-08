@@ -139,7 +139,8 @@ value(λ), dual(c)          # λ_min = 1 and a dual matrix on its eigenvector
   ray is exact, and a recession ray must decrease the objective and stay
   feasible on the linear rows and bounds. Otherwise the status reads
   `UNKNOWN_RESULT_STATUS` (seen with `qp_presolve = "yes"`, whose ray is zero,
-  and the active-set engine's recession rays).
+  and, on natives before jkitchin/pounce#1320, the active-set engine's
+  recession rays).
 - A model the native solver refuses ends `INVALID_MODEL`, with the reason in
   `raw_status`: a nonconvex quadratic objective under the interior-point method,
   or PSD cones mixed with exponential or power cones (which rules out

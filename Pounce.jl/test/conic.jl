@@ -254,9 +254,10 @@ end
                 optimize!(m)
                 return m, x, c
             end
-            # The default HSDE ray misses A'y = z_lb by 0.17%, and the
-            # active-set ray has z_lb = 0 outright; the bound duals are rebuilt
-            # from the row dual, so the certificate is exact on both.
+            # Before jkitchin/pounce#1320 the default HSDE ray missed A'y = z_lb
+            # by 0.17% and the active-set ray had z_lb = 0 outright; the bound
+            # duals are rebuilt from the row dual, so the certificate is exact
+            # on every native.
             for opts in ((;), (method = "active-set",), (qp_hsde = "no",))
                 m, x, c = infeasible(; opts...)
                 @test termination_status(m) == INFEASIBLE
@@ -289,10 +290,47 @@ end
                 @test all(r .>= -1e-6) && r[1] - r[2] <= 1e-6
                 @test objective_value(m) < 0
             end
-            # The active-set engine's ray (1, 0) leaves x1 - x2 <= 1: refused.
-            m, _ = unbounded(method = "active-set")
+            # The active-set engine's ray was (1, 0) before #1320, which leaves
+            # x1 - x2 <= 1 and is refused; since, it is a valid ray. Either way
+            # a reported certificate is a valid one (the refusal itself is
+            # pinned on synthetic rays below, whatever the native).
+            m, x = unbounded(method = "active-set")
             @test termination_status(m) == DUAL_INFEASIBLE
-            @test primal_status(m) == UNKNOWN_RESULT_STATUS
+            @test primal_status(m) in (INFEASIBILITY_CERTIFICATE, UNKNOWN_RESULT_STATUS)
+            if primal_status(m) == INFEASIBILITY_CERTIFICATE
+                r = value.(x)
+                @test all(r .>= -1e-6) && r[1] - r[2] <= 1e-6 && sum(r) > 0
+            end
+        end
+
+        @testset "The certificate checks, on synthetic rays" begin
+            # The checks behind the statuses above, fed rays directly: which
+            # rays a native returns has changed (#1320), and the refusals must
+            # stay covered whatever native is loaded.
+            ext = Base.get_extension(Pounce, :PounceMathOptInterfaceExt)
+            native(; c, gr, gc, gv, h, lb, ub = fill(Inf, length(lb))) = ext._NativeConic(
+                length(lb), 0, Int[], Int[], Float64[], Float64[],
+                gr, gc, gv, h, c, Tuple{Int,Int,Float64}[], lb, ub, collect(1:length(h)),
+            )
+            # Unbounded: min -x1 - x2, x >= 0, x1 - x2 <= 1.
+            u = native(c = [-1.0, -1.0], gr = [1, 1], gc = [1, 2], gv = [1.0, -1.0],
+                h = [1.0], lb = [0.0, 0.0])
+            @test ext._certify_primal_ray(u, [2.0, 2.0]) ≈ [1.0, 1.0] # normalized
+            @test ext._certify_primal_ray(u, [1.0, 0.0]) === nothing  # leaves the row
+            @test ext._certify_primal_ray(u, [0.0, -1.0]) === nothing # leaves x >= 0
+            @test ext._certify_primal_ray(u, [-1.0, -1.0]) === nothing # c'x > 0
+            @test ext._certify_primal_ray(u, [0.0, 0.0]) === nothing
+            # Infeasible: x >= 0, 2x1 + x2 <= -1.
+            f = native(c = zeros(2), gr = [1, 1], gc = [1, 2], gv = [2.0, 1.0],
+                h = [-1.0], lb = [0.0, 0.0])
+            r = ext._certify_dual_ray(f, Float64[], [3.0])
+            @test r.z_lb ≈ [1.0, 0.5] && r.z ≈ [0.5] # repaired, unit norm
+            @test ext._certify_dual_ray(f, Float64[], [0.0]) === nothing  # zero ray
+            @test ext._certify_dual_ray(f, Float64[], [-1.0]) === nothing # z < 0
+            # The repair needs a finite lower bound on x1; without one, refused.
+            g = native(c = zeros(2), gr = [1, 1], gc = [1, 2], gv = [2.0, 1.0],
+                h = [-1.0], lb = [-Inf, 0.0])
+            @test ext._certify_dual_ray(g, Float64[], [1.0]) === nothing
         end
     end
 end

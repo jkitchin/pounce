@@ -20,11 +20,12 @@ changes.
   POUNCE's `(z, x, y)`. A model with no cone but the orthant runs the QP pipeline,
   so the active-set engine and presolve options apply. Infeasibility
   certificates are verified before they are reported: a Farkas ray's bound
-  multipliers are rebuilt from its row multipliers (the native interior-point
-  ray misses `A'y = z_lb` by 0.17% on a two-variable LP, the active-set ray
-  omits them, and presolve's ray is zero), and a recession ray must decrease
-  the objective and respect the linear rows and bounds (the active-set ray
-  `(1, 0)` of an LP unbounded along `(1, 1)` does not). MOI's conformance suite
+  multipliers are rebuilt from its row multipliers, and a recession ray must
+  decrease the objective and respect the linear rows and bounds. On natives
+  before #1320 the interior-point ray missed `A'y = z_lb` by 0.17% on a
+  two-variable LP, the active-set ray omitted the bound multipliers and its
+  recession ray `(1, 0)` left the feasible set; presolve's verdict still
+  comes with a zero ray, which is reported as no certificate. MOI's conformance suite
   passes in full apart from `LogDetCone` and `RootDetCone`, which bridge to PSD
   mixed with exponential or power cones, a mix the native solver refuses.
 - **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
