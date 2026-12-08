@@ -205,6 +205,39 @@ fn tail_soc_flows_through_to_assembled_line_search() {
     assert!(b.build().line_search.tail_soc);
 }
 
+/// gh#1324: `gondzio_mcc` is off by default, reaches the assembled search
+/// direction under the default monotone strategy (the solve-level
+/// half is `tests/issue_1324_gondzio_mcc.rs`), and is dropped under
+/// adaptive μ.
+#[test]
+fn gondzio_mcc_flows_through_to_assembled_search_dir() {
+    let d = builder_from(|_| {});
+    assert!(!d.gondzio_mcc);
+    assert_eq!(d.max_mcc, 2);
+    assert!(!d.effective_gondzio_mcc());
+    let b = builder_from(|app| {
+        app.options_mut()
+            .set_string_value("gondzio_mcc", "yes", true, false)
+            .unwrap();
+        app.options_mut()
+            .set_integer_value("max_mcc", 3, true, false)
+            .unwrap();
+    });
+    assert!(b.gondzio_mcc);
+    assert_eq!(b.max_mcc, 3);
+    assert!(b.effective_gondzio_mcc());
+    let adaptive = builder_from(|app| {
+        app.options_mut()
+            .set_string_value("gondzio_mcc", "yes", true, false)
+            .unwrap();
+        app.options_mut()
+            .set_string_value("mu_strategy", "adaptive", true, false)
+            .unwrap();
+    });
+    assert!(adaptive.gondzio_mcc);
+    assert!(!adaptive.effective_gondzio_mcc());
+}
+
 #[test]
 fn filter_reset_constants_flow_through() {
     let d = builder_from(|_| {}).line_search;

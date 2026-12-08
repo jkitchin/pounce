@@ -20,6 +20,7 @@ use crate::iterates_vector::{IteratesVector, IteratesVectorMut};
 use crate::kkt::pd_full_space_solver::PdFullSpaceSolver;
 use crate::kkt::search_dir_calc::SearchDirCalculator;
 use pounce_common::types::Number;
+use pounce_linalg::dense_vector::DenseVector;
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
@@ -37,6 +38,108 @@ pub struct PdSearchDirCalc {
     /// `mehrotra_algorithm` (default false in v1.0; flipped on by
     /// the adaptive-mu wiring in Phase 10).
     pub mehrotra_algorithm: bool,
+    /// `gondzio_mcc` (gh#1324), off by default: targeted Gondzio
+    /// multiple-centrality correction of a fraction-to-the-boundary
+    /// truncated step. See [`Self::apply_gondzio_mcc`]. The builder sets
+    /// it only under `mu_strategy = monotone` and never in restoration.
+    pub gondzio_mcc: bool,
+    /// `max_mcc` (gh#1324): most corrections per iteration.
+    pub max_mcc: i32,
+}
+
+/// Constants of the targeted centrality corrector (Gondzio 1996; Colombo &
+/// Gondzio 2008), fixed as gh#1324 proposes rather than exposed as options.
+pub(crate) mod mcc {
+    use pounce_common::types::Number;
+    /// Correct only a step whose primal fraction-to-the-boundary cap is
+    /// below this.
+    pub const TRIGGER_ALPHA: Number = 0.75;
+    /// Step-length increment the corrector aims for (`δ_α`).
+    pub const DELTA_ALPHA: Number = 0.25;
+    /// Central-path box `[β_min μ, β_max μ]`.
+    pub const BETA_MIN: Number = 0.1;
+    pub const BETA_MAX: Number = 10.0;
+    /// A correction must lengthen the primal step by this fraction of
+    /// `δ_α`.
+    pub const MIN_PRIMAL_GAIN: Number = 0.25;
+    /// ...and may shorten the dual step by at most `max(0.05, α_D/2)`.
+    pub const MAX_DUAL_LOSS_ABS: Number = 0.05;
+    pub const MAX_DUAL_LOSS_REL: Number = 0.5;
+    /// Stop correcting once the primal step reaches this.
+    pub const STOP_ALPHA: Number = 0.95;
+}
+
+/// The complementarity shift `t` of one bound block (gh#1324 step 3).
+///
+/// At the probe step lengths `(ap, ad)` each pair's trial product
+/// `v = (s + ap Δs)(z + ad Δz)` is compared with the box
+/// `[β_min μ, β_max μ]`; only an out-of-box pair receives a nonzero target,
+/// clipped to `±β_max μ`, and a pair whose trial slack and multiplier are
+/// both non-positive is pushed up by the full `β_max μ`. Writes `t` into
+/// `out` and returns how many entries are nonzero.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gondzio_shift(
+    slack: &[Number],
+    dslack: &[Number],
+    z: &[Number],
+    dz: &[Number],
+    ap: Number,
+    ad: Number,
+    mu: Number,
+    out: &mut [Number],
+) -> usize {
+    let lo = mcc::BETA_MIN * mu;
+    let hi = mcc::BETA_MAX * mu;
+    let t_max = hi;
+    let mut nnz = 0;
+    for i in 0..out.len() {
+        let st = slack[i] + ap * dslack[i];
+        let zt = z[i] + ad * dz[i];
+        let v = st * zt;
+        let t = if st <= 0.0 && zt <= 0.0 {
+            t_max
+        } else if v < lo {
+            (lo - v).min(t_max)
+        } else if v > hi {
+            (hi - v).max(-t_max)
+        } else {
+            0.0
+        };
+        let t = if t.is_finite() { t } else { 0.0 };
+        if t != 0.0 {
+            nnz += 1;
+        }
+        out[i] = t;
+    }
+    nnz
+}
+
+/// Whether a corrected step replaces the current one (gh#1324 step 5):
+/// barrier descent is kept when the step had it, the primal step grows by
+/// at least `MIN_PRIMAL_GAIN · δ_α`, and the dual step does not shrink by
+/// more than `max(0.05, α_D / 2)`.
+pub(crate) fn gondzio_accepts(
+    gtd_old: Number,
+    gtd_new: Number,
+    ap_old: Number,
+    ad_old: Number,
+    ap_new: Number,
+    ad_new: Number,
+) -> bool {
+    if !(gtd_new.is_finite() && ap_new.is_finite() && ad_new.is_finite()) {
+        return false;
+    }
+    if gtd_old < 0.0 && gtd_new >= 0.0 {
+        return false;
+    }
+    let dual_floor = (ad_old - mcc::MAX_DUAL_LOSS_ABS).max(mcc::MAX_DUAL_LOSS_REL * ad_old);
+    ap_new >= ap_old + mcc::MIN_PRIMAL_GAIN * mcc::DELTA_ALPHA && ad_new >= dual_floor
+}
+
+fn dense_values(v: &dyn pounce_linalg::Vector) -> Option<Vec<Number>> {
+    v.as_any()
+        .downcast_ref::<DenseVector>()
+        .map(DenseVector::expanded_values)
 }
 
 impl PdSearchDirCalc {
@@ -45,6 +148,8 @@ impl PdSearchDirCalc {
             pd_solver: Rc::new(RefCell::new(pd_solver)),
             fast_step_computation: false,
             mehrotra_algorithm: false,
+            gondzio_mcc: false,
+            max_mcc: 2,
         }
     }
 
@@ -165,9 +270,179 @@ impl PdSearchDirCalc {
         );
 
         if ok {
-            data.borrow_mut().set_delta(delta.freeze());
+            let mut delta = delta.freeze();
+            if self.gondzio_mcc && self.max_mcc > 0 && nbounds > 0 {
+                delta = self.apply_gondzio_mcc(data, cq, nlp, delta);
+            }
+            data.borrow_mut().set_delta(delta);
         }
         ok
+    }
+
+    /// Targeted Gondzio multiple-centrality correction (gh#1324).
+    ///
+    /// When the primal fraction-to-the-boundary cap of `delta` is below
+    /// [`mcc::TRIGGER_ALPHA`], probe step lengths `δ_α` longer, build the
+    /// shift [`gondzio_shift`] on the pairs that leave the central-path box
+    /// there, and solve `K Δ_c = (0, 0, 0, 0, t)` with the factorization
+    /// `delta` was computed with. Because every block but the
+    /// complementarity one is zero, `delta + Δ_c` satisfies the same
+    /// linearized stationarity and feasibility rows as `delta`. The sum
+    /// replaces `delta` only if [`gondzio_accepts`] says so; up to
+    /// `max_mcc` rounds, stopping at the first rejection or once the
+    /// primal step reaches [`mcc::STOP_ALPHA`]. The result still goes
+    /// through the ordinary line search and fraction-to-the-boundary rule.
+    fn apply_gondzio_mcc(
+        &mut self,
+        data: &IpoptDataHandle,
+        cq: &IpoptCqHandle,
+        nlp: &Rc<RefCell<dyn IpoptNlp>>,
+        mut delta: IteratesVector,
+    ) -> IteratesVector {
+        let (tau, mu) = {
+            let d = data.borrow();
+            (d.curr_tau, d.curr_mu)
+        };
+        if !mu.is_finite() || mu <= 0.0 {
+            return delta;
+        }
+        let alphas = |d: &IteratesVector| {
+            let c = cq.borrow();
+            (
+                c.aff_step_alpha_primal_max(d, tau),
+                c.aff_step_alpha_dual_max(d, tau),
+            )
+        };
+        let gtd = |d: &IteratesVector| cq.borrow().curr_grad_barr_t_delta(&*d.x, &*d.s);
+        let (mut ap, mut ad) = alphas(&delta);
+        if ap.is_nan() || ap >= mcc::TRIGGER_ALPHA {
+            return delta;
+        }
+        let mut gtd_cur = gtd(&delta);
+
+        // Current slacks and bound multipliers do not change across rounds.
+        let (slacks, mults) = {
+            let c = cq.borrow();
+            let iv = c.curr_iv();
+            let slacks = [
+                dense_values(&*c.curr_slack_x_l()),
+                dense_values(&*c.curr_slack_x_u()),
+                dense_values(&*c.curr_slack_s_l()),
+                dense_values(&*c.curr_slack_s_u()),
+            ];
+            let mults = [
+                dense_values(&*iv.z_l),
+                dense_values(&*iv.z_u),
+                dense_values(&*iv.v_l),
+                dense_values(&*iv.v_u),
+            ];
+            (slacks, mults)
+        };
+        let (Some(slacks), Some(mults)) = (
+            slacks.into_iter().collect::<Option<Vec<_>>>(),
+            mults.into_iter().collect::<Option<Vec<_>>>(),
+        ) else {
+            return delta;
+        };
+
+        for round in 0..self.max_mcc {
+            let probe_p = (ap + mcc::DELTA_ALPHA).min(1.0);
+            let probe_d = (ad + mcc::DELTA_ALPHA).min(1.0);
+
+            // Slack steps P_L^T Δx, −P_U^T Δx, P_L^T Δs, −P_U^T Δs.
+            // `make_new_zeroed` allocates without initializing: set every
+            // block the shift does not write.
+            let mut rhs = delta.make_new_zeroed();
+            rhs.x.set(0.0);
+            rhs.s.set(0.0);
+            rhs.y_c.set(0.0);
+            rhs.y_d.set(0.0);
+            let dslacks = {
+                let n = nlp.borrow();
+                let mut out: Vec<Option<Vec<Number>>> = Vec::with_capacity(4);
+                let mut proj = |p: &dyn pounce_linalg::Matrix,
+                                sign: Number,
+                                src: &dyn pounce_linalg::Vector,
+                                like: &dyn pounce_linalg::Vector| {
+                    let mut v = like.make_new();
+                    p.trans_mult_vector(sign, src, 0.0, &mut *v);
+                    out.push(dense_values(&*v));
+                };
+                proj(&*n.px_l(), 1.0, &*delta.x, &*rhs.z_l);
+                proj(&*n.px_u(), -1.0, &*delta.x, &*rhs.z_u);
+                proj(&*n.pd_l(), 1.0, &*delta.s, &*rhs.v_l);
+                proj(&*n.pd_u(), -1.0, &*delta.s, &*rhs.v_u);
+                out
+            };
+            let dmults = [
+                dense_values(&*delta.z_l),
+                dense_values(&*delta.z_u),
+                dense_values(&*delta.v_l),
+                dense_values(&*delta.v_u),
+            ];
+            let mut nnz = 0usize;
+            let mut ok_blocks = true;
+            {
+                let blocks: [&mut Box<dyn pounce_linalg::Vector>; 4] =
+                    [&mut rhs.z_l, &mut rhs.z_u, &mut rhs.v_l, &mut rhs.v_u];
+                for (k, blk) in blocks.into_iter().enumerate() {
+                    let (Some(ds), Some(dz)) = (dslacks[k].as_ref(), dmults[k].as_ref()) else {
+                        ok_blocks = false;
+                        break;
+                    };
+                    let mut t = vec![0.0; ds.len()];
+                    nnz +=
+                        gondzio_shift(&slacks[k], ds, &mults[k], dz, probe_p, probe_d, mu, &mut t);
+                    let Some(dv) = blk.as_any_mut().downcast_mut::<DenseVector>() else {
+                        ok_blocks = false;
+                        break;
+                    };
+                    dv.set_values(&t);
+                }
+            }
+            if !ok_blocks || nnz == 0 {
+                break;
+            }
+
+            let frozen_rhs = rhs.freeze();
+            let mut corr = frozen_rhs.make_new_zeroed();
+            // `alpha = +1`: the complementarity rows of K read
+            // `Z Δs + S Δz`, so this solves `Z Δs_c + S Δz_c = t` with the
+            // other rows of the system homogeneous.
+            let solved = self.pd_solver.borrow_mut().solve(
+                data,
+                cq,
+                nlp,
+                1.0,
+                0.0,
+                &frozen_rhs,
+                &mut corr,
+                false,
+                false,
+            );
+            if !solved {
+                break;
+            }
+            corr.add_one_vector(1.0, &delta, 1.0);
+            let cand = corr.freeze();
+            let (ap_new, ad_new) = alphas(&cand);
+            let gtd_new = gtd(&cand);
+            let accept = gondzio_accepts(gtd_cur, gtd_new, ap, ad, ap_new, ad_new);
+            tracing::debug!(target: "pounce::algorithm",
+                round, nnz, ap, ad, ap_new, ad_new, gtd_cur, gtd_new, accept,
+                "gondzio_mcc correction");
+            if !accept {
+                break;
+            }
+            delta = cand;
+            ap = ap_new;
+            ad = ad_new;
+            gtd_cur = gtd_new;
+            if ap >= mcc::STOP_ALPHA {
+                break;
+            }
+        }
+        delta
     }
 
     /// Affine (predictor) step — port of upstream's
@@ -442,6 +717,69 @@ mod tests {
     #[test]
     fn mehrotra_lower_combines_linearly() {
         assert_eq!(mehrotra_corrector_lower(1.0, 2.0, 0.5), 2.5);
+    }
+
+    /// gh#1324: each branch of the shift — in the box, below it, above it,
+    /// clipped both ways, and both trial factors non-positive.
+    #[test]
+    fn gondzio_shift_targets_only_out_of_box_pairs() {
+        let mu = 1.0;
+        // Trial products at ap = ad = 1: 1, 0.01, 15, 1e-9, 1e3, and
+        // (1 - 2)(1 - 2) with both factors negative.
+        let slack = [1.0, 0.1, 5.0, 1e-3, 100.0, 1.0];
+        let ds = [0.0, 0.0, 0.0, 0.0, 0.0, -2.0];
+        let z = [1.0, 0.1, 3.0, 1e-6, 10.0, 1.0];
+        let dz = [0.0, 0.0, 0.0, 0.0, 0.0, -2.0];
+        let mut t = [9.0; 6];
+        let nnz = gondzio_shift(&slack, &ds, &z, &dz, 1.0, 1.0, mu, &mut t);
+        assert_eq!(t[0], 0.0, "in the box");
+        assert!((t[1] - (0.1 - 0.01)).abs() < 1e-15, "below the box");
+        assert!((t[2] - (10.0 - 15.0)).abs() < 1e-12, "above the box");
+        assert!((t[3] - (0.1 - 1e-9)).abs() < 1e-15);
+        assert_eq!(t[4], -10.0, "clipped to -beta_max mu");
+        assert_eq!(t[5], 10.0, "both trial factors non-positive");
+        assert_eq!(nnz, 5);
+        // Probe step lengths enter the trial product.
+        let mut t1 = [0.0; 1];
+        gondzio_shift(&[1.0], &[-1.0], &[1.0], &[0.0], 0.95, 0.0, mu, &mut t1);
+        assert!((t1[0] - (0.1 - 0.05)).abs() < 1e-15);
+        // A non-finite target is dropped.
+        let mut t2 = [0.0; 1];
+        assert_eq!(
+            gondzio_shift(
+                &[Number::NAN],
+                &[0.0],
+                &[1.0],
+                &[0.0],
+                1.0,
+                1.0,
+                mu,
+                &mut t2
+            ),
+            0
+        );
+        assert_eq!(t2[0], 0.0);
+    }
+
+    /// gh#1324: every rejection branch of the acceptance test.
+    #[test]
+    fn gondzio_accepts_each_branch() {
+        // Accepted: descent kept, primal +0.1, dual unchanged.
+        assert!(gondzio_accepts(-1.0, -0.5, 0.3, 0.8, 0.4, 0.8));
+        // Descent lost.
+        assert!(!gondzio_accepts(-1.0, 0.0, 0.3, 0.8, 0.4, 0.8));
+        // Descent not required when the Newton step had none.
+        assert!(gondzio_accepts(0.5, 1.0, 0.3, 0.8, 0.4, 0.8));
+        // Primal gain below 0.25 * 0.25.
+        assert!(!gondzio_accepts(-1.0, -1.0, 0.3, 0.8, 0.36, 0.8));
+        assert!(gondzio_accepts(-1.0, -1.0, 0.3, 0.8, 0.3625, 0.8));
+        // Dual loss: floor is max(ad - 0.05, ad / 2).
+        assert!(gondzio_accepts(-1.0, -1.0, 0.3, 0.8, 0.4, 0.75));
+        assert!(!gondzio_accepts(-1.0, -1.0, 0.3, 0.8, 0.4, 0.74));
+        assert!(gondzio_accepts(-1.0, -1.0, 0.3, 0.06, 0.4, 0.03));
+        assert!(!gondzio_accepts(-1.0, -1.0, 0.3, 0.06, 0.4, 0.029));
+        // Non-finite candidate.
+        assert!(!gondzio_accepts(-1.0, Number::NAN, 0.3, 0.8, 0.4, 0.8));
     }
 
     #[test]

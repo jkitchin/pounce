@@ -9007,6 +9007,13 @@ impl IpoptApplication {
         if let Ok((v, true)) = self.options.get_bool_value("tail_soc", "") {
             builder.line_search.tail_soc = v;
         }
+        // `gondzio_mcc` / `max_mcc` (gh#1324).
+        if let Ok((v, true)) = self.options.get_bool_value("gondzio_mcc", "") {
+            builder.gondzio_mcc = v;
+        }
+        if let Some(v) = read_int("max_mcc") {
+            builder.max_mcc = v;
+        }
 
         // Inertia-correction / Jacobian-regularization constants (#191),
         // consumed by `PdPerturbationHandler`. Registered but never read.

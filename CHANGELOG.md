@@ -10,6 +10,24 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`gondzio_mcc`**, an NLP-arm option, default `no` (off), with `max_mcc`
+  (default 2) (gh#1324). When the primal fraction-to-the-boundary step
+  length of the Newton step is below 0.75, the step is probed 0.25 further;
+  every bound pair whose complementarity product there leaves
+  `[0.1μ, 10μ]` gets a shift back into the box (clipped to `10μ`), and the
+  correction solving the current primal-dual system with only those
+  complementarity rows on the right-hand side (existing factorization, one
+  back-solve, no function evaluations) is added to the step (Gondzio 1996;
+  Colombo & Gondzio 2008). It is kept only if barrier descent is preserved,
+  the primal step grows by at least 0.0625 and the dual step shrinks by no
+  more than `max(0.05, α_D/2)`; up to `max_mcc` rounds. The corrected step
+  still goes through the ordinary line search. `mu_strategy=monotone` only,
+  never with `mehrotra_algorithm`, switched off in restoration. On the
+  issue's 200-interval Van der Pol collocation model
+  (`crates/pounce-algorithm/tests/issue_1324_gondzio_mcc.rs`) it takes
+  13 → 12 iterations at `barrier_tol_factor=10` and 16 → 8 at `1000`, same
+  objective; the reporter measured 596 → 549 iterations over five
+  73k–127k-variable collocation NLPs.
 - **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
   wrapper binds the `PounceQp*` C API (native 0.17 and later, detected by
   `Pounce.supports_qp()`): `PounceCreateQp`, the objective, equality,
