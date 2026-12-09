@@ -2827,13 +2827,18 @@ The refusal names the check that fired, and after the early one the figure
 it gives is the factor alone, a lower bound on the peak. In an ordering race
 an arm over budget is skipped, not refused, as long as another arm fits.
 
-**The convex solvers' `max_wall_time` (`time_limit`) reaches FERAL's
-symbolic analysis**, whether or not either variable is set (gh#1265). The
-analysis polls it at safe points inside the ordering, the matching, the
-column counts, between ordering-race arms and in the finish, and stops once
-it has passed; the solve ends with `TimeLimit`. A numeric factorization
-already under way is not interrupted, and neither is the refactorization of
-a pattern whose analysis is already done.
+**`max_wall_time` reaches FERAL's factorization**, on the convex solvers
+(`time_limit`, gh#1265) and the NLP solver (gh#1325), whether or not either
+variable is set. The symbolic analysis polls it at safe points inside the
+ordering, the matching, the column counts, between ordering-race arms and in
+the finish. The numeric factorization polls it at every supernode boundary
+and, inside a front, at every dense panel boundary (feral 0.26). No
+factorization starts once it has passed, including the refactorization of a
+pattern whose analysis is cached. The solve then ends with `TimeLimit` or
+`Maximum_WallTime_Exceeded`. Not covered: the numeric scaling (MC64
+included) and the value permute that come before the first poll, and one
+dense panel's update over a very tall front. `max_cpu_time` is checked only
+between factorizations.
 
 **`POUNCE_FERAL_REPORT_SYMBOLIC` costs a second symbolic pass per pattern**,
 because feral's solver cannot take an analysis computed outside it. On the
