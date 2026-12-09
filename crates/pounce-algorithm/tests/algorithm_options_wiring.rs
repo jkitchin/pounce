@@ -248,6 +248,19 @@ fn gondzio_mcc_flows_through_to_assembled_search_dir() {
     assert!(!zero.effective_gondzio_mcc());
 }
 
+/// gh#1332: `gondzio_mcc_feasibility_gate` defaults to on and `no` reaches
+/// the builder.
+#[test]
+fn gondzio_mcc_feasibility_gate_flows_through() {
+    assert!(builder_from(|_| {}).gondzio_mcc_feasibility_gate);
+    let b = builder_from(|app| {
+        app.options_mut()
+            .set_string_value("gondzio_mcc_feasibility_gate", "no", true, false)
+            .unwrap();
+    });
+    assert!(!b.gondzio_mcc_feasibility_gate);
+}
+
 #[test]
 fn filter_reset_constants_flow_through() {
     let d = builder_from(|_| {}).line_search;

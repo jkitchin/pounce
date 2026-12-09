@@ -351,6 +351,9 @@ pub struct AlgorithmBuilder {
     pub gondzio_mcc: bool,
     /// `max_mcc` (gh#1324) — most corrections per iteration (default 2).
     pub max_mcc: Index,
+    /// `gondzio_mcc_feasibility_gate` (gh#1332) — whether `gondzio_mcc`
+    /// is held off far from feasibility (default true).
+    pub gondzio_mcc_feasibility_gate: bool,
     /// `fast_step_computation` — when true, [`PdSearchDirCalc`] accepts
     /// the search direction without the residual check and allows an
     /// inexact linear solve. Mirrors upstream's flag of the same name,
@@ -1320,6 +1323,7 @@ impl Default for AlgorithmBuilder {
             mehrotra_algorithm: false,
             gondzio_mcc: false,
             max_mcc: 2,
+            gondzio_mcc_feasibility_gate: true,
             fast_step_computation: false,
             kappa_sigma: 1e10,
             ftb_centrality_floor: crate::ftb_floor::DEFAULT_FTB_CENTRALITY_FLOOR,
@@ -1588,6 +1592,7 @@ impl AlgorithmBuilder {
         search_dir.mehrotra_algorithm = self.mehrotra_algorithm;
         search_dir.gondzio_mcc = self.effective_gondzio_mcc();
         search_dir.max_mcc = self.max_mcc;
+        search_dir.gondzio_mcc_feasibility_gate = self.gondzio_mcc_feasibility_gate;
         search_dir.fast_step_computation = self.fast_step_computation;
         self.build_inner(Some(search_dir))
     }
@@ -2094,6 +2099,7 @@ mod tests {
                             mehrotra_algorithm: false,
                             gondzio_mcc: false,
                             max_mcc: 2,
+                            gondzio_mcc_feasibility_gate: true,
                             fast_step_computation: false,
                             kappa_sigma: 1e10,
                             ftb_centrality_floor: crate::ftb_floor::DEFAULT_FTB_CENTRALITY_FLOOR,
