@@ -10,6 +10,63 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`gondzio_mcc`**, an NLP-arm option, default `no` (off), with `max_mcc`
+  (default 2) (gh#1324). When the primal fraction-to-the-boundary step
+  length of the Newton step is below 0.75, the step is probed 0.25 further;
+  every bound pair whose complementarity product there leaves
+  `[0.1μ, 10μ]` gets a shift back into the box (clipped to `10μ`), and the
+  correction solving the current primal-dual system with only those
+  complementarity rows on the right-hand side (existing factorization, one
+  back-solve, no function evaluations) is added to the step (Gondzio 1996;
+  Colombo & Gondzio 2008). It is kept only if barrier descent is preserved,
+  the primal step grows by at least 0.0625 and the dual step shrinks by no
+  more than `max(0.05, α_D/2)`; up to `max_mcc` rounds. The corrected step
+  still goes through the ordinary line search. `mu_strategy=monotone` only,
+  never with `mehrotra_algorithm`, switched off in restoration; set under a
+  strategy that drops it, the solve carries a `gondzio_mcc_ignored` warning.
+  On the
+  issue's 200-interval Van der Pol collocation model
+  (`crates/pounce-algorithm/tests/issue_1324_gondzio_mcc.rs`) it takes
+  13 → 12 iterations at `barrier_tol_factor=10` and 16 → 8 at `1000`, same
+  objective; the reporter measured 596 → 549 iterations over five
+  73k–127k-variable collocation NLPs. pounce adds one gate to the published
+  method: no correction while the constraint violation exceeds `100μ`.
+  Without it the fixture sweep (`mu_strategy=monotone`, no vs yes) took
+  `cresc4` (exact) from 69 iterations to the iteration limit,
+  `cute_hs99exp` (lbfgs) likewise, and `dallass` (lbfgs) to
+  `ErrorInStepComputation`. With it, 22 of 316 fixture-legs move outside the
+  `cc:` lines. Wins: `autocorr_bern55-06` lbfgs 945 (acceptable) → 31,
+  `cute_palmer8e` lbfgs 622 → 375, `dallass` lbfgs 174 → 80,
+  `manyineq_concave_qp` exact 28 → 20, `hs13_bigstart` both legs, `ssebnln`
+  lbfgs acceptable → succeeded. Losses: `pooling_rt2stp` exact ends at a
+  worse local point (f −4391.8 → −1114.4, acceptable level); `deb7` exact
+  loses its base solve (`Restoration_Failed`) and is rescued by the
+  second-opinion ladder, 114 → 619 iterations in total; `autocorr_bern55-06`
+  exact succeeded/72 → acceptable/78; `cresc4` lbfgs's second-opinion rescue
+  costs 307 → 1329 in total. On the `cc:` lines the lowered solves inherit
+  the option; no driver verdict changes. A local device that changes the
+  path: it can lengthen a solve as well as shorten it.
+- **Pounce.jl: `Pounce.ConicOptimizer`, an MOI optimizer for conic and QP
+  models.** It solves linear and convex quadratic objectives with variable
+  bounds and `Zeros`, `Nonnegatives`, second-order, exponential, power and PSD
+  cone constraints on the native matrix-form solver (native 0.17 and later), in
+  one copy like SCS.jl. MOI's conic form maps onto POUNCE's with the multipliers
+  unchanged in both senses; PSD rows are reordered from MOI's scaled upper
+  triangle to POUNCE's lower triangle, and power-cone rows from `(x, y, z)` to
+  POUNCE's `(z, x, y)`. A model with no cone but the orthant runs the QP pipeline,
+  so the active-set engine and presolve options apply. Infeasibility
+  certificates are verified before they are reported. On a native with #1319
+  the certificate is the library's checked one, which covers presolve's
+  verdicts through an unreduced re-solve; otherwise the wrapper checks the raw
+  ray: a Farkas ray's bound multipliers are rebuilt from its row multipliers,
+  and a recession ray must decrease the objective and respect the linear rows
+  and bounds, each test relative to the data's scale. On natives before #1320
+  the interior-point ray missed `A'y = z_lb` by 0.17% on a two-variable LP and
+  the active-set ray omitted the bound multipliers and its recession ray
+  `(1, 0)` left the feasible set; on natives before #1319 presolve's verdict
+  comes with a zero ray, reported as no certificate. MOI's conformance suite
+  passes in full apart from `LogDetCone` and `RootDetCone`, which bridge to PSD
+  mixed with exponential or power cones, a mix the native solver refuses.
 - **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
   wrapper binds the `PounceQp*` C API (native 0.17 and later, detected by
   `Pounce.supports_qp()`): `PounceCreateQp`, the objective, equality,
@@ -258,6 +315,19 @@ changes.
   `acceptor`, and needs HSL MC19 for `equilibration-based`. To keep the old
   behaviour, pass what actually ran: `nlp_scaling_method=gradient-based`,
   `alpha_for_y=primal`.
+- **Breaking for scripts that pass it: `fixed_variable_treatment=make_constraint`
+  is now refused (gh#1326).** It used to be accepted and then run as
+  `make_parameter` without a word, so the fixed variables were removed from
+  the problem instead of kept with an equality row each as in Ipopt, and the
+  starting point, iterates and multipliers differed from Ipopt's. It now stops
+  the solve with an error naming the issue: the CLI exits with code 2, and the
+  Python, C, Rust and Julia entry points report an invalid option. To keep the
+  old behaviour, drop the option or pass `fixed_variable_treatment=make_parameter`
+  (the default). Code ported from Ipopt.jl often sets `make_constraint` so that
+  fixed variables get duals. In POUNCE you can drop that line: the default
+  `make_parameter` already reports the fixed variables' bound multipliers.
+  Pounce.jl's own MOI test suite set it for this reason and no longer does.
+  `make_parameter_nodual` and `relax_bounds` are unaffected.
 - **The active-set SQP's step QPs reuse their inertia shift.** When the
   reduced Hessian is indefinite, each active-set step of a step QP
   factors its KKT, fails, and retries with `H + δI` for growing δ. Every
@@ -301,6 +371,25 @@ changes.
   factorization, to 1.008 s. A deadline that does not pass changes nothing:
   the fixture sweep moves 0 of 316 fixture-legs. `max_cpu_time` keeps its
   checks between factorizations.
+- **A genuine recession certificate was refused when a row touched it only
+  through one tiny component** (found in the #1317 review). The convex
+  certificate check measured each row's residual against the terms that row
+  sums. A row the ray reaches through a single small component has the
+  residual as its only term, so it read as a 100% violation however small.
+  `min −v₁ + v₂` over `v ≥ 0` and `v₂ <= 1` is unbounded. Its ray
+  `d = (1, 5.0e-9)` was reported with `verified = false` at margin ≈ 1, with or
+  without presolve. Under presolve the raw ray is zero, so `Pounce.ConicOptimizer`
+  reported `UNKNOWN_RESULT_STATUS`. Each row of `P`, `A` and `G` is now
+  measured against the larger of those terms and the row's largest coefficient.
+  The ray verifies, and `Pounce.ConicOptimizer` reports the native certificate
+  with or without presolve.
+  - The scale is per row, not the matrix's. A `1e-3` violation of a unit row
+    is still refused next to a `1e6` row.
+  - The Farkas check is unchanged.
+  - The fixture sweep is empty, 316 lines. It records no certificate verdicts,
+    so it says nothing about this change. The corpus's one unbounded convex
+    fixture, `farkas_far_feasible_no_box`, reports the same certificate and
+    margin before and after.
 - **`sqp_globalization` and `sqp_l1_penalty` help text described a fixed
   l1 penalty.** Under `sqp_globalization=l1-elastic` the penalty is
   adaptive: it starts at `sqp_l1_penalty`, rises each iteration to

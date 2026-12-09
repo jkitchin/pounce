@@ -566,3 +566,28 @@ fn alpha_for_y_acceptor_is_refused_and_alpha_for_y_tol_is_not() {
         "`alpha_for_y_tol` is implemented; stderr:\n{err}"
     );
 }
+
+/// gh#1326: `fixed_variable_treatment=make_constraint` used to run as
+/// `make_parameter`, with no word to the user. It is refused before the
+/// solve, on a model that has a fixed variable; the values pounce sets up as
+/// Ipopt does still solve that model.
+#[test]
+fn fixed_variable_treatment_make_constraint_is_refused_and_the_others_solve() {
+    let (code, err) = run(
+        "fixed_var_qp.nl",
+        "fvt_make_constraint",
+        &["fixed_variable_treatment=make_constraint"],
+    );
+    assert_eq!(code, Some(2), "stderr:\n{err}");
+    assert!(
+        err.contains("fixed_variable_treatment=make_constraint"),
+        "stderr:\n{err}"
+    );
+    assert!(err.contains("issues/1326"), "stderr:\n{err}");
+
+    for v in ["make_parameter", "make_parameter_nodual", "relax_bounds"] {
+        let opt = format!("fixed_variable_treatment={v}");
+        let (code, err) = run("fixed_var_qp.nl", &format!("fvt_{v}"), &[&opt]);
+        assert_eq!(code, Some(0), "`{v}` is implemented; stderr:\n{err}");
+    }
+}
