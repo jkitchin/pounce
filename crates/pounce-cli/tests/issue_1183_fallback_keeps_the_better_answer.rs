@@ -11,7 +11,8 @@
 //! residuals of `pounce_convex::RelativeKktResiduals`, on the model as
 //! declared — and the smaller error reports.
 //!
-//! One fixture per branch of the rule (`main.rs`, `convex_candidate_wins`):
+//! One fixture per branch of the rule (`main.rs`, `convex_candidate_wins`).
+//! Every row also passes `mu_min=1e-11` — see [`MU_MIN`] for why (gh#1336):
 //!
 //! | fixture | convex | NLP | reports | decided by |
 //! |---|---|---|---|---|
@@ -101,6 +102,18 @@ fn run(fixture: &str, opts: &[&str]) -> Run {
 
 const LBFGS: &str = "hessian_approximation=limited-memory";
 
+/// Every fixture here runs at a `tol` below `1.1e-10`, where — since gh#1336 —
+/// a defaulted `mu_min` is capped at `tol/(barrier_tol_factor+1)` and the NLP
+/// arm descends far enough to beat the convex point on all three (ETAMACRO
+/// `4.2e-11` → `1.9e-13`, ISRAEL `5.2e-14` → `3.1e-16`, AFIRO `5.5e-13` →
+/// `6.1e-17`), so no fixture reached the branch it was chosen for. Setting
+/// `mu_min` explicitly opts out of the cap (an explicit value is honoured, as
+/// upstream honours one) and reproduces the NLP arm these rows were measured
+/// on exactly; it does not reach the convex arm, which has no `mu_min`. These
+/// tests are about the comparison rule, not about how accurate the NLP arm
+/// can be made.
+const MU_MIN: &str = "mu_min=1e-11";
+
 fn status_lines(stdout: &str) -> Vec<&str> {
     stdout
         .lines()
@@ -118,7 +131,7 @@ fn a_more_accurate_convex_answer_is_kept() {
         // the winner — that branch is pinned in
         // `relative_gap_tol_closes_the_nlp_gap.rs`. This test is about the
         // comparison, so it keeps the NLP arm on Ipopt's own test.
-        let mut args = vec!["tol=5e-13", "relative_gap_tol=0"];
+        let mut args = vec!["tol=5e-13", "relative_gap_tol=0", MU_MIN];
         args.extend_from_slice(leg);
         let r = run("lp_etamacro.nl", &args);
         assert!(
@@ -252,7 +265,7 @@ fn a_failed_convex_answer_never_displaces_an_nlp_success() {
         // `1e-18`, not `1e-16`: since gh#1246 the convex arm certifies
         // `israel` at `1e-16` (presolve no longer hands it the bound sides
         // the rows imply), so nothing fell back there.
-        let mut args = vec!["tol=1e-18"];
+        let mut args = vec!["tol=1e-18", MU_MIN];
         args.extend_from_slice(leg);
         let r = run("lp_israel.nl", &args);
         let fb = r
@@ -284,7 +297,7 @@ fn a_failed_convex_answer_never_displaces_an_nlp_success() {
 /// other arm's, never upgraded to a success.
 #[test]
 fn when_both_fail_the_verdict_stays_honest() {
-    let r = run("lp_afiro.nl", &["tol=1e-20"]);
+    let r = run("lp_afiro.nl", &["tol=1e-20", MU_MIN]);
     let fb = r
         .report
         .convex_fallback
@@ -317,7 +330,10 @@ fn when_both_fail_the_verdict_stays_honest() {
 /// which answer it kept — the console counterpart of `convex_fallback`.
 #[test]
 fn the_comparison_is_announced() {
-    let r = run("lp_etamacro.nl", &["tol=5e-13", "relative_gap_tol=0"]);
+    let r = run(
+        "lp_etamacro.nl",
+        &["tol=5e-13", "relative_gap_tol=0", MU_MIN],
+    );
     let line = r
         .stderr
         .lines()

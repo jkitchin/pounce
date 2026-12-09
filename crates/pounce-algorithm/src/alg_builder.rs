@@ -716,6 +716,11 @@ pub struct MuOptions {
     pub mu_max: Number,
     pub mu_max_fact: Number,
     pub mu_min: Number,
+    /// Whether `mu_min` was set explicitly (gh#1336). Left at its default,
+    /// the outer μ update caps it at `tol/(barrier_tol_factor+1)` so a tight
+    /// `tol` stays certifiable (see `mu::tol_safe_mu_min`); an explicit value
+    /// is honoured as given, as upstream honours an explicit `mu_min`.
+    pub mu_min_user_set: bool,
     pub mu_target: Number,
     pub mu_linear_decrease_factor: Number,
     pub mu_superlinear_decrease_power: Number,
@@ -821,6 +826,7 @@ impl Default for MuOptions {
             mu_max: -1.0,
             mu_max_fact: 1e3,
             mu_min: 1e-11,
+            mu_min_user_set: false,
             mu_target: 0.0,
             mu_linear_decrease_factor: 0.2,
             mu_superlinear_decrease_power: 1.5,
@@ -1691,6 +1697,22 @@ impl AlgorithmBuilder {
         )
     }
 
+    /// The `mu_min` the outer μ update is built with (gh#1336): the option
+    /// value, capped at `tol/(barrier_tol_factor+1)` unless the user set it
+    /// explicitly. The restoration sub-IPM reads `self.mu.mu_min` raw for
+    /// its `100 * mu_min` safeguard and is unaffected.
+    pub fn outer_mu_min(&self) -> Number {
+        if self.mu.mu_min_user_set {
+            self.mu.mu_min
+        } else {
+            crate::mu::tol_safe_mu_min(
+                self.mu.mu_min,
+                self.conv_check.tol,
+                self.mu.barrier_tol_factor,
+            )
+        }
+    }
+
     fn build_inner(&self, search_dir: Option<PdSearchDirCalc>) -> AlgorithmBundle {
         let mu_update: Box<dyn crate::mu::r#trait::MuUpdate> = match self.mu_strategy {
             MuStrategyChoice::Monotone => {
@@ -1701,7 +1723,9 @@ impl AlgorithmBuilder {
                 if self.mu.mu_max > 0.0 {
                     m.mu_max = self.mu.mu_max;
                 }
-                m.mu_min = self.mu.mu_min;
+                // gh#1336: cap against `tol` so `tol <= 1e-11` stays
+                // certifiable (see `mu::tol_safe_mu_min`).
+                m.mu_min = self.outer_mu_min();
                 m.mu_target = self.mu.mu_target;
                 m.mu_linear_decrease_factor = self.mu.mu_linear_decrease_factor;
                 m.mu_superlinear_decrease_power = self.mu.mu_superlinear_decrease_power;
@@ -1720,7 +1744,7 @@ impl AlgorithmBuilder {
                 // sentinel as-is.
                 adaptive.mu_max = self.mu.mu_max;
                 adaptive.mu_max_fact = self.mu.mu_max_fact;
-                adaptive.mu_min = self.mu.mu_min;
+                adaptive.mu_min = self.outer_mu_min();
                 adaptive.mu_target = self.mu.mu_target;
                 adaptive.compl_inf_tol = self.conv_check.compl_inf_tol;
                 adaptive.mu_linear_decrease_factor = self.mu.mu_linear_decrease_factor;

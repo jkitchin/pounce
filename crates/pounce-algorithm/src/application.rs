@@ -8758,6 +8758,7 @@ impl IpoptApplication {
         }
         if let Some(v) = read_num("mu_min") {
             builder.mu.mu_min = v;
+            builder.mu.mu_min_user_set = true;
         }
         if let Some(v) = read_num("mu_target") {
             builder.mu.mu_target = v;
