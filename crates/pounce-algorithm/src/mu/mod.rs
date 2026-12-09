@@ -55,3 +55,56 @@ pub(crate) fn certificate_safe_mu_min(
 ) -> Number {
     mu_min.min(scaled_compl_inf_tol(compl_inf_tol, obj_scaling_factor) / (barrier_tol_factor + 1.0))
 }
+
+/// `mu_min` capped against the convergence `tol` (gh#1336) — the `tol` half
+/// of the certificate safety that [`certificate_safe_mu_min`] provides for
+/// `compl_inf_tol`.
+///
+/// The strict termination test bounds the (scaled) complementarity by `tol`,
+/// and on the central path every product sits at about μ. A floor at
+/// `mu_min = 1e-11` therefore pins the overall NLP error at `≈ 1e-11`, and the
+/// certificate is unreachable once `tol ≤ 1e-11`: the solve exits
+/// `Search_Direction_Becomes_Too_Small` (adaptive) or
+/// `Solved_To_Acceptable_Level` (monotone) on an iterate at the optimum.
+/// Upstream's monotone floor has no `mu_min` term at all — it stops at
+/// `min(tol, compl_inf_tol)/(barrier_tol_factor+1)` — and its option
+/// documentation gives `mu_min`'s effective value as
+/// `min(1e-11, min(tol, compl_inf_tol)/(barrier_tol_factor+1))`.
+///
+/// Applied once, by the builder, to the **outer** μ update only. `tol` is not
+/// folded into [`certificate_safe_mu_min`] because the restoration sub-IPM
+/// builds its own update with `mu_min = 100 · outer_mu_min` (read raw from the
+/// builder) and runs at the outer `tol`; capping there would pull that
+/// safeguard from `1e-9` to `9.09e-10` at default options. Here the cap only
+/// binds when `tol < mu_min·(barrier_tol_factor+1)` — `1.1e-10` at defaults —
+/// so every solve at a looser `tol` is untouched.
+pub(crate) fn tol_safe_mu_min(mu_min: Number, tol: Number, barrier_tol_factor: Number) -> Number {
+    if tol.is_finite() && tol > 0.0 {
+        mu_min.min(tol / (barrier_tol_factor + 1.0))
+    } else {
+        mu_min
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tol_safe_mu_min;
+
+    /// gh#1336: inert at every `tol` above `mu_min·(barrier_tol_factor+1)`
+    /// (so default-`tol` solves keep `mu_min = 1e-11` exactly), and binding
+    /// below it, where it lands on upstream's `tol/(barrier_tol_factor+1)`.
+    #[test]
+    fn tol_safe_mu_min_binds_only_below_the_cliff() {
+        for tol in [1e-4, 1e-6, 1e-8, 2e-10] {
+            assert_eq!(tol_safe_mu_min(1e-11, tol, 10.0), 1e-11, "tol={tol}");
+        }
+        for tol in [1e-10, 1e-11, 1e-12, 1e-14] {
+            let capped = tol_safe_mu_min(1e-11, tol, 10.0);
+            assert_eq!(capped, tol / 11.0, "tol={tol}");
+            assert!(capped < tol, "tol={tol}: floor must sit under tol");
+        }
+        // Degenerate `tol` leaves `mu_min` alone rather than zeroing it.
+        assert_eq!(tol_safe_mu_min(1e-11, 0.0, 10.0), 1e-11);
+        assert_eq!(tol_safe_mu_min(1e-11, f64::NAN, 10.0), 1e-11);
+    }
+}

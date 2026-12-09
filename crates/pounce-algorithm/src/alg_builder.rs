@@ -1696,7 +1696,13 @@ impl AlgorithmBuilder {
                 if self.mu.mu_max > 0.0 {
                     m.mu_max = self.mu.mu_max;
                 }
-                m.mu_min = self.mu.mu_min;
+                // gh#1336: cap against `tol` so `tol <= 1e-11` stays
+                // certifiable (see `mu::tol_safe_mu_min`).
+                m.mu_min = crate::mu::tol_safe_mu_min(
+                    self.mu.mu_min,
+                    self.conv_check.tol,
+                    self.mu.barrier_tol_factor,
+                );
                 m.mu_target = self.mu.mu_target;
                 m.mu_linear_decrease_factor = self.mu.mu_linear_decrease_factor;
                 m.mu_superlinear_decrease_power = self.mu.mu_superlinear_decrease_power;
@@ -1715,7 +1721,11 @@ impl AlgorithmBuilder {
                 // sentinel as-is.
                 adaptive.mu_max = self.mu.mu_max;
                 adaptive.mu_max_fact = self.mu.mu_max_fact;
-                adaptive.mu_min = self.mu.mu_min;
+                adaptive.mu_min = crate::mu::tol_safe_mu_min(
+                    self.mu.mu_min,
+                    self.conv_check.tol,
+                    self.mu.barrier_tol_factor,
+                );
                 adaptive.mu_target = self.mu.mu_target;
                 adaptive.compl_inf_tol = self.conv_check.compl_inf_tol;
                 adaptive.mu_linear_decrease_factor = self.mu.mu_linear_decrease_factor;
