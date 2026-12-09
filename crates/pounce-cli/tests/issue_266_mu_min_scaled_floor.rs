@@ -18,8 +18,9 @@
 //! issue's `c1e8.nl`): gradient-based scaling computes `df ≈ 8.3e-8`, just
 //! under the cliff. The iterate sits *at* the optimum — same x* as unscaled
 //! HS71 to ~1e-9 — yet pre-fix POUNCE exits
-//! `Search_Direction_Becomes_Too_Small` (code 400, outside AMPL's 0..99
-//! solved band, which discopt's status map reads as UNBOUNDED). Upstream
+//! `Search_Direction_Becomes_Too_Small` (then code 400, now 500 per gh #1337;
+//! either way outside AMPL's 0..99 solved band, which discopt's status map
+//! read as UNBOUNDED). Upstream
 //! Ipopt certifies the same file Optimal.
 //!
 //! Fixture provenance: written by Pyomo 6.10 from
@@ -121,7 +122,7 @@ fn assert_df_below_cliff(report: &SolveReport, ctx: &str) -> f64 {
 }
 
 /// The issue's headline row: HS71 × 1e8 at stock options must certify. Pre-fix
-/// this exits `Search_Direction_Becomes_Too_Small` (400) with the iterate
+/// this exits `Search_Direction_Becomes_Too_Small` (then 400, now 500) with the iterate
 /// sitting on the optimum, because μ cannot descend below the unconverted
 /// `mu_min = 1e-11` while the certificate needs `μ ≤ compl_inf_tol·df ≈
 /// 8.3e-12`.

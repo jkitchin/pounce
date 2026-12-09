@@ -57,7 +57,7 @@ fn sqp_arm_honors_max_wall_time() {
         r.solution.status,
         ApplicationReturnStatus::MaximumWallTimeExceeded
     );
-    assert_eq!(r.solution.solve_result_num, 400);
+    assert_eq!(r.solution.solve_result_num, 402); // Ipopt WALLTIME_EXCEEDED (gh #1337)
 }
 
 #[test]

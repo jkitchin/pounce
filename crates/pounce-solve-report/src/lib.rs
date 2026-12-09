@@ -1424,6 +1424,29 @@ fn empty_stats() -> StatisticsInfo {
 /// relative-violation threshold at `resto_inner_solver.rs` is what keeps
 /// that true. This mapping decides how a verdict is reported, not when it
 /// is reached.
+///
+/// The limit and step-failure exits use Ipopt's own codes, exactly
+/// (`AmplTNLP::finalize_solution`, Ipopt 3.14):
+///
+/// | status                           | code |
+/// |----------------------------------|-----:|
+/// | `MaximumIterationsExceeded`      | 400  |
+/// | `MaximumCpuTimeExceeded`         | 401  |
+/// | `MaximumWallTimeExceeded`        | 402  |
+/// | `UserRequestedStop`              | 403  |
+/// | `SearchDirectionBecomesTooSmall` | 500  |
+/// | `RestorationFailed`              | 501  |
+/// | `ErrorInStepComputation`         | 502  |
+///
+/// gh #1337: the first four rows and the tiny-step exit all used to be
+/// `400`, and `UserRequestedStop` was `502`. The tiny-step one is the
+/// consequential error: both Pyomo readers map the whole `400..=499` band
+/// to an iteration limit (`maxIterations` / `iterationLimit`), so a solve
+/// that stalled 28 iterations into `max_iter=3000` reached the caller as
+/// "raise the limit and retry", which cannot help it. Ipopt reports the
+/// same stall in the `500` failure band, and so does POUNCE now. Pyomo
+/// still cannot tell 401/402/403 from 400 — it reads only the band, as it
+/// does for Ipopt — but a consumer reading the code itself now can.
 pub fn status_to_solve_result_num(status: ApplicationReturnStatus) -> i32 {
     use ApplicationReturnStatus::*;
     match status {
@@ -1432,13 +1455,13 @@ pub fn status_to_solve_result_num(status: ApplicationReturnStatus) -> i32 {
         FeasiblePointFound => 2,
         InfeasibleProblemDetected => 200,
         DivergingIterates => 300,
-        SearchDirectionBecomesTooSmall => 400,
         MaximumIterationsExceeded => 400,
-        MaximumCpuTimeExceeded => 400,
-        MaximumWallTimeExceeded => 400,
-        UserRequestedStop => 502,
-        RestorationFailed => 500,
-        ErrorInStepComputation => 500,
+        MaximumCpuTimeExceeded => 401,
+        MaximumWallTimeExceeded => 402,
+        UserRequestedStop => 403,
+        SearchDirectionBecomesTooSmall => 500,
+        RestorationFailed => 501,
+        ErrorInStepComputation => 502,
         InvalidNumberDetected => 500,
         InternalError => 500,
         UnrecoverableException => 500,
@@ -1877,11 +1900,36 @@ mod tests {
             400,
             "iteration limit stays in the 400 range",
         );
-        assert_eq!(
-            status_to_solve_result_num(SearchDirectionBecomesTooSmall),
-            400,
+        assert_eq!(status_to_solve_result_num(RestorationFailed), 501);
+    }
+
+    /// gh #1337: the limit and step-failure exits carry Ipopt's own codes
+    /// (`AmplTNLP::finalize_solution`, Ipopt 3.14). In particular the
+    /// tiny-step exit is a *failure* (500), not a limit: in the 400 band
+    /// both Pyomo readers reported it as an iteration limit.
+    #[test]
+    fn limit_and_step_failure_codes_match_ipopt() {
+        use ApplicationReturnStatus::*;
+        for (status, ipopt) in [
+            (MaximumIterationsExceeded, 400),
+            (MaximumCpuTimeExceeded, 401),
+            (MaximumWallTimeExceeded, 402),
+            (UserRequestedStop, 403),
+            (SearchDirectionBecomesTooSmall, 500),
+            (RestorationFailed, 501),
+            (ErrorInStepComputation, 502),
+        ] {
+            assert_eq!(
+                status_to_solve_result_num(status),
+                ipopt,
+                "{status:?} must carry Ipopt's AMPL code",
+            );
+        }
+        let tiny = status_to_solve_result_num(SearchDirectionBecomesTooSmall);
+        assert!(
+            !(400..=499).contains(&tiny),
+            "the tiny-step exit must not read as an iteration limit",
         );
-        assert_eq!(status_to_solve_result_num(RestorationFailed), 500);
     }
 
     /// gh #591: an accepted (reduced-accuracy) solve must land in AMPL's
