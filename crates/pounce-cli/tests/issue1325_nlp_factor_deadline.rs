@@ -7,11 +7,11 @@
 //! installs the deadline, and the backend refuses to start any factorization
 //! once it has passed.
 //!
-//! What this does not bound is a numeric factor that is already running:
-//! FERAL's numeric phase does not poll its interrupt (feral 0.25), so the
-//! first factorization of a solve whose budget is shorter than that
-//! factorization still runs to completion. That half of the issue needs a
-//! FERAL change.
+//! feral 0.26 (feral#257) makes the numeric factorization poll the same
+//! deadline, so a factorization that is already running stops too. That is
+//! tested at the backend, in `pounce-feral/tests/issue1325_numeric_interrupt.rs`:
+//! a model whose factorization is long enough to show it is slow to build
+//! through the `.nl` reader.
 
 use std::path::PathBuf;
 use std::process::Command;

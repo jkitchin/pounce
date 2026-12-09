@@ -218,10 +218,9 @@ fn a_passed_deadline_stops_the_analysis() {
 }
 
 /// gh#1325: a deadline that passes after the pattern's analysis is cached
-/// stops its refactorizations too. FERAL reuses a cached analysis without
-/// consulting the interrupt, and its numeric phase never polls it, so the
-/// backend refuses to start a numeric factor once the deadline has passed —
-/// and only then: an armed deadline that has not passed changes nothing.
+/// stops its refactorizations too: the backend refuses to start a numeric
+/// factor once the deadline has passed, and only then. An armed deadline
+/// that has not passed changes nothing.
 #[test]
 fn a_cached_analysis_does_not_start_past_the_deadline() {
     let n = 400;

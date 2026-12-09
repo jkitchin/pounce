@@ -289,6 +289,18 @@ changes.
     23 s.
 
 ### Fixed
+- **`max_wall_time` now bounds a single KKT factorization on the NLP path
+  (gh#1325).** Only the convex arm passed its deadline to FERAL, so an NLP
+  solve's factorizations ran however late in the budget, and a factorization
+  longer than the whole budget ran to completion. `optimize_tnlp` now
+  installs the deadline from what `max_wall_time` leaves of the run. No
+  factorization starts once the deadline has passed, and with feral 0.26.0
+  (feral#257, now the pin) a running numeric factorization stops at its next
+  supernode or dense panel boundary. On MINLPLib `telecomsp_metro` at
+  `max_wall_time=1`, the time in POUNCE goes from 6.12 s, all of it one first
+  factorization, to 1.008 s. A deadline that does not pass changes nothing:
+  the fixture sweep moves 0 of 316 fixture-legs. `max_cpu_time` keeps its
+  checks between factorizations.
 - **`sqp_globalization` and `sqp_l1_penalty` help text described a fixed
   l1 penalty.** Under `sqp_globalization=l1-elastic` the penalty is
   adaptive: it starts at `sqp_l1_penalty`, rises each iteration to

@@ -137,34 +137,49 @@ supernode's worth of slack even when a single factorization would otherwise
 run for 44 s, and the proactive guard added for #254 becomes a cheap
 early-out on top of a hard mid-factorization bound.
 
-## Status (gh#1325)
+## Status (gh#1325): closed by feral 0.26.0
 
 feral 0.25 added `Solver::set_interrupt` / `feral::Interrupt::at`, which
-stops the **symbolic** analysis at its next safe point (gh#1265). Its numeric
-driver still never polls the interrupt. That is the remaining feral-side
-change. Until it ships, the first factorization of a solve whose budget is
-shorter than that factorization runs to completion.
+stopped only the **symbolic** analysis (gh#1265). feral 0.26.0 (feral#257)
+makes the numeric factorization poll the same `Interrupt`:
 
-The pounce side is done:
+- at every supernode boundary, in the sequential and the parallel driver;
+- inside a front, at every dense panel boundary (every 16 pivots in the
+  unblocked kernel).
+
+It returns `FeralError::Interrupted { stage }` with `stage` `"numeric"` or
+`"numeric_front"`. After an interrupt no factor is stored and the cached
+analysis stays valid. This re-lands the numeric half of the parked
+feral#194 / PR #195 on the 0.25 surface, not a second mechanism.
+
+The pounce side:
 
 - `IpoptApplication::optimize_tnlp` installs `pounce_feral::factor_deadline`
   from what `max_wall_time` leaves of the run (`run_time_left`, gh#1176).
-  Before this only the convex drivers installed it, so on the NLP path even
-  the symbolic phase was not interruptible. Wall time only: the interrupt is
-  an `Instant`, and `max_cpu_time` keeps its between-factorization checks.
-- `FeralSolverInterface::factor` refuses to start a factorization once that
-  deadline has passed, on a new pattern or a cached one, and returns
-  `FatalError`. FERAL reuses a cached analysis without consulting the
-  interrupt, so this check is the only thing that stops it. The caller's
-  post-KKT `deadline_status()` check turns the failure into
-  `Maximum_WallTime_Exceeded`, as it already did for the between-operation
-  abort.
-- With a deadline armed that does not pass, nothing changes:
-  `crates/pounce-feral/tests/issue1249_preanalysis.rs` and
-  `crates/pounce-cli/tests/issue1325_nlp_factor_deadline.rs` hold the factor,
-  the inertia and the solve to the bit.
+  Before this only the convex drivers installed it. Wall time only: the
+  interrupt is an `Instant`, and `max_cpu_time` keeps its
+  between-factorization checks.
+- `FeralSolverInterface::factor` does not start a factorization once the
+  deadline has passed. FERAL would stop it at its first poll, but only after
+  the numeric scaling (MC64 included) and the value permute, which come
+  before the first check.
+- Either way the backend returns `FatalError`, and the post-KKT
+  `deadline_status()` check turns that into `Maximum_WallTime_Exceeded`,
+  exactly as it does for the between-operation abort.
 
-When feral's numeric phase polls the interrupt, the mapping is already in
-place: `FactorStatus::FatalError(FeralError::Interrupted { .. })` maps to
-`ESymSolverStatus::FatalError` in `pounce-feral`, and the same deadline check
-ends the solve.
+Measured, feral 0.25.0 → 0.26.0, x86_64, 4 cores:
+
+- MINLPLib `telecomsp_metro` (the continuous relaxation: KKT order 13 940)
+  at `max_wall_time=1`: 6.12 s → **1.008 s** in POUNCE, 0 iterations, the
+  stop logged as `numeric_front`. At `max_wall_time=3` it spends 3.015 s.
+- `crates/pounce-feral/tests/issue1325_numeric_interrupt.rs`: a 3-D
+  Laplacian (n = 46 656) whose warm refactorization takes about 1 s. With a
+  deadline of a tenth of that, it returns after 107 ms on 0.26.0 and after
+  the full 1.0 s on 0.25.0, where the test fails.
+- Fixture sweep: 0 of 316 fixture-legs move, both legs. An unarmed or
+  unexpired interrupt is bit-identical, which
+  `issue1249_preanalysis.rs` and `pounce-cli/tests/issue1325_nlp_factor_deadline.rs`
+  also hold to the bit.
+
+What remains unbounded: work before the first poll (numeric scaling, MC64,
+the value permute), and one dense panel's trailing update over a tall front.
