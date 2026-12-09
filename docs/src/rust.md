@@ -213,8 +213,11 @@ the entire top-level solve: equilibration/HSDE retries, active-set homotopy and
 phase-1, feasibility probes, seeded retries, and LP crossover do not receive a
 fresh budget. Batch entries are separate top-level solves and each receives
 the full duration. Expiration returns `QpStatus::TimeLimit` with the latest
-finite iterate; a linear-system factorization already in flight is not
-interruptible, so the solve may overshoot by one factorization.
+finite iterate. The deadline also reaches FERAL, which stops a
+factorization already in flight at its next supernode or dense panel
+boundary (feral 0.26), so the overshoot is about one panel rather than one
+factorization. Work before the first poll, such as the numeric scaling, is
+not covered.
 
 These are public API additions. Downstream exhaustive `QpOptions { ... }`
 literals must initialize `time_limit` (or use `..QpOptions::default()`), and
