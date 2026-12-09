@@ -254,6 +254,14 @@ pub struct ModelMaps {
     /// For each of the model's rows, its position among the inequality rows,
     /// or `None` for an equality row.
     pub full_g_to_d: Vec<Option<usize>>,
+    /// Equality rows the engine added that have no model row: each pins one
+    /// of the model's variables at its fixed value, as
+    /// `fixed_variable_treatment=make_constraint` does (gh#1326). For each,
+    /// its position among the equality rows and the model index of the
+    /// variable it pins. The variable stays an engine variable, as under
+    /// `relax_bounds`, and is reported `FIXED`. Empty under every other
+    /// treatment, and for every engine that has no such rows.
+    pub pinned: Vec<(usize, usize)>,
 }
 
 impl ModelMaps {
@@ -322,6 +330,25 @@ impl ModelMaps {
                     return Err(format!(
                         "model maps: the row map names {block} row {p} twice or out of {}",
                         seen.len()
+                    ));
+                }
+            }
+        }
+        // Rows pinning a variable (make_constraint) have no model row; they
+        // are named by the variable they pin instead.
+        for &(p, var) in &self.pinned {
+            if var >= self.n_full_x {
+                return Err(format!(
+                    "model maps: equality row {p} pins variable {var}, out of {}",
+                    self.n_full_x
+                ));
+            }
+            match seen_c.get_mut(p) {
+                Some(slot) if !*slot => *slot = true,
+                _ => {
+                    return Err(format!(
+                        "model maps: pinning row {p} is named twice or out of {}",
+                        seen_c.len()
                     ));
                 }
             }
@@ -506,6 +533,7 @@ mod tests {
             var_x_to_full_x: vec![0, 2],
             full_g_to_c: vec![None, Some(0)],
             full_g_to_d: vec![Some(0), None],
+            pinned: vec![],
         }
     }
 
@@ -620,6 +648,52 @@ mod tests {
             ..maps()
         };
         assert!(m.check(&DIMS).unwrap_err().contains("unnamed"));
+    }
+
+    /// gh#1326: an engine equality row with no model row passes when it is
+    /// named as pinning a model variable, and is refused when the pin is
+    /// out of range or claims a row twice.
+    #[test]
+    fn a_pinning_row_is_named_by_its_variable() {
+        // Three model variables, the engine keeping 0 and 2; one model row,
+        // the engine's only inequality. The engine's only equality row has
+        // no model row: it pins model variable 1.
+        let pinned = ModelMaps {
+            n_full_x: 3,
+            var_x_to_full_x: vec![0, 2],
+            full_g_to_c: vec![None],
+            full_g_to_d: vec![Some(0)],
+            pinned: vec![(0, 1)],
+        };
+        assert_eq!(pinned.check(&DIMS), Ok(()));
+        let m = ModelMaps {
+            pinned: vec![],
+            ..pinned.clone()
+        };
+        assert!(m.check(&DIMS).unwrap_err().contains("unnamed"));
+        let m = ModelMaps {
+            pinned: vec![(0, 3)],
+            ..pinned.clone()
+        };
+        assert!(m.check(&DIMS).unwrap_err().contains("pins variable 3"));
+        let m = ModelMaps {
+            pinned: vec![(0, 1), (0, 2)],
+            ..pinned.clone()
+        };
+        assert!(
+            m.check(&DIMS)
+                .unwrap_err()
+                .contains("named twice or out of")
+        );
+        let m = ModelMaps {
+            pinned: vec![(1, 1)],
+            ..pinned
+        };
+        assert!(
+            m.check(&DIMS)
+                .unwrap_err()
+                .contains("named twice or out of")
+        );
     }
 
     #[test]

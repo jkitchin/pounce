@@ -23,8 +23,9 @@
 //! free (its optimum `x_f = 1` does not depend on `p`), which is what makes
 //! every case below comparable to one closed form.
 //!
-//! `make_constraint` is not a case of its own: it is refused before the
-//! solve (gh#1326, `unimplemented_options::UNIMPLEMENTED_VALUES`).
+//! `make_constraint` (gh#1326) keeps the fixed column as a variable pinned
+//! by an appended equality row the session has no user name for; its step
+//! is checked below like the other two.
 
 // Test code: a panicking unwrap/expect is the test failing, as intended.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -288,6 +289,20 @@ fn step_reads_exactly_zero_for_a_fixed_variable_kept_by_relax_bounds() {
     }
 }
 
+/// `make_constraint` (gh#1326) keeps the fixed column, unbounded, and pins it
+/// with an equality row appended after the user's pin row. The session must
+/// accept that row (it has no user row, and the model maps used to refuse
+/// it as unnamed), leave the user's pin at its own c-block position, and
+/// read 0 for the fixed slot.
+#[test]
+fn step_with_a_fixed_variable_pinned_by_make_constraint() {
+    for l in &LAYOUTS {
+        let dx = step(l, true, Some("make_constraint"));
+        assert_eq!(dx[l.f], 0.0, "the fixed slot under make_constraint: {dx:?}");
+        assert_step(l, dx, "make_constraint");
+    }
+}
+
 /// No fixed column: var-x and full-x coincide, so this is the branch that
 /// was always right, kept so a fix to the other cannot break it.
 #[test]
@@ -297,11 +312,11 @@ fn step_is_unchanged_with_nothing_fixed() {
     }
 }
 
-/// gh#1326: `make_constraint` used to be accepted and run as
-/// `make_parameter`. It is refused at solve time with `Invalid_Option`
-/// (-12) through the C API too.
+/// gh#1326: `make_constraint` solves through `IpoptSolve` (it was briefly
+/// refused with `Invalid_Option`, -12, by gh#1329). Its parity with Ipopt
+/// is in `issue1326_make_constraint.rs`.
 #[test]
-fn make_constraint_is_refused_not_run_as_make_parameter() {
+fn make_constraint_solves_through_the_c_api() {
     let l = &LAYOUTS[0];
     let mut xl = [-1e20; 3];
     let mut xu = [1e20; 3];
@@ -352,8 +367,7 @@ fn make_constraint_is_refused_not_run_as_make_parameter() {
         )
     };
     unsafe { FreeIpoptProblem(prob) };
-    assert_eq!(
-        status, -12,
-        "make_constraint must be refused (Invalid_Option)"
-    );
+    assert_eq!(status, 0, "make_constraint must solve");
+    assert!((x[l.a] - P / 2.0).abs() < 1e-6, "x = {x:?}");
+    assert!((x[l.b] - P).abs() < 1e-6 && x[l.f] == 1.0, "x = {x:?}");
 }

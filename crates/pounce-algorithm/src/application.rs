@@ -1603,14 +1603,12 @@ impl IpoptApplication {
     /// defaults coincide, so it only diverges for a caller who sets them, and
     /// nothing reported the difference.
     ///
-    /// `make_parameter_nodual` sets the problem up as `make_parameter`, as
-    /// Ipopt does; its one difference, not reporting the fixed variables'
-    /// bound multipliers, is [`Self::reports_fixed_var_duals`].
-    /// `make_constraint` is not implemented and never reaches this match:
-    /// it is refused before the solve (`unimplemented_options::
-    /// UNIMPLEMENTED_VALUES`, gh#1326). The adapter auto-retries to
-    /// `relax_bounds` when `make_parameter` would leave `n_x_var < n_c`
-    /// (upstream `IpTNLPAdapter.cpp:623-633`).
+    /// `make_parameter_nodual` is `make_parameter` here, as upstream; it
+    /// differs only in not reporting the fixed variables' bound multipliers
+    /// ([`Self::reports_fixed_var_duals`]). `make_constraint` keeps fixed
+    /// variables and pins each by an appended equality row (gh#1326). The
+    /// adapter auto-retries to `relax_bounds` when `make_parameter` would
+    /// leave `n_x_var < n_c` (upstream `IpTNLPAdapter.cpp:623-633`).
     fn adapter_options(&self) -> (Number, Number, FixedVarTreatment) {
         let lo_inf = self
             .options
@@ -1632,6 +1630,7 @@ impl IpoptApplication {
             .as_deref()
         {
             Some("relax_bounds") => FixedVarTreatment::RelaxBounds,
+            Some("make_constraint") => FixedVarTreatment::MakeConstraint,
             _ => FixedVarTreatment::MakeParameter,
         };
         (lo_inf, up_inf, fixed_treatment)
@@ -3216,6 +3215,15 @@ impl IpoptApplication {
             }
             _ => ws.bounds,
         };
+        // A `make_constraint` variable (gh#1326) is unbounded in the
+        // algorithm and pinned by a row: it reads `Fixed`, as a removed one
+        // does.
+        let mut bounds = bounds;
+        if bounds.len() == nlp.n_full_x() as usize {
+            for (_, _, full) in nlp.make_constraint_rows() {
+                bounds[full] = pounce_qp::BoundStatus::Fixed;
+            }
+        }
         pounce_qp::WorkingSet {
             bounds,
             constraints: working_set_rows_to_user(nlp, ws.constraints),
@@ -9476,7 +9484,7 @@ pub fn map_block_structure_to_kkt(
         ));
     }
     let n_x = cls.x_not_fixed_map.len();
-    let n_c = cls.c_map.len();
+    let n_c = cls.n_c as usize;
     let n_d = cls.d_map.len();
     let mut labels = Vec::with_capacity(n_x + 2 * n_d + n_c);
     for &full in &cls.x_not_fixed_map {
@@ -9487,6 +9495,11 @@ pub fn map_block_structure_to_kkt(
     }
     for &full in &cls.c_map {
         labels.push(con_blocks[full as usize]); // equality dual
+    }
+    // `make_constraint` rows (gh#1326): each pins one variable, so its dual
+    // takes that variable's block.
+    for &full in &cls.x_fixed_rows {
+        labels.push(var_blocks[full as usize]);
     }
     for &full in &cls.d_map {
         labels.push(con_blocks[full as usize]); // inequality dual
@@ -10851,13 +10864,40 @@ fn sqp_warm_start_to_algorithm(nlp: &dyn IpoptNlp, w: &mut crate::sqp::SqpIterat
     if let Some(x) = to_alg(&w.x, &|x, dj| x * dj) {
         w.x = x;
     }
+    // A `make_constraint` variable (gh#1326) is unbounded in the algorithm and
+    // pinned by row `m_eq_user + k`; the user's `z_L − z_U` for it seeds that
+    // row instead. From its stationarity row `∇f + Jᵀλ + λ_row = z_L − z_U`
+    // with `z_L − z_U = ∇f + Jᵀλ` (make_parameter's split), `λ_row` is
+    // `−(z_L − z_U)`, in the row `d·(x − x̄)` of the scaled TNLP.
+    let fixed_rows = nlp.make_constraint_rows();
+    let user_lambda_x = w.lambda_x.clone();
     if let Some(lx) = to_alg(&w.lambda_x, &|z, dj| z * obj_scal / dj) {
         w.lambda_x = lx;
+        for &(_, col, _) in &fixed_rows {
+            if let Some(v) = w.lambda_x.get_mut(col) {
+                *v = 0.0;
+            }
+        }
     }
     if w.lambda_g.len() == m_full {
         let cs = nlp.c_scale_vec();
         let ds = nlp.d_scale_vec();
-        let mut y = vec![0.0; m_full];
+        // Algorithm rows: `[c; d]`, `c` being the user's equality rows and
+        // then the `make_constraint` rows. Sized by the user's row count,
+        // this indexed past its end once those rows exist (gh#1326).
+        let mut y = vec![0.0; m_eq + nlp.m_ineq() as usize];
+        for &(row, col, full) in &fixed_rows {
+            let lam_x = if user_lambda_x.len() == n_full {
+                user_lambda_x[full]
+            } else if user_lambda_x.len() == n_alg {
+                user_lambda_x[col]
+            } else {
+                0.0
+            };
+            let dj = cols[col].1;
+            let s = cs.as_ref().map_or(1.0, |v| v[row]);
+            y[row] = -lam_x / dj / s * obj_scal;
+        }
         for (i, &lam) in w.lambda_g.iter().enumerate() {
             let i = i as Index;
             if let Some(k) = nlp.full_g_to_c_block(i) {
@@ -10874,19 +10914,29 @@ fn sqp_warm_start_to_algorithm(nlp: &dyn IpoptNlp, w: &mut crate::sqp::SqpIterat
     }
     if let Some(ws) = w.working.as_mut() {
         ws.constraints = working_set_rows_to_algorithm(nlp, std::mem::take(&mut ws.constraints));
+        // A `make_constraint` variable is unbounded in the algorithm: the
+        // user's `Fixed` for it is carried by its row, not its bounds.
+        if ws.bounds.len() == n_alg {
+            for &(_, col, _) in &fixed_rows {
+                ws.bounds[col] = pounce_qp::BoundStatus::Inactive;
+            }
+        }
     }
 }
 
 /// Algorithm row `k` of the `[c; d]` constraint vector → user `g` row, or
-/// `None` when the NLP's row count does not describe a full split.
-fn algorithm_rows_to_user(nlp: &dyn IpoptNlp) -> Option<Vec<usize>> {
+/// `None` for that row when it is a `make_constraint` row (gh#1326), which
+/// pins a variable and has no user row. `None` overall when the NLP's row
+/// count does not describe a full split.
+fn algorithm_rows_to_user(nlp: &dyn IpoptNlp) -> Option<Vec<Option<usize>>> {
     let m_full = nlp.n_full_g() as usize;
     let m_eq = nlp.m_eq() as usize;
     let m_alg = m_eq + nlp.m_ineq() as usize;
-    if m_full != m_alg {
+    let fixed_rows = nlp.make_constraint_rows();
+    if m_full + fixed_rows.len() != m_alg {
         return None;
     }
-    let mut map = vec![usize::MAX; m_alg];
+    let mut map: Vec<Option<usize>> = vec![None; m_alg];
     for i in 0..m_full {
         let k = if let Some(k) = nlp.full_g_to_c_block(i as Index) {
             k as usize
@@ -10895,10 +10945,17 @@ fn algorithm_rows_to_user(nlp: &dyn IpoptNlp) -> Option<Vec<usize>> {
         } else {
             return None;
         };
-        if k >= m_alg || map[k] != usize::MAX {
+        if k >= m_alg || map[k].is_some() {
             return None;
         }
-        map[k] = i;
+        map[k] = Some(i);
+    }
+    // Every algorithm row is now a user row or a `make_constraint` row.
+    if fixed_rows
+        .iter()
+        .any(|&(k, _, _)| k >= m_alg || map[k].is_some())
+    {
+        return None;
     }
     Some(map)
 }
@@ -10914,9 +10971,13 @@ fn working_set_rows_to_user(
 ) -> Vec<pounce_qp::ConsStatus> {
     match algorithm_rows_to_user(nlp) {
         Some(map) if map.len() == rows.len() => {
-            let mut user = vec![pounce_qp::ConsStatus::Inactive; rows.len()];
+            // `make_constraint` rows have no user row and are left out; the
+            // variable each pins reads `Fixed` in the bounds instead.
+            let mut user = vec![pounce_qp::ConsStatus::Inactive; nlp.n_full_g() as usize];
             for (k, &i) in map.iter().enumerate() {
-                user[i] = rows[k];
+                if let Some(i) = i {
+                    user[i] = rows[k];
+                }
             }
             user
         }
@@ -10930,7 +10991,12 @@ fn working_set_rows_to_algorithm(
     rows: Vec<pounce_qp::ConsStatus>,
 ) -> Vec<pounce_qp::ConsStatus> {
     match algorithm_rows_to_user(nlp) {
-        Some(map) if map.len() == rows.len() => map.iter().map(|&i| rows[i]).collect(),
+        // A user working set has one status per user row; a
+        // `make_constraint` row pins its variable, so it is an equality.
+        Some(map) if map.iter().flatten().count() == rows.len() => map
+            .iter()
+            .map(|i| i.map_or(pounce_qp::ConsStatus::Equality, |i| rows[i]))
+            .collect(),
         _ => rows,
     }
 }
@@ -11163,6 +11229,8 @@ mod block_structure_tests {
             full_to_var: vec![0, -1, 1],
             x_l_map: vec![],
             x_u_map: vec![],
+            x_fixed_rows: vec![],
+            x_fixed_row_vals: vec![],
             n_c: 2,
             c_map: vec![0, 3],
             n_d: 2,
@@ -11192,6 +11260,32 @@ mod block_structure_tests {
                 6, -1, // slacks, in d order (rows 1 and 2)
                 5, 8, // equality duals, in c order (rows 0 and 3)
                 6, -1, // inequality duals, same order as their slacks
+            ]
+        );
+    }
+
+    /// gh#1326: under `make_constraint` the fixed variable stays in `x` and
+    /// its pinning row's dual follows the user's equality duals, carrying the
+    /// variable's own block label.
+    #[test]
+    fn make_constraint_row_dual_takes_its_variable_s_block() {
+        let mut cls = classification();
+        cls.n_x_fixed = 0;
+        cls.x_not_fixed_map = vec![0, 1, 2];
+        cls.x_fixed_map = vec![];
+        cls.x_fixed_vals = vec![];
+        cls.full_to_var = vec![0, 1, 2];
+        cls.x_fixed_rows = vec![1];
+        cls.x_fixed_row_vals = vec![0.0];
+        cls.n_c = 3;
+        let labels = map_block_structure_to_kkt(&cls, &[7, 99, -1], &[5, 6, -1, 8]).unwrap();
+        assert_eq!(
+            labels,
+            vec![
+                7, 99, -1, // x: all three, the fixed one included
+                6, -1, // slacks
+                5, 8, 99, // equality duals: rows 0 and 3, then x1's pin
+                6, -1, // inequality duals
             ]
         );
     }

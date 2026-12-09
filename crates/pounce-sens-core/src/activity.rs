@@ -100,8 +100,10 @@
 //! user TNLP's full variable count and `row_*` arrays its full
 //! constraint count. A variable removed internally by
 //! `fixed_variable_treatment = make_parameter` (`lb == ub`, the
-//! default) reports [`FIXED`] at its own user index, and an equality
-//! constraint reports [`EQUALITY`], so user indices never shift.
+//! default) reports [`FIXED`] at its own user index, as does one kept
+//! under `make_constraint` and pinned by an engine row
+//! ([`ModelMaps::pinned`], gh#1326), and an equality constraint reports
+//! [`EQUALITY`], so user indices never shift.
 
 use std::rc::Rc;
 
@@ -568,6 +570,12 @@ pub fn compute<E: BarrierIterate + ?Sized>(bs: &E) -> Result<ActivityReport, Str
     for (i, e) in vars.iter().enumerate() {
         var_full[maps.var_x_to_full_x[i]] = *e;
     }
+    // A variable pinned by an engine row (make_constraint, gh#1326) is an
+    // engine variable with no bounds, which would read UNBOUNDED; the model
+    // fixed it, so it reads FIXED, as a removed one does.
+    for &(_, var) in &maps.pinned {
+        var_full[var] = fixed_entry;
+    }
 
     let equality_entry = Entry {
         status: EQUALITY,
@@ -706,8 +714,10 @@ pub enum ReducedActivityError {
 ///
 /// # Edge cases
 ///
-/// * A [`FIXED`] variable has no column in the factor: status
-///   [`FIXED`], `NaN` curvature and ratio, as in the report.
+/// * A [`FIXED`] variable — removed, with no column in the factor, or
+///   kept under `make_constraint` and pinned by an engine row — is not
+///   re-measured: status [`FIXED`], `NaN` curvature and ratio, as in the
+///   report.
 /// * A variable with no finite bound gets its `q_i^red` (it is
 ///   well-defined and already paid for) but status [`UNBOUNDED`] and a
 ///   `NaN` ratio: there is no bound question to answer.
@@ -753,7 +763,9 @@ pub fn reduced_activity<E: BarrierIterate + ?Sized>(
         if i >= n_full_x {
             return Err(ReducedActivityError::OutOfRange { got: i, n_full_x });
         }
-        rows.push(full_x_to_var_x[i]);
+        // A pinned variable (make_constraint) reads FIXED, as a removed one.
+        let pinned = maps.pinned.iter().any(|&(_, var)| var == i);
+        rows.push(if pinned { None } else { full_x_to_var_x[i] });
     }
 
     let obj_scale = scaling.objective;
@@ -1308,6 +1320,7 @@ mod tests {
                 var_x_to_full_x: vec![0, 1],
                 full_g_to_c: vec![None, None],
                 full_g_to_d: vec![Some(0), Some(1)],
+                pinned: vec![],
             })
         }
         fn scaling(&self) -> EngineScaling {

@@ -94,6 +94,10 @@ pub struct PlanConfig {
     pub feas_tol: Number,
     /// Cap on fixed-point sweeps over the candidate rows.
     pub max_passes: usize,
+    /// Fold variables the declared box pins (shape 1) into constants. Off
+    /// under `fixed_variable_treatment=make_constraint` (gh#1326), which
+    /// wants them kept as variables for the solver to pin with a row.
+    pub fold_box_pinned: bool,
 }
 
 impl Default for PlanConfig {
@@ -103,6 +107,7 @@ impl Default for PlanConfig {
             coeff_tol: 1e-12,
             feas_tol: 1e-8,
             max_passes: 50,
+            fold_box_pinned: true,
         }
     }
 }
@@ -367,6 +372,9 @@ pub fn build_plan(input: &PlanInput<'_>, cfg: &PlanConfig) -> EliminationPlan {
     // classification) is what lets a three-term row with one fixed
     // variable become a two-term row the aggregation can consume.
     for j in 0..n {
+        if !cfg.fold_box_pinned {
+            break;
+        }
         let (lo, hi) = (bounds.lo[j], bounds.hi[j]);
         if !lo.is_finite() || !hi.is_finite() {
             continue;
@@ -797,6 +805,9 @@ mod tests {
             self
         }
         fn plan(&self) -> EliminationPlan {
+            self.plan_with(&PlanConfig::default())
+        }
+        fn plan_with(&self, cfg: &PlanConfig) -> EliminationPlan {
             build_plan(
                 &PlanInput {
                     n_vars: self.n,
@@ -809,7 +820,7 @@ mod tests {
                     x_l: &self.x_l,
                     x_u: &self.x_u,
                 },
-                &PlanConfig::default(),
+                cfg,
             )
         }
     }
@@ -831,6 +842,31 @@ mod tests {
                 f.g_l[r]
             );
         }
+    }
+
+    /// gh#1326: a variable the box fixes is folded into a constant by
+    /// default (shape 1), and with it a three-term row becomes a two-term
+    /// one the aggregation consumes. Under `fixed_variable_treatment=
+    /// make_constraint` (`fold_box_pinned = false`) it stays a variable, for
+    /// the solver to pin with a row, and the row stays three-term.
+    #[test]
+    fn a_box_fixed_variable_is_kept_when_folding_is_off() {
+        let f = Fixture::new(3)
+            .bounds(2, 0.5, 0.5)
+            .eq(&[(0, 1.0), (1, 1.0), (2, 1.0)], 4.0);
+        let folded = f.plan();
+        assert_eq!(folded.report.n_constant_vars, 1);
+        assert_eq!(folded.recovery[2], VarRecovery::Constant(0.5));
+        let kept = f.plan_with(&PlanConfig {
+            fold_box_pinned: false,
+            ..PlanConfig::default()
+        });
+        assert_eq!(kept.report.n_constant_vars, 0);
+        assert!(
+            matches!(kept.recovery[2], VarRecovery::Kept(_)),
+            "{:?}",
+            kept.recovery
+        );
     }
 
     #[test]

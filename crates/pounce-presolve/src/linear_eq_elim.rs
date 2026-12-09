@@ -538,6 +538,7 @@ impl LinearEqElimTnlp {
         let cfg = PlanConfig {
             feas_tol: self.opts.certify_tol,
             max_passes: (self.opts.max_passes.max(1) as usize).max(20),
+            fold_box_pinned: !self.opts.keep_fixed_variables,
             ..PlanConfig::default()
         };
         let plan = build_plan(

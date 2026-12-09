@@ -213,6 +213,13 @@ impl BarrierIterate for PdSensBacksolver {
             full_g_to_d: (0..n_full_g)
                 .map(|g| block(nl.full_g_to_d_block(g)))
                 .collect(),
+            // gh#1326: the equality rows `make_constraint` appends, each
+            // pinning a fixed variable.
+            pinned: nl
+                .make_constraint_rows()
+                .into_iter()
+                .map(|(row, _, full)| (row, full))
+                .collect(),
         })
     }
 

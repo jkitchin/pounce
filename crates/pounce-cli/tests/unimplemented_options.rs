@@ -567,27 +567,23 @@ fn alpha_for_y_acceptor_is_refused_and_alpha_for_y_tol_is_not() {
     );
 }
 
-/// gh#1326: `fixed_variable_treatment=make_constraint` used to run as
-/// `make_parameter`, with no word to the user. It is refused before the
-/// solve, on a model that has a fixed variable; the values pounce sets up as
-/// Ipopt does still solve that model.
+/// gh#1326: every value of `fixed_variable_treatment` solves a model that
+/// has a fixed variable, `make_constraint` included (it was briefly refused
+/// here, by gh#1329, before it was implemented).
 #[test]
-fn fixed_variable_treatment_make_constraint_is_refused_and_the_others_solve() {
-    let (code, err) = run(
-        "fixed_var_qp.nl",
-        "fvt_make_constraint",
-        &["fixed_variable_treatment=make_constraint"],
-    );
-    assert_eq!(code, Some(2), "stderr:\n{err}");
-    assert!(
-        err.contains("fixed_variable_treatment=make_constraint"),
-        "stderr:\n{err}"
-    );
-    assert!(err.contains("issues/1326"), "stderr:\n{err}");
-
-    for v in ["make_parameter", "make_parameter_nodual", "relax_bounds"] {
+fn every_fixed_variable_treatment_value_solves() {
+    for v in [
+        "make_parameter",
+        "make_parameter_nodual",
+        "make_constraint",
+        "relax_bounds",
+    ] {
         let opt = format!("fixed_variable_treatment={v}");
         let (code, err) = run("fixed_var_qp.nl", &format!("fvt_{v}"), &[&opt]);
         assert_eq!(code, Some(0), "`{v}` is implemented; stderr:\n{err}");
+        assert!(
+            !err.contains("issues/1326"),
+            "`{v}` was refused; stderr:\n{err}"
+        );
     }
 }

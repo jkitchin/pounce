@@ -44,6 +44,13 @@ pub struct PresolveOptions {
     pub redundant_constraint_removal: bool,
     /// `presolve_linear_eq_reduction` — Phase ≥2, off by default.
     pub linear_eq_reduction: bool,
+    /// Keep variables the declared box fixes (`x_L == x_U`) as variables
+    /// rather than folding them into constants: set under
+    /// `fixed_variable_treatment=make_constraint` (gh#1326), whose point is
+    /// that the solver sees them as variables pinned by a row. Folding them
+    /// here would hand the adapter a problem without them, silently undoing
+    /// the treatment.
+    pub keep_fixed_variables: bool,
     /// `presolve_licq_check` — Phase 3.
     pub licq_check: bool,
     /// `presolve_print_level` — 0 silent, 5 per-pass, 8 per-xform.
@@ -126,6 +133,7 @@ impl PresolveOptions {
             bound_tightening: true,
             redundant_constraint_removal: true,
             linear_eq_reduction: false,
+            keep_fixed_variables: false,
             licq_check: true,
             print_level: 0,
             max_passes: 3,
@@ -170,6 +178,9 @@ impl PresolveOptions {
             .get_bool_value("presolve_redundant_constraint_removal", "")?
             .0;
         let linear_eq_reduction = opts.get_bool_value("presolve_linear_eq_reduction", "")?.0;
+        let keep_fixed_variables = opts
+            .get_string_value("fixed_variable_treatment", "")
+            .is_ok_and(|(v, _)| v == "make_constraint");
         let licq_check = opts.get_bool_value("presolve_licq_check", "")?.0;
         let print_level = opts.get_integer_value("presolve_print_level", "")?.0;
         let max_passes = opts.get_integer_value("presolve_max_passes", "")?.0;
@@ -214,6 +225,7 @@ impl PresolveOptions {
             bound_tightening,
             redundant_constraint_removal,
             linear_eq_reduction,
+            keep_fixed_variables,
             licq_check,
             print_level,
             max_passes,
