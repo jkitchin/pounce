@@ -150,6 +150,14 @@ jobs:
         if: always()
         run: df -h / && du -sh target 2>/dev/null || true
 
+  msrv:
+    name: pounce-rs MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo test --locked -p pounce-rs --features full
+
   # Guard the browser build (crates/pounce-wasm, docs/src/wasm.md). The
   # `test` job type-checks pounce-wasm on the host, which catches neither of
   # the two ways this surface breaks: a dependency that stops compiling for

@@ -2,6 +2,7 @@
 name = "pounce-rs"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.88.0"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

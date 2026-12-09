@@ -5,6 +5,8 @@ binding over it. Everything is reached through one crate — **`pounce-rs`**, a
 facade that re-exports a curated public surface so your code does not depend
 on POUNCE's internal crate layout.
 
+`pounce-rs` requires Rust 1.88.0 or later.
+
 ```sh
 cargo add pounce-rs
 ```

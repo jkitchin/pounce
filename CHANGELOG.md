@@ -291,6 +291,8 @@ changes.
   and leaves the outer solve's index alone.
 
 ### Changed
+- **Rust API.** `pounce-rs` declares Rust 1.88.0 as its minimum supported
+  version (gh#1335).
 - **Convex presolve skips the aggregation planner when it cannot find
   anything new (gh#1246).** Each presolve round ran the doubleton-aggregation
   planner over every equality row. On a round that only narrowed bounds,
