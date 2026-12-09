@@ -806,7 +806,7 @@ or power cone is present).
 | `POUNCE_ERR_INTERNAL` | −8 | an internal error caught at the boundary |
 
 The report column is the CLI's convex mapping, so the AMPL `solve_result_num`
-equals the CLI's for the same status (0, 1, 200, 300, 400, 400, 500).
+equals the CLI's for the same status (0, 1, 200, 300, 400, 402, 502).
 
 ### Reading the result
 

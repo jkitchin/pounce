@@ -36,6 +36,29 @@ Solver to AMPL* §5). Consumers key on the **band**, not the exact number:
 Pyomo maps each band to a `TerminationCondition`, so anything in `200`–`299`
 arrives as `TerminationCondition.infeasible`.
 
+### Limits and failures
+
+Outside the solved band, too, POUNCE writes IPOPT's own codes:
+
+| Code | Status | Band |
+|---|---|---|
+| `400` | `Maximum_Iterations_Exceeded` | limit |
+| `401` | `Maximum_CpuTime_Exceeded` | limit |
+| `402` | `Maximum_WallTime_Exceeded` | limit |
+| `403` | `User_Requested_Stop` | limit |
+| `500` | `Search_Direction_Becomes_Too_Small` | failure |
+| `501` | `Restoration_Failed` | failure |
+| `502` | `Error_In_Step_Computation` | failure |
+
+`Search_Direction_Becomes_Too_Small` is a **failure**, not a limit: the step
+became too small to make progress, and raising `max_iter` will not help. Up to
+and including 0.20.0 POUNCE wrote `400` for it (and for both time limits), and
+Pyomo, which reads the whole `400`–`499` band as an iteration limit, reported a
+solve that stalled after 28 of 3000 iterations as
+`TerminationCondition.maxIterations` (gh #1337). Pyomo still cannot tell `401`,
+`402` or `403` from `400` — it reads only the band, for IPOPT as for POUNCE —
+but a consumer that reads the code itself can.
+
 ### Solved: strict, acceptable, and square
 
 POUNCE writes the same codes IPOPT's AMPL driver writes, so a model can be
@@ -103,7 +126,7 @@ Because `200` is an inference rather than a proof, it is withdrawn when POUNCE
 holds a point that contradicts it. Before any numerical path reports `200`, the
 model's own starting point is evaluated against every constraint; if it
 satisfies them all, the feasible set is demonstrably non-empty and the verdict
-becomes `Error_In_Step_Computation` (`500`) — an honest "the solve broke down"
+becomes `Error_In_Step_Computation` (`502`) — an honest "the solve broke down"
 rather than a wrong answer. This can only ever *withdraw* a verdict: a model
 with no feasible point cannot produce such a point, so a correct `200` is
 unaffected. Supplying a feasible starting point is therefore worth doing on a

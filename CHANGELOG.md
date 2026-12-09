@@ -359,6 +359,21 @@ changes.
     23 s.
 
 ### Fixed
+- **AMPL `solve_result_num` for limit and step-failure exits now matches
+  Ipopt's** (gh#1337). `Search_Direction_Becomes_Too_Small` was written as
+  `400`, which both Pyomo `.sol` readers turn into an iteration limit
+  (`maxIterations` / `iterationLimit`): a solve that stalled 28 iterations into
+  `max_iter=3000` told the caller to raise `max_iter`. It is now `500`, Ipopt's
+  `STOP_AT_TINY_STEP` code, in the failure band. Alongside it, to Ipopt's codes
+  from `AmplTNLP::finalize_solution`: `Maximum_CpuTime_Exceeded` 400 → `401`,
+  `Maximum_WallTime_Exceeded` 400 → `402`, `User_Requested_Stop` 502 → `403`,
+  `Restoration_Failed` 500 → `501`, `Error_In_Step_Computation` 500 → `502`.
+  The CLI's convex path wrote its own codes and moves with them (time limit
+  `402`, numerical failure `502`), so its `.sol` and JSON report agree. The
+  in-process sensitivity route now reports the tiny-step exit with
+  `SolverStatus.error`, as the `.sol` route does. Pyomo still reads only the
+  band, so 401/402/403 still load as `maxIterations` there, as they do for
+  Ipopt.
 - **`max_wall_time` now bounds a single KKT factorization on the NLP path
   (gh#1325).** Only the convex arm passed its deadline to FERAL, so an NLP
   solve's factorizations ran however late in the budget, and a factorization

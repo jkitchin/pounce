@@ -3669,13 +3669,18 @@ fn convex_status_report(s: pounce_convex::QpStatus) -> (&'static str, bool, i32)
         QpStatus::PrimalInfeasible => ("Problem is primal infeasible.", false, 200),
         QpStatus::DualInfeasible => ("Problem is unbounded (dual infeasible).", false, 300),
         QpStatus::IterationLimit => ("Maximum iterations exceeded.", false, 400),
-        QpStatus::TimeLimit => ("Maximum wallclock time exceeded.", false, 400),
+        // 402, Ipopt's `WALLTIME_EXCEEDED`: `qp_status_to_ars` reports this as
+        // `MaximumWallTimeExceeded`, and the `.sol` code must agree with the
+        // JSON report's (gh #1337).
+        QpStatus::TimeLimit => ("Maximum wallclock time exceeded.", false, 402),
         // Deliberately not "failure in KKT factorization": both convex engines
         // reach this status by failing the *post-solve* verification — the
         // returned point's true KKT error exceeded the acceptable band — which
         // a factorization breakdown is only one cause of. On the active-set
         // engine it is also where an uncertified infeasibility claim lands.
-        QpStatus::NumericalFailure => ("Numerical failure (no verified KKT point).", false, 500),
+        // 502, Ipopt's `ERROR_IN_STEP_COMPUTATION` code, for the same reason:
+        // `qp_status_to_ars` reports `ErrorInStepComputation` (gh #1337).
+        QpStatus::NumericalFailure => ("Numerical failure (no verified KKT point).", false, 502),
     }
 }
 
@@ -6109,12 +6114,38 @@ mod convex_status_tests {
         );
     }
 
+    /// gh #1337: the `.sol` code the convex path writes must be the one the
+    /// JSON report carries for the same solve, which comes from
+    /// `status_to_solve_result_num(qp_status_to_ars(..))`. The two were
+    /// separate tables and drifted when the shared one moved to Ipopt's
+    /// codes.
+    #[test]
+    fn convex_sol_code_agrees_with_the_report_code() {
+        for s in [
+            QpStatus::Optimal,
+            QpStatus::OptimalInaccurate,
+            QpStatus::PrimalInfeasible,
+            QpStatus::DualInfeasible,
+            QpStatus::IterationLimit,
+            QpStatus::TimeLimit,
+            QpStatus::NumericalFailure,
+        ] {
+            let (_, _, srn) = convex_status_report(s);
+            assert_eq!(
+                srn,
+                pounce_cli::solve_report::status_to_solve_result_num(qp_status_to_ars(s)),
+                "{s:?}",
+            );
+        }
+    }
+
     #[test]
     fn time_limit_maps_to_wall_clock_status() {
         let (msg, ok, srn) = convex_status_report(QpStatus::TimeLimit);
         assert_eq!(msg, "Maximum wallclock time exceeded.");
         assert!(!ok);
-        assert_eq!(srn, 400);
+        // Ipopt's `WALLTIME_EXCEEDED` (gh #1337).
+        assert_eq!(srn, 402);
         assert_eq!(
             qp_status_to_ars(QpStatus::TimeLimit),
             ApplicationReturnStatus::MaximumWallTimeExceeded
