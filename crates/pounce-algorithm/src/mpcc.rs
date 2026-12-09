@@ -592,6 +592,47 @@ pub fn converged(status: ApplicationReturnStatus) -> bool {
     )
 }
 
+/// How strong a converged status is, for [`replaces_answer`]'s tie-break:
+/// `Solve_Succeeded` above `Solved_To_Acceptable_Level` above
+/// `Feasible_Point_Found`; `0` for a status that did not converge.
+fn converged_rank(status: ApplicationReturnStatus) -> u8 {
+    match status {
+        ApplicationReturnStatus::SolveSucceeded => 3,
+        ApplicationReturnStatus::SolvedToAcceptableLevel => 2,
+        ApplicationReturnStatus::FeasiblePointFound => 1,
+        _ => 0,
+    }
+}
+
+/// Does a compared stage's answer, minimized objective `f_new` and status
+/// `new`, replace the one held, `f_old` and `old`? A lower objective
+/// (relative `1e-9`) wins whatever the statuses. On a tie the stronger
+/// converged status wins, and an equal one keeps the earlier stage's answer.
+///
+/// gh#1341: the tie used to keep the earlier answer outright. The
+/// continuation runs first, and its exact finish is a short warm solve from
+/// a relaxed point whose product rows carry multipliers that grow as `τ`
+/// does not (MPCC-LICQ fails at every complementary point), so it can show
+/// the gh#884 signature and be reported at the acceptable level by the
+/// gh#983 downgrade. The exact stage then reached the same point, objective
+/// equal to nine digits, with an unscaled dual infeasibility of `7.5e-8` and
+/// `Solve_Succeeded` -- and was discarded, so the run exited at the
+/// acceptable level while carrying a clean solve of its own answer.
+pub fn replaces_answer(
+    f_new: Number,
+    new: ApplicationReturnStatus,
+    f_old: Number,
+    old: ApplicationReturnStatus,
+) -> bool {
+    // A held answer whose objective did not evaluate is never displaced:
+    // the comparison this replaced read `f < NaN` there.
+    if !(f_new.is_finite() && f_old.is_finite()) {
+        return false;
+    }
+    let band = 1e-9 * f_old.abs().max(1.0);
+    f_new < f_old - band || (f_new <= f_old + band && converged_rank(new) > converged_rank(old))
+}
+
 /// Are a stage's S answers compared with the other compared stage's, the
 /// lower objective winning, rather than ending the ladder? The continuation
 /// and the exact product: on a nonconvex model each reaches local minima the
@@ -2118,6 +2159,35 @@ pub fn branch_bounds(
 
 #[cfg(test)]
 mod tests {
+
+    /// gh#1341: every branch of the stage comparison. A lower objective
+    /// wins whatever the statuses; on a tie the stronger status wins and an
+    /// equal one keeps the earlier answer; a higher objective never wins.
+    #[test]
+    fn replaces_answer_breaks_an_objective_tie_on_status() {
+        use ApplicationReturnStatus::{
+            FeasiblePointFound as F, SolveSucceeded as S, SolvedToAcceptableLevel as A,
+        };
+        let f = 15.2436825;
+        let tie = f * (1.0 + 1e-12);
+        // The reported case: the continuation's acceptable-level answer
+        // held, the exact stage's clean solve of the same point arriving.
+        assert!(replaces_answer(tie, S, f, A));
+        assert!(replaces_answer(f, A, f, F));
+        // An equal or weaker status on a tie keeps the earlier answer.
+        assert!(!replaces_answer(tie, S, f, S));
+        assert!(!replaces_answer(tie, A, f, S));
+        // Strictly lower wins even at a weaker status; strictly higher
+        // never does, even at a stronger one.
+        assert!(replaces_answer(f - 1e-3, A, f, S));
+        assert!(!replaces_answer(f + 1e-3, S, f, A));
+        // Just outside the relative band is not a tie.
+        assert!(!replaces_answer(f * (1.0 + 1e-8), S, f, A));
+        // Objectives that did not evaluate never displace or get displaced.
+        assert!(!replaces_answer(Number::INFINITY, S, f, A));
+        assert!(!replaces_answer(Number::NAN, S, f, A));
+        assert!(!replaces_answer(f, S, Number::INFINITY, A));
+    }
     use super::*;
 
     thread_local! {
