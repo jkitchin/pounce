@@ -150,3 +150,30 @@ fn probing_iterate_quality_factor_disable_value_flows_through() {
     });
     assert_eq!(mu.probing_iterate_quality_factor, 0.0);
 }
+
+/// gh#1336: the outer μ update caps a *defaulted* `mu_min` at
+/// `tol/(barrier_tol_factor+1)` and honours an explicit one.
+#[test]
+fn outer_mu_min_caps_only_a_defaulted_mu_min() {
+    let builder = |set_mu_min: bool| {
+        let mut app = IpoptApplication::new();
+        app.options_mut()
+            .set_numeric_value("tol", 1e-12, true, false)
+            .unwrap();
+        if set_mu_min {
+            app.options_mut()
+                .set_numeric_value("mu_min", 1e-11, true, false)
+                .unwrap();
+        }
+        app.algorithm_builder_from_options()
+    };
+    let defaulted = builder(false);
+    assert!(!defaulted.mu.mu_min_user_set);
+    assert_eq!(defaulted.outer_mu_min(), 1e-12 / 11.0);
+    let explicit = builder(true);
+    assert!(explicit.mu.mu_min_user_set);
+    assert_eq!(explicit.outer_mu_min(), 1e-11);
+    // At the default `tol` the cap is inert either way.
+    let stock = IpoptApplication::new().algorithm_builder_from_options();
+    assert_eq!(stock.outer_mu_min(), 1e-11);
+}

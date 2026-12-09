@@ -108,3 +108,18 @@ fn complementarity_descends_below_default_mu_min() {
          tol, not stop at the default mu_min=1e-11 (issue #1336)",
     );
 }
+
+/// The cap applies to the *default* `mu_min` only: an explicit value is
+/// honoured as given, as upstream honours one. Forcing the old floor
+/// reproduces the issue's degradation, which is what makes the explicit value
+/// a usable opt-out (the gh#1183 fallback tests rely on it).
+#[test]
+fn explicit_mu_min_is_honoured() {
+    let report = solve(&["tol=1e-12", "mu_min=1e-11"]);
+    assert_ne!(
+        report.solution.solve_result_num, 0,
+        "an explicit mu_min=1e-11 at tol=1e-12 must keep its floor, so the \
+         strict certificate stays out of reach (status={:?})",
+        report.solution.status,
+    );
+}

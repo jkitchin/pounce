@@ -71,7 +71,9 @@ pub(crate) fn certificate_safe_mu_min(
 /// documentation gives `mu_min`'s effective value as
 /// `min(1e-11, min(tol, compl_inf_tol)/(barrier_tol_factor+1))`.
 ///
-/// Applied once, by the builder, to the **outer** μ update only. `tol` is not
+/// Applied once, by the builder (`AlgorithmBuilder::outer_mu_min`), to the
+/// **outer** μ update only, and only when `mu_min` is left at its default:
+/// an explicit `mu_min` is honoured, as upstream honours one. `tol` is not
 /// folded into [`certificate_safe_mu_min`] because the restoration sub-IPM
 /// builds its own update with `mu_min = 100 · outer_mu_min` (read raw from the
 /// builder) and runs at the outer `tol`; capping there would pull that
