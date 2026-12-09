@@ -9058,6 +9058,13 @@ impl IpoptApplication {
         if let Some(v) = read_int("max_mcc") {
             builder.max_mcc = v;
         }
+        // `gondzio_mcc_feasibility_gate` (gh#1332).
+        if let Ok((v, true)) = self
+            .options
+            .get_bool_value("gondzio_mcc_feasibility_gate", "")
+        {
+            builder.gondzio_mcc_feasibility_gate = v;
+        }
 
         // Inertia-correction / Jacobian-regularization constants (#191),
         // consumed by `PdPerturbationHandler`. Registered but never read.

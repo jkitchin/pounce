@@ -10,6 +10,20 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`gondzio_mcc_feasibility_gate`**, default `yes` (gh#1332). `no` drops
+  the pounce-specific gate that holds `gondzio_mcc` off while the
+  constraint violation exceeds `100μ`, running the published
+  Gondzio / Colombo–Gondzio method. The violation is a 1-norm summed over
+  every row, so the gate tightens per row as the row count grows; on the
+  reporter's ~89k-row collocation models it kept the corrector off for
+  nearly the whole solve. The default is unchanged. Normalizing the gate by
+  the row count was measured and not adopted: `θ/rows ≤ μ` keeps `cresc4`,
+  `cute_hs99exp` and `dallass` as they are but takes the gh#1324 Van der
+  Pol gain from 16 → 8 iterations to 16 → 15, and `θ/rows ≤ 100μ` reopens
+  `cresc4` (exact) and `dallass` (L-BFGS). With the gate off, those three
+  fixtures fail as the gate's comment records (`cresc4` exact and
+  `cute_hs99exp` L-BFGS to the iteration limit, `dallass` L-BFGS to
+  `ErrorInStepComputation`).
 - **`gondzio_mcc`**, an NLP-arm option, default `no` (off), with `max_mcc`
   (default 2) (gh#1324). When the primal fraction-to-the-boundary step
   length of the Newton step is below 0.75, the step is probed 0.25 further;
