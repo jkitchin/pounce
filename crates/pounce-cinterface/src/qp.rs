@@ -1518,7 +1518,7 @@ mod tests {
 
     /// One fixture per branch of the status and report mappings: every
     /// variant, and the AMPL code equals the CLI's `convex_status_report`
-    /// (0, 1, 200, 300, 400, 400, 500).
+    /// (0, 1, 200, 300, 400, 402, 502) — Ipopt's codes (gh #1337).
     #[test]
     fn status_mappings_cover_every_variant() {
         use pounce_solve_report::status_to_solve_result_num;
@@ -1528,8 +1528,8 @@ mod tests {
             (QpStatus::PrimalInfeasible, 2, 200),
             (QpStatus::DualInfeasible, 3, 300),
             (QpStatus::IterationLimit, 4, 400),
-            (QpStatus::TimeLimit, 5, 400),
-            (QpStatus::NumericalFailure, 6, 500),
+            (QpStatus::TimeLimit, 5, 402),
+            (QpStatus::NumericalFailure, 6, 502),
         ];
         for (s, code, srn) in all {
             assert_eq!(status_code(s), code, "{s:?}");

@@ -274,8 +274,10 @@ _V2_STATUS = {
         TerminationCondition.error,
         SolutionStatus.unknown,
     ),
-    # The step-length exit AMPL puts in the same 400 "limit" band as the
-    # iteration and time limits; the v2 enum names it exactly.
+    # The step-length exit. AMPL code 500 (Ipopt's STOP_AT_TINY_STEP), the
+    # failure band, so the `.sol` route reads it as `error`; it was 400
+    # until gh #1337 and read as `iterationLimit` there. The v2 enum names
+    # it exactly, so this route keeps the more precise member.
     "Search_Direction_Becomes_Too_Small": (
         TerminationCondition.minStepLength,
         SolutionStatus.unknown,

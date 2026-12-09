@@ -45,6 +45,11 @@ pub struct PdSearchDirCalc {
     pub gondzio_mcc: bool,
     /// `max_mcc` (gh#1324): most corrections per iteration.
     pub max_mcc: i32,
+    /// `gondzio_mcc_feasibility_gate` (gh#1332): whether the corrector is
+    /// held off while the iterate is far from feasible (see
+    /// [`mcc::MAX_THETA_OVER_MU`]). On by default; `no` runs the
+    /// published, ungated method.
+    pub gondzio_mcc_feasibility_gate: bool,
 }
 
 /// Constants of the targeted centrality corrector (Gondzio 1996; Colombo &
@@ -161,6 +166,7 @@ impl PdSearchDirCalc {
             mehrotra_algorithm: false,
             gondzio_mcc: false,
             max_mcc: 2,
+            gondzio_mcc_feasibility_gate: true,
         }
     }
 
@@ -338,7 +344,19 @@ impl PdSearchDirCalc {
         // on the fixture corpus without this gate: `cresc4` (exact) went
         // from 69 iterations to the iteration limit, `cute_hs99exp` (L-BFGS)
         // likewise, and `dallass` (L-BFGS) to `ErrorInStepComputation`.
-        if cq.borrow().curr_constraint_violation() > mcc::MAX_THETA_OVER_MU * mu {
+        //
+        // `gondzio_mcc_feasibility_gate = no` (gh#1332) drops the gate and
+        // runs the published method. The gate compares a 1-norm summed over
+        // every constraint row with a multiple of μ, so it tightens per row
+        // as the row count grows; on large collocation models it keeps the
+        // corrector off for most of the solve. Normalizing it by the row
+        // count was measured and rejected as the default: `θ/rows ≤ μ` kept
+        // the three fixtures above but cost the gh#1324 Van der Pol model
+        // its gain (16 → 15 iterations instead of 16 → 8), and
+        // `θ/rows ≤ 100μ` reopened `cresc4` and `dallass`.
+        if self.gondzio_mcc_feasibility_gate
+            && cq.borrow().curr_constraint_violation() > mcc::MAX_THETA_OVER_MU * mu
+        {
             return delta;
         }
 
