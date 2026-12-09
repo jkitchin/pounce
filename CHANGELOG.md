@@ -373,6 +373,17 @@ changes.
     23 s.
 
 ### Fixed
+- **Declared complementarity: an S-certified answer no longer exits at
+  `Solved_To_Acceptable_Level` because of an earlier stage's solve**
+  (gh#1341). The driver runs the continuation, then the exact stage, and
+  keeps the lower objective; a tie (relative `1e-9`) kept the earlier
+  answer whatever its status. The continuation's short exact finish can be
+  downgraded by the gh#983 unscaled-dual check (the product rows' multipliers
+  are large where MPCC-LICQ fails), so on the reporter's 140-pair
+  distribution OPF the run exited at the acceptable level although a later
+  lowered solve reached the same objective (`15.2436825`) with unscaled
+  dual infeasibility `7.5e-8`. A tie now goes to the stronger
+  status; a lower objective still wins regardless of status.
 - **AMPL `solve_result_num` for limit and step-failure exits now matches
   Ipopt's** (gh#1337). `Search_Direction_Becomes_Too_Small` was written as
   `400`, which both Pyomo `.sol` readers turn into an iteration limit
