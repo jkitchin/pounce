@@ -727,7 +727,18 @@ def test_reduced_row_activity_agrees_where_the_row_is_decoupled():
         if np.isnan(rep["row_ratio"][j]):
             assert np.isnan(red["ratio"][j])
         else:
-            assert red["ratio"][j] == pytest.approx(rep["row_ratio"][j], rel=1e-5)
+            # The reduced curvature is `1/(K^-1)_jj - Sigma_j`, and on a
+            # strongly active row Sigma is `ratio` times the curvature it
+            # leaves behind, so a back-solve accurate to eps leaves it
+            # accurate only to about `ratio * eps`. Here the ratio is
+            # ~1.1e11: at mu = 9.09e-12 (tol = 1e-10, gh#1336) the two
+            # ratios differ by 1.5e-5, about 0.6 * ratio * eps; at the
+            # mu = 1e-11 they were first measured at they cancelled
+            # exactly. A fixed `rel=1e-5` sat on that edge, so the
+            # tolerance scales with the ratio, with 10x headroom.
+            ratio = abs(rep["row_ratio"][j])
+            rel = max(1e-5, 10.0 * ratio * np.finfo(float).eps)
+            assert red["ratio"][j] == pytest.approx(rep["row_ratio"][j], rel=rel)
 
 
 def test_reduced_row_activity_rejects_indices_outside_the_users_constraints():
