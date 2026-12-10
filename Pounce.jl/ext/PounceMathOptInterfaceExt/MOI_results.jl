@@ -75,7 +75,9 @@ function _manually_evaluated_primal_status(model::Optimizer)
         push!(g_L, bound.lower)
         push!(g_U, bound.upper)
     end
-    m, n = length(g_L), length(x)
+    # Sensitivity mode appends parameter columns and pin rows; check only the
+    # model's own.
+    m, n = length(g_L), length(x_L)
     # 1e-8 is the default tolerance
     tol = model.result.tol
     cc_violation = _complementarity_violation(model)
@@ -134,11 +136,29 @@ native solve. A native return without statistics reports zero. In contrast,
 struct NativeSolveTimeSec <: MOI.AbstractModelAttribute end
 
 MOI.is_set_by_optimize(::NativeSolveTimeSec) = true
-MOI.get(model::Optimizer, ::NativeSolveTimeSec) = model.result.native_solve_time
+function MOI.get(model::Optimizer, attr::NativeSolveTimeSec)
+    _check_statistics_available(model, attr)
+    return model.result.native_solve_time
+end
 
 ### MOI.BarrierIterations
 
-MOI.get(model::Optimizer, ::MOI.BarrierIterations) = model.result.barrier_iterations
+function MOI.get(model::Optimizer, attr::MOI.BarrierIterations)
+    _check_statistics_available(model, attr)
+    return model.result.barrier_iterations
+end
+
+function _check_statistics_available(model::Optimizer, attr)
+    model.result.statistics_available && return
+    throw(
+        MOI.GetAttributeNotAllowed(
+            attr,
+            "A sensitivity solve reads its statistics from the session, and the " *
+            "loaded POUNCE library ($(Pounce.GetIpoptVersion())) has no session " *
+            "statistics getters",
+        ),
+    )
+end
 
 ### MOI.ObjectiveValue
 

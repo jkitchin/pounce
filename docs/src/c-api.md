@@ -88,6 +88,14 @@ All of these read the most recent solve on the handle and answer "nothing"
 - `GetIpoptIterCount`, `GetIpoptSolveTime`, `GetIpoptPrimalInf`,
   `GetIpoptDualInf`, `GetIpoptComplInf`: iteration count, wall time, and the
   final primal infeasibility, dual infeasibility and complementarity error.
+- `GetPounceTrajectory`: which trajectory of the running solve a callback is
+  called from: `0` during the first, one more for each re-solve POUNCE starts
+  inside the same `IpoptSolve` (second-opinion ladder, `mu_strategy_fallback`,
+  `dual_divergence_retry`, the scale audit's re-solve). `0` outside a solve;
+  a solve started from inside another solve's callback counts from `0` and
+  leaves the outer solve's index as it was. `second_opinion=single-trajectory`
+  keeps it at `0`, except with declared complementarity pairs, whose driver
+  is a sequence of solves by design.
 - `GetPounceRestorationStats`: restoration calls, inner and outer
   iterations, and wall time.
 - `GetPounceFdHessianStats`: the finite-difference Hessian census (pattern
@@ -374,7 +382,14 @@ between operations. `IpoptSolverSolve` solves; `IpoptSolverGetKktDim`,
 `IpoptSolverKktSolve` (natural units) and `IpoptSolverKktSolveScaled` (the
 solver's internal scaling) back-solve against the factor;
 `IpoptSolverParametricStep` and `IpoptSolverReducedHessian` answer
-first-order sensitivity questions; `IpoptFreeSolver` releases it. A session
+first-order sensitivity questions; `IpoptFreeSolver` releases it. Because the
+problem handle is gone, the post-solve statistics have session versions:
+`IpoptSolverGetIterCount`, `IpoptSolverGetSolveTime`,
+`IpoptSolverGetPrimalInf`, `IpoptSolverGetDualInf`, `IpoptSolverGetComplInf`,
+`IpoptSolverGetRestorationStats` and `IpoptSolverGetLinearSolverStats` report
+exactly what their `GetIpopt*` / `GetPounce*` counterparts would for the
+session's most recent solve (from 0.21). They need no converged factor, so a
+solve stopped at `max_iter` still reports how far it got. A session
 solve does not run the second-opinion ladder that `IpoptSolve` does. The
 walkthrough is [Sessions](sessions.md). A problem with complementarity pairs
 is refused: `IpoptCreateSolver` returns `NULL` and leaves the handle with
@@ -711,6 +726,7 @@ range. The names and meanings are the CLI's and Python's.
 | `qp_hsde` | `yes`, `no` | homogeneous self-dual embedding on the IPM (`no`: the direct driver) |
 | `qp_equilibrate` | `yes`, `no` | Ruiz equilibration |
 | `qp_crossover` | `yes`, `no` | crossover after the IPM |
+| `qp_certificate` | `yes` (default), `check`, `no` | the certificate behind an infeasible or unbounded verdict: check the verdict's ray, and re-solve unreduced when it does not check (`yes`), only check (`check`), or none (`no`); see `PounceQpGetCertificate` below |
 
 An option the selected engine would drop is refused at the solve
 (`POUNCE_ERR_OPTIONS`), not ignored:
@@ -718,7 +734,8 @@ An option the selected engine would drop is refused at the solve
 - under `method=active-set` (no cones), setting `qp_reg`, `qp_hsde` or
   `qp_crossover` at all, to either value;
 - **with any cone**, `method=active-set`, `tau`, `tau_max`, every `qp_*`
-  switch (even `qp_hsde=yes`, the conic default) and any `hessian_inertia`
+  engine switch (even `qp_hsde=yes`, the conic default; `qp_certificate`
+  changes no engine and is accepted) and any `hessian_inertia`
   but `auto` (`psd`, `indefinite`, `unknown`): Python's `solve_socp` takes
   none of them, and always runs the PSD screen, so a claim would skip a check
   Python never skips. The conic solve reads `tol`, `max_iter`, `time_limit`
@@ -789,7 +806,7 @@ or power cone is present).
 | `POUNCE_ERR_INTERNAL` | −8 | an internal error caught at the boundary |
 
 The report column is the CLI's convex mapping, so the AMPL `solve_result_num`
-equals the CLI's for the same status (0, 1, 200, 300, 400, 400, 500).
+equals the CLI's for the same status (0, 1, 200, 300, 400, 402, 502).
 
 ### Reading the result
 
@@ -821,16 +838,49 @@ the options it ran with (as an `IpoptProblem`'s last solve survives
   four are the plain absolute values; with cones both sets are the plain conic
   residuals.
 - `PounceQpGetCertificate` fills a `PounceQpCertificate` and is `TRUE` after
-  every solve that returned a status. `kind` is
-  `POUNCE_QP_CERT_PRIMAL_INFEASIBLE` (1) on a primal-infeasible status — the
-  Farkas ray is in the `y`, `z`, `z_lb`, `z_ub` that `GetSolution` returns —,
-  `POUNCE_QP_CERT_DUAL_INFEASIBLE` (2) on a dual-infeasible one — the recession
-  ray is in `x` —, and `POUNCE_QP_CERT_NONE` (0) otherwise. `scale` is the
-  ray's inf-norm (`NaN` with no certificate); the ray carries the embedding's
-  `1/τ` scale, so divide by `scale` for a unit ray. `tau` and `kappa` are the
-  homogeneous embedding's scalars at termination, `NaN` when the answer came
-  from a driver that records none: the direct IPM (`qp_hsde=no`), the
-  active-set engine and the exponential/power-cone driver.
+  every solve that returned a status. Its first fields describe the verdict
+  and the **engine's raw ray**: `kind` is `POUNCE_QP_CERT_PRIMAL_INFEASIBLE`
+  (1) on a primal-infeasible status — the raw Farkas ray is in the `y`, `z`,
+  `z_lb`, `z_ub` that `GetSolution` returns —, `POUNCE_QP_CERT_DUAL_INFEASIBLE`
+  (2) on a dual-infeasible one — the raw recession ray is in `x` —, and
+  `POUNCE_QP_CERT_NONE` (0) otherwise. `scale` is that ray's inf-norm
+  (Python's `certificate_scale`; `NaN` with kind NONE); the ray carries the
+  embedding's `1/τ` scale. `tau` and `kappa` are the homogeneous embedding's
+  scalars at termination, `NaN` when the answer came from a driver that
+  records none: the direct IPM (`qp_hsde=no`), the active-set engine and the
+  exponential/power-cone driver.
+
+  The raw ray need not be a certificate (gh#1318 measured, on two-variable
+  LPs, an HSDE ray 0.17% off stationarity, an active-set Farkas ray with no
+  bound multipliers, a zero ray from presolve, and an active-set recession
+  direction that leaves the feasible set). The fields after `kappa` describe
+  the **checked** certificate, the one Python's `QpResult.certificate` and the
+  CLI's `solution.certificate` report (gh#1181): the verdict's ray, lifted
+  through presolve, checked against your problem with the bound multipliers
+  re-derived from `y`, `z`, and under `qp_certificate=yes` replaced by an
+  unreduced interior-point re-solve's when it does not check and presolve or
+  the active-set engine produced it. Without cones a Farkas ray is then
+  polished as the CLI polishes it (`polish_farkas`: the stationarity residual
+  projected out through the equality rows, kept only when the re-checked ray
+  verifies and is tighter). The re-solve is not part of the solve's reported
+  time (the report's `total_wallclock_time_secs`), as on the CLI. `verified` is 1 or 0 (-1 without a
+  checked certificate: another status, `qp_certificate=no`, or a verdict that
+  carries no ray); `source` is `POUNCE_QP_CERT_SOURCE_SOLVE` (0) or
+  `POUNCE_QP_CERT_SOURCE_UNREDUCED_RESOLVE` (1); `value` is the Farkas value
+  `bᵀy + hᵀz − lbᵀz_lb + ubᵀz_ub` or `cᵀd`, negative for a certificate;
+  `margin` is the check's ratio (`+∞` when exact); `residual` and
+  `cone_violation` are the Farkas ray's, `hessian_residual`,
+  `equality_residual`, `bound_violation` and `cone_violation` the recession
+  ray's (the other kind's read `NaN`). `contradicted_by` is the
+  `POUNCE_QP_STATUS_*` an unreduced re-solve reached when it found an optimum
+  against the verdict — treat the verdict as doubtful —, else -1. These fields
+  were appended to the struct; a program built against the earlier header
+  passes the earlier `struct_size` and gets the fields up to `kappa`.
+- `PounceQpGetCertificateRay(qp, y, z, z_lb, z_ub, d)` copies the checked
+  certificate's unit ray: `y` (`m_eq`), `z` (`m_ineq`), `z_lb`, `z_ub` (`n`)
+  for a Farkas ray, `d` (`n`) for a recession direction; any output may be
+  `NULL`, and the other kind's outputs are left untouched. `FALSE` without a
+  checked certificate.
 
 ### JSON report
 
@@ -847,6 +897,9 @@ handle or path, no result, an unknown detail or an I/O error.
   `m_eq + m_ineq`; `solution.lambda` is `y` followed by `z`;
   `solution.status` is the mapping in the status table; the statistics'
   final residuals are the first four `PounceQpResiduals` fields.
+- `solution.certificate` is the checked certificate, in the CLI's shape (its
+  `lambda` is the ray's `y` followed by `z`), and
+  `solution.certificate_contradicted_by` is set as `contradicted_by` is.
 
 ### Python parity
 

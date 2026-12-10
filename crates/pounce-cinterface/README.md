@@ -73,6 +73,8 @@ Upstream Ipopt 3.14 entry points (same names, arguments and return codes):
   `GetIpoptCurrentViolations`.
 - Post-solve: `GetIpoptIterCount`, `GetIpoptSolveTime`, `GetIpoptPrimalInf`,
   `GetIpoptDualInf`, `GetIpoptComplInf`; `GetIpoptVersion`.
+- `GetPounceTrajectory`: which trajectory of the running solve a callback is
+  called from (`0`, then one more per re-solve; gh#1291).
 
 POUNCE extensions:
 
@@ -164,7 +166,11 @@ POUNCE extensions:
   `IpoptSolverKktSolveScaled`, `IpoptSolverParametricStep`,
   `IpoptSolverReducedHessian`, `IpoptFreeSolver`. Reuses the converged KKT
   factor across parametric sweeps, reduced-Hessian queries, and raw
-  back-solves. The classic `IpoptSolve` API is unchanged and unaffected. See
+  back-solves. Post-solve statistics for the session's last solve:
+  `IpoptSolverGetIterCount`, `IpoptSolverGetSolveTime`,
+  `IpoptSolverGetPrimalInf`, `IpoptSolverGetDualInf`,
+  `IpoptSolverGetComplInf`, `IpoptSolverGetRestorationStats`,
+  `IpoptSolverGetLinearSolverStats`. The classic `IpoptSolve` API is unchanged and unaffected. See
   [`docs/src/sessions.md`](../../docs/src/sessions.md) for the
   walkthrough.
 
@@ -177,7 +183,9 @@ POUNCE extensions:
   (a `POUNCE_QP_STATUS_*`, or a negative `POUNCE_ERR_*` before any
   engine runs); getters `PounceQpGetSolution`, `PounceQpGetResiduals`
   (`#[repr(C)]`, extensible `PounceQpResiduals`), `PounceQpGetCertificate`
-  (`PounceQpCertificate`, likewise); and `PounceQpWriteSolveReport`. It runs
+  (`PounceQpCertificate`, likewise; the checked certificate of gh#1318
+  beside the raw ray) and `PounceQpGetCertificateRay` (that certificate's
+  unit ray); and `PounceQpWriteSolveReport`. It runs
   `pounce_convex::pipeline`, the code Python's `solve_qp` / `solve_socp`
   run, and matches Python's results bit for bit on Linux x86_64
   (`tests/qp_python_parity.rs`). Standard form `min ½xᵀPx + cᵀx`,

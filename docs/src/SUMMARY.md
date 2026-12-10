@@ -8,6 +8,7 @@
 - [Docker & Containers](docker.md)
 - [Quick Start](quick-start.md)
 - [Choosing a Solver](choosing-a-solver.md)
+- [How POUNCE Solves a Model](flowsheet.md)
 
 # Command-Line Interface
 
@@ -44,6 +45,7 @@
 - [Catalyst-Pellet Inverse Design](catalyst-pellet.md)
 - [Complementarity Constraints (MPCC)](complementarity.md)
 - [Phase-Changing Flash as an MPCC](flash-mpcc.md)
+- [A Vented Flash Drum as a Dynamic MPCC](dynamic-flash.md)
 - [ODE / DAE Initial Value Problems](ode.md)
 - [Implicit DAEs](dae.md)
 - [Glass Box / Black Box Optimization](trf.md)

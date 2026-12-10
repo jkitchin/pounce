@@ -23,21 +23,24 @@
 //! (`python/pounce/qp.py::_psd_verdict`); this entry asks
 //! [`pounce_convex::certify_psd_lower_triangle_in_band`], the CLI dispatch's
 //! certificate at the CLI's band ([`pounce_convex::psd_band`], one
-//! definition). See [`psd_inertia`]. The residual block, the certificate
-//! scale and the report's status mapping are `pounce_convex::report`'s, the
-//! definitions Python and the CLI call.
+//! definition). See [`psd_inertia`]. The residual block and the report's
+//! status mapping are `pounce_convex::report`'s, and the certificate is
+//! [`pounce_convex::certificate_or_resolve`]'s (gh#1318): the definitions
+//! Python and the CLI call.
 
 use crate::errors::*;
 use crate::{
     Bool, ExtensibleOut, FALSE, Index, Number, TRUE, ffi_guard, struct_size_of, write_extensible,
 };
+use pounce_convex::certificate::polish_farkas;
 use pounce_convex::hsde_scalars::{self, HsdeScalars};
 use pounce_convex::pipeline::{
-    EngineSwitches, check_ipm_inertia, demote_unverified_optimal, solve_presolved,
+    EngineSwitches, check_ipm_inertia, demote_unverified_optimal, solve_presolved_with_ray,
 };
 use pounce_convex::{
-    ActiveSetOverrides, ConeSpec, HessianInertia, NEG_INF, POS_INF, QpOptions, QpProblem,
-    QpSolution, QpStatus, Triplet, certificate_scale, certify_psd_lower_triangle_in_band,
+    ActiveSetOverrides, Certificate, CertificateOutcome, CertificateSource, ConeSpec,
+    HessianInertia, NEG_INF, POS_INF, QpOptions, QpProblem, QpSolution, QpStatus, Triplet,
+    certificate_or_resolve, certificate_scale, certify_psd_lower_triangle_in_band,
     qp_status_to_ars, reported_kkt_residuals, solve_qp_active_set_inertia, solve_qp_ipm,
     solve_socp_ipm,
 };
@@ -71,6 +74,9 @@ pub const POUNCE_CONE_PSD: c_int = 4;
 pub const POUNCE_QP_CERT_NONE: c_int = 0;
 pub const POUNCE_QP_CERT_PRIMAL_INFEASIBLE: c_int = 1;
 pub const POUNCE_QP_CERT_DUAL_INFEASIBLE: c_int = 2;
+/// [`PounceQpCertificate::source`].
+pub const POUNCE_QP_CERT_SOURCE_SOLVE: c_int = 0;
+pub const POUNCE_QP_CERT_SOURCE_UNREDUCED_RESOLVE: c_int = 1;
 
 // ---------------------------------------------------------------------------
 // C structs
@@ -101,17 +107,48 @@ pub struct PounceQpResiduals {
     pub kkt_error_raw: Number,
 }
 
-/// Infeasibility certificate and HSDE scalars of the most recent solve —
-/// Python's `QpResult.certificate_scale`, `tau` and `kappa`.
+/// The certificate behind the most recent solve's infeasible or unbounded
+/// verdict, and the HSDE scalars — Python's `QpResult.certificate`,
+/// `certificate_contradicted_by`, `tau` and `kappa`.
 ///
-/// `kind` is `POUNCE_QP_CERT_PRIMAL_INFEASIBLE` when the status is primal
-/// infeasible (the Farkas ray is in the `y`, `z`, `z_lb`, `z_ub` that
+/// The certificate is [`pounce_convex::certificate_or_resolve`]'s, the one
+/// Python and the CLI report (gh#1181, gh#1318): the verdict's ray, lifted
+/// through presolve, checked against the problem the handle holds (with the
+/// box multipliers re-derived from `y`, `z`), and, under `qp_certificate=yes`,
+/// replaced by an unreduced interior-point re-solve's when it does not check
+/// and presolve or the active-set engine produced it. It is reported even
+/// when it does not verify (`verified = 0`): that is how a doubtful verdict
+/// shows.
+///
+/// The first five fields are unchanged from before gh#1318, and describe the
+/// verdict and the engine's raw ray: `kind` is
+/// `POUNCE_QP_CERT_PRIMAL_INFEASIBLE` when the status is primal infeasible
+/// (the engine's ray is the `y`, `z`, `z_lb`, `z_ub` that
 /// [`PounceQpGetSolution`] returns), `POUNCE_QP_CERT_DUAL_INFEASIBLE` when it
-/// is dual infeasible (the recession ray is in `x`), and `POUNCE_QP_CERT_NONE`
-/// otherwise. `scale` is the ray's inf-norm (divide by it for a unit ray), NaN
-/// when `kind` is NONE. `tau` and `kappa` are the homogeneous embedding's at
-/// termination, NaN when the answer came from a driver that records none (the
-/// direct IPM, the active-set engine, the exponential/power-cone driver).
+/// is dual infeasible (in `x`), `POUNCE_QP_CERT_NONE` otherwise; `scale` is
+/// that ray's inf-norm (Python's `certificate_scale`), NaN with kind NONE.
+/// The raw ray need not be a certificate — gh#1318 measured one that misses
+/// stationarity by 0.17%, one with its bound multipliers missing, a zero one
+/// from presolve, and a recession direction that leaves the feasible set —
+/// which is what the checked certificate is for. `tau` and `kappa` are the
+/// homogeneous embedding's at termination of the verdict's solve, NaN when
+/// the answer came from a driver that records none (the direct IPM, the
+/// active-set engine, the exponential/power-cone driver).
+///
+/// The fields after `kappa`, appended in gh#1318, describe the **checked**
+/// certificate, whose unit ray [`PounceQpGetCertificateRay`] returns; a
+/// caller built against the earlier header passes the earlier `struct_size`
+/// and gets the fields up to `kappa`. `verified` is 1 or 0, and -1 when there
+/// is no checked certificate (any other status, `qp_certificate=no`, or a
+/// verdict with no ray at all). `value` is the Farkas value `bᵀy + hᵀz − lbᵀz_lb + ubᵀz_ub` or
+/// `cᵀd`, negative for a certificate; `margin` the check's ratio (`+∞` for an
+/// exact certificate); `residual` the Farkas stationarity residual
+/// `‖Aᵀy + Gᵀz − z_lb + z_ub‖∞`, and `hessian_residual` (`‖Pd‖∞`),
+/// `equality_residual` (`‖Ad‖∞`) and `bound_violation` the recession ray's;
+/// the other kind's read NaN. `contradicted_by` is the `POUNCE_QP_STATUS_*`
+/// an unreduced re-solve reached when it found an **optimum** against the
+/// verdict (treat the verdict as doubtful), else -1. `source` is
+/// `POUNCE_QP_CERT_SOURCE_*`, -1 without a checked certificate.
 ///
 /// Extensible, like [`PounceQpResiduals`].
 #[repr(C)]
@@ -122,11 +159,25 @@ pub struct PounceQpCertificate {
     pub scale: Number,
     pub tau: Number,
     pub kappa: Number,
+    // Appended in gh#1318.
+    pub verified: Index,
+    pub source: Index,
+    pub contradicted_by: Index,
+    pub value: Number,
+    pub margin: Number,
+    pub residual: Number,
+    pub cone_violation: Number,
+    pub hessian_residual: Number,
+    pub equality_residual: Number,
+    pub bound_violation: Number,
 }
 
 // SAFETY: both are `#[repr(C)]` with `struct_size: Index` first.
 unsafe impl ExtensibleOut for PounceQpResiduals {}
-unsafe impl ExtensibleOut for PounceQpCertificate {}
+unsafe impl ExtensibleOut for PounceQpCertificate {
+    /// The layout before gh#1318 appended `verified` and what follows it.
+    const MIN_SIZE: usize = std::mem::offset_of!(PounceQpCertificate, verified);
+}
 
 // ---------------------------------------------------------------------------
 // The handle
@@ -147,6 +198,19 @@ enum InertiaChoice {
     Claim(HessianInertia),
 }
 
+/// `qp_certificate`: what an infeasible or unbounded verdict reports
+/// (Python's and the CLI's option of the same name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CertificateMode {
+    /// Check the verdict's ray; re-solve unreduced when it does not check and
+    /// presolve or the active-set engine produced it (the default).
+    Resolve,
+    /// Check the verdict's ray, never re-solve.
+    Check,
+    /// Report none.
+    Off,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Settings {
     tol: Option<f64>,
@@ -157,6 +221,7 @@ struct Settings {
     method: Method,
     inertia: InertiaChoice,
     switches: EngineSwitches,
+    certificate: CertificateMode,
 }
 
 impl Default for Settings {
@@ -170,6 +235,7 @@ impl Default for Settings {
             method: Method::Ipm,
             inertia: InertiaChoice::Auto,
             switches: EngineSwitches::default(),
+            certificate: CertificateMode::Resolve,
         }
     }
 }
@@ -194,11 +260,14 @@ impl Settings {
 
 /// What the most recent successful [`PounceQpSolve`] produced.
 struct QpLast {
+    /// The verdict's solve, as the engine returned it.
     sol: QpSolution,
     engine: &'static str,
     residuals: PounceQpResiduals,
     hsde: Option<HsdeScalars>,
     seconds: f64,
+    /// The certificate behind an infeasible or unbounded verdict (gh#1318).
+    certificate: CertificateOutcome,
 }
 
 /// Owned state behind the opaque `PounceQp` handle. C sees only the pointer.
@@ -733,6 +802,9 @@ pub unsafe extern "C" fn PounceQpSetStrOption(
             ("qp_hsde", _, Some(v)) => s.switches.hsde = Some(v),
             ("qp_equilibrate", _, Some(v)) => s.switches.equilibrate = Some(v),
             ("qp_crossover", _, Some(v)) => s.switches.crossover = Some(v),
+            ("qp_certificate", "yes", _) => s.certificate = CertificateMode::Resolve,
+            ("qp_certificate", "check", _) => s.certificate = CertificateMode::Check,
+            ("qp_certificate", "no", _) => s.certificate = CertificateMode::Off,
             _ => return FALSE,
         }
         if key == "hessian_inertia" {
@@ -826,30 +898,41 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
     let t0 = std::time::Instant::now();
     hsde_scalars::clear();
     pounce_convex::crossover::clear_report();
-    let (sol, engine) = if conic {
-        (solve_socp_ipm(&prob, &info.cones, &o, backend), "cvx-qcqp")
+    // `lift` is presolve's Farkas ray lifted to the original rows, for the
+    // certificate (gh#1181); `None` without presolve.
+    let (sol, engine, lift) = if conic {
+        (
+            solve_socp_ipm(&prob, &info.cones, &o, backend),
+            "cvx-qcqp",
+            None,
+        )
     } else if s.method == Method::Ipm {
-        let sol = if presolve_on {
-            let (sol, _) = solve_presolved(&prob, &o, |p, po| solve_qp_ipm(p, po, backend));
-            demote_unverified_optimal(&prob, &o, sol)
+        if presolve_on {
+            let (sol, _, lift) =
+                solve_presolved_with_ray(&prob, &o, |p, po| solve_qp_ipm(p, po, backend));
+            (demote_unverified_optimal(&prob, &o, sol), "cvx-qp", lift)
         } else {
-            solve_qp_ipm(&prob, &o, backend)
-        };
-        (sol, "cvx-qp")
+            (solve_qp_ipm(&prob, &o, backend), "cvx-qp", None)
+        }
     } else {
         let ov = ActiveSetOverrides::default();
-        let sol = if presolve_on {
-            solve_presolved(&prob, &o, |p, po| {
+        if presolve_on {
+            let (sol, _, lift) = solve_presolved_with_ray(&prob, &o, |p, po| {
                 solve_qp_active_set_inertia(p, po, &ov, inertia, &mut backend)
-            })
-            .0
+            });
+            (sol, "qp-active-set", lift)
         } else {
-            solve_qp_active_set_inertia(&prob, &o, &ov, inertia, &mut backend)
-        };
-        (sol, "qp-active-set")
+            let sol = solve_qp_active_set_inertia(&prob, &o, &ov, inertia, &mut backend);
+            (sol, "qp-active-set", None)
+        }
     };
+    // The solve's own time, as the CLI charges it: before the certificate
+    // step, whose unreduced re-solve can take as long as the solve did.
     let seconds = t0.elapsed().as_secs_f64();
+    // Taken before the certificate's re-solve can overwrite them.
     let hsde = hsde_scalars::take();
+    pounce_convex::crossover::clear_report();
+    let certificate = certify(info, &prob, &o, &sol, lift, inertia, presolve_on, t0);
     pounce_convex::crossover::clear_report();
     let code = status_code(sol.status);
     info.last = Some(QpLast {
@@ -858,8 +941,112 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
         engine,
         hsde,
         seconds,
+        certificate,
     });
     code
+}
+
+/// The certificate behind an infeasible or unbounded verdict, as Python's
+/// `solve_qp` / `solve_socp` and the CLI build it (gh#1181, gh#1318):
+/// [`certificate_or_resolve`] on the lifted ray, then the solution's own,
+/// then — under `qp_certificate=yes`, and only where a re-solve could find a
+/// different ray (after presolve, or behind the active-set engine) — an
+/// unreduced, cold interior-point solve within what is left of
+/// `time_limit`. Never on a `P` reported indefinite, which the IPM cannot
+/// take. Then, without cones, a Farkas ray is polished
+/// ([`pounce_convex::certificate::polish_farkas`]: the stationarity
+/// residual projected out through the equality rows, kept only when the
+/// re-checked ray verifies and is tighter), as the CLI does on both engines
+/// and Python's `solve_qp` on the IPM; neither polishes a conic ray.
+#[allow(clippy::too_many_arguments)]
+fn certify(
+    info: &PounceQpInfo,
+    prob: &QpProblem,
+    o: &QpOptions,
+    sol: &QpSolution,
+    lift: Option<(Vec<f64>, Vec<f64>)>,
+    inertia: HessianInertia,
+    presolve_on: bool,
+    t0: std::time::Instant,
+) -> CertificateOutcome {
+    let s = info.settings;
+    if s.certificate == CertificateMode::Off {
+        return CertificateOutcome {
+            certificate: None,
+            contradicted_by: None,
+        };
+    }
+    let lift = lift.as_ref().map(|(y, z)| (y.as_slice(), z.as_slice()));
+    let differs = presolve_on || s.method == Method::ActiveSet;
+    let mut outcome = certificate_or_resolve(prob, &info.cones, sol, lift, || {
+        let left = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
+        (s.certificate == CertificateMode::Resolve
+            && differs
+            && info.cones.is_empty()
+            && inertia != HessianInertia::Indefinite
+            && left.is_none_or(|l| !l.is_zero()))
+        .then(|| {
+            let ro = QpOptions {
+                time_limit: left,
+                collect_iterates: false,
+                ..*o
+            };
+            solve_qp_ipm(prob, &ro, backend)
+        })
+    });
+    if info.cones.is_empty() {
+        outcome.certificate = outcome.certificate.map(|c| match c {
+            Certificate::PrimalInfeasible(f) => {
+                Certificate::PrimalInfeasible(polish_farkas(prob, &[], f, backend))
+            }
+            other => other,
+        });
+    }
+    outcome
+}
+
+/// The report's `solution.certificate`, in the shape the CLI writes
+/// (`pounce_cli::qp_extract::certificate_report`). The handle's rows are the
+/// caller's own, so `lambda` is `y` then `z` (as the report's
+/// `solution.lambda`) and no two-sided row needs netting.
+fn certificate_info(cert: Certificate) -> pounce_solve_report::CertificateInfo {
+    use std::collections::BTreeMap;
+    let margin = |m: f64| m.is_finite().then_some(m);
+    let source = cert.source().as_str().to_string();
+    match cert {
+        Certificate::PrimalInfeasible(f) => pounce_solve_report::CertificateInfo {
+            kind: "primal_infeasible".to_string(),
+            verified: f.verified,
+            source,
+            value: f.value,
+            margin: margin(f.margin),
+            lambda: f.y.iter().chain(&f.z).copied().collect(),
+            z_l: f.z_lb,
+            z_u: f.z_ub,
+            d: Vec::new(),
+            residuals: BTreeMap::from([
+                ("stationarity".to_string(), f.residual),
+                ("cone_violation".to_string(), f.cone_violation),
+            ]),
+        },
+        Certificate::DualInfeasible(r) => pounce_solve_report::CertificateInfo {
+            kind: "dual_infeasible".to_string(),
+            verified: r.verified,
+            source,
+            value: r.value,
+            margin: margin(r.margin),
+            lambda: Vec::new(),
+            z_l: Vec::new(),
+            z_u: Vec::new(),
+            d: r.d,
+            residuals: BTreeMap::from([
+                ("hessian".to_string(), r.hessian_residual),
+                ("equality".to_string(), r.equality_residual),
+                ("cone_violation".to_string(), r.cone_violation),
+                ("bound_violation".to_string(), r.bound_violation),
+            ]),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -961,23 +1148,108 @@ pub unsafe extern "C" fn PounceQpGetCertificate(
         if out.is_null() {
             return FALSE;
         }
+        let nan = f64::NAN;
         let sol = &last.sol;
-        let kind = match sol.status {
-            QpStatus::PrimalInfeasible => POUNCE_QP_CERT_PRIMAL_INFEASIBLE,
-            QpStatus::DualInfeasible => POUNCE_QP_CERT_DUAL_INFEASIBLE,
-            _ => POUNCE_QP_CERT_NONE,
-        };
-        // Python's `certificate_scale`, one definition.
-        let scale = certificate_scale(sol).unwrap_or(f64::NAN);
-        let cert = PounceQpCertificate {
+        let mut cert = PounceQpCertificate {
             struct_size: struct_size_of::<PounceQpCertificate>(),
-            kind,
-            scale,
-            tau: last.hsde.map_or(f64::NAN, |h| h.tau),
-            kappa: last.hsde.map_or(f64::NAN, |h| h.kappa),
+            kind: match sol.status {
+                QpStatus::PrimalInfeasible => POUNCE_QP_CERT_PRIMAL_INFEASIBLE,
+                QpStatus::DualInfeasible => POUNCE_QP_CERT_DUAL_INFEASIBLE,
+                _ => POUNCE_QP_CERT_NONE,
+            },
+            // Python's `certificate_scale`, one definition.
+            scale: certificate_scale(sol).unwrap_or(nan),
+            tau: last.hsde.map_or(nan, |h| h.tau),
+            kappa: last.hsde.map_or(nan, |h| h.kappa),
+            verified: -1,
+            source: -1,
+            contradicted_by: last.certificate.contradicted_by.map_or(-1, status_code),
+            value: nan,
+            margin: nan,
+            residual: nan,
+            cone_violation: nan,
+            hessian_residual: nan,
+            equality_residual: nan,
+            bound_violation: nan,
         };
+        if let Some(c) = &last.certificate.certificate {
+            cert.verified = Index::from(c.verified());
+            cert.source = match c.source() {
+                CertificateSource::Solve => POUNCE_QP_CERT_SOURCE_SOLVE,
+                CertificateSource::UnreducedResolve => POUNCE_QP_CERT_SOURCE_UNREDUCED_RESOLVE,
+            };
+            match c {
+                Certificate::PrimalInfeasible(f) => {
+                    cert.value = f.value;
+                    cert.margin = f.margin;
+                    cert.residual = f.residual;
+                    cert.cone_violation = f.cone_violation;
+                }
+                Certificate::DualInfeasible(r) => {
+                    cert.value = r.value;
+                    cert.margin = r.margin;
+                    cert.cone_violation = r.cone_violation;
+                    cert.hessian_residual = r.hessian_residual;
+                    cert.equality_residual = r.equality_residual;
+                    cert.bound_violation = r.bound_violation;
+                }
+            }
+        }
         // Bounded write of this release's size (see `write_extensible`).
         Bool::from(write_extensible(out, &cert))
+    })
+}
+
+/// Copy the most recent solve's **checked** certificate ray out (gh#1318):
+/// the unit Farkas ray `y` (`m_eq`), `z` (`m_ineq`), `z_lb`, `z_ub` (`n`)
+/// after a primal-infeasible verdict, or the unit recession direction `d`
+/// (`n`) after a dual-infeasible one. Any output may be NULL; the other
+/// kind's outputs are left untouched. The bound multipliers are re-derived
+/// from `y`, `z` (see [`PounceQpCertificate`]), so `Aᵀy + Gᵀz − z_lb + z_ub`
+/// is `residual` exactly. FALSE (nothing written) for a NULL handle, without
+/// a result, or without a checked certificate; `verified` says whether it
+/// passed the check.
+///
+/// # Safety
+/// `qp` is NULL or live; each output is NULL or writable for its length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PounceQpGetCertificateRay(
+    qp: PounceQp,
+    y: *mut Number,
+    z: *mut Number,
+    z_lb: *mut Number,
+    z_ub: *mut Number,
+    d: *mut Number,
+) -> Bool {
+    ffi_guard(FALSE, || {
+        let Some(info) = qp.as_ref() else {
+            return FALSE;
+        };
+        let Some(cert) = info
+            .last
+            .as_ref()
+            .and_then(|l| l.certificate.certificate.as_ref())
+        else {
+            return FALSE;
+        };
+        let outs: Vec<(*mut Number, &[f64], usize)> = match cert {
+            Certificate::PrimalInfeasible(f) => vec![
+                (y, &f.y, info.m_eq),
+                (z, &f.z, info.m_ineq),
+                (z_lb, &f.z_lb, info.n),
+                (z_ub, &f.z_ub, info.n),
+            ],
+            Certificate::DualInfeasible(r) => vec![(d, &r.d, info.n)],
+        };
+        if outs.iter().any(|(_, src, len)| src.len() != *len) {
+            return FALSE;
+        }
+        for (dst, src, len) in outs {
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
+            }
+        }
+        TRUE
     })
 }
 
@@ -1041,6 +1313,9 @@ pub unsafe extern "C" fn PounceQpWriteSolveReport(
         b.stats.final_compl = last.residuals.complementarity;
         b.stats.final_kkt_error = last.residuals.kkt_error;
         b.stats.total_wallclock_time_secs = last.seconds;
+        b.solution.certificate = last.certificate.certificate.clone().map(certificate_info);
+        b.solution.certificate_contradicted_by =
+            last.certificate.contradicted_by.map(qp_status_to_ars);
         match write_report_file(std::path::Path::new(path), &b.finish()) {
             Ok(_) => TRUE,
             Err(_) => FALSE,
@@ -1243,7 +1518,7 @@ mod tests {
 
     /// One fixture per branch of the status and report mappings: every
     /// variant, and the AMPL code equals the CLI's `convex_status_report`
-    /// (0, 1, 200, 300, 400, 400, 500).
+    /// (0, 1, 200, 300, 400, 402, 502) — Ipopt's codes (gh #1337).
     #[test]
     fn status_mappings_cover_every_variant() {
         use pounce_solve_report::status_to_solve_result_num;
@@ -1253,8 +1528,8 @@ mod tests {
             (QpStatus::PrimalInfeasible, 2, 200),
             (QpStatus::DualInfeasible, 3, 300),
             (QpStatus::IterationLimit, 4, 400),
-            (QpStatus::TimeLimit, 5, 400),
-            (QpStatus::NumericalFailure, 6, 500),
+            (QpStatus::TimeLimit, 5, 402),
+            (QpStatus::NumericalFailure, 6, 502),
         ];
         for (s, code, srn) in all {
             assert_eq!(status_code(s), code, "{s:?}");
@@ -1264,5 +1539,85 @@ mod tests {
                 "{s:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod contradicted_by_tests {
+    //! `contradicted_by != -1` needs a false verdict that an unreduced
+    //! re-solve overturns, which no model at hand produces (#1319 review). The
+    //! two mappings that carry it to a C caller — the getter's
+    //! `POUNCE_QP_STATUS_*` and the report's `certificate_contradicted_by` —
+    //! are pinned here on a real solve's result with the outcome's
+    //! `contradicted_by` set by hand.
+    use super::*;
+
+    #[test]
+    fn contradicted_by_reaches_the_getter_and_the_report() {
+        // x >= 0, x <= -1: primal infeasible.
+        let qp = unsafe { PounceCreateQp(1, 0, 1, 0) };
+        let (row, col, val, c, h, lb) = ([0], [0], [1.0], [1.0], [-1.0], [0.0]);
+        let (p, n) = (std::ptr::null(), std::ptr::null());
+        unsafe {
+            assert_eq!(PounceQpSetObjective(qp, 0, p, p, n, c.as_ptr()), TRUE);
+            assert_eq!(
+                PounceQpSetInequalities(
+                    qp,
+                    1,
+                    row.as_ptr(),
+                    col.as_ptr(),
+                    val.as_ptr(),
+                    h.as_ptr()
+                ),
+                TRUE
+            );
+            assert_eq!(PounceQpSetBounds(qp, lb.as_ptr(), std::ptr::null()), TRUE);
+            assert_eq!(PounceQpSolve(qp), POUNCE_QP_STATUS_PRIMAL_INFEASIBLE);
+        }
+        fn read(qp: PounceQp) -> PounceQpCertificate {
+            let mut c = PounceQpCertificate {
+                struct_size: struct_size_of::<PounceQpCertificate>(),
+                ..Default::default()
+            };
+            assert_eq!(unsafe { PounceQpGetCertificate(qp, &mut c) }, TRUE);
+            c
+        }
+        assert_eq!(read(qp).contradicted_by, -1);
+        for (status, code, ars) in [
+            (
+                QpStatus::Optimal,
+                POUNCE_QP_STATUS_OPTIMAL,
+                "SolveSucceeded",
+            ),
+            (
+                QpStatus::OptimalInaccurate,
+                POUNCE_QP_STATUS_OPTIMAL_INACCURATE,
+                "SolvedToAcceptableLevel",
+            ),
+        ] {
+            unsafe { &mut *qp }
+                .last
+                .as_mut()
+                .unwrap()
+                .certificate
+                .contradicted_by = Some(status);
+            assert_eq!(read(qp).contradicted_by, code, "{status:?}");
+            let dir = std::env::temp_dir().join(format!("qp_contradicted_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("report.json");
+            let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(
+                unsafe { PounceQpWriteSolveReport(qp, cpath.as_ptr(), std::ptr::null()) },
+                TRUE
+            );
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(
+                v["solution"]["certificate_contradicted_by"], ars,
+                "{status:?}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        unsafe { PounceFreeQp(qp) };
     }
 }

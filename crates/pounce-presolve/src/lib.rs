@@ -2623,20 +2623,19 @@ impl TNLP for PresolveTnlp {
             x_fixed_overridden_count = Some(n_fixed);
             x_clamped_count = Some(n_clamped);
         }
-        // Phase 4: overlay presolve hints onto any zero/unset
-        // entries. User-supplied warm-start values always win.
-        if sp.init_z && self.opts.warm_z_bounds {
-            for (i, &hint) in s.z_l_warm.iter().enumerate() {
-                if hint > 0.0 && sp.z_l[i] <= 0.0 {
-                    sp.z_l[i] = hint;
-                }
-            }
-            for (i, &hint) in s.z_u_warm.iter().enumerate() {
-                if hint > 0.0 && sp.z_u[i] <= 0.0 {
-                    sp.z_u[i] = hint;
-                }
-            }
-        }
+        // Phase 4's bound-multiplier hints are not overlaid on the served
+        // `z` (PR #1314). Since gh#622 an unseeded entry arrives as NaN, and
+        // the overlay's `<= 0.0` test is false on NaN, so it only ever fired
+        // on a `0` the caller supplied -- contradicting "user-supplied
+        // warm-start values always win". There it turned an inactive derived
+        // bound's true `0` into `presolve_bound_mult_init_val` (1.0) at a
+        // slack of 1-2, which gh#617's coherence test refuses, discarding the
+        // caller's whole block (`cold_then_warm_through_presolve`, surfaced by
+        // the `warm_start_bound_duals_rejected` warning). Unseeded entries
+        // need no constant either: the warm-start initializer rebuilds them
+        // from `μ / slack` and stationarity, which gh#622 measured ahead of
+        // every constant fill. The hints are still computed and reported by
+        // `z_warm_starts`.
         for (outer, &i_inner) in s.rows_kept.iter().enumerate() {
             sp.lambda[outer] = lambda_full[i_inner];
         }

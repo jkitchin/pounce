@@ -436,12 +436,20 @@ rather than a less accurate one, is not yet measured.
 ### When the convex path cannot certify an LP
 
 Routing gives way one more time, and this one is decided *after* the solve
-rather than before it. Under `auto`, an **LP** whose convex solve finishes
-without a KKT certificate — `Solved to acceptable level (reduced accuracy)`
-or `Maximum iterations exceeded` — is re-solved on the general NLP
-interior-point path, which owns the whole verdict. Nothing from the
-declined convex solve is printed or written, so a rerouted run still
-reports exactly one status.
+rather than before it. Under `auto`, an **LP or convex QP** whose convex solve
+finishes without a KKT certificate — `Solved to acceptable level (reduced
+accuracy)`, `Maximum iterations exceeded`, or a numerical failure (the
+convex arm's own post-solve check refusing its point) — is re-solved on the
+general NLP interior-point path.
+
+The run still reports exactly one status. Both answers are measured by the
+same relative KKT residuals on the model as declared, and the more accurate
+one is reported (gh#1183). A tie keeps the NLP answer, and the convex answer
+never wins in two cases: when it is a numerical failure, or when it is a
+failure and the NLP answer is a success. With `--json-output`, the report's
+[`convex_fallback`](schema/solve-report-v1.md#convex_fallback-object-optional)
+block records both answers and which one won. It is the only record of the one
+that lost.
 
 The case this exists for is the NETLIB `gen` / `gen1` family. They are
 highly degenerate and rank-deficient, strict complementarity fails, and a
@@ -457,7 +465,7 @@ The fallback is narrow by construction, and does not fire when:
 
 | | why |
 |---|---|
-| the class is not LP (`P ≠ 0`) | a stalling convex QP is a different, unmeasured population |
+| the class is not LP or convex QP | a QCQP goes to the conic arm, which has its own reroute: on a numerical failure only, and without a `convex_fallback` record |
 | the solve certified (`Optimal Solution Found`) | there is nothing to improve, and a second solve would double the cost of every LP |
 | the status is infeasible or unbounded | those verdicts carry a *verified* certificate (see below); a second solve must not overwrite a proof |
 | `solver_selection` names an engine | a named engine keeps its verdict — that is what makes the stall observable |
@@ -470,7 +478,7 @@ request, so trying the engine that can meet it is the right response.
 An explicitly set `max_wall_time` is forwarded to every automatic convex LP,
 QP, active-set QP, and SOCP route. Time spent extracting and presolving the
 convex model is charged to the same budget as all engine retries. Expiration is
-reported as `MaximumWallTimeExceeded`, AMPL `solve_result_num = 400`, with the
+reported as `MaximumWallTimeExceeded`, AMPL `solve_result_num = 402`, with the
 message “Maximum wallclock time exceeded.” A timed-out convex solve is final:
 automatic routing never starts a fresh convex attempt or falls back to the NLP
 engine. `max_cpu_time` remains an NLP-side option and is not forwarded.
@@ -588,7 +596,10 @@ checked against the problem you passed, independently of the solver:
   multiplier non-negative and zero on an infinite bound. The bound
   multipliers are derived from `(y, z)` column by column — the part of
   `Aᵀy + Gᵀz` each finite bound can absorb — rather than read off the
-  engine.
+  engine. Since gh#1318 the engines report their own `z_lb`, `z_ub` by the
+  same rule on a primal-infeasible verdict: the HSDE's were the iterate's
+  (off by 0.17% of the ray on a two-variable LP, at any `tol`) and the
+  active-set engine's were zero.
 - **Unbounded** — a recession direction `d` with `Pd = 0`, `Ad = 0`,
   `−Gd` in the cone, `d` respecting every finite bound's sign, and
   `cᵀd < 0`.
@@ -636,10 +647,11 @@ variable, or `d` per variable — in minimize form, so a maximize model's
 [`benchmarks/lp_infeas/check_certificates.py`](https://github.com/jkitchin/pounce/tree/main/benchmarks/lp_infeas/check_certificates.py)
 re-checks every report against its `.nl` with no pounce code.
 
-Not covered yet: the conic QCQP arm of the CLI (`cvx-qcqp`) — its
-multipliers are on second-order blocks of a reformulation, not on your
-quadratic rows — and the C API's `PounceQpGetCertificate`, which still
-reports only the scale and `τ`/`κ`. The NLP arm has no certificate to give:
+The C API's matrix-form handle reports the same checked certificate
+(`PounceQpGetCertificate`, `PounceQpGetCertificateRay`, and the report's
+`solution.certificate`; gh#1318). Not covered yet: the conic QCQP arm of the
+CLI (`cvx-qcqp`) — its multipliers are on second-order blocks of a
+reformulation, not on your quadratic rows. The NLP arm has no certificate to give:
 "locally infeasible" is a stationary point of the constraint violation.
 
 #### Degenerate LP duals are not unique

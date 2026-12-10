@@ -36,7 +36,8 @@
 //!    every multiplier block is absent. It is reported rather than
 //!    acted on (step 4 explains why).
 //! 2. **Reconstruct bound multipliers.** An entry that arrives as
-//!    exactly `0` (or NaN) is not a legal barrier multiplier — the
+//!    exactly `0` (or NaN, or negative only by round-off: gh#1312) is not
+//!    a legal barrier multiplier — the
 //!    barrier needs `z > 0` — so it was never a seed. Upstream floors
 //!    it at the constant `warm_start_mult_bound_push`; here it takes
 //!    `μ̂ / slack` instead, the same complementarity relation the
@@ -155,6 +156,37 @@ const MU_ESCALATION_TRIGGER: Number = 10.0;
 /// solve of this problem at this point — a `z` that reads `1e2` against
 /// a primal point that is feasible to `1e-9`.
 const SEED_REJECTION_TRIGGER: Number = 10.0;
+
+/// How far below zero, relative to its block's largest entry, a supplied
+/// bound multiplier may sit and still be read as round-off (gh#1312).
+///
+/// A converged barrier multiplier is strictly positive, but a seed rarely
+/// arrives straight from one: it has been unscaled, moved between sign
+/// conventions, split from a reduced cost or blended along a parametric path,
+/// and an inactive bound's `~1e-12` comes back as `-1e-15` as easily as
+/// `+1e-15`. Such an entry carries no information either way and is treated as
+/// unseeded, exactly like an exact `0`. Anything further below zero is still
+/// impossible for a barrier multiplier and still refuses its block (gh#617).
+/// `1e-12` relative is four orders of magnitude above `f64` round-off on a
+/// single operation, and far below any negative value that could be a real
+/// sign error on a block whose entries are `O(1)` or larger.
+const NEGATIVE_ROUNDOFF_REL: Number = 1e-12;
+
+/// The most negative value [`is_unseeded`] still reads as round-off for this
+/// block: `−NEGATIVE_ROUNDOFF_REL · max(1, ‖finite entries‖∞)`.
+fn roundoff_floor(vals: &[Number]) -> Number {
+    let amax = vals
+        .iter()
+        .filter(|v| v.is_finite())
+        .fold(1.0_f64, |m, v| m.max(v.abs()));
+    -NEGATIVE_ROUNDOFF_REL * amax
+}
+
+/// A bound-multiplier entry that carries no seed: NaN, zero (either sign), or
+/// negative only by round-off (`floor ≤ v < 0`, see [`roundoff_floor`]).
+fn is_unseeded(v: Number, floor: Number) -> bool {
+    v.is_nan() || (v <= 0.0 && v >= floor)
+}
 
 /// Largest slack the gh#988 slack-closing move may close, measured as the
 /// primal move that repairs it — `sl / ‖∇d_j‖∞` — and as a multiple of
@@ -670,8 +702,12 @@ fn recenter_from_residuals(
         }
         let mut touched = 0usize;
         let mut mask = vec![false; vals.len()];
+        // The same unseeded test `seed_is_incoherent` just applied, so a
+        // round-off negative it let through is rebuilt here rather than left
+        // for the clamp below to floor at the constant (gh#1312).
+        let floor = roundoff_floor(&vals);
         for (k, (v, s)) in vals.iter_mut().zip(sl.iter()).enumerate() {
-            if !(v.is_nan() || *v == 0.0) {
+            if !is_unseeded(*v, floor) {
                 // Only entries the coherence test actually measured may
                 // set the scale `eq_seed_is_incoherent` judges `y` by: an
                 // entry at a pushed slack was let through unjudged, and
@@ -858,7 +894,12 @@ fn slack_is_swamped(slack: Number, swamping: Number) -> bool {
 ///
 /// A strictly negative entry is refused before any skip: no barrier
 /// multiplier can be negative, so the sign alone settles it, at an active
-/// bound as anywhere else.
+/// bound as anywhere else. *Strictly* means beyond round-off: an entry within
+/// [`roundoff_floor`] of zero is unseeded, like an exact `0`, and is neither
+/// measured nor refused (gh#1312). Refusing on it discarded the whole block —
+/// the active bounds' true multipliers with it — over a `-1e-15` at an
+/// inactive bound, and started the solve worse than a seed with no bound
+/// multipliers at all.
 fn seed_is_incoherent(
     vals: &[Number],
     sl: &[Number],
@@ -868,8 +909,9 @@ fn seed_is_incoherent(
 ) -> bool {
     let mut acc = 0.0;
     let mut n = 0usize;
+    let floor = roundoff_floor(vals);
     for (k, (v, s)) in vals.iter().zip(sl.iter()).enumerate() {
-        if v.is_nan() || *v == 0.0 {
+        if is_unseeded(*v, floor) {
             continue;
         }
         if !v.is_finite() || *v < 0.0 {
@@ -1183,7 +1225,26 @@ fn refine_bound_duals_from_stationarity(
             // of the row and a rescaling of it leave the ratio unchanged.
             // On the gh#988 pricing model it reads 0.30 at K = 20 and 0.55
             // at K = 25, so the measured split there is kept.
-            let capped_split = split.max(compl_floor).max(hard_floor).min(cap);
+            // gh#1308 review. The complementarity floor `μ̂ / slack` is the
+            // answer for an *inactive* bound, where the split says nothing.
+            // At a bound the split marks as binding (a target above the hard
+            // floor) it is only right if `μ̂` describes the point, and `μ̂` is
+            // `mu_init`: a caller who set it made that statement (the
+            // complementarity driver and `pounce.WarmStart` both carry the
+            // previous solve's barrier), but the registered default 0.1 is
+            // no statement at all. Against a slack the bound push set, that
+            // default lifted a converged restart's `v_U` from its stationary
+            // `y_d = 1` to 50 and its `z` from 4 and 2 to 100, starting the
+            // solve at `inf_du` 49 to 98 and taking 5 to 6 iterations where
+            // the split's own targets start stationary and take 4 (Ipopt took
+            // 3 on the review's own model). So with `mu_init` left at its
+            // default, a binding target is taken as it is.
+            let capped_split =
+                if !opts.mu_init_set && target[k].is_finite() && target[k] > hard_floor {
+                    split.max(hard_floor).min(cap)
+                } else {
+                    split.max(compl_floor).max(hard_floor).min(cap)
+                };
             if i >= 2
                 && target[k].is_finite()
                 && target[k] > SEED_REJECTION_TRIGGER * compl_floor
@@ -1823,6 +1884,44 @@ fn clone_clamped(v: &Rc<dyn Vector>, lo: f64, hi: f64, nan_fill: f64) -> Rc<dyn 
     cap_lo.set(lo);
     out.element_wise_max(&*cap_lo);
     Rc::from(out)
+}
+
+#[cfg(test)]
+mod tests_roundoff_seed {
+    //! gh#1312: which entries `is_unseeded` reads as no seed, and that the
+    //! round-off threshold scales with the block.
+    use super::{is_unseeded, roundoff_floor, seed_is_incoherent};
+
+    #[test]
+    fn zero_nan_and_roundoff_negatives_are_unseeded() {
+        let floor = roundoff_floor(&[20.0, 1e-12]);
+        assert!((floor + 2e-11).abs() < 1e-24, "floor = {floor:e}");
+        for v in [0.0, -0.0, f64::NAN, -1e-15, -2e-11] {
+            assert!(is_unseeded(v, floor), "{v:e} should be unseeded");
+        }
+        for v in [1e-15, 20.0, -3e-11, -1.0, f64::NEG_INFINITY] {
+            assert!(!is_unseeded(v, floor), "{v:e} should be a seed");
+        }
+    }
+
+    #[test]
+    fn the_floor_scales_with_the_block_but_never_below_unit() {
+        // `max(1, ‖z‖∞)`: a block of small entries keeps the unit floor, so a
+        // block of round-off cannot excuse a larger negative.
+        assert_eq!(roundoff_floor(&[1e-6, 0.0]), -1e-12);
+        assert_eq!(roundoff_floor(&[]), -1e-12);
+        assert_eq!(roundoff_floor(&[1e3, f64::INFINITY, f64::NAN]), -1e-9);
+    }
+
+    #[test]
+    fn the_coherence_test_ignores_roundoff_and_refuses_sign_errors() {
+        // An active entry at a converged slack (`z · s = 2e-10`, inside
+        // `10 μ̂`) and an inactive one. `-1e-15` at the inactive bound is
+        // neither measured nor refused; `-1e-3` is refused.
+        let sl = [1e-11, 5.0];
+        assert!(!seed_is_incoherent(&[20.0, -1e-15], &sl, None, 1e-9, 0.0));
+        assert!(seed_is_incoherent(&[20.0, -1e-3], &sl, None, 1e-9, 0.0));
+    }
 }
 
 #[cfg(test)]

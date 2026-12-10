@@ -1,0 +1,183 @@
+id = "beyond"
+title = "Beyond one solve"
+summary = """What you can do with a converged solve, or around one: reuse its factored KKT system for sensitivities and reduced Hessians, warm-start the next solve in a family, search for several local minima, check a returned point, and step through a solve in the debugger."""
+
+[[node]]
+id = "converged"
+label = "A converged solve"
+kind = "input"
+desc = """A solve that ended with an accepted status. Its point, multipliers and the KKT matrix at that point are what the tools on this sheet build on."""
+trace = ["solution.status in ['SolveSucceeded', 'SolvedToAcceptableLevel']"]
+
+[[node]]
+id = "session"
+label = "Factor-once session"
+kind = "step"
+desc = """A session keeps the solver alive after the solve so many follow-up questions share one factorization of the KKT matrix: the first operation pays one numeric refactorization at the converged point, later ones are back-solves only. Available as pounce.Solver in Python, IpoptSolver in C and pounce_rs::sensitivity::Solver in Rust."""
+code = [
+  "crates/pounce-sensitivity/src/solver.rs::Solver",
+  "crates/pounce-sensitivity/src/solver.rs::Solver::kkt_solve",
+]
+docs = ["sessions.md", "sessions.md#which-layer-do-i-want"]
+
+[[node]]
+id = "sens_step"
+label = "Parametric step"
+kind = "step"
+desc = """The sIPOPT port: estimates how the solution moves when parameters, pinned through constraint rows, change by Δp, without re-solving. A bound-aware variant pins any coordinate the step carries past a bound and releases one whose multiplier turns negative, then re-solves the linear system. From the CLI it runs automatically when the .nl carries the sIPOPT suffixes."""
+code = [
+  "crates/pounce-sensitivity/src/solver.rs::Solver::parametric_step",
+  "crates/pounce-sens-core/src/boundcheck.rs::refine_step_onto_bounds",
+  "crates/pounce-sensitivity/src/convenience.rs::SensSolve",
+]
+docs = ["sensitivity.md", "sensitivity.md#bending-the-estimate-around-a-bound-modefix_relax"]
+options = ["run_sens", "n_sens_steps", "sens_boundcheck"]
+ipopt = "contrib/sIPOPT"
+
+[[node]]
+id = "reduced_hessian"
+label = "Reduced Hessian"
+kind = "step"
+desc = """The Hessian of the Lagrangian reduced onto the variables you select, from back-solves against the converged factor, optionally with its eigendecomposition. Over parameter-pin rows it comes back negated (−H_R), so read curvature from its negative."""
+code = [
+  "crates/pounce-sens-core/src/reduced_hessian.rs::compute_reduced_hessian",
+  "crates/pounce-sensitivity/src/solver.rs::Solver::compute_reduced_hessian",
+]
+docs = ["sensitivity.md#the-reduced-hessian-comes-back-negated"]
+options = ["compute_red_hessian"]
+
+[[node]]
+id = "activity"
+label = "Activity and covariance"
+kind = "step"
+desc = """Classifies which bounds and rows are actually holding the solution, by comparing barrier curvature with the model's own rather than thresholding a slack or multiplier. For a least-squares estimation model, the same factor gives the asymptotic covariance of the fitted parameters."""
+code = ["crates/pounce-sensitivity/src/solver.rs::Solver::classify_activity"]
+docs = ["sensitivity.md#activity-classification", "sensitivity.md#parameter-covariance-and-identifiability"]
+
+[[node]]
+id = "warm_start"
+label = "Warm-started re-solve"
+kind = "step"
+desc = """Starts the next solve in a family from a previous primal-dual point (warm_start_init_point=yes, or a WarmStart object in Python). The initializer reconciles the carried multipliers with the new slacks, so a constraint that was active stays treated as active after a small parameter change. Each solve still runs the full interior-point method."""
+code = [
+  "crates/pounce-algorithm/src/init/warm_start.rs::WarmStartIterateInitializer",
+  "python/pounce/_warm_start.py",
+]
+docs = ["options.md#warm-starting-an-nlp-after-a-parameter-change", "sessions.md#re-solving-families-warm-starts-through-presolve"]
+options = ["warm_start_init_point", "warm_start_target_mu", "warm_start_recentering"]
+
+[[node]]
+id = "sqp_warm"
+label = "Active-set SQP sequence"
+kind = "engine"
+desc = """For a sequence of closely related solves (MPC, continuation), the active-set SQP can start from the previous solve's working set. After crossover, an interior-point solve can hand its identified active set to it."""
+code = ["crates/pounce-algorithm/src/sqp/warm_start.rs::classify_working_set"]
+docs = ["active-set-sqp.md", "crossover.md"]
+options = ["algorithm"]
+sheet = "sqp"
+
+[[node]]
+id = "minima"
+label = "find_minima / --minima"
+kind = "engine"
+desc = """A global search that drives the same local solver in a loop and returns the distinct local minima it found, deduplicated and ranked. Each candidate is polished, checked against kkt_tol and the bounds, and, when a Hessian is available, rejected if it is a saddle. The second-opinion ladder does not run on its starts, and the lowest minimum found is not certified global."""
+code = [
+  "crates/pounce-minima/src/search.rs::find_minima",
+  "crates/pounce-cli/src/minima/mod.rs::run",
+  "python/pounce/_minima.py",
+]
+docs = ["find-minima.md", "find-minima-cli.md", "find-minima-choosing.md"]
+
+[[node]]
+id = "restart"
+label = "Multistart and MLSL"
+kind = "step"
+desc = """Restart methods leave the objective alone and choose where each local solve begins: multistart samples the bounds box (Sobol by default), MLSL starts a solve only from samples with no better sample nearby, so each basin is descended about once."""
+code = [
+  "crates/pounce-minima/src/options.rs::Method",
+  "crates/pounce-minima/src/sampling.rs::Sampler",
+]
+docs = ["find-minima.md#restart--choose-the-next-start-cleverly", "find-minima-cli.md#methods"]
+
+[[node]]
+id = "repulsion"
+label = "Flooding, deflation, hops"
+kind = "step"
+desc = """The other four methods escape a found minimum by changing the problem: flooding adds repulsive bumps, deflation adds softened poles, tunneling adds a tunnel term, and basin-hopping takes a random walk from minimum to minimum."""
+code = [
+  "crates/pounce-minima/src/penalty_tnlp.rs::PenaltyTnlp",
+  "crates/pounce-minima/src/penalty_tnlp.rs::TunnelTnlp",
+]
+docs = ["find-minima.md#repulsion--transform-the-problem-and-re-solve", "find-minima.md#basinhopping"]
+
+[[node]]
+id = "verify"
+label = "pounce verify"
+kind = "step"
+desc = """Re-derives feasibility of the point in a .sol file from the .nl model itself, without trusting the file's status line or re-running the solver. Feasibility is the pass/fail gate; optimality measures are reported alongside."""
+code = ["crates/pounce-cli/src/verify.rs::run"]
+docs = ["verify.md"]
+
+[[node]]
+id = "debugger"
+label = "Interactive debugger"
+kind = "step"
+desc = """--debug opens a REPL and --debug-json a JSON-lines protocol for programs and agents: pause the interior-point loop at checkpoints, inspect and change the iterate, multipliers and μ, set breakpoints on iterations, conditions or solver events, rewind, and re-solve from a saved point. It has no effect on a solve it is not attached to."""
+code = [
+  "crates/pounce-algorithm/src/debug.rs::DebugCtx",
+  "crates/pounce-cli/src/debug_repl.rs",
+]
+docs = ["debugger.md", "debugger.md#the-json-protocol"]
+
+[[edge]]
+from = "debugger"
+to = "converged"
+label = "attach to a solve"
+kind = "optional"
+
+[[edge]]
+from = "converged"
+to = "session"
+
+[[edge]]
+from = "session"
+to = "sens_step"
+
+[[edge]]
+from = "session"
+to = "reduced_hessian"
+
+[[edge]]
+from = "session"
+to = "activity"
+
+[[edge]]
+from = "converged"
+to = "warm_start"
+label = "next in a family"
+
+[[edge]]
+from = "converged"
+to = "sqp_warm"
+label = "warm sequence"
+kind = "optional"
+
+[[edge]]
+from = "converged"
+to = "minima"
+label = "look for more minima"
+kind = "optional"
+
+[[edge]]
+from = "minima"
+to = "restart"
+
+[[edge]]
+from = "minima"
+to = "repulsion"
+
+[[edge]]
+from = "converged"
+to = "verify"
+label = ".sol"
+kind = "optional"

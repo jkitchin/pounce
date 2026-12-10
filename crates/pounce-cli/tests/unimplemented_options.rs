@@ -64,14 +64,12 @@ fn requesting_an_unimplemented_feature_fails_with_an_explanation() {
         ),
         ("check_derivatives_for_naninf=yes", "NaN/Inf", "483"),
         ("magic_steps=yes", "magic steps", "483"),
-        // #551: the two line-search knobs whose *feature* is missing.
+        // #551: the line-search knob whose *feature* is missing.
         // `theta_min` is the CG-penalty acceptor's threshold, not the
-        // filter's (the filter derives its own from `theta_min_fact`);
-        // `alpha_for_y_tol` only configures the `primal-and-full` /
-        // `dual-and-full` multiplier-step rules, which pounce does not
-        // have.
+        // filter's (the filter derives its own from `theta_min_fact`).
+        // `alpha_for_y_tol` was refused beside it until gh#1291 gave it
+        // the `primal-and-full` / `dual-and-full` rules it configures.
         ("theta_min=1e-5", "CG-penalty acceptor", "551"),
-        ("alpha_for_y_tol=1e-3", "primal-and-full", "551"),
         ("suppress_all_output=yes", "output controls", "483"),
         ("hsllib=libcoinhsl.so", "HSL loader", "483"),
         // #551/#677: pounce computes the single `sens_state_1`
@@ -540,4 +538,56 @@ fn line_search_method_cg_penalty_is_refused_and_penalty_is_not() {
         &["line_search_method=penalty"],
     );
     assert_eq!(code, Some(0), "`penalty` is implemented; stderr:\n{err}");
+}
+
+/// gh#1291: `alpha_for_y=acceptor` used to run as `primal`, bit for bit.
+/// Upstream rejects it (`OPTION_INVALID`) under every acceptor it ships, so
+/// it is refused; `alpha_for_y_tol`, refused until its rules existed, now
+/// solves.
+#[test]
+fn alpha_for_y_acceptor_is_refused_and_alpha_for_y_tol_is_not() {
+    let (code, err) = run(
+        "issue981_cstr_dup_row.nl",
+        "afy_acceptor",
+        &["alpha_for_y=acceptor"],
+    );
+    assert_eq!(code, Some(2), "stderr:\n{err}");
+    assert!(err.contains("alpha_for_y=acceptor"), "stderr:\n{err}");
+    assert!(err.contains("issues/1291"), "stderr:\n{err}");
+
+    let (code, err) = run(
+        "issue981_cstr_dup_row.nl",
+        "afy_tol",
+        &["alpha_for_y=primal-and-full", "alpha_for_y_tol=1e-3"],
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "`alpha_for_y_tol` is implemented; stderr:\n{err}"
+    );
+}
+
+/// gh#1326: `fixed_variable_treatment=make_constraint` used to run as
+/// `make_parameter`, with no word to the user. It is refused before the
+/// solve, on a model that has a fixed variable; the values pounce sets up as
+/// Ipopt does still solve that model.
+#[test]
+fn fixed_variable_treatment_make_constraint_is_refused_and_the_others_solve() {
+    let (code, err) = run(
+        "fixed_var_qp.nl",
+        "fvt_make_constraint",
+        &["fixed_variable_treatment=make_constraint"],
+    );
+    assert_eq!(code, Some(2), "stderr:\n{err}");
+    assert!(
+        err.contains("fixed_variable_treatment=make_constraint"),
+        "stderr:\n{err}"
+    );
+    assert!(err.contains("issues/1326"), "stderr:\n{err}");
+
+    for v in ["make_parameter", "make_parameter_nodual", "relax_bounds"] {
+        let opt = format!("fixed_variable_treatment={v}");
+        let (code, err) = run("fixed_var_qp.nl", &format!("fvt_{v}"), &[&opt]);
+        assert_eq!(code, Some(0), "`{v}` is implemented; stderr:\n{err}");
+    }
 }

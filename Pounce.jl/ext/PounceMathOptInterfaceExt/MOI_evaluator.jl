@@ -3,6 +3,16 @@
 # Use of this source code is governed by an MIT-style license that can be found
 # in the LICENSE.md file or at https://opensource.org/licenses/MIT.
 
+# The QP block the callbacks evaluate: the declared one, or in sensitivity mode
+# a copy with each parameter mapped to its column.
+_qp(model::Optimizer) = something(model.evaluator.qp_data, model.data.qp_data)
+
+_num_columns(model::Optimizer) = length(model.data.variables.lower)
+
+# Rows before the parameter pin rows, which come last.
+_num_rows_before_pins(model::Optimizer) =
+    _complementarity_offset(model) + _num_complementarity_rows(model)
+
 ### Eval_F_CB
 
 function MOI.eval_objective(model::Optimizer, x)
@@ -13,7 +23,7 @@ function MOI.eval_objective(model::Optimizer, x)
     elseif model.evaluator.nlp_data.has_objective
         return MOI.eval_objective(model.evaluator.nlp_data.evaluator, x)::Float64
     end
-    return MOI.eval_objective(model.data.qp_data, x)
+    return MOI.eval_objective(_qp(model), x)
 end
 
 ### Eval_Grad_F_CB
@@ -24,7 +34,7 @@ function MOI.eval_objective_gradient(model::Optimizer, grad, x)
     elseif model.evaluator.nlp_data.has_objective
         MOI.eval_objective_gradient(model.evaluator.nlp_data.evaluator, grad, x)
     else
-        MOI.eval_objective_gradient(model.data.qp_data, grad, x)
+        MOI.eval_objective_gradient(_qp(model), grad, x)
     end
     return
 end
@@ -47,15 +57,21 @@ function _eval_constraint(
 end
 
 function MOI.eval_constraint(model::Optimizer, g, x)
-    MOI.eval_constraint(model.data.qp_data, g, x)
-    offset = length(model.data.qp_data)
+    MOI.eval_constraint(_qp(model), g, x)
+    offset = length(_qp(model))
     for (f, s) in model.data.vector_nonlinear_oracle_constraints
         offset = _eval_constraint(g, offset, x, f, s)
     end
     stop = _complementarity_offset(model)
     g_nlp = view(g, (offset+1):stop)
     MOI.eval_constraint(model.evaluator.nlp_data.evaluator, g_nlp, x)
-    MOI.eval_constraint(model.evaluator.complementarity, view(g, (stop+1):length(g)), x)
+    k = model.evaluator.num_pins
+    last = length(g) - k
+    MOI.eval_constraint(model.evaluator.complementarity, view(g, (stop+1):last), x)
+    n = _num_columns(model)
+    for j = 1:k
+        g[last+j] = x[n+j]
+    end
     return
 end
 
@@ -74,8 +90,8 @@ function _jacobian_structure(
 end
 
 function MOI.jacobian_structure(model::Optimizer)
-    J = MOI.jacobian_structure(model.data.qp_data)
-    offset = length(model.data.qp_data)
+    J = MOI.jacobian_structure(_qp(model))
+    offset = length(_qp(model))
     for (f, s) in model.data.vector_nonlinear_oracle_constraints
         offset = _jacobian_structure(J, offset, f, s)
     end
@@ -90,6 +106,12 @@ function MOI.jacobian_structure(model::Optimizer)
     offset = _complementarity_offset(model)
     for (row, col) in MOI.jacobian_structure(model.evaluator.complementarity)
         push!(J, (row + offset, col))
+    end
+    if model.evaluator.num_pins > 0
+        m, n = _num_rows_before_pins(model), _num_columns(model)
+        for j = 1:model.evaluator.num_pins
+            push!(J, (m + j, n + j))
+        end
     end
     return J
 end
@@ -111,19 +133,22 @@ function _eval_constraint_jacobian(
 end
 
 function MOI.eval_constraint_jacobian(model::Optimizer, values, x)
-    offset = MOI.eval_constraint_jacobian(model.data.qp_data, values, x)
+    offset = MOI.eval_constraint_jacobian(_qp(model), values, x)
     offset -= 1  # .qp_data returns one-indexed offset
     for (f, s) in model.data.vector_nonlinear_oracle_constraints
         offset = _eval_constraint_jacobian(values, offset, x, f, s)
     end
-    stop = length(values) - model.evaluator.complementarity_jacobian_nnz
+    k = model.evaluator.num_pins
+    last = length(values) - k
+    stop = last - model.evaluator.complementarity_jacobian_nnz
     nlp_values = view(values, (offset+1):stop)
     MOI.eval_constraint_jacobian(model.evaluator.nlp_data.evaluator, nlp_values, x)
     MOI.eval_constraint_jacobian(
         model.evaluator.complementarity,
-        view(values, (stop+1):length(values)),
+        view(values, (stop+1):last),
         x,
     )
+    values[(last+1):end] .= 1.0
     return
 end
 
@@ -141,7 +166,7 @@ function _hessian_lagrangian_structure(
 end
 
 function MOI.hessian_lagrangian_structure(model::Optimizer)
-    H = MOI.hessian_lagrangian_structure(model.data.qp_data)
+    H = MOI.hessian_lagrangian_structure(_qp(model))
     for (f, s) in model.data.vector_nonlinear_oracle_constraints
         _hessian_lagrangian_structure(H, f, s)
     end
@@ -175,9 +200,9 @@ function MOI.eval_hessian_lagrangian(model::Optimizer, H, x, σ, μ)
     # objective, and feasibility mode has no objective curvature at all.
     σ = model.data.sense == MOI.FEASIBILITY_SENSE ? 0.0 : σ
     qp_σ = model.evaluator.nlp_data.has_objective ? 0.0 : σ
-    offset = MOI.eval_hessian_lagrangian(model.data.qp_data, H, x, qp_σ, μ)
+    offset = MOI.eval_hessian_lagrangian(_qp(model), H, x, qp_σ, μ)
     offset -= 1  # .qp_data returns one-indexed offset
-    μ_offset = length(model.data.qp_data)
+    μ_offset = length(_qp(model))
     for (f, s) in model.data.vector_nonlinear_oracle_constraints
         offset, μ_offset = _eval_hessian_lagrangian(H, offset, x, μ, μ_offset, f, s)
     end
@@ -227,10 +252,18 @@ function _setup_model(model::Optimizer)
         model.result.invalid_model_reason = "The model has no variable"
         return
     end
+    k = model.sensitivity ? length(model.data.parameters) : 0
+    model.evaluator.num_pins = k
+    model.evaluator.qp_data = k == 0 ? nothing : _lifted_qp_data(model)
     if model.data.nlp_model !== nothing
         vars = MOI.get(model.data.variables, MOI.ListOfVariableIndices())
+        nlp_model = model.data.nlp_model
+        if k > 0
+            nlp_model = _lifted_nlp_model(model)
+            vars = MOI.VariableIndex.(1:(_num_columns(model)+k))
+        end
         model.evaluator.nlp_data = MOI.NLPBlockData(
-            MOI.Nonlinear.Evaluator(model.data.nlp_model, model.data.ad_backend, vars),
+            MOI.Nonlinear.Evaluator(nlp_model, model.data.ad_backend, vars),
         )
     end
     _setup_complementarity_evaluator!(model)
@@ -241,7 +274,7 @@ function _setup_model(model::Optimizer)
         end
     end
     has_quadratic_constraints =
-        any(isequal(_kFunctionTypeScalarQuadratic), model.data.qp_data.function_type)
+        any(isequal(_kFunctionTypeScalarQuadratic), _qp(model).function_type)
     has_nlp_constraints =
         !isempty(model.evaluator.nlp_data.constraint_bounds) ||
         !isempty(model.data.vector_nonlinear_oracle_constraints)
@@ -280,5 +313,82 @@ function _setup_model(model::Optimizer)
         !has_complements && !has_nlp_constraints && !has_quadratic_constraints
     model.evaluator.structure_revision = model.data.structure_revision
     model.evaluator.bounds_revision = model.data.bounds_revision
+    return
+end
+
+### Sensitivity mode: parameters as pinned columns
+
+# Parameter j (1-based, in creation order) becomes column n + j.
+_parameter_number(p::MOI.VariableIndex) = Int(p.value - _PARAMETER_OFFSET) + 1
+
+_lift(model::Optimizer, f) = f
+
+function _lift(model::Optimizer, f::MOI.VariableIndex)
+    _is_parameter(f) || return f
+    return MOI.VariableIndex(_num_columns(model) + _parameter_number(f))
+end
+
+function _lift(model::Optimizer, f::MOI.ScalarAffineFunction{Float64})
+    terms = [MOI.ScalarAffineTerm(t.coefficient, _lift(model, t.variable)) for t in f.terms]
+    return MOI.ScalarAffineFunction(terms, f.constant)
+end
+
+function _lift(model::Optimizer, f::MOI.ScalarQuadraticFunction{Float64})
+    quadratic = [
+        MOI.ScalarQuadraticTerm(
+            t.coefficient,
+            _lift(model, t.variable_1),
+            _lift(model, t.variable_2),
+        ) for t in f.quadratic_terms
+    ]
+    affine = [MOI.ScalarAffineTerm(t.coefficient, _lift(model, t.variable)) for t in f.affine_terms]
+    return MOI.ScalarQuadraticFunction(quadratic, affine, f.constant)
+end
+
+function _lift(model::Optimizer, f::MOI.ScalarNonlinearFunction)
+    return MOI.ScalarNonlinearFunction(f.head, Any[_lift(model, a) for a in f.args])
+end
+
+# The QP block with parameters as columns. Only the functions differ; the
+# bound and start vectors are the declared ones, which the callbacks never read.
+function _lifted_qp_data(model::Optimizer)
+    src = model.data.qp_data
+    qp = QPBlockData{Float64}()
+    qp.objective = _lift(model, src.objective)
+    qp.objective_function_type = src.objective_function_type
+    qp.constraints = Union{MOI.ScalarAffineFunction{Float64},MOI.ScalarQuadraticFunction{Float64}}[
+        _lift(model, f) for f in src.constraints
+    ]
+    qp.g_L, qp.g_U, qp.mult_g = src.g_L, src.g_U, src.mult_g
+    qp.function_type, qp.bound_type = src.function_type, src.bound_type
+    return qp
+end
+
+# A fresh nonlinear model built through the public API from the functions as
+# declared, with parameters as columns. Rows keep the declared order, so
+# `nlp_rows` and the row offsets are those of the plain model.
+function _lifted_nlp_model(model::Optimizer)
+    src = model.data.nlp_model::MOI.Nonlinear.Model
+    dst = MOI.Nonlinear.Model()
+    for (name, arity, args) in model.data.operators
+        MOI.Nonlinear.register_operator(dst, name, arity, args...)
+    end
+    for (ci, c) in src.constraints
+        f = _lift(model, model.data.nlp_functions[ci])
+        MOI.Nonlinear.add_constraint(dst, f, c.set) == ci ||
+            error("POUNCE could not rebuild the nonlinear model in its declared order")
+    end
+    if model.data.nlp_objective !== nothing
+        MOI.Nonlinear.set_objective(dst, _lift(model, model.data.nlp_objective))
+    end
+    return dst
+end
+
+# Bound changes reach the declared nonlinear model only. Copy its sets into the
+# lifted one before reading the bound snapshot from it.
+function _sync_lifted_nlp_sets!(model::Optimizer, dst::MOI.Nonlinear.Model)
+    for (ci, c) in model.data.nlp_model.constraints
+        dst.constraints[ci] = MOI.Nonlinear.Constraint(dst.constraints[ci].expression, c.set)
+    end
     return
 end

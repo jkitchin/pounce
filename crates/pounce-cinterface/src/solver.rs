@@ -451,7 +451,9 @@ unsafe fn slice_or_empty<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
 /// First-order parametric step `Δx ≈ ∂x*/∂p · Δp`. `pin_indices` is
 /// `n_pins` `Index` values (0-based indices into `g(x)`); `deltas` is
 /// the parameter perturbation `Δp` of the same length; `dx_out` is the
-/// `n`-long primal step output (length matches the problem's `n`).
+/// `n`-long primal step output (length matches the problem's `n`), in
+/// the problem's variable order. A variable fixed by equal bounds
+/// reads 0, whichever `fixed_variable_treatment` ran.
 ///
 /// Returns `TRUE` on success, `FALSE` if no converged factor, invalid
 /// indices, or the sensitivity computation fails.
@@ -497,9 +499,18 @@ pub unsafe extern "C" fn IpoptSolverParametricStep(
             pins.push(i as pounce_common::types::Index);
         }
         let deltas_slice = slice_or_empty(deltas, n_pins as usize);
-        let Ok(dx) = s.parametric_step(&pins, deltas_slice) else {
+        // The model-order step, `n` long. `parametric_step` is var-x:
+        // with a fixed variable it is shorter and every later entry sits
+        // one slot early, which this call wrote into the documented
+        // n-long buffer unchanged (a shifted answer, no error).
+        // `parametric_step_full_x` zeroes every `x_L == x_U` slot,
+        // including one `relax_bounds` kept in the solve.
+        let Ok(dx) = s.parametric_step_full_x(&pins, deltas_slice) else {
             return FALSE;
         };
+        if dx.len() != info.problem.n as usize {
+            return FALSE;
+        }
         std::ptr::copy_nonoverlapping(dx.as_ptr(), dx_out, dx.len());
         TRUE
     })
@@ -563,6 +574,137 @@ pub unsafe extern "C" fn IpoptSolverReducedHessian(
         std::ptr::copy_nonoverlapping(hr.as_ptr(), hr_out, hr.len());
         TRUE
     })
+}
+
+// ----------------------------------------------------------------------
+// Post-solve statistics for a session.
+//
+// A session owns its problem, so `GetIpoptIterCount` and the other
+// handle-based accessors cannot reach it: the `IpoptProblem` was consumed
+// by `IpoptCreateSolver`. These read the same retained `LastSolve` that
+// `IpoptSolverSolve` writes into the session's problem, through the plain
+// accessors themselves, so the two families cannot report different
+// things for the same solve.
+//
+// Unlike the sensitivity calls they do not need a factor: a solve that
+// ran to completion without converging (`max_iter` hit, say) still has
+// statistics. Before any solve, and after one that never ran (refused up
+// front with `Invalid_Problem_Definition`, or a caught panic reported as
+// `Internal_Error`), they read as "never solved": zeros, and FALSE from
+// `IpoptSolverGetLinearSolverStats`. `IpoptSolverSolve` clears the
+// previous `LastSolve` before it tries, so a refused solve cannot leave
+// the last one's numbers to be read as its own.
+// ----------------------------------------------------------------------
+
+/// The session's problem, as the handle type the plain accessors take, or
+/// NULL for a NULL session (which every plain accessor treats as "never
+/// solved").
+///
+/// # Safety
+///
+/// `solver` must be a valid [`IpoptSolver`] or NULL. The returned pointer
+/// is only valid while the session is, and must not be handed to anything
+/// that solves, frees or reconfigures the problem.
+unsafe fn session_problem(solver: IpoptSolver) -> IpoptProblem {
+    if solver.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { std::ptr::addr_of_mut!((*solver).problem) }
+}
+
+/// Iterations of the session's most recent solve, as
+/// [`crate::GetIpoptIterCount`] reports them for `IpoptSolve`; `0` before
+/// any solve.
+///
+/// # Safety
+///
+/// `solver` must be a valid [`IpoptSolver`] or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn IpoptSolverGetIterCount(solver: IpoptSolver) -> Index {
+    unsafe { crate::GetIpoptIterCount(session_problem(solver)) }
+}
+
+/// Wall-clock seconds of the session's most recent solve; `0.0` before
+/// any solve.
+///
+/// # Safety
+///
+/// `solver` must be a valid [`IpoptSolver`] or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn IpoptSolverGetSolveTime(solver: IpoptSolver) -> Number {
+    unsafe { crate::GetIpoptSolveTime(session_problem(solver)) }
+}
+
+/// Final primal infeasibility of the session's most recent solve.
+///
+/// # Safety
+///
+/// `solver` must be a valid [`IpoptSolver`] or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn IpoptSolverGetPrimalInf(solver: IpoptSolver) -> Number {
+    unsafe { crate::GetIpoptPrimalInf(session_problem(solver)) }
+}
+
+/// Final dual infeasibility of the session's most recent solve.
+///
+/// # Safety
+///
+/// `solver` must be a valid [`IpoptSolver`] or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn IpoptSolverGetDualInf(solver: IpoptSolver) -> Number {
+    unsafe { crate::GetIpoptDualInf(session_problem(solver)) }
+}
+
+/// Final complementarity error of the session's most recent solve.
+///
+/// # Safety
+///
+/// `solver` must be a valid [`IpoptSolver`] or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn IpoptSolverGetComplInf(solver: IpoptSolver) -> Number {
+    unsafe { crate::GetIpoptComplInf(session_problem(solver)) }
+}
+
+/// Restoration-phase activity of the session's most recent solve; see
+/// [`crate::GetPounceRestorationStats`]. Any output may be NULL.
+///
+/// # Safety
+///
+/// `solver` must be a valid [`IpoptSolver`] or NULL. Each non-NULL output
+/// pointer must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn IpoptSolverGetRestorationStats(
+    solver: IpoptSolver,
+    calls: *mut Index,
+    inner_iters: *mut Index,
+    outer_iters: *mut Index,
+    wall_secs: *mut Number,
+) {
+    unsafe {
+        crate::GetPounceRestorationStats(
+            session_problem(solver),
+            calls,
+            inner_iters,
+            outer_iters,
+            wall_secs,
+        )
+    }
+}
+
+/// Linear-solver post-mortem of the session's most recent solve; see
+/// [`crate::GetPounceLinearSolverStats`]. FALSE, leaving `stats`
+/// untouched, before any solve or when the backend reported no summary.
+///
+/// # Safety
+///
+/// `solver` must be a valid [`IpoptSolver`] or NULL. `stats`, when
+/// non-NULL, must point at a writable [`crate::PounceLinearSolverStats`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn IpoptSolverGetLinearSolverStats(
+    solver: IpoptSolver,
+    stats: *mut crate::PounceLinearSolverStats,
+) -> Bool {
+    unsafe { crate::GetPounceLinearSolverStats(session_problem(solver), stats) }
 }
 
 #[cfg(test)]

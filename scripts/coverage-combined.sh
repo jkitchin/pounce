@@ -107,7 +107,50 @@ run_pytest() {
 }
 
 echo "==> [3/5] running Rust tests"
-cargo test --workspace --exclude pounce-hsl >/dev/null 2>&1
+# Kept, timestamped, and summarized rather than sent to /dev/null. This phase
+# takes ~5 min on some runners and 33-49 min on others (every Azure-hosted run
+# measured since 2026-11-18, and some AWS ones), which is what pushed the job
+# past its time limit; with the output discarded there was no way to tell
+# which binaries take the extra time. Exit status is ignored, as before: ci.yml
+# is the test gate, this is the measurement.
+RUST_TEST_LOG="$COV_OUT/rust-tests.log"
+cargo test --workspace --exclude pounce-hsl 2>&1 \
+  | python3 -u -c 'import sys, time
+for line in sys.stdin:
+    sys.stdout.write(f"{time.time():.3f} {line}")' > "$RUST_TEST_LOG"
+# Per binary: wall = from its "Running"/"Doc-tests" line to the next one's,
+# which includes process start-up and writing its .profraw at exit; in-test =
+# the harness's own "finished in". A wide gap between the two points at
+# instrumentation overhead rather than at the tests themselves.
+python3 - "$RUST_TEST_LOG" <<'PY' | sed 's/^/    /'
+import re, sys
+# CI sets CARGO_TERM_COLOR=always, so cargo's status words arrive wrapped in
+# ANSI escapes ("\x1b[1m\x1b[92m     Running\x1b[0m ..."); without stripping them
+# no line matches and the first CI run printed "no test binaries found".
+ansi = re.compile(r"\x1b\[[0-9;]*m")
+starts, finished = [], {}
+for line in open(sys.argv[1], errors="replace"):
+    ts, _, text = line.partition(" ")
+    text = ansi.sub("", text).strip()
+    m = re.match(r"(Running|Doc-tests) (.*)", text)
+    if m:
+        starts.append((float(ts), m.group(2)))
+    m = re.search(r"test result: .*finished in ([\d.]+)s", text)
+    if m and starts:
+        finished[len(starts) - 1] = float(m.group(1))
+if not starts:
+    print("no test binaries found in", sys.argv[1]); sys.exit()
+end = float(open(sys.argv[1], errors="replace").readlines()[-1].split(" ", 1)[0])
+rows = []
+for i, (t, name) in enumerate(starts):
+    nxt = starts[i + 1][0] if i + 1 < len(starts) else end
+    rows.append((nxt - t, finished.get(i), name))
+total = end - starts[0][0]
+print(f"{len(rows)} test binaries, {total / 60:.1f} min from first to last; slowest by wall time:")
+for wall, intest, name in sorted(rows, reverse=True)[:15]:
+    it = f"{intest:7.1f}s" if intest is not None else "      -"
+    print(f"  wall {wall:7.1f}s  in-test {it}  {name[:110]}")
+PY
 echo "==> [4/5] running Python + pyomo suites"
 if [ "$QUICK" = "1" ]; then
   (cd python && run_pytest python python -m pytest tests/ -q -x -k "problem or minimize")

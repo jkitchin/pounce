@@ -277,6 +277,15 @@ where
         let mut att = solve_qp_active_set_inner(prob, opts, engine, inertia, make_backend);
         // One gate over every exit of the body below — see [`finite_or_failed`].
         att.sol = finite_or_failed(prob, att.sol);
+        // gh#1318: a `PrimalInfeasible` here is certified on `(y, z)` against
+        // the box (`certifies_primal_infeasible`), and the bound multipliers
+        // that go with it were never formed: they came back zero (the
+        // feasibility probe drops them) or as an optimality iterate's. The
+        // ones that complete the ray are determined by `(y, z)`.
+        if att.sol.status == QpStatus::PrimalInfeasible {
+            (att.sol.z_lb, att.sol.z_ub) =
+                crate::certificate::farkas_bound_multipliers(prob, &att.sol.y, &att.sol.z);
+        }
         if crate::deadline::expired() {
             // Shared policy with the IPM path: a deadline crossing observed
             // *after* the inner solve returned relabels a give-up status, but
@@ -469,7 +478,7 @@ where
         // moves the residuals, so it has to be re-earned here rather than carried
         // over on the strength of the wrong problem's numbers.
         retry.sol.status =
-            reverify_after_unscale(retry.sol.status, &retry.sol, prob, opts, make_backend);
+            reverify_after_unscale(retry.sol.status, &mut retry.sol, prob, opts, make_backend);
         spent += retry.sol.iters;
         // Keep the original failure when the retry also fails, so the reported
         // status describes the attempt made on the problem as the user posed it.
@@ -1159,7 +1168,7 @@ where
         sol.status,
         QpStatus::NumericalFailure | QpStatus::IterationLimit
     ) && qsol.stats.second_order != SecondOrderVerdict::NegativeCurvature
-        && recession_rescue(prob, &sol.x, qsol.unbounded_ray.as_deref(), make_backend)
+        && let Some(d) = recession_rescue(prob, &sol.x, qsol.unbounded_ray.as_deref(), make_backend)
     {
         debug_trace(|| {
             format!(
@@ -1168,6 +1177,20 @@ where
             )
         });
         sol.status = QpStatus::DualInfeasible;
+        sol.x = d;
+    } else if sol.status == QpStatus::DualInfeasible && !recession_ray_certifies(prob, &sol.x) {
+        // gh#1318: `verify_status` certified the engine's ray, but `x` is still
+        // the point the engine stopped at — `(1, 0)` on `min −x1 − x2`,
+        // `x1 − x2 ≤ 1`, which leaves the row. A `DualInfeasible` solution
+        // carries its recession direction in `x` (every reader of the ray
+        // takes it from there), so the ray that earned the verdict goes there.
+        if let Some(d) = qsol
+            .unbounded_ray
+            .as_deref()
+            .filter(|d| d.len() == n && recession_ray_certifies(prob, d))
+        {
+            sol.x = d.to_vec();
+        }
     }
     // Two second-order guards, and they cover different classes (gh #848).
     //
@@ -1484,7 +1507,7 @@ fn debug_trace(msg: impl FnOnce() -> String) {
 /// scaled problem's arithmetic.
 fn reverify_after_unscale<F>(
     scaled_status: QpStatus,
-    sol: &QpSolution,
+    sol: &mut QpSolution,
     prob: &QpProblem,
     opts: &QpOptions,
     make_backend: &mut F,
@@ -1504,10 +1527,14 @@ where
     // candidate ray of the original problem. Re-earn the verdict from it, or
     // say honestly that it did not stand up (gh#1034).
     if scaled_status == QpStatus::DualInfeasible {
-        return if recession_rescue(prob, &sol.x, None, make_backend) {
-            QpStatus::DualInfeasible
-        } else {
-            QpStatus::NumericalFailure
+        // gh#1318: the direction that re-earned the verdict (possibly the
+        // `null(P)` projection) is the one reported in `x`.
+        return match recession_rescue(prob, &sol.x, None, make_backend) {
+            Some(d) => {
+                sol.x = d;
+                QpStatus::DualInfeasible
+            }
+            None => QpStatus::NumericalFailure,
         };
     }
     if !matches!(
@@ -1517,8 +1544,9 @@ where
         if matches!(
             scaled_status,
             QpStatus::NumericalFailure | QpStatus::IterationLimit
-        ) && recession_rescue(prob, &sol.x, None, make_backend)
+        ) && let Some(d) = recession_rescue(prob, &sol.x, None, make_backend)
         {
+            sol.x = d;
             return QpStatus::DualInfeasible;
         }
         return scaled_status;
@@ -2034,7 +2062,7 @@ fn recession_rescue<F>(
     x: &[f64],
     engine_ray: Option<&[f64]>,
     make_backend: &mut F,
-) -> bool
+) -> Option<Vec<f64>>
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
@@ -2044,39 +2072,37 @@ where
         .chain(std::iter::once(x).filter(|x| x.iter().all(|v| v.is_finite())))
         .collect();
     if candidates.is_empty() {
-        return false;
+        return None;
     }
-    if candidates.iter().any(|d| recession_ray_certifies(prob, d)) {
-        return true;
+    if let Some(d) = candidates.iter().find(|d| recession_ray_certifies(prob, d)) {
+        return Some(d.to_vec());
     }
     let p_scale = p_inf_scale(prob);
     if p_scale == 0.0 || crate::deadline::expired() {
         // An LP has no range of `P` to project out.
-        return false;
+        return None;
     }
-    let Some(mut fact) = shifted_p_factor(prob, 1e-10 * p_scale, make_backend) else {
-        return false;
-    };
-    candidates.iter().any(|&d| {
+    let mut fact = shifted_p_factor(prob, 1e-10 * p_scale, make_backend)?;
+    candidates.iter().find_map(|&d| {
         let xn = inf_norm(d);
         if xn == 0.0 {
-            return false;
+            return None;
         }
         let mut w: Vec<f64> = d.iter().map(|v| v / xn).collect();
         for _ in 0..2 {
             let mut pw = vec![0.0; prob.n];
             prob.p_mul(&w, &mut pw);
             if fact.solve_one(&mut pw).is_err() {
-                return false;
+                return None;
             }
             for (wi, ci) in w.iter_mut().zip(&pw) {
                 *wi -= ci;
             }
             if recession_ray_certifies(prob, &w) {
-                return true;
+                return Some(w);
             }
         }
-        false
+        None
     })
 }
 

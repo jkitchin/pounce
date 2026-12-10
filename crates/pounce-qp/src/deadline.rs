@@ -38,6 +38,13 @@ thread_local! {
     /// cancelled solve actually ran (`QpStats::time`), so a timeout is not
     /// recorded as an instantaneous solve.
     static SCOPE_START: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The inertia-shift rung that last factored with the right inertia in
+    /// the current top-level solve, with the ladder it was a rung of; `None`
+    /// when there is no scope, no factorization has needed a shift yet, or
+    /// the last one needed none. Not a budget: it lives here because it has
+    /// exactly a budget's lifetime, one top-level solve, shared by its nested
+    /// stages. See [`last_inertia_rung`].
+    static LAST_INERTIA_RUNG: Cell<Option<InertiaRung>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -67,6 +74,19 @@ pub(crate) fn expiry_fired() -> bool {
     EXPIRY_FIRED.with(Cell::get)
 }
 
+/// A remembered inertia-shift rung and the ladder it belongs to. A rung index
+/// names a shift only together with `(inertia_shift_initial,
+/// inertia_shift_factor)`: rung 5 is `δ = 1` under the defaults and `δ =
+/// 1e-3` under factor 10. Every ladder in a scope shares the memory, and a
+/// nested stage may run with other options, so it is read back only by a
+/// ladder with the same parameters (compared bitwise).
+#[derive(Clone, Copy)]
+struct InertiaRung {
+    rung: u32,
+    initial_bits: u64,
+    factor_bits: u64,
+}
+
 pub(crate) struct Guard {
     owner: bool,
 }
@@ -84,6 +104,7 @@ pub(crate) fn enter(opts: &crate::QpOptions) -> Guard {
             CHANGES_LEFT.with(|slot| slot.set(opts.max_working_set_changes));
             ITERS_LEFT.with(|slot| slot.set(opts.max_total_iter));
             ITERS_SPENT.with(|slot| slot.set(false));
+            LAST_INERTIA_RUNG.with(|slot| slot.set(None));
             start.set(Some(now));
             true
         }
@@ -98,8 +119,48 @@ impl Drop for Guard {
             CHANGES_LEFT.with(|slot| slot.set(None));
             ITERS_LEFT.with(|slot| slot.set(None));
             ITERS_SPENT.with(|slot| slot.set(false));
+            LAST_INERTIA_RUNG.with(|slot| slot.set(None));
             SCOPE_START.with(|s| s.set(None));
         }
+    }
+}
+
+/// The inertia-shift rung (`0` = `inertia_shift_initial`) that last factored
+/// with the right inertia in the current top-level solve, if the last
+/// inertia-controlled factorization needed a shift at all and its ladder had
+/// these parameters; `None` otherwise, and outside a scope.
+///
+/// `factorize_with_inertia_control` and `SchurState::reset` start their ladder
+/// one rung below this instead of at the bottom. On an indefinite reduced
+/// Hessian every active-set step used to climb the same rungs from `δ = 1e-8`:
+/// on `eigena2` under `algorithm=active-set-sqp`, 30 370 calls in one solve,
+/// each failing rungs 0-4 and factoring at rung 5, about 214 000
+/// factorizations for a 110-variable model (the bulk of the coverage job's
+/// slow mode).
+pub(crate) fn last_inertia_rung(initial: f64, factor: f64) -> Option<u32> {
+    SCOPE_START.with(Cell::get)?;
+    LAST_INERTIA_RUNG
+        .with(Cell::get)
+        .filter(|m| m.initial_bits == initial.to_bits() && m.factor_bits == factor.to_bits())
+        .map(|m| m.rung)
+}
+
+/// Record the outcome of an inertia-controlled factorization: `Some(rung)`
+/// when a shifted factor succeeded at `rung`, `None` when the unshifted one
+/// did. Forgetting on an unshifted success is what keeps the memory local: a
+/// large shift needed once must not set the starting point of an indefinite
+/// step hundreds of PD steps later, which may need only `δ = 1e-8`. A no-op
+/// outside a scope, so code that factors without one behaves exactly as
+/// before.
+pub(crate) fn record_inertia_rung(rung: Option<u32>, initial: f64, factor: f64) {
+    if SCOPE_START.with(Cell::get).is_some() {
+        LAST_INERTIA_RUNG.with(|slot| {
+            slot.set(rung.map(|rung| InertiaRung {
+                rung,
+                initial_bits: initial.to_bits(),
+                factor_bits: factor.to_bits(),
+            }))
+        });
     }
 }
 

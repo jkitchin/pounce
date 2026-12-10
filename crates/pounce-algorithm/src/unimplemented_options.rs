@@ -223,17 +223,6 @@ pub const UNIMPLEMENTED_FEATURES: &[UnimplementedFeature] = &[
         options: &["theta_min"],
     },
     UnimplementedFeature {
-        issue: 551,
-        feature: "the `primal-and-full` / `dual-and-full` equality-multiplier \
-                  step rules, which is all this tolerance configures — under \
-                  them the multiplier step jumps to 1 once the max-norm of the \
-                  primal step drops below it",
-        advice: "pounce implements `alpha_for_y` = `primal` (the default), \
-                 `bound-mult`, `min`, `max` and `full`; `full` takes the unit \
-                 multiplier step unconditionally",
-        options: &["alpha_for_y_tol"],
-    },
-    UnimplementedFeature {
         issue: 483,
         feature: "derivative approximation by finite differences",
         advice: "supply `eval_grad_f` / `eval_jac_g` / `eval_h`, and check them \
@@ -464,6 +453,58 @@ pub const UNIMPLEMENTED_VALUES: &[UnimplementedValue] = &[
         advice: "`bound_mult_init_method=constant` (the default) initializes \
                  them all to `bound_mult_init_val`, which you can set",
         issue: 604,
+    },
+    // gh#1291: upstream registers `acceptor` and then refuses it with
+    // `OPTION_INVALID` under every line-search acceptor it ships
+    // (`IpBacktrackingLSAcceptor.hpp:167-175`; none overrides
+    // `ComputeAlphaForY`). pounce used to run it as `primal`.
+    UnimplementedValue {
+        option: "alpha_for_y",
+        value: "acceptor",
+        feature: "an equality-multiplier step computed by the line-search \
+                  acceptor (`ComputeAlphaForY`) -- no acceptor in upstream \
+                  Ipopt implements one either, and Ipopt rejects this value \
+                  as invalid",
+        advice: "every other `alpha_for_y` value is implemented; `primal` is the \
+                 default",
+        issue: 1291,
+    },
+    // gh#1291 (reported beside items 1-3 as the same pattern):
+    // `equilibration-based` was mapped to `gradient-based` by the catch-all
+    // in `algorithm_builder_from_options`. Upstream needs HSL MC19 for it.
+    UnimplementedValue {
+        option: "nlp_scaling_method",
+        value: "equilibration-based",
+        feature: "equilibration-based NLP scaling -- upstream's MC19 \
+                  equilibration of the first derivatives sampled at random \
+                  points",
+        advice: "`nlp_scaling_method=gradient-based` (the default) is what this \
+                 value used to run; `curvature-based` equilibrates a model whose \
+                 rows are all of degree <= 2",
+        issue: 1291,
+    },
+    // gh#1326: `IpoptApplication::adapter_options` mapped every value but
+    // `relax_bounds` to `FixedVarTreatment::MakeParameter`, so this one ran
+    // as `make_parameter` -- a different problem dimension, starting point
+    // and multiplier layout from Ipopt's -- with no word to the user.
+    // (`make_parameter_nodual` is not here: Ipopt sets the problem up as
+    // `make_parameter` for it too, and `reports_fixed_var_duals` suppresses
+    // the fixed variables' bound multipliers as it asks.)
+    UnimplementedValue {
+        option: "fixed_variable_treatment",
+        value: "make_constraint",
+        feature: "keeping each fixed variable as an optimization variable and \
+                  adding an equality row `x_i = x_L,i` for it (Ipopt's \
+                  `MAKE_CONSTRAINT`), so the fixed variable starts at its given \
+                  value and gets a constraint multiplier on that row instead of \
+                  bound multipliers",
+        advice: "drop the option, or pass `fixed_variable_treatment=make_parameter` \
+                 (the default), which is what this value used to run. Unlike \
+                 Ipopt's, pounce's `make_parameter` still reports the fixed \
+                 variables' bound multipliers, so nothing is lost by switching; \
+                 `relax_bounds` keeps the fixed variables in the problem with their \
+                 bounds relaxed by `bound_relax_factor`",
+        issue: 1326,
     },
     // gh#981: the CG-penalty acceptor's *options* were refused (the
     // first entry of `UNIMPLEMENTED_FEATURES`), but the value that
@@ -1351,6 +1392,28 @@ mod tests {
         assert!(msg.contains("line_search_method=cg-penalty"), "{msg}");
         assert!(msg.contains("Chen-Goldfarb"), "{msg}");
         assert!(msg.contains("issues/981"), "{msg}");
+    }
+
+    /// gh#1326: `fixed_variable_treatment=make_constraint` used to run as
+    /// `make_parameter` without a word. It is refused; the three values
+    /// pounce sets up as Ipopt does stay accepted.
+    #[test]
+    fn fixed_variable_treatment_make_constraint_is_refused_but_the_others_are_not() {
+        for ok in ["make_parameter", "make_parameter_nodual", "relax_bounds"] {
+            let (mut opts, _) = fixture();
+            opts.set_string_value("fixed_variable_treatment", ok, true, false)
+                .unwrap();
+            assert_eq!(value_refusal(&opts), None, "{ok} is implemented");
+        }
+        let (mut opts, _) = fixture();
+        opts.set_string_value("fixed_variable_treatment", "make_constraint", true, false)
+            .expect("upstream's value must still parse");
+        let msg = value_refusal(&opts).expect("make_constraint must be refused");
+        assert!(
+            msg.contains("fixed_variable_treatment=make_constraint"),
+            "{msg}"
+        );
+        assert!(msg.contains("issues/1326"), "{msg}");
     }
 
     /// The four constant-derivative hints left this table in gh #588 Q6.

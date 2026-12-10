@@ -49,7 +49,7 @@ fn assert_timeout(name: &str, selection: &str) {
         report.solution.status,
         ApplicationReturnStatus::MaximumWallTimeExceeded
     );
-    assert_eq!(report.solution.solve_result_num, 400);
+    assert_eq!(report.solution.solve_result_num, 402); // Ipopt WALLTIME_EXCEEDED (gh #1337)
     let _ = std::fs::remove_file(json);
 }
 

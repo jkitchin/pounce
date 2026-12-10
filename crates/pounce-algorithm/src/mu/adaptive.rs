@@ -83,6 +83,16 @@ pub struct AdaptiveMuUpdate {
     pub filter_max_margin: Number,
     pub filter_margin_fact: Number,
     pub mu_min: Number,
+    /// `mu_target` — the barrier parameter the termination test is measured
+    /// against (gh#1291). Upstream floors both oracles at
+    /// `Max(mu_min_, mu_target_)` (`IpAdaptiveMuUpdate.cpp:402, 609`), so a
+    /// positive value stops the free-mode μ at the barrier problem the user
+    /// asked for instead of driving complementarity to zero. `0` (the
+    /// default) is a no-op. Only the oracle floor reads it, as upstream:
+    /// the fixed-mode Fiacco-McCormick decrease keeps its
+    /// tolerance-derived floor, and `pounce` has no `fix_mu_oracle` to pass
+    /// it to (see [`Self::new_fixed_mu`]).
+    pub mu_target: Number,
     /// Complementarity tolerance — option `compl_inf_tol`, default 1e-4 per
     /// `IpAlgorithmRegOp.cpp`. Not used directly by the adaptive update;
     /// enters only through [`Self::certificate_safe_mu_min`], which caps
@@ -252,6 +262,7 @@ impl Default for AdaptiveMuUpdate {
             filter_max_margin: 1.0,
             filter_margin_fact: 1e-5,
             mu_min: 1e-11,
+            mu_target: 0.0,
             compl_inf_tol: 1e-4,
             // Sentinel; lazy-initialised to `mu_max_fact * avrg_compl`
             // on the first `update_barrier_parameter` call. Upstream
@@ -987,9 +998,14 @@ impl MuUpdate for AdaptiveMuUpdate {
         let tau = self.tau_min.max(1.0 - nlp_error);
         data.borrow_mut().curr_tau = tau;
 
+        // Upstream `cpp:402` hands the oracle `Max(mu_min_, mu_target_)` as
+        // its lower bound (gh#1291); the band clamp after it stays on
+        // `mu_min` (`cpp:410`). `mu_target = 0` leaves this `mu_min`.
+        let oracle_mu_min = mu_min.max(self.mu_target);
+
         let loqo_candidate = || {
             let mut oracle = LoqoMuOracle {
-                mu_min,
+                mu_min: oracle_mu_min,
                 mu_max: self.mu_max,
                 avrg_compl,
                 centrality_xi,
@@ -1090,7 +1106,7 @@ impl MuUpdate for AdaptiveMuUpdate {
                                 // was hard-coded to 100.0, so a user-set `sigma_max`
                                 // reached only the quality-function oracle (L3).
                                 sigma_max: self.sigma_max,
-                                mu_min,
+                                mu_min: oracle_mu_min,
                                 mu_max: self.mu_max,
                                 mu_curr: curr_mu,
                                 mu_aff: curr_mu,
@@ -1106,7 +1122,7 @@ impl MuUpdate for AdaptiveMuUpdate {
             MuOracleKind::QualityFunction => match (nlp, pd_search_dir) {
                 (Some(nlp), Some(sd)) => {
                     let mut oracle = QualityFunctionMuOracle::new();
-                    oracle.mu_min = mu_min;
+                    oracle.mu_min = oracle_mu_min;
                     oracle.mu_max = self.mu_max;
                     oracle.sigma_min = self.sigma_min;
                     oracle.sigma_max = self.sigma_max;

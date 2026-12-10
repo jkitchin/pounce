@@ -26,6 +26,718 @@ changes.
   instead of restarting from a warm start. Same answers as `"fixed"` on
   the racing test suite for 2,255 user evaluations, against 2,696 for
   warm-start halving and 3,087 for fixed.
+- **`gondzio_mcc_feasibility_gate`**, default `yes` (gh#1332). `no` drops
+  the pounce-specific gate that holds `gondzio_mcc` off while the
+  constraint violation exceeds `100μ`, running the published
+  Gondzio / Colombo–Gondzio method. The violation is a 1-norm summed over
+  every row, so the gate tightens per row as the row count grows; on the
+  reporter's ~89k-row collocation models it kept the corrector off for
+  nearly the whole solve. The default is unchanged. Normalizing the gate by
+  the row count was measured and not adopted: `θ/rows ≤ μ` keeps `cresc4`,
+  `cute_hs99exp` and `dallass` as they are but takes the gh#1324 Van der
+  Pol gain from 16 → 8 iterations to 16 → 15, and `θ/rows ≤ 100μ` reopens
+  `cresc4` (exact) and `dallass` (L-BFGS). With the gate off, those three
+  fixtures fail as the gate's comment records (`cresc4` exact and
+  `cute_hs99exp` L-BFGS to the iteration limit, `dallass` L-BFGS to
+  `ErrorInStepComputation`).
+- **`gondzio_mcc`**, an NLP-arm option, default `no` (off), with `max_mcc`
+  (default 2) (gh#1324). When the primal fraction-to-the-boundary step
+  length of the Newton step is below 0.75, the step is probed 0.25 further;
+  every bound pair whose complementarity product there leaves
+  `[0.1μ, 10μ]` gets a shift back into the box (clipped to `10μ`), and the
+  correction solving the current primal-dual system with only those
+  complementarity rows on the right-hand side (existing factorization, one
+  back-solve, no function evaluations) is added to the step (Gondzio 1996;
+  Colombo & Gondzio 2008). It is kept only if barrier descent is preserved,
+  the primal step grows by at least 0.0625 and the dual step shrinks by no
+  more than `max(0.05, α_D/2)`; up to `max_mcc` rounds. The corrected step
+  still goes through the ordinary line search. `mu_strategy=monotone` only,
+  never with `mehrotra_algorithm`, switched off in restoration; set under a
+  strategy that drops it, the solve carries a `gondzio_mcc_ignored` warning.
+  On the
+  issue's 200-interval Van der Pol collocation model
+  (`crates/pounce-algorithm/tests/issue_1324_gondzio_mcc.rs`) it takes
+  13 → 12 iterations at `barrier_tol_factor=10` and 16 → 8 at `1000`, same
+  objective; the reporter measured 596 → 549 iterations over five
+  73k–127k-variable collocation NLPs. pounce adds one gate to the published
+  method: no correction while the constraint violation exceeds `100μ`.
+  Without it the fixture sweep (`mu_strategy=monotone`, no vs yes) took
+  `cresc4` (exact) from 69 iterations to the iteration limit,
+  `cute_hs99exp` (lbfgs) likewise, and `dallass` (lbfgs) to
+  `ErrorInStepComputation`. With it, 22 of 316 fixture-legs move outside the
+  `cc:` lines. Wins: `autocorr_bern55-06` lbfgs 945 (acceptable) → 31,
+  `cute_palmer8e` lbfgs 622 → 375, `dallass` lbfgs 174 → 80,
+  `manyineq_concave_qp` exact 28 → 20, `hs13_bigstart` both legs, `ssebnln`
+  lbfgs acceptable → succeeded. Losses: `pooling_rt2stp` exact ends at a
+  worse local point (f −4391.8 → −1114.4, acceptable level); `deb7` exact
+  loses its base solve (`Restoration_Failed`) and is rescued by the
+  second-opinion ladder, 114 → 619 iterations in total; `autocorr_bern55-06`
+  exact succeeded/72 → acceptable/78; `cresc4` lbfgs's second-opinion rescue
+  costs 307 → 1329 in total. On the `cc:` lines the lowered solves inherit
+  the option; no driver verdict changes. A local device that changes the
+  path: it can lengthen a solve as well as shorten it.
+- **Pounce.jl: `Pounce.ConicOptimizer`, an MOI optimizer for conic and QP
+  models.** It solves linear and convex quadratic objectives with variable
+  bounds and `Zeros`, `Nonnegatives`, second-order, exponential, power and PSD
+  cone constraints on the native matrix-form solver (native 0.17 and later), in
+  one copy like SCS.jl. MOI's conic form maps onto POUNCE's with the multipliers
+  unchanged in both senses; PSD rows are reordered from MOI's scaled upper
+  triangle to POUNCE's lower triangle, and power-cone rows from `(x, y, z)` to
+  POUNCE's `(z, x, y)`. A model with no cone but the orthant runs the QP pipeline,
+  so the active-set engine and presolve options apply. Infeasibility
+  certificates are verified before they are reported. On a native with #1319
+  the certificate is the library's checked one, which covers presolve's
+  verdicts through an unreduced re-solve; otherwise the wrapper checks the raw
+  ray: a Farkas ray's bound multipliers are rebuilt from its row multipliers,
+  and a recession ray must decrease the objective and respect the linear rows
+  and bounds, each test relative to the data's scale. On natives before #1320
+  the interior-point ray missed `A'y = z_lb` by 0.17% on a two-variable LP and
+  the active-set ray omitted the bound multipliers and its recession ray
+  `(1, 0)` left the feasible set; on natives before #1319 presolve's verdict
+  comes with a zero ray, reported as no certificate. MOI's conformance suite
+  passes in full apart from `LogDetCone` and `RootDetCone`, which bridge to PSD
+  mixed with exponential or power cones, a mix the native solver refuses.
+- **Pounce.jl: the matrix-form convex QP / conic handle.** The low-level
+  wrapper binds the `PounceQp*` C API (native 0.17 and later, detected by
+  `Pounce.supports_qp()`): `PounceCreateQp`, the objective, equality,
+  inequality and bound setters, `PounceQpAddCone` for nonnegative,
+  second-order, exponential, power and PSD blocks, the option setters,
+  `PounceQpSolve`, and the solution, residual, certificate and solve-report
+  getters, with the `POUNCE_QP_STATUS_*`, `POUNCE_CONE_*` and
+  `POUNCE_QP_CERT_*` constants. `PounceQpGetCertificate` reads the checked
+  certificate's fields from natives that report them (#1319) and leaves them
+  at "not reported" on older ones, and `PounceQpGetCertificateRay` (optional,
+  `supports_qp_certificate_ray()`) returns its unit ray. Indices are one-based, array lengths are
+  checked before the library reads them, and a refused solve raises
+  `NativeAPIError`. Tested against closed-form answers for an LP, convex QPs on
+  both engines, one model per cone kind, both infeasibility certificates and an
+  indefinite `P`; the C ABI check covers the two result structs and the
+  constants. An MOI optimizer on top of it is a later change.
+- **Convex presolve folds symmetric LPs (gh#1246, finding 3).** Columns that
+  every row treats alike, with the same cost and box, are interchangeable,
+  and so are rows that see such columns alike. Presolve now finds these
+  classes by colour refinement, solves one LP over the classes, and lifts the
+  answer back exactly: each column takes its class's value, and each row and
+  bound multiplier its class's divided by the class size. Coefficients are
+  compared bit for bit, never within a tolerance. The lift is linear, so an
+  infeasibility certificate lifts the same way.
+  - **On OSA-60**, after the other reductions, columns go 57,591 → 13,740 and
+    rows 10,209 → 2,416. The whole CLI solve goes from 8.0 s to 4.1 s at the
+    same optimum, in 46 iterations where it took 36. The `presolve` crate
+    reaches 15,000 columns on the same model.
+  - **On the large Mittelmann LPs.** On `dlr1`, folding removes 6.06 M
+    columns and 35.7 k rows, leaving 667 k columns and 663 k rows. On
+    `thk_63` it removes 1.25 M columns and 1.49 M rows, and presolve goes
+    from 69 s to 88 s. On `dlr2` it leaves 2.87 M of 38.9 M columns. Refinement is incremental: each node's
+    hash is updated by difference when a neighbour changes class, so a round
+    costs what moved in it. The partition is checked exactly once it
+    settles; a hash collision refuses the fold, never corrupts it.
+  - **Scope.** LPs only: with a quadratic term the folded objective is not
+    the original's. Interior-point route only (not under
+    `bound_relax_factor` or the active-set engine): the lifted point is a
+    class average, not a vertex. It runs once, last, and only when it would
+    remove at least 5% of the columns and rows. Refinement stops as soon as
+    it shows it cannot.
+  - **Fixture sweep:** empty on both legs. Only `lp_tuff` has a class to
+    fold (2 columns), below the 5% threshold. The fold is pinned by
+    `crates/pounce-convex/tests/issue1246_lp_folding.rs` instead, one fixture
+    per branch.
+  - Recorded as `folded_cols` and `folded_rows`, and in the CLI's presolve
+    line.
+- **Pounce.jl: NLPModels.jl front end.** With NLPModels and SolverCore
+  loaded, `Pounce.pounce(nlp)` solves any `AbstractNLPModel` and returns a
+  `SolverCore.GenericExecutionStats`; `Pounce.PounceSolver`, `solve!` and
+  `reset!` give the reusable-solver interface. Keywords, callback, statuses and
+  multiplier signs follow NLPModelsIpopt, checked against it on the same model
+  in both senses. The callback takes NLPModelsIpopt 0.11's documented form,
+  `callback(nlp, solver, stats)` with `stats` and the solver's iteration fields
+  updated first, and still accepts the Ipopt-style eleven arguments, chosen with
+  `applicable` as NLPModelsIpopt chooses. Empty `zL0`/`zU0` start a model
+  without bounds, so the `stats` of such a model warm-start it. It differs where NLPModelsIpopt is wrong or fragile: options
+  are converted to their registered type (`tol = 1` works; an unknown option
+  raises), iterations and residuals are read from the library rather than
+  counted in the callback, options never leak from one `solve!` into the next,
+  `reset!` updates bounds in place, and structure callbacks get `Vector{Int}`.
+  NLPModelsIpopt's `Int32` buffers make it fail on every hand-written
+  NLPModelsTest problem but one. The low-level wrapper gains
+  `GetPounceOptionType` and the `POUNCE_OPTION_*` constants.
+- **Pounce.jl: parametric sensitivity through MOI and JuMP.** With
+  `Pounce.EnableSensitivity()`, each `MOI.Parameter` is lifted to a free column
+  pinned by an equality row and the solve runs on a native sensitivity session,
+  so its converged KKT factor answers without a re-solve: the parameter dual
+  (`MOI.ConstraintDual` on the parameter's constraint, ParametricOptInterface's
+  sign convention), the forward-mode step (`Pounce.ForwardConstraintSet`,
+  `Pounce.ForwardVariablePrimal`, `Pounce.ForwardObjectiveValue`, DiffOpt.jl's
+  names) and `d²f*/dp²` (`Pounce.ReducedHessian`). JuMP helpers
+  (`Pounce.set_forward_parameter`, `Pounce.forward_primal`,
+  `Pounce.reduced_hessian`) live in a new `PounceJuMPExt` extension. Settings
+  whose factor would mean something else are refused at `optimize!`. Checked
+  against finite-difference re-solves for parameters in nonlinear objectives
+  and constraints, affine and quadratic constraints and a QP objective, an
+  active inequality, a fixed variable, both senses and forced NLP scaling.
+  The low-level wrapper gains the session statistics getters
+  (`IpoptSolverGetIterCount` and friends, gated on
+  `Pounce.supports_session_statistics()`).
+- **Pounce.jl: automatic SQP working-set warm start.** Under
+  `algorithm=active-set-sqp`, a successful `optimize!` keeps its QP working set
+  and primal solution. The next solve stages them when only bounds, right-hand
+  sides or parameter values changed. Statuses the new bounds no longer support
+  are demoted first, because the library refuses a whole working set over one
+  false claim. A structural edit, a change of objective sense, `MOI.empty!`, a
+  solve that did not succeed, or `Pounce.WarmStartWorkingSet()` set to `false`
+  drops the saved state;
+  `Pounce.WorkingSetWarmStarted()` reports whether a solve used it. On a
+  30-variable chain re-solved after right-hand-side changes, each re-solve
+  takes 2 SQP iterations against 5 cold, reaching the same optimum. The
+  previous multipliers are deliberately not passed, and a user-set
+  `warm_start_init_point=yes` disables the warm start. With multipliers seeded
+  under that option alongside a staged working set, the native SQP stops at
+  iteration 0 and reports `Solve_Succeeded` at the previous point after a
+  right-hand side moved: on min (x1-2)² + (x2-2)² s.t. x1 + x2 <= u, re-solved
+  from u = 1 at u = 1.5, it returns (0.5, 0.5) instead of (0.75, 0.75). The
+  low-level wrapper gains `IpoptGetWorkingSet`, `IpoptSetWarmStartWorkingSet`,
+  `IpoptClearWarmStartWorkingSet`, the `POUNCE_WS_*` statuses and
+  `Pounce.supports_working_set()`.
+- **Post-solve statistics for C sessions.** `IpoptCreateSolver` consumes the
+  `IpoptProblem`, so a session could not call `GetIpoptIterCount` or any other
+  post-solve accessor. `IpoptSolverGetIterCount`, `IpoptSolverGetSolveTime`,
+  `IpoptSolverGetPrimalInf`, `IpoptSolverGetDualInf`, `IpoptSolverGetComplInf`,
+  `IpoptSolverGetRestorationStats` and `IpoptSolverGetLinearSolverStats` read
+  the session's most recent solve through those same accessors, so the two
+  families cannot disagree. They do not need a converged factor: a solve that
+  stopped at `max_iter` still reports its iterations and residuals, and one
+  the session refuses (a NULL `x`) reads as never solved rather than
+  reporting the previous solve's numbers. This is
+  the native piece Pounce.jl's planned MOI sensitivity mode needs for
+  `MOI.BarrierIterations` and solve time; counting iterations in an
+  intermediate callback instead is wrong for a solve with more than one
+  attempt.
+- **Pounce.jl: sensitivity sessions.** `Pounce.IpoptSolver` wraps the native
+  factor-once session: `IpoptCreateSolver`, `IpoptSolverSolve`,
+  `IpoptSolverGetKktDim`, `IpoptSolverKktSolve[Scaled]`,
+  `IpoptSolverParametricStep`, `IpoptSolverReducedHessian` and
+  `IpoptFreeSolver`, with one-based rows. The session takes over the problem's
+  native handle; the Julia problem object stays alive as its callback root and
+  solve buffers, and every call that needs the consumed handle (option
+  setters, statistics, iterate inspectors) raises an error naming the session.
+  Tested against finite-difference re-solves, for the reduced Hessian's `-H_R`
+  sign (gh#937), and for unscaled answers under `nlp_scaling_method`. On a
+  native library that skips fixed variables in the step (before
+  jkitchin/pounce#1299) the step raises an error instead of returning shifted
+  entries.
+- **How POUNCE solves a model: an interactive flowsheet in the docs**
+  (`docs/src/flowsheet.md`). It is a map of the path a model takes, from the
+  `.nl` file or an in-process frontend to the status it reports, on eleven
+  nested sheets: routing, the convex arms, the interior-point run and one
+  iteration of it, restoration, active-set SQP, the complementarity driver,
+  the post-solve ladder, and sensitivity and `--minima`.
+  - Every box links to its source on GitHub, at the commit the docs were
+    built from, and lists the options that steer it, the docs that explain
+    it and the statuses it can end with.
+  - Load a `--json-output` report to light up the path your solve took, or
+    two to see where they part.
+  - The map is checked against the code in CI (`make flowsheet-check`): a
+    renamed function, option or docs heading fails the build instead of
+    leaving a dead link.
+- **Pounce.jl: names and metadata.** The wrapper binds native 0.18's
+  `SetPounce{Integer,Numeric,String}MetaData` and `ClearPounceMetaData`
+  (optional; `Pounce.supports_metadata()`), supports `MOI.VariableName` and
+  `MOI.ConstraintName` (forwarded as `idx_names`), and adds
+  `Pounce.VariableMetadata(key)` / `Pounce.ConstraintMetadata(key)`, whose
+  integer keys reach a `linear_solver=custom` library in KKT row order.
+  Editing names or metadata keeps the result and the cached native handle.
+- **A vented flash drum as a dynamic MPCC, Gate 2 of gh#776
+  (`pounce.examples.dynamic_flash`).** Gate 1's flash, with its rows and
+  complementarity pairs unchanged, solved at every Radau collocation point of
+  a temperature-controlled drum that vents its vapor. The drum strips an
+  ethane/n-butane liquid to 25% ethane in 2 h losing as little butane as
+  possible, and must finish all liquid with a stability margin, so vapor
+  appears and then disappears along the optimum. Sparse point-block
+  derivatives, two declared pairs per point. On 6 to 48 elements every solve
+  is certified S-stationary with no biactive pair. The optimum is checked
+  against a forward simulation that uses Gate 1's oracle flash and no
+  complementarity (final holdups agree to 1e-4 mol), and against the feed's
+  bubble point, which fixes when vapor first appears. The objective falls at
+  first order in the element length, and the oracle shows that is the
+  piecewise-constant control converging, not discretization error.
+- **Heater duty and energy balance for the Gate 2 drum.** The drum's
+  temperature is the control, so the duty that realizes it is computed
+  afterwards: `Q = dH/dt + h_V F` with a Peng-Robinson enthalpy (ideal-gas
+  heat capacities plus the residual from `d ln phi/dT`) and implicit
+  derivatives of the flash rows. The enthalpy matches the closed-form PR
+  departure function and, for pure ethane's latent heat, Clapeyron. The
+  cumulative heat matches an oracle simulation that integrates the vented
+  enthalpy itself, within 1.3 J of 9400 J at every element end. The energy
+  balance closes to 1.3e-4 J or better in every element without a phase
+  switch; in an element holding one it misses by up to 2% of the total,
+  because the duty steps there and a 3-point rule cannot integrate the step.
+- **A switch-aligned mesh for the Gate 2 drum
+  (`transcribe(..., stages=...)`).** Element lengths become variables, equal
+  within a stage and summing to `t_f`, and every element carries
+  cross-complementarity pairs over its points and its start point, so vapor
+  can appear or disappear only at an element boundary (finite elements with
+  switch detection, after Baumrucker and Biegler). The boundaries move onto
+  both switches, the appearance one to the bubble-point time within 1e-6 h,
+  and POUNCE certifies S-stationarity with biactive points only there.
+  Against the oracle simulation the final holdups agree 9 to 500 times more
+  closely than on a uniform mesh of the same size (1.7e-7 mol on 24
+  elements) and the energy balance closes in every element, to 0.005 J of
+  9400 J or better. The objective does not reliably improve: which
+  boundary carries a switch is a local choice, and at 48 elements the one
+  found costs control resolution. `cross="stage"` sums the pairs over each
+  stage instead, so switches sit only on stage boundaries and elements stay
+  near nominal length (0.039 to 0.043 h at 48 elements, where element pairs
+  left 0.157 h). That recovers most of the 48-element loss (0.050798 mol
+  against 0.050842; uniform 0.050780). The remaining spread between meshes,
+  under 0.2%, comes from the control parametrization and local optima, not
+  discretization error.
+- **A DiscOpt GDP/SOS1 cross-check of the Gate 2 drum
+  (`pounce.examples.dynamic_flash_discopt`).** `Drum(k_values=...)` replaces
+  Peng-Robinson with composition-free K-values `ln K = A - B/T`
+  (`REDUCED_K`, fitted to Peng-Robinson along the drum's optimum). Both
+  solvers then see the same transcription, and DiscOpt builds it row for
+  row with declared pairs. On two uniform elements DiscOpt's GDP encoding
+  certifies, cold, that POUNCE's local point is the global optimum: same
+  control, same regime at every point. On three elements with POUNCE's
+  control fixed, both GDP and SOS1 certify the minimum over every
+  trajectory at POUNCE's value and regimes, and bound the maximum within
+  1.4e-7 mol of it. With three free controls neither encoding certifies in
+  an hour, cold or seeded with POUNCE's point, so that is the failure
+  boundary.
+- **`second_opinion=single-trajectory` and a trajectory index for
+  callbacks (gh#1291).** POUNCE can run several interior-point trajectories
+  inside one solve call (the second-opinion ladder, `mu_strategy_fallback`,
+  `dual_divergence_retry`, the scale audit's re-solve), each restarting the
+  algorithm through the same callbacks. Ipopt runs one. The new value turns
+  every one of them off unless its own option is set to yes, so one call is
+  one trajectory (on the plain NLP path: with declared complementarity pairs
+  the driver is a sequence of solves by design). Getting that took three options before, and none of them
+  was documented as the Ipopt-parity setting. The audit's warnings still
+  run. Under the other values a callback can see a re-solve start:
+  `pounce_nlp::trajectory::current()` (Rust), `GetPounceTrajectory()` (C)
+  and `pounce.current_trajectory()` (Python) read `0` in a solve's first
+  trajectory and one more for each re-solve, and `0` outside a solve. A solve
+  started from inside another solve's callback counts its own trajectories
+  and leaves the outer solve's index alone.
+
+### Changed
+- **Convex presolve skips the aggregation planner when it cannot find
+  anything new (gh#1246).** Each presolve round ran the doubleton-aggregation
+  planner over every equality row. On a round that only narrowed bounds,
+  after an attempt that found nothing, it is now skipped. Such a round leaves
+  the equality rows alone. It can change the planner's answer only by
+  collapsing a column's box, and then the planner runs.
+  - **Exact.** The reduced problem is bit-identical with and without the
+    skip on all 11 MPS models measured, from `pds-06` to `Dual2_5000`. The
+    fixture sweep diffs empty on both legs.
+  - **Speed.** Presolve takes 197 s instead of 268 s on `Dual2_5000`, whose
+    32 rounds only tighten bounds over 30 M equality rows, and 123 s instead
+    of 149 s on `dlr2`. On smaller models it saves little.
+  - **Still slow.** Each bounds-only round is still a full pass over the
+    model, so `Dual2_5000` spends over three minutes in presolve and is not
+    reduced; see `dev-notes/known-limitations.md`.
+- **Breaking for scripts that pass them: two option values are now refused
+  (gh#1291).** `nlp_scaling_method=equilibration-based` and
+  `alpha_for_y=acceptor` used to be accepted and then run as something else
+  without a word (`gradient-based` and `primal`). They now stop the solve
+  with an error naming the issue: the CLI exits with code 2, and the Python,
+  C and Rust entry points report an invalid option. Ipopt itself rejects
+  `acceptor`, and needs HSL MC19 for `equilibration-based`. To keep the old
+  behaviour, pass what actually ran: `nlp_scaling_method=gradient-based`,
+  `alpha_for_y=primal`.
+- **Breaking for scripts that pass it: `fixed_variable_treatment=make_constraint`
+  is now refused (gh#1326).** It used to be accepted and then run as
+  `make_parameter` without a word, so the fixed variables were removed from
+  the problem instead of kept with an equality row each as in Ipopt, and the
+  starting point, iterates and multipliers differed from Ipopt's. It now stops
+  the solve with an error naming the issue: the CLI exits with code 2, and the
+  Python, C, Rust and Julia entry points report an invalid option. To keep the
+  old behaviour, drop the option or pass `fixed_variable_treatment=make_parameter`
+  (the default). Code ported from Ipopt.jl often sets `make_constraint` so that
+  fixed variables get duals. In POUNCE you can drop that line: the default
+  `make_parameter` already reports the fixed variables' bound multipliers.
+  Pounce.jl's own MOI test suite set it for this reason and no longer does.
+  `make_parameter_nodual` and `relax_bounds` are unaffected.
+- **The active-set SQP's step QPs reuse their inertia shift.** When the
+  reduced Hessian is indefinite, each active-set step of a step QP
+  factors its KKT, fails, and retries with `H + δI` for growing δ. Every
+  step used to climb that ladder from `δ = 1e-8`. On `eigena2` under
+  `algorithm=active-set-sqp` that meant 30 370 climbs in one solve, each
+  failing five rungs before factoring at the sixth: about 214 000
+  factorizations for a 110-variable model, and 29 s of solve time. A
+  step QP now starts one rung below the shift that last worked in the same
+  solve. The same solve takes 14 s and ends identically.
+  - **What it remembers.** The rung that last worked, and only until a
+    step factors without a shift: then the next indefinite step starts
+    from `δ = 1e-8` again. A rung is reused only by a ladder with the same
+    `inertia_shift_initial` and `inertia_shift_factor`, and never after an
+    unshifted factor that was singular. That case keeps the rank check at
+    the second rung (gh#1206).
+  - **Same answers.** The unshifted factorization is still tried first, so
+    a matrix that factors without a shift never gets one. Skipped rungs'
+    shifts are still added one by one, so a step that lands on the same
+    rung factors the same matrix, bit for bit. The fixture sweep moves no
+    line on either leg, on arm64 or x86_64.
+  - **Where it differs.** When the needed shift falls between steps that
+    all need one, the start comes down one rung per step. So the shift can
+    be larger than the cold ladder's for one step per rung of the drop.
+  - **SQP only.** It is the new `QpOptions::inertia_warm_start`, on in
+    `QpOptions::sqp_subproblem()` and off by default. The convex
+    `qp-active-set` engine keeps the cold ladder. There, starting high
+    moved Maros-Meszaros trajectories with no gain: QBANDM went from 3 859
+    to 8 252 iterations, and QSCFXM1 went past a 30 s limit it had met in
+    23 s.
+
+### Fixed
+- **A tight `tol` (≤ `1e-11`) can certify** (gh#1336). The barrier
+  parameter was floored at `mu_min = 1e-11` whatever `tol` was, and the
+  complementarity follows μ, so the overall NLP error could not fall below
+  `1e-11`: at `tol=1e-12` the default monotone strategy ended
+  `Solved_To_Acceptable_Level` and `mu_strategy=adaptive` ended
+  `Search_Direction_Becomes_Too_Small`, both at the optimum. A `mu_min` left
+  at its default is now capped at `tol/(barrier_tol_factor+1)` (`9.1e-14` at
+  `tol=1e-12`), as Ipopt documents, and the issue's model returns
+  `Solve_Succeeded` on both strategies at `tol` 1e-11, 1e-12 and 1e-13. The cap
+  only applies below `tol = 1.1e-10`, so a solve at any looser `tol` is
+  unchanged. An explicitly set `mu_min` is honoured as given; pass
+  `mu_min=1e-11` to get the old floor back.
+- **AMPL `solve_result_num` for limit and step-failure exits now matches
+  Ipopt's** (gh#1337). `Search_Direction_Becomes_Too_Small` was written as
+  `400`, which both Pyomo `.sol` readers turn into an iteration limit
+  (`maxIterations` / `iterationLimit`): a solve that stalled 28 iterations into
+  `max_iter=3000` told the caller to raise `max_iter`. It is now `500`, Ipopt's
+  `STOP_AT_TINY_STEP` code, in the failure band. Alongside it, to Ipopt's codes
+  from `AmplTNLP::finalize_solution`: `Maximum_CpuTime_Exceeded` 400 → `401`,
+  `Maximum_WallTime_Exceeded` 400 → `402`, `User_Requested_Stop` 502 → `403`,
+  `Restoration_Failed` 500 → `501`, `Error_In_Step_Computation` 500 → `502`.
+  The CLI's convex path wrote its own codes and moves with them (time limit
+  `402`, numerical failure `502`), so its `.sol` and JSON report agree. The
+  in-process sensitivity route now reports the tiny-step exit with
+  `SolverStatus.error`, as the `.sol` route does. Pyomo still reads only the
+  band, so 401/402/403 still load as `maxIterations` there, as they do for
+  Ipopt.
+- **`max_wall_time` now bounds a single KKT factorization on the NLP path
+  (gh#1325).** Only the convex arm passed its deadline to FERAL, so an NLP
+  solve's factorizations ran however late in the budget, and a factorization
+  longer than the whole budget ran to completion. `optimize_tnlp` now
+  installs the deadline from what `max_wall_time` leaves of the run. No
+  factorization starts once the deadline has passed, and with feral 0.26.0
+  (feral#257, now the pin) a running numeric factorization stops at its next
+  supernode or dense panel boundary. On MINLPLib `telecomsp_metro` at
+  `max_wall_time=1`, the time in POUNCE goes from 6.12 s, all of it one first
+  factorization, to 1.008 s. A deadline that does not pass changes nothing:
+  the fixture sweep moves 0 of 316 fixture-legs. `max_cpu_time` keeps its
+  checks between factorizations.
+- **A genuine recession certificate was refused when a row touched it only
+  through one tiny component** (found in the #1317 review). The convex
+  certificate check measured each row's residual against the terms that row
+  sums. A row the ray reaches through a single small component has the
+  residual as its only term, so it read as a 100% violation however small.
+  `min −v₁ + v₂` over `v ≥ 0` and `v₂ <= 1` is unbounded. Its ray
+  `d = (1, 5.0e-9)` was reported with `verified = false` at margin ≈ 1, with or
+  without presolve. Under presolve the raw ray is zero, so `Pounce.ConicOptimizer`
+  reported `UNKNOWN_RESULT_STATUS`. Each row of `P`, `A` and `G` is now
+  measured against the larger of those terms and the row's largest coefficient.
+  The ray verifies, and `Pounce.ConicOptimizer` reports the native certificate
+  with or without presolve.
+  - The scale is per row, not the matrix's. A `1e-3` violation of a unit row
+    is still refused next to a `1e6` row.
+  - The Farkas check is unchanged.
+  - The fixture sweep is empty, 316 lines. It records no certificate verdicts,
+    so it says nothing about this change. The corpus's one unbounded convex
+    fixture, `farkas_far_feasible_no_box`, reports the same certificate and
+    margin before and after.
+- **`sqp_globalization` and `sqp_l1_penalty` help text described a fixed
+  l1 penalty.** Under `sqp_globalization=l1-elastic` the penalty is
+  adaptive: it starts at `sqp_l1_penalty`, rises each iteration to
+  `‖λ_qp‖∞ + sqp_l1_penalty_safety` when that is larger, is capped at
+  `sqp_l1_penalty_max`, and never decreases. The help text now says so.
+  Documentation only; solver behaviour is unchanged.
+- **The convex engines report an exact infeasibility ray (gh#1318).** Two of
+  gh#1318's three bad rays came from the engines, not the C handle, and were
+  repaired only where a checked certificate was built (Python's
+  `QpResult.certificate`, the CLI's `solution.certificate`, and the handle's
+  since #1319). The raw ray that `QpResult`, the CLI's solution and
+  `PounceQpGetSolution` return was still wrong:
+  - **HSDE Farkas ray.** The bound multipliers were the iterate's and missed
+    `Aᵀy + Gᵀz − z_lb + z_ub = 0` by 0.926 on a ray of norm 537.7 (0.17%), at
+    any `tol`. The box is carried as singleton rows, and the box proof
+    certifies the ray without reading their multipliers. On a
+    primal-infeasible verdict they are now derived from `(y, z)`, by the rule
+    `pounce_convex::certificate` already used.
+  - **Active-set engine.** A Farkas ray came back with zero bound multipliers,
+    and they are now filled by the same rule. A recession verdict was
+    certified on the engine's ray, but `x` held the point the engine stopped
+    at, `(1, 0)`, which leaves `x1 − x2 ≤ 1`. `x` now holds the ray that
+    earned the verdict, so the C handle no longer needs a re-solve for it.
+
+  Nothing else moves: the fixture sweep diffs empty on both legs, and on the
+  C/Python parity corpus one row changes (`qp_primal_infeasible`'s `z_ub`, and
+  the residuals computed from it). Pinned by
+  `crates/pounce-convex/tests/issue1318_engine_rays.rs` on the engines' own
+  output, and by `crates/pounce-cinterface/tests/issue1318_qp_certificate.rs`,
+  which now asserts that these raw rays are exact.
+- **Python: `solve_qp(method="active-set")` polishes its Farkas
+  certificate.** Only the IPM path ran `polish_farkas` (gh#1181), while the
+  CLI and the C handle (gh#1318) polish on both engines. So on an
+  active-set primal-infeasible solve, `QpResult.certificate` could carry a
+  stationarity residual on free columns that the other two frontends
+  project out through the equality rows. Both engines now share one
+  certificate step.
+- **C API: the `PounceQp*` handle reports the checked infeasibility
+  certificate (gh#1318).** `PounceQpGetCertificate` reported only the
+  engine's raw ray, and on two-variable LPs three of four engine settings
+  returned one that is not a certificate: the HSDE Farkas ray missed
+  stationarity by 0.17% (independent of `tol`), the active-set Farkas ray had
+  no bound multipliers and its recession ray left the feasible set, and
+  presolve's verdict came with a zero ray. `PounceQpSolve` now builds the
+  certificate Python's `QpResult.certificate` and the CLI's
+  `solution.certificate` report (gh#1181): the verdict's ray, lifted through
+  presolve, checked against the caller's problem with the bound multipliers
+  re-derived from `y` and `z`, replaced by an unreduced interior-point
+  re-solve's when it does not check and presolve or the active-set engine
+  produced it, and, without cones, polished as the CLI polishes it. `PounceQpCertificate` gains `verified`, `source`,
+  `contradicted_by`, `value`, `margin` and the check's residuals (appended:
+  a caller passing the earlier `struct_size` still gets the fields up to
+  `kappa`, the first time an extensible struct has grown); the new
+  `PounceQpGetCertificateRay` returns the certificate's unit ray; the solve
+  report carries `solution.certificate`; and `PounceQpSetStrOption` takes
+  `qp_certificate` (`yes` | `check` | `no`). `PounceQpGetSolution`, `kind` and
+  `scale` are unchanged and still match Python bit for bit.
+- **Convex presolve uses less memory and no longer copies the problem on a
+  rewriting layer (gh#1246).** 0.20.0 stopped each layer from keeping a copy
+  of the problem, but each round still built several short-lived copies of
+  the rows. A layer that rewrites rows (aggregation, implied-free
+  substitution) also still kept a full copy of the matrices.
+  - **What changed.** Rows are grouped in one flat buffer, not one list per
+    row. Duplicate-row detection no longer copies every row. Scratch arrays
+    are freed before the reduced problem is built, and the fixpoint no longer
+    clones its input before the first round. A rewriting layer now keeps
+    only the rows it changed, as a patch over the shared matrices, not a new
+    copy of them.
+  - **What a layer keeps.** The records each layer keeps until postsolve are
+    smaller: a tightened bound takes 16 bytes instead of 40, and the record
+    of a changed value 12 instead of 24.
+  - **Measured, synthetic.** On synthetic LPs of 0.8 M to 4 M nonzeros
+    (`cargo run --release -p pounce-convex --example presolve_memory`), peak
+    presolve memory goes from 9.9-12.1x to 6.1-8.4x the input's size.
+  - **Measured, Mittelmann.** On `dlr1` presolve used to stop at its memory
+    budget after 4 layers (6.4 GB peak). Each rewriting layer had copied
+    about 590 MB. It now runs to the 32-layer cap and leaves 667 k of
+    9.14 M columns and 663 k of 1.74 M rows. On `thk_63` and `thk_48` it
+    stopped at the budget after 6 layers. It now reaches a genuine fixpoint
+    in 8 and 12 layers.
+  - **Measured on the two largest.** `dlr2` (38.9 M columns, 78 M
+    nonzeros) and `Dual2_5000` (33 M columns, 93 M nonzeros) now get
+    through presolve on a 64 GB machine. Their whole-process peaks, reading
+    the MPS file included, are 24.8 GB and 29.2 GB. `dlr2` is left with
+    2.87 M columns. `Dual2_5000` is not reduced at all; see
+    `dev-notes/known-limitations.md`.
+  - **Correction.** The row counts and peaks first given here for `dlr1`
+    (1.24 M → 0.89 M rows, 5.8 GB) came from the `presolve_memory` example
+    while it misread MPS files. It took the parser's `±1e19` for a finite
+    bound, so it gave every unbounded column a finite box and added a second
+    row for every one-sided row. The example now reads them as absent, and
+    its reduced problem on `pds-06` matches the CLI's.
+  - **One behaviour change.** A model that hit presolve's memory budget
+    ("stopped at its memory budget" in the log) can now get further before
+    it does, as on the models above.
+  - **Unchanged otherwise.** These memory changes alone, below the memory
+    budget, hand the solver a bit-identical reduced problem to 0.20.0's, and
+    the fixture sweep diffs empty on both legs. LP folding, listed under
+    Added, then changes the reduced problem of any model it folds.
+- **Postsolve no longer clamps the solver's own columns into their box
+  (gh#1246, finding 5).** Postsolve clamped every column into its original
+  box, including the ones the solver returned. An interior-point answer sits
+  within round-off of its active bounds, sometimes a few ulps outside. Moving
+  such a column back onto its bound changes every row it appears in. On
+  `proteindesign122trx11p8`, 52 363 columns were at most 5.2e-15 below their
+  lower bound. Clamping them took the row residual from 1.1e-11 to 2.1e-7
+  through 254 dense rows. The CLI's post-presolve KKT check then failed, and
+  the model was solved again without presolve. That is why it took twice as
+  long with presolve on. Only the columns postsolve computes itself are now
+  clamped. The solver's are reported as the solver returned them, and the
+  postsolved point passes the check (primal 1.1e-11, dual 1.9e-9).
+  A consequence: when presolve dropped a bound side as implied by the rows,
+  the solver never saw that bound, and the postsolved point can now sit
+  about 1e-9 outside it, as an unreduced solve's can (measured on 300 random
+  LPs with a dropped side: up to 2.1e-9 outside, against 1.1e-9 for the
+  unreduced solve and exactly 0 before this change). Clamping those columns
+  would bring back the row residuals above.
+  In the fixture sweep, `lp_etamacro` goes from 61 to 30 iterations on both
+  legs: its KKT check failed by 7.3e-8 and it was solved again, and now it
+  is not. `issue745_netlib_problem` reports its point 1.6e-17 outside one
+  bound instead of on it, and its objective at 0 moves by 1.6e-9.
+- **Presolve no longer overwrites supplied bound multipliers with its
+  tightened-bound hints.** With `presolve_warm_z_bounds=yes` (the default),
+  a warm start through presolve replaced every supplied zero bound multiplier
+  on a bound Phase 1 tightened with `presolve_bound_mult_init_val` (1.0). At
+  an inactive derived bound that is a complementarity of 1 to 2, which gh#617's
+  coherence test refuses, so the whole block, true multipliers included, fell
+  back to `warm_start_mult_bound_push`. The hints are still computed and
+  reported by `z_warm_starts`, but a supplied value now always wins.
+- **A warm start from a converged answer no longer rebuilds binding
+  multipliers from the default barrier (gh#1308 review).** With
+  `warm_start_init_point=yes` and `mu_init` left at its default 0.1, the
+  multiplier of an active inequality's slack (which no API can supply), and any
+  bound multiplier left at zero, was rebuilt as `0.1 / slack` against a slack
+  the bound push had set, even where stationarity gave its value. On a
+  three-variable model with an active upper bound, active lower bound and
+  active inequality, that started the restart at `inf_du` 49 to 98 and took 5
+  to 6 iterations, in either sense of the objective. At a bound stationarity
+  marks as binding, the multiplier it implies is now kept, and the restart
+  starts stationary and takes 4. An explicitly set `mu_init`, as the
+  complementarity driver and `pounce.WarmStart` use, keeps the previous
+  behaviour.
+- **An interior-point warm start no longer throws away a bound-multiplier
+  block over a round-off negative (gh#1312).** Under
+  `warm_start_init_point=yes`, any negative supplied bound multiplier made
+  gh#617's coherence test reject its whole block, so every entry, including
+  the active bounds' true multipliers, was replaced with
+  `warm_start_mult_bound_push`. A `-1e-15` at an inactive bound took an exact
+  restart from 1 iteration to 4, starting at `inf_du = 66.7`, and started
+  worse than a seed with no bound multipliers at all. Seeds that have been
+  unscaled, converted between sign conventions or taken from another solver
+  carry such entries routinely. A negative entry within
+  `1e-12 · max(1, ‖z‖∞)` of zero is now unseeded, like an exact `0`, and
+  rebuilt as `μ/slack`. Clearly negative entries still refuse their block.
+  A refused block now also adds a `warm_start_bound_duals_rejected` warning,
+  printed as `WARNING:` at `print_level >= 1` and listed in the solve's
+  `warnings`, where before it was visible only in
+  `warm_start_diagnostics()`.
+- **Active-set SQP no longer certifies a point whose multipliers are not
+  complementary (gh#1309).** The SQP convergence test checked stationarity and
+  feasibility only. So under `warm_start_init_point=yes`, seeding the previous
+  solve's multipliers after a bound had moved ended the next solve at
+  iteration 0, returning the old point as `Solve_Succeeded`: the stale `λ`
+  still cancelled `∇f` at a point that was still feasible. Relaxing
+  `x₁ + x₂ ≤ 1` to `≤ 1.5` returned `(0.5, 0.5)` instead of `(0.75, 0.75)`.
+  The test now also requires each multiplier to vanish where its constraint
+  has slack, and charges in full a multiplier on a side whose bound is
+  infinite. Complementarity is held to the same scaled `tol` as
+  stationarity. A warm start from a genuine KKT point still certifies at
+  iteration 0.
+- **GAMS registration writes a `gamsconfig.yaml` that parses for any launcher
+  path.** `gamsconfig_snippet()` wrote `scriptName` as a plain YAML scalar, so
+  a path containing `: ` or starting with `- ` made the file unparseable, and
+  one containing ` #` was silently cut at the comment, registering a launcher
+  that does not exist. The snippet is what `pounce-gams-link` writes when there
+  is no existing config, and what it appends when PyYAML is missing. It now
+  writes a single-quoted scalar, and refuses a path with a line break rather
+  than register a different one. Without PyYAML, registering into a config
+  that already has a `solverConfig` section appended a second one, and GAMS
+  then ignores the whole file ("Section solverConfig appeared a second
+  time"), so the solvers registered there before stopped working too. It
+  now refuses with a message saying to install PyYAML (part of
+  the `[gams]` extra) or add the entry by hand, and leaves both files alone.
+- **`gams/install.sh` on macOS re-signs the libraries it rewrites.** It ran
+  `install_name_tool` and stopped there. On toolchains where that leaves the
+  ad-hoc signature invalid, macOS kills GAMS on `dlopen` ("Code Signature
+  Invalid"); a current one (arm64, ld-27037) keeps it valid.
+  `make -C gams install` already re-signed. The script also no longer aborts
+  under `pipefail` when `otool -L` lists no `libpounce_cinterface` entry,
+  while an `otool` failure still stops it.
+- **`mode="path"` factors the released matrix once per release.** After
+  the path released a bound, every later solve built a new diagonal, and
+  the factorization cache keys on the diagonal's tag, so every solve
+  re-factored even when the released set had not changed. The backsolver
+  now keeps the diagonals for the last released set and reuses them. On
+  the CSTR of notebook 36, case A, the path takes 0.3 to 0.4 s instead of
+  1.1 s, and the answer is bit-identical.
+- **The session's parametric step is reported in the problem's variable
+  order when a variable is fixed (C and Python).** The session computes the
+  step over the variables it keeps, and under the default
+  `fixed_variable_treatment=make_parameter` a variable with `x_L == x_U` is
+  not one of them. `IpoptSolverParametricStep` copied that shorter vector
+  into the documented n-long buffer, so every entry after a fixed variable
+  landed on its neighbour's slot and the last slot was never written, with
+  no error; Python's `Solver.parametric_step` returned the short vector, so
+  `dx[i]` held the next variable's step. Found through Pounce.jl: with `x1`
+  fixed the step read `[0.5, 1.0, 0.0]` for `[0, 0.5, 1]`. Both now return
+  the length-n step in model order, and a variable with `x_L == x_U` reads
+  exactly 0 under either treatment: a removed one by construction, and one
+  that `relax_bounds` (chosen, or the automatic fallback) kept in the solve
+  by being zeroed from the problem's bounds, where it carried the linear
+  solve's near-zero value. New `ConvergedSolve::parametric_step_full_x` /
+  `Solver::parametric_step_full_x` in Rust; `parametric_step` stays var-x.
+- **`solve_with_sensitivity` / `Problem.solve_with_sens` report `x` and `dx`
+  in the problem's variable order when a variable is fixed.** The same
+  defect on the one-call path: `SensResult::dx` (Python `info["dx"]`) was
+  cut from the solver's kept variables, so with a fixed variable it was one
+  short and every later entry sat on its neighbour's slot, and Rust's
+  `SensResult::x` was the solver's iterate, shifted the same way and, under
+  `user-scaling`, unscaled by factors read off the wrong columns. Both are
+  now length n in model order: `x` holds a fixed variable at its value, and
+  `dx` reads 0 for it under either `fixed_variable_treatment`. Python's
+  returned `x` was already right.
+- **Docs: the convex-to-NLP fallback is described as it behaves.** "LP / QP
+  Solver Routing" said only an LP falls back, only on two statuses, and that
+  the declined convex answer is discarded. It also covers convex QPs and a
+  numerical failure, and since gh#1183 the more accurate of the two answers is
+  reported, with both in the report's `convex_fallback` block.
+- **Docs: four solve-report fields are documented.**
+  `complementarity.lifted`, `statistics.dual_divergence_signature`,
+  `statistics.dual_divergence_retry_promoted` and
+  `statistics.retry_total_iterations` were written but missing from the
+  schema reference.
+- **The exact-Hessian active-set SQP no longer walks off an equality
+  constraint when its step subproblem is nonconvex (gh#1295).** On
+  `exp(a0 x0) + exp(a1 x1) - b'x` over a circle, with an inactive
+  `x0*x1 >= -1`, `algorithm=active-set-sqp` started feasible and stopped at
+  `Search_Direction_Becomes_Too_Small`, `f = 2.7507`, 0.46 off the circle; it
+  now solves to `f = 1.682101`, as the interior point and SLSQP do. On 60 random
+  instances of the family the default SQP solves 60 (was 20) and
+  `sqp_globalization=l1-elastic` 57 (was 19). A step that curves downward
+  and that the model mispredicts at full length is now re-solved inside a
+  trust region on the same model, shrunk until the merit function bears the
+  step out. If no radius works, or the model has no constraint rows, the step
+  on a convexified Hessian is taken instead. An unbounded step subproblem, and
+  one that spins to its budget without changing its working set, also get the
+  convexified step. In `pounce-qp`, a model that is unbounded along an
+  unblocked direction is certified `Unbounded` again (a step-length cap had
+  hidden it, ending `MaxIter` at `|x| ~ 1e11`), and a direction that
+  overflows ends `NumericalError` instead of `Optimal` at infinity. One
+  fixture is slower: `issue981_cstr_dup_row` under
+  `algorithm=active-set-sqp` takes 22 iterations, was 14 (see
+  `dev-notes/known-limitations.md`).
+- **Five `alpha_for_y` values no longer run as `primal` (gh#1291).**
+  `min-dual-infeas`, `safer-min-dual-infeas`, `primal-and-full` and
+  `dual-and-full` parsed and then fell through to `primal`, bit for bit.
+  Each now runs its own rule (`IpBacktrackingLineSearch.cpp`'s
+  `PerformDualStep`), and `alpha_for_y_tol` is read instead of refused. On
+  the issue's model they take 12, 12, 17 and 15 iterations, the same as
+  Ipopt (all were 17). The rule now also applies on second-order-correction
+  and soft-restoration steps, which had used the primal length (SOC) or the
+  shared length (soft restoration) whatever the rule; the default `primal`
+  is unchanged there. `alpha_for_y=acceptor` is now refused (see Changed).
+- **`mu_target` now defines the termination test, under either
+  `mu_strategy` (gh#1291).** It only floored the monotone μ, while
+  convergence was still measured against zero complementarity. Under
+  monotone a positive value reached the barrier solution and could not stop
+  there: `Search_Direction_Becomes_Too_Small` after 16 iterations on the
+  issue's model, where Ipopt returns `Solve_Succeeded` after 13. Under
+  adaptive it did nothing. Complementarity is now measured as
+  `|s·z − mu_target|` in the KKT error and the three convergence gates, and
+  the adaptive oracle is floored at `max(mu_min, mu_target)`, as upstream
+  does. Both modes now stop at the barrier solution in Ipopt's iteration
+  counts (13 and 8). At the default `mu_target = 0` nothing changes.
+- **Free-form string options keep their case.** `OptionsList::set_string_value`
+  lowercased every string value, including options registered with the `"*"`
+  wildcard: `custom_linear_solver_lib`, `custom_linear_solver_options`,
+  `hsllib`, `pardisolib`, `output_file`, `option_file_name` and
+  `block_structure_file`. A path with capitals then named a different file on
+  a case-sensitive filesystem — `linear_solver=custom` with a library under
+  Julia's `/tmp/jl_LrViDm/` returned `INVALID_OPTION` on Linux — and the
+  custom solver's options string reached `create()` lowercased. As in Ipopt,
+  a value accepted only by the wildcard is now stored verbatim; enumerated
+  values still match case-insensitively and are stored lowercased.
+- **`phase_envelope.cubic_real_root` no longer returns a NaN derivative
+  under `jit(vmap(jacfwd(.)))`.** It picked the Peng-Robinson root with
+  `jnp.min`/`jnp.max`, whose JVP divides by the count of entries equal to the
+  extremum; XLA's fused recomputation could match none of them, giving a
+  finite `Z` with a NaN `dZ/dx` on some points of a batch. The roots are
+  ordered by construction, so the root is now picked by index. Values are
+  bitwise unchanged.
 
 ## [0.20.0] - 2026-12-02
 

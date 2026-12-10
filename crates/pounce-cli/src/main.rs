@@ -3385,9 +3385,9 @@ fn build_debugger(
 ///   a solve (pounce#186), not launch a second one. An explicitly tightened
 ///   `tol` is deliberately *not* a suppressor — that is an accuracy request,
 ///   and trying the engine that can meet it is exactly the right response.
-/// * **`ProblemClass::Lp`** — `P = 0`, per the issue. A convex QP that stalls
-///   is a different (and unmeasured) population; leave it to the engine that
-///   was chosen for it.
+/// * **`ProblemClass::Lp` or `ProblemClass::ConvexQp`** — gh #535 gated this
+///   on `Lp`; a convex QP that fails to certify is the same situation (see
+///   the comment in the body: `scaled_feasible_a`).
 /// * **the status** — the three that mean "no certificate": a reduced-accuracy
 ///   exit, an exhausted budget, and a numerical failure. `Optimal` needs no
 ///   help, and `PrimalInfeasible` / `DualInfeasible` are verdicts the convex
@@ -3405,15 +3405,14 @@ fn build_debugger(
 ///   stall, and rerouting it would answer "stop after `max_wall_time`" with a
 ///   second solve.
 ///
-/// Note what this deliberately is **not**: the issue's "never-regress" variant,
-/// which would keep whichever of the two results certifies at the lower KKT
-/// error. That needs both verdicts in hand at reporting time, and the CLI's
-/// standing rule — the one `run_convex_socp` follows and gh #508 re-litigated
-/// for the NLP retry ladder — is that one solve prints one verdict. So the
-/// decision is taken *before* any status line, `.sol` or JSON report is
-/// emitted, and the NLP solve owns the whole report. The gates above are what
-/// bound the downside: this only ever runs on an LP that already failed to
-/// certify under a default budget.
+/// The decision is taken *before* any status line, `.sol` or JSON report is
+/// emitted, so the run still prints one verdict. Which answer that verdict
+/// carries is decided afterwards by [`convex_candidate_wins`] (gh #1183): both
+/// answers are measured on one relative-KKT ruler and the more accurate one is
+/// reported, with the loser recorded in the report's `convex_fallback` block.
+/// `run_convex_socp` reroutes on `NumericalFailure` alone and does no such
+/// arbitration. The gates above are what bound the downside: this only ever
+/// runs on a model that already failed to certify under a default budget.
 fn lp_declines_to_nlp(
     class: pounce_cli::dispatch::ProblemClass,
     status: pounce_convex::QpStatus,
@@ -3670,13 +3669,18 @@ fn convex_status_report(s: pounce_convex::QpStatus) -> (&'static str, bool, i32)
         QpStatus::PrimalInfeasible => ("Problem is primal infeasible.", false, 200),
         QpStatus::DualInfeasible => ("Problem is unbounded (dual infeasible).", false, 300),
         QpStatus::IterationLimit => ("Maximum iterations exceeded.", false, 400),
-        QpStatus::TimeLimit => ("Maximum wallclock time exceeded.", false, 400),
+        // 402, Ipopt's `WALLTIME_EXCEEDED`: `qp_status_to_ars` reports this as
+        // `MaximumWallTimeExceeded`, and the `.sol` code must agree with the
+        // JSON report's (gh #1337).
+        QpStatus::TimeLimit => ("Maximum wallclock time exceeded.", false, 402),
         // Deliberately not "failure in KKT factorization": both convex engines
         // reach this status by failing the *post-solve* verification — the
         // returned point's true KKT error exceeded the acceptable band — which
         // a factorization breakdown is only one cause of. On the active-set
         // engine it is also where an uncertified infeasibility claim lands.
-        QpStatus::NumericalFailure => ("Numerical failure (no verified KKT point).", false, 500),
+        // 502, Ipopt's `ERROR_IN_STEP_COMPUTATION` code, for the same reason:
+        // `qp_status_to_ars` reports `ErrorInStepComputation` (gh #1337).
+        QpStatus::NumericalFailure => ("Numerical failure (no verified KKT point).", false, 502),
     }
 }
 
@@ -4384,7 +4388,8 @@ fn run_convex_qp(
                         "Presolve: {} → {} vars, {} → {} rows (fixed {}, \
                          free-fixed {}, substituted {}, aggregated {}, \
                          forcing {}, dominated {}, convex-dominated {}, \
-                         implied-free {}, tightened {}, implied bounds dropped {}{})",
+                         implied-free {}, tightened {}, implied bounds dropped {}, \
+                         folded {} vars / {} rows{})",
                         st.orig_vars,
                         st.reduced_vars,
                         st.orig_rows,
@@ -4399,6 +4404,8 @@ fn run_convex_qp(
                         st.implied_free_cols,
                         st.tightened_bounds,
                         st.relaxed_bounds,
+                        st.folded_cols,
+                        st.folded_rows,
                         exit,
                     ));
                 }
@@ -6107,12 +6114,38 @@ mod convex_status_tests {
         );
     }
 
+    /// gh #1337: the `.sol` code the convex path writes must be the one the
+    /// JSON report carries for the same solve, which comes from
+    /// `status_to_solve_result_num(qp_status_to_ars(..))`. The two were
+    /// separate tables and drifted when the shared one moved to Ipopt's
+    /// codes.
+    #[test]
+    fn convex_sol_code_agrees_with_the_report_code() {
+        for s in [
+            QpStatus::Optimal,
+            QpStatus::OptimalInaccurate,
+            QpStatus::PrimalInfeasible,
+            QpStatus::DualInfeasible,
+            QpStatus::IterationLimit,
+            QpStatus::TimeLimit,
+            QpStatus::NumericalFailure,
+        ] {
+            let (_, _, srn) = convex_status_report(s);
+            assert_eq!(
+                srn,
+                pounce_cli::solve_report::status_to_solve_result_num(qp_status_to_ars(s)),
+                "{s:?}",
+            );
+        }
+    }
+
     #[test]
     fn time_limit_maps_to_wall_clock_status() {
         let (msg, ok, srn) = convex_status_report(QpStatus::TimeLimit);
         assert_eq!(msg, "Maximum wallclock time exceeded.");
         assert!(!ok);
-        assert_eq!(srn, 400);
+        // Ipopt's `WALLTIME_EXCEEDED` (gh #1337).
+        assert_eq!(srn, 402);
         assert_eq!(
             qp_status_to_ars(QpStatus::TimeLimit),
             ApplicationReturnStatus::MaximumWallTimeExceeded

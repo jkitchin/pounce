@@ -17,7 +17,7 @@ from ._pounce import (
     Problem, Solver, NlProblem, NlExpr, read_nl, parse_nl_text,
     build_nl_problem, NlProblemBuilder, classify_working_set, print_banner,
     ResumableSolver, EvalRequest,
-    __version__,
+    current_trajectory, __version__,
 )
 # Installs the Problem.solve(warm_start=...) wrapper as an import side
 # effect — keep this import directly after ._pounce.
@@ -188,6 +188,7 @@ __all__ = [
     "build_nl_problem",
     "NlProblemBuilder",
     "print_banner",
+    "current_trajectory",
     "solve_nlp_batch",
     "minimize",
     "OptimizeResult",

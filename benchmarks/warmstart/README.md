@@ -40,6 +40,8 @@ nearest public things and why each does not cover it:
 | `cold-qp-ipm` | dedicated convex QP IPM (`pounce.solve_qp`) | nothing | QP families only |
 | `warm-qp-ipm` | dedicated convex QP IPM | previous step's primal-dual point | QP families only |
 | `warm-ipm-norecenter` | general NLP filter-IPM | as `warm-ipm`, with `warm_start_recentering=none` | every family |
+| `warm-ipm-defaultmu` | general NLP filter-IPM | as `warm-ipm`, minus `mu_init` (left at its default) | every family |
+| `warm-ipm-bare` | general NLP filter-IPM | previous step's primal-dual point, `warm_start_init_point=yes` and nothing else | every family |
 | `cold-ipm-lsq` | general NLP filter-IPM, `least_square_init_primal=yes` | nothing | every family |
 | `race-fixed` | general NLP filter-IPM | winner of a fixed-budget start race | every family |
 | `race-halving` | general NLP filter-IPM | winner of a successive-halving race | every family |
@@ -52,6 +54,12 @@ issue lists. Three are paired controls rather than candidates for
 - **`values-ipm` vs `warm-ipm`** is the value of carrying the
   *dual* state. Both start at the same primal point; only one is handed
   the multipliers and μ.
+- **`warm-ipm-defaultmu` and `warm-ipm-bare`** are the warm starts of a
+  caller who does not set `mu_init`: Pounce.jl, the C API, and Ipopt-style
+  callers who set `warm_start_init_point=yes` alone. `pounce.WarmStart`
+  always sets `mu_init`, so `warm-ipm` never reaches the warm-start
+  initializer's default-`mu_init` branch (PR #1314 review). `bare` also
+  leaves the pushes at their defaults.
 - **`warm-ipm-norecenter` vs `warm-ipm`** is the pre-#606 attribution
   control. It pins `warm_start_recentering=none` per-arm, so both
   settings appear in a single run rather than needing two sweeps to

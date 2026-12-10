@@ -745,24 +745,18 @@ fn row_scale_nl(a: f64, b: f64, scaling: Option<(f64, f64)>) -> String {
 /// * `projection` — row 1's `∂/∂x0 = 100·x0` and row 0's `1000·x0` are
 ///   sampled at the raw start `x0 = 3` (`s_0 = 1/30`), not the projected 2
 ///   (`1/20`);
-/// * `equilibration-based` — which the IPM runs as gradient-based, and the
-///   stage used to read as unscaled;
 /// * `user-scaling` — the `.nl` suffix's `0.01` on row 0.
 ///
 /// Mutation-checked, one per arm: summing the row maximum over the free
 /// columns only fails `fixed_column`; sampling `J` at the projected start
-/// fails `projection`; mapping `equilibration-based` to unscaled fails that
-/// arm; and ignoring `g_scaling` under `user-scaling` fails the last.
+/// fails `projection`; and ignoring `g_scaling` under `user-scaling` fails
+/// the last. (`equilibration-based` was a fourth arm, run as gradient-based,
+/// until gh#1291 refused the value.)
 #[test]
 fn the_acceptance_row_scaling_is_the_ipms() {
-    let arms: [(&str, String, &[&str]); 4] = [
+    let arms: [(&str, String, &[&str]); 3] = [
         ("fixed_column", row_scale_nl(4000.0, 0.0, None), &[]),
         ("projection", row_scale_nl(1000.0, 50.0, None), &[]),
-        (
-            "equilibration-based",
-            row_scale_nl(4000.0, 0.0, None),
-            &["nlp_scaling_method=equilibration-based"],
-        ),
         (
             "user-scaling",
             row_scale_nl(1000.0, 0.0, Some((0.01, 4.0))),

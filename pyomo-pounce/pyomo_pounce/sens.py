@@ -813,16 +813,17 @@ _STATUS_RESULT = {
     # error in the caller's code, not a deliberate interrupt.
     "Callback_Error":
         (TerminationCondition.error, SolverStatus.error),
-    # AMPL's 400 "limit" band, like the two above. `warning` is the band's
-    # severity, and this is the ONE row whose severity differs from the
-    # `(error, error)` default it used to take -- a stalled solve is a limit
-    # case, not a failure, which is why it sits in the limit band. The
-    # termination condition deviates from what Pyomo's band-reading `.sol`
-    # table gives (`maxIterations`): POUNCE names this exit exactly, and the
-    # legacy enum has the member, so it does not have to borrow the
-    # iteration-limit one. Same deliberate precision as `maxTimeLimit` above.
+    # AMPL's 500 failure band, code 500 -- Ipopt's own code for
+    # STOP_AT_TINY_STEP. POUNCE wrote 400 for it until gh #1337, so the
+    # `.sol` route reported a stalled solve as `maxIterations` ("raise the
+    # limit"), which cannot help it; this row's `warning` was that band's
+    # severity. `error` is the failure band's, and what the `.sol` route now
+    # gives the same solve. The termination condition deviates from that
+    # route's band-reading `internalSolverError` on purpose: POUNCE names
+    # this exit exactly and the legacy enum has the member. Same deliberate
+    # precision as `maxTimeLimit` above.
     "Search_Direction_Becomes_Too_Small":
-        (TerminationCondition.minStepLength, SolverStatus.warning),
+        (TerminationCondition.minStepLength, SolverStatus.error),
     # AMPL's 500 failure band. `internalSolverError` + `error` is what the
     # ordinary `.sol` route reports for every code in it, so these agree with
     # it rather than with the coarser `(error, error)` default they used to

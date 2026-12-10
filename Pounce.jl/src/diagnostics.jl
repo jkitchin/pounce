@@ -2,7 +2,7 @@
 # Licensed under MIT; see ../LICENSE.md.
 
 function _require_completed_solve(prob::IpoptProblem)
-    prob.ipopt_problem != C_NULL || error("POUNCE problem has been freed")
+    prob.ipopt_problem != C_NULL || _handle_gone_error(prob)
     prob.solving && error("Diagnostics are only available between solves")
     prob.solved || error("No completed POUNCE solve is available")
     return
@@ -107,7 +107,10 @@ function GetPounceLinearSolverStats(prob::IpoptProblem)
         out::Ref{_CLinearSolverStats},
     )::Bool
     ok || return nothing # C leaves the output buffer untouched on failure.
-    stats = out[]
+    return _linear_solver_stats(out[])
+end
+
+function _linear_solver_stats(stats::_CLinearSolverStats)
     name = collect(stats.solver_name)
     stop = findfirst(iszero, name)
     stop === nothing || resize!(name, stop - 1)

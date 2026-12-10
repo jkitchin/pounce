@@ -285,6 +285,14 @@ fn app(user_scaling: bool) -> IpoptApplication {
         o.set_numeric_value("bound_relax_factor", 0.0, true, false)
             .unwrap();
         o.set_numeric_value("tol", 1e-10, true, false).unwrap();
+        // Explicit, so the barrier stops at the `mu = 1e-11` every number in
+        // this file was measured at. Since gh#1336 a *defaulted* `mu_min` is
+        // capped at `tol/(barrier_tol_factor+1)` once `tol < 1.1e-10`, which
+        // at this `tol` is `9.09e-12`; the standoff
+        // `an_uncapped_bound_is_untouched_by_the_ratio` pins scales with
+        // `mu` and moved `-2.0e-12` → `-1.82e-12`. An explicit value is
+        // honoured as given.
+        o.set_numeric_value("mu_min", 1e-11, true, false).unwrap();
         if user_scaling {
             o.set_string_value("nlp_scaling_method", "user-scaling", true, false)
                 .unwrap();

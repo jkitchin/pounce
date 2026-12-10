@@ -72,6 +72,15 @@ pub struct IpoptCalculatedQuantities {
 
     /// Optimality scaling cap from `IpOptErrorConvCheck` defaults.
     pub s_max: Number,
+    /// `mu_target` — the barrier parameter the termination measures are
+    /// defined against (gh#1291). Upstream's `curr_nlp_error`,
+    /// `unscaled_curr_nlp_error` and the convergence check's complementarity
+    /// test all read `curr_complementarity(mu_target_, NORM_MAX)`
+    /// (`IpIpoptCalculatedQuantities.cpp:3098, 3140`;
+    /// `IpOptErrorConvCheck.cpp:211, 286`), i.e. `max_i |s_i z_i - mu_target|`.
+    /// `0` (the default) is the plain unbarriered complementarity, bit for
+    /// bit. See [`Self::curr_complementarity_target_max`].
+    pub mu_target: Number,
     /// Damping coefficient for the bound-multiplier complementarity
     /// term (`kappa_d` in upstream's RegisterOptions).
     pub kappa_d: Number,
@@ -310,6 +319,7 @@ impl IpoptCalculatedQuantities {
             data,
             nlp,
             s_max: 100.0,
+            mu_target: 0.0,
             kappa_d: 1e-5,
             slack_move: f64::EPSILON.powf(0.75),
             curr_slack_x_l_cache: RefCell::new(Cache::new(1)),
@@ -1138,8 +1148,22 @@ impl IpoptCalculatedQuantities {
     /// leaving `df`. So this is the scaled max-norm divided by `df`. See
     /// [`Self::curr_unscaled_dual_infeasibility_max`].
     pub fn curr_unscaled_complementarity_max(&self) -> Number {
+        self.unscale_complementarity(self.curr_complementarity_max())
+    }
+
+    /// [`Self::curr_complementarity_target_max`] in the **unscaled** space —
+    /// upstream's `unscaled_curr_complementarity(mu_target_, NORM_MAX)`, the
+    /// quantity `OptimalityErrorConvergenceCheck` compares against
+    /// `compl_inf_tol` / `acceptable_compl_inf_tol` (gh#1291). Equal to
+    /// [`Self::curr_unscaled_complementarity_max`] when `mu_target = 0`.
+    pub fn curr_unscaled_complementarity_target_max(&self) -> Number {
+        self.unscale_complementarity(self.curr_complementarity_target_max())
+    }
+
+    /// Divide a scaled complementarity max-norm by `|df|`; see
+    /// [`Self::curr_unscaled_complementarity_max`].
+    fn unscale_complementarity(&self, scaled: Number) -> Number {
         let df = self.nlp.borrow().obj_scaling_factor();
-        let scaled = self.curr_complementarity_max();
         // `df` is SIGNED — `obj_scaling_factor = -1` is the documented way to
         // pose a maximization — while `scaled` is a max-norm. Dividing by the
         // signed factor returned a NEGATIVE "max-norm", which then sailed under
@@ -1736,10 +1760,13 @@ impl IpoptCalculatedQuantities {
     /// `s_d`/`s_c` optimality scaling. Used by the status-fidelity gate and
     /// surfaced to callers that must independently verify a returned
     /// certificate (pounce#173).
+    ///
+    /// Complementarity is measured against `mu_target` (gh#1291), as
+    /// upstream's `unscaled_curr_nlp_error` does.
     pub fn curr_unscaled_nlp_error(&self) -> Number {
         self.curr_unscaled_dual_infeasibility_max()
             .max(self.curr_unscaled_primal_infeasibility_max())
-            .max(self.curr_unscaled_complementarity_max())
+            .max(self.curr_unscaled_complementarity_target_max())
     }
 
     pub fn trial_f(&self) -> Number {
@@ -2482,6 +2509,36 @@ impl IpoptCalculatedQuantities {
             .max(self.curr_compl_s_u().amax())
     }
 
+    /// `max_i |s_i · z_i − mu_target|` over the four bound blocks — port of
+    /// upstream's `curr_complementarity(mu_target_, NORM_MAX)`, which is what
+    /// its termination measures read (gh#1291). With `mu_target = 0` (the
+    /// default) this *is* [`Self::curr_complementarity_max`], returned
+    /// through the same code path so the common case is bit-identical.
+    ///
+    /// Separate from [`Self::curr_complementarity_max`] because upstream
+    /// keeps the two apart too: its final "Complementarity" report line is
+    /// `curr_complementarity(0., NORM_MAX)` while the "Overall NLP error"
+    /// line beneath it is `curr_nlp_error()`, against `mu_target`.
+    pub fn curr_complementarity_target_max(&self) -> Number {
+        let mu_target = self.mu_target;
+        if mu_target == 0.0 {
+            return self.curr_complementarity_max();
+        }
+        let shifted_amax = |v: Rc<dyn Vector>| {
+            if v.dim() == 0 {
+                return 0.0;
+            }
+            let mut r = v.make_new();
+            r.copy(&*v);
+            r.add_scalar(-mu_target);
+            r.amax()
+        };
+        shifted_amax(self.curr_compl_x_l())
+            .max(shifted_amax(self.curr_compl_x_u()))
+            .max(shifted_amax(self.curr_compl_s_l()))
+            .max(shifted_amax(self.curr_compl_s_u()))
+    }
+
     /// Centrality measure `ξ = min_i(s_i z_i) / avrg(s · z)`. Mirrors
     /// `IpIpoptCalculatedQuantities.cpp:CurrCentralityMeasure`. Used
     /// by [`crate::mu::oracle::loqo::LoqoMuOracle`] to bias σ toward
@@ -2536,8 +2593,10 @@ impl IpoptCalculatedQuantities {
     ///
     /// where `s_d` / `s_c` are the asum-based scalings from
     /// `ComputeOptimalityErrorScaling` (see §4 of `MAIN_LOOP.md`).
-    /// Uses `mu_target = 0` (the unbarriered KKT residual). The
-    /// barriered variant is `curr_barrier_error` (TODO in Phase 7).
+    /// Complementarity is `||s·z − mu_target||_∞`, upstream's
+    /// `curr_complementarity(mu_target_, NORM_MAX)` (gh#1291); at the
+    /// default `mu_target = 0` that is the unbarriered KKT residual. The
+    /// barriered variant, against the *current* μ, is `curr_barrier_error`.
     pub fn curr_nlp_error(&self) -> Number {
         self.nlp_error(None)
     }
@@ -2624,7 +2683,7 @@ impl IpoptCalculatedQuantities {
         let c = self.curr_c();
         let dms = self.curr_d_minus_s();
 
-        // unbarriered complementarity (mu_target = 0 → just ||compl||)
+        // complementarity blocks (measured against `mu_target` below)
         let cxl = self.curr_compl_x_l();
         let cxu = self.curr_compl_x_u();
         let csl = self.curr_compl_s_l();
@@ -2655,8 +2714,15 @@ impl IpoptCalculatedQuantities {
             Some(kappa) if kappa > 0.0 => self.curr_primal_infeasibility_above_noise(kappa),
             _ => c.amax().max(dms.amax()),
         };
-        let compl_raw = compl_override
-            .unwrap_or_else(|| cxl.amax().max(cxu.amax()).max(csl.amax()).max(csu.amax()));
+        // Against `mu_target` (gh#1291); with the default `mu_target = 0`
+        // this is the same four-block max-norm as before, bit for bit.
+        let compl_raw = compl_override.unwrap_or_else(|| {
+            if self.mu_target == 0.0 {
+                cxl.amax().max(cxu.amax()).max(csl.amax()).max(csu.amax())
+            } else {
+                self.curr_complementarity_target_max()
+            }
+        });
         let compl = compl_raw / s_c;
 
         dual.max(primal).max(compl)

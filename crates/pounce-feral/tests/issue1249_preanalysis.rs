@@ -6,7 +6,8 @@
 //! rest pin the three things that can happen to a factorization: nothing
 //! (off, or under budget), a refusal (over budget, latched for the solve),
 //! and a stop on the deadline (between the phases with the pre-analysis on,
-//! inside FERAL's analysis without it — gh#1265).
+//! inside FERAL's analysis without it — gh#1265 — and before a cached
+//! pattern's numeric factor, gh#1325).
 
 use pounce_common::types::Index;
 use pounce_feral::{FeralConfig, FeralSolverInterface, factor_deadline};
@@ -216,17 +217,64 @@ fn a_passed_deadline_stops_the_analysis() {
     }
 }
 
-/// A deadline that passes after the pattern's analysis is cached does not
-/// stop its refactorizations: FERAL reuses a cached analysis without
-/// consulting the interrupt, and the numeric phase never polls it. The convex
-/// drivers check their own deadline between iterations.
+/// gh#1325: a deadline that passes after the pattern's analysis is cached
+/// stops its refactorizations too: the backend refuses to start a numeric
+/// factor once the deadline has passed, and only then. An armed deadline
+/// that has not passed changes nothing.
 #[test]
-fn a_cached_analysis_is_not_interrupted() {
+fn a_cached_analysis_does_not_start_past_the_deadline() {
     let n = 400;
     let mut s = FeralSolverInterface::with_config(FeralConfig::default());
     assert_eq!(solve(&mut s, n), ESymSolverStatus::Success);
-    let _g = factor_deadline(Some(std::time::Instant::now()));
+    let negevals = s.number_of_neg_evals();
+    {
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let _g = factor_deadline(Some(far));
+        assert_eq!(resolve_again(&mut s, n), ESymSolverStatus::Success);
+        assert_eq!(s.number_of_neg_evals(), negevals);
+    }
+    {
+        let _g = factor_deadline(Some(std::time::Instant::now()));
+        assert_eq!(resolve_again(&mut s, n), ESymSolverStatus::FatalError);
+    }
+    // Outside the scope the same pattern factors again, from its cache.
     assert_eq!(resolve_again(&mut s, n), ESymSolverStatus::Success);
+    assert_eq!(s.number_of_neg_evals(), negevals);
+}
+
+/// gh#1325: an armed deadline that has not passed leaves the factor and the
+/// solution bit-identical to an unarmed one, on a new pattern and a cached one.
+#[test]
+fn an_unexpired_deadline_changes_nothing() {
+    let n = 400;
+    let run = |armed: bool| {
+        let _g = armed.then(|| {
+            factor_deadline(Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            ))
+        });
+        let mut s = FeralSolverInterface::with_config(FeralConfig::default());
+        let (irn, jcn, val) = arrow(n);
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            if out.is_empty() {
+                s.initialize_structure(n as Index, irn.len() as Index, &irn, &jcn);
+            }
+            s.values_array_mut().copy_from_slice(&val);
+            let mut rhs: Vec<f64> = (0..n).map(|i| 1.0 + i as f64).collect();
+            assert_eq!(
+                s.multi_solve(true, &irn, &jcn, 1, &mut rhs, false, 0),
+                ESymSolverStatus::Success
+            );
+            out.push((s.number_of_neg_evals(), rhs));
+        }
+        out
+    };
+    let (plain, armed) = (run(false), run(true));
+    for ((ne_p, x_p), (ne_a, x_a)) in plain.iter().zip(&armed) {
+        assert_eq!(ne_p, ne_a);
+        assert!(x_p.iter().zip(x_a).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 }
 
 /// gh#1265: the convex backend takes feral's default ordering at every size.

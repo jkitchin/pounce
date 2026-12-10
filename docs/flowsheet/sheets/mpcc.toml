@@ -1,0 +1,278 @@
+id = "mpcc"
+title = "Declared complementarity pairs"
+summary = """A model that declares complementarity pairs (0 <= G ⟂ H >= 0) is never sent to a convex engine or the second-opinion ladder. A dedicated driver solves it as a short sequence of lowered NLPs, keeps the best strongly stationary answer, and reports a stationarity certificate alongside the exit status."""
+
+[[node]]
+id = "pairs"
+label = "Declared pairs"
+kind = "input"
+desc = """Pairs arrive from Python's Problem(complementarity=...), AMPL complements, Pyomo mpec, or the C API. Each pair joins one variable bound and one constraint row; a mixed pair (boxed variable, free row) is accepted too, and a pair with no finite bound on either side is refused with the reason."""
+code = [
+  "crates/pounce-nlp/src/mpcc.rs::ComplementarityPair",
+  "crates/pounce-nlp/src/mpcc.rs::validate_pairs",
+  "crates/pounce-restoration/src/mpcc_driver.rs::solve_mpcc",
+]
+docs = ["complementarity.md#declaring-pairs"]
+trace = ["complementarity"]
+
+[[node]]
+id = "lift"
+label = "Lift wide rows?"
+kind = "decision"
+desc = """A one-sided pair whose row has many Jacobian entries makes a dense product row. Under complementarity_lift=auto (the default, exact Hessian only) a pair whose row has 8 or more entries is rewritten as g(x) - w = c with a new variable w >= 0, so the product row becomes G·w. The solutions are the same and everything you get back is in your model's terms; the report's complementarity.lifted counts lifted pairs."""
+code = [
+  "crates/pounce-nlp/src/mpcc.rs::Lift",
+  "crates/pounce-nlp/src/mpcc.rs::LIFT_AUTO_MIN_ENTRIES",
+]
+docs = ["complementarity.md#wide-rows-are-lifted"]
+trace = ["complementarity.lifted > 0"]
+options = ["complementarity_lift", "hessian_approximation"]
+
+[[node]]
+id = "lower"
+label = "Lower pairs to products"
+kind = "step"
+desc = """Each pair becomes one extra row G·H appended after your model's rows; how that row is bounded is chosen per stage (= 0, <= 0, <= τ, or <= τ tied to the barrier parameter). Unless you set them, every stage runs with bound_relax_factor=0, honor_original_bounds=yes and perturb_slack_max_rows=0, and your options are restored afterwards."""
+code = [
+  "crates/pounce-nlp/src/mpcc.rs::MpccTnlp",
+  "crates/pounce-nlp/src/mpcc.rs::Lowering",
+  "crates/pounce-algorithm/src/mpcc.rs::SAFE_DEFAULTS",
+]
+docs = ["complementarity.md#what-pounce-does-with-them"]
+options = ["bound_relax_factor", "honor_original_bounds", "perturb_slack_max_rows"]
+
+[[node]]
+id = "strategy"
+label = "complementarity_strategy"
+kind = "decision"
+desc = """Chooses which formulations run. both (the default) runs the continuation and the exact product and keeps the better strongly stationary answer, since on a nonconvex model each reaches minima the other misses; exact or continuation runs just one."""
+code = ["crates/pounce-algorithm/src/mpcc.rs::Strategy"]
+docs = ["complementarity.md#what-pounce-does-with-them"]
+options = ["complementarity_strategy"]
+trace = ["complementarity.strategy"]
+
+[[node]]
+id = "continuation"
+label = "Scholtes continuation"
+kind = "engine"
+desc = """Solves the relaxation G·H <= τ starting at τ = 1, tightens τ toward 1e-8, then finishes with an exact solve (G·H = 0, or <= 0 when the equality leaves too few degrees of freedom). By default τ falls with the barrier parameter inside one solve; complementarity_continuation=schedule runs one warm-started solve per τ instead, and is also the fallback when the coupled solve does not answer."""
+code = [
+  "crates/pounce-algorithm/src/mpcc.rs::SCHOLTES_SCHEDULE",
+  "crates/pounce-algorithm/src/mpcc.rs::finish_budget",
+]
+docs = ["complementarity.md#what-pounce-does-with-them"]
+options = ["complementarity_continuation"]
+sheet = "nlp"
+trace = ["complementarity.strategy in ['both', 'continuation']"]
+
+[[node]]
+id = "exact"
+label = "Exact product stage"
+kind = "engine"
+desc = """Two solves from your own start: a relaxed path (G·H <= 1e-6, a warm step to 1e-8, then an exact finish) and the exact product G·H = 0 solved cold, with G·H <= 0 as its fallback. Once an answer is in hand this stage runs on an iteration budget, and the cold solve is skipped once the continuation and the relaxed path both hold exact answers that agree."""
+code = [
+  "crates/pounce-algorithm/src/mpcc.rs::EXACT_STAGE_TAU",
+  "crates/pounce-algorithm/src/mpcc.rs::exact_stage_budget",
+  "crates/pounce-algorithm/src/mpcc.rs::skips_cold_solve",
+]
+docs = ["complementarity.md#what-pounce-does-with-them"]
+sheet = "nlp"
+trace = ["complementarity.strategy in ['both', 'exact']"]
+
+[[node]]
+id = "certify"
+label = "Stationarity certificate"
+kind = "step"
+desc = """Classifies a candidate point: S (strongly stationary, a local-minimum candidate), W (weakly stationary only), none (not stationary, or infeasible beyond constr_viol_tol), or not_searched (multipliers not unique and the set too large to search). A stage answers only if it converged, every product is within constr_viol_tol, and the point is S or not_searched."""
+code = [
+  "crates/pounce-algorithm/src/mpcc.rs::certify",
+  "crates/pounce-algorithm/src/mpcc.rs::StationarityClass",
+  "crates/pounce-algorithm/src/mpcc.rs::answers",
+]
+docs = ["complementarity.md#what-you-get-back"]
+trace = ["complementarity.certificate"]
+
+[[node]]
+id = "compare"
+label = "Any S answer?"
+kind = "decision"
+desc = """When both the continuation and the exact stage answer, the one with the lower objective wins. A W point does not end the search: it is kept and reported only if no stage finds an S point."""
+code = [
+  "crates/pounce-algorithm/src/mpcc.rs::compared",
+  "crates/pounce-algorithm/src/mpcc.rs::kept_if_nothing_better",
+]
+docs = ["complementarity.md#what-pounce-does-with-them"]
+trace = ["complementarity.accepted_by"]
+
+[[node]]
+id = "penalty"
+label = "ℓ1 penalty stage"
+kind = "retry"
+desc = """Run only when neither formulation answered: the products move into the objective with an exact ℓ1 weight and the model is solved once more, always unlifted. It runs under every complementarity_strategy."""
+code = ["crates/pounce-algorithm/src/mpcc.rs::MpccStage"]
+docs = ["complementarity.md#what-pounce-does-with-them"]
+sheet = "nlp"
+trace = ["complementarity.accepted_by == 'l1 penalty'"]
+
+[[node]]
+id = "polish"
+label = "Branch polish"
+kind = "retry"
+desc = """If the reported point's pairs are complementary only to more than 10·tol (largest min(|G|, |H|)), it is re-solved once on the branch that holds each pair's smaller side at zero. The re-solve replaces the answer only if it converged, tightened the residual, did not raise the objective by more than that costs, and certifies as well. complementarity.natural_residual and complementarity.polish record what happened."""
+code = [
+  "crates/pounce-algorithm/src/mpcc.rs::natural_residual",
+  "crates/pounce-algorithm/src/mpcc.rs::polish_tightened",
+  "crates/pounce-algorithm/src/mpcc.rs::polish_objective_ok",
+]
+docs = ["complementarity.md#complementary-to-tol-not-to-sqrttol"]
+trace = ["complementarity.polish"]
+
+[[node]]
+id = "b_check"
+label = "B-stationarity check"
+kind = "decision"
+desc = """For a feasible point that is not S, solves one small LP per branch of the biactive pairs to ask whether any direction that keeps the pairs complementary descends. Up to 10 biactive pairs every branch is enumerated; above that one heuristic branch is tried, which can find a descent but never certify B. The verdict (B, not_B or not_checked) is in complementarity.b_stationarity."""
+code = [
+  "crates/pounce-algorithm/src/mpcc.rs::check_b_stationarity_until",
+  "crates/pounce-algorithm/src/mpcc.rs::BVerdict",
+]
+docs = ["complementarity.md#b-stationarity-when-the-certificate-is-not-s"]
+trace = ["complementarity.b_stationarity"]
+
+[[node]]
+id = "escape"
+label = "Branch NLP escape"
+kind = "retry"
+desc = """When a branch descends, that branch is re-solved as an ordinary NLP from the point, with each pair's held side pinned at zero. The result is kept if it is feasible and strictly lower, and the check runs again, at most three times. complementarity.escapes counts the moves."""
+code = [
+  "crates/pounce-algorithm/src/mpcc.rs::branch_bounds",
+  "crates/pounce-nlp/src/mpcc.rs::BranchBounds",
+]
+docs = ["complementarity.md#b-stationarity-when-the-certificate-is-not-s"]
+trace = ["complementarity.escapes > 0"]
+
+[[node]]
+id = "answer"
+label = "S answer reported"
+kind = "exit"
+desc = """A strongly stationary (or not_searched) point is reported. The exit status is the convergence level of the solve that found it, which can be Solved_To_Acceptable_Level even though the certificate is S; read both. Only the reported point, never an intermediate stage's, reaches your model's finalize_solution."""
+code = ["crates/pounce-algorithm/src/mpcc.rs::Reported"]
+docs = ["complementarity.md#the-exit-status-and-the-certificate-answer-different-questions"]
+exits = ["SolveSucceeded", "SolvedToAcceptableLevel"]
+trace = ["complementarity.reported == 'answer'"]
+
+[[node]]
+id = "weak"
+label = "Weak fallback"
+kind = "exit"
+desc = """No stage found an S point, so the first weakly stationary point is reported; complementarity.fallback names the stage and the B-stationarity check says whether it is still a local minimum candidate. Failing that, a converged point with every product in tolerance is reported as Solved_To_Acceptable_Level, since it is not certified stationary."""
+code = ["crates/pounce-algorithm/src/mpcc.rs::Reported"]
+docs = ["complementarity.md#the-exit-status-and-the-certificate-answer-different-questions"]
+exits = ["SolveSucceeded", "SolvedToAcceptableLevel"]
+trace = ["complementarity.reported in ['weak_fallback', 'feasible_uncertified']"]
+
+[[node]]
+id = "verdict"
+label = "Exact-product verdict"
+kind = "exit"
+desc = """No stage produced a feasible point, so the exact product's own verdict is reported, for an infeasible model Infeasible_Problem_Detected; it is never a relaxed solve's success. A cold solve that merely ran out of iterations is not overridden by an infeasibility verdict from the relaxed path."""
+code = ["crates/pounce-algorithm/src/mpcc.rs::Reported"]
+docs = ["complementarity.md#the-exit-status-and-the-certificate-answer-different-questions"]
+exits = ["InfeasibleProblemDetected", "MaximumIterationsExceeded"]
+trace = ["complementarity.reported == 'verdict'"]
+
+[[edge]]
+from = "pairs"
+to = "lift"
+
+[[edge]]
+from = "lift"
+to = "lower"
+label = "wide rows lifted"
+option = "complementarity_lift"
+values = ["auto", "yes"]
+
+[[edge]]
+from = "lift"
+to = "lower"
+label = "no lifting"
+option = "complementarity_lift"
+values = ["no"]
+
+[[edge]]
+from = "lower"
+to = "strategy"
+
+[[edge]]
+from = "strategy"
+to = "continuation"
+when = "runs first"
+option = "complementarity_strategy"
+values = ["both", "continuation"]
+
+[[edge]]
+from = "strategy"
+to = "exact"
+when = "runs after the continuation under both"
+option = "complementarity_strategy"
+values = ["both", "exact"]
+
+[[edge]]
+from = "continuation"
+to = "certify"
+
+[[edge]]
+from = "exact"
+to = "certify"
+
+[[edge]]
+from = "certify"
+to = "compare"
+
+[[edge]]
+from = "compare"
+to = "polish"
+label = "point to report"
+when = "an S answer, or else a kept W or feasible point"
+
+[[edge]]
+from = "compare"
+to = "penalty"
+label = "nothing answered"
+kind = "fail"
+
+[[edge]]
+from = "penalty"
+to = "certify"
+kind = "retry"
+
+[[edge]]
+from = "compare"
+to = "verdict"
+label = "no feasible point"
+kind = "fail"
+
+[[edge]]
+from = "polish"
+to = "answer"
+label = "S"
+
+[[edge]]
+from = "polish"
+to = "b_check"
+label = "feasible, not S"
+
+[[edge]]
+from = "b_check"
+to = "escape"
+label = "a branch descends"
+
+[[edge]]
+from = "escape"
+to = "b_check"
+kind = "retry"
+
+[[edge]]
+from = "b_check"
+to = "weak"
+label = "B or not checked"

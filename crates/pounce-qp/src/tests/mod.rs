@@ -15,6 +15,7 @@ mod api;
 mod elastic_unit;
 mod hint_signal;
 mod homotopy_unit;
+mod inertia_warm_start_unit;
 mod kkt_unit;
 mod qps_unit;
 mod rank_probe_unit;

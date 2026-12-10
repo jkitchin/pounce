@@ -58,6 +58,7 @@ x, info = solver.solve(x0=x0)
 assert solver.converged
 
 # Parametric step ∂x*/∂p · Δp, with p pinned by g(x) row indices.
+# Length n, in the problem's variable order; a fixed variable reads 0.
 dx = solver.parametric_step([2, 3], [-0.5, 0.0])
 
 # Reduced Hessian B K⁻¹ Bᵀ over the same pinned-row set.
@@ -134,6 +135,9 @@ IpoptSolverParametricStep(sol, 2, pins, deltas, dx);
 double hr[2 * 2];                           /* column-major dense   */
 IpoptSolverReducedHessian(sol, 2, pins, 1.0, hr);   /* writes -H_R */
 
+Index iters = IpoptSolverGetIterCount(sol); /* the solve's statistics */
+double secs = IpoptSolverGetSolveTime(sol); /* (no factor needed)     */
+
 IpoptFreeSolver(sol);
 ```
 
@@ -153,6 +157,8 @@ let mut solver = Solver::new(app, tnlp);
 solver.solve();
 assert!(solver.converged().is_some());
 
+// var-x: the solver's kept variables. `parametric_step_full_x` is the
+// model-order, length-n step the Python and C APIs return.
 let dx = solver.parametric_step(&[2, 3], &[-0.5, 0.0])?;
 let hr = solver.compute_reduced_hessian(&[2, 3], 1.0)?;  // −H_R, see above
 

@@ -344,6 +344,16 @@ pub struct AlgorithmBuilder {
     /// option-parser in `application.rs` is responsible for the
     /// cascading defaults (`mu_oracle = probing` etc.).
     pub mehrotra_algorithm: bool,
+    /// `gondzio_mcc` (gh#1324) — targeted multiple-centrality correction
+    /// of fraction-to-the-boundary truncated steps. Off by default.
+    /// [`Self::build_with_backend`] passes it to [`PdSearchDirCalc`] only
+    /// when `mu_strategy` is monotone and `mehrotra_algorithm` is off.
+    pub gondzio_mcc: bool,
+    /// `max_mcc` (gh#1324) — most corrections per iteration (default 2).
+    pub max_mcc: Index,
+    /// `gondzio_mcc_feasibility_gate` (gh#1332) — whether `gondzio_mcc`
+    /// is held off far from feasibility (default true).
+    pub gondzio_mcc_feasibility_gate: bool,
     /// `fast_step_computation` — when true, [`PdSearchDirCalc`] accepts
     /// the search direction without the residual check and allows an
     /// inexact linear solve. Mirrors upstream's flag of the same name,
@@ -627,6 +637,11 @@ pub struct WarmStartOptions {
     /// measures the supplied point and adapts μ / the multiplier fills
     /// to it, or keeps the pre-gh#606 universal constants.
     pub recentering: WarmStartRecentering,
+    /// Whether the caller set `mu_init` (gh#1308 review). The bound-dual
+    /// reconstruction fills from `μ / slack` because the caller's barrier
+    /// is a statement about the point; the registered default is not, and
+    /// at a binding bound the stationarity split then takes precedence.
+    pub mu_init_set: bool,
 }
 
 /// Value of `warm_start_recentering` (gh#606).
@@ -670,6 +685,7 @@ impl Default for WarmStartOptions {
             bound_mult_init_val: InitOptions::default().bound_mult_init_val,
             constr_mult_init_max: InitOptions::default().constr_mult_init_max,
             recentering: WarmStartRecentering::Residual,
+            mu_init_set: false,
         }
     }
 }
@@ -700,6 +716,11 @@ pub struct MuOptions {
     pub mu_max: Number,
     pub mu_max_fact: Number,
     pub mu_min: Number,
+    /// Whether `mu_min` was set explicitly (gh#1336). Left at its default,
+    /// the outer μ update caps it at `tol/(barrier_tol_factor+1)` so a tight
+    /// `tol` stays certifiable (see `mu::tol_safe_mu_min`); an explicit value
+    /// is honoured as given, as upstream honours an explicit `mu_min`.
+    pub mu_min_user_set: bool,
     pub mu_target: Number,
     pub mu_linear_decrease_factor: Number,
     pub mu_superlinear_decrease_power: Number,
@@ -805,6 +826,7 @@ impl Default for MuOptions {
             mu_max: -1.0,
             mu_max_fact: 1e3,
             mu_min: 1e-11,
+            mu_min_user_set: false,
             mu_target: 0.0,
             mu_linear_decrease_factor: 0.2,
             mu_superlinear_decrease_power: 1.5,
@@ -905,6 +927,9 @@ pub struct LineSearchOptions {
     /// step length. Upstream default is `Primal`; the Mehrotra cascade
     /// switches to `BoundMult`.
     pub alpha_for_y: crate::line_search::backtracking::AlphaForY,
+    /// `alpha_for_y_tol` — threshold of the `primal-and-full` /
+    /// `dual-and-full` rules (upstream default 10; gh#1291).
+    pub alpha_for_y_tol: Number,
     /// `accept_after_max_steps` — accept a trial point once this many
     /// backtracking steps have been taken, even if it fails the
     /// acceptor's tests. `-1` (the default) disables it, which is why
@@ -1028,6 +1053,7 @@ impl Default for LineSearchOptions {
             max_soft_resto_iters: 10,
             accept_every_trial_step: false,
             alpha_for_y: crate::line_search::backtracking::AlphaForY::Primal,
+            alpha_for_y_tol: 10.0,
             accept_after_max_steps: -1,
             eta_phi: 1e-8,
             delta: 1.0,
@@ -1301,6 +1327,9 @@ impl Default for AlgorithmBuilder {
             line_search_method: LineSearchChoice::Filter,
             warm_start_init_point: false,
             mehrotra_algorithm: false,
+            gondzio_mcc: false,
+            max_mcc: 2,
+            gondzio_mcc_feasibility_gate: true,
             fast_step_computation: false,
             kappa_sigma: 1e10,
             ftb_centrality_floor: crate::ftb_floor::DEFAULT_FTB_CENTRALITY_FLOOR,
@@ -1402,6 +1431,17 @@ impl AlgorithmBuilder {
     /// pull in a linear-solver backend.
     pub fn build(&self) -> AlgorithmBundle {
         self.build_inner(None)
+    }
+
+    /// Whether the assembled [`PdSearchDirCalc`] runs the `gondzio_mcc`
+    /// corrector (gh#1324): the option, with `max_mcc > 0`, under
+    /// `mu_strategy = monotone` and without `mehrotra_algorithm` — i.e.
+    /// "will run".
+    pub fn effective_gondzio_mcc(&self) -> bool {
+        self.gondzio_mcc
+            && self.max_mcc > 0
+            && !self.mehrotra_algorithm
+            && matches!(self.mu_strategy, MuStrategyChoice::Monotone)
     }
 
     /// Same as [`Self::build`] but also constructs the
@@ -1556,6 +1596,9 @@ impl AlgorithmBuilder {
         }
         let mut search_dir = PdSearchDirCalc::new(pd_solver);
         search_dir.mehrotra_algorithm = self.mehrotra_algorithm;
+        search_dir.gondzio_mcc = self.effective_gondzio_mcc();
+        search_dir.max_mcc = self.max_mcc;
+        search_dir.gondzio_mcc_feasibility_gate = self.gondzio_mcc_feasibility_gate;
         search_dir.fast_step_computation = self.fast_step_computation;
         self.build_inner(Some(search_dir))
     }
@@ -1654,6 +1697,22 @@ impl AlgorithmBuilder {
         )
     }
 
+    /// The `mu_min` the outer μ update is built with (gh#1336): the option
+    /// value, capped at `tol/(barrier_tol_factor+1)` unless the user set it
+    /// explicitly. The restoration sub-IPM reads `self.mu.mu_min` raw for
+    /// its `100 * mu_min` safeguard and is unaffected.
+    pub fn outer_mu_min(&self) -> Number {
+        if self.mu.mu_min_user_set {
+            self.mu.mu_min
+        } else {
+            crate::mu::tol_safe_mu_min(
+                self.mu.mu_min,
+                self.conv_check.tol,
+                self.mu.barrier_tol_factor,
+            )
+        }
+    }
+
     fn build_inner(&self, search_dir: Option<PdSearchDirCalc>) -> AlgorithmBundle {
         let mu_update: Box<dyn crate::mu::r#trait::MuUpdate> = match self.mu_strategy {
             MuStrategyChoice::Monotone => {
@@ -1664,7 +1723,9 @@ impl AlgorithmBuilder {
                 if self.mu.mu_max > 0.0 {
                     m.mu_max = self.mu.mu_max;
                 }
-                m.mu_min = self.mu.mu_min;
+                // gh#1336: cap against `tol` so `tol <= 1e-11` stays
+                // certifiable (see `mu::tol_safe_mu_min`).
+                m.mu_min = self.outer_mu_min();
                 m.mu_target = self.mu.mu_target;
                 m.mu_linear_decrease_factor = self.mu.mu_linear_decrease_factor;
                 m.mu_superlinear_decrease_power = self.mu.mu_superlinear_decrease_power;
@@ -1683,7 +1744,8 @@ impl AlgorithmBuilder {
                 // sentinel as-is.
                 adaptive.mu_max = self.mu.mu_max;
                 adaptive.mu_max_fact = self.mu.mu_max_fact;
-                adaptive.mu_min = self.mu.mu_min;
+                adaptive.mu_min = self.outer_mu_min();
+                adaptive.mu_target = self.mu.mu_target;
                 adaptive.compl_inf_tol = self.conv_check.compl_inf_tol;
                 adaptive.mu_linear_decrease_factor = self.mu.mu_linear_decrease_factor;
                 adaptive.mu_superlinear_decrease_power = self.mu.mu_superlinear_decrease_power;
@@ -1809,6 +1871,7 @@ impl AlgorithmBuilder {
         line_search.max_soft_resto_iters = self.line_search.max_soft_resto_iters;
         line_search.accept_every_trial_step = self.line_search.accept_every_trial_step;
         line_search.alpha_for_y = self.line_search.alpha_for_y;
+        line_search.alpha_for_y_tol = self.line_search.alpha_for_y_tol;
         line_search.accept_after_max_steps = self.line_search.accept_after_max_steps;
         // Second-order-correction constants (#191): registered but
         // previously never read. Same direct-field pattern as the
@@ -2058,6 +2121,9 @@ mod tests {
                             line_search_method,
                             warm_start_init_point: false,
                             mehrotra_algorithm: false,
+                            gondzio_mcc: false,
+                            max_mcc: 2,
+                            gondzio_mcc_feasibility_gate: true,
                             fast_step_computation: false,
                             kappa_sigma: 1e10,
                             ftb_centrality_floor: crate::ftb_floor::DEFAULT_FTB_CENTRALITY_FLOOR,

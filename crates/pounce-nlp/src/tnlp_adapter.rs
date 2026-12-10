@@ -28,9 +28,10 @@ pub const DEFAULT_NLP_UPPER_BOUND_INF: Number = 1.0e19;
 
 /// How a fixed variable (`x_l == x_u`) is handled during classification.
 /// Mirrors upstream's `FixedVariableTreatmentEnum` (`IpTNLPAdapter.hpp`).
-/// Only the two modes pounce relies on are implemented; `MakeConstraint`
-/// and `MakeParameterNoDual` would land alongside their upstream
-/// counterparts when needed.
+/// Upstream `MAKE_PARAMETER_NODUAL` classifies as `MakeParameter` (the
+/// application suppresses the fixed variables' bound multipliers).
+/// Upstream `MAKE_CONSTRAINT` has no counterpart: the option value is
+/// refused before an adapter is built (gh#1326).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixedVarTreatment {
     /// Default: drop the fixed variable from `x_var` and splice its value
