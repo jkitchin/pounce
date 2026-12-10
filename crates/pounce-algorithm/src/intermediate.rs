@@ -247,6 +247,30 @@ where
     CURRENT_CTX.with(|c| c.borrow().as_ref().map(f))
 }
 
+/// The whole callback window this thread holds: the installed context and
+/// the installed user-space iterate. Opaque; moved in and out as one value
+/// by [`swap_callback_window`].
+#[derive(Default)]
+pub struct CallbackWindow {
+    ctx: Option<IntermediateContext>,
+    iterate: Option<UserIterate>,
+}
+
+/// Take this thread's callback window out and install `w` in its place.
+///
+/// Both halves are thread-locals that the interior-point loop holds open
+/// for the duration of `intermediate_callback`. A driver that suspends a
+/// solve *inside* that callback and runs another solve on the same thread
+/// (`pounce-resumable`) must give each solve its own window: swap the
+/// solve's window in before resuming it and back out when it suspends.
+/// Without that, the second solve's [`CtxGuard`] clears the first one's
+/// context on drop, and the [`UserIterateGuard`]s restore out of order.
+pub fn swap_callback_window(w: CallbackWindow) -> CallbackWindow {
+    let ctx = CURRENT_CTX.with(|c| std::mem::replace(&mut *c.borrow_mut(), w.ctx));
+    let iterate = pounce_nlp::live_iterate::swap_current(w.iterate);
+    CallbackWindow { ctx, iterate }
+}
+
 /// Whether a context is currently installed.
 pub fn is_active() -> bool {
     CURRENT_CTX.with(|c| c.borrow().is_some()) || pounce_nlp::live_iterate::is_installed()

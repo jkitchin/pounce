@@ -366,14 +366,14 @@ _SUITE = [
 ]
 
 
-def _race_and_finish(case, n_starts, iters, policy):
+def _race_and_finish(case, n_starts, iters, policy, resume="warm-start"):
     f, g, bounds, cons = case()
     starts = pounce.generate_starts(n_starts, bounds=bounds, seed=0)
     c = _Counter()
     best, rep = pounce.race_starts(
         c.wrap(f), starts, jac=c.wrap(g), bounds=bounds,
         constraints=c.wrap_cons(cons), iters=iters, policy=policy,
-        return_report=True,
+        return_report=True, resume=resume,
     )
     fin = _finish(best[0], c.wrap(f), c.wrap(g), bounds, c.wrap_cons(cons))
     return {
@@ -799,3 +799,73 @@ def test_a_single_start_still_works():
     assert len(best) == 1
     assert rep.n_rounds >= 1
     assert rep.candidates[0].reason
+
+
+# ---------------------------------------------------------------------------
+# resume="native": survivors continue the suspended solve (gh#1284)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case, n_starts, iters", _SUITE)
+def test_native_resume_matches_the_fixed_answer_on_every_problem(
+    case, n_starts, iters
+):
+    fixed = _race_and_finish(case, n_starts, iters, "fixed")
+    native = _race_and_finish(case, n_starts, iters, "halving", "native")
+    assert native["viol"] <= max(1e-6, 10 * fixed["viol"])
+    assert native["obj"] <= fixed["obj"] + 1e-6 * max(1.0, abs(fixed["obj"]))
+
+
+@pytest.mark.parametrize("case, n_starts, iters", _SUITE)
+def test_native_resume_costs_less_than_warm_start_on_every_problem(
+    case, n_starts, iters
+):
+    """Measured user evaluations, warm-start vs native halving:
+    _hs71 1396 -> 1201, _rastrigin_eq 855 -> 714, _double_well 445 -> 340.
+    A warm restart re-evaluates at the seed and rebuilds the barrier
+    state; a native resume does neither, which is why it wins even on
+    _double_well, the model where warm-start halving loses to fixed.
+    The margin is 5%, well inside the smallest measured gap (14%)."""
+    warm = _race_and_finish(case, n_starts, iters, "halving")
+    native = _race_and_finish(case, n_starts, iters, "halving", "native")
+    assert native["user_evals"] <= 0.95 * warm["user_evals"], (native, warm)
+
+
+def test_native_survivors_are_resumed_not_restarted():
+    f, g, bounds, cons = _hs71()
+    starts = pounce.generate_starts(12, bounds=bounds, seed=0)
+    _, rep = _halving(f, starts, jac=g, bounds=bounds, constraints=cons,
+                      iters=15, top=3, return_report=True, resume="native")
+    assert rep.policy == "halving-native"
+    assert len(rep.rounds) > 1
+    assert rep.rounds[0].started == len(starts)
+    for r in rep.rounds[1:]:
+        assert r.started == 0
+        assert r.resumed == len(r.entrants)
+
+
+def test_native_race_is_reproducible():
+    f, g, bounds, cons = _hs71()
+    starts = pounce.generate_starts(12, bounds=bounds, seed=20250610)
+
+    def race():
+        best, rep = _halving(f, starts, jac=g, bounds=bounds,
+                             constraints=cons, iters=15, top=3,
+                             return_report=True, resume="native")
+        return [np.asarray(b.x) for b in best], _record(rep)
+
+    x_a, rec_a = race()
+    x_b, rec_b = race()
+    assert rec_a == rec_b
+    for a, b in zip(x_a, x_b):
+        assert np.array_equal(a, b)
+
+
+def test_resume_is_validated():
+    f, g, bounds, _ = _double_well()
+    with pytest.raises(TypeError, match="policy='halving' only"):
+        pounce.race_starts(f, np.array([[1.4]]), jac=g, bounds=bounds,
+                           policy="fixed", resume="native")
+    with pytest.raises(ValueError, match="resume"):
+        _halving(f, np.array([[1.4]]), jac=g, bounds=bounds,
+                 resume="teleport")

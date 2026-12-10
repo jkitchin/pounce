@@ -1332,6 +1332,10 @@ best = pounce.race_starts(fun, starts, bounds=bounds, iters=10,
                           policy="halving")                      # the ladder
 ```
 
+With `resume="native"`, a survivor continues its paused solve itself,
+filter and line-search state included, rather than a warm-started copy;
+see [Resumable Solves and Batched Multistart](resumable.md#racing-starts-without-restarting-them).
+
 `policy="halving"` runs on the NLP path only — it holds a
 `pounce.Solver` session per candidate, which is what a pause suspends —
 and refuses a non-`"nlp"` `solver_selection` rather than silently losing

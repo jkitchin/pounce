@@ -760,13 +760,19 @@ class _Racer:
 
     def __init__(self, fun, starts, *, jac, hess, args, bounds, constraints,
                  iters, top, options, eta, rungs, eval_budget, min_survivors,
-                 explore, cluster_tol, weights, min_rung_iters, feas_band):
+                 explore, cluster_tol, weights, min_rung_iters, feas_band,
+                 resume="warm-start"):
         from ._minimize import (
             _normalize_bounds,
             _prepare_nlp,
             _wrap_constraints,
         )
 
+        if resume not in ("warm-start", "native"):
+            raise ValueError(
+                f"race_starts: unknown resume {resume!r}; expected "
+                "'warm-start' or 'native'")
+        self._resume = resume
         self._starts = np.atleast_2d(np.asarray(starts, dtype=float))
         self._n_starts = self._starts.shape[0]
         n = self._starts.shape[1]
@@ -915,6 +921,8 @@ class _Racer:
 
         Returns ``(spent_evals, spent_iters, resumed)``.
         """
+        if self._resume == "native":
+            return self._advance_native(cand, eval_budget, iter_budget, state)
         from ._minimize import _result_from_info
         from ._warm_start import WarmStart
         from ._warm_start_schema import WarmStartOrderingUnverifiedWarning
@@ -1016,6 +1024,168 @@ class _Racer:
         # probe to compare it against.
         state["ws"] = WarmStart.from_info(x, info, problem=problem, probe=False)
         return spent, used, resumed
+
+    # -- one candidate, one rung: native resume ------------------------
+
+    def _native_session(self, state):
+        """A :class:`pounce.ResumableSolver` over this candidate's model.
+
+        Built from the same ``Problem`` / ``problem_obj`` the warm-start
+        path solves, so the two modes race the same model under the same
+        options. One solve spans the whole race: ``max_iter`` is the
+        winner's budget, and a rung boundary is a point where the driver
+        simply stops stepping it.
+        """
+        from ._pounce import ResumableSolver
+
+        problem, pobj = state["problem"], state["problem_obj"]
+        strs, nums, ints = problem.options_snapshot()
+        opts = {**dict(strs), **dict(nums), **dict(ints)}
+        opts["max_iter"] = int(self._iters)
+        # As on the warm-start path, hitting a budget is the expected
+        # outcome, not a stall worth a second solve.
+        opts["mu_strategy_fallback"] = "no"
+        n = self._starts.shape[1]
+        return ResumableSolver(
+            n, self._m,
+            x_l=self._lb, x_u=self._ub,
+            g_l=self._cl if self._m else None,
+            g_u=self._cu if self._m else None,
+            jac_structure=(pobj.jacobianstructure() if self._m else None),
+            hess_structure=(pobj.hessianstructure()
+                            if hasattr(pobj, "hessianstructure") else None),
+            options=opts,
+            yield_iterations=True,
+            iterate_in_iterations=True,
+        )
+
+    def _advance_native(self, cand, eval_budget, iter_budget, state):
+        """`_advance` for ``resume="native"``: step the candidate's held
+        solve until it reaches the rung's budget, and pause it there.
+
+        Nothing is replayed. The paused solve keeps everything the
+        warm-start path has to rebuild or loses: the filter history, the
+        line-search state, the quasi-Newton memory, the barrier parameter
+        and the multipliers, so the next rung continues the *same* solve.
+        A pause costs no evaluation and no solver construction.
+
+        The candidate is measured at the live iterate the solver reports at
+        each iteration boundary: its point, objective and constraint values
+        come from the solver, not from re-evaluating the model.
+        """
+        from ._minimize import _result_from_info
+
+        if state.get("done") or cand.status in _DONE_STATUS:
+            return 0, 0, False
+        rs = state.get("rs")
+        resumed = rs is not None
+        if not resumed:
+            rs = state["rs"] = self._native_session(state)
+            rs.start(cand.x0)
+        elif eval_budget is not None and cand.evals >= eval_budget:
+            return 0, 0, False
+        if iter_budget >= self._iters:
+            # The top of the ladder: let the solve end on its own max_iter
+            # (or converge), so the winner carries the solver's own final
+            # report rather than a paused snapshot.
+            iter_budget = None
+
+        pobj = state["problem_obj"]
+        evals0, iters0 = cand.evals, cand.iters
+        while True:
+            req = rs.step()
+            kind = req.kind
+            if kind == "done":
+                x, info = rs.result()
+                state["done"] = True
+                self._native_record(cand, x, info, state, _result_from_info)
+                break
+            if kind == "iteration":
+                it = req.iteration
+                snap = it["iterate"]
+                if snap is None:
+                    continue  # restoration: no user-space iterate to rank on
+                cand.iters = int(it["iter"])
+                self._native_pause_point(cand, it, snap, state,
+                                         _result_from_info)
+                over_iters = iter_budget is not None and cand.iters >= iter_budget
+                over_evals = (eval_budget is not None
+                              and cand.evals >= eval_budget)
+                if over_iters or over_evals:
+                    break  # pause: the request stays pending
+                continue
+            cand.evals += 1
+            x = req.x
+            if kind == "f":
+                rs.provide(pobj.objective(x))
+            elif kind == "grad_f":
+                rs.provide(pobj.gradient(x))
+            elif kind == "g":
+                rs.provide(pobj.constraints(x))
+            elif kind == "jac_g":
+                rs.provide(pobj.jacobian(x))
+            else:
+                rs.provide(pobj.hessian(x, req.lagrange, req.obj_factor))
+        cand.rungs_run += 1
+        cand.resumes += int(resumed)
+        return cand.evals - evals0, cand.iters - iters0, resumed
+
+    def _native_pause_point(self, cand, it, snap, state, result_from_info):
+        """Record the candidate as of a live iterate."""
+        x = np.asarray(snap["x"], float).copy()
+        g = np.asarray(snap["g"], float)
+        viol = (_violation(g, np.asarray(self._cl, float).ravel(),
+                           np.asarray(self._cu, float).ravel())
+                if self._m else 0.0)
+        cand.x = x
+        cand.obj = float(snap["obj_val"])
+        cand.violation = viol if np.isfinite(viol) else float("inf")
+        # Scaled max-norm residuals, the measure the solver's own
+        # termination test uses; the warm-start path reads the unscaled
+        # overall error off a finished solve, which a paused one lacks.
+        cand.kkt = float(max(it["inf_pr"], it["inf_du"]))
+        # A paused candidate reads as one that ran out of budget, which is
+        # what the scoring and the warm-start path call it too.
+        cand.status = -1
+        cand.status_msg = "Maximum_Iterations_Exceeded"
+        info = {
+            "status": -1,
+            "status_msg": "Maximum_Iterations_Exceeded",
+            "obj_val": cand.obj,
+            "iter_count": cand.iters,
+            "g": g.copy(),
+            "mult_g": np.asarray(snap["mult_g"], float).copy(),
+            "mult_x_L": np.asarray(snap["mult_x_L"], float).copy(),
+            "mult_x_U": np.asarray(snap["mult_x_U"], float).copy(),
+            "mu": float(it["mu"]),
+            "final_constr_viol": cand.violation,
+            "paused": True,
+        }
+        self._native_counters(cand, state)
+        cand.result = result_from_info(x, info, state["counters"], self._options)
+
+    def _native_record(self, cand, x, info, state, result_from_info):
+        """Record a candidate whose solve has finished."""
+        cand.status = int(info.get("status", -99))
+        cand.status_msg = str(info.get("status_msg", ""))
+        cand.x = np.asarray(x, float).copy()
+        cand.obj = float(info.get("obj_val", float("nan")))
+        g = np.asarray(info.get("g", []), float)
+        viol = (_violation(g, np.asarray(self._cl, float).ravel(),
+                           np.asarray(self._cu, float).ravel())
+                if self._m else 0.0)
+        cand.violation = viol if np.isfinite(viol) else float("inf")
+        info = dict(info)
+        info.setdefault("final_constr_viol", cand.violation)
+        self._native_counters(cand, state)
+        cand.result = result_from_info(x, info, state["counters"], self._options)
+
+    @staticmethod
+    def _native_counters(cand, state):
+        counters = state["counters"]
+        cand.nfev = int(counters["nfev"])
+        cand.njev = int(counters["njev"])
+        cand.nhev = int(counters["nhev"])
 
     # -- scoring -------------------------------------------------------
 
@@ -1173,7 +1343,9 @@ class _Racer:
             c.obj, c.violation = obj0, viol0
             c.evals += 1 + (1 if self._m else 0)
 
-        report = RaceReport(policy="halving", eta=self._eta,
+        report = RaceReport(policy=("halving" if self._resume == "warm-start"
+                                    else "halving-native"),
+                            eta=self._eta,
                             weights=dict(self._weights), candidates=cands)
         alive = list(cands)
         e0 = self._e0
@@ -1437,6 +1609,7 @@ def race_starts(
     cluster_tol: float = 1e-3,
     weights: Optional[Dict[str, float]] = None,
     return_report: bool = False,
+    resume: str = "warm-start",
 ):
     """Race N starting points and return the ``top`` most promising.
 
@@ -1487,10 +1660,9 @@ def race_starts(
         basins are few or well separated, and check the answer against
         ``policy="fixed"`` before relying on it.
 
-    **What "resumed" means here.** POUNCE has no API for suspending an
-    IPM mid-iteration and re-entering the same algorithm object — each
-    ``Solver.solve`` builds its application afresh (see
-    ``crates/pounce-py/src/solver.rs``). What a pause *does* carry is the
+    **What "resumed" means here.** Under the default
+    ``resume="warm-start"``, each rung builds a fresh solver application
+    (see ``crates/pounce-py/src/solver.rs``). What a pause *does* carry is the
     whole interior-point iterate: the primal point, all three multiplier
     blocks, and the barrier parameter μ, replayed through the pounce#607
     warm-start path so pounce#606's recentering measures the point it is
@@ -1502,8 +1674,21 @@ def race_starts(
     costs **0** iterations against the restart's 43 (see
     ``docs/src/initialization.md``). The size of that gap is
     model-dependent — on HS71 it is a wash. What is *not* carried is the filter
-    history and the line-search state; carrying those needs a
-    ``Solver.resolve()`` that does not exist yet.
+    history and the line-search state.
+
+    ``resume="native"`` carries those too: each candidate is a
+    :class:`ResumableSolver` (gh#1284) held suspended at an iteration
+    boundary between rungs, so a survivor continues the very solve it
+    paused, and its result is the one an uninterrupted solve with the
+    same final budget would reach. Measured on the three-problem suite in
+    ``python/tests/test_starts_racing.py``, it reaches the same answers
+    as ``"fixed"`` for 2255 user evaluations, against 2696 for
+    ``"warm-start"`` halving and 3087 for ``"fixed"``, and it is the
+    cheapest of the three on every problem, ``_double_well`` included.
+    Paused candidates are scored on the solver's own (scaled) primal and
+    dual infeasibility rather than an unscaled KKT recomputation. Each
+    held solve costs about 0.8 MB of stack; ``mu_strategy_fallback`` is
+    off, because a re-solve would not be resumable.
 
     Args:
         fun, jac, hess, args, bounds, constraints: As
@@ -1549,6 +1734,11 @@ def race_starts(
             :data:`DEFAULT_RACE_WEIGHTS`.
         return_report: Also return a :class:`RaceReport` with per-rung
             resource use and per-candidate elimination reasons.
+        resume: ``"halving"`` only. How a survivor continues at the next
+            rung: ``"warm-start"`` (default) replays its iterate,
+            multipliers and μ into a fresh solve; ``"native"`` keeps the
+            solve itself suspended between rungs (gh#1284) and continues
+            it. See "What "resumed" means here" above.
 
     Returns:
         ``list[OptimizeResult]``, best first — or
@@ -1561,6 +1751,10 @@ def race_starts(
             "'fixed'"
         )
     if policy == "fixed":
+        if resume != "warm-start":
+            raise TypeError(
+                "race_starts(policy='fixed'): resume= applies to "
+                "policy='halving' only; the fixed policy never pauses")
         if hess is not None or args:
             raise TypeError(
                 "race_starts(policy='fixed'): hess= / args= are pounce#610 "
@@ -1581,7 +1775,7 @@ def race_starts(
         eta=eta, rungs=rungs, eval_budget=eval_budget,
         min_survivors=min_survivors, min_rung_iters=min_rung_iters,
         feas_band=feas_band, explore=explore, cluster_tol=cluster_tol,
-        weights=weights,
+        weights=weights, resume=resume,
     )
     results, report = racer.run()
     return (results, report) if return_report else results
