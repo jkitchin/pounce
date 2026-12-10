@@ -384,6 +384,18 @@ changes.
   lowered solve reached the same objective (`15.2436825`) with unscaled
   dual infeasibility `7.5e-8`. A tie now goes to the stronger
   status; a lower objective still wins regardless of status.
+- **A tight `tol` (≤ `1e-11`) can certify** (gh#1336). The barrier
+  parameter was floored at `mu_min = 1e-11` whatever `tol` was, and the
+  complementarity follows μ, so the overall NLP error could not fall below
+  `1e-11`: at `tol=1e-12` the default monotone strategy ended
+  `Solved_To_Acceptable_Level` and `mu_strategy=adaptive` ended
+  `Search_Direction_Becomes_Too_Small`, both at the optimum. A `mu_min` left
+  at its default is now capped at `tol/(barrier_tol_factor+1)` (`9.1e-14` at
+  `tol=1e-12`), as Ipopt documents, and the issue's model returns
+  `Solve_Succeeded` on both strategies at `tol` 1e-11, 1e-12 and 1e-13. The cap
+  only applies below `tol = 1.1e-10`, so a solve at any looser `tol` is
+  unchanged. An explicitly set `mu_min` is honoured as given; pass
+  `mu_min=1e-11` to get the old floor back.
 - **AMPL `solve_result_num` for limit and step-failure exits now matches
   Ipopt's** (gh#1337). `Search_Direction_Becomes_Too_Small` was written as
   `400`, which both Pyomo `.sol` readers turn into an iteration limit
