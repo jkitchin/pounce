@@ -364,13 +364,27 @@ pounce-cinterface = { path = "crates/pounce-cinterface", version = "0.20.0" }
 # account. Every fixture is far below n = 100 000, so none reaches the routing
 # or race changes.
 #
-# 0.25.0 is the current pin. If you ever need to develop against an unreleased
+# 0.26.0 (feral#257, #258) makes the numeric factorization poll the same
+# `Interrupt` the symbolic analysis has polled since 0.25: at every supernode
+# boundary in both drivers, and inside a front at every dense panel boundary.
+# It returns `FeralError::Interrupted { stage: "numeric" | "numeric_front" }`,
+# which `pounce-feral` already maps to `FatalError`, so with the NLP path
+# arming the deadline (gh#1325) `max_wall_time` now bounds a single
+# factorization. Unarmed, each poll is one `Option` branch; armed but
+# unexpired, factors are bit-identical. `BunchKaufmanParams` gains an
+# `interrupt` field; pounce builds none by literal. Measured against 0.25.0
+# on x86_64 (4 cores): the fixture sweep moves 0 of 316 fixture-legs, both
+# legs. MINLPLib `telecomsp_metro` (the relaxation, KKT order 13 940) at
+# `max_wall_time=1` spends 1.008 s in POUNCE, against 6.12 s on 0.25.0, all
+# of it one first factorization; the stop is logged as `numeric_front`.
+#
+# 0.26.0 is the current pin. If you ever need to develop against an unreleased
 # feral again, add an UNCOMMITTED `[patch.crates-io]` redirecting feral to the
 # git rev — e.g.
 #   [patch.crates-io]
 #   feral = { git = "https://github.com/jkitchin/feral.git", rev = "<sha>" }
 # Do NOT commit that patch (it re-introduces the publish blocker).
-feral = { version = "0.25.0" }
+feral = { version = "0.26.0" }
 # Dense linear algebra for the debugger's numerical rank diagnosis
 # (SVD of the active-constraint Jacobian). Pure-Rust, MIT; we pull only
 # the dense `std` core — no rayon/sparse/rand/npy.

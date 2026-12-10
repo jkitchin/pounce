@@ -38,7 +38,8 @@
 //! longer thrown away: both answers are measured on one ruler and the more
 //! accurate one reports. On `afiro` at `tol=1e-20` both arms fail and the
 //! convex point is the more accurate (`2.4e-16` relative against the NLP
-//! arm's `5.5e-13`), so these runs now report the convex answer — still
+//! arm's `5.5e-13` with `mu_min=1e-11` set; see [`OLD_MU_MIN`]), so these
+//! runs now report the convex answer — still
 //! exactly once. The "one verdict" and "no trace of the discarded attempt"
 //! contracts are therefore checked on both outcomes: `afiro` at `tol=1e-20`
 //! for a convex win, NETLIB `israel` (`lp_israel.nl`) at `tol=1e-18` for an
@@ -59,6 +60,15 @@ use pounce_nlp::return_codes::ApplicationReturnStatus;
 /// the solve provably cannot certify — on any machine, without depending on a
 /// fixture that happens to sit on the accuracy knife-edge.
 const UNREACHABLE_TOL: &str = "tol=1e-20";
+
+/// Keeps the NLP arm on the `afiro` runs that need the *convex* answer to win.
+/// Since gh#1336 a defaulted `mu_min` is capped at `tol/(barrier_tol_factor+1)`
+/// once `tol < 1.1e-10`; at `tol=1e-20` that takes the NLP arm from `5.5e-13`
+/// to `6.1e-17`, past the convex point, and the NLP answer reports. An
+/// explicit `mu_min` is honoured and restores the floor these runs were
+/// measured on; it does not reach the convex arm. Runs that only need the
+/// reroute do not pass it.
+const OLD_MU_MIN: &str = "mu_min=1e-11";
 
 /// The gh #724 trigger. `qp_tau` is the documented fraction-to-boundary
 /// parameter; raising it drives the iterates harder against the boundary, so
@@ -203,7 +213,7 @@ fn a_rerouted_solve_reports_one_status_not_two() {
         ),
         (
             "lp_afiro.nl",
-            vec!["solver_selection=auto", UNREACHABLE_TOL],
+            vec!["solver_selection=auto", UNREACHABLE_TOL, OLD_MU_MIN],
             true,
         ),
     ] {
@@ -264,7 +274,7 @@ fn a_rerouted_solve_leaves_no_trace_of_the_discarded_attempt() {
         "a convex solve that reports must still print its presolve summary; \
          stdout=\n{kept}"
     );
-    let (won, _, _) = run(&["solver_selection=auto", UNREACHABLE_TOL]);
+    let (won, _, _) = run(&["solver_selection=auto", UNREACHABLE_TOL, OLD_MU_MIN]);
     assert_eq!(
         won.lines().filter(|l| l.starts_with("Presolve:")).count(),
         1,

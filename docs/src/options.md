@@ -1711,7 +1711,7 @@ need the run to be reproducible across call paths.
 | `mu_strategy`                           | `monotone`         | `monotone` (Fiacco–McCormick schedule) or `adaptive` (oracle-driven).                         |
 | `mu_oracle`                             | `quality-function` | Adaptive oracle: `quality-function` / `loqo` / `probing`.                                     |
 | `mu_init`                               | `0.1`              | Seed value for μ at the first iterate.                                                        |
-| `mu_min`                                | `1e-11`            | Floor on μ; the solver stops decreasing past this. In both μ strategies the effective floor is capped at `compl_inf_tol·|df|/(barrier_tol_factor+1)` (df = objective scaling factor) so a strongly scaled-down objective can still certify. |
+| `mu_min`                                | `1e-11`            | Floor on μ; the solver stops decreasing past this. In both μ strategies the effective floor is capped at `compl_inf_tol·|df|/(barrier_tol_factor+1)` (df = objective scaling factor) so a strongly scaled-down objective can still certify. Left at its default it is also capped at `tol/(barrier_tol_factor+1)`, so `tol ≤ 1e-11` can still certify (gh#1336); an explicit value is honoured. |
 | `mu_max`                                | `1e5`              | Cap on μ (adaptive mode). When set explicitly it overrides the `mu_max_fact` initialization.  |
 | `mu_max_fact`                           | `1e3`              | Initializes `mu_max` as `mu_max_fact · curr_avrg_compl` at the first iterate (adaptive mode). |
 | `mu_target`                             | `0.0`              | Barrier parameter to solve for instead of zero, under either `mu_strategy`: μ is floored there (monotone; the adaptive oracle) and the termination test measures complementarity as `\|s·z − mu_target\|` (#1291). The reported `Complementarity` stays against zero, as upstream reports it. |
@@ -2827,13 +2827,18 @@ The refusal names the check that fired, and after the early one the figure
 it gives is the factor alone, a lower bound on the peak. In an ordering race
 an arm over budget is skipped, not refused, as long as another arm fits.
 
-**The convex solvers' `max_wall_time` (`time_limit`) reaches FERAL's
-symbolic analysis**, whether or not either variable is set (gh#1265). The
-analysis polls it at safe points inside the ordering, the matching, the
-column counts, between ordering-race arms and in the finish, and stops once
-it has passed; the solve ends with `TimeLimit`. A numeric factorization
-already under way is not interrupted, and neither is the refactorization of
-a pattern whose analysis is already done.
+**`max_wall_time` reaches FERAL's factorization**, on the convex solvers
+(`time_limit`, gh#1265) and the NLP solver (gh#1325), whether or not either
+variable is set. The symbolic analysis polls it at safe points inside the
+ordering, the matching, the column counts, between ordering-race arms and in
+the finish. The numeric factorization polls it at every supernode boundary
+and, inside a front, at every dense panel boundary (feral 0.26). No
+factorization starts once it has passed, including the refactorization of a
+pattern whose analysis is cached. The solve then ends with `TimeLimit` or
+`Maximum_WallTime_Exceeded`. Not covered: the numeric scaling (MC64
+included) and the value permute that come before the first poll, and one
+dense panel's update over a very tall front. `max_cpu_time` is checked only
+between factorizations.
 
 **`POUNCE_FERAL_REPORT_SYMBOLIC` costs a second symbolic pass per pattern**,
 because feral's solver cannot take an analysis computed outside it. On the

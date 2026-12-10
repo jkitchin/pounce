@@ -231,7 +231,7 @@ def test_round_trip_is_lossless_and_still_warm(tmp_path):
     ("sparsity", lambda: make(obj=HS071ExtraNonzero())),
     ("scaling", lambda: make(nlp_scaling_method="none")),
     ("algorithm", lambda: make(algorithm="active-set-sqp")),
-    ("model", lambda: make(fixed_variable_treatment="make_constraint")),
+    ("model", lambda: make(fixed_variable_treatment="relax_bounds")),
 ])
 def test_incompatible_replay_is_refused(facet, factory):
     ws = signed()

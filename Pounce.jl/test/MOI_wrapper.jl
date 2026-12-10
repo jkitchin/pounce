@@ -29,9 +29,12 @@ function test_MOI_Test()
         MOI.Bridges.full_bridge_optimizer(Pounce.Optimizer(), Float64),
     )
     MOI.set(model, MOI.Silent(), true)
-    # Without fixed_variable_treatment set, duals are not computed for variables
-    # that have lower_bound == upper_bound.
-    MOI.set(model, MOI.RawOptimizerAttribute("fixed_variable_treatment"), "make_constraint")
+    # Ipopt.jl's copy of this test sets fixed_variable_treatment=make_constraint,
+    # because Ipopt computes no duals for variables with lower_bound ==
+    # upper_bound otherwise. POUNCE does not need it: under the default
+    # make_parameter it reports those variables' bound multipliers, recovered
+    # from the Lagrangian gradient as Ipopt's ResortBoundMultipliers does. And it
+    # refuses make_constraint, which it does not implement (gh#1326).
     MOI.Test.runtests(
         model,
         MOI.Test.Config(

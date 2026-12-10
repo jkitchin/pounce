@@ -1644,15 +1644,30 @@ impl FeralSolverInterface {
             );
             return ESymSolverStatus::FatalError;
         }
-        // gh#1265: the wall-clock deadline in force stops FERAL's symbolic
-        // analysis at its next safe point. A deadline is absolute, so it is
-        // installed afresh on every call; a cached analysis (same pattern) is
-        // reused without consulting it, and the numeric phase never does.
+        // gh#1265 / gh#1325: the wall-clock deadline in force stops FERAL's
+        // symbolic analysis and, since feral 0.26 (feral#257), its numeric
+        // factorization, each at its next safe point: a supernode boundary,
+        // or a dense panel boundary inside a front. A deadline is absolute,
+        // so it is installed afresh on every call.
         let interrupt = preanalysis::current_factor_deadline().map(feral::Interrupt::at);
         // gh#1249: FERAL's prediction for a new pattern, logged before the
         // numeric factor (off unless `report_symbolic` is set).
         if let Some(status) = self.run_preanalysis(interrupt.as_ref()) {
             return status;
+        }
+        // gh#1325: once the deadline has passed, no new factorization
+        // starts. FERAL would stop it at its first poll, but only after the
+        // numeric scaling (MC64 matching included) and the value permute,
+        // which run before the first check. The status is the one an
+        // interrupt gives; the caller's own deadline check turns it into a
+        // time-limit exit.
+        if preanalysis::factor_deadline_passed() {
+            tracing::info!(
+                target: "pounce::linsol",
+                dim = self.dim,
+                "FERAL factorization not started: the wall-clock deadline passed"
+            );
+            return ESymSolverStatus::FatalError;
         }
         self.solver.set_interrupt(interrupt);
         let matrix = self.matrix.as_ref().expect("refresh_matrix stored one");
@@ -1838,11 +1853,15 @@ impl FeralSolverInterface {
                 self.latch_refusal(predicted_bytes, budget_bytes, stage);
                 ESymSolverStatus::FatalError
             }
+            // `stage` names the symbolic stage, or `numeric` / `numeric_front`
+            // for the numeric factorization (feral 0.26, gh#1325). No factor is
+            // stored; the cached analysis stays valid for the next call.
             FactorStatus::FatalError(FeralError::Interrupted { stage }) => {
                 tracing::info!(
                     target: "pounce::linsol",
                     dim = self.dim,
-                    "FERAL symbolic analysis interrupted ({stage}): the wall-clock deadline passed"
+                    stage,
+                    "FERAL factorization interrupted ({stage}): the wall-clock deadline passed"
                 );
                 ESymSolverStatus::FatalError
             }

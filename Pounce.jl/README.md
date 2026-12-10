@@ -45,7 +45,8 @@ and 0.20) are bound but optional: `Pounce.supports_metadata()` detects them.
 Native complementarity is supported when the optional finalized C API is available;
 `Pounce.supports_complementarity()` detects it. 0.17's matrix-form convex QP /
 conic handle (`PounceQp*`, unchanged through 0.20) is bound at the C level and
-optional: `Pounce.supports_qp()` detects it (see *Convex QP and conic problems*).
+optional: `Pounce.supports_qp()` detects it (see *Convex QP and conic problems*), and
+`Pounce.ConicOptimizer` builds an MOI optimizer on it (see *Conic and QP models*).
 Older supported libraries still load normally.
 The existing linear-solver statistics struct is unchanged; it does not acquire
 the `struct_size` field used by the new native output structs.
@@ -107,6 +108,56 @@ Use MOI bridges (as JuMP does by default) for reformulations into the supported
 scalar constraint types. This interface covers the C API's NLP solve path
 and, with `Pounce.EnableSensitivity()`, its sensitivity session (see
 *Parametric sensitivity*); it does not expose POUNCE's full CLI routing.
+
+## Conic and QP models
+
+`Pounce.ConicOptimizer` is a second MOI optimizer, over native POUNCE's
+matrix-form convex solver (the engine behind Python's `solve_qp` and
+`solve_socp`). It takes a linear or convex quadratic objective, variable
+bounds, and constraints in `Zeros`, `Nonnegatives`, `SecondOrderCone`,
+`ExponentialCone`, `PowerCone` and PSD cones; JuMP's bridges bring scalar rows,
+rotated second-order cones, `PSDCone()` and the norm and geometric-mean cones
+onto these. It needs `Pounce.supports_qp()` (native 0.17 and later).
+
+```julia
+using JuMP, Pounce, LinearAlgebra
+model = Model(Pounce.ConicOptimizer)
+@variable(model, λ)
+@constraint(model, c, Symmetric([2 1 0; 1 2 0; 0 0 3] - λ * I(3)) in PSDCone())
+@objective(model, Max, λ)
+optimize!(model)
+value(λ), dual(c)          # λ_min = 1 and a dual matrix on its eigenvector
+```
+
+- A model with no cone besides `Nonnegatives` solves on the convex QP pipeline,
+  so `method = "active-set"`, `qp_presolve`, `qp_crossover` and `qp_hsde` apply;
+  any other cone moves the whole model to the conic interior-point method.
+- Options are the native handle's (`tol`, `max_iter`, `time_limit`, `method`,
+  `hessian_inertia`, `qp_*`, ...), checked when set. `TimeLimitSec` is honoured.
+- Infeasibility certificates are reported only when they verify. On a native
+  with jkitchin/pounce#1319 the certificate is the library's own checked one
+  (`Pounce.supports_qp_certificate_ray()`), the one Python and the CLI report;
+  it covers presolve's verdicts through an unreduced re-solve. Otherwise (natives
+  0.17-0.20, `qp_certificate = "no"`, or a native certificate that did not
+  verify) the wrapper checks the raw ray itself: the bound multipliers of a
+  Farkas ray are rebuilt from its row multipliers so that the ray is exact, and
+  a recession ray must decrease the objective and stay feasible on the linear
+  rows and bounds, each test relative to the data's scale. When neither passes
+  the status reads `UNKNOWN_RESULT_STATUS` (seen on older natives with
+  `qp_presolve = "yes"`, whose raw ray is zero, and before
+  jkitchin/pounce#1320 with the active-set engine's recession rays).
+- A model the native solver refuses ends `INVALID_MODEL`, with the reason in
+  `raw_status`: a nonconvex quadratic objective under the interior-point method,
+  or PSD cones mixed with exponential or power cones (which rules out
+  `LogDetCone` and `RootDetCone`, bridged to exactly that mix).
+- Start values are accepted and ignored: the native handle has no warm start.
+  There are no integer variables, nonlinear functions or quadratic
+  constraints (JuMP bridges a convex quadratic constraint to a second-order
+  cone). Use `Pounce.Optimizer` for nonlinear models.
+
+The MOI conformance suite passes in full (`test/conic.jl`), apart from the two
+cone families above and a degenerate PSD model whose duals stall near 1e-5.
+The other PSD tests reach the suite's 1e-6 only at `tol = 1e-12`, and run there.
 
 ## Parametric sensitivity
 
