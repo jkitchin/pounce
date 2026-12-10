@@ -37,8 +37,8 @@ use pounce_algorithm::mpcc::{
     answers_agree, b_check_budget, branch_bounds, budgeted_max_iter, certify,
     check_b_stationarity_until, compared, complementarity_gap, converged, exact_stage_budget,
     finish_budget, finish_drifted, kept_if_nothing_better, natural_residual, polish_class,
-    polish_objective_ok, polish_tightened, relaxation_slack, skips_cold_solve, warm_rung_max_iter,
-    warm_start_assignments,
+    polish_objective_ok, polish_tightened, relaxation_slack, replaces_answer, skips_cold_solve,
+    warm_rung_max_iter, warm_start_assignments,
 };
 use pounce_common::types::{Index, Number};
 use pounce_nlp::SolveStatistics;
@@ -1300,8 +1300,8 @@ fn solve_mpcc_on_run_clock(
                             c.status,
                             cert.as_ref().map_or(Number::NAN, |ct| ct.residual),
                         ));
-                        let better = loose.as_ref().is_none_or(|(_, _, _, g)| {
-                            f.is_finite() && f < g - 1e-9 * g.abs().max(1.0)
+                        let better = loose.as_ref().is_none_or(|(_, held, _, g)| {
+                            f.is_finite() && replaces_answer(f, c.status, *g, held.status)
                         });
                         if better {
                             loose = Some((stage, c, cert, f));
@@ -1316,10 +1316,11 @@ fn solve_mpcc_on_run_clock(
                         c.max_abs_product,
                         f
                     ));
-                    // Lower objective wins; a tie (relative 1e-9) keeps the
-                    // earlier stage's answer.
-                    let better = accepted.as_ref().is_none_or(|(_, _, _, g)| {
-                        f.is_finite() && f < g - 1e-9 * g.abs().max(1.0)
+                    // Lower objective wins; a tie (relative 1e-9) goes to the
+                    // stronger status, and otherwise keeps the earlier
+                    // stage's answer (gh#1341).
+                    let better = accepted.as_ref().is_none_or(|(_, held, _, g)| {
+                        f.is_finite() && replaces_answer(f, c.status, *g, held.status)
                     });
                     if better {
                         accepted = Some((stage, c, cert, f));

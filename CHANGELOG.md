@@ -447,6 +447,17 @@ changes.
   or iteration count moves (ladder total 76972 to 76804); in the fixture
   sweep one line moves, `lbfgs cc:design_cent_3`, 9550 to 5383 ladder
   iterations with the same answer.
+- **Declared complementarity: an S-certified answer no longer exits at
+  `Solved_To_Acceptable_Level` because of an earlier stage's solve**
+  (gh#1341). The driver runs the continuation, then the exact stage, and
+  keeps the lower objective; a tie (relative `1e-9`) kept the earlier
+  answer whatever its status. The continuation's short exact finish can be
+  downgraded by the gh#983 unscaled-dual check (the product rows' multipliers
+  are large where MPCC-LICQ fails), so on the reporter's 140-pair
+  distribution OPF the run exited at the acceptable level although a later
+  lowered solve reached the same objective (`15.2436825`) with unscaled
+  dual infeasibility `7.5e-8`. A tie now goes to the stronger
+  status; a lower objective still wins regardless of status.
 - **A tight `tol` (≤ `1e-11`) can certify** (gh#1336). The barrier
   parameter was floored at `mu_min = 1e-11` whatever `tol` was, and the
   complementarity follows μ, so the overall NLP error could not fall below
