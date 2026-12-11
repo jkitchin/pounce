@@ -897,13 +897,15 @@ fn solve_mpcc_on_run_clock(
                     path_verdict = Some(relaxed.clone());
                     cands.push(relaxed);
                 }
-                // The cold exact product. `G·H <= 0` where the equality would
-                // over-determine the model (same feasible set), and whenever
-                // the equality solve was refused before iteration 0 (no
-                // point), whatever the status: the degrees-of-freedom gate
-                // can refuse an over-determined model with a proven verdict
+                // The cold exact product: `G·H = 0`, then `G·H <= 0` (same
+                // feasible set) unless the equality converged. That covers
+                // an equality that would over-determine the model, one
+                // refused before iteration 0 (no point) whatever its status
+                // -- the degrees-of-freedom gate can refuse an
+                // over-determined model with a proven verdict
                 // (`Infeasible_Problem_Detected`) rather than
-                // `Not_Enough_Degrees_Of_Freedom`.
+                // `Not_Enough_Degrees_Of_Freedom` -- and, since gh#776, one
+                // that ran and failed (see the loop below).
                 // Skipped once two exact answers are in hand: the
                 // continuation's certified answer and the relaxed path's, each
                 // from an exact-product solve (its finish converged). Whether
@@ -950,7 +952,15 @@ fn solve_mpcc_on_run_clock(
                         + iterations_of(&solves, MpccStage::Exact),
                 )
                 .map(|b| b.max(exp_floor));
-                let mut c = None;
+                // `G·H <= 0` also runs when the equality solve fails, not
+                // only when it is refused: the two have the same feasible
+                // set, but the equality makes every product row an equality
+                // whose gradient vanishes at a biactive pair, and on gh#776's
+                // reflux column it fails where the inequality converges
+                // (the lifted NCP: 2910 iterations, violation 0.022, as
+                // `= 0`; 125, verified, as `<= 0`). The equality's verdict
+                // stands only when the inequality does no better.
+                let mut cold: Vec<Captured> = Vec::new();
                 for lowering in [Lowering::Eq, Lowering::Ineq] {
                     baseline(app);
                     if let Some(b) = cold_budget {
@@ -962,16 +972,18 @@ fn solve_mpcc_on_run_clock(
                     }
                     let refused = r.status == ApplicationReturnStatus::NotEnoughDegreesOfFreedom
                         || r.x.is_empty();
-                    c = Some(r);
-                    if !refused {
+                    let done = !refused && converged(r.status);
+                    cold.push(r);
+                    if done {
                         break;
                     }
                 }
                 if halted() {
                     break 'ladder;
                 }
-                exact = exact_stage_verdict(path_verdict, c.clone());
-                cands.extend(c);
+                let c = cold_verdict(&cold);
+                exact = exact_stage_verdict(path_verdict, c);
+                cands.extend(cold);
                 cands
             }
             MpccStage::Continuation => {
@@ -1451,7 +1463,7 @@ fn solve_mpcc_on_run_clock(
             if let Some(rows) = start.lambda.get_mut(m_inner..) {
                 rows.fill(0.0);
             }
-            let budget = finish_budget(solves.iter().map(|s| s.budget_iterations).sum());
+            let budget = finish_budget(converged_iterations(solves.iter()));
             let c = branch_solve(
                 app,
                 MpccStage::Polish,
@@ -1761,11 +1773,27 @@ fn bounded_b_check(app: &IpoptApplication, inp: &CertificateInput<'_>) -> BCheck
     )
 }
 
-/// Iterations the solves of `stage` have spent so far.
+/// Iterations the converged solves of `stage` have spent so far: what the
+/// stage's budgets are proportional to.
+///
+/// Only converged solves count. A budget scales a later solve to the work
+/// that produced the point it starts from or competes with, and a solve that
+/// stopped at its cap or failed produced none: counted, its `max_iter` set
+/// the next budget to `max_iter` again, so one stall paid for the next.
+/// Measured on gh#776's methanol-water startup column (323 and 425 pairs),
+/// where it compounded: a cold exact product, an exact finish and a polish
+/// each ran 2,800-3,000 iterations to no effect, 46% of one run's
+/// iterations after its S answer was in hand. This is the rule the warm
+/// rungs already follow ([`warm_rung_max_iter`]: "the attempt that produced
+/// the previous rung's point").
 fn iterations_of(solves: &[MpccSolveRecord], stage: MpccStage) -> usize {
+    converged_iterations(solves.iter().filter(|s| s.stage == stage))
+}
+
+/// [`MpccSolveRecord::budget_iterations`] summed over the converged solves.
+fn converged_iterations<'a>(solves: impl Iterator<Item = &'a MpccSolveRecord>) -> usize {
     solves
-        .iter()
-        .filter(|s| s.stage == stage)
+        .filter(|s| converged(s.status))
         .map(|s| s.budget_iterations)
         .sum()
 }
@@ -1828,6 +1856,27 @@ fn objective_at(inner: &Rc<RefCell<dyn TNLP>>, x: &[Number]) -> Number {
         .eval_f(x, true)
         .filter(|f| f.is_finite())
         .unwrap_or(Number::INFINITY)
+}
+
+/// The cold exact product's verdict from its solves in order (`= 0`, then
+/// `<= 0` when the equality was refused or failed): the inequality's when it
+/// converged or when the equality was refused (no point, or too few degrees
+/// of freedom), the equality's otherwise — so a model where both fail
+/// reports what it did before the inequality ran after a failure.
+fn cold_verdict(cold: &[Captured]) -> Option<Captured> {
+    match cold {
+        [] => None,
+        [only] => Some(only.clone()),
+        [eq, ineq, ..] => {
+            let eq_refused =
+                eq.status == ApplicationReturnStatus::NotEnoughDegreesOfFreedom || eq.x.is_empty();
+            if eq_refused || converged(ineq.status) {
+                Some(ineq.clone())
+            } else {
+                Some(eq.clone())
+            }
+        }
+    }
 }
 
 /// The exact stage's verdict -- what is reported when nothing answers -- from
@@ -2027,6 +2076,69 @@ mod tests {
             z_u: Vec::new(),
             lambda: Vec::new(),
         }
+    }
+
+    fn rec(stage: MpccStage, status: ApplicationReturnStatus, its: usize) -> MpccSolveRecord {
+        MpccSolveRecord {
+            stage,
+            tau: None,
+            status,
+            iterations: its,
+            budget_iterations: its,
+            max_abs_product: 0.0,
+            seconds: 0.0,
+        }
+    }
+
+    /// A budget reads only converged solves: a stall at `max_iter` produced
+    /// no point, and counting it handed the next solve `max_iter` again.
+    /// Both branches: a converged solve counts, a capped or failed one does
+    /// not, and another stage's never does.
+    #[test]
+    fn budgets_count_converged_solves_only() {
+        use ApplicationReturnStatus as S;
+        let solves = vec![
+            rec(MpccStage::Continuation, S::SolveSucceeded, 164),
+            rec(MpccStage::Continuation, S::MaximumIterationsExceeded, 3000),
+            rec(MpccStage::Continuation, S::SolvedToAcceptableLevel, 29),
+            rec(MpccStage::Continuation, S::InfeasibleProblemDetected, 2777),
+            rec(MpccStage::Exact, S::SolveSucceeded, 111),
+            rec(MpccStage::Exact, S::RestorationFailed, 2020),
+        ];
+        assert_eq!(iterations_of(&solves, MpccStage::Continuation), 164 + 29);
+        assert_eq!(iterations_of(&solves, MpccStage::Exact), 111);
+        assert_eq!(iterations_of(&solves, MpccStage::Penalty), 0);
+        assert_eq!(converged_iterations(solves.iter()), 164 + 29 + 111);
+    }
+
+    /// gh#776: the cold exact product's verdict, every branch of
+    /// [`cold_verdict`]. The equality alone when it converged; the
+    /// inequality when it converged after the equality failed, or after the
+    /// equality was refused; the equality's when both failed, as before the
+    /// inequality ran after a failure.
+    #[test]
+    fn the_cold_verdict_prefers_a_converged_inequality() {
+        use ApplicationReturnStatus as S;
+        let st = |c: Option<Captured>| c.map(|c| (c.status, c.x.len()));
+        let eq_ok = cap(S::SolveSucceeded, vec![1.0]);
+        assert_eq!(st(cold_verdict(&[eq_ok])), Some((S::SolveSucceeded, 1)));
+        let eq_fail = cap(S::InfeasibleProblemDetected, vec![1.0]);
+        let ineq_ok = cap(S::SolveSucceeded, vec![1.0, 2.0]);
+        assert_eq!(
+            st(cold_verdict(&[eq_fail.clone(), ineq_ok])),
+            Some((S::SolveSucceeded, 2))
+        );
+        let ineq_fail = cap(S::MaximumIterationsExceeded, vec![1.0, 2.0]);
+        assert_eq!(
+            st(cold_verdict(&[eq_fail, ineq_fail.clone()])),
+            Some((S::InfeasibleProblemDetected, 1))
+        );
+        let eq_refused = cap(S::NotEnoughDegreesOfFreedom, Vec::new());
+        assert_eq!(
+            st(cold_verdict(&[eq_refused, ineq_fail])),
+            Some((S::MaximumIterationsExceeded, 2))
+        );
+        assert!(cold_verdict(&[]).is_none());
     }
 
     /// The exact stage refused before iteration 0 with a proven verdict and

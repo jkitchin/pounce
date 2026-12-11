@@ -10,6 +10,45 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Cold startup of a methanol-water tray column as a dynamic MPCC, Gate 3
+  of gh#776 (`pounce.examples.startup_column`).** A reboiler and `n_trays`
+  trays under a total condenser at total reflux, started cold with dry trays,
+  following Raghunathan, Diaz and Biegler (2004): phase pairs on every stage,
+  a weir pair on every tray, energy balances with glass heat capacity, and a
+  vapor holdup that keeps the model index 1. Parameters are anchored to
+  Elgue et al. (2004)'s pilot column: the 39 l, 18% methanol charge, NRTL
+  from DECHEMA (vapor composition to 0.009, bubble point to 0.18 K against
+  the 1 atm data), the Francis weir law, and a constant duty matching their
+  50 min heat-up. With the duty fixed the MPCC is a simulation:
+  `simulate_collocation` marches the switch-aligned transcription element by
+  element and root-finds each mesh stage so that a stage's bubble point
+  falls on its boundary, giving an exact solution with every pair, cross
+  pairs included, complementary to 2e-12. On one and five trays every
+  boiling onset lands within 15 ms of an independent SciPy oracle with
+  explicit phase logic, moles are conserved to 5e-11, and the end state
+  matches the oracle to 4e-7. The five-tray column reproduces Elgue et al.'s
+  event order (the boiling front reaches the top before the trays fill from
+  the top down) and their steady plate temperatures. `transcribe` takes an
+  energy objective (`energy_weight`, the total reboiler heat) and a top-tray
+  purity bound (`top_purity`) with the duty free in every element; measured,
+  the column has about 1% to gain from the duty, with or without the
+  optional wall losses (`ua_reboiler`, `ua_tray`, `LOSSY_UA`), which is the
+  size of the discretization error, and the optimizer's points do not
+  survive the oracle. `transcribe(reflux=..., product_weight=..., purity=...)`
+  adds a reflux fraction per element, the distillate as Radau quadratures and
+  a cumulative purity row. The reflux problem, one tray from the marched
+  simulation, is the demo, solved three ways: the plain lifted NCP
+  (`s·v <= 0`, Baumrucker, Renfro and Biegler 2008) reaches the
+  oracle-confirmed optimum, 41.40 mol at the 0.78 spec, in about 15 s with
+  POUNCE or with Ipopt 3.14.20; POUNCE with the pairs declared reaches it
+  with a strongly stationary certificate only under
+  `complementarity_lift=yes` (1615 s), and at the default ends at a relaxed
+  point the oracle rejects. An earlier comparison against Ipopt 3.11.9 is
+  withdrawn. `benchmarks/startup_column/` holds the cases, the lifted Ipopt
+  formulations and the oracle-based success test.
+  The column's Hessian callback differentiates forward over reverse, 18x
+  faster per call than the forward-over-forward it shipped with.
+  Docs: `docs/src/startup-column.md`.
 - **Minimum Supported Rust Version declared: 1.88** (gh#1335). Every crate
   now carries `rust-version = "1.88"`, inherited from `[workspace.package]`,
   so Cargo's MSRV-aware resolver and Clippy's `incompatible_msrv` lint see
@@ -380,6 +419,41 @@ changes.
     23 s.
 
 ### Fixed
+- **MPCC product rows now scale with the rows they pair.** `MpccTnlp`
+  fixed every complementarity product row's scale at 1; under
+  `nlp_scaling_method=user-scaling` a product row now takes its pair's row
+  factor times its variable factor. On gh#776's reflux column the lifted
+  model converges in 125 iterations with the products at their rows'
+  factors and hits the iteration limit with them at 1, in POUNCE and in
+  Ipopt alike. Models without user scaling are unchanged (fixture sweep
+  empty; neither the fixtures nor MacMPEC carry scaling factors on an MPCC).
+  It is not free everywhere: on the small QPEC that the C interface tests
+  under user scaling it takes 148 iterations against 83 with the products
+  at 1 (139 unscaled), for a point 70 times closer to the answer. This
+  covers rows the user scaled: a product whose row has no factor of its
+  own takes only its variable's factor and keeps it under
+  `nlp_scaling_untagged_constr=gradient-based`, which then rescales the
+  row alone, since a product's gradient vanishes at a biactive pair.
+- **The cold exact product tries `G·H <= 0` after `G·H = 0` fails.** It
+  used to only when the equality was refused. On the same column the
+  equality fails where the inequality converges. The inequality's verdict
+  stands when it converges, the equality's when both fail. Measured against
+  the previous driver: three `cc:` fixture lines take one more solve with
+  the same verdict and objective; on MacMPEC one model of 167 moved
+  (`flp4-1`: the new `<= 0` solve converges and its point wins, so the
+  class S answer moves from the Scholtes continuation to the exact product,
+  objective 1.2e-11 to 1.6e-13, ladder iterations 551 to 698). The costs are
+  recorded in `dev-notes/known-limitations.md`.
+- **MPCC ladder budgets count converged solves only (gh#776).** Each later
+  stage's iteration budget, and the branch polish's, was sized from all the
+  iterations spent so far, failed solves included, so a stage that hit its
+  limit grew the budget of every stage after it. On the gh#776 startup column
+  that took the simulation from the oracle guess from 7620 to 13651
+  iterations (972 to 1861 s) for the same class S answer, and the reflux
+  problem from 9599 to 14292. Across 167 MacMPEC models no status, objective
+  or iteration count moves (ladder total 76972 to 76804); in the fixture
+  sweep one line moves, `lbfgs cc:design_cent_3`, 9550 to 5383 ladder
+  iterations with the same answer.
 - **Declared complementarity: an S-certified answer no longer exits at
   `Solved_To_Acceptable_Level` because of an earlier stage's solve**
   (gh#1341). The driver runs the continuation, then the exact stage, and

@@ -46,6 +46,7 @@
 - [Complementarity Constraints (MPCC)](complementarity.md)
 - [Phase-Changing Flash as an MPCC](flash-mpcc.md)
 - [A Vented Flash Drum as a Dynamic MPCC](dynamic-flash.md)
+- [Cold Startup of a Tray Unit as a Dynamic MPCC](startup-column.md)
 - [ODE / DAE Initial Value Problems](ode.md)
 - [Implicit DAEs](dae.md)
 - [Glass Box / Black Box Optimization](trf.md)
