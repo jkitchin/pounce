@@ -10,6 +10,13 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **Minimum Supported Rust Version declared: 1.88** (gh#1335). Every crate
+  now carries `rust-version = "1.88"`, inherited from `[workspace.package]`,
+  so Cargo's MSRV-aware resolver and Clippy's `incompatible_msrv` lint see
+  it. 1.88 is the measured floor: `pounce-nlp` uses `if let` chains
+  (stable in 1.88) and `home`, through `rustyline`, requires 1.88. A new
+  `msrv` CI job runs `cargo check --workspace --all-targets --locked` on
+  1.88 so the floor cannot rise unnoticed. Policy in CONTRIBUTING.md.
 - **`gondzio_mcc_feasibility_gate`**, default `yes` (gh#1332). `no` drops
   the pounce-specific gate that holds `gondzio_mcc` off while the
   constraint violation exceeds `100μ`, running the published

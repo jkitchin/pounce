@@ -106,6 +106,33 @@ These run on every PR; run them locally before pushing to get fast feedback:
   from `SUMMARY.md` and every TOC link resolves.
 - `cargo fmt --all -- --check`, `cargo clippy`, `cargo test`, and the Python
   test suite (see `.github/workflows/ci.yml`).
+- The `msrv` job: `cargo check --workspace --all-targets --locked` on the
+  declared Minimum Supported Rust Version (next section).
+
+## Minimum Supported Rust Version
+
+The workspace declares `rust-version = "1.88"` once, in `[workspace.package]`
+of the root `Cargo.toml`; every crate inherits it with
+`rust-version.workspace = true`, so it is published with each crate on
+crates.io. 1.88 is measured, not chosen: it is the first release with
+`if let … && …` chains, which `pounce-nlp` uses, and `home` (via `rustyline`
+in `pounce-cli`) also requires it. Edition 2024 alone would allow 1.85.
+
+The `msrv` CI job builds every target on exactly that toolchain, because every
+other job uses `stable` and would never notice the floor moving. Locally:
+
+```sh
+rustup toolchain install 1.88
+cargo +1.88 check --workspace --all-targets --locked
+```
+
+Raising the MSRV is allowed, but do it on purpose, in one change: bump
+`rust-version` in `Cargo.toml` and the toolchain in the `msrv` job together
+(the job fails if they disagree), update the version in README.md's "From
+source" section, and record it in CHANGELOG.md. Do not raise it just to
+silence the job on a `cargo update`: with `resolver = "3"`, Cargo already
+prefers dependency versions compatible with the declared `rust-version`, so a
+dependency that needs a newer rustc is a choice someone made, not drift.
 
 ## Measuring coverage (`make coverage`)
 
