@@ -95,7 +95,7 @@ previous commit's MacMPEC run (167 models, 600 s limit):
 | --- | --- | --- | --- |
 | `exact cc:infeasible_pair` | 8 solves, 178 it | 9 solves, 192 it | an extra Infeasible cold `<= 0` solve; same verdict |
 | `lbfgs cc:infeasible_pair` | 8 solves, 3672 it | 9 solves, 3700 it | the same |
-| `lbfgs cc:design_cent_3` | 6 solves, 5383 it | 7 solves, 5599 it | the same, same verdict and objective |
+| `lbfgs cc:design_cent_3` | 6 solves, 5383 it | 7 solves, 5599 it | the same, same verdict and objective; after gh#1341 (`main` `fd6bafbb` against `38b957a0`) 6793 it to 3626, so with gh#1341 the extra solve saves iterations here |
 | MacMPEC `flp4-1` | 17 solves, 551 it, 2.7 s | 17 solves, 698 it, 2.3 s | the cold `= 0` solve hits its budget (393 it) as before; the new `<= 0` solve converges in 174 and its point wins on objective (1.6e-13 against 1.2e-11), so the answer moves from the Scholtes continuation to the exact product, class S both times; the `l1` penalty solve no longer runs |
 | C interface QpecSmall, user-scaled (scaling fix) | 83 it | 148 it | point 70 times closer to the answer; 139 it unscaled |
 | `mpcc_compare` `ieee300_reserve_q80` | 4 solves, 7496 it | 5 solves, 7906 it | an extra Infeasible cold `<= 0` solve (410 it) before `l1`; still infeasible |
