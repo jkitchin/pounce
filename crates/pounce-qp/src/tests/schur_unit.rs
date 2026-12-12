@@ -1041,3 +1041,123 @@ fn lean_refinement_still_refines_a_residual_above_the_floor() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// gh#1345: the pattern-stable K_max.
+// ---------------------------------------------------------------------------
+
+/// `(i, j) → value` of a lower-triangle triplet, duplicates summed and exact
+/// zeros dropped: the matrix, independent of which zeros are stored.
+fn triplet_matrix(k: &crate::kkt::KktTriplet) -> std::collections::BTreeMap<(i32, i32), f64> {
+    let mut m = std::collections::BTreeMap::new();
+    for t in 0..k.irn.len() {
+        *m.entry((k.irn[t], k.jcn[t])).or_insert(0.0) += k.vals[t];
+    }
+    m.retain(|_, v| *v != 0.0);
+    m
+}
+
+/// gh#1345 P1: the stable layout is the legacy matrix entry for entry, plus
+/// explicit zeros, and its pattern does not move with the active set — over
+/// bound slots, and over every general row in the pattern.
+#[test]
+fn stable_k_max_is_the_same_matrix_on_one_pattern() {
+    let mut rng = Rng(0x1345_0000_beef_0001);
+    for trial in 0..20 {
+        let (n, m) = (6 + trial % 4, 2 + trial % 3);
+        let rq = RandomQp::new(&mut rng, n, m, 2.0);
+        let qp = rq.qp(HessianInertia::Indefinite);
+        let legacy = SchurState::new(n, m);
+        let stable = SchurState::new(n, m).force_pattern_stable(&vec![true; m]);
+        let mut first: Option<(Vec<i32>, Vec<i32>)> = None;
+        for _ in 0..6 {
+            let active: Vec<bool> = (0..m + n).map(|_| rng.below(2) == 0).collect();
+            let a = legacy.build_k_max_triplet(&qp, &active);
+            let b = stable.build_k_max_triplet(&qp, &active);
+            assert_eq!(triplet_matrix(&a), triplet_matrix(&b), "trial {trial}");
+            match &first {
+                None => first = Some((b.irn.clone(), b.jcn.clone())),
+                Some((irn, jcn)) => {
+                    assert_eq!(&b.irn, irn, "trial {trial}: pattern moved");
+                    assert_eq!(&b.jcn, jcn, "trial {trial}: pattern moved");
+                }
+            }
+        }
+    }
+}
+
+/// gh#1345 P1: SMW updates layered on a stable base factor — whose inactive
+/// slots carry explicit zeros beside the sentinel, and active ones a zero
+/// diagonal — still match a fresh factor of the K_max they represent.
+#[test]
+fn schur_updates_on_a_stable_base_match_fresh_factors() {
+    let mut rng = Rng(0x1345_0000_beef_0002);
+    let mut checked = 0;
+    for lean in [false, true] {
+        let opts = QpOptions {
+            schur_lean_backsolves: lean,
+            ..QpOptions::default()
+        };
+        for trial in 0..20 {
+            let (n, m) = (5 + trial % 4, 2 + trial % 3);
+            let rq = RandomQp::new(&mut rng, n, m, 2.0);
+            let qp = rq.qp(HessianInertia::Indefinite);
+            let m_total = m + n;
+            let mut w = WorkingSet::cold(n, m);
+            for _ in 0..rng.below(3) {
+                set_slot(&mut w, m, rng.below(m_total), true);
+            }
+            let mut state = SchurState::new(n, m)
+                .force_pattern_stable(&vec![true; m])
+                .with_lean_backsolves(lean);
+            let mut ls = linsol();
+            let ac = active_count(&w, m_total);
+            if state.reset(&mut ls, &qp, &w, ac as i32, &opts).is_err() || state.shift() != 0.0 {
+                continue;
+            }
+            for _ in 0..8 {
+                let slot = rng.below(m_total);
+                let on = !SchurState::slot_active(&w, slot);
+                if on && active_count(&w, m_total) + 1 >= n {
+                    continue;
+                }
+                state.apply_change(&mut ls, &qp, slot, on).unwrap();
+                set_slot(&mut w, m, slot, on);
+                let rhs: Vec<f64> = (0..n + m_total).map(|_| rng.unit()).collect();
+                let Some((want, _)) = fresh_k_max(&qp, &w, &rhs) else {
+                    continue;
+                };
+                let mut got = rhs.clone();
+                if state.solve(&mut ls, &mut got).is_err() {
+                    continue;
+                }
+                let scale = want.iter().fold(1.0_f64, |a, v| a.max(v.abs()));
+                for (i, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-8 * scale,
+                        "lean {lean} trial {trial} rhs[{i}]: schur={a}, fresh={b}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 80, "only {checked} solves compared");
+}
+
+/// gh#1345: below `SOFT_DROP_MIN_DIM` the layout is `for_problem`'s, every
+/// bounded variable with a slot and no stable pattern, whatever the point.
+#[test]
+fn below_the_gate_the_layout_is_unchanged() {
+    let mut rng = Rng(0x1345_0000_beef_0003);
+    let rq = RandomQp::new(&mut rng, 8, 3, 2.0);
+    let qp = rq.qp(HessianInertia::Indefinite);
+    let w = WorkingSet::cold(8, 3);
+    let x = vec![0.0; 8];
+    let at = SchurState::for_problem_at(&qp, &x, &w, None);
+    let plain = SchurState::for_problem(&qp);
+    assert!(!at.is_pattern_stable());
+    assert!(at.layout().is_none());
+    assert_eq!(at.dim, plain.dim);
+    assert_eq!(at.n_bound_slots(), plain.n_bound_slots());
+}

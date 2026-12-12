@@ -351,6 +351,30 @@ changes.
   and leaves the outer solve's index alone.
 
 ### Changed
+- **The active-set QP's Schur path keeps one sparsity pattern across resets
+  (gh#1345).** Above `SOFT_DROP_MIN_DIM` (`n + m >= 5000`), K_max now gets a
+  bound slot only for a bound that is active or near-active at the warm start
+  (within 10% of its box span, or of `max(|bound|, 1)` when one-sided). It
+  used to get one for every bounded variable. A far bound that enters later
+  is admitted at a reset, and K_max grows. Every held slot carries its
+  constraint entries and its `(p, p)` diagonal in every state, so the state is
+  in the values only. Inequality rows near-active at the start are in the
+  pattern from the first factorization. A reset after adds and drops among
+  held slots therefore factors the pattern FERAL analysed last and reuses its
+  symbolic factorization. Before, every reset after a flip was a new pattern.
+  A solver keeps the layout across solves of the same shape, so consecutive
+  SQP step QPs share it too. `pounce-qp`'s linear-solver wrapper skips
+  `initialize_structure` when the pattern is unchanged. Schur refinement no
+  longer repeats a residual matvec it has already measured. On the issue's
+  toy QP (`n = 4000`, `m = 2000`, 11 factorizations) the first solve goes
+  from ~220 ms to ~80 ms and the warm second solve from ~17 ms to ~4.6 ms. At
+  10× that size: ~2.8 s to ~0.7 s (factor time 2.2 s to 0.37 s) and
+  ~225 ms to ~43 ms, with the same optimum. The new K_max is the old matrix
+  plus explicit zeros. FERAL can refuse a live row's explicit-zero diagonal
+  (gh#1083), so a stable K_max that does not factor unshifted falls back to
+  the compact layout for the rest of the pass. Below the gate, nothing
+  changes. The issue's P5 (replaying the doubleton plan across SQP
+  iterations) needs gh#1344's `sqp_qp_presolve`, which does not exist yet.
 - **Convex presolve skips the aggregation planner when it cannot find
   anything new (gh#1246).** Each presolve round ran the doubleton-aggregation
   planner over every equality row. On a round that only narrowed bounds,
