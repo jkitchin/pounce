@@ -463,7 +463,10 @@ changes.
   `SearchDirectionBecomesTooSmall`/150 to `MaximumIterationsExceeded`/200.
   Every check is one the fresh planner makes too, so a replayed reduction
   is as exact as a fresh one, and every lifted answer still passes the full
-  QP's KKT test. Only runs with `sqp_qp_presolve=yes` change.
+  QP's KKT test. Only runs with `sqp_qp_presolve=yes` change. Swept under
+  `algorithm=active-set-sqp sqp_qp_presolve=yes` against the binary before
+  this change, all 318 fixture-legs on both legs diff empty (the replay
+  without growth had moved two, both explained above).
 - **Stabilized step QPs are factored unlifted (gh#1344).** Under
   `crossover_stabilization`, the active-set QP now eliminates the residual
   columns `r` from every KKT before the backend sees it
