@@ -20,7 +20,8 @@ changes.
   on collocation continuity pairs put in the active Jacobian. The step and
   every multiplier map back exactly, the eliminated rows' from the
   stationarity rows. It fails closed: a badly scaled or numerically empty
-  elimination is kept as a row, a reduced solve that ends neither optimal nor
+  elimination is kept as a row, a kept row the merges cancel (to round-off
+  included) makes it decline, a reduced solve that ends neither optimal nor
   cut off is repeated unreduced, and so is one whose lifted answer is not a
   KKT point of the full QP. It reaches every step QP, the rescue QPs included, and
   composes with

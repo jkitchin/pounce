@@ -73,6 +73,10 @@ const PIVOT_MAX: Number = 1e6;
 /// (3e24 on `ssebnln`, against 1.2e3 from the unreduced QP).
 const ROW_MIN_REL: Number = 1e-8;
 
+/// A reduced row coefficient at most this many machine epsilons of the
+/// magnitudes that summed to it is cancellation round-off, and is zero.
+const CANCEL_EPS: Number = 64.0 * Number::EPSILON;
+
 /// Relative tolerance on an empty intersection of coupled bounds. Beyond it
 /// the coupled boxes contradict each other and the presolve declines (the
 /// unreduced QP then reports the infeasibility in its own terms); within it
@@ -398,16 +402,27 @@ impl QpPresolve {
             if eliminated_row[r] {
                 continue;
             }
-            let mut entries: BTreeMap<usize, Number> = BTreeMap::new();
+            // Per reduced column: the coefficient, and the sum of the
+            // magnitudes of the terms that formed it.
+            let mut entries: BTreeMap<usize, (Number, Number)> = BTreeMap::new();
             let mut jc_r = 0.0;
             for &(v, a) in row {
                 let (col, alpha, beta) = rep[v];
                 jc_r += a * beta;
                 if let Some(col) = col {
-                    *entries.entry(col).or_insert(0.0) += a * alpha;
+                    let e = entries.entry(col).or_insert((0.0, 0.0));
+                    e.0 += a * alpha;
+                    e.1 += (a * alpha).abs();
                 }
             }
-            entries.retain(|_, v| *v != 0.0);
+            // A coefficient the merges cancelled is zero, not the round-off
+            // it evaluates to: `6x0 − 14x1` under `x1 = (3/7)x0` leaves
+            // ~9e-16, and a row `9e-16·p̃ = ε` would pin `p̃` to garbage or
+            // make the reduced KKT nearly singular where the unreduced path
+            // would have rank-tested the dependent row away.
+            entries.retain(|_, &mut (v, mag)| v.abs() > CANCEL_EPS * mag);
+            let entries: BTreeMap<usize, Number> =
+                entries.into_iter().map(|(c, (v, _))| (c, v)).collect();
             if entries.is_empty() && !row.is_empty() {
                 // A row on fixed variables only, or one the merges cancelled:
                 // nothing left to pose it on. Decline rather than drop it.
@@ -1175,6 +1190,30 @@ mod tests {
             let lifted = pre.lift_solution(&data, red);
             assert_eq!(lifted.status, QpStatus::Optimal);
             assert!(lifted_is_kkt(&data, &data.bl, &data.bu, &lifted, &opts));
+        }
+    }
+
+    /// Review of gh#1344: a kept row that the merges cancel only up to
+    /// round-off. `3x0 − 7x1 = 0` eliminates `x1 = (3/7)x0`, and the kept
+    /// `7.8x0 − 18.2x1 = 0` (2.6 times it) then evaluates to `1.8e-15·x0 =
+    /// 0` rather than to an empty row. (`6x0 − 14x1` happens to cancel
+    /// exactly in IEEE arithmetic, as unit coefficients do, so neither shows
+    /// it.) The cancelled row must reach the decline, as an exact
+    /// cancellation does, so the dependent pair is left to the unreduced
+    /// QP's rank test.
+    #[test]
+    fn a_row_cancelled_to_round_off_is_declined() {
+        assert_ne!(7.8 - 18.2 * (3.0 / 7.0), 0.0, "the pair leaves round-off");
+        for rows in [
+            [(3.0, -7.0, 0.0), (7.8, -18.2, 0.0)],
+            [(3.0, -7.0, 0.0), (6.0, -14.0, 0.0)],
+            [(1.0, -1.0, 0.0), (2.0, -2.0, 0.0)],
+        ] {
+            let data = pair_rows(&rows);
+            assert!(
+                QpPresolve::build(&data, &data.bl, &data.bu).is_none(),
+                "{rows:?}"
+            );
         }
     }
 }

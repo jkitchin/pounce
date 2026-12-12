@@ -449,7 +449,10 @@ pivot (each elimination's `|γ|`, and every variable's composed coefficient on
 its survivor, must stay in `[1e-6, 1e6]`), or nothing to eliminate, the QP
 is solved as built; so is a doubleton whose coefficients are numerically
 zero (below 1e-8 of the Jacobian's largest entry), whose multiplier would be
-a residual divided by them. A reduced solve that ends anything but `Optimal`
+a residual divided by them, and so is a QP with a kept row that the merges
+cancel, exactly or to round-off (a reduced coefficient within 64 ε of the
+terms that formed it is zero): that dependent row is left to the unreduced
+QP's rank test. A reduced solve that ends anything but `Optimal`
 or cut off by the time limit is not final either: `MᵀHM` can be rescaled by
 up to 1e12, so the unreduced QP is solved on what is left of the budget. Nor
 is a lifted optimum taken on trust: it must be primal feasible and stationary
