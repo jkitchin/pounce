@@ -3177,6 +3177,7 @@ impl ParametricActiveSetSolver {
             // otherwise be discarded takes this.
             let rec = if rec.status == QpStatus::Optimal
                 && !self.original_qp_feasible(qp, &rec.x, opts.feas_tol)
+                && self.original_qp_feasible(qp, &rec.x, REPIN_MAX_MISS * opts.feas_tol)
             {
                 match self.repinned_recovery(qp, &rec.working, opts) {
                     Ok(Some(again)) => {
@@ -5080,6 +5081,15 @@ const RANK_REL_TOL: Number = 1e-9;
 /// layer is part of the state too, and a refactor between visits can break a
 /// cycle that the working set alone would call closed.
 const CYCLE_REPEAT_LIMIT: u32 = 5;
+
+/// How far past `feas_tol` an elastic recovery optimum may sit and still be
+/// re-pinned and re-solved rather than discarded (gh#1344). The re-pin is for
+/// a seed's own residual surviving the pass — 1.3–4× `feas_tol` on the
+/// issue's QP. A miss larger than this is a different point, not a residual:
+/// re-solving those too (no cap) moved seven `algorithm=active-set-sqp`
+/// fixture-legs, `jit1_node` (L-BFGS) from `Solve_Succeeded` at 32 iterations
+/// to `Search_Direction_Becomes_Too_Small` at a worse objective among them.
+const REPIN_MAX_MISS: Number = 100.0;
 
 /// Two objective values equal to round-off: within 64 ulps of the larger
 /// magnitude (floored at 1). Used by the stationarity prune's cycle guard,

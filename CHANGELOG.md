@@ -450,7 +450,18 @@ changes.
   ended `MaxIter` after 128 working-set changes. Such an optimum is now
   re-solved once from its working set pinned exactly, and that QP ends
   `Optimal` at the true optimum. Only a recovery that would otherwise be
-  thrown away takes the new path.
+  thrown away, and that misses `feas_tol` by at most 100×, takes the new
+  path; uncapped, it re-pinned far-off optima too and moved seven
+  `algorithm=active-set-sqp` fixture-legs, three of them for the worse
+  (`cc:design_cent_3` exact STBS→MaxIter, `jit1_node` Succeeded→STBS,
+  `hs13_bigstart` 37→62 iterations). With the cap the default sweep is
+  empty and four active-set-sqp legs move: `discs` (lbfgs) used to stop at
+  iteration 2 on the QP's iteration limit and now runs to the SQP limit
+  (still MaxIter, objective 58.7→35.9); `ssebnln` (lbfgs) stays MaxIter at
+  200 with the objective moved in the sixth digit; and
+  `cc:opf_vv_lower_knee` / `_held` reach the same point and class with more
+  lowered-solve iterations (72→124, 32→58). That last one is a real cost
+  of the fix.
 - **MPCC product rows now scale with the rows they pair.** `MpccTnlp`
   fixed every complementarity product row's scale at 1; under
   `nlp_scaling_method=user-scaling` a product row now takes its pair's row
