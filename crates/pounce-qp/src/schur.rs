@@ -184,6 +184,10 @@ pub struct SchurState {
     /// [`Self::reset`].
     fill_checked: usize,
 
+    /// [`pattern_fingerprint`] of the QP this state was laid out for; 0
+    /// when it is not pattern-stable.
+    fingerprint: u64,
+
     /// Per K_max slot, whether it has been active at a reset (or started
     /// near-active, P2), so its row stays in the pattern. Monotone over the
     /// life of this state. Read only when `stable`.
@@ -206,6 +210,25 @@ pub struct SchurLayout {
     /// pass starts compact instead of paying for that again.
     stable_refused: bool,
     fill_checked: usize,
+    /// [`pattern_fingerprint`] of the QP the layout was made for. A prior
+    /// layout is used only by a QP with the same one (gh#1345 review 6):
+    /// its refusal and fill check describe that pattern, not any QP of the
+    /// same shape.
+    fingerprint: u64,
+}
+
+/// A fingerprint of a QP's sparsity: `n`, `m`, and the positions of `A`'s
+/// and `H`'s entries. Values do not enter it: consecutive SQP step QPs
+/// share the pattern and differ in values.
+fn pattern_fingerprint(qp: &QpProblem) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (qp.n, qp.m).hash(&mut h);
+    qp.a.irows().hash(&mut h);
+    qp.a.jcols().hash(&mut h);
+    qp.h.irows().hash(&mut h);
+    qp.h.jcols().hash(&mut h);
+    h.finish()
 }
 
 /// Growths of a pattern-stable K_max after which the next one admits every
@@ -396,6 +419,7 @@ impl SchurState {
             growths: 0,
             stable_refused: false,
             fill_checked: 0,
+            fingerprint: 0,
             ever_active: vec![false; m_total],
         }
     }
@@ -446,7 +470,8 @@ impl SchurState {
         {
             return Self::for_problem(qp);
         }
-        let prior = prior.filter(|l| l.n == qp.n && l.m == qp.m);
+        let fingerprint = pattern_fingerprint(qp);
+        let prior = prior.filter(|l| l.n == qp.n && l.m == qp.m && l.fingerprint == fingerprint);
         let mut kept = vec![false; qp.n];
         if let Some(l) = prior {
             for &j in &l.bound_var {
@@ -464,6 +489,7 @@ impl SchurState {
         let mut st = Self::with_bound_vars(qp.n, qp.m, bounded);
         st.stable_refused = prior.is_some_and(|l| l.stable_refused);
         st.fill_checked = prior.map_or(0, |l| l.fill_checked);
+        st.fingerprint = fingerprint;
         st.stable = !st.stable_refused;
         st.grows = true;
         let mut ax = vec![0.0; qp.m];
@@ -489,6 +515,7 @@ impl SchurState {
             ever_active: self.ever_active[..self.m].to_vec(),
             stable_refused: self.stable_refused,
             fill_checked: self.fill_checked,
+            fingerprint: self.fingerprint,
         })
     }
 
@@ -566,18 +593,20 @@ impl SchurState {
         // Keep each general row's flag; bound slots are always in the
         // pattern-stable layout, so theirs is irrelevant.
         let general = self.ever_active[..self.m].to_vec();
-        let (lean, stable, growths, refused, checked) = (
+        let (lean, stable, growths, refused, checked, fingerprint) = (
             self.lean,
             self.stable,
             self.growths,
             self.stable_refused,
             self.fill_checked,
+            self.fingerprint,
         );
         *self = Self::with_bound_vars(self.n, self.m, bound_var);
         self.lean = lean;
         self.stable = stable;
         self.stable_refused = refused;
         self.fill_checked = checked;
+        self.fingerprint = fingerprint;
         self.grows = true;
         self.growths = growths + 1;
         self.ever_active[..self.m].copy_from_slice(&general);
@@ -828,6 +857,12 @@ impl SchurState {
         // Whatever this reset ends in, the factor `first_solve` was taken
         // against is gone.
         self.first_solve = None;
+        // A refusal takes effect at the reset after it: a fill refusal whose
+        // compact refactor failed kept the stable factor for its own reset
+        // (review 6), and the updates since then are on that layout.
+        if self.stable_refused {
+            self.stable = false;
+        }
         self.admit_active_bounds(working);
         for cs in 0..self.m_total {
             self.base_active[cs] = Self::slot_active(working, self.full_slot(cs));
@@ -846,7 +881,8 @@ impl SchurState {
         // wrapper turns FERAL's re-check of those off, because there the
         // pattern changed at nearly every factorization and the re-check
         // moved 63 of 138 Maros-Meszaros problems. On the stable layout's
-        // unshifted factorization it is turned back on: a spurious `Singular`
+        // factorizations, unshifted and every ladder rung, it is turned back
+        // on: a spurious `Singular`
         // here would give up the layout, or send a full-rank set to the
         // rank-repair prune. The re-check costs one factorization, and only
         // when a zero pivot came from a cache hit.
@@ -942,7 +978,13 @@ impl SchurState {
         // through the ladder: an indefinite reduced Hessian fails the compact
         // layout the same way, so retrying compact first would cost a
         // factorization more than `main` at every such reset (review 4).
-        match self.finish_reset(linsol, kkt, first, expected_neg, opts) {
+        // The zero-pivot re-check stays on for the ladder's rungs too: they
+        // refactor the same stable pattern, whose scaling FERAL has cached
+        // (gh#1345 review 6).
+        linsol.set_reused_scaling_zero_pivot_recheck(true);
+        let stable_result = self.finish_reset(linsol, kkt, first, expected_neg, opts);
+        linsol.set_reused_scaling_zero_pivot_recheck(false);
+        match stable_result {
             Ok(()) => {
                 // The comparison, on the factor this reset keeps, shifted or
                 // not: the shift is on the H diagonal and moves no pattern.
@@ -950,7 +992,34 @@ impl SchurState {
                     && let Some(nnz) = linsol.factor_nnz()
                 {
                     if nnz as f64 > FILL_RATIO * c as f64 {
-                        return self.reset_compact(linsol, qp, expected_neg, opts, true);
+                        // The stable factor this reset reached, at its shift.
+                        let (stable_base, shift) = (self.base_kkt.take(), self.shift);
+                        match self.reset_compact(linsol, qp, expected_neg, opts, true) {
+                            Err(ref e) if e.is_recoverable_factorization_failure() => {}
+                            r => return r,
+                        }
+                        // The compact refactor failed where the probe
+                        // factored (its ladder warm-started differently, a
+                        // cache-dependent pivot): refactor the stable layout
+                        // this reset already factored and keep it for this
+                        // reset; the refusal stands for later ones (gh#1345
+                        // review 6).
+                        let Some(kkt) = stable_base else {
+                            return Err(QpError::LinearSolverFailure(
+                                "Schur reset: no stable factor to fall back to".into(),
+                            ));
+                        };
+                        self.stable = true;
+                        let mut rhs = vec![0.0; self.dim];
+                        linsol.set_reused_scaling_zero_pivot_recheck(true);
+                        let f = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+                        linsol.set_reused_scaling_zero_pivot_recheck(false);
+                        f?;
+                        self.clear_updates();
+                        self.base_kkt = Some(kkt);
+                        self.shift = shift;
+                        self.base_neg = expected_neg;
+                        return Ok(());
                     }
                     self.fill_checked = held_general;
                 }

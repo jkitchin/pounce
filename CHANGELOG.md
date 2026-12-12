@@ -368,8 +368,9 @@ changes.
   pattern from the first factorization. A reset after adds and drops among
   held slots therefore factors the pattern FERAL analysed last and reuses its
   symbolic factorization. Before, every reset after a flip was a new pattern.
-  A solver keeps the layout across solves of the same shape, so consecutive
-  SQP step QPs share it too. `pounce-qp`'s linear-solver wrapper skips
+  A solver keeps the layout across solves of the same sparsity pattern (`n`,
+  `m` and the positions of `A`'s and `H`'s entries), so consecutive SQP step
+  QPs share it too; a QP with another pattern starts afresh. `pounce-qp`'s linear-solver wrapper skips
   `initialize_structure` when the pattern is unchanged. Schur refinement no
   longer repeats a residual matvec it has already measured. On the issue's
   toy QP (`n = 4000`, `m = 2000`, 11 factorizations) the first solve goes
@@ -384,14 +385,17 @@ changes.
   only if that ladder is exhausted; if the compact ladder fails too, the
   stable layout is off for the rest of the pass. FERAL's zero-pivot
   re-check under a reused scaling, off in the active-set wrapper since
-  gh#1076, is on for the stable layout's unshifted factorization, because
+  gh#1076, is on for the stable layout's factorizations, unshifted and every
+  inertia-ladder rung, because
   that pattern now repeats and FERAL's scaling cache hits on it. A stable
   K_max refused over `POUNCE_FERAL_MAX_FACTOR_BYTES` lifts the refusal it
   latched and falls back to the compact layout, which solved on `main`.
   The stable layout also carries inactive general rows with zero values,
   and their fill is paid at every reset. When it holds such rows, a reset
   factors the compact layout first and gives the stable one up if its
-  `nnz(L)` is over twice the compact one's. The check runs again only when
+  `nnz(L)` is over twice the compact one's. If the compact refactor then
+  fails, the reset keeps the stable factor it already had, and the next
+  reset goes compact. The check runs again only when
   the held rows have doubled, and a failed compact factorization leaves the
   reset, and the rest of the pass, exactly as on `main`. With 400 dense
   near-active rows the ratio was 42 and a solve took 10.9 s; with the

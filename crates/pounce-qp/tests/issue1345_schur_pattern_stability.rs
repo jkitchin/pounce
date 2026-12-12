@@ -922,3 +922,144 @@ fn a_reset_failing_on_both_layouts_gives_the_stable_layout_up_for_the_pass() {
         "the stable layout came back after a reset failed on both: {stable:?}"
     );
 }
+
+/// A FERAL `Recording` that reports `WrongInertia` for the factorizations in
+/// `window`, with its pattern and re-check logs.
+fn recording_window(
+    window: std::ops::Range<usize>,
+) -> (ParametricActiveSetSolver, Log<Pattern>, Log<bool>) {
+    let factored = Arc::new(Mutex::new(Vec::new()));
+    let recheck_log = Arc::new(Mutex::new(Vec::new()));
+    let backend = Recording {
+        inner: FeralSolverInterface::new(),
+        current: (0, Vec::new(), Vec::new()),
+        factored: Arc::clone(&factored),
+        refuse_zero_diag: None,
+        recheck: false,
+        recheck_log: Arc::clone(&recheck_log),
+        hide_nnz: false,
+        refuse_as: ESymSolverStatus::Singular,
+        fail_window: Some(window),
+    };
+    (
+        ParametricActiveSetSolver::new(Box::new(backend)),
+        factored,
+        recheck_log,
+    )
+}
+
+/// gh#1345 review 6: the zero-pivot re-check covers the stable layout's
+/// inertia-ladder rungs as well as its unshifted factorization. The rungs
+/// refactor the same stable pattern under a cached scaling, so a spurious
+/// zero pivot there is gh#1076's artefact as much as on the unshifted one.
+/// The first factorization fails on inertia, so the first reset climbs the
+/// ladder on the stable layout.
+#[test]
+fn the_zero_pivot_recheck_covers_the_stable_layouts_ladder_rungs() {
+    let toy = Toy::new();
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored, recheck) = recording_window(0..1);
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "ladder rung");
+    let (pats, on) = (
+        factored.lock().unwrap().clone(),
+        recheck.lock().unwrap().clone(),
+    );
+    assert!(
+        is_stable_k_max(&pats[0], toy.n) && is_stable_k_max(&pats[1], toy.n),
+        "the first reset's ladder did not run on the stable layout"
+    );
+    for (k, (p, &b)) in pats.iter().zip(&on).enumerate() {
+        assert_eq!(
+            b,
+            is_stable_k_max(p, toy.n),
+            "factorization {k}: re-check {b}"
+        );
+    }
+}
+
+/// gh#1345 review 6: a fill refusal whose compact refactor fails (here its
+/// whole ladder, by the backend) keeps the stable factor the reset already
+/// reached instead of failing the reset: the probe is factorization 0, the
+/// stable attempt 1, the compact ladder the window, and the stable layout is
+/// refactored right after it. The refusal stands, so the next reset is
+/// compact.
+#[test]
+fn a_fill_refusal_whose_compact_refactor_fails_keeps_the_stable_factor() {
+    let toy = Toy::with_dense_rows(100);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let opts = schur_opts();
+    let ladder = 1 + opts.inertia_max_shifts as usize;
+    let window = 2..2 + ladder;
+    let (mut solver, factored, _) = recording_window(window.clone());
+    let sol = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "compact refactor failed");
+    let stable: Vec<bool> = factored
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| is_stable_k_max(p, toy.n))
+        .collect();
+    assert!(stable.len() > window.end + 1, "{stable:?}");
+    assert_eq!(
+        &stable[..2],
+        &[false, true],
+        "probe, then the stable attempt"
+    );
+    assert!(stable[window.clone()].iter().all(|&b| !b), "{stable:?}");
+    assert!(
+        stable[window.end],
+        "the stable factor was not kept: {stable:?}"
+    );
+    assert!(
+        stable[window.end + 1..].iter().all(|&b| !b),
+        "the refusal did not stand for later resets: {stable:?}"
+    );
+}
+
+/// gh#1345 review 6: the layout a solver carries into its next solve is
+/// matched on the QP's sparsity pattern, not its shape. A refusal on one QP
+/// does not keep a same-shape QP with a different `A` pattern off the stable
+/// layout.
+#[test]
+fn a_refusal_does_not_carry_to_a_same_shape_qp_with_another_pattern() {
+    let first_toy = Toy::with_entering_rows(0, 1);
+    let other_toy = Toy::with_dense_rows(1);
+    assert_eq!(
+        (first_toy.n, first_toy.m),
+        (other_toy.n, other_toy.m),
+        "the two QPs must share their shape"
+    );
+    let (mut solver, factored) = recording(Some(first_toy.n));
+    let opts = schur_opts();
+
+    let qp = first_toy.qp();
+    let sol = solver
+        .solve(&qp, Some(&first_toy.warm_start()), &opts)
+        .unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    let pats = factored.lock().unwrap().clone();
+    assert!(is_stable_k_max(&pats[0], first_toy.n), "no stable attempt");
+    assert!(
+        pats[1..].iter().all(|p| !is_stable_k_max(p, first_toy.n)),
+        "the stable layout was not refused on the first QP"
+    );
+    let first = pats.len();
+
+    let qp = other_toy.qp();
+    let ws = other_toy.warm_start();
+    let sol = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "other pattern");
+    let pats = factored.lock().unwrap().clone();
+    assert!(
+        pats[first..]
+            .iter()
+            .any(|p| is_stable_k_max(p, other_toy.n)),
+        "the first QP's refusal kept the second off the stable layout"
+    );
+}
