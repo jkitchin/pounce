@@ -2345,3 +2345,49 @@ that file still green and the issue's 60-instance family (random
 `n = 2..4`, the circle and `x₀x₁ ≥ −1`, feasible start) still solved by the
 default SQP. A radius carried between iterations, rather than restarted
 from the refuted step each time, is the next thing to try.
+
+## Active-set SQP: `sqp_qp_presolve=yes` moves trajectories, some for the worse (gh#1344)
+
+### What is wrong
+
+`sqp_qp_presolve` (opt-in, default `no`) replaces each step QP by an exact
+reduction and maps the answer back. On a degenerate step QP the multipliers
+are not unique, and the mapped-back ones are generally not the ones the
+unreduced active-set solve would pick: the eliminated rows' multipliers come
+from peeling the elimination forest. Every presolved answer is checked to be
+a KKT point of the full QP (`lifted_is_kkt`), so each step QP is solved
+correctly. The SQP around it still takes a different path, and on some
+fixtures that path ends worse.
+
+### How big
+
+Fixture sweep, `algorithm=active-set-sqp`, presolve on against off, on
+`5603336`: 19 of 318 fixture-legs move. Status changes:
+
+| leg | fixture | off | on |
+|---|---|---|---|
+| exact | `jit1` | MaxIter/0, f = 262037 | Succeeded/8, f = 173346 |
+| exact | `deb7` | Succeeded/9 | SDBTS/16, same f, dual inf 3.3e-6 |
+| lbfgs | `jit1_node` | Succeeded/32, f = 173346 | SDBTS/35, f = 172595 |
+| lbfgs | `eigena2` | MaxIter/200, f = 82.6 | SDBTS/59, f = 1.8e6 |
+| lbfgs | `pooling_rt2stp` | MaxIter/200, f = -3134.8 | SDBTS/150, f = -3266.0 |
+| lbfgs | `ssebnln` | MaxIter/200 | SDBTS/31, f within 2e-6 relative |
+
+The rest move iteration counts only (`eigenb2`, `mpcc_scholtes4_biactive`,
+`nonconvex_qp`, `dallass`, `jit1`/`jit1_boxed` lbfgs, and the
+`cc:opf_vv_lower_knee` pair's lowered-solve totals). Under `crossover=yes`
+4 legs move, all `cc:opf_vv_lower_knee`, same class and point.
+
+### What was tried
+
+Tightening the lifted-answer KKT test from 1e3 to 10 times the QP
+tolerances leaves `deb7` unchanged (one fallback, same exit), so the lifted
+answers are not the inaccuracy. Not yet tried: picking the eliminated rows'
+multipliers by a minimum-norm rule instead of leaf peeling, which would be
+closer to what the unreduced solve returns on a dependent block.
+
+### How to tell whether a fix works
+
+Run `scripts/sweep-fixtures.sh` with `algorithm=active-set-sqp
+sqp_qp_presolve=yes` against the same binary with the option off. `deb7`
+(exact) and `jit1_node` (lbfgs) should return to `SolveSucceeded`.
