@@ -4816,6 +4816,7 @@ impl ParametricActiveSetSolver {
                 // P1) cannot enter by an update: reset, which admits it. As on
                 // the failure path below, `working` already carries the add.
                 if !schur.holds_slot(slot) {
+                    schur.grow_for_entering_bound(qp, &x, &working);
                     reset_or_stop!('iters);
                     n_refactor += 1;
                 } else {

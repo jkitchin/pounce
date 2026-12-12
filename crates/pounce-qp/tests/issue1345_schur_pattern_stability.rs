@@ -233,6 +233,8 @@ fn schur_opts() -> QpOptions {
         // A reset every two rank-2 updates: the issue's 12 cap-resets.
         max_schur_updates_before_refactor: 4,
         schur_lean_backsolves: true,
+        // Room for the ~800 working-set changes of the many-far-bounds case.
+        max_iter: 5000,
         ..QpOptions::sqp_subproblem()
     }
 }
@@ -240,6 +242,7 @@ fn schur_opts() -> QpOptions {
 fn reference(qp: &QpProblem, ws: &QpWarmStart) -> QpSolution {
     let opts = QpOptions {
         use_schur_updates: false,
+        max_iter: 5000,
         ..QpOptions::sqp_subproblem()
     };
     let mut s = ParametricActiveSetSolver::new(Box::new(FeralSolverInterface::new()));
@@ -342,11 +345,62 @@ fn a_far_bound_that_enters_grows_k_max() {
         .iter()
         .position(|p| p.0 > base)
         .expect("K_max never grew");
-    // Grown once, by the one bound, and stable after.
+    // Grown once, and stable after.
+    assert!(pats[grown..].iter().all(|p| p == &pats[grown]));
+}
+
+/// The review case: an interior start whose optimum puts many bounds that
+/// were far at `x₀` on their bound. Each such bound forces a reset, and a
+/// reset on a grown layout is a fresh pattern. Growth comes in batches
+/// (everything near-active at the current point) and, after
+/// `MAX_GROWTHS`, admits every bounded variable, so the pass factors at most
+/// `MAX_GROWTHS + 2` distinct K_max patterns however many bounds enter.
+#[test]
+fn many_far_bounds_entering_grow_k_max_a_bounded_number_of_times() {
+    let mut toy = Toy::new();
+    // 400 variables, 10 above their lower bound at `x₀ = 0` (margin 2),
+    // pushed onto it.
+    let pushed: Vec<usize> = (0..400).map(|i| 1001 + 2 * i).collect();
+    for &j in &pushed {
+        toy.g[j] = 100.0;
+    }
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(None);
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
     assert!(
-        pats[grown..]
+        pushed
             .iter()
-            .all(|p| p.0 == base + 1 && p == &pats[grown])
+            .all(|&j| sol.working.bounds[j] == BoundStatus::AtLower)
+    );
+    assert_same_point(&sol, &reference(&qp, &ws), "many far bounds");
+
+    // The stable K_max's factorizations: a diagonal on every saddle row. The
+    // pass also factors compact active-set KKTs (`n + |W|`), which have none
+    // on an active row.
+    let n = toy.n;
+    let stable_k_max = |p: &Pattern| {
+        p.1.iter()
+            .zip(&p.2)
+            .filter(|&(&i, &j)| i == j && i as usize > n)
+            .count()
+            == p.0 as usize - n
+    };
+    let mut dims: Vec<Index> = factored
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| stable_k_max(p))
+        .map(|p| p.0)
+        .collect();
+    dims.dedup();
+    assert_eq!(dims[0], (toy.n + toy.m + 30) as Index);
+    let max = pounce_qp::schur::MAX_GROWTHS as usize + 2;
+    assert!(dims.len() <= max, "K_max layouts in order: {dims:?}");
+    assert!(
+        dims.windows(2).all(|w| w[0] < w[1]),
+        "K_max shrank: {dims:?}"
     );
 }
 

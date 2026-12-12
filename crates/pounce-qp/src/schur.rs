@@ -170,6 +170,9 @@ pub struct SchurState {
     /// ([`Self::for_problem_at`]). Stays set when `stable` is cleared.
     grows: bool,
 
+    /// Growths since the layout ([`Self::grow_for_entering_bound`]).
+    growths: u32,
+
     /// Per K_max slot, whether it has been active at a reset (or started
     /// near-active, P2), so its row stays in the pattern. Monotone over the
     /// life of this state. Read only when `stable`.
@@ -186,6 +189,13 @@ pub struct SchurLayout {
     bound_var: Vec<usize>,
     ever_active: Vec<bool>,
 }
+
+/// Growths of a pattern-stable K_max after which the next one admits every
+/// bounded variable (gh#1345 review). Each growth is a reset on a new pattern
+/// and so a fresh symbolic analysis; two batches of near-active bounds is
+/// where the trimmed layout stops paying for itself on a QP whose iterate
+/// keeps reaching bounds that were far at its warm start.
+pub const MAX_GROWTHS: u32 = 2;
 
 /// Fraction of a box's span (or, one-sided, of the bound's magnitude, at
 /// least 1) within which a bound or inequality row counts as near-active when
@@ -356,6 +366,7 @@ impl SchurState {
             lean: false,
             stable: false,
             grows: false,
+            growths: 0,
             ever_active: vec![false; m_total],
         }
     }
@@ -455,7 +466,9 @@ impl SchurState {
 
     /// Admit every bound active in `working` that K_max holds no slot for,
     /// growing it (pattern-stable states only; a [`Self::for_problem`] state
-    /// holds every bound that can be active).
+    /// holds every bound that can be active). The safety net under
+    /// [`Self::grow_for_entering_bound`], which is the growth path the solver
+    /// takes.
     fn admit_active_bounds(&mut self, working: &WorkingSet) {
         if !self.grows {
             return;
@@ -463,6 +476,41 @@ impl SchurState {
         let missing: Vec<usize> = (0..self.n)
             .filter(|&j| self.bound_slot[j].is_none() && working.bounds[j].is_active())
             .collect();
+        self.admit(missing);
+    }
+
+    /// Grow K_max before the reset that lets a bound it holds no slot for
+    /// enter (gh#1345 review). One entering bound is a symptom: an iterate
+    /// moving toward bounds that were far at the warm start. So this admits,
+    /// with the bound itself, every bound active in `working` or near-active
+    /// at the current `x` ([`near_active`]), and after [`MAX_GROWTHS`]
+    /// growths every bounded variable — the layout of [`Self::for_problem`],
+    /// still pattern-stable. A pass therefore pays at most `MAX_GROWTHS + 1`
+    /// fresh patterns for growth, however many far bounds enter; without the
+    /// cap a QP whose optimum has `k` bounds far from its start paid `k`
+    /// resets, each on a new, larger pattern, where `main` paid `k` rank-2
+    /// updates.
+    pub fn grow_for_entering_bound(&mut self, qp: &QpProblem, x: &[Number], working: &WorkingSet) {
+        if !self.grows {
+            return;
+        }
+        let bounded = |j: usize| qp.xl[j] > NLP_LOWER_BOUND_INF || qp.xu[j] < NLP_UPPER_BOUND_INF;
+        let all = self.growths >= MAX_GROWTHS || x.len() != self.n;
+        let missing: Vec<usize> = (0..self.n)
+            .filter(|&j| {
+                self.bound_slot[j].is_none()
+                    && bounded(j)
+                    && (all
+                        || working.bounds[j].is_active()
+                        || near_active(x[j], qp.xl[j], qp.xu[j]))
+            })
+            .collect();
+        self.admit(missing);
+    }
+
+    /// Give each variable of `missing` (none held) a bound slot, rebuilding
+    /// the state around the grown layout; the caller resets next.
+    fn admit(&mut self, missing: Vec<usize>) {
         if missing.is_empty() {
             return;
         }
@@ -472,12 +520,18 @@ impl SchurState {
         // Keep each general row's flag; bound slots are always in the
         // pattern-stable layout, so theirs is irrelevant.
         let general = self.ever_active[..self.m].to_vec();
-        let (lean, stable) = (self.lean, self.stable);
+        let (lean, stable, growths) = (self.lean, self.stable, self.growths);
         *self = Self::with_bound_vars(self.n, self.m, bound_var);
         self.lean = lean;
         self.stable = stable;
         self.grows = true;
+        self.growths = growths + 1;
         self.ever_active[..self.m].copy_from_slice(&general);
+    }
+
+    /// How many times K_max has grown since it was laid out.
+    pub fn n_growths(&self) -> u32 {
+        self.growths
     }
 
     /// Turn [`QpOptions::schur_lean_backsolves`]'s two economies on or off.
