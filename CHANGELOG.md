@@ -423,10 +423,16 @@ changes.
   check, 2.3 s (0.85 s warm). The linear-solver trait gains `factor_nnz`
   and `reports_factor_nnz`, which FERAL implements. All of this applies
   only when the QP's Hessian is declared PSD and the backend reports its
-  fill: an indefinite step QP, or MA57, keeps `main`'s layout exactly. Per
-  solve, against `main`'s layout, the stable layout costs at most two
-  factorizations and two symbolic analyses more, and on the issue's toy
-  makes 1 symbolic analysis where `main` makes 11.
+  fill: an indefinite step QP, or MA57, keeps `main`'s layout exactly. The
+  factorizations the stable layout adds over `main`'s are bounded per pass:
+  a stable attempt at each of at most two resets on a rank-deficient set
+  (both layouts singular; after the second, the stable layout is off for
+  the pass), one stable inertia ladder before an exhausted one is refused,
+  one compact probe each time the held inactive rows more than double, and
+  at most three growths of K_max. On the seven fixtures of the counting test
+  that comes to at most two factorizations and two symbolic analyses more
+  than `main` per solve, and on the issue's toy to 1 symbolic analysis
+  where `main` makes 11.
   Below the gate, nothing changes. The issue's P5 (replaying
   `sqp_qp_presolve`'s doubleton plan across SQP iterations) is not part of
   this change.

@@ -185,6 +185,12 @@ pub struct SchurState {
     /// the excess fill (review 8). See [`Self::reset`].
     fill_checked: usize,
 
+    /// Resets of this pass whose stable K_max was singular and whose
+    /// compact one failed unshifted as well: a rank-deficient set. After
+    /// [`MAX_BOTH_SINGULAR`] of them the stable layout is off for the pass
+    /// (review 9).
+    both_singular: usize,
+
     /// [`pattern_fingerprint`] of the QP this state was laid out for; 0
     /// when it is not pattern-stable.
     fingerprint: u64,
@@ -247,6 +253,11 @@ pub const MAX_GROWTHS: u32 = 2;
 /// many dense such rows it dwarfs the symbolic analysis the layout saves
 /// (gh#1345 review: 400 dense near-active rows, a solve 10× slower).
 pub const FILL_RATIO: f64 = 2.0;
+
+/// How many resets of one pass may pay both layouts on a rank-deficient
+/// working set (stable singular, compact failing unshifted) before the
+/// stable layout is off for the rest of the pass (gh#1345 review 9).
+pub const MAX_BOTH_SINGULAR: usize = 2;
 
 /// Fraction of a box's span (or, one-sided, of the bound's magnitude, at
 /// least 1) within which a bound or inequality row counts as near-active when
@@ -420,6 +431,7 @@ impl SchurState {
             growths: 0,
             stable_refused: false,
             fill_checked: 0,
+            both_singular: 0,
             fingerprint: 0,
             ever_active: vec![false; m_total],
         }
@@ -594,13 +606,14 @@ impl SchurState {
         // Keep each general row's flag; bound slots are always in the
         // pattern-stable layout, so theirs is irrelevant.
         let general = self.ever_active[..self.m].to_vec();
-        let (lean, stable, growths, refused, checked, fingerprint) = (
+        let (lean, stable, growths, refused, checked, fingerprint, both) = (
             self.lean,
             self.stable,
             self.growths,
             self.stable_refused,
             self.fill_checked,
             self.fingerprint,
+            self.both_singular,
         );
         *self = Self::with_bound_vars(self.n, self.m, bound_var);
         self.lean = lean;
@@ -608,6 +621,7 @@ impl SchurState {
         self.stable_refused = refused;
         self.fill_checked = checked;
         self.fingerprint = fingerprint;
+        self.both_singular = both;
         self.grows = true;
         self.growths = growths + 1;
         self.ever_active[..self.m].copy_from_slice(&general);
@@ -981,7 +995,16 @@ impl SchurState {
             if over_budget || compact_factored {
                 self.stable_refused = true;
             } else {
-                self.stable = true;
+                // The set is at fault, so the next reset, after the caller's
+                // prune, tries the stable layout again (review 2). But each
+                // such reset pays both layouts, and their patterns alternate,
+                // so FERAL's one cached analysis misses on both: a prune loop
+                // of many resets would pay that at every one. After
+                // `MAX_BOTH_SINGULAR` of them the stable layout is off for
+                // the rest of the pass, not refused: the next pass, on another
+                // working set, starts stable (review 9).
+                self.both_singular += 1;
+                self.stable = self.both_singular < MAX_BOTH_SINGULAR;
             }
             return r;
         }
