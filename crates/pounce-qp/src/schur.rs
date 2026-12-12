@@ -178,10 +178,11 @@ pub struct SchurState {
     /// off for good. See [`Self::reset`].
     stable_refused: bool,
 
-    /// How many general rows the stable layout held when its fill last
-    /// passed the check against the compact layout ([`FILL_RATIO`]); a
-    /// reset re-checks only once it holds twice as many. See
-    /// [`Self::reset`].
+    /// How many general rows the stable layout held *inactive* when its fill
+    /// last passed the check against the compact layout ([`FILL_RATIO`]);
+    /// a reset re-checks only once it holds more than twice as many. Active
+    /// rows are in the compact layout too, so only the inactive ones carry
+    /// the excess fill (review 8). See [`Self::reset`].
     fill_checked: usize,
 
     /// [`pattern_fingerprint`] of the QP this state was laid out for; 0
@@ -895,17 +896,20 @@ impl SchurState {
         // first — the factorization `main` makes at this reset — and its
         // `nnz(L)` kept to compare the stable one's against ([`FILL_RATIO`]).
         // Bound slots add one entry each and no fill, so only general rows
-        // can trigger it. It runs once, and again only when the held rows
-        // have doubled since the last comparison, so a QP whose rows enter
-        // one at a time pays it a logarithmic number of times.
+        // can trigger it, and only the inactive ones: an active row is in the
+        // compact layout as well. It runs once, and again only when the
+        // held-but-inactive rows have more than doubled since the last
+        // comparison, so a QP whose rows go inactive one at a time pays it a
+        // logarithmic number of times, and a check passed while most held
+        // rows were active is repeated once they drop (review 8).
         //
         // If the probe fails, there is nothing to compare, and the reset goes
         // on exactly as `main`'s does, from that failure, on the compact
         // layout, which this pass keeps: nothing more than `main` is paid.
-        let held_general = self.ever_active[..self.m].iter().filter(|&&b| b).count();
-        let probe_fill = self.stable
-            && held_general > 2 * self.fill_checked
-            && (0..self.m).any(|i| self.ever_active[i] && !self.base_active[i]);
+        let held_inactive = (0..self.m)
+            .filter(|&i| self.ever_active[i] && !self.base_active[i])
+            .count();
+        let probe_fill = self.stable && held_inactive > 2 * self.fill_checked;
         let mut compact_nnz = None;
         if probe_fill {
             let compact = self.compact_kkt(qp);
@@ -1031,7 +1035,7 @@ impl SchurState {
                         self.base_neg = expected_neg;
                         return Ok(());
                     }
-                    self.fill_checked = held_general;
+                    self.fill_checked = held_inactive;
                 }
                 Ok(())
             }

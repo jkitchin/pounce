@@ -256,6 +256,20 @@ impl Toy {
     }
 
     fn build(duplicate_row: bool, dense: usize, entering: usize) -> Self {
+        Self::build_full(duplicate_row, dense, entering, false)
+    }
+
+    /// With `dense` rows that start active and drop: row `r` is
+    /// `Σ_{j >= 1000} c_rj x_j <= 0`, with distinct coefficients so the rows
+    /// are independent, active at `x₀ = 0`, and `g_j = 1` for `j >= 1000`
+    /// pulls those `x_j` to `-0.5`, where every one of them is inactive. The
+    /// warm start puts them at their upper bound, and the solver drops them
+    /// a few per reset.
+    fn with_dropping_dense_rows(dense: usize) -> Self {
+        Self::build_full(false, dense, 0, true)
+    }
+
+    fn build_full(duplicate_row: bool, dense: usize, entering: usize, dense_active: bool) -> Self {
         let (n, m0) = (4000usize, 2000usize);
         let m_eq = m0 + usize::from(duplicate_row);
         let m = m_eq + dense + entering;
@@ -271,6 +285,11 @@ impl Toy {
         for j in 0..20 {
             g[2 * j] = -10.0;
         }
+        if dense_active {
+            for gj in &mut g[1000..] {
+                *gj = 1.0;
+            }
+        }
         let (mut ai, mut aj, mut av) = (Vec::new(), Vec::new(), Vec::new());
         for j in 0..entering {
             ai.push((m_eq + dense + j + 1) as Index);
@@ -281,7 +300,11 @@ impl Toy {
             for c in 1000..n {
                 ai.push((r + 1) as Index);
                 aj.push((c + 1) as Index);
-                av.push(1.0);
+                av.push(if dense_active {
+                    1.0 + ((r * 7919 + c * 104_729 + r * c * 31) % 997) as Number / 997.0
+                } else {
+                    1.0
+                });
             }
         }
         for r in 0..m_eq {
@@ -312,7 +335,7 @@ impl Toy {
                     if r < m_eq {
                         0.0
                     } else if r < m_eq + dense {
-                        0.05
+                        if dense_active { 0.0 } else { 0.05 }
                     } else {
                         0.5
                     }
@@ -353,6 +376,8 @@ impl Toy {
                     .map(|r| {
                         if self.bl[r] == self.bu[r] {
                             ConsStatus::Equality
+                        } else if self.bu[r] == 0.0 {
+                            ConsStatus::AtUpper
                         } else {
                             ConsStatus::Inactive
                         }
@@ -1148,5 +1173,36 @@ fn a_refusal_made_by_a_failing_reset_carries_into_the_next_solve() {
     assert!(
         pats[first..].iter().all(|p| !is_stable_k_max(p, toy.n)),
         "the next solve tried the stable layout again"
+    );
+}
+
+/// gh#1345 review 8: the fill check's re-probe counts held rows that are
+/// *inactive*, since active rows are in the compact layout too. Here 100
+/// dense rows start active and drop a few per reset. The first check sees
+/// one or a few inactive and passes; keyed on all held rows (100 from the
+/// start) it never ran again, and the stable K_max carried every dropped
+/// dense row to the end. Keyed on the inactive ones it re-probes as they
+/// double, and gives the stable layout up.
+#[test]
+fn the_fill_check_reprobes_as_held_rows_go_inactive() {
+    let toy = Toy::with_dropping_dense_rows(100);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(None);
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "dropping dense rows");
+    let k_max_dim = (toy.n + toy.m + 30) as Index;
+    let stable: Vec<bool> = factored
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.0 == k_max_dim)
+        .map(|p| is_stable_k_max(p, toy.n))
+        .collect();
+    assert!(stable.iter().any(|&b| b), "never stable: {stable:?}");
+    assert!(
+        !stable.last().unwrap(),
+        "the stable layout kept the dropped dense rows to the end: {stable:?}"
     );
 }

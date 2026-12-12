@@ -417,7 +417,7 @@ changes.
   `nnz(L)` is over twice the compact one's. If the compact refactor then
   fails, the reset keeps the stable factor it already had, and the next
   reset goes compact. The check runs again only when
-  the held rows have doubled, and a failed compact factorization leaves the
+  the held rows that are inactive have more than doubled, and a failed compact factorization leaves the
   reset, and the rest of the pass, exactly as on `main`. With 400 dense
   near-active rows the ratio was 42 and a solve took 10.9 s; with the
   check, 2.3 s (0.85 s warm). The linear-solver trait gains `factor_nnz`
