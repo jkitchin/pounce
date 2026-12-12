@@ -465,6 +465,19 @@ region) included. With
 only, and the eliminated rows are held exactly. The lifted limited-memory
 Hessian is not reduced.
 
+Consecutive step QPs keep one reduction (gh#1345). The planner chooses each
+row's eliminated variable from the current coefficients, so on moving
+Jacobians it could reduce each iteration's QP to different variables, and the
+active-set solver then analysed a new KKT pattern every time. The plan a
+reduction made (its fixed variables, its eliminated rows and the side of
+each) is kept and replayed by the next step QP, crossover's step 4 starting
+from step 3's. A replay holds while the same variables are fixed, each
+planned row is still an equality doubleton on the same columns, each
+eliminated variable's coefficient is at least 1/16 of its row's larger one,
+and every check above passes; otherwise the QP is planned afresh. After its
+own steps a replay plans the other rows fresh, so the reduction grows as rows
+come to qualify rather than staying at the size of the first plan.
+
 On the reporter's 50-interval toy (`crates/pounce-algorithm/tests/
 issue1344_coupled_bounds_presolve.rs`), the step-3 QP runs two rank tests
 plain and none with the presolve, stabilization, or both. All four land on the
