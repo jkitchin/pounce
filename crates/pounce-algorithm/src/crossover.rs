@@ -120,6 +120,7 @@ use crate::sqp::line_search::l1_merit_line_search;
 use crate::sqp::options::SqpOptions;
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
+use crate::sqp::qp_presolve::QpPresolve;
 use crate::sqp::result::{SqpResult, SqpStatus};
 use crate::sqp::sqp_alg::{SqpAlgorithm, check_kkt};
 use crate::sqp::warm_start::classify_working_set;
@@ -663,7 +664,6 @@ where
         None => qp_data,
     };
     let step3_stabilized = qp_data.stabilization().is_some();
-    let qp = qp_data.as_qp();
     // The step-3 QP gets whatever the solve has left (gh#1054); a QP that
     // stops on it comes back `TimeLimit`, which is a decline like any other.
     if sqp_opts
@@ -702,18 +702,47 @@ where
     };
     let mut qp_solver = ParametricActiveSetSolver::new(make_backend());
     let eqp_started = std::time::Instant::now();
-    let stabilized = qp_data
-        .stabilized_start(&working, qp.bl, qp.bu)
-        .zip(qp_data.as_standard_qp(qp.bl, qp.bu));
-    let eqp = match stabilized {
-        Some((start, standard)) => match qp_solver.solve(&qp, Some(&start), &eqp_opts) {
-            Ok(sol) if sol.status == QpStatus::Optimal => Ok(qp_data.unlift_solution(sol)),
-            // A stabilized QP that does not solve falls back to the
-            // standard one.
-            _ => qp_solver.solve_with_working_set(&standard, &working, &eqp_opts),
-        },
-        None => qp_solver.solve_with_working_set(&qp, &working, &eqp_opts),
+    // The step-3 solve on `d` from working set `w`, both in `d`'s NLP
+    // dimensions; the result is in them too.
+    let mut solve3 = |d: &SqpQpData, w: &WorkingSet| {
+        let qp = d.as_qp();
+        let stabilized = d
+            .stabilized_start(w, qp.bl, qp.bu)
+            .zip(d.as_standard_qp(qp.bl, qp.bu));
+        match stabilized {
+            Some((start, standard)) => match qp_solver.solve(
+                &qp,
+                Some(&start),
+                &QpOptions {
+                    stabilized_columns: d.stabilized_columns(),
+                    ..eqp_opts.clone()
+                },
+            ) {
+                Ok(sol) if sol.status == QpStatus::Optimal => Ok(d.unlift_solution(sol)),
+                // A stabilized QP that does not solve falls back to the
+                // standard one.
+                _ => qp_solver.solve_with_working_set(&standard, w, &eqp_opts),
+            },
+            None => qp_solver.solve_with_working_set(&qp, w, &eqp_opts),
+        }
     };
+    // `sqp_qp_presolve` (gh#1344): solve the doubleton-reduced QP and map
+    // its solution back.
+    let presolved = sqp_opts
+        .qp_presolve
+        .then(|| QpPresolve::build(&qp_data, &qp_data.bl, &qp_data.bu))
+        .flatten();
+    let eqp = match presolved {
+        Some((pre, reduced)) => {
+            let (kr, mr) = pre.reduced_dims();
+            tracing::debug!(target: "pounce::crossover",
+                "step 3: presolve n={n}→{kr}, m={m}→{mr}");
+            solve3(&reduced, &pre.reduce_working_set(&working))
+                .map(|sol| pre.lift_solution(&qp_data, sol))
+        }
+        None => solve3(&qp_data, &working),
+    };
+    drop(solve3);
     n_qp_solves += 1;
     let eqp_report = EqpReport {
         outcome: eqp.as_ref().map(|sol| sol.status).map_err(Clone::clone),

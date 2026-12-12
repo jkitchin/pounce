@@ -24,6 +24,7 @@ use crate::sqp::line_search::{inf_norm, l1_merit_line_search};
 use crate::sqp::options::{SqpGlobalization, SqpHessianSource, SqpOptions};
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
+use crate::sqp::qp_presolve::QpPresolve;
 use crate::sqp::result::{SqpError, SqpResult, SqpStatus};
 use pounce_common::types::{Index, NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linalg::triplet::GenTMatrix;
@@ -916,6 +917,7 @@ impl SqpAlgorithm {
                     self.hessian_inertia(),
                 ),
             };
+            let qp_data = qp_data.with_presolve(self.opts.qp_presolve);
             // A crossover's step 4 after a stabilized step 3 (gh#1206; see
             // `SqpOptions::stabilization`): σ_k = min(σ_max, KKT residual).
             let qp_data = match crate::crossover::stabilization_sigma(
@@ -3107,6 +3109,27 @@ pub(crate) fn solve_subproblem_qp(
     seed: Option<&IpmSeed>,
     kind: &str,
 ) -> Result<pounce_qp::QpSolution, pounce_qp::QpError> {
+    // `sqp_qp_presolve` (gh#1344): solve the doubleton-reduced QP through
+    // this same function and map its solution back, exactly. The reduced
+    // data never asks for the presolve itself, so this recurses once.
+    if data.presolve()
+        && let Some((pre, reduced)) = QpPresolve::build(data, qp.bl, qp.bu)
+    {
+        let (kr, mr) = pre.reduced_dims();
+        tracing::debug!(target: "pounce::sqp::qp",
+            "{kind}: presolve n={}→{kr}, m={}→{mr}", data.n, data.m);
+        let warm_r = warm.map(|w| pre.reduce_working_set(w));
+        let sol = solve_subproblem_qp(
+            solver,
+            &reduced,
+            reduced.as_qp(),
+            warm_r.as_ref(),
+            opts,
+            seed,
+            kind,
+        )?;
+        return Ok(pre.lift_solution(data, sol));
+    }
     let started = std::time::Instant::now();
     let guards_before = solver.rank_guard_calls();
     let split_before = solver.linsol_time_split();
@@ -3134,7 +3157,13 @@ pub(crate) fn solve_subproblem_qp(
         )
         .zip(data.as_standard_qp(qp.bl, qp.bu));
     if let Some((start, standard)) = stabilized {
-        let sol = solver.solve(&qp, Some(&start), opts);
+        // The residual columns are condensed out of every factorization and
+        // left out of the inertia shifts (gh#1344).
+        let stab_opts = QpOptions {
+            stabilized_columns: data.stabilized_columns(),
+            ..opts.clone()
+        };
+        let sol = solver.solve(&qp, Some(&start), &stab_opts);
         let elapsed = started.elapsed();
         match &sol {
             Ok(s) => tracing::debug!(target: "pounce::sqp::qp",

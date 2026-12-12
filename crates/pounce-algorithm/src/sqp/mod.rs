@@ -23,6 +23,7 @@ pub mod line_search;
 pub mod options;
 pub mod problem;
 pub mod qp_assembly;
+pub(crate) mod qp_presolve;
 pub mod result;
 pub mod sqp_alg;
 pub mod warm_start;

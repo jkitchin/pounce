@@ -267,6 +267,13 @@ pub struct SqpOptions {
     /// whose step QPs are its step-3 QP's size and shape. `false` (the
     /// default) leaves the QP options as given.
     pub step_qp_lean_schur: bool,
+
+    /// `sqp_qp_presolve` (gh#1344): solve every step QP of this run through
+    /// the QP-level doubleton-equality presolve
+    /// ([`crate::sqp::qp_presolve`]), which eliminates fixed variables and
+    /// two-variable equality rows exactly and intersects the coupled bounds
+    /// onto one survivor. `false` (the default) solves the QP as built.
+    pub qp_presolve: bool,
 }
 
 impl Default for SqpOptions {
@@ -295,6 +302,7 @@ impl Default for SqpOptions {
             stabilization: 0.0,
             step_qp_max_stall_iters: None,
             step_qp_lean_schur: false,
+            qp_presolve: false,
         }
     }
 }

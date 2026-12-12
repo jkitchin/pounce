@@ -325,7 +325,11 @@ impl ParametricActiveSetSolver {
                 // to the soft `QpStatus::TimeLimit`.
                 return Err(QpError::DeadlineExpired);
             }
-            kkt.add_h_diagonal_shift(n_h_rows, next - current);
+            kkt.add_h_diagonal_shift_except(
+                n_h_rows,
+                next - current,
+                self.linsol.stabilized_columns(),
+            );
             current = next;
             if rung < start_rung {
                 next *= opts.inertia_shift_factor;
@@ -1329,8 +1333,12 @@ impl ParametricActiveSetSolver {
         // block further down for how it is used.
         let refined_ray: Option<Vec<Number>> = if delta > 0.0 && opts.certify_recession_ray {
             let mut r = vec![0.0; qp.n + qp.m];
-            for (ri, &xi) in r.iter_mut().zip(rhs[..qp.n].iter()) {
-                *ri = delta * xi;
+            let skip = self.linsol.stabilized_columns();
+            for (i, (ri, &xi)) in r.iter_mut().zip(rhs[..qp.n].iter()).enumerate() {
+                // Not on a stabilized residual column: the shift skipped it.
+                if !skip.is_some_and(|(s, e)| (s..e).contains(&i)) {
+                    *ri = delta * xi;
+                }
             }
             self.linsol.resolve(&mut r).ok().map(|()| {
                 r.truncate(qp.n);
@@ -3157,6 +3165,32 @@ impl ParametricActiveSetSolver {
                     true,
                 ));
             }
+            // An optimum that misses `feas_tol` only by the seed's own
+            // residual: the warm loop steps with a zero right-hand side on
+            // the active rows, so whatever a seed violates them by survives
+            // the whole pass. Phase 1 leaves ~1e-9 on an equality, and on
+            // gh#1344's degenerate collocation QP that missed `feas_tol =
+            // 1e-9` by 30% on every seed and turned a solved QP into
+            // `MaxIter`. Re-pin the optimum's working set — an exact solve on
+            // its active rows, the warm start `solve_with_working_set` uses —
+            // and re-solve once from there. Only a recovery that would
+            // otherwise be discarded takes this.
+            let rec = if rec.status == QpStatus::Optimal
+                && !self.original_qp_feasible(qp, &rec.x, opts.feas_tol)
+                && self.original_qp_feasible(qp, &rec.x, REPIN_MAX_MISS * opts.feas_tol)
+            {
+                match self.repinned_recovery(qp, &rec.working, opts) {
+                    Ok(Some(again)) => {
+                        spent.add_work(&again.stats);
+                        again
+                    }
+                    Ok(None) => rec,
+                    Err(QpError::DeadlineExpired) => return Err(QpError::DeadlineExpired),
+                    Err(_) => rec,
+                }
+            } else {
+                rec
+            };
             if rec.status == QpStatus::Optimal
                 && self.original_qp_feasible(qp, &rec.x, opts.feas_tol)
             {
@@ -3751,6 +3785,29 @@ impl ParametricActiveSetSolver {
     /// variable bound to within `feas_tol`. Used to confirm a phase-2
     /// recovery re-solve landed on a genuinely feasible point before its
     /// `Optimal` status is trusted over a false `Infeasible`.
+    /// The re-solve of an elastic recovery pass whose optimum missed
+    /// `feas_tol` (gh#1344): from `working` pinned exactly, on the same
+    /// path the pass took. `None` when the pin is unusable.
+    fn repinned_recovery(
+        &mut self,
+        qp: &QpProblem,
+        working: &crate::working_set::WorkingSet,
+        opts: &QpOptions,
+    ) -> Result<Option<QpSolution>, QpError> {
+        let ws = match self.warm_start_from_working_set(qp, working, opts) {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(_)) => return Err(QpError::DeadlineExpired),
+            Err(e) if e.is_recoverable_factorization_failure() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let out = if opts.use_schur_updates {
+            self.solve_general_schur(qp, Some(&ws), opts)
+        } else {
+            self.solve_general(qp, Some(&ws), opts)
+        };
+        out.map(Some)
+    }
+
     fn original_qp_feasible(&self, qp: &QpProblem, x: &[Number], feas_tol: Number) -> bool {
         let ax = a_times_x(qp.a, x, qp.m);
         for i in 0..qp.m {
@@ -4421,9 +4478,16 @@ impl ParametricActiveSetSolver {
             // on feral 0.19 — the pivots, not the vertex, decided it.
             if stationary
                 && rank_repair_budget > 0
-                && active_stationarity_residual(qp, &working, &x, &p, &rhs, schur.shift())
-                    > Number::EPSILON.sqrt()
-                        * (1.0 + rhs_backup[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs())))
+                && active_stationarity_residual(
+                    qp,
+                    &working,
+                    &x,
+                    &p,
+                    &rhs,
+                    schur.shift(),
+                    self.linsol.stabilized_columns(),
+                ) > Number::EPSILON.sqrt()
+                    * (1.0 + rhs_backup[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs())))
                 && self.prune_dependent_active(qp, &mut working, &mut n_changes)
             {
                 if trace {
@@ -5018,6 +5082,15 @@ const RANK_REL_TOL: Number = 1e-9;
 /// cycle that the working set alone would call closed.
 const CYCLE_REPEAT_LIMIT: u32 = 5;
 
+/// How far past `feas_tol` an elastic recovery optimum may sit and still be
+/// re-pinned and re-solved rather than discarded (gh#1344). The re-pin is for
+/// a seed's own residual surviving the pass — 1.3–4× `feas_tol` on the
+/// issue's QP. A miss larger than this is a different point, not a residual:
+/// re-solving those too (no cap) moved seven `algorithm=active-set-sqp`
+/// fixture-legs, `jit1_node` (L-BFGS) from `Solve_Succeeded` at 32 iterations
+/// to `Search_Direction_Becomes_Too_Small` at a worse objective among them.
+const REPIN_MAX_MISS: Number = 100.0;
+
 /// Two objective values equal to round-off: within 64 ulps of the larger
 /// magnitude (floored at 1). Used by the stationarity prune's cycle guard,
 /// where the objective between visits to the same working set was measured
@@ -5118,12 +5191,15 @@ fn active_stationarity_residual(
     p: &[Number],
     rhs: &[Number],
     delta: Number,
+    stabilized: Option<(usize, usize)>,
 ) -> Number {
     let (n, m) = (qp.n, qp.m);
     let hp = h_times_x(qp.h, p);
     let hx = h_times_x(qp.h, x);
+    // The shift skips a stabilized subproblem's residual columns (gh#1344).
+    let shifted = |i: usize| !stabilized.is_some_and(|(s, e)| (s..e).contains(&i));
     let mut r: Vec<Number> = (0..n)
-        .map(|i| hp[i] + delta * p[i] + hx[i] + qp.g[i])
+        .map(|i| hp[i] + if shifted(i) { delta * p[i] } else { 0.0 } + hx[i] + qp.g[i])
         .collect();
     let (ir, jc, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
     for k in 0..ir.len() {
@@ -6141,6 +6217,7 @@ impl QpSolver for ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         // The second-order pass sits *here*, outside `solve_scoped`, for two
         // reasons. It is the one place every route through the engine — box,
         // equality-only, equality-plus-bounds, general, Schur, elastic,
@@ -6162,6 +6239,7 @@ impl QpSolver for ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         let out = self.solve_parametric_scoped(qp_prev, sol_prev, qp_new, opts);
         let mut out = soften_deadline(qp_new, Some(&sol_prev.x), out);
         // Every route through `solve_parametric_scoped` stamps its own source,
@@ -6186,6 +6264,7 @@ impl QpSolver for ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         let out = self.solve_with_working_set_scoped(qp, working, opts);
         soften_deadline(qp, None, out)
     }
@@ -6613,6 +6692,7 @@ impl ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<Option<QpSolution>, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         self.pin_prunes = false;
         let pinned = self.warm_start_from_working_set(qp, working, opts);
         self.pin_prunes = true;
