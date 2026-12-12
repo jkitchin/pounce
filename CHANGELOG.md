@@ -439,9 +439,25 @@ changes.
   that comes to at most two factorizations and two symbolic analyses more
   than `main` per solve, and on the issue's toy to 1 symbolic analysis
   where `main` makes 11.
-  Below the gate, nothing changes. The issue's P5 (replaying
-  `sqp_qp_presolve`'s doubleton plan across SQP iterations) is not part of
-  this change.
+  Below the gate, nothing changes. The issue's P5 is the next entry.
+- **`sqp_qp_presolve` replays its elimination plan across step QPs
+  (gh#1345 P5).** The doubleton presolve chooses, row by row, which rows to
+  eliminate and which of each row's two variables goes, from the current
+  coefficients. Consecutive SQP step QPs have moving Jacobians, so it could
+  choose differently each iteration and hand the active-set solver a
+  reduced QP on other variables, with a fresh symbolic analysis of its KKT
+  system each time (on the issue's collocation model ~15 columns drifted
+  per iteration). The plan a reduction made (its fixed variables, its
+  eliminated rows and the side of each) is now kept on the QP solver and
+  replayed by the next step QP on it, crossover's step 4 starting from step
+  3's, so the reduced QP keeps its variables and rows. A replay holds only
+  while the same variables are fixed, each planned row is still an equality
+  doubleton on the same two columns, each eliminated variable's
+  coefficient is at least 1/16 of the row's larger one, and every check the
+  fresh planner applies passes; otherwise the reduction is planned afresh.
+  Every check is one the fresh planner makes too, so a replayed reduction
+  is as exact as a fresh one, and every lifted answer still passes the full
+  QP's KKT test. Only runs with `sqp_qp_presolve=yes` change.
 - **Stabilized step QPs are factored unlifted (gh#1344).** Under
   `crossover_stabilization`, the active-set QP now eliminates the residual
   columns `r` from every KKT before the backend sees it
