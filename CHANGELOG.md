@@ -355,7 +355,9 @@ changes.
   (gh#1345).** Above `SOFT_DROP_MIN_DIM` (`n + m >= 5000`), K_max now gets a
   bound slot only for a bound that is active or near-active at the warm start
   (within 10% of its box span, or of `max(|bound|, 1)` when one-sided). It
-  used to get one for every bounded variable. A far bound that enters later
+  used to get one for every bounded variable. This applies when the QP's
+  Hessian is declared PSD and the linear solver reports its fill (FERAL);
+  an indefinite step QP, or MA57, keeps the old layout exactly. A far bound that enters later
   is admitted at a reset, and K_max grows. One growth admits every bound
   active or near-active at that point, and the third admits every bounded
   variable, so K_max grows at most three times however many far bounds enter
@@ -376,26 +378,30 @@ changes.
   ~225 ms to ~43 ms, with the same optimum. The new K_max is the old matrix
   plus explicit zeros. FERAL can refuse a live row's explicit-zero diagonal
   (gh#1083), so a stable K_max that factors singular is tried on the
-  compact layout. One that fails on inertia, as on a nonconvex step QP, runs
-  the inertia-shift ladder on its own pattern, and goes compact only if that
-  ladder is exhausted. If the compact layout factors, the stable layout is given up for the
-  pass and for later solves on the same solver. If it fails too, the working
-  set is rank-deficient, the reset continues on the compact matrix as
-  before, and the next reset tries the stable layout again. FERAL's
-  zero-pivot re-check under a reused scaling, off in the active-set wrapper
-  since gh#1076, is on for the stable layout's unshifted factorization,
-  because that pattern now repeats and FERAL's scaling cache hits on it.
-  A stable K_max refused over `POUNCE_FERAL_MAX_FACTOR_BYTES` lifts the
-  refusal it latched and falls back to the compact layout, which solved on
-  `main`. The stable layout also carries inactive general rows with zero
-  values, and their fill is paid at every reset. When it holds such rows, the
-  first reset factors the compact layout too and gives the stable one up if
-  its `nnz(L)` is over twice the compact one's. With 400 dense near-active
-  rows that was 42× the entries and a 10.9 s solve; with the check, 2.3 s
-  (0.85 s warm). The linear-solver trait gains `factor_nnz` and
-  `reports_factor_nnz`. FERAL reports both. On other backends the check,
-  and its extra factorization, is skipped. A check that ends without a
-  comparison is not repeated.
+  compact layout; if that factors, the stable layout is given up for the
+  pass and for later solves on the same solver. A stable K_max that fails on
+  inertia runs the inertia-shift ladder on its own pattern and goes compact
+  only if that ladder is exhausted; if the compact ladder fails too, the
+  stable layout is off for the rest of the pass. FERAL's zero-pivot
+  re-check under a reused scaling, off in the active-set wrapper since
+  gh#1076, is on for the stable layout's unshifted factorization, because
+  that pattern now repeats and FERAL's scaling cache hits on it. A stable
+  K_max refused over `POUNCE_FERAL_MAX_FACTOR_BYTES` lifts the refusal it
+  latched and falls back to the compact layout, which solved on `main`.
+  The stable layout also carries inactive general rows with zero values,
+  and their fill is paid at every reset. When it holds such rows, a reset
+  factors the compact layout first and gives the stable one up if its
+  `nnz(L)` is over twice the compact one's. The check runs again only when
+  the held rows have doubled, and a failed compact factorization leaves the
+  reset, and the rest of the pass, exactly as on `main`. With 400 dense
+  near-active rows the ratio was 42 and a solve took 10.9 s; with the
+  check, 2.3 s (0.85 s warm). The linear-solver trait gains `factor_nnz`
+  and `reports_factor_nnz`, which FERAL implements. All of this applies
+  only when the QP's Hessian is declared PSD and the backend reports its
+  fill: an indefinite step QP, or MA57, keeps `main`'s layout exactly. Per
+  solve, against `main`'s layout, the stable layout costs at most two
+  factorizations and two symbolic analyses more, and on the issue's toy
+  makes 1 symbolic analysis where `main` makes 11.
   Below the gate, nothing
   changes. The issue's P5 (replaying the doubleton plan across SQP
   iterations) needs gh#1344's `sqp_qp_presolve`, which does not exist yet.

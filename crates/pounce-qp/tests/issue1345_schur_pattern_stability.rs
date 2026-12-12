@@ -60,6 +60,9 @@ struct Recording {
     /// What a `refuse_zero_diag` refusal reports: `Singular`, or
     /// `WrongInertia` as gh#1083's fixture did at every inertia shift.
     refuse_as: ESymSolverStatus,
+    /// Factorizations (by index, counted from 0) reported `WrongInertia`
+    /// whatever the matrix: a reset that no shift on either layout repairs.
+    fail_window: Option<std::ops::Range<usize>>,
 }
 
 impl SparseSymLinearSolverInterface for Recording {
@@ -87,7 +90,12 @@ impl SparseSymLinearSolverInterface for Recording {
         number_of_neg_evals: Index,
     ) -> ESymSolverStatus {
         if new_matrix {
+            let k = self.factored.lock().unwrap().len();
             self.factored.lock().unwrap().push(self.current.clone());
+            if self.fail_window.as_ref().is_some_and(|w| w.contains(&k)) {
+                self.recheck_log.lock().unwrap().push(self.recheck);
+                return ESymSolverStatus::WrongInertia;
+            }
             self.recheck_log.lock().unwrap().push(self.recheck);
             if let Some(n) = self.refuse_zero_diag {
                 let (_, irn, jcn) = &self.current;
@@ -183,6 +191,7 @@ fn recording_full(
         recheck_log: Arc::clone(&recheck_log),
         hide_nnz,
         refuse_as,
+        fail_window: None,
     };
     (
         ParametricActiveSetSolver::new(Box::new(backend)),
@@ -227,7 +236,7 @@ impl Toy {
     /// equality: the warm working set is then rank-deficient in either
     /// layout, the case the active-set loop repairs (gh#1076).
     fn with_rows(duplicate_row: bool) -> Self {
-        Self::build(duplicate_row, 0)
+        Self::build(duplicate_row, 0, 0)
     }
 
     /// With `dense` rows appended: `sum x_j <= 0.05` over `j >= 1000`, each
@@ -235,13 +244,21 @@ impl Toy {
     /// optimum leaves those `x_j` at zero), so the stable K_max carries their
     /// full rows, with zero values, and the compact one does not.
     fn with_dense_rows(dense: usize) -> Self {
-        Self::build(false, dense)
+        Self::build(false, dense, 0)
     }
 
-    fn build(duplicate_row: bool, dense: usize) -> Self {
+    /// With `entering` more rows `x_{2j} <= 0.5`, `j < entering`: the
+    /// objective pushes those `x_{2j}` towards 5, so the rows activate one or
+    /// a few at a time across resets, and the stable layout's held rows grow
+    /// at nearly every reset.
+    fn with_entering_rows(dense: usize, entering: usize) -> Self {
+        Self::build(false, dense, entering)
+    }
+
+    fn build(duplicate_row: bool, dense: usize, entering: usize) -> Self {
         let (n, m0) = (4000usize, 2000usize);
         let m_eq = m0 + usize::from(duplicate_row);
-        let m = m_eq + dense;
+        let m = m_eq + dense + entering;
         assert!(n + m >= SOFT_DROP_MIN_DIM);
         let h_space = SymTMatrixSpace::new(
             n as Index,
@@ -255,7 +272,12 @@ impl Toy {
             g[2 * j] = -10.0;
         }
         let (mut ai, mut aj, mut av) = (Vec::new(), Vec::new(), Vec::new());
-        for r in m_eq..m {
+        for j in 0..entering {
+            ai.push((m_eq + dense + j + 1) as Index);
+            aj.push((2 * j + 1) as Index);
+            av.push(1.0);
+        }
+        for r in m_eq..m_eq + dense {
             for c in 1000..n {
                 ai.push((r + 1) as Index);
                 aj.push((c + 1) as Index);
@@ -285,7 +307,17 @@ impl Toy {
             a,
             g,
             bl: (0..m).map(|r| if r < m_eq { 0.0 } else { -1e20 }).collect(),
-            bu: (0..m).map(|r| if r < m_eq { 0.0 } else { 0.05 }).collect(),
+            bu: (0..m)
+                .map(|r| {
+                    if r < m_eq {
+                        0.0
+                    } else if r < m_eq + dense {
+                        0.05
+                    } else {
+                        0.5
+                    }
+                })
+                .collect(),
             xl,
             xu: vec![10.0; n],
         }
@@ -718,71 +750,6 @@ fn a_stable_k_max_with_modest_fill_is_kept_and_not_rechecked() {
     );
 }
 
-/// gh#1345 review 4: a backend that cannot report `nnz(L)` (MA57) must not
-/// pay for the fill check's compact probe. It used to probe at every reset
-/// that held an inactive general row, because the check never counted as
-/// passed: twice `main`'s factorizations, on alternating patterns. Now no
-/// probe runs, and every factorization is the stable layout.
-#[test]
-fn a_backend_without_fill_reports_is_never_probed() {
-    let toy = Toy::with_dense_rows(1);
-    let qp = toy.qp();
-    let ws = toy.warm_start();
-    let (mut solver, factored, _) = recording_full(None, ESymSolverStatus::Singular, true);
-    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
-    assert_eq!(sol.status, QpStatus::Optimal);
-    assert_same_point(&sol, &reference(&qp, &ws), "no nnz");
-    let pats = factored.lock().unwrap().clone();
-    assert!(pats.len() > 3);
-    assert!(
-        pats.iter().all(|p| is_stable_k_max(p, toy.n)),
-        "a compact probe ran: {:?}",
-        pats.iter()
-            .map(|p| is_stable_k_max(p, toy.n))
-            .collect::<Vec<_>>()
-    );
-}
-
-/// gh#1345 review 4: on an indefinite step QP the unshifted K_max fails
-/// on inertia in either layout. The compact retry used to run at every such
-/// reset and fail the same way, the ladder then ran on the compact pattern,
-/// and the next reset did it all again: one factorization more than `main`
-/// each time, on alternating patterns. Now the ladder runs on the stable
-/// K_max and every factorization, shifted or not, is the stable layout.
-#[test]
-fn an_indefinite_k_max_keeps_the_stable_layout_through_the_inertia_ladder() {
-    let mut toy = Toy::new();
-    // Curvature -4 on twenty odd variables far from the pushed ones: along
-    // `x_{2r+1} = t, x_{2r} = -t` the objective is `t^2 - 2 t^2 < 0`, so the
-    // reduced Hessian of the warm working set is indefinite.
-    let mut hv = vec![2.0; toy.n];
-    for r in 1500..1520 {
-        hv[2 * r + 1] = -4.0;
-    }
-    toy.h.set_values(&hv);
-    let mut qp = toy.qp();
-    qp.hessian_inertia = HessianInertia::Indefinite;
-    let ws = toy.warm_start();
-    let (mut solver, factored) = recording(None);
-    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
-    assert_eq!(sol.status, QpStatus::Optimal);
-    let pats = factored.lock().unwrap().clone();
-    // The K_max factorizations, by dimension: `n + m + 30` in either
-    // layout. The negative-curvature path factors a compact active-set KKT
-    // of its own (`n + |W|`), which is not the Schur path's.
-    let k_max_dim = (toy.n + toy.m + 30) as Index;
-    let stable: Vec<bool> = pats
-        .iter()
-        .filter(|p| p.0 == k_max_dim)
-        .map(|p| is_stable_k_max(p, toy.n))
-        .collect();
-    assert!(stable.len() > 3);
-    assert!(
-        stable.iter().all(|&b| b),
-        "compact K_max factorizations on an indefinite QP: {stable:?}"
-    );
-}
-
 /// The branch review 4's change leaves to the compact layout: a stable K_max
 /// whose inertia ladder is exhausted, gh#1083's explicit-zero hazard as it
 /// showed (inertia control out to `δ = 1e14`). The backend reports
@@ -821,4 +788,137 @@ fn a_stable_k_max_whose_inertia_ladder_is_exhausted_falls_back_to_compact() {
     solver.solve(&qp, Some(&ws), &opts).unwrap();
     let pats = factored.lock().unwrap().clone();
     assert!(pats[first..].iter().all(|p| !is_stable_k_max(p, toy.n)));
+}
+
+/// One solve's factorizations: how many, and how many symbolic analyses
+/// they cost, counted as pattern switches (a factorization whose pattern
+/// differs from the one before it, the first included). FERAL keeps one
+/// symbolic analysis, so a switch is a fresh analysis.
+fn count(pats: &[Pattern]) -> (usize, usize) {
+    let switches = pats
+        .iter()
+        .enumerate()
+        .filter(|&(i, p)| i == 0 || *p != pats[i - 1])
+        .count();
+    (pats.len(), switches)
+}
+
+fn solve_counted(qp: &QpProblem, ws: &QpWarmStart, hide_nnz: bool) -> (QpSolution, Vec<Pattern>) {
+    let (mut solver, factored, _) = recording_full(None, ESymSolverStatus::Singular, hide_nnz);
+    let sol = solver.solve(qp, Some(ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    let pats = factored.lock().unwrap().clone();
+    (sol, pats)
+}
+
+/// gh#1345 review 5: factorizations and symbolic analyses per solve, this
+/// branch against `main`'s layout, on each class a review round found a
+/// cost in. `main`'s layout is the same solve on a backend that reports no
+/// fill (`hide_nnz`): the stable layout is gated off there and the Schur
+/// path builds `for_problem`'s K_max, `main`'s, through `main`'s reset
+/// sequence. The bound: at most two factorizations and two symbolic
+/// analyses more than `main` per solve (the fill check's compact probe and
+/// the stable attempt, once; a refusal then leaves `main`'s sequence), where
+/// a kept stable layout analyses once or twice against `main`'s once per
+/// reset. The indefinite QP and the backend
+/// without fill reports are gated off and must match `main` exactly.
+#[test]
+fn factorizations_per_solve_stay_within_two_of_mains_layout() {
+    let mut indefinite = Toy::new();
+    let mut hv = vec![2.0; indefinite.n];
+    for r in 1500..1520 {
+        hv[2 * r + 1] = -4.0;
+    }
+    indefinite.h.set_values(&hv);
+    let cases: Vec<(&str, Toy, bool)> = vec![
+        ("issue toy", Toy::new(), false),
+        ("1 dense row", Toy::with_dense_rows(1), false),
+        ("100 dense rows", Toy::with_dense_rows(100), false),
+        ("rank-deficient", Toy::with_rows(true), false),
+        ("rows entering", Toy::with_entering_rows(1, 20), false),
+        ("rank-deficient, dense row", Toy::build(true, 1, 0), false),
+        ("indefinite", indefinite, true),
+    ];
+    for (what, toy, gated_off) in &cases {
+        let mut qp = toy.qp();
+        if *gated_off {
+            qp.hessian_inertia = HessianInertia::Indefinite;
+        }
+        let ws = toy.warm_start();
+        let (sol_main, pats_main) = solve_counted(&qp, &ws, true);
+        let (sol, pats) = solve_counted(&qp, &ws, false);
+        assert_same_point(&sol, &sol_main, what);
+        let (f_main, s_main) = count(&pats_main);
+        let (f, s) = count(&pats);
+        println!(
+            "COUNT {what}: main layout {f_main} factorizations / {s_main} analyses, branch {f} / {s}"
+        );
+        if *gated_off {
+            assert_eq!(pats, pats_main, "{what}: not main's layout");
+        } else {
+            assert!(
+                f <= f_main + 2,
+                "{what}: {f} factorizations, main's layout {f_main}"
+            );
+            assert!(
+                s <= s_main + 2,
+                "{what}: {s} symbolic analyses, main's layout {s_main}"
+            );
+        }
+    }
+    // A backend without fill reports, on the class that probes: gated off.
+    let toy = Toy::with_dense_rows(1);
+    let (qp, ws) = (toy.qp(), toy.warm_start());
+    let (_, pats) = solve_counted(&qp, &ws, true);
+    assert!(pats.iter().all(|p| !is_stable_k_max(p, toy.n)));
+}
+
+/// gh#1345 review 5: a reset that fails on both layouts — the stable ladder
+/// exhausted, then the compact one — used to put the stable layout back for
+/// the next reset, so every such reset paid two full ladders. The stable
+/// layout is now given up for the rest of the pass. The working set has a
+/// duplicated row, and the backend reports `WrongInertia` for the first
+/// reset's two ladders, as a rank-deficient set can instead of `Singular`;
+/// the caller's rank repair prunes the row and resets again, and that reset
+/// and every one after it are on the compact layout.
+#[test]
+fn a_reset_failing_on_both_layouts_gives_the_stable_layout_up_for_the_pass() {
+    let toy = Toy::with_rows(true);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let opts = schur_opts();
+    let ladder = 1 + opts.inertia_max_shifts as usize;
+    let window = 0..2 * ladder;
+    let factored = Arc::new(Mutex::new(Vec::new()));
+    let backend = Recording {
+        inner: FeralSolverInterface::new(),
+        current: (0, Vec::new(), Vec::new()),
+        factored: Arc::clone(&factored),
+        refuse_zero_diag: None,
+        recheck: false,
+        recheck_log: Arc::new(Mutex::new(Vec::new())),
+        hide_nnz: false,
+        refuse_as: ESymSolverStatus::Singular,
+        fail_window: Some(window.clone()),
+    };
+    let mut solver = ParametricActiveSetSolver::new(Box::new(backend));
+    let sol = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "both layouts failed");
+    // K_max factorizations only: the prune's rank probe factors its own
+    // matrices.
+    let k_max_dim = (toy.n + toy.m + 30) as Index;
+    let stable: Vec<bool> = factored
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.0 == k_max_dim)
+        .map(|p| is_stable_k_max(p, toy.n))
+        .collect();
+    assert!(stable.len() > window.end, "{stable:?}");
+    assert!(stable[..ladder].iter().all(|&b| b));
+    assert!(
+        stable[ladder..].iter().all(|&b| !b),
+        "the stable layout came back after a reset failed on both: {stable:?}"
+    );
 }

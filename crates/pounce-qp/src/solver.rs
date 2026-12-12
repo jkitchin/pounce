@@ -4115,8 +4115,10 @@ impl ParametricActiveSetSolver {
         } else {
             self.schur_layout.as_ref()
         };
-        let mut schur = crate::schur::SchurState::for_problem_at(qp, &x, &working, prior)
-            .with_lean_backsolves(opts.schur_lean_backsolves);
+        let reports_fill = self.linsol.reports_factor_nnz();
+        let mut schur =
+            crate::schur::SchurState::for_problem_at(qp, &x, &working, prior, reports_fill)
+                .with_lean_backsolves(opts.schur_lean_backsolves);
         self.schur_reset_rank_repaired(
             &mut schur,
             qp,

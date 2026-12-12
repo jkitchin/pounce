@@ -1154,7 +1154,7 @@ fn below_the_gate_the_layout_is_unchanged() {
     let qp = rq.qp(HessianInertia::Indefinite);
     let w = WorkingSet::cold(8, 3);
     let x = vec![0.0; 8];
-    let at = SchurState::for_problem_at(&qp, &x, &w, None);
+    let at = SchurState::for_problem_at(&qp, &x, &w, None, true);
     let plain = SchurState::for_problem(&qp);
     assert!(!at.is_pattern_stable());
     assert!(at.layout().is_none());

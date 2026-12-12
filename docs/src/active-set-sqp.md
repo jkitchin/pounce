@@ -236,12 +236,15 @@ but every working-set change repeats the full symbolic analysis, which
 measured 32% of runtime on Q25FV47.
 
 From `n + m ≥ 5000` the Schur path keeps `K_max` on one sparsity pattern
-(gh#1345). It holds a bound slot only for bounds that are active or within
+(gh#1345), when the step QP's Hessian is declared positive semidefinite and
+the linear solver is FERAL. It holds a bound slot only for bounds that are active or within
 10% of their box at the warm start, adding one at the next refactorization
 if a far bound enters. Every slot keeps the same entries in every state, so
 a refactorization after adds and drops reuses the linear solver's symbolic
 analysis, and consecutive step QPs of the same size share the layout. On a
 40 000-variable test QP this took the first solve from about 2.8 s to 0.7 s.
+Where the pattern would carry much more fill than the solver needs (many
+dense inequality rows near their bounds), it is dropped after one comparison.
 
 Left unset, it follows the size of the step QP: on when `n + m ≥ 500`,
 off below (gh#1054). Measured on all 138 Maros-Mészáros problems through
