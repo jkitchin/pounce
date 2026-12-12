@@ -172,6 +172,16 @@ fn rows_of(m: usize, a: &pounce_linalg::triplet::GenTMatrix) -> Vec<Vec<(usize, 
         .collect()
 }
 
+/// The scale of a feasibility tolerance on `lo ≤ · ≤ up`: the larger finite
+/// side, at least 1. An infinite side is the ±1e19 sentinel and must not
+/// enter it, or a one-sided row or bound would tolerate any violation.
+fn bound_scale(lo: Number, up: Number) -> Number {
+    let finite = |v: Number, is: bool| if is { v.abs() } else { 0.0 };
+    finite(lo, finite_lo(lo))
+        .max(finite(up, finite_up(up)))
+        .max(1.0)
+}
+
 /// Whether a lifted optimum is a KKT point of the full QP `data` with row
 /// bounds `bl` / `bu`: primal feasible on every row and bound, and
 /// stationary, `Hp + g + Jᵀλ − z ≈ 0`, to [`LIFT_KKT_SLACK`] times the QP
@@ -210,7 +220,7 @@ pub(crate) fn lifted_is_kkt(
     }
     for i in 0..m {
         let slack = stab * (lam[i].abs() + lam0.map_or(0.0, |l| l[i].abs()));
-        let tol = feas * bl[i].abs().max(bu[i].abs()).max(1.0) + slack;
+        let tol = feas * bound_scale(bl[i], bu[i]) + slack;
         if !(jp[i] >= bl[i] - tol && jp[i] <= bu[i] + tol) {
             return false;
         }
@@ -218,7 +228,7 @@ pub(crate) fn lifted_is_kkt(
     let g_inf = data.g[..n].iter().fold(0.0, |a: Number, v| a.max(v.abs()));
     let stat = LIFT_KKT_SLACK * opts.opt_tol * g_inf.max(hp_inf).max(1.0);
     (0..n).all(|v| {
-        let tol = feas * data.xl[v].abs().max(data.xu[v].abs()).max(1.0);
+        let tol = feas * bound_scale(data.xl[v], data.xu[v]);
         let res = r[v] + data.g[v] - z[v];
         p[v] >= data.xl[v] - tol && p[v] <= data.xu[v] + tol && res.abs() <= stat
     })
@@ -1215,5 +1225,60 @@ mod tests {
                 "{rows:?}"
             );
         }
+    }
+
+    /// Review of gh#1344: the lifted-answer KKT test scaled its feasibility
+    /// tolerance by `max(|lo|, |up|)`, which on a one-sided row or bound is
+    /// the 1e19 sentinel, so it accepted any violation of `J_i p ≥ 0` or
+    /// `p_v ≥ 0`. Each step below is stationary (`Hp + g + Jᵀλ − z = 0`)
+    /// and violates only a one-sided constraint, so only the feasibility
+    /// test can reject it.
+    #[test]
+    fn the_kkt_test_rejects_a_violated_one_sided_row_or_bound() {
+        let opts = QpOptions::sqp_subproblem();
+        let (base, _) = solve(&pair_rows(&[(1.0, -1.0, 0.0)]));
+        let with = |x: Vec<Number>, lambda_g: Vec<Number>, lambda_x: Vec<Number>| QpSolution {
+            x,
+            lambda_g,
+            lambda_x,
+            ..base.clone()
+        };
+        // `x0 − x1 = 0` and `x0 + x1 ≥ 0`, `H = I`, `g = 0`, `x` free.
+        let row = SqpQpData::build(
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, INF],
+            &[NLP_LOWER_BOUND_INF; 2],
+            &[INF; 2],
+            Triplet {
+                n_rows: 2,
+                n_cols: 2,
+                irow: vec![1, 1, 2, 2],
+                jcol: vec![1, 2, 1, 2],
+                vals: vec![1.0, -1.0, 1.0, 1.0],
+            },
+            Triplet {
+                n_rows: 2,
+                n_cols: 2,
+                irow: vec![1, 2],
+                jcol: vec![1, 2],
+                vals: vec![1.0, 1.0],
+            },
+            HessianInertia::Psd,
+        );
+        // p = (−1, −1): Hp = (−1, −1) cancelled by λ = (0, 1); row 2 is −2.
+        let bad = with(vec![-1.0, -1.0], vec![0.0, 1.0], vec![0.0, 0.0]);
+        assert!(!lifted_is_kkt(&row, &row.bl, &row.bu, &bad, &opts));
+        let good = with(vec![0.0, 0.0], vec![0.0, 0.0], vec![0.0, 0.0]);
+        assert!(lifted_is_kkt(&row, &row.bl, &row.bu, &good, &opts));
+
+        // `p_0 ≥ 0` with no upper bound, `p_1` free, the equality row.
+        let mut bound = pair_rows(&[(1.0, -1.0, 0.0)]);
+        bound.xl[0] = 0.0;
+        // p = (−1, −1): Hp = (−1, −1) cancelled by λ = −1 and z = (−2, 0).
+        let bad = with(vec![-1.0, -1.0], vec![-1.0], vec![-2.0, 0.0]);
+        assert!(!lifted_is_kkt(&bound, &bound.bl, &bound.bu, &bad, &opts));
     }
 }
