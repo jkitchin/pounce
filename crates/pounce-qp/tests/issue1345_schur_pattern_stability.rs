@@ -1272,3 +1272,44 @@ fn a_refused_layout_is_mains_when_far_bounds_enter() {
         "refusing solve {got1:?} against main's {main1:?}"
     );
 }
+
+/// gh#1345 review 12: the other branch of the fill fallback. The compact
+/// refactor fails (the window over its ladder) and the stable refactor of
+/// the matrix that just factored fails too (one factorization more in the
+/// window). The reset ends with the compact ladder's error and the stable
+/// layout off. The backend's failures leave its inertia unreadable, so the
+/// solve may end in that error; the refusal stands either way, and the next
+/// solve on the solver factors no stable K_max and reaches the reference
+/// point. (The `stable` flag the fix clears is also cleared by the next
+/// reset's refusal check, so this pins the outcome, not the flag.)
+#[test]
+fn a_fill_fallback_whose_stable_refactor_fails_too_leaves_the_layout_off() {
+    let toy = Toy::with_dense_rows(100);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let opts = schur_opts();
+    let ladder = 1 + opts.inertia_max_shifts as usize;
+    let window = 2..3 + ladder;
+    let (mut solver, factored, _) = recording_window(window.clone());
+    let _ = solver.solve(&qp, Some(&ws), &opts);
+    let sol = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "after both refactors failed");
+    let stable: Vec<bool> = factored
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| is_stable_k_max(p, toy.n))
+        .collect();
+    assert!(stable.len() > window.end, "{stable:?}");
+    assert_eq!(
+        &stable[..2],
+        &[false, true],
+        "probe, then the stable attempt"
+    );
+    assert!(stable[window.end - 1], "no stable refactor: {stable:?}");
+    assert!(
+        stable[window.end..].iter().all(|&b| !b),
+        "the stable layout came back after the refusal: {stable:?}"
+    );
+}

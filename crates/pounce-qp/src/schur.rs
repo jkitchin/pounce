@@ -1066,10 +1066,10 @@ impl SchurState {
                     if nnz as f64 > FILL_RATIO * c as f64 {
                         // The stable factor this reset reached, at its shift.
                         let (stable_base, shift) = (self.base_kkt.take(), self.shift);
-                        match self.reset_compact(linsol, qp, expected_neg, opts) {
-                            Err(ref e) if e.is_recoverable_factorization_failure() => {}
+                        let compact_err = match self.reset_compact(linsol, qp, expected_neg, opts) {
+                            Err(e) if e.is_recoverable_factorization_failure() => e,
                             r => return r,
-                        }
+                        };
                         // The compact refactor failed where the probe
                         // factored (its ladder warm-started differently, a
                         // cache-dependent pivot): refactor the stable layout
@@ -1077,16 +1077,21 @@ impl SchurState {
                         // reset; the refusal stands for later ones (gh#1345
                         // review 6).
                         let Some(kkt) = stable_base else {
-                            return Err(QpError::LinearSolverFailure(
-                                "Schur reset: no stable factor to fall back to".into(),
-                            ));
+                            return Err(compact_err);
                         };
                         self.stable = true;
                         let mut rhs = vec![0.0; self.dim];
                         linsol.set_reused_scaling_zero_pivot_recheck(true);
                         let f = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
                         linsol.set_reused_scaling_zero_pivot_recheck(false);
-                        f?;
+                        if f.is_err() {
+                            // Both failed: the reset ends on the refused
+                            // layout's terms, with the compact ladder's error,
+                            // which describes the layout the pass keeps
+                            // (review 12).
+                            self.stable = false;
+                            return Err(compact_err);
+                        }
                         self.clear_updates();
                         self.base_kkt = Some(kkt);
                         self.shift = shift;
