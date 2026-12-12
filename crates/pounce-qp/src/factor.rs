@@ -58,6 +58,159 @@ pub struct LinearSolver {
     /// pivot), as opposed to a wrong inertia count or anything else; see
     /// [`Self::last_factor_singular`].
     last_singular: bool,
+    /// [`crate::QpOptions::stabilized_columns`] of the solve in progress.
+    stabilized: Option<(usize, usize)>,
+    /// How the cached factor was condensed, when it was (gh#1344).
+    condensed: Option<Condensation>,
+}
+
+/// An exact elimination of stabilized residual columns from a KKT before it
+/// reaches the backend (gh#1344).
+///
+/// A column `j` qualifies when it stores a positive diagonal `d` and couples
+/// to at most one other row/column `k` (by the sum `a` of its stored
+/// entries there), `k` not itself in the stabilized range. Block-eliminating
+/// it — a positive pivot — leaves `K_kk − a²/d` on the neighbour and
+/// changes neither the solution of the remaining rows nor the number of
+/// negative eigenvalues. For a stabilized subproblem `d = 1/σ` and `a = −1`
+/// on the residual's own general-row slot, so an active slot carries the
+/// `−σ` of `[H Jᵀ; J −σI]`; a slot that is not in the KKT leaves `r_j`
+/// decoupled, solved by `d` alone.
+#[derive(Debug, Clone)]
+struct Condensation {
+    /// Full KKT dimension.
+    dim: usize,
+    /// Full index → reduced index, `usize::MAX` for an eliminated one.
+    map: Vec<usize>,
+    /// `(j, neighbour k, coupling a, pivot d)` per eliminated column.
+    elim: Vec<(usize, Option<usize>, Number, Number)>,
+}
+
+impl Condensation {
+    /// The condensation of `kkt` for the 0-based stabilized range `(s, e)`,
+    /// with the reduced triplet; `None` when no column qualifies.
+    fn plan(kkt: &KktTriplet, (s, e): (usize, usize)) -> Option<(Self, KktTriplet)> {
+        let dim = kkt.dim;
+        let e = e.min(dim);
+        if s >= e {
+            return None;
+        }
+        let in_range = |x: usize| x >= s && x < e;
+        let w = e - s;
+        let mut diag = vec![0.0; w];
+        let mut has_diag = vec![false; w];
+        let mut nb: Vec<Option<usize>> = vec![None; w];
+        let mut coup = vec![0.0; w];
+        let mut bad = vec![false; w];
+        for t in 0..kkt.irn.len() {
+            let (i, j) = ((kkt.irn[t] - 1) as usize, (kkt.jcn[t] - 1) as usize);
+            let v = kkt.vals[t];
+            if i == j {
+                if in_range(i) {
+                    diag[i - s] += v;
+                    has_diag[i - s] = true;
+                }
+                continue;
+            }
+            for (x, other) in [(i, j), (j, i)] {
+                if !in_range(x) {
+                    continue;
+                }
+                let c = x - s;
+                if in_range(other) {
+                    bad[c] = true;
+                    continue;
+                }
+                match nb[c] {
+                    None => {
+                        nb[c] = Some(other);
+                        coup[c] = v;
+                    }
+                    Some(o) if o == other => coup[c] += v,
+                    Some(_) => bad[c] = true,
+                }
+            }
+        }
+        let mut map = vec![0usize; dim];
+        let mut elim = Vec::new();
+        let mut next = 0;
+        for (x, slot) in map.iter_mut().enumerate() {
+            if in_range(x) {
+                let c = x - s;
+                let d = diag[c];
+                if has_diag[c] && !bad[c] && d.is_finite() && d > 0.0 {
+                    *slot = usize::MAX;
+                    elim.push((x, nb[c], coup[c], d));
+                    continue;
+                }
+            }
+            *slot = next;
+            next += 1;
+        }
+        if elim.is_empty() {
+            return None;
+        }
+        let mut irn = Vec::with_capacity(kkt.irn.len());
+        let mut jcn = Vec::with_capacity(kkt.irn.len());
+        let mut vals = Vec::with_capacity(kkt.irn.len());
+        for t in 0..kkt.irn.len() {
+            let (i, j) = (
+                map[(kkt.irn[t] - 1) as usize],
+                map[(kkt.jcn[t] - 1) as usize],
+            );
+            if i == usize::MAX || j == usize::MAX {
+                continue;
+            }
+            irn.push((i + 1) as Index);
+            jcn.push((j + 1) as Index);
+            vals.push(kkt.vals[t]);
+        }
+        for &(_, k, a, d) in &elim {
+            if let Some(k) = k {
+                let k1 = (map[k] + 1) as Index;
+                irn.push(k1);
+                jcn.push(k1);
+                vals.push(-a * a / d);
+            }
+        }
+        let reduced = KktTriplet {
+            dim: next,
+            irn,
+            jcn,
+            vals,
+        };
+        Some((Self { dim, map, elim }, reduced))
+    }
+
+    /// The reduced right-hand side of the full `rhs`.
+    fn reduce(&self, rhs: &[Number]) -> Vec<Number> {
+        let mut out = vec![0.0; self.dim - self.elim.len()];
+        for (x, &r) in self.map.iter().enumerate() {
+            if r != usize::MAX {
+                out[r] = rhs[x];
+            }
+        }
+        for &(j, k, a, d) in &self.elim {
+            if let Some(k) = k {
+                out[self.map[k]] -= a / d * rhs[j];
+            }
+        }
+        out
+    }
+
+    /// Write the full solution into `rhs` (which still holds the full
+    /// right-hand side) from the reduced solution `sol`.
+    fn expand(&self, sol: &[Number], rhs: &mut [Number]) {
+        for &(j, k, a, d) in &self.elim {
+            let coupled = k.map_or(0.0, |k| a * sol[self.map[k]]);
+            rhs[j] = (rhs[j] - coupled) / d;
+        }
+        for (x, &r) in self.map.iter().enumerate() {
+            if r != usize::MAX {
+                rhs[x] = sol[r];
+            }
+        }
+    }
 }
 
 /// Cumulative wall time a [`LinearSolver`] spent in each kind of linear
@@ -115,7 +268,27 @@ impl LinearSolver {
             rank_guard_calls: 0,
             times: LinsolTimes::default(),
             last_singular: false,
+            stabilized: None,
+            condensed: None,
         }
+    }
+
+    /// Set [`crate::QpOptions::stabilized_columns`] for the solves that
+    /// follow; the QP entry points call it with their options' value.
+    pub fn set_stabilized_columns(&mut self, cols: Option<(usize, usize)>) {
+        self.stabilized = cols;
+    }
+
+    /// How many columns the most recent successful factorization eliminated
+    /// before the backend saw it (gh#1344); `0` when it was not condensed.
+    pub fn condensed_columns(&self) -> usize {
+        self.condensed.as_ref().map_or(0, |c| c.elim.len())
+    }
+
+    /// The stabilized residual columns of the solve in progress — the
+    /// columns the inertia ladder must not shift (gh#1344).
+    pub fn stabilized_columns(&self) -> Option<(usize, usize)> {
+        self.stabilized
     }
 
     /// Factor a fresh KKT and back-substitute against a single RHS.
@@ -151,8 +324,26 @@ impl LinearSolver {
         // consistent "no cache" state.
         self.factored = false;
         self.last_singular = false;
+        self.condensed = None;
         let started = Instant::now();
-        let res = self.factorize_and_solve_inner(kkt, rhs, expected_neg_evals);
+        let plan = self
+            .stabilized
+            .and_then(|cols| Condensation::plan(kkt, cols));
+        let res = match plan {
+            // Factor the condensed system; the eliminated pivots are positive,
+            // so the expected negative-eigenvalue count is the same.
+            Some((cond, reduced)) => {
+                let mut r = cond.reduce(rhs);
+                let res = self.factorize_and_solve_inner(&reduced, &mut r, expected_neg_evals);
+                if res.is_ok() {
+                    cond.expand(&r, rhs);
+                    self.cached_dim = kkt.dim;
+                    self.condensed = Some(cond);
+                }
+                res
+            }
+            None => self.factorize_and_solve_inner(kkt, rhs, expected_neg_evals),
+        };
         self.times.factor += started.elapsed();
         self.times.n_factor += 1;
         res
@@ -247,12 +438,23 @@ impl LinearSolver {
         let irn = self.cached_irn.as_ref().expect("factored ⇒ cache present");
         let jcn = self.cached_jcn.as_ref().expect("factored ⇒ cache present");
         let started = Instant::now();
+        let mut reduced = self.condensed.as_ref().map(|c| c.reduce(rhs));
         let st = time_linear_system(LinearSystemPhase::BackSolve, || {
             self.backend.multi_solve(
                 false, // new_matrix=false ⇒ reuse cached factor
-                irn, jcn, 1, rhs, false, 0,
+                irn,
+                jcn,
+                1,
+                reduced.as_deref_mut().unwrap_or(rhs),
+                false,
+                0,
             )
         });
+        if let (Some(c), Some(r)) = (self.condensed.as_ref(), reduced.as_ref())
+            && st == ESymSolverStatus::Success
+        {
+            c.expand(r, rhs);
+        }
         self.times.resolve += started.elapsed();
         self.times.n_resolve += 1;
         match st {

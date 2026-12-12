@@ -58,11 +58,30 @@ impl KktTriplet {
     /// stored (gh#1206 B8: it used to move by `k·delta`, and the
     /// inertia ladder then reported a shift it had not applied).
     pub fn add_h_diagonal_shift(&mut self, n_h_rows: usize, delta: Number) {
+        self.add_h_diagonal_shift_except(n_h_rows, delta, None);
+    }
+
+    /// [`Self::add_h_diagonal_shift`], leaving the diagonals of the 0-based
+    /// columns `skip = (start, end)` alone — the residual columns of a
+    /// stabilized subproblem ([`crate::QpOptions::stabilized_columns`]),
+    /// whose `1/σ` is the dual regularization and must not be shifted
+    /// (gh#1344). `None` shifts every row, as `add_h_diagonal_shift` does.
+    pub fn add_h_diagonal_shift_except(
+        &mut self,
+        n_h_rows: usize,
+        delta: Number,
+        skip: Option<(usize, usize)>,
+    ) {
         if delta == 0.0 {
             return;
         }
         let n_h = n_h_rows as Index;
         let mut have_diag = vec![false; n_h_rows];
+        if let Some((s, e)) = skip {
+            for d in have_diag.iter_mut().take(e.min(n_h_rows)).skip(s) {
+                *d = true;
+            }
+        }
         for k in 0..self.irn.len() {
             let i = self.irn[k];
             let j = self.jcn[k];

@@ -582,7 +582,7 @@ impl SchurState {
             {
                 return Err(QpError::rank_deficient_working_set());
             }
-            kkt.add_h_diagonal_shift(self.n, next - current);
+            kkt.add_h_diagonal_shift_except(self.n, next - current, linsol.stabilized_columns());
             current = next;
             if rung < start_rung {
                 next *= opts.inertia_shift_factor;
