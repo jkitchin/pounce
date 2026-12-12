@@ -375,8 +375,10 @@ changes.
   10× that size: ~2.8 s to ~0.7 s (factor time 2.2 s to 0.37 s) and
   ~225 ms to ~43 ms, with the same optimum. The new K_max is the old matrix
   plus explicit zeros. FERAL can refuse a live row's explicit-zero diagonal
-  (gh#1083), so a stable K_max that does not factor unshifted is tried on
-  the compact layout. If that factors, the stable layout is given up for the
+  (gh#1083), so a stable K_max that factors singular is tried on the
+  compact layout. One that fails on inertia, as on a nonconvex step QP, runs
+  the inertia-shift ladder on its own pattern, and goes compact only if that
+  ladder is exhausted. If the compact layout factors, the stable layout is given up for the
   pass and for later solves on the same solver. If it fails too, the working
   set is rank-deficient, the reset continues on the compact matrix as
   before, and the next reset tries the stable layout again. FERAL's
@@ -390,8 +392,10 @@ changes.
   first reset factors the compact layout too and gives the stable one up if
   its `nnz(L)` is over twice the compact one's. With 400 dense near-active
   rows that was 42× the entries and a 10.9 s solve; with the check, 2.3 s
-  (0.85 s warm). The linear-solver trait gains `factor_nnz`, reported by
-  FERAL and `None` elsewhere, which turns the check off.
+  (0.85 s warm). The linear-solver trait gains `factor_nnz` and
+  `reports_factor_nnz`. FERAL reports both. On other backends the check,
+  and its extra factorization, is skipped. A check that ends without a
+  comparison is not repeated.
   Below the gate, nothing
   changes. The issue's P5 (replaying the doubleton plan across SQP
   iterations) needs gh#1344's `sqp_qp_presolve`, which does not exist yet.

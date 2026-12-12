@@ -55,6 +55,11 @@ struct Recording {
     /// each factorization, parallel to `factored`.
     recheck: bool,
     recheck_log: Arc<Mutex<Vec<bool>>>,
+    /// Report no `nnz(L)`, as MA57 does.
+    hide_nnz: bool,
+    /// What a `refuse_zero_diag` refusal reports: `Singular`, or
+    /// `WrongInertia` as gh#1083's fixture did at every inertia shift.
+    refuse_as: ESymSolverStatus,
 }
 
 impl SparseSymLinearSolverInterface for Recording {
@@ -90,7 +95,7 @@ impl SparseSymLinearSolverInterface for Recording {
                 let zero_diag = (0..irn.len())
                     .any(|k| irn[k] == jcn[k] && irn[k] as usize > n && vals[k] == 0.0);
                 if zero_diag {
-                    return ESymSolverStatus::Singular;
+                    return self.refuse_as;
                 }
             }
         }
@@ -121,7 +126,14 @@ impl SparseSymLinearSolverInterface for Recording {
         self.inner.set_reused_scaling_zero_pivot_recheck(on);
     }
     fn factor_nnz(&self) -> Option<usize> {
-        self.inner.factor_nnz()
+        if self.hide_nnz {
+            None
+        } else {
+            self.inner.factor_nnz()
+        }
+    }
+    fn reports_factor_nnz(&self) -> bool {
+        !self.hide_nnz && self.inner.reports_factor_nnz()
     }
     fn provides_degeneracy_detection(&self) -> bool {
         self.inner.provides_degeneracy_detection()
@@ -152,6 +164,14 @@ type Log<T> = Arc<Mutex<Vec<T>>>;
 fn recording_with_recheck(
     refuse_zero_diag: Option<usize>,
 ) -> (ParametricActiveSetSolver, Log<Pattern>, Log<bool>) {
+    recording_full(refuse_zero_diag, ESymSolverStatus::Singular, false)
+}
+
+fn recording_full(
+    refuse_zero_diag: Option<usize>,
+    refuse_as: ESymSolverStatus,
+    hide_nnz: bool,
+) -> (ParametricActiveSetSolver, Log<Pattern>, Log<bool>) {
     let factored = Arc::new(Mutex::new(Vec::new()));
     let recheck_log = Arc::new(Mutex::new(Vec::new()));
     let backend = Recording {
@@ -161,6 +181,8 @@ fn recording_with_recheck(
         refuse_zero_diag,
         recheck: false,
         recheck_log: Arc::clone(&recheck_log),
+        hide_nnz,
+        refuse_as,
     };
     (
         ParametricActiveSetSolver::new(Box::new(backend)),
@@ -694,4 +716,109 @@ fn a_stable_k_max_with_modest_fill_is_kept_and_not_rechecked() {
         pats[first..].iter().all(|p| is_stable_k_max(p, toy.n)),
         "solve 2 probed the checked layout again"
     );
+}
+
+/// gh#1345 review 4: a backend that cannot report `nnz(L)` (MA57) must not
+/// pay for the fill check's compact probe. It used to probe at every reset
+/// that held an inactive general row, because the check never counted as
+/// passed: twice `main`'s factorizations, on alternating patterns. Now no
+/// probe runs, and every factorization is the stable layout.
+#[test]
+fn a_backend_without_fill_reports_is_never_probed() {
+    let toy = Toy::with_dense_rows(1);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored, _) = recording_full(None, ESymSolverStatus::Singular, true);
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "no nnz");
+    let pats = factored.lock().unwrap().clone();
+    assert!(pats.len() > 3);
+    assert!(
+        pats.iter().all(|p| is_stable_k_max(p, toy.n)),
+        "a compact probe ran: {:?}",
+        pats.iter()
+            .map(|p| is_stable_k_max(p, toy.n))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// gh#1345 review 4: on an indefinite step QP the unshifted K_max fails
+/// on inertia in either layout. The compact retry used to run at every such
+/// reset and fail the same way, the ladder then ran on the compact pattern,
+/// and the next reset did it all again: one factorization more than `main`
+/// each time, on alternating patterns. Now the ladder runs on the stable
+/// K_max and every factorization, shifted or not, is the stable layout.
+#[test]
+fn an_indefinite_k_max_keeps_the_stable_layout_through_the_inertia_ladder() {
+    let mut toy = Toy::new();
+    // Curvature -4 on twenty odd variables far from the pushed ones: along
+    // `x_{2r+1} = t, x_{2r} = -t` the objective is `t^2 - 2 t^2 < 0`, so the
+    // reduced Hessian of the warm working set is indefinite.
+    let mut hv = vec![2.0; toy.n];
+    for r in 1500..1520 {
+        hv[2 * r + 1] = -4.0;
+    }
+    toy.h.set_values(&hv);
+    let mut qp = toy.qp();
+    qp.hessian_inertia = HessianInertia::Indefinite;
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(None);
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    let pats = factored.lock().unwrap().clone();
+    // The K_max factorizations, by dimension: `n + m + 30` in either
+    // layout. The negative-curvature path factors a compact active-set KKT
+    // of its own (`n + |W|`), which is not the Schur path's.
+    let k_max_dim = (toy.n + toy.m + 30) as Index;
+    let stable: Vec<bool> = pats
+        .iter()
+        .filter(|p| p.0 == k_max_dim)
+        .map(|p| is_stable_k_max(p, toy.n))
+        .collect();
+    assert!(stable.len() > 3);
+    assert!(
+        stable.iter().all(|&b| b),
+        "compact K_max factorizations on an indefinite QP: {stable:?}"
+    );
+}
+
+/// The branch review 4's change leaves to the compact layout: a stable K_max
+/// whose inertia ladder is exhausted, gh#1083's explicit-zero hazard as it
+/// showed (inertia control out to `δ = 1e14`). The backend reports
+/// `WrongInertia` for an explicit-zero diagonal past `n` at every shift,
+/// which no `H`-block shift removes. The reset falls back to the compact
+/// layout after the ladder, gives the stable one up, and the solve, and the
+/// next one on the same solver, finish compact.
+#[test]
+fn a_stable_k_max_whose_inertia_ladder_is_exhausted_falls_back_to_compact() {
+    let toy = Toy::new();
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored, _) =
+        recording_full(Some(toy.n), ESymSolverStatus::WrongInertia, false);
+    let opts = schur_opts();
+    let sol = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "ladder exhausted");
+    let stable: Vec<bool> = factored
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| is_stable_k_max(p, toy.n))
+        .collect();
+    let ladder = 1 + opts.inertia_max_shifts as usize;
+    assert!(
+        stable[..ladder].iter().all(|&b| b),
+        "the ladder did not run on the stable layout: {stable:?}"
+    );
+    assert!(
+        stable[ladder..].iter().all(|&b| !b),
+        "the stable layout was not given up: {stable:?}"
+    );
+
+    let first = stable.len();
+    solver.solve(&qp, Some(&ws), &opts).unwrap();
+    let pats = factored.lock().unwrap().clone();
+    assert!(pats[first..].iter().all(|p| !is_stable_k_max(p, toy.n)));
 }

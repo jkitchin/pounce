@@ -148,9 +148,17 @@ pub trait SparseSymLinearSolverInterface {
     /// backend reports it. `pounce-qp`'s Schur path compares its
     /// pattern-stable K_max against the compact one with it, and gives the
     /// stable layout up when its fill is out of proportion. Defaults to
-    /// `None`, under which no comparison is made.
+    /// `None`. A backend that overrides it overrides
+    /// [`Self::reports_factor_nnz`] too.
     fn factor_nnz(&self) -> Option<usize> {
         None
+    }
+
+    /// Whether [`Self::factor_nnz`] reports anything. Asked before the
+    /// comparison's extra factorization, so a backend that cannot report
+    /// fill is never asked to pay for one. Defaults to `false`.
+    fn reports_factor_nnz(&self) -> bool {
+        false
     }
 
     /// gh#1244: switch static pivoting (force-accepting a failing pivot in

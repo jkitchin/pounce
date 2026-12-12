@@ -331,6 +331,11 @@ impl LinearSolver {
         self.backend.factor_nnz()
     }
 
+    /// Whether [`Self::factor_nnz`] reports anything on this backend.
+    pub(crate) fn reports_factor_nnz(&self) -> bool {
+        self.backend.reports_factor_nnz()
+    }
+
     /// Whether a cached factor is currently available.
     pub fn has_cached_factor(&self) -> bool {
         self.factored

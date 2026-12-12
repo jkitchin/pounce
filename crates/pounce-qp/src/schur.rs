@@ -825,8 +825,6 @@ impl SchurState {
         let mut rhs = vec![0.0; self.dim];
 
         // First attempt: no shift.
-        let mut current = 0.0;
-        let mut last_err: Option<QpError>;
         // gh#1345 review: the stable layout hands FERAL one pattern reset
         // after reset, so its value-bounded MC64 cache now hits on them, and
         // a zero pivot read under a *reused* scaling is the artefact gh#1076
@@ -849,10 +847,11 @@ impl SchurState {
         // entry each and no fill, so only general rows can trigger it. Costs
         // one factorization, once per layout unless its general rows grow.
         let held_general = self.ever_active[..self.m].iter().filter(|&&b| b).count();
-        let compact_nnz = if self.stable
+        let probe_fill = self.stable
+            && linsol.reports_factor_nnz()
             && held_general > self.fill_checked
-            && (0..self.m).any(|i| self.ever_active[i] && !self.base_active[i])
-        {
+            && (0..self.m).any(|i| self.ever_active[i] && !self.base_active[i]);
+        let compact_nnz = if probe_fill {
             self.stable = false;
             let compact = self.build_k_max_triplet_indexed(
                 qp,
@@ -880,10 +879,11 @@ impl SchurState {
         // inert to FERAL — on a square vertex with every row live, a zero
         // diagonal on each live row exhausted inertia control where the
         // compact layout factored (gh#1083's fixture, see
-        // `assemble_soft_active_set_kkt`). So a stable K_max that does not
-        // factor unshifted is tried on the compact layout before any shift,
+        // `assemble_soft_active_set_kkt`). So a stable K_max reported
+        // singular unshifted is tried on the compact layout before any shift,
         // and given up for good (`stable_refused`, kept in the layout the
-        // next solve starts from) only when the compact layout factors.
+        // next solve starts from) only when the compact layout factors. One
+        // that fails on inertia keeps its pattern through the ladder below.
         //
         // When the compact layout fails too, the working set is at fault,
         // not the layout: a rank-deficient set, which the active-set loop
@@ -908,16 +908,21 @@ impl SchurState {
             && let Some(c) = compact_nnz
             && let Some(nnz) = linsol.factor_nnz()
         {
-            if nnz as f64 > FILL_RATIO * c as f64 {
-                too_much_fill = true;
-            } else {
-                self.fill_checked = held_general;
-            }
+            too_much_fill = nnz as f64 > FILL_RATIO * c as f64;
         }
-        let fall_back = over_budget
-            || too_much_fill
-            || matches!(&first, Err(e) if e.is_recoverable_factorization_failure());
+        // A probe that ends in no comparison — it failed, or the stable
+        // attempt did not factor unshifted — still counts as the check for
+        // these rows: repeating it at every reset would double `main`'s
+        // factorizations (gh#1345 review 4).
+        if probe_fill && !too_much_fill {
+            self.fill_checked = held_general;
+        }
+        let singular = matches!(&first, Err(e) if e.is_recoverable_factorization_failure())
+            && linsol.last_factor_singular();
+        let fall_back = over_budget || too_much_fill || singular;
+        let mut kkt_is_stable = self.stable;
         if self.stable && fall_back {
+            kkt_is_stable = false;
             if over_budget {
                 pounce_feral::clear_budget_refusal();
             }
@@ -935,6 +940,51 @@ impl SchurState {
                 self.stable = true;
             }
         }
+        // A stable K_max that failed unshifted on inertia keeps its pattern
+        // through the ladder: an indefinite reduced Hessian (a nonconvex step
+        // QP) fails the compact layout the same way, so retrying compact
+        // first would cost a factorization more than `main` at every reset,
+        // on alternating patterns (gh#1345 review 4). Only a ladder that is
+        // exhausted on the stable layout — gh#1083's explicit-zero hazard,
+        // which ran inertia control out to `δ = 1e14` — goes to compact.
+        if !kkt_is_stable {
+            return self.finish_reset(linsol, kkt, first, expected_neg, opts);
+        }
+        match self.finish_reset(linsol, kkt, first, expected_neg, opts) {
+            Err(e) if e.is_recoverable_factorization_failure() => {
+                self.stable = false;
+                let kkt = self.build_k_max_triplet_indexed(
+                    qp,
+                    &self.base_active,
+                    self.a_rows.as_ref().expect("set just above"),
+                );
+                rhs.fill(0.0);
+                let first = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+                let r = self.finish_reset(linsol, kkt, first, expected_neg, opts);
+                if r.is_ok() {
+                    self.stable_refused = true;
+                } else {
+                    self.stable = true;
+                }
+                r
+            }
+            r => r,
+        }
+    }
+
+    /// The rest of a [`Self::reset`] once the unshifted factorization of
+    /// `kkt` has given `first`: accept it, or run the §4.5 inertia ladder
+    /// (with gh#1206's B6 probe) on `kkt`.
+    fn finish_reset(
+        &mut self,
+        linsol: &mut LinearSolver,
+        mut kkt: KktTriplet,
+        first: Result<(), QpError>,
+        expected_neg: i32,
+        opts: &QpOptions,
+    ) -> Result<(), QpError> {
+        let mut current = 0.0;
+        let mut last_err: Option<QpError>;
         match first {
             Ok(()) => {
                 crate::deadline::record_inertia_rung(
