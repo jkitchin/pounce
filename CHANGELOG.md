@@ -433,6 +433,12 @@ changes.
   12 000 random integer LPs and QPs of 2 to 4 variables, half built around a
   dependent pair of rows, 6 came back solved where the IPM said
   `dual_infeasible`; now none do, and no objective or status disagrees.
+  The active-set result check also no longer accepts such a point on its
+  residual alone: multipliers whose terms dwarf the gradient they balance
+  (by more than `1e-2/ε` in the equilibrated metric) make every residual
+  test blind to the objective, and the error is now reported unmeasurable.
+  Accepted solves sit far below that: at most `2.5e4` across the test suites
+  and `3.8e5` over Maros-Mészáros.
 - **MPCC product rows now scale with the rows they pair.** `MpccTnlp`
   fixed every complementarity product row's scale at 1; under
   `nlp_scaling_method=user-scaling` a product row now takes its pair's row

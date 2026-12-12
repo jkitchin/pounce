@@ -1773,7 +1773,10 @@ fn multiplier_gradient_ratio(prob: &QpProblem, sol: &QpSolution) -> f64 {
 /// The two points above sit at `ratio·ε = 9.8` and `4.0`. A legitimately
 /// ill-conditioned vertex keeps its verdict up to `κ ≈ 4.5e13`: measured, the
 /// largest ratio on an accepted solve was `2.5e4` across the
-/// `pounce-convex` and `pounce-qp` suites (1434 verifications).
+/// `pounce-convex` and `pounce-qp` suites (1434 verifications) and `3.8e5`
+/// (`YAO`) over 129 Maros-Mészáros QPs (106 verifications). The only ratios
+/// above the cutoff there were four timed-out iterates whose KKT error was
+/// already `1e14` to `1e21` (`QBANDM`, `QBORE3D`, `QGROW15`, `QSHIP12L`).
 fn adjudicated_kkt_error(prob: &QpProblem, sol: &QpSolution, tol: f64, obj_constant: f64) -> f64 {
     if multiplier_gradient_ratio(prob, sol) * f64::EPSILON > GRADIENT_RESOLUTION {
         return f64::INFINITY;
