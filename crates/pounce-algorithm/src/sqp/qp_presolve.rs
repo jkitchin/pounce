@@ -160,7 +160,11 @@ struct PlanStep {
 /// [`REPLAY_PIVOT_RATIO`] of the row's larger coefficient and inside every
 /// bound the fresh planner checks. A replay that fails a check declines as a
 /// whole, and the reduction is planned afresh. Every check is one the fresh
-/// planner applies too, so a replayed reduction is as exact as a fresh one.
+/// planner applies too, so each replayed elimination is as exact as a fresh
+/// one; but a replay can pivot on a coefficient between 1/16 and 1/10 of its
+/// row's larger one, which the fresh planner never picks. A plan is kept
+/// only from a reduction whose solve was kept: one that fell back to the
+/// unreduced QP is dropped, and the next step QP is planned afresh.
 ///
 /// After its own steps a replay plans every other row fresh, so the plan
 /// only grows while it holds. Without that a plan made at an iterate where
@@ -1563,6 +1567,55 @@ mod tests {
         let (_, _, replayed) =
             QpPresolve::build_replaying(&wider, &wider.bl, &wider.bu, Some(plan)).unwrap();
         assert!(!replayed);
+    }
+
+    /// The other branch of keeping a plan: a reduced solve that is not kept
+    /// (here the reduced QP is infeasible, so the unreduced one is solved)
+    /// leaves no plan on the solver, and a plan an earlier QP left is dropped.
+    #[test]
+    fn a_reduction_whose_solve_falls_back_leaves_no_plan() {
+        let mut solver =
+            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let opts = QpOptions {
+            max_iter: 1000,
+            ..QpOptions::sqp_subproblem()
+        };
+        let feasible = doubletons(3, &[(0, 1.0, 1, -1.2)]).with_presolve(true);
+        solve_subproblem_qp(
+            &mut solver,
+            &feasible,
+            feasible.as_qp(),
+            None,
+            &opts,
+            None,
+            "test",
+        )
+        .unwrap();
+        assert!(crate::sqp::sqp_alg::presolve_plan(&mut solver).is_some());
+
+        // x0 = 1.2 x1 (eliminated), and x0 + x2 <= -1 with every x >= 0.
+        let mut infeasible = doubletons(3, &[(0, 1.0, 1, -1.2), (0, 1.0, 2, 1.0)]);
+        infeasible.bl[1] = -INF;
+        infeasible.bu[1] = -1.0;
+        let infeasible = infeasible.with_presolve(true);
+        assert!(
+            QpPresolve::build(&infeasible, &infeasible.bl, &infeasible.bu).is_some(),
+            "the presolve must reduce this QP for the test to reach the fallback"
+        );
+        let sol = solve_subproblem_qp(
+            &mut solver,
+            &infeasible,
+            infeasible.as_qp(),
+            None,
+            &opts,
+            None,
+            "test",
+        );
+        assert!(!matches!(&sol, Ok(s) if s.status == QpStatus::Optimal));
+        assert!(
+            crate::sqp::sqp_alg::presolve_plan(&mut solver).is_none(),
+            "a plan whose reduced solve fell back was kept"
+        );
     }
 
     /// End to end through `solve_subproblem_qp`: two consecutive step QPs on

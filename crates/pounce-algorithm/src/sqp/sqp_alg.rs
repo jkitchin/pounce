@@ -3158,7 +3158,6 @@ pub(crate) fn solve_subproblem_qp(
         let (kr, mr) = pre.reduced_dims();
         tracing::debug!(target: "pounce::sqp::qp",
             "{kind}: presolve n={}→{kr}, m={}→{mr} (plan replayed: {replayed})", data.n, data.m);
-        set_presolve_plan(solver, pre.plan().clone());
         let warm_r = warm.map(|w| pre.reduce_working_set(w));
         let sol = solve_subproblem_qp(
             solver,
@@ -3175,8 +3174,14 @@ pub(crate) fn solve_subproblem_qp(
             _ => true,
         };
         if sound && reduced_outcome_is_final(&sol) {
+            set_presolve_plan(solver, pre.plan().clone());
             return sol;
         }
+        // A reduction whose solve is not kept is not replayed either: the
+        // next step QP plans afresh rather than pay for the same failed
+        // reduced solve again (a replay can hold a pivot down to
+        // `REPLAY_PIVOT_RATIO`, which a fresh plan would have dropped).
+        *solver.caller_cache_mut() = None;
         tracing::debug!(target: "pounce::sqp::qp",
             "{kind}: presolved QP ended {:?} (lifted KKT point: {sound}); solving it unreduced",
             sol.as_ref().map(|s| s.status));
