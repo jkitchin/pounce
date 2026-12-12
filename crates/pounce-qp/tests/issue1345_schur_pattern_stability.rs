@@ -20,7 +20,10 @@
 //! bound that ever enters is held from the start), a far bound that enters
 //! (K_max grows at a reset and the new bound is admitted), and a backend that
 //! will not factor a live row with an explicit zero diagonal (the stable
-//! layout is given up and the compact one solves).
+//! layout is given up and the compact one solves). The review's three more:
+//! the zero-pivot re-check is on for the stable layout alone, a
+//! rank-deficient working set does not give the stable layout up, and a
+//! refusal carries into the next solve.
 
 use pounce_common::types::{Index, Number};
 use pounce_feral::FeralSolverInterface;
@@ -45,6 +48,10 @@ struct Recording {
     current: Pattern,
     factored: Arc<Mutex<Vec<Pattern>>>,
     refuse_zero_diag: Option<usize>,
+    /// The reused-scaling zero-pivot re-check as last set, and its value at
+    /// each factorization, parallel to `factored`.
+    recheck: bool,
+    recheck_log: Arc<Mutex<Vec<bool>>>,
 }
 
 impl SparseSymLinearSolverInterface for Recording {
@@ -73,6 +80,7 @@ impl SparseSymLinearSolverInterface for Recording {
     ) -> ESymSolverStatus {
         if new_matrix {
             self.factored.lock().unwrap().push(self.current.clone());
+            self.recheck_log.lock().unwrap().push(self.recheck);
             if let Some(n) = self.refuse_zero_diag {
                 let (_, irn, jcn) = &self.current;
                 let vals = self.inner.values_array_mut();
@@ -105,6 +113,10 @@ impl SparseSymLinearSolverInterface for Recording {
     fn matrix_format(&self) -> EMatrixFormat {
         EMatrixFormat::TripletFormat
     }
+    fn set_reused_scaling_zero_pivot_recheck(&mut self, on: bool) {
+        self.recheck = on;
+        self.inner.set_reused_scaling_zero_pivot_recheck(on);
+    }
     fn provides_degeneracy_detection(&self) -> bool {
         self.inner.provides_degeneracy_detection()
     }
@@ -125,14 +137,41 @@ impl SparseSymLinearSolverInterface for Recording {
 fn recording(
     refuse_zero_diag: Option<usize>,
 ) -> (ParametricActiveSetSolver, Arc<Mutex<Vec<Pattern>>>) {
+    let (solver, factored, _) = recording_with_recheck(refuse_zero_diag);
+    (solver, factored)
+}
+
+type Log<T> = Arc<Mutex<Vec<T>>>;
+
+fn recording_with_recheck(
+    refuse_zero_diag: Option<usize>,
+) -> (ParametricActiveSetSolver, Log<Pattern>, Log<bool>) {
     let factored = Arc::new(Mutex::new(Vec::new()));
+    let recheck_log = Arc::new(Mutex::new(Vec::new()));
     let backend = Recording {
         inner: FeralSolverInterface::new(),
         current: (0, Vec::new(), Vec::new()),
         factored: Arc::clone(&factored),
         refuse_zero_diag,
+        recheck: false,
+        recheck_log: Arc::clone(&recheck_log),
     };
-    (ParametricActiveSetSolver::new(Box::new(backend)), factored)
+    (
+        ParametricActiveSetSolver::new(Box::new(backend)),
+        factored,
+        recheck_log,
+    )
+}
+
+/// Whether `p` is a stable-layout K_max over `n` primals: a diagonal entry
+/// on every saddle row. The compact layout has none on an active row, and
+/// a compact active-set KKT (`n + |W|`) none at all.
+fn is_stable_k_max(p: &Pattern, n: usize) -> bool {
+    p.1.iter()
+        .zip(&p.2)
+        .filter(|&(&i, &j)| i == j && i as usize > n)
+        .count()
+        == p.0 as usize - n
 }
 
 /// The issue's toy QP: `min Σ x_j² + gᵀx` over a full-rank banded `A x = 0`
@@ -153,7 +192,15 @@ struct Toy {
 
 impl Toy {
     fn new() -> Self {
-        let (n, m) = (4000usize, 2000usize);
+        Self::with_rows(false)
+    }
+
+    /// With `duplicate_row`, a copy of row 0 is appended as one more
+    /// equality: the warm working set is then rank-deficient in either
+    /// layout, the case the active-set loop repairs (gh#1076).
+    fn with_rows(duplicate_row: bool) -> Self {
+        let (n, m0) = (4000usize, 2000usize);
+        let m = m0 + usize::from(duplicate_row);
         assert!(n + m >= SOFT_DROP_MIN_DIM);
         let h_space = SymTMatrixSpace::new(
             n as Index,
@@ -168,7 +215,8 @@ impl Toy {
         }
         let (mut ai, mut aj, mut av) = (Vec::new(), Vec::new(), Vec::new());
         for r in 0..m {
-            let (c0, c1, c2) = (2 * r, 2 * r + 1, (2 * r + 2) % n);
+            let k = if r == m0 { 0 } else { r };
+            let (c0, c1, c2) = (2 * k, 2 * k + 1, (2 * k + 2) % n);
             for (c, v) in [(c0, 1.0), (c1, 1.0), (c2, 0.1)] {
                 ai.push((r + 1) as Index);
                 aj.push((c + 1) as Index);
@@ -419,18 +467,100 @@ fn a_backend_refusing_the_stable_layout_falls_back_to_the_compact_one() {
     assert_same_point(&sol, &reference(&qp, &ws), "fallback");
     let pats = factored.lock().unwrap().clone();
     // The refused stable attempt, then compact factorizations only.
-    let has_zero_diag_slot = |p: &Pattern| {
-        // Compact layout: an active slot's row has no diagonal entry, so the
-        // number of saddle-row diagonals is the number of inactive slots.
-        p.1.iter()
-            .zip(&p.2)
-            .filter(|&(&i, &j)| i == j && i as usize > toy.n)
-            .count()
-            == (p.0 as usize - toy.n)
-    };
     assert!(
-        has_zero_diag_slot(&pats[0]),
+        is_stable_k_max(&pats[0], toy.n),
         "first factorization was not the stable layout"
     );
-    assert!(pats[1..].iter().all(|p| !has_zero_diag_slot(p)));
+    assert!(pats[1..].iter().all(|p| !is_stable_k_max(p, toy.n)));
+}
+
+/// gh#1345 review: the stable layout's unshifted factorization runs with
+/// FERAL's reused-scaling zero-pivot re-check on, and every other one with
+/// it off, as the active-set wrapper has had it since gh#1076. Both branches:
+/// the toy factors only the stable layout, the refusing backend the stable
+/// layout once and then the compact one.
+#[test]
+fn the_zero_pivot_recheck_is_on_for_the_stable_layout_alone() {
+    let toy = Toy::new();
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+
+    let (mut solver, factored, recheck) = recording_with_recheck(None);
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    let (pats, on) = (
+        factored.lock().unwrap().clone(),
+        recheck.lock().unwrap().clone(),
+    );
+    assert_eq!(pats.len(), on.len());
+    assert!(pats.iter().all(|p| is_stable_k_max(p, toy.n)));
+    assert!(
+        on.iter().all(|&b| b),
+        "stable factorization without re-check"
+    );
+
+    let (mut solver, factored, recheck) = recording_with_recheck(Some(toy.n));
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    let (pats, on) = (
+        factored.lock().unwrap().clone(),
+        recheck.lock().unwrap().clone(),
+    );
+    assert!(pats.len() > 1);
+    for (p, &b) in pats.iter().zip(&on) {
+        assert_eq!(b, is_stable_k_max(p, toy.n), "re-check {b} on dim {}", p.0);
+    }
+}
+
+/// gh#1345 review: a rank-deficient working set fails the stable layout and
+/// the compact one alike. That is the working set's fault, not the layout's,
+/// so the stable layout is kept: after the rank repair the pass factors the
+/// stable K_max again. Before, the first failure gave it up for the pass.
+#[test]
+fn a_rank_deficient_working_set_does_not_give_up_the_stable_layout() {
+    let toy = Toy::with_rows(true);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(None);
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "duplicated row");
+
+    let pats = factored.lock().unwrap().clone();
+    let stable: Vec<bool> = pats.iter().map(|p| is_stable_k_max(p, toy.n)).collect();
+    // The failed pair: stable, then compact.
+    let failed = stable
+        .windows(2)
+        .position(|w| w[0] && !w[1])
+        .expect("no stable attempt fell back to the compact layout");
+    assert!(
+        stable[failed + 2..].iter().any(|&b| b),
+        "the stable layout was given up after a rank-deficient reset: {stable:?}"
+    );
+}
+
+/// gh#1345 review: once the compact layout factored where the stable one
+/// failed, the next solve on the same solver starts compact, instead of
+/// paying for the failed stable attempt again.
+#[test]
+fn a_refusal_of_the_stable_layout_carries_into_the_next_solve() {
+    let toy = Toy::new();
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(Some(toy.n));
+    let opts = schur_opts();
+    let sol1 = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol1.status, QpStatus::Optimal);
+    let first = factored.lock().unwrap().len();
+    assert!(is_stable_k_max(&factored.lock().unwrap()[0], toy.n));
+
+    let sol2 = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol2.status, QpStatus::Optimal);
+    assert_same_point(&sol2, &sol1, "solve 2");
+    let pats = factored.lock().unwrap().clone();
+    assert!(pats.len() > first);
+    assert!(
+        pats[first..].iter().all(|p| !is_stable_k_max(p, toy.n)),
+        "solve 2 tried the refused stable layout again"
+    );
 }

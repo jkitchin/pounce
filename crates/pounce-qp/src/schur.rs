@@ -173,6 +173,11 @@ pub struct SchurState {
     /// Growths since the layout ([`Self::grow_for_entering_bound`]).
     growths: u32,
 
+    /// The stable layout failed a factorization the compact one passed, in
+    /// this pass or one whose layout this state started from; `stable` stays
+    /// off for good. See [`Self::reset`].
+    stable_refused: bool,
+
     /// Per K_max slot, whether it has been active at a reset (or started
     /// near-active, P2), so its row stays in the pattern. Monotone over the
     /// life of this state. Read only when `stable`.
@@ -188,6 +193,10 @@ pub struct SchurLayout {
     m: usize,
     bound_var: Vec<usize>,
     ever_active: Vec<bool>,
+    /// A reset of that pass factored the compact layout where the stable one
+    /// failed (gh#1345 review): the QP is in gh#1083's explicit-zero class,
+    /// so the next pass starts compact instead of repeating the failure.
+    stable_refused: bool,
 }
 
 /// Growths of a pattern-stable K_max after which the next one admits every
@@ -367,6 +376,7 @@ impl SchurState {
             stable: false,
             grows: false,
             growths: 0,
+            stable_refused: false,
             ever_active: vec![false; m_total],
         }
     }
@@ -420,7 +430,8 @@ impl SchurState {
             })
             .collect();
         let mut st = Self::with_bound_vars(qp.n, qp.m, bounded);
-        st.stable = true;
+        st.stable_refused = prior.is_some_and(|l| l.stable_refused);
+        st.stable = !st.stable_refused;
         st.grows = true;
         let mut ax = vec![0.0; qp.m];
         for ((&i, &j), &v) in qp.a.irows().iter().zip(qp.a.jcols()).zip(qp.a.values()) {
@@ -443,6 +454,7 @@ impl SchurState {
             m: self.m,
             bound_var: self.bound_var.clone(),
             ever_active: self.ever_active[..self.m].to_vec(),
+            stable_refused: self.stable_refused,
         })
     }
 
@@ -520,10 +532,12 @@ impl SchurState {
         // Keep each general row's flag; bound slots are always in the
         // pattern-stable layout, so theirs is irrelevant.
         let general = self.ever_active[..self.m].to_vec();
-        let (lean, stable, growths) = (self.lean, self.stable, self.growths);
+        let (lean, stable, growths, refused) =
+            (self.lean, self.stable, self.growths, self.stable_refused);
         *self = Self::with_bound_vars(self.n, self.m, bound_var);
         self.lean = lean;
         self.stable = stable;
+        self.stable_refused = refused;
         self.grows = true;
         self.growths = growths + 1;
         self.ever_active[..self.m].copy_from_slice(&general);
@@ -787,15 +801,42 @@ impl SchurState {
         // First attempt: no shift.
         let mut current = 0.0;
         let mut last_err: Option<QpError>;
-        let mut first = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+        // gh#1345 review: the stable layout hands FERAL one pattern reset
+        // after reset, so its value-bounded MC64 cache now hits on them, and
+        // a zero pivot read under a *reused* scaling is the artefact gh#1076
+        // measured (44 of 47 such pivots on `pooling_rt2stp`). The active-set
+        // wrapper turns FERAL's re-check of those off, because there the
+        // pattern changed at nearly every factorization and the re-check
+        // moved 63 of 138 Maros-Meszaros problems. On the stable layout's
+        // unshifted factorization it is turned back on: a spurious `Singular`
+        // here would give up the layout, or send a full-rank set to the
+        // rank-repair prune. The re-check costs one factorization, and only
+        // when a zero pivot came from a cache hit.
+        let mut first = if self.stable {
+            linsol.set_reused_scaling_zero_pivot_recheck(true);
+            let f = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+            linsol.set_reused_scaling_zero_pivot_recheck(false);
+            f
+        } else {
+            linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg))
+        };
         // gh#1345 P1: the pattern-stable layout's explicit zeros are not
         // inert to FERAL — on a square vertex with every row live, a zero
         // diagonal on each live row exhausted inertia control where the
         // compact layout factored (gh#1083's fixture, see
-        // `assemble_soft_active_set_kkt`). So, like the refactor path's soft
-        // drops, a stable K_max that does not factor unshifted is given up
-        // for the rest of this state's life, and the same working set is
-        // tried on the compact layout before any shift.
+        // `assemble_soft_active_set_kkt`). So a stable K_max that does not
+        // factor unshifted is tried on the compact layout before any shift,
+        // and given up for good (`stable_refused`, kept in the layout the
+        // next solve starts from) only when the compact layout factors.
+        //
+        // When the compact layout fails too, the working set is at fault,
+        // not the layout: a rank-deficient set, which the active-set loop
+        // factors on purpose and repairs (gh#1076). The layout stays stable
+        // for the next reset, and this one goes on — inertia ladder, B6
+        // probe, the caller's prune — on the compact matrix already
+        // factored, whose verdict `last_factor_singular` now reports. That
+        // costs one factorization more than `main` per failed reset (the
+        // stable attempt), and nothing else.
         if self.stable && matches!(&first, Err(e) if e.is_recoverable_factorization_failure()) {
             self.stable = false;
             kkt = self.build_k_max_triplet_indexed(
@@ -805,6 +846,11 @@ impl SchurState {
             );
             rhs.fill(0.0);
             first = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+            if first.is_ok() {
+                self.stable_refused = true;
+            } else {
+                self.stable = true;
+            }
         }
         match first {
             Ok(()) => {

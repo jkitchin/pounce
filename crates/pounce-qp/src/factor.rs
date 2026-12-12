@@ -317,6 +317,14 @@ impl LinearSolver {
         self.structure_reuses
     }
 
+    /// Switch the backend's re-check of a zero pivot read under a reused
+    /// scaling on or off for the factorizations that follow. [`Self::new`]
+    /// turns it off (gh#1076); the Schur path's pattern-stable K_max turns it
+    /// back on around its own factorization (gh#1345 review).
+    pub(crate) fn set_reused_scaling_zero_pivot_recheck(&mut self, on: bool) {
+        self.backend.set_reused_scaling_zero_pivot_recheck(on);
+    }
+
     /// Whether a cached factor is currently available.
     pub fn has_cached_factor(&self) -> bool {
         self.factored

@@ -356,7 +356,11 @@ changes.
   bound slot only for a bound that is active or near-active at the warm start
   (within 10% of its box span, or of `max(|bound|, 1)` when one-sided). It
   used to get one for every bounded variable. A far bound that enters later
-  is admitted at a reset, and K_max grows. Every held slot carries its
+  is admitted at a reset, and K_max grows. One growth admits every bound
+  active or near-active at that point, and the third admits every bounded
+  variable, so K_max grows at most three times however many far bounds enter
+  (400 far bounds entering on a `n = 40000` toy: 403 factorizations before
+  that cap, 20 with it, against 19 on `main`). Every held slot carries its
   constraint entries and its `(p, p)` diagonal in every state, so the state is
   in the values only. Inequality rows near-active at the start are in the
   pattern from the first factorization. A reset after adds and drops among
@@ -371,8 +375,15 @@ changes.
   10× that size: ~2.8 s to ~0.7 s (factor time 2.2 s to 0.37 s) and
   ~225 ms to ~43 ms, with the same optimum. The new K_max is the old matrix
   plus explicit zeros. FERAL can refuse a live row's explicit-zero diagonal
-  (gh#1083), so a stable K_max that does not factor unshifted falls back to
-  the compact layout for the rest of the pass. Below the gate, nothing
+  (gh#1083), so a stable K_max that does not factor unshifted is tried on
+  the compact layout. If that factors, the stable layout is given up for the
+  pass and for later solves on the same solver. If it fails too, the working
+  set is rank-deficient, the reset continues on the compact matrix as
+  before, and the next reset tries the stable layout again. FERAL's
+  zero-pivot re-check under a reused scaling, off in the active-set wrapper
+  since gh#1076, is on for the stable layout's unshifted factorization,
+  because that pattern now repeats and FERAL's scaling cache hits on it.
+  Below the gate, nothing
   changes. The issue's P5 (replaying the doubleton plan across SQP
   iterations) needs gh#1344's `sqp_qp_presolve`, which does not exist yet.
 - **Convex presolve skips the aggregation planner when it cannot find
