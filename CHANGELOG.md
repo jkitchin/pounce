@@ -10,6 +10,19 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`sqp_qp_presolve`: exact doubleton-equality presolve of the SQP step
+  QPs (gh#1344).** Opt-in (default `no`), for `algorithm=active-set-sqp`,
+  the crossover's step-3 QP and step-4 SQP, and `ipm_sqp_handover`. Fixed
+  variables and two-variable equality rows are eliminated through
+  `p = Mp̃ + c` (one nonzero per row of `M`), the Hessian becomes `MᵀHM`, and
+  the bounds of coupled copies are intersected onto one survivor. That removes
+  the LICQ-failing `[[1, −1], [1, 0], [0, 1]]` block that duplicated bounds
+  on collocation continuity pairs put in the active Jacobian. The step and
+  every multiplier map back exactly, the eliminated rows' from the
+  stationarity rows. It fails closed, and composes with
+  `crossover_stabilization` (the reduced QP is stabilized over its kept
+  rows). On the reporter's 50-interval toy the step-3 QP drops from two rank
+  tests to none, at the same point.
 - **Cold startup of a methanol-water tray column as a dynamic MPCC, Gate 3
   of gh#776 (`pounce.examples.startup_column`).** A reboiler and `n_trays`
   trays under a total condenser at total reflux, started cold with dry trays,
@@ -351,6 +364,15 @@ changes.
   and leaves the outer solve's index alone.
 
 ### Changed
+- **Stabilized step QPs are factored unlifted (gh#1344).** Under
+  `crossover_stabilization`, the active-set QP now eliminates the residual
+  columns `r` from every KKT before the backend sees it
+  (`QpOptions::stabilized_columns`): an active row carries `−σ`, the `(2,2)`
+  block of `[H Jᵀ; J −σI]`, and the factor is `n + |W|` rows rather than
+  `n + m + |W|`. The elimination is exact and changes neither the step nor
+  the inertia count. The inertia ladder no longer shifts the `1/σ` diagonal
+  with the rest of `H`, which had driven the effective `σ` to `1e-14` at its
+  top rung. Default solves are untouched.
 - **Convex presolve skips the aggregation planner when it cannot find
   anything new (gh#1246).** Each presolve round ran the doubleton-aggregation
   planner over every equality row. On a round that only narrowed bounds,
@@ -419,6 +441,16 @@ changes.
     23 s.
 
 ### Fixed
+- **An elastic recovery optimum that missed `feas_tol` by its seed's residual
+  is re-pinned, not discarded (gh#1344).** The active-set QP's recovery
+  re-solves after phase 1 step with a zero right-hand side on the active
+  rows, so a seed's own residual there (≈1e-9 from phase 1) survived the
+  pass. On a degenerate collocation QP every recovery reached the optimum
+  1.3e-9 and 4e-9 off an equality, against `feas_tol = 1e-9`, and the solve
+  ended `MaxIter` after 128 working-set changes. Such an optimum is now
+  re-solved once from its working set pinned exactly, and that QP ends
+  `Optimal` at the true optimum. Only a recovery that would otherwise be
+  thrown away takes the new path.
 - **MPCC product rows now scale with the rows they pair.** `MpccTnlp`
   fixed every complementarity product row's scale at 1; under
   `nlp_scaling_method=user-scaling` a product row now takes its pair's row

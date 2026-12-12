@@ -1078,6 +1078,30 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
     )?;
 
     r.add_bool_option(
+        "sqp_qp_presolve",
+        "Presolve each SQP step QP by eliminating doubleton equalities.",
+        false,
+        "Active-set SQP only (also the crossover's step-3 QP and its step-4 \
+         SQP, and ipm_sqp_handover). When true, each linearized step QP is \
+         reduced before it is solved: fixed variables and equality rows with \
+         exactly two nonzeros a1 p_i + a2 p_j = b are eliminated through an \
+         exact affine map p = M p~ + c (M with at most one nonzero per row), \
+         the Hessian becomes M^T H M, and the bounds of the variables each \
+         survivor stands for are intersected onto it. That removes the \
+         linearly dependent [[1, -1], [1, 0], [0, 1]] block that duplicated \
+         bounds on coupled copies of a variable (collocation continuity, \
+         flowsheet aliases) put in the active Jacobian, and shrinks the QP. \
+         The step, the multipliers of the kept rows and bounds, and the \
+         eliminated rows' multipliers (from the stationarity rows, peeled \
+         from the leaves of the elimination forest) are mapped back exactly. \
+         It fails closed: on contradictory coupled bounds, a badly scaled \
+         pivot, or nothing to eliminate, the QP is solved as built. Combined \
+         with crossover_stabilization, the reduced QP is stabilized over its \
+         kept rows only. Not applied to the lifted limited-memory Hessian. \
+         Leaves the interior point untouched (gh#1344).",
+    )?;
+
+    r.add_bool_option(
         "sqp_qp_use_schur_updates",
         "Absorb active-set changes as Schur-complement rank-2 updates.",
         false,

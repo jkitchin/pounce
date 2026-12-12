@@ -3165,6 +3165,31 @@ impl ParametricActiveSetSolver {
                     true,
                 ));
             }
+            // An optimum that misses `feas_tol` only by the seed's own
+            // residual: the warm loop steps with a zero right-hand side on
+            // the active rows, so whatever a seed violates them by survives
+            // the whole pass. Phase 1 leaves ~1e-9 on an equality, and on
+            // gh#1344's degenerate collocation QP that missed `feas_tol =
+            // 1e-9` by 30% on every seed and turned a solved QP into
+            // `MaxIter`. Re-pin the optimum's working set — an exact solve on
+            // its active rows, the warm start `solve_with_working_set` uses —
+            // and re-solve once from there. Only a recovery that would
+            // otherwise be discarded takes this.
+            let rec = if rec.status == QpStatus::Optimal
+                && !self.original_qp_feasible(qp, &rec.x, opts.feas_tol)
+            {
+                match self.repinned_recovery(qp, &rec.working, opts) {
+                    Ok(Some(again)) => {
+                        spent.add_work(&again.stats);
+                        again
+                    }
+                    Ok(None) => rec,
+                    Err(QpError::DeadlineExpired) => return Err(QpError::DeadlineExpired),
+                    Err(_) => rec,
+                }
+            } else {
+                rec
+            };
             if rec.status == QpStatus::Optimal
                 && self.original_qp_feasible(qp, &rec.x, opts.feas_tol)
             {
@@ -3759,6 +3784,29 @@ impl ParametricActiveSetSolver {
     /// variable bound to within `feas_tol`. Used to confirm a phase-2
     /// recovery re-solve landed on a genuinely feasible point before its
     /// `Optimal` status is trusted over a false `Infeasible`.
+    /// The re-solve of an elastic recovery pass whose optimum missed
+    /// `feas_tol` (gh#1344): from `working` pinned exactly, on the same
+    /// path the pass took. `None` when the pin is unusable.
+    fn repinned_recovery(
+        &mut self,
+        qp: &QpProblem,
+        working: &crate::working_set::WorkingSet,
+        opts: &QpOptions,
+    ) -> Result<Option<QpSolution>, QpError> {
+        let ws = match self.warm_start_from_working_set(qp, working, opts) {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(_)) => return Err(QpError::DeadlineExpired),
+            Err(e) if e.is_recoverable_factorization_failure() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let out = if opts.use_schur_updates {
+            self.solve_general_schur(qp, Some(&ws), opts)
+        } else {
+            self.solve_general(qp, Some(&ws), opts)
+        };
+        out.map(Some)
+    }
+
     fn original_qp_feasible(&self, qp: &QpProblem, x: &[Number], feas_tol: Number) -> bool {
         let ax = a_times_x(qp.a, x, qp.m);
         for i in 0..qp.m {
