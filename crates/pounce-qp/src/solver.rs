@@ -4069,6 +4069,17 @@ impl ParametricActiveSetSolver {
         // Set by a rank repair; tells the pin repair to re-freeze its reference
         // residuals (see there).
         let mut pruned = false;
+        // The refactor path's rate-aware rank-tabu (see `solve_general`), for
+        // slots the stationarity prune below drops. A dropped slot is a
+        // combination of the kept ones and has true rate 0 along the next
+        // step; without the tabu its drift rate re-added it at once. gh#1347:
+        // on an unbounded LP the step after the prune was the recession ray,
+        // `‖p‖∞ = 1.6e8`, and the pruned bound `x₂ ≥ 3` read a rate of
+        // `3e-8` against `feas_tol` and blocked it — prune, step, re-add,
+        // prune, until the repair budget ran out and the dependent working
+        // set's `1e16` multipliers were reported `Optimal`.
+        let mut tabu_cons = vec![false; m];
+        let mut tabu_bounds = vec![false; n];
 
         let (mut x, mut working) = if let Some(w) = ws {
             (w.x.clone(), w.working.clone())
@@ -4350,25 +4361,12 @@ impl ParametricActiveSetSolver {
             }
 
             if trace {
-                // True residual of the *active-set* KKT system at (p, λ).
-                // Row block 1: H p + Σ_active a_i λ_i = -(Hx + g)
+                // Residual of the *active-set* KKT system at (p, λ), as the
+                // stationarity guard below measures it (doubled precision,
+                // gh#1347; plain sums printed `0` for a residual of 1).
+                // Row block 1: (H + δI) p + Σ_active a_i λ_i = -(Hx + g)
                 // Row block 2: a_iᵀ p = 0 for every active row / bound.
-                let hp = h_times_x(qp.h, &p);
-                let hxg = h_times_x(qp.h, &x);
-                let mut r1: Vec<Number> = (0..n).map(|i| hp[i] + hxg[i] + qp.g[i]).collect();
-                let (ir, jc, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
-                for k in 0..ir.len() {
-                    let i = (ir[k] - 1) as usize;
-                    let j = (jc[k] - 1) as usize;
-                    if working.constraints[i].is_active() {
-                        r1[j] += av[k] * rhs[n + i];
-                    }
-                }
-                for j in 0..n {
-                    if working.bounds[j].is_active() {
-                        r1[j] += rhs[n + m + j];
-                    }
-                }
+                let r1n = active_stationarity_residual(qp, &working, &x, &p, &rhs, schur.shift());
                 let ap_dbg = a_times_x(qp.a, &p, m);
                 let mut r2 = 0.0_f64;
                 for i in 0..m {
@@ -4381,7 +4379,6 @@ impl ParametricActiveSetSolver {
                         r2 = r2.max(p[j].abs());
                     }
                 }
-                let r1n = r1.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
                 eprintln!(
                     "[qp] it={_iter} RES stat={r1n:.3e} actrow={r2:.3e} pinf={p_inf:.3e} sdim={} nact={}",
                     schur.n_schur_updates() * 2,
@@ -4419,13 +4416,32 @@ impl ParametricActiveSetSolver {
             // `α = 0`, and two-cycled until the cycle guard stopped it. The
             // same run solved on x86 with feral 0.18 and failed on arm64 and
             // on feral 0.19 — the pivots, not the vertex, decided it.
-            if stationary
+            // The pre-prune set, kept only when the guard fires, so the
+            // rank-tabu can mark what the prune dropped.
+            let before_prune = (stationary
                 && rank_repair_budget > 0
                 && active_stationarity_residual(qp, &working, &x, &p, &rhs, schur.shift())
                     > Number::EPSILON.sqrt()
-                        * (1.0 + rhs_backup[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs())))
+                        * (1.0 + rhs_backup[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs()))))
+            .then(|| working.clone());
+            if let Some(before_prune) = before_prune
                 && self.prune_dependent_active(qp, &mut working, &mut n_changes)
             {
+                let dropped = |was: bool, now: bool| was && !now;
+                for ((t, b), w) in tabu_cons
+                    .iter_mut()
+                    .zip(&before_prune.constraints)
+                    .zip(&working.constraints)
+                {
+                    *t |= dropped(b.is_active(), w.is_active());
+                }
+                for ((t, b), w) in tabu_bounds
+                    .iter_mut()
+                    .zip(&before_prune.bounds)
+                    .zip(&working.bounds)
+                {
+                    *t |= dropped(b.is_active(), w.is_active());
+                }
                 if trace {
                     eprintln!(
                         "[qp] it={_iter} PRUNE multipliers fail stationarity nact={}",
@@ -4644,6 +4660,10 @@ impl ParametricActiveSetSolver {
                 if working.bounds[i].is_active() {
                     continue;
                 }
+                // Rank-tabu (rate-aware), as in `solve_general` (gh#1347).
+                if tabu_bounds[i] && p[i].abs() <= TABU_DRIFT_REL * p_inf {
+                    continue;
+                }
                 if p[i] < -opts.feas_tol && qp.xl[i] > NLP_LOWER_BOUND_INF {
                     let r = (x[i] - qp.xl[i]) / -p[i];
                     candidates.push((BlockerTarget::Bound(i, BoundStatus::AtLower), r, p[i].abs()));
@@ -4658,6 +4678,9 @@ impl ParametricActiveSetSolver {
                     continue;
                 }
                 if qp.bl[i] == qp.bu[i] {
+                    continue;
+                }
+                if tabu_cons[i] && ap[i].abs() <= TABU_DRIFT_REL * p_inf {
                     continue;
                 }
                 if ap[i] < -opts.feas_tol && qp.bl[i] > NLP_LOWER_BOUND_INF {
@@ -4694,8 +4717,16 @@ impl ParametricActiveSetSolver {
                 && opts.certify_recession_ray
                 && (!alpha.is_finite() || ray_is_unbounded_descent(qp.h, qp.g, &x, &p))
             {
-                candidates =
-                    direction_scaled_blockers(qp, &working, &x, &ax, &p, &ap, None, opts.feas_tol);
+                candidates = direction_scaled_blockers(
+                    qp,
+                    &working,
+                    &x,
+                    &ax,
+                    &p,
+                    &ap,
+                    Some((&tabu_bounds, &tabu_cons, p_inf)),
+                    opts.feas_tol,
+                );
                 if !candidates.is_empty() {
                     (alpha, blocker) =
                         select_blocker(&candidates, opts, expand_tol, false, alpha_cap);
@@ -4749,6 +4780,12 @@ impl ParametricActiveSetSolver {
                 // NaN ratio ever gets here. Clamping beats propagating a
                 // non-finite iterate.
                 alpha = 1.0;
+            }
+            // As in `solve_general`: a genuine step moves the null space the
+            // tabu was built against, so it is lifted.
+            if alpha > opts.feas_tol {
+                tabu_cons.iter_mut().for_each(|t| *t = false);
+                tabu_bounds.iter_mut().for_each(|t| *t = false);
             }
             if trace && blocker.is_none() {
                 eprintln!(
@@ -5111,6 +5148,26 @@ const TABU_DRIFT_REL: Number = 1e-7;
 /// inertia shift in the factor; leaving it out reads `δ·p` as error, and on
 /// Maros-Meszaros `QSIERRA` (`δ = 1e10`) a `p` of `3e-12` became a residual
 /// of `3e-2` that pruned hundreds of independent slots.
+///
+/// # Accumulated in doubled precision (gh#1347)
+///
+/// The multiplier terms are summed with error-free transformations
+/// ([`CompensatedSum`]), not in plain floating point. A dependent working set
+/// that factors without complaint returns multipliers of size `‖g‖/ε`, and
+/// those are exactly the ones whose terms cancel each other in working
+/// precision: on gh#1347's LP the stationarity row for `x₂` is
+/// `−1 − 2·2⁵³ + 2·2⁵³`, whose exact value is `−1`. Accumulated left to right
+/// the `−1` is absorbed into `−2⁵⁴` and the row reads `0`, so this residual
+/// called the `2⁵³` multipliers a solution, the guard below never fired, and
+/// the engine reported `Optimal` on an unbounded LP at iteration 0. Summed
+/// with the rounding error carried along, the row reads `−1` and the guard
+/// prunes the dependent slot as it was written to.
+///
+/// This measures the residual of the `(p, λ)` actually returned; it does not
+/// tighten the test it feeds. A backward-stable solve of a well-conditioned
+/// system has a true residual far below `√ε·(1 + ‖Hx+g‖)` at any multiplier
+/// size the test can otherwise see, so what reads differently is the class
+/// whose plain-precision sum was hiding a residual that is really there.
 fn active_stationarity_residual(
     qp: &QpProblem,
     working: &WorkingSet,
@@ -5122,22 +5179,66 @@ fn active_stationarity_residual(
     let (n, m) = (qp.n, qp.m);
     let hp = h_times_x(qp.h, p);
     let hx = h_times_x(qp.h, x);
-    let mut r: Vec<Number> = (0..n)
-        .map(|i| hp[i] + delta * p[i] + hx[i] + qp.g[i])
+    let mut r: Vec<CompensatedSum> = (0..n)
+        .map(|i| {
+            let mut s = CompensatedSum::default();
+            s.add(hp[i]);
+            s.add_product(delta, p[i]);
+            s.add(hx[i]);
+            s.add(qp.g[i]);
+            s
+        })
         .collect();
     let (ir, jc, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
     for k in 0..ir.len() {
         let i = (ir[k] - 1) as usize;
         if working.constraints[i].is_active() {
-            r[(jc[k] - 1) as usize] += av[k] * rhs[n + i];
+            r[(jc[k] - 1) as usize].add_product(av[k], rhs[n + i]);
         }
     }
     for j in 0..n {
         if working.bounds[j].is_active() {
-            r[j] += rhs[n + m + j];
+            r[j].add(rhs[n + m + j]);
         }
     }
-    r.iter().fold(0.0, |a, v| a.max(v.abs()))
+    r.iter().fold(0.0, |a, v| a.max(v.value().abs()))
+}
+
+/// A running sum carried in doubled working precision: the rounded sum and the
+/// exact rounding error of every addition and product folded into it
+/// (Ogita, Rump and Oishi's `Dot2`, with Neumaier's two-sum). The result is as
+/// accurate as if it had been computed in twice the precision and then
+/// rounded, which is what lets [`active_stationarity_residual`] see a residual
+/// its terms cancel in working precision (gh#1347).
+#[derive(Clone, Copy, Default)]
+struct CompensatedSum {
+    sum: Number,
+    err: Number,
+}
+
+impl CompensatedSum {
+    /// Fold `v` in, keeping the addition's rounding error exactly.
+    fn add(&mut self, v: Number) {
+        let t = self.sum + v;
+        self.err += if self.sum.abs() >= v.abs() {
+            (self.sum - t) + v
+        } else {
+            (v - t) + self.sum
+        };
+        self.sum = t;
+    }
+
+    /// Fold `a·b` in, keeping the product's rounding error exactly (`fma`).
+    fn add_product(&mut self, a: Number, b: Number) {
+        let prod = a * b;
+        let prod_err = a.mul_add(b, -prod);
+        self.add(prod);
+        self.err += prod_err;
+    }
+
+    fn value(&self) -> Number {
+        self.sum + self.err
+    }
 }
 
 /// Equality rows the rank test found linearly dependent on the others, and
