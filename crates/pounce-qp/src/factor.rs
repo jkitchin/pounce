@@ -48,6 +48,15 @@ pub struct LinearSolver {
     cached_irn: Option<Vec<Index>>,
     cached_jcn: Option<Vec<Index>>,
     cached_dim: usize,
+    /// The `(dim, irn, jcn)` last handed to the backend's
+    /// `initialize_structure` successfully (gh#1345 P3). A factorization on
+    /// the same pattern skips the call: the backend already holds that
+    /// structure, and FERAL rebuilds its triplet → CSC map on every call
+    /// whether the pattern changed or not. Cleared on a failed call.
+    structure: Option<(usize, Vec<Index>, Vec<Index>)>,
+    /// How many `initialize_structure` calls were skipped; see
+    /// [`Self::structure_reuses`].
+    structure_reuses: u64,
     factored: bool,
     /// Linear-independence rank tests run against this solver; see
     /// [`Self::rank_guard_calls`].
@@ -111,6 +120,8 @@ impl LinearSolver {
             cached_irn: None,
             cached_jcn: None,
             cached_dim: 0,
+            structure: None,
+            structure_reuses: 0,
             factored: false,
             rank_guard_calls: 0,
             times: LinsolTimes::default(),
@@ -172,14 +183,31 @@ impl LinearSolver {
         // three `LinearSystem*` rows read 0.000s beside a `ConvexSolve` row
         // carrying the whole solve — the same "0% everywhere" report the
         // issue is about, one engine down.
-        let st = time_linear_system(LinearSystemPhase::SymbolicFactorization, || {
-            self.backend
-                .initialize_structure(dim, nnz, &kkt.irn, &kkt.jcn)
-        });
-        if st != ESymSolverStatus::Success {
-            return Err(QpError::LinearSolverFailure(format!(
-                "initialize_structure → {st:?}"
-            )));
+        //
+        // gh#1345 P3: an unchanged pattern skips the call. The backend keeps
+        // the structure between factorizations (that is what the IPM relies
+        // on), and a FERAL `initialize_structure` discards its triplet → CSC
+        // map, which the next factorization then rebuilds from scratch. The
+        // Schur path's pattern-stable K_max ([`crate::schur`]) refactors on
+        // one pattern over and over. The values are always refilled below.
+        let same_structure = self
+            .structure
+            .as_ref()
+            .is_some_and(|(d, i, j)| *d == kkt.dim && i[..] == kkt.irn[..] && j[..] == kkt.jcn[..]);
+        if same_structure {
+            self.structure_reuses += 1;
+        } else {
+            self.structure = None;
+            let st = time_linear_system(LinearSystemPhase::SymbolicFactorization, || {
+                self.backend
+                    .initialize_structure(dim, nnz, &kkt.irn, &kkt.jcn)
+            });
+            if st != ESymSolverStatus::Success {
+                return Err(QpError::LinearSolverFailure(format!(
+                    "initialize_structure → {st:?}"
+                )));
+            }
+            self.structure = Some((kkt.dim, kkt.irn.clone(), kkt.jcn.clone()));
         }
 
         // Fill values in the order the backend laid out internally
@@ -281,6 +309,12 @@ impl LinearSolver {
     /// an indefinite reduced Hessian (gh#1206 B6).
     pub fn last_factor_singular(&self) -> bool {
         self.last_singular
+    }
+
+    /// How many factorizations reused the backend's structure instead of
+    /// calling `initialize_structure` again (gh#1345 P3). Cumulative.
+    pub fn structure_reuses(&self) -> u64 {
+        self.structure_reuses
     }
 
     /// Whether a cached factor is currently available.

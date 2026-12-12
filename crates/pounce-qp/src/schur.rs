@@ -154,6 +154,62 @@ pub struct SchurState {
     /// base-active slot and the round-off stop in refinement. Set with
     /// [`Self::with_lean_backsolves`].
     lean: bool,
+
+    /// Pattern-stable K_max (gh#1345 P1), set by [`Self::for_problem_at`] on
+    /// a QP of `n + m ≥ SOFT_DROP_MIN_DIM`. Every bound slot then carries
+    /// both its `(p, var)` entry and its `(p, p)` diagonal, and every general
+    /// row in `ever_active` both its `A` row and its diagonal, whatever the
+    /// slot's state; the state is in the values alone (`1`/`0` or `0`/`1`).
+    /// A reset after adds and drops among those slots then hands the backend
+    /// the pattern it last analysed, and FERAL reuses the symbolic
+    /// factorization instead of redoing it. The matrix is the same one, entry
+    /// for entry: only explicit zeros are added.
+    stable: bool,
+
+    /// Bound slots are held for near-active bounds only and grown on demand
+    /// ([`Self::for_problem_at`]). Stays set when `stable` is cleared.
+    grows: bool,
+
+    /// Per K_max slot, whether it has been active at a reset (or started
+    /// near-active, P2), so its row stays in the pattern. Monotone over the
+    /// life of this state. Read only when `stable`.
+    ever_active: Vec<bool>,
+}
+
+/// What a pattern-stable K_max held when its Schur pass ended: its bound
+/// slots and the general rows in its pattern (gh#1345 P3). Handed to the next
+/// [`SchurState::for_problem_at`] of the same solver.
+#[derive(Debug, Clone)]
+pub struct SchurLayout {
+    n: usize,
+    m: usize,
+    bound_var: Vec<usize>,
+    ever_active: Vec<bool>,
+}
+
+/// Fraction of a box's span (or, one-sided, of the bound's magnitude, at
+/// least 1) within which a bound or inequality row counts as near-active when
+/// a pattern-stable K_max is laid out (gh#1345 P1/P2).
+///
+/// Near-active bounds get a K_max slot up front, near-active rows a place in
+/// the pattern. One that turns out further away costs a few explicit zeros
+/// in every factorization; one that was missed costs a reset on a grown
+/// pattern, and a fresh symbolic analysis, the first time it enters.
+const NEAR_ACTIVE_REL: Number = 0.1;
+
+/// Whether `v` lies within [`NEAR_ACTIVE_REL`] of `lo` or `hi` (either may be
+/// infinite). A point outside the box is near; a NaN one is not.
+fn near_active(v: Number, lo: Number, hi: Number) -> bool {
+    let has_lo = lo > NLP_LOWER_BOUND_INF;
+    let has_hi = hi < NLP_UPPER_BOUND_INF;
+    let margin = NEAR_ACTIVE_REL
+        * match (has_lo, has_hi) {
+            (true, true) => hi - lo,
+            (true, false) => lo.abs().max(1.0),
+            (false, true) => hi.abs().max(1.0),
+            (false, false) => return false,
+        };
+    (has_lo && v - lo <= margin) || (has_hi && hi - v <= margin)
 }
 
 /// One rank-2 update `e_p vᵀ + v e_pᵀ`, stored sparse: `u = e_p` by its
@@ -298,7 +354,130 @@ impl SchurState {
             a_rows: None,
             first_solve: None,
             lean: false,
+            stable: false,
+            grows: false,
+            ever_active: vec![false; m_total],
         }
+    }
+
+    /// [`Self::for_problem`], pattern-stable when the QP is large enough for
+    /// that to pay (gh#1345 P1/P2): `n + m ≥ SOFT_DROP_MIN_DIM`, the gate the
+    /// refactor path's soft-drop pattern uses (gh#1083), for the same reason
+    /// — below it a symbolic analysis costs nothing worth saving, and a
+    /// different pattern still moves round-off. Below the gate this *is*
+    /// [`Self::for_problem`].
+    ///
+    /// Above it, K_max holds a bound slot only for a bound active in
+    /// `working` or near-active at `x` ([`near_active`]), not for every
+    /// bounded variable: on gh#1345's collocation step QP ~900 of ~50 000
+    /// bounds are ever active, and the other ~49 000 slots were decoupled
+    /// `(p, p) = 1` rows that every factorization, back-solve and refinement
+    /// matvec paid for. A bound that is not held and becomes active is
+    /// admitted by the next [`Self::reset`] (the caller resets rather than
+    /// update; see [`Self::holds_slot`]), which grows K_max monotonically.
+    /// General rows start in the pattern when active in `working` or, for an
+    /// inequality, near-active at `x` (P2), so a first activation inside an
+    /// update window does not change the pattern at the next reset.
+    ///
+    /// `prior` is the layout a previous Schur pass of the same caller ended
+    /// with ([`Self::layout`]); when it is of a QP the same shape, its bound
+    /// slots and pattern rows are kept too, so consecutive step QPs of one
+    /// SQP run — whose near-active sets move with the iterate — hand the
+    /// backend the pattern it analysed last instead of a new one per QP.
+    pub fn for_problem_at(
+        qp: &QpProblem,
+        x: &[Number],
+        working: &WorkingSet,
+        prior: Option<&SchurLayout>,
+    ) -> Self {
+        if qp.n + qp.m < crate::solver::SOFT_DROP_MIN_DIM || x.len() != qp.n {
+            return Self::for_problem(qp);
+        }
+        let prior = prior.filter(|l| l.n == qp.n && l.m == qp.m);
+        let mut kept = vec![false; qp.n];
+        if let Some(l) = prior {
+            for &j in &l.bound_var {
+                kept[j] = true;
+            }
+        }
+        let bounded: Vec<usize> = (0..qp.n)
+            .filter(|&j| {
+                (qp.xl[j] > NLP_LOWER_BOUND_INF || qp.xu[j] < NLP_UPPER_BOUND_INF)
+                    && (kept[j]
+                        || working.bounds[j].is_active()
+                        || near_active(x[j], qp.xl[j], qp.xu[j]))
+            })
+            .collect();
+        let mut st = Self::with_bound_vars(qp.n, qp.m, bounded);
+        st.stable = true;
+        st.grows = true;
+        let mut ax = vec![0.0; qp.m];
+        for ((&i, &j), &v) in qp.a.irows().iter().zip(qp.a.jcols()).zip(qp.a.values()) {
+            ax[(i - 1) as usize] += v * x[(j - 1) as usize];
+        }
+        for i in 0..qp.m {
+            st.ever_active[i] = prior.is_some_and(|l| l.ever_active[i])
+                || working.constraints[i].is_active()
+                || qp.bl[i] == qp.bu[i]
+                || near_active(ax[i], qp.bl[i], qp.bu[i]);
+        }
+        st
+    }
+
+    /// The bound slots and pattern rows of a pattern-stable K_max, for the
+    /// next [`Self::for_problem_at`]; `None` for any other.
+    pub fn layout(&self) -> Option<SchurLayout> {
+        self.grows.then(|| SchurLayout {
+            n: self.n,
+            m: self.m,
+            bound_var: self.bound_var.clone(),
+            ever_active: self.ever_active[..self.m].to_vec(),
+        })
+    }
+
+    /// Whether K_max holds full-layout slot `slot` (every general row does;
+    /// a bound only if it was given a slot). [`Self::apply_change`] refuses a
+    /// slot it does not hold; a caller about to activate one resets instead,
+    /// and the reset admits it.
+    pub fn holds_slot(&self, slot: usize) -> bool {
+        self.compact_slot(slot).is_some()
+    }
+
+    /// Whether this K_max is pattern-stable (see [`Self::for_problem_at`]).
+    pub fn is_pattern_stable(&self) -> bool {
+        self.stable
+    }
+
+    /// Bound slots K_max holds.
+    pub fn n_bound_slots(&self) -> usize {
+        self.bound_var.len()
+    }
+
+    /// Admit every bound active in `working` that K_max holds no slot for,
+    /// growing it (pattern-stable states only; a [`Self::for_problem`] state
+    /// holds every bound that can be active).
+    fn admit_active_bounds(&mut self, working: &WorkingSet) {
+        if !self.grows {
+            return;
+        }
+        let missing: Vec<usize> = (0..self.n)
+            .filter(|&j| self.bound_slot[j].is_none() && working.bounds[j].is_active())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let mut bound_var = std::mem::take(&mut self.bound_var);
+        bound_var.extend(missing);
+        bound_var.sort_unstable();
+        // Keep each general row's flag; bound slots are always in the
+        // pattern-stable layout, so theirs is irrelevant.
+        let general = self.ever_active[..self.m].to_vec();
+        let (lean, stable) = (self.lean, self.stable);
+        *self = Self::with_bound_vars(self.n, self.m, bound_var);
+        self.lean = lean;
+        self.stable = stable;
+        self.grows = true;
+        self.ever_active[..self.m].copy_from_slice(&general);
     }
 
     /// Turn [`QpOptions::schur_lean_backsolves`]'s two economies on or off.
@@ -388,7 +567,27 @@ impl SchurState {
         let (row_ptr, row_entries) = (&a_rows.0, &a_rows.1);
         for slot in 0..self.m_total {
             let saddle_row = n_i + (slot as Index) + 1; // 1-based row in K_max
-            if slot_active[slot] {
+            if self.stable && (!self.slot_is_general(slot) || self.ever_active[slot]) {
+                // gh#1345 P1: the slot's row and its diagonal, both always
+                // present; the state picks which is zero. Numerically the
+                // matrix assembled below in the other arm, plus explicit zeros.
+                let on = slot_active[slot];
+                if self.slot_is_general(slot) {
+                    for &k in &row_entries[row_ptr[slot]..row_ptr[slot + 1]] {
+                        irn.push(saddle_row);
+                        jcn.push(a_jcols[k]);
+                        vals.push(if on { a_vals[k] } else { 0.0 });
+                    }
+                } else {
+                    let var = self.bound_var[slot - self.m];
+                    irn.push(saddle_row);
+                    jcn.push((var + 1) as Index);
+                    vals.push(if on { 1.0 } else { 0.0 });
+                }
+                irn.push(saddle_row);
+                jcn.push(saddle_row);
+                vals.push(if on { 0.0 } else { 1.0 });
+            } else if slot_active[slot] {
                 if self.slot_is_general(slot) {
                     // This row's `A` entries, in triplet order.
                     for &k in &row_entries[row_ptr[slot]..row_ptr[slot + 1]] {
@@ -521,8 +720,10 @@ impl SchurState {
         // Whatever this reset ends in, the factor `first_solve` was taken
         // against is gone.
         self.first_solve = None;
+        self.admit_active_bounds(working);
         for cs in 0..self.m_total {
             self.base_active[cs] = Self::slot_active(working, self.full_slot(cs));
+            self.ever_active[cs] |= self.base_active[cs];
         }
         let a_rows = a_row_index(qp);
         let mut kkt = self.build_k_max_triplet_indexed(qp, &self.base_active, &a_rows);
@@ -532,7 +733,26 @@ impl SchurState {
         // First attempt: no shift.
         let mut current = 0.0;
         let mut last_err: Option<QpError>;
-        match linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg)) {
+        let mut first = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+        // gh#1345 P1: the pattern-stable layout's explicit zeros are not
+        // inert to FERAL — on a square vertex with every row live, a zero
+        // diagonal on each live row exhausted inertia control where the
+        // compact layout factored (gh#1083's fixture, see
+        // `assemble_soft_active_set_kkt`). So, like the refactor path's soft
+        // drops, a stable K_max that does not factor unshifted is given up
+        // for the rest of this state's life, and the same working set is
+        // tried on the compact layout before any shift.
+        if self.stable && matches!(&first, Err(e) if e.is_recoverable_factorization_failure()) {
+            self.stable = false;
+            kkt = self.build_k_max_triplet_indexed(
+                qp,
+                &self.base_active,
+                self.a_rows.as_ref().expect("set just above"),
+            );
+            rhs.fill(0.0);
+            first = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+        }
+        match first {
             Ok(()) => {
                 crate::deadline::record_inertia_rung(
                     None,
@@ -1027,11 +1247,17 @@ impl SchurState {
         let mut best_x: Vec<Number> = rhs.to_vec();
         let mut best_norm = Number::INFINITY;
         let mut prev = Number::INFINITY;
+        // The residual norm of `rhs` as it stands, once measured; `None`
+        // while a correction applied to it has not been weighed (gh#1345 P4).
+        let mut current_norm: Option<Number> = None;
         for _ in 0..IR_MAX_PASSES {
             let Some((mut r, at_floor)) = self.residual(&b, rhs) else {
+                // No base matrix: `kw_matvec` has none either.
+                current_norm = Some(Number::INFINITY);
                 break;
             };
             let r_norm = r.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+            current_norm = Some(r_norm);
             if !r_norm.is_finite() {
                 break;
             }
@@ -1056,22 +1282,34 @@ impl SchurState {
             for (xi, &dxi) in rhs.iter_mut().zip(r.iter()) {
                 *xi += dxi;
             }
+            current_norm = None;
         }
-        // The loop measures the residual at the TOP of a pass, so whatever
-        // correction it applied last was never weighed. Weigh it here — one
-        // matvec, no back-solve — and fall back to the best iterate when the
-        // last correction was not an improvement. `is_nan()` is spelled out
-        // rather than folded into a negated comparison so a NaN residual takes
-        // the fallback explicitly.
-        let final_norm = self
-            .kw_matvec(rhs)
-            .map(|kx| {
-                b.iter()
-                    .zip(kx.iter())
-                    .map(|(&bi, &ki)| (bi - ki).abs())
-                    .fold(0.0_f64, f64::max)
-            })
-            .unwrap_or(Number::INFINITY);
+        // The loop measures the residual at the TOP of a pass, so a
+        // correction applied by the last pass it ran was never weighed. Weigh
+        // it here — one matvec, no back-solve — and fall back to the best
+        // iterate when the last correction was not an improvement. `is_nan()`
+        // is spelled out rather than folded into a negated comparison so a NaN
+        // residual takes the fallback explicitly.
+        //
+        // Only when `IR_MAX_PASSES` ran out with a correction applied, though
+        // (gh#1345 P4). Every other exit breaks at the top of a pass, after
+        // measuring the residual of `rhs` as it stands — by the same
+        // arithmetic, in the same order, as `kw_matvec` here, so the norm it
+        // measured is this one to the bit — and paying for the matvec again
+        // bought nothing. At `dim ≈ 1.8e5` that was one `nnz(K_0)` pass per
+        // Schur solve.
+        let final_norm = match current_norm {
+            Some(r_norm) => r_norm,
+            None => self
+                .kw_matvec(rhs)
+                .map(|kx| {
+                    b.iter()
+                        .zip(kx.iter())
+                        .map(|(&bi, &ki)| (bi - ki).abs())
+                        .fold(0.0_f64, f64::max)
+                })
+                .unwrap_or(Number::INFINITY),
+        };
         if final_norm.is_nan() || final_norm > best_norm {
             rhs.copy_from_slice(&best_x);
         }
@@ -1230,6 +1468,16 @@ impl SchurState {
         }
         let pos = eig.iter().filter(|&&v| v > 0.0).count() as i32;
         Some(self.base_neg + pos - (s / 2) as i32)
+    }
+
+    /// This state, pattern-stable over every bound slot it holds and the
+    /// general rows flagged in `ever_active_general` — test-only, so the
+    /// stable layout can be reached on a QP below `SOFT_DROP_MIN_DIM`.
+    #[cfg(test)]
+    pub(crate) fn force_pattern_stable(mut self, ever_active_general: &[bool]) -> Self {
+        self.stable = true;
+        self.ever_active[..self.m].copy_from_slice(ever_active_general);
+        self
     }
 
     /// `(changes, stored v entries)` of the update layer — test-only, for

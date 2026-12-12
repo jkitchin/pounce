@@ -149,6 +149,11 @@ pub struct ParametricActiveSetSolver {
     /// general pass's first iteration can back-solve against it instead of
     /// factoring the same matrix again (see `factor_pinned_primal`).
     pinned_factor: Option<PinnedFactor>,
+    /// The layout the last top-level pattern-stable Schur pass left K_max in
+    /// (gh#1345 P3), so the next solve of a QP the same shape starts from
+    /// the pattern the backend analysed last. Not taken from or given to
+    /// the elastic phase-1 passes (`pin_repair`), whose QP is another one.
+    schur_layout: Option<crate::schur::SchurLayout>,
 }
 
 /// What identifies the factor `factor_pinned_primal` left cached: the active
@@ -213,6 +218,7 @@ impl ParametricActiveSetSolver {
             count_prune: CountPrune::default(),
             pin_prunes: true,
             pinned_factor: None,
+            schur_layout: None,
         }
     }
 
@@ -220,6 +226,13 @@ impl ParametricActiveSetSolver {
     /// solve since it was built. See [`LinearSolver::rank_guard_calls`].
     pub fn rank_guard_calls(&self) -> u32 {
         self.linsol.rank_guard_calls()
+    }
+
+    /// How many factorizations reused the linear solver's structure instead
+    /// of handing the backend the same pattern again (gh#1345 P3); across
+    /// every solve since this solver was built.
+    pub fn structure_reuses(&self) -> u64 {
+        self.linsol.structure_reuses()
     }
 
     /// Where this solver's linear algebra spent its time, across every solve
@@ -3930,7 +3943,14 @@ impl ParametricActiveSetSolver {
                 reset = schur.reset(&mut self.linsol, qp, working, ac as i32, &no_probe);
             }
             match reset {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if !self.pin_repair
+                        && let Some(layout) = schur.layout()
+                    {
+                        self.schur_layout = Some(layout);
+                    }
+                    return Ok(());
+                }
                 Err(e) if e.is_recoverable_factorization_failure() => {
                     if *budget == 0 {
                         return Err(e);
@@ -4088,7 +4108,14 @@ impl ParametricActiveSetSolver {
         }
 
         // Initialize Schur and factor the base K_max.
-        let mut schur = crate::schur::SchurState::for_problem(qp)
+        // Pattern-stable K_max above `SOFT_DROP_MIN_DIM` (gh#1345 P1/P2),
+        // laid out around the warm start.
+        let prior = if self.pin_repair {
+            None
+        } else {
+            self.schur_layout.as_ref()
+        };
+        let mut schur = crate::schur::SchurState::for_problem_at(qp, &x, &working, prior)
             .with_lean_backsolves(opts.schur_lean_backsolves);
         self.schur_reset_rank_repaired(
             &mut schur,
@@ -4785,18 +4812,24 @@ impl ParametricActiveSetSolver {
                         p_inf
                     );
                 }
-                // Same recovery as the drop side: `working` already carries this
-                // add, so a reset against it reproduces the intended state.
-                if let Err(e) = schur.apply_change(&mut self.linsol, qp, slot, true) {
-                    if !e.is_recoverable_factorization_failure() {
-                        return Err(e);
-                    }
+                // A bound the pattern-stable K_max holds no slot for (gh#1345
+                // P1) cannot enter by an update: reset, which admits it. As on
+                // the failure path below, `working` already carries the add.
+                if !schur.holds_slot(slot) {
                     reset_or_stop!('iters);
                     n_refactor += 1;
+                } else {
+                    if let Err(e) = schur.apply_change(&mut self.linsol, qp, slot, true) {
+                        if !e.is_recoverable_factorization_failure() {
+                            return Err(e);
+                        }
+                        reset_or_stop!('iters);
+                        n_refactor += 1;
+                    }
+                    n_schur_updates += 1;
                 }
                 n_changes += 1;
                 crate::deadline::charge_working_set_change();
-                n_schur_updates += 1;
                 if schur.needs_reset(opts) {
                     reset_or_stop!('iters);
                     n_refactor += 1;

@@ -1,0 +1,382 @@
+//! gh#1345: the Schur path's K_max keeps one sparsity pattern across resets.
+//!
+//! Above `SOFT_DROP_MIN_DIM` the Schur path's base matrix K_max holds a bound
+//! slot only for the bounds active or near-active at the warm start (P1), and
+//! every slot it holds carries both its constraint entries and its `(p, p)`
+//! diagonal whatever its state, the state living in the values alone. A reset
+//! after adds and drops among held slots therefore factors the pattern the
+//! backend factored last, so FERAL reuses its symbolic analysis, and the
+//! wrapper skips `initialize_structure` (P3). Before, every reset after a flip
+//! was a new pattern, and K_max carried a decoupled sentinel row for every
+//! bounded variable: on the reporter's collocation step QP ~49 000 idle rows
+//! around ~900 active bounds.
+//!
+//! What is asserted is the pattern each factorization is handed, recorded by a
+//! pass-through backend, because that is what the saving rests on; the time is
+//! FERAL's to deliver. The answers are held to the refactor path's, which
+//! builds no K_max at all.
+//!
+//! Three branches, each reached on purpose: the toy QP of the issue (every
+//! bound that ever enters is held from the start), a far bound that enters
+//! (K_max grows at a reset and the new bound is admitted), and a backend that
+//! will not factor a live row with an explicit zero diagonal (the stable
+//! layout is given up and the compact one solves).
+
+use pounce_common::types::{Index, Number};
+use pounce_feral::FeralSolverInterface;
+use pounce_linalg::triplet::{GenTMatrix, GenTMatrixSpace, SymTMatrix, SymTMatrixSpace};
+use pounce_linsol::{EMatrixFormat, ESymSolverStatus, SparseSymLinearSolverInterface};
+use pounce_qp::{
+    BoundStatus, ConsStatus, HessianInertia, ParametricActiveSetSolver, QpOptions, QpProblem,
+    QpSolution, QpSolver, QpStatus, QpWarmStart, SOFT_DROP_MIN_DIM, WorkingSet,
+};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+/// `(dim, irn, jcn)` of one factorization.
+type Pattern = (Index, Vec<Index>, Vec<Index>);
+
+/// FERAL, recording the pattern of every factorization. With
+/// `refuse_zero_diag = Some(n)`, a factorization whose values put an explicit
+/// zero on a diagonal past the `n` H rows reports `Singular`: the behaviour of
+/// FERAL on gh#1083's square vertex, which only the stable layout can meet.
+struct Recording {
+    inner: FeralSolverInterface,
+    current: Pattern,
+    factored: Arc<Mutex<Vec<Pattern>>>,
+    refuse_zero_diag: Option<usize>,
+}
+
+impl SparseSymLinearSolverInterface for Recording {
+    fn initialize_structure(
+        &mut self,
+        dim: Index,
+        nonzeros: Index,
+        ia: &[Index],
+        ja: &[Index],
+    ) -> ESymSolverStatus {
+        self.current = (dim, ia.to_vec(), ja.to_vec());
+        self.inner.initialize_structure(dim, nonzeros, ia, ja)
+    }
+    fn values_array_mut(&mut self) -> &mut [Number] {
+        self.inner.values_array_mut()
+    }
+    fn multi_solve(
+        &mut self,
+        new_matrix: bool,
+        ia: &[Index],
+        ja: &[Index],
+        nrhs: Index,
+        rhs_vals: &mut [Number],
+        check_neg_evals: bool,
+        number_of_neg_evals: Index,
+    ) -> ESymSolverStatus {
+        if new_matrix {
+            self.factored.lock().unwrap().push(self.current.clone());
+            if let Some(n) = self.refuse_zero_diag {
+                let (_, irn, jcn) = &self.current;
+                let vals = self.inner.values_array_mut();
+                let zero_diag = (0..irn.len())
+                    .any(|k| irn[k] == jcn[k] && irn[k] as usize > n && vals[k] == 0.0);
+                if zero_diag {
+                    return ESymSolverStatus::Singular;
+                }
+            }
+        }
+        self.inner.multi_solve(
+            new_matrix,
+            ia,
+            ja,
+            nrhs,
+            rhs_vals,
+            check_neg_evals,
+            number_of_neg_evals,
+        )
+    }
+    fn number_of_neg_evals(&self) -> Index {
+        self.inner.number_of_neg_evals()
+    }
+    fn increase_quality(&mut self) -> bool {
+        self.inner.increase_quality()
+    }
+    fn provides_inertia(&self) -> bool {
+        self.inner.provides_inertia()
+    }
+    fn matrix_format(&self) -> EMatrixFormat {
+        EMatrixFormat::TripletFormat
+    }
+    fn provides_degeneracy_detection(&self) -> bool {
+        self.inner.provides_degeneracy_detection()
+    }
+    fn determine_dependent_rows(
+        &mut self,
+        n_rows: Index,
+        n_cols: Index,
+        irn: &[Index],
+        jcn: &[Index],
+        vals: &[Number],
+        c_deps: &mut Vec<Index>,
+    ) -> ESymSolverStatus {
+        self.inner
+            .determine_dependent_rows(n_rows, n_cols, irn, jcn, vals, c_deps)
+    }
+}
+
+fn recording(
+    refuse_zero_diag: Option<usize>,
+) -> (ParametricActiveSetSolver, Arc<Mutex<Vec<Pattern>>>) {
+    let factored = Arc::new(Mutex::new(Vec::new()));
+    let backend = Recording {
+        inner: FeralSolverInterface::new(),
+        current: (0, Vec::new(), Vec::new()),
+        factored: Arc::clone(&factored),
+        refuse_zero_diag,
+    };
+    (ParametricActiveSetSolver::new(Box::new(backend)), factored)
+}
+
+/// The issue's toy QP: `min Σ x_j² + gᵀx` over a full-rank banded `A x = 0`
+/// (`n = 4000`, `m = 2000`), every variable boxed in `[xl_j, 10]`. Thirty
+/// lower bounds sit at 0 (the first twenty start active and are wrong, so
+/// each drops), the other 3 970 at −10, far from `x₀ = 0`.
+struct Toy {
+    n: usize,
+    m: usize,
+    h: SymTMatrix,
+    a: GenTMatrix,
+    g: Vec<Number>,
+    bl: Vec<Number>,
+    bu: Vec<Number>,
+    xl: Vec<Number>,
+    xu: Vec<Number>,
+}
+
+impl Toy {
+    fn new() -> Self {
+        let (n, m) = (4000usize, 2000usize);
+        assert!(n + m >= SOFT_DROP_MIN_DIM);
+        let h_space = SymTMatrixSpace::new(
+            n as Index,
+            (1..=n as Index).collect(),
+            (1..=n as Index).collect(),
+        );
+        let mut h = SymTMatrix::new(Rc::clone(&h_space));
+        h.set_values(&vec![2.0; n]);
+        let mut g = vec![0.0; n];
+        for j in 0..20 {
+            g[2 * j] = -10.0;
+        }
+        let (mut ai, mut aj, mut av) = (Vec::new(), Vec::new(), Vec::new());
+        for r in 0..m {
+            let (c0, c1, c2) = (2 * r, 2 * r + 1, (2 * r + 2) % n);
+            for (c, v) in [(c0, 1.0), (c1, 1.0), (c2, 0.1)] {
+                ai.push((r + 1) as Index);
+                aj.push((c + 1) as Index);
+                av.push(v);
+            }
+        }
+        let a_space = GenTMatrixSpace::new(m as Index, n as Index, ai, aj);
+        let mut a = GenTMatrix::new(Rc::clone(&a_space));
+        a.set_values(&av);
+        let mut xl = vec![-10.0; n];
+        for j in 0..30 {
+            xl[2 * j] = 0.0;
+        }
+        Toy {
+            n,
+            m,
+            h,
+            a,
+            g,
+            bl: vec![0.0; m],
+            bu: vec![0.0; m],
+            xl,
+            xu: vec![10.0; n],
+        }
+    }
+
+    fn qp(&self) -> QpProblem<'_> {
+        QpProblem {
+            n: self.n,
+            m: self.m,
+            h: &self.h,
+            g: &self.g,
+            a: &self.a,
+            bl: &self.bl,
+            bu: &self.bu,
+            xl: &self.xl,
+            xu: &self.xu,
+            hessian_inertia: HessianInertia::Psd,
+        }
+    }
+
+    fn warm_start(&self) -> QpWarmStart {
+        let mut bounds = vec![BoundStatus::Inactive; self.n];
+        for j in 0..20 {
+            bounds[2 * j] = BoundStatus::AtLower;
+        }
+        QpWarmStart {
+            x: vec![0.0; self.n],
+            lambda_g: vec![0.0; self.m],
+            lambda_x: vec![0.0; self.n],
+            working: WorkingSet {
+                bounds,
+                constraints: vec![ConsStatus::Equality; self.m],
+            },
+        }
+    }
+}
+
+fn schur_opts() -> QpOptions {
+    QpOptions {
+        use_schur_updates: true,
+        // A reset every two rank-2 updates: the issue's 12 cap-resets.
+        max_schur_updates_before_refactor: 4,
+        schur_lean_backsolves: true,
+        ..QpOptions::sqp_subproblem()
+    }
+}
+
+fn reference(qp: &QpProblem, ws: &QpWarmStart) -> QpSolution {
+    let opts = QpOptions {
+        use_schur_updates: false,
+        ..QpOptions::sqp_subproblem()
+    };
+    let mut s = ParametricActiveSetSolver::new(Box::new(FeralSolverInterface::new()));
+    let sol = s.solve(qp, Some(ws), &opts).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    sol
+}
+
+fn assert_same_point(got: &QpSolution, want: &QpSolution, what: &str) {
+    for (j, (&a, &b)) in got.x.iter().zip(want.x.iter()).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-8 * (1.0 + b.abs()),
+            "{what}: x[{j}] = {a}, refactor path {b}"
+        );
+    }
+}
+
+/// The issue's reproduction: every reset of the Schur pass factors one
+/// pattern, of `dim = n + m + 30` — the thirty near-active bounds, not the
+/// 4 000 bounded variables — and a second solve on the same solver factors it
+/// again.
+#[test]
+fn toy_resets_reuse_one_compact_pattern() {
+    let toy = Toy::new();
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(None);
+    let opts = schur_opts();
+
+    let sol1 = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol1.status, QpStatus::Optimal);
+    assert_same_point(&sol1, &reference(&qp, &ws), "solve 1");
+    assert_eq!(solver.rank_guard_calls(), 0);
+
+    let pats = factored.lock().unwrap().clone();
+    assert!(
+        pats.len() >= 10,
+        "{} factorizations; expected the cap-resets",
+        pats.len()
+    );
+    let want_dim = (toy.n + toy.m + 30) as Index;
+    for (k, p) in pats.iter().enumerate() {
+        assert_eq!(p.0, want_dim, "factorization {k}: K_max dim");
+        assert!(p == &pats[0], "factorization {k} changed the pattern");
+    }
+    // Every factorization after the first reused the structure.
+    assert_eq!(solver.structure_reuses(), pats.len() as u64 - 1);
+
+    // A second solve on the same solver, perturbed gradient: same pattern.
+    let mut g2 = toy.g.clone();
+    g2[0] = -10.5;
+    let qp2 = QpProblem { g: &g2, ..qp };
+    let ws2 = QpWarmStart {
+        x: sol1.x.clone(),
+        lambda_g: sol1.lambda_g.clone(),
+        lambda_x: sol1.lambda_x.clone(),
+        working: sol1.working.clone(),
+    };
+    let before = factored.lock().unwrap().len();
+    let sol2 = solver.solve(&qp2, Some(&ws2), &opts).unwrap();
+    assert_eq!(sol2.status, QpStatus::Optimal);
+    assert_same_point(&sol2, &reference(&qp2, &ws2), "solve 2");
+    // The layout solve 1 ended with is kept (P3), though the near-active set
+    // at solve 2's warm start is only ten bounds: still one pattern.
+    let pats = factored.lock().unwrap().clone();
+    assert!(pats.len() > before);
+    assert!(pats[before..].iter().all(|p| p == &pats[0]));
+}
+
+/// A bound far from the warm start that the optimum makes active: K_max has
+/// no slot for it, so the add resets instead of updating, the reset admits
+/// it, and the pass goes on from the grown pattern to the refactor path's
+/// answer.
+#[test]
+fn a_far_bound_that_enters_grows_k_max() {
+    let mut toy = Toy::new();
+    // `x[3001]` starts at 0, 10 above its lower bound of −10 (margin 2); the
+    // gradient pushes it to the bound.
+    toy.g[3001] = 100.0;
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(None);
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_eq!(sol.working.bounds[3001], BoundStatus::AtLower);
+    assert_same_point(&sol, &reference(&qp, &ws), "far bound");
+
+    // K_max's factorizations only: the pass also factors the compact
+    // active-set KKT (`dim = n + |W|`) outside the Schur loop.
+    let base = (toy.n + toy.m + 30) as Index;
+    let pats: Vec<Pattern> = factored
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.0 >= base)
+        .cloned()
+        .collect();
+    assert_eq!(pats[0].0, base);
+    let grown = pats
+        .iter()
+        .position(|p| p.0 > base)
+        .expect("K_max never grew");
+    // Grown once, by the one bound, and stable after.
+    assert!(
+        pats[grown..]
+            .iter()
+            .all(|p| p.0 == base + 1 && p == &pats[grown])
+    );
+}
+
+/// A backend that will not factor a live row carrying an explicit zero
+/// diagonal (FERAL's behaviour on gh#1083's square vertex): the stable layout
+/// is given up at the first reset and the compact one solves, to the same
+/// answer.
+#[test]
+fn a_backend_refusing_the_stable_layout_falls_back_to_the_compact_one() {
+    let toy = Toy::new();
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(Some(toy.n));
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts()).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "fallback");
+    let pats = factored.lock().unwrap().clone();
+    // The refused stable attempt, then compact factorizations only.
+    let has_zero_diag_slot = |p: &Pattern| {
+        // Compact layout: an active slot's row has no diagonal entry, so the
+        // number of saddle-row diagonals is the number of inactive slots.
+        p.1.iter()
+            .zip(&p.2)
+            .filter(|&(&i, &j)| i == j && i as usize > toy.n)
+            .count()
+            == (p.0 as usize - toy.n)
+    };
+    assert!(
+        has_zero_diag_slot(&pats[0]),
+        "first factorization was not the stable layout"
+    );
+    assert!(pats[1..].iter().all(|p| !has_zero_diag_slot(p)));
+}
