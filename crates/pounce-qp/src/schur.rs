@@ -964,12 +964,22 @@ impl SchurState {
             kkt = self.compact_kkt(qp);
             rhs.fill(0.0);
             first = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
-            if first.is_ok() {
+            let compact_factored = first.is_ok();
+            let r = self.finish_reset(linsol, kkt, first, expected_neg, opts);
+            // Over budget is a property of the layout, whatever the compact
+            // retry returns (review 7). A singular stable K_max is the
+            // layout's fault only when the compact one factors unshifted. A
+            // compact factor reached on the ladder is not evidence: a
+            // rank-deficient set (a duplicated equality row) fails both
+            // layouts unshifted and then factors compact at a shift, and the
+            // caller's prune repairs it; refusing the layout there gave it up
+            // for a fault of the working set.
+            if over_budget || compact_factored {
                 self.stable_refused = true;
             } else {
                 self.stable = true;
             }
-            return self.finish_reset(linsol, kkt, first, expected_neg, opts);
+            return r;
         }
         if !self.stable {
             return self.finish_reset(linsol, kkt, first, expected_neg, opts);
@@ -994,7 +1004,7 @@ impl SchurState {
                     if nnz as f64 > FILL_RATIO * c as f64 {
                         // The stable factor this reset reached, at its shift.
                         let (stable_base, shift) = (self.base_kkt.take(), self.shift);
-                        match self.reset_compact(linsol, qp, expected_neg, opts, true) {
+                        match self.reset_compact(linsol, qp, expected_neg, opts) {
                             Err(ref e) if e.is_recoverable_factorization_failure() => {}
                             r => return r,
                         }
@@ -1028,11 +1038,13 @@ impl SchurState {
             // The ladder was exhausted on the stable layout: gh#1083's
             // explicit-zero hazard as it showed, inertia control out to
             // `δ = 1e14`. The compact layout gets its own ladder. If that
-            // fails as well the set is at fault, and the stable layout is
-            // given up for the rest of this pass so the next failing reset
-            // does not pay two ladders again (review 5).
+            // fails as well, the stable layout is refused all the same, for
+            // this pass and for later solves on the pattern, so no later
+            // failing reset pays two ladders where `main` pays one (reviews
+            // 5, 7). Refusing it leaves `main`'s layout, which is never worse
+            // than `main`.
             Err(e) if e.is_recoverable_factorization_failure() => {
-                self.reset_compact(linsol, qp, expected_neg, opts, false)
+                self.reset_compact(linsol, qp, expected_neg, opts)
             }
             r => r,
         }
@@ -1051,27 +1063,22 @@ impl SchurState {
     }
 
     /// Finish a reset on the compact layout after the stable one was given
-    /// up. A success refuses the stable layout for good (`stable_refused`);
-    /// a failure leaves it off for the rest of this pass only. `for_fill`:
-    /// the stable factor succeeded and was over [`FILL_RATIO`], so the
-    /// compact factor is known good and the refusal stands either way.
+    /// up: for excess fill, or after its inertia ladder was exhausted. The
+    /// stable layout is refused (`stable_refused`, kept in the layout the
+    /// next solve starts from) whatever the compact factorization returns.
     fn reset_compact(
         &mut self,
         linsol: &mut LinearSolver,
         qp: &QpProblem,
         expected_neg: i32,
         opts: &QpOptions,
-        for_fill: bool,
     ) -> Result<(), QpError> {
         let kkt = self.compact_kkt(qp);
         self.stable = false;
         let mut rhs = vec![0.0; self.dim];
         let first = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
-        let r = self.finish_reset(linsol, kkt, first, expected_neg, opts);
-        if r.is_ok() || for_fill {
-            self.stable_refused = true;
-        }
-        r
+        self.stable_refused = true;
+        self.finish_reset(linsol, kkt, first, expected_neg, opts)
     }
 
     /// The rest of a [`Self::reset`] once the unshifted factorization of

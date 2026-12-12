@@ -4012,15 +4012,17 @@ impl ParametricActiveSetSolver {
                 };
                 reset = schur.reset(&mut self.linsol, qp, working, ac as i32, &no_probe);
             }
+            // The layout is saved whatever the reset returned: a reset that
+            // fails can still have refused the stable layout, and a later
+            // solve on the same pattern should not pay that failure again
+            // (gh#1345 review 7).
+            if !self.pin_repair
+                && let Some(layout) = schur.layout()
+            {
+                self.schur_layout = Some(layout);
+            }
             match reset {
-                Ok(()) => {
-                    if !self.pin_repair
-                        && let Some(layout) = schur.layout()
-                    {
-                        self.schur_layout = Some(layout);
-                    }
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err(e) if e.is_recoverable_factorization_failure() => {
                     if *budget == 0 {
                         return Err(e);

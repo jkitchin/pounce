@@ -1063,3 +1063,90 @@ fn a_refusal_does_not_carry_to_a_same_shape_qp_with_another_pattern() {
         "the first QP's refusal kept the second off the stable layout"
     );
 }
+
+/// gh#1345 review 7: a stable K_max over the byte budget is refused for good
+/// even when the compact retry's unshifted factorization fails and its
+/// ladder has to factor it. Being over budget is the layout's property, not
+/// the working set's, so neither a later reset of the pass nor the next
+/// solve analyses the stable pattern again. The probe is factorization 0,
+/// the over-budget stable attempt 1, and the backend fails the compact
+/// retry at 2.
+#[test]
+fn an_over_budget_refusal_stands_when_the_compact_retry_needs_the_ladder() {
+    let toy = Toy::with_dense_rows(100);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    pounce_feral::clear_budget_refusal();
+    let cfg = pounce_feral::FeralConfig {
+        max_factor_bytes: Some(16_000_000),
+        ..Default::default()
+    };
+    let factored = Arc::new(Mutex::new(Vec::new()));
+    let backend = Recording {
+        inner: FeralSolverInterface::with_config(cfg),
+        current: (0, Vec::new(), Vec::new()),
+        factored: Arc::clone(&factored),
+        refuse_zero_diag: None,
+        recheck: false,
+        recheck_log: Arc::new(Mutex::new(Vec::new())),
+        hide_nnz: false,
+        refuse_as: ESymSolverStatus::Singular,
+        fail_window: Some(2..3),
+    };
+    let mut solver = ParametricActiveSetSolver::new(Box::new(backend));
+    let opts = schur_opts();
+    let sol1 = solver.solve(&qp, Some(&ws), &opts);
+    let sol2 = solver.solve(&qp, Some(&ws), &opts);
+    let refusal = pounce_feral::budget_refusal();
+    pounce_feral::clear_budget_refusal();
+    let (sol1, sol2) = (sol1.unwrap(), sol2.unwrap());
+    assert_eq!(refusal, None);
+    assert_eq!(sol1.status, QpStatus::Optimal);
+    assert_eq!(sol2.status, QpStatus::Optimal);
+    assert_same_point(&sol1, &reference(&qp, &ws), "budget, ladder");
+    let stable: Vec<bool> = factored
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| is_stable_k_max(p, toy.n))
+        .collect();
+    assert_eq!(&stable[..3], &[false, true, false], "{stable:?}");
+    assert!(
+        stable[2..].iter().all(|&b| !b),
+        "the over-budget stable layout was tried again: {stable:?}"
+    );
+}
+
+/// gh#1345 review 7: a reset that fails on both layouts ends the Schur pass
+/// (a full-rank set, so the rank repair has nothing to prune), and its
+/// refusal of the stable layout is saved all the same, though the layout
+/// used to be saved only after a reset that succeeded. The next solve on
+/// the solver starts compact instead of paying both ladders again.
+#[test]
+fn a_refusal_made_by_a_failing_reset_carries_into_the_next_solve() {
+    let toy = Toy::new();
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let opts = schur_opts();
+    let ladder = 1 + opts.inertia_max_shifts as usize;
+    let (mut solver, factored, _) = recording_window(0..2 * ladder);
+    // Whatever the first solve ends in (the backend's failures leave its
+    // inertia unreadable, and the solve can end in that error), the reset
+    // that failed refused the stable layout.
+    let _ = solver.solve(&qp, Some(&ws), &opts);
+    let first = factored.lock().unwrap().len();
+    assert!(
+        is_stable_k_max(&factored.lock().unwrap()[0], toy.n),
+        "no stable attempt"
+    );
+
+    let sol2 = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol2.status, QpStatus::Optimal);
+    assert_same_point(&sol2, &reference(&qp, &ws), "after a failed reset");
+    let pats = factored.lock().unwrap().clone();
+    assert!(pats.len() > first);
+    assert!(
+        pats[first..].iter().all(|p| !is_stable_k_max(p, toy.n)),
+        "the next solve tried the stable layout again"
+    );
+}

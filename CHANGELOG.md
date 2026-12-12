@@ -400,14 +400,17 @@ changes.
   compact layout; if that factors, the stable layout is given up for the
   pass and for later solves on the same solver. A stable K_max that fails on
   inertia runs the inertia-shift ladder on its own pattern and goes compact
-  only if that ladder is exhausted; if the compact ladder fails too, the
-  stable layout is off for the rest of the pass. FERAL's zero-pivot
+  only if that ladder is exhausted, and the stable layout is then refused
+  whether or not the compact ladder succeeds. FERAL's zero-pivot
   re-check under a reused scaling, off in the active-set wrapper since
   gh#1076, is on for the stable layout's factorizations, unshifted and every
   inertia-ladder rung, because
   that pattern now repeats and FERAL's scaling cache hits on it. A stable
   K_max refused over `POUNCE_FERAL_MAX_FACTOR_BYTES` lifts the refusal it
-  latched and falls back to the compact layout, which solved on `main`.
+  latched and falls back to the compact layout, which solved on `main`;
+  the stable layout is refused even if that compact factorization needs the
+  ladder. A refusal is kept for later solves on the same pattern even when
+  the reset that made it fails.
   The stable layout also carries inactive general rows with zero values,
   and their fill is paid at every reset. When it holds such rows, a reset
   factors the compact layout first and gives the stable one up if its
