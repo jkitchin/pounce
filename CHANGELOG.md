@@ -19,7 +19,10 @@ changes.
   the LICQ-failing `[[1, −1], [1, 0], [0, 1]]` block that duplicated bounds
   on collocation continuity pairs put in the active Jacobian. The step and
   every multiplier map back exactly, the eliminated rows' from the
-  stationarity rows. It fails closed, and composes with
+  stationarity rows. It fails closed: a badly scaled elimination is kept as
+  a row, and a reduced solve that ends neither optimal nor cut off is
+  repeated unreduced. It reaches every step QP, the rescue QPs included, and
+  composes with
   `crossover_stabilization` (the reduced QP is stabilized over its kept
   rows). On the reporter's 50-interval toy the step-3 QP drops from two rank
   tests to none, at the same point.
@@ -449,7 +452,8 @@ changes.
   1.3e-9 and 4e-9 off an equality, against `feas_tol = 1e-9`, and the solve
   ended `MaxIter` after 128 working-set changes. Such an optimum is now
   re-solved once from its working set pinned exactly, and that QP ends
-  `Optimal` at the true optimum. Only a recovery that would otherwise be
+  `Optimal` at the true optimum; a deadline that expires inside that
+  re-solve is reported as the cut-off it is. Only a recovery that would otherwise be
   thrown away, and that misses `feas_tol` by at most 100×, takes the new
   path; uncapped, it re-pinned far-off optima too and moved seven
   `algorithm=active-set-sqp` fixture-legs, three of them for the worse

@@ -58,7 +58,8 @@ use pounce_qp::{BoundStatus, ConsStatus, QpSolution, WorkingSet, h_times_x};
 use std::collections::BTreeMap;
 
 /// Smallest and largest `|γ|` of one elimination `p_e = γ p_k + δ`, and the
-/// largest coefficient any variable may end up with on its survivor. Past
+/// range any variable's composed coefficient `|α|` on its survivor must stay
+/// in. Past
 /// them a row is kept rather than eliminated, so the reduction never builds
 /// a badly scaled `M`.
 const PIVOT_MIN: Number = 1e-6;
@@ -69,6 +70,21 @@ const PIVOT_MAX: Number = 1e6;
 /// unreduced QP then reports the infeasibility in its own terms); within it
 /// the survivor is fixed at the lower value.
 const BOX_TOL: Number = 1e-12;
+
+/// Whether a reduced solve's outcome is final. The reduction is exact, but
+/// its QP is not the same numerical problem: `MᵀHM` is rescaled by up to
+/// `PIVOT_MAX²`, so its KKT system can fail to factor or stall on a QP the
+/// unreduced path solves. Only an optimum, a cut-off by the time limit, or
+/// an expired deadline is kept; anything else is solved again unreduced.
+pub(crate) fn reduced_outcome_is_final(sol: &Result<QpSolution, pounce_qp::QpError>) -> bool {
+    match sol {
+        Ok(s) => matches!(
+            s.status,
+            pounce_qp::QpStatus::Optimal | pounce_qp::QpStatus::TimeLimit
+        ),
+        Err(e) => matches!(e, pounce_qp::QpError::DeadlineExpired),
+    }
+}
 
 /// Which side of a variable's box a survivor's bound came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,9 +235,14 @@ impl QpPresolve {
             if !(gamma.is_finite() && delta.is_finite())
                 || gamma.abs() < PIVOT_MIN
                 || gamma.abs() > PIVOT_MAX
-                || members[e]
-                    .iter()
-                    .any(|&v| (rep[v].1 * gamma).abs() > PIVOT_MAX)
+                || members[e].iter().any(|&v| {
+                    // Bounded from below too: `lift_solution` divides a
+                    // survivor's bound multiplier by `α`, so a chain of
+                    // small pivots composing to a tiny `α` would blow the
+                    // multiplier up.
+                    let alpha = (rep[v].1 * gamma).abs();
+                    !(PIVOT_MIN..=PIVOT_MAX).contains(&alpha)
+                })
             {
                 continue;
             }
@@ -427,7 +448,6 @@ impl QpPresolve {
             },
             data.hessian_inertia,
         );
-        reduced.hess_inf = data.hess_inf;
         if let (Some(sigma), Some(lam)) = (data.stabilization(), data.stabilization_multipliers()) {
             let lam_k: Vec<Number> = kept.iter().map(|&r| lam[r]).collect();
             reduced = reduced.stabilize(sigma, &lam_k);
@@ -865,5 +885,119 @@ mod tests {
         data.xu[3] = -1.0;
         data.xl[3] = -2.0;
         assert!(QpPresolve::build(&data, &data.bl, &data.bu).is_none());
+    }
+
+    /// `H = I`, `g = 1`, `x ≥ 0`, and one equality row `a x_i + b x_j = 0`
+    /// per `(i, a, j, b)`, eliminated in that order.
+    fn doubletons(len: usize, rows: &[(usize, Number, usize, Number)]) -> SqpQpData {
+        let m = rows.len();
+        let (mut ir, mut jc, mut v) = (vec![], vec![], vec![]);
+        for (r, &(i, a, j, b)) in rows.iter().enumerate() {
+            ir.extend([(r + 1) as Index, (r + 1) as Index]);
+            jc.extend([(i + 1) as Index, (j + 1) as Index]);
+            v.extend([a, b]);
+        }
+        let jac = Triplet {
+            n_rows: m,
+            n_cols: len,
+            irow: ir,
+            jcol: jc,
+            vals: v,
+        };
+        let idx: Vec<Index> = (1..=len as Index).collect();
+        let hess = Triplet {
+            n_rows: len,
+            n_cols: len,
+            irow: idx.clone(),
+            jcol: idx,
+            vals: vec![1.0; len],
+        };
+        SqpQpData::build(
+            &vec![0.0; len],
+            &vec![1.0; len],
+            &vec![0.0; m],
+            &vec![0.0; m],
+            &vec![0.0; m],
+            &vec![0.0; len],
+            &vec![INF; len],
+            jac,
+            hess,
+            HessianInertia::Psd,
+        )
+    }
+
+    /// `x_i − 20 x_{i+1} = 0` for `i < 4` eliminates `x_{i+1} = 0.05 x_i`
+    /// down to `α = 0.05⁴ = 6.25e-6` on `x_4`, every link's own `γ` in
+    /// range. Then `50 x_0 − x_5 = 0` eliminates `x_0`'s whole group onto
+    /// `x_5` with `γ = 0.02`, also in range, which composes `x_4`'s `α` to
+    /// `1.25e-7`.
+    fn small_alpha_merge() -> SqpQpData {
+        let mut rows: Vec<_> = (0..4).map(|i| (i, 1.0, i + 1, -20.0)).collect();
+        rows.push((0, 50.0, 5, -1.0));
+        doubletons(6, &rows)
+    }
+
+    /// Review of gh#1344: the composed `|α|` is bounded from below as well
+    /// as above. Each link's `γ` is checked, but a group merged onto a new
+    /// survivor multiplies every member's `α` by that merge's `γ`, and
+    /// `lift_solution` divides a survivor's bound multiplier by `α`.
+    #[test]
+    fn a_merge_that_would_compose_alpha_below_pivot_min_is_declined() {
+        let data = small_alpha_merge();
+        let (pre, _) = QpPresolve::build(&data, &data.bl, &data.bu).unwrap();
+        for (v, &(col, alpha, _)) in pre.rep.iter().enumerate() {
+            if col.is_some() {
+                assert!(
+                    (PIVOT_MIN..=PIVOT_MAX).contains(&alpha.abs()),
+                    "x_{v} carries α = {alpha:e}"
+                );
+            }
+        }
+        // The chain is eliminated, the merge row kept.
+        assert_eq!(pre.reduced_dims(), (2, 1));
+        let (sol, _) = solve(&small_alpha_merge().with_presolve(true));
+        assert_eq!(sol.status, QpStatus::Optimal);
+        assert_kkt(&data, &sol, 1e-8);
+    }
+
+    /// Review of gh#1344: the reduced QP's `hess_inf` is its own `MᵀHM`'s,
+    /// not the original's: `ipm_seeded_step_qp` scales its PSD-certificate
+    /// tolerance by it.
+    #[test]
+    fn reduced_hess_inf_is_the_reduced_hessians() {
+        let data = doubletons(4, &[(0, 1.0, 1, -20.0), (1, 1.0, 2, -20.0)]);
+        let (_, reduced) = QpPresolve::build(&data, &data.bl, &data.bu).unwrap();
+        let max = reduced
+            .unlifted_h()
+            .values()
+            .iter()
+            .fold(0.0, |a: Number, v| a.max(v.abs()));
+        assert_eq!(reduced.hess_inf, max);
+        assert!(reduced.hess_inf > data.hess_inf, "H = I merges to 1 + Σα²");
+    }
+
+    /// Only an optimum, a time-limit cut-off or an expired deadline from the
+    /// reduced QP is final; anything else is solved again unreduced.
+    #[test]
+    fn which_reduced_outcomes_are_final() {
+        use pounce_qp::QpError;
+        let (base, _) = solve(&doubletons(2, &[(0, 1.0, 1, -20.0)]));
+        let with = |status| {
+            Ok(QpSolution {
+                status,
+                ..base.clone()
+            })
+        };
+        assert!(reduced_outcome_is_final(&with(QpStatus::Optimal)));
+        assert!(reduced_outcome_is_final(&with(QpStatus::TimeLimit)));
+        assert!(reduced_outcome_is_final(&Err(QpError::DeadlineExpired)));
+        for status in [
+            QpStatus::MaxIter,
+            QpStatus::NumericalError,
+            QpStatus::Infeasible,
+            QpStatus::Unbounded,
+        ] {
+            assert!(!reduced_outcome_is_final(&with(status)), "{status:?}");
+        }
     }
 }

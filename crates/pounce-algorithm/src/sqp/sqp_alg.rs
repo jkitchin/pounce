@@ -24,7 +24,7 @@ use crate::sqp::line_search::{inf_norm, l1_merit_line_search};
 use crate::sqp::options::{SqpGlobalization, SqpHessianSource, SqpOptions};
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
-use crate::sqp::qp_presolve::QpPresolve;
+use crate::sqp::qp_presolve::{QpPresolve, reduced_outcome_is_final};
 use crate::sqp::result::{SqpError, SqpResult, SqpStatus};
 use pounce_common::types::{Index, NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linalg::triplet::GenTMatrix;
@@ -1172,7 +1172,8 @@ impl SqpAlgorithm {
                     nlp.eval_jac_c(&iter.x),
                     b.as_triplet(),
                     self.hessian_inertia(),
-                );
+                )
+                .with_presolve(self.opts.qp_presolve);
                 let retry = solve_step_qp(
                     &mut self.qp_solver,
                     &qp_data,
@@ -1262,6 +1263,7 @@ impl SqpAlgorithm {
                             &rescue_opts,
                             self.opts.deadline.as_ref(),
                             self.ipm_cold_start.then_some(&self.ipm_seed),
+                            self.opts.qp_presolve,
                             &iter.x,
                             &grad_f,
                             &c_vals,
@@ -1376,6 +1378,7 @@ impl SqpAlgorithm {
                     &rescue_opts,
                     self.opts.deadline.as_ref(),
                     self.ipm_cold_start.then_some(&self.ipm_seed),
+                    self.opts.qp_presolve,
                     &iter.x,
                     &grad_f,
                     &c_vals,
@@ -1613,6 +1616,7 @@ impl SqpAlgorithm {
                     &rescue_opts,
                     self.opts.deadline.as_ref(),
                     self.ipm_cold_start.then_some(&self.ipm_seed),
+                    self.opts.qp_presolve,
                     &iter.x,
                     f_curr,
                     &grad_f,
@@ -1643,6 +1647,7 @@ impl SqpAlgorithm {
                     &rescue_opts,
                     self.opts.deadline.as_ref(),
                     self.ipm_cold_start.then_some(&self.ipm_seed),
+                    self.opts.qp_presolve,
                     &iter.x,
                     &grad_f,
                     &c_vals,
@@ -2711,12 +2716,13 @@ fn negative_curvature_at_kkt_point(
 /// the caller already evaluated it. Returns whether a QP was solved, and its
 /// answer with the convexified data and `δ` when it ended `Optimal`.
 #[allow(clippy::too_many_arguments)]
-fn convexified_step_qp<N: SqpProblemSpec>(
+pub(crate) fn convexified_step_qp<N: SqpProblemSpec>(
     nlp: &mut N,
     solver: &mut ParametricActiveSetSolver,
     qp_opts: &QpOptions,
     deadline: Option<&pounce_common::timing::Deadline>,
     seed: Option<&IpmSeed>,
+    presolve: bool,
     x: &[Number],
     grad_f: &[Number],
     c_vals: &[Number],
@@ -2744,7 +2750,8 @@ fn convexified_step_qp<N: SqpProblemSpec>(
         nlp.eval_jac_c(x),
         h,
         HessianInertia::Psd,
-    );
+    )
+    .with_presolve(presolve);
     match solve_step_qp(
         solver,
         &convex,
@@ -2902,12 +2909,13 @@ const REFLECTED_SHIFT_FLOOR: Number = 1e-6;
 /// `Optimal` (a small box can cut off the linearized constraints) or no
 /// radius is accepted, and the caller convexifies.
 #[allow(clippy::too_many_arguments)]
-fn trust_region_step_qp<N: SqpProblemSpec>(
+pub(crate) fn trust_region_step_qp<N: SqpProblemSpec>(
     nlp: &mut N,
     solver: &mut ParametricActiveSetSolver,
     qp_opts: &QpOptions,
     deadline: Option<&pounce_common::timing::Deadline>,
     seed: Option<&IpmSeed>,
+    presolve: bool,
     x: &[Number],
     f_x: Number,
     grad_f: &[Number],
@@ -2944,7 +2952,8 @@ fn trust_region_step_qp<N: SqpProblemSpec>(
             nlp.eval_jac_c(x),
             h_qp.clone(),
             HessianInertia::Indefinite,
-        );
+        )
+        .with_presolve(presolve);
         solves += 1;
         let opts = rescue_qp_opts(qp_opts, deadline);
         let sol = match solve_step_qp(solver, &data, None, &opts, seed) {
@@ -3111,7 +3120,11 @@ pub(crate) fn solve_subproblem_qp(
 ) -> Result<pounce_qp::QpSolution, pounce_qp::QpError> {
     // `sqp_qp_presolve` (gh#1344): solve the doubleton-reduced QP through
     // this same function and map its solution back, exactly. The reduced
-    // data never asks for the presolve itself, so this recurses once.
+    // data never asks for the presolve itself, so this recurses once. A
+    // reduced solve that ends anything but optimal or cut off is not final:
+    // the unreduced QP below is solved on what is left of the budget.
+    let presolve_started = std::time::Instant::now();
+    let mut unreduced_opts = None;
     if data.presolve()
         && let Some((pre, reduced)) = QpPresolve::build(data, qp.bl, qp.bu)
     {
@@ -3127,9 +3140,21 @@ pub(crate) fn solve_subproblem_qp(
             opts,
             seed,
             kind,
-        )?;
-        return Ok(pre.lift_solution(data, sol));
+        );
+        if reduced_outcome_is_final(&sol) {
+            return sol.map(|s| pre.lift_solution(data, s));
+        }
+        tracing::debug!(target: "pounce::sqp::qp",
+            "{kind}: presolved QP ended {:?}; solving it unreduced",
+            sol.as_ref().map(|s| s.status));
+        unreduced_opts = Some(QpOptions {
+            time_limit: opts
+                .time_limit
+                .map(|t| t.saturating_sub(presolve_started.elapsed())),
+            ..opts.clone()
+        });
     }
+    let opts = unreduced_opts.as_ref().unwrap_or(opts);
     let started = std::time::Instant::now();
     let guards_before = solver.rank_guard_calls();
     let split_before = solver.linsol_time_split();

@@ -3182,6 +3182,19 @@ impl ParametricActiveSetSolver {
                 match self.repinned_recovery(qp, &rec.working, opts) {
                     Ok(Some(again)) => {
                         spent.add_work(&again.stats);
+                        // A deadline that expires inside the re-pinned solve
+                        // ends the recovery as the one above does, keeping
+                        // its point and reporting the cut-off.
+                        if crate::deadline::cut_off(again.status) {
+                            return Ok(cut_off_solution(
+                                qp,
+                                Some(&again.x),
+                                spent.n_refactor,
+                                spent.n_working_set_changes,
+                                spent.n_schur_updates,
+                                true,
+                            ));
+                        }
                         again
                     }
                     Ok(None) => rec,

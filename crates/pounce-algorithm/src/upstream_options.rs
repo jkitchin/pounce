@@ -1095,7 +1095,9 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
          eliminated rows' multipliers (from the stationarity rows, peeled \
          from the leaves of the elimination forest) are mapped back exactly. \
          It fails closed: on contradictory coupled bounds, a badly scaled \
-         pivot, or nothing to eliminate, the QP is solved as built. Combined \
+         pivot, or nothing to eliminate, the QP is solved as built, and a \
+         reduced solve that ends neither optimal nor cut off by the time \
+         limit is repeated on the unreduced QP. Combined \
          with crossover_stabilization, the reduced QP is stabilized over its \
          kept rows only. Not applied to the lifted limited-memory Hessian. \
          Leaves the interior point untouched (gh#1344).",

@@ -120,7 +120,7 @@ use crate::sqp::line_search::l1_merit_line_search;
 use crate::sqp::options::SqpOptions;
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
-use crate::sqp::qp_presolve::QpPresolve;
+use crate::sqp::qp_presolve::{QpPresolve, reduced_outcome_is_final};
 use crate::sqp::result::{SqpResult, SqpStatus};
 use crate::sqp::sqp_alg::{SqpAlgorithm, check_kkt};
 use crate::sqp::warm_start::classify_working_set;
@@ -704,7 +704,7 @@ where
     let eqp_started = std::time::Instant::now();
     // The step-3 solve on `d` from working set `w`, both in `d`'s NLP
     // dimensions; the result is in them too.
-    let mut solve3 = |d: &SqpQpData, w: &WorkingSet| {
+    let mut solve3 = |d: &SqpQpData, w: &WorkingSet, eqp_opts: &QpOptions| {
         let qp = d.as_qp();
         let stabilized = d
             .stabilized_start(w, qp.bl, qp.bu)
@@ -721,13 +721,15 @@ where
                 Ok(sol) if sol.status == QpStatus::Optimal => Ok(d.unlift_solution(sol)),
                 // A stabilized QP that does not solve falls back to the
                 // standard one.
-                _ => qp_solver.solve_with_working_set(&standard, w, &eqp_opts),
+                _ => qp_solver.solve_with_working_set(&standard, w, eqp_opts),
             },
-            None => qp_solver.solve_with_working_set(&qp, w, &eqp_opts),
+            None => qp_solver.solve_with_working_set(&qp, w, eqp_opts),
         }
     };
     // `sqp_qp_presolve` (gh#1344): solve the doubleton-reduced QP and map
-    // its solution back.
+    // its solution back. A reduced solve that is not final (see
+    // `reduced_outcome_is_final`) is followed by the unreduced one, on what
+    // is left of the time limit.
     let presolved = sqp_opts
         .qp_presolve
         .then(|| QpPresolve::build(&qp_data, &qp_data.bl, &qp_data.bu))
@@ -737,10 +739,23 @@ where
             let (kr, mr) = pre.reduced_dims();
             tracing::debug!(target: "pounce::crossover",
                 "step 3: presolve n={n}→{kr}, m={m}→{mr}");
-            solve3(&reduced, &pre.reduce_working_set(&working))
-                .map(|sol| pre.lift_solution(&qp_data, sol))
+            let sol = solve3(&reduced, &pre.reduce_working_set(&working), &eqp_opts);
+            if reduced_outcome_is_final(&sol) {
+                sol.map(|sol| pre.lift_solution(&qp_data, sol))
+            } else {
+                tracing::debug!(target: "pounce::crossover",
+                    "step 3: presolved QP ended {:?}; solving it unreduced",
+                    sol.as_ref().map(|s| s.status));
+                let left = QpOptions {
+                    time_limit: eqp_opts
+                        .time_limit
+                        .map(|t| t.saturating_sub(eqp_started.elapsed())),
+                    ..eqp_opts.clone()
+                };
+                solve3(&qp_data, &working, &left)
+            }
         }
-        None => solve3(&qp_data, &working),
+        None => solve3(&qp_data, &working, &eqp_opts),
     };
     drop(solve3);
     n_qp_solves += 1;

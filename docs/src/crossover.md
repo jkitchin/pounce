@@ -445,7 +445,13 @@ rows' multipliers come from the stationarity rows, peeled from the leaves of
 the elimination forest. The interior point is not touched.
 
 The presolve fails closed. On contradictory coupled bounds, a badly scaled
-pivot, or nothing to eliminate, the QP is solved as built. With
+pivot (each elimination's `|γ|`, and every variable's composed coefficient on
+its survivor, must stay in `[1e-6, 1e6]`), or nothing to eliminate, the QP
+is solved as built. A reduced solve that ends anything but `Optimal` or cut
+off by the time limit is not final either: `MᵀHM` can be rescaled by up to
+1e12, so the unreduced QP is solved on what is left of the budget. Every step
+QP of the run is presolved, the rescue QPs (BFGS reset, convexified, trust
+region) included. With
 `crossover_stabilization` the reduced QP is stabilized over its kept rows
 only, and the eliminated rows are held exactly. The lifted limited-memory
 Hessian is not reduced.
