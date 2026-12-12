@@ -24,7 +24,7 @@ use crate::sqp::line_search::{inf_norm, l1_merit_line_search};
 use crate::sqp::options::{SqpGlobalization, SqpHessianSource, SqpOptions};
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
-use crate::sqp::qp_presolve::{QpPresolve, reduced_outcome_is_final};
+use crate::sqp::qp_presolve::{QpPresolve, lifted_is_kkt, reduced_outcome_is_final};
 use crate::sqp::result::{SqpError, SqpResult, SqpStatus};
 use pounce_common::types::{Index, NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linalg::triplet::GenTMatrix;
@@ -3141,11 +3141,16 @@ pub(crate) fn solve_subproblem_qp(
             seed,
             kind,
         );
-        if reduced_outcome_is_final(&sol) {
-            return sol.map(|s| pre.lift_solution(data, s));
+        let sol = sol.map(|s| pre.lift_solution(data, s));
+        let sound = match &sol {
+            Ok(s) if s.status == QpStatus::Optimal => lifted_is_kkt(data, qp.bl, qp.bu, s, opts),
+            _ => true,
+        };
+        if sound && reduced_outcome_is_final(&sol) {
+            return sol;
         }
         tracing::debug!(target: "pounce::sqp::qp",
-            "{kind}: presolved QP ended {:?}; solving it unreduced",
+            "{kind}: presolved QP ended {:?} (lifted KKT point: {sound}); solving it unreduced",
             sol.as_ref().map(|s| s.status));
         unreduced_opts = Some(QpOptions {
             time_limit: opts

@@ -120,7 +120,7 @@ use crate::sqp::line_search::l1_merit_line_search;
 use crate::sqp::options::SqpOptions;
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
-use crate::sqp::qp_presolve::{QpPresolve, reduced_outcome_is_final};
+use crate::sqp::qp_presolve::{QpPresolve, lifted_is_kkt, reduced_outcome_is_final};
 use crate::sqp::result::{SqpResult, SqpStatus};
 use crate::sqp::sqp_alg::{SqpAlgorithm, check_kkt};
 use crate::sqp::warm_start::classify_working_set;
@@ -739,12 +739,19 @@ where
             let (kr, mr) = pre.reduced_dims();
             tracing::debug!(target: "pounce::crossover",
                 "step 3: presolve n={n}→{kr}, m={m}→{mr}");
-            let sol = solve3(&reduced, &pre.reduce_working_set(&working), &eqp_opts);
-            if reduced_outcome_is_final(&sol) {
-                sol.map(|sol| pre.lift_solution(&qp_data, sol))
+            let sol = solve3(&reduced, &pre.reduce_working_set(&working), &eqp_opts)
+                .map(|sol| pre.lift_solution(&qp_data, sol));
+            let sound = match &sol {
+                Ok(s) if s.status == QpStatus::Optimal => {
+                    lifted_is_kkt(&qp_data, &qp_data.bl, &qp_data.bu, s, &eqp_opts)
+                }
+                _ => true,
+            };
+            if sound && reduced_outcome_is_final(&sol) {
+                sol
             } else {
                 tracing::debug!(target: "pounce::crossover",
-                    "step 3: presolved QP ended {:?}; solving it unreduced",
+                    "step 3: presolved QP ended {:?} (lifted KKT point: {sound}); solving it unreduced",
                     sol.as_ref().map(|s| s.status));
                 let left = QpOptions {
                     time_limit: eqp_opts

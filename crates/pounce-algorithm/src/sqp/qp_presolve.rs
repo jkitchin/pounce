@@ -65,11 +65,24 @@ use std::collections::BTreeMap;
 const PIVOT_MIN: Number = 1e-6;
 const PIVOT_MAX: Number = 1e6;
 
+/// A doubleton row whose larger coefficient is below this fraction of the
+/// Jacobian's largest entry (or of 1) is numerically empty and is kept, not
+/// eliminated. A bilinear row linearized where its variables are ~1e-22 has
+/// entries ~1e-21 whose ratio passes the pivot test; eliminating through it
+/// is exact on paper, but its multiplier is a residual divided by 1e-21
+/// (3e24 on `ssebnln`, against 1.2e3 from the unreduced QP).
+const ROW_MIN_REL: Number = 1e-8;
+
 /// Relative tolerance on an empty intersection of coupled bounds. Beyond it
 /// the coupled boxes contradict each other and the presolve declines (the
 /// unreduced QP then reports the infeasibility in its own terms); within it
 /// the survivor is fixed at the lower value.
 const BOX_TOL: Number = 1e-12;
+
+/// Slack on the KKT test of a lifted optimum, in units of the QP solver's
+/// own `feas_tol` / `opt_tol`: the reduced QP met them on its own scaling,
+/// which `M` changes by up to `PIVOT_MAX`.
+const LIFT_KKT_SLACK: Number = 1e3;
 
 /// Whether a reduced solve's outcome is final. The reduction is exact, but
 /// its QP is not the same numerical problem: `MᵀHM` is rescaled by up to
@@ -155,6 +168,58 @@ fn rows_of(m: usize, a: &pounce_linalg::triplet::GenTMatrix) -> Vec<Vec<(usize, 
         .collect()
 }
 
+/// Whether a lifted optimum is a KKT point of the full QP `data` with row
+/// bounds `bl` / `bu`: primal feasible on every row and bound, and
+/// stationary, `Hp + g + Jᵀλ − z ≈ 0`, to [`LIFT_KKT_SLACK`] times the QP
+/// tolerances. The reduction is exact in exact arithmetic only. Through a
+/// nearly cancelling substitution (two nearly parallel rows, which the full
+/// QP correctly calls infeasible) the reduced QP can end `Optimal` at a step
+/// of 1e11 that satisfies neither; one that fails here is solved unreduced.
+///
+/// Stationarity is measured against `max(1, ‖g‖∞, ‖Hp‖∞)`, deliberately
+/// not against the `Jᵀλ` terms: a multiplier that rounding has blown up
+/// cancels to a residual of its own size and must fail. Under stabilization
+/// a row may miss its bound by `σ|λ − λ₀|`, which the stabilized QP allows.
+pub(crate) fn lifted_is_kkt(
+    data: &SqpQpData,
+    bl: &[Number],
+    bu: &[Number],
+    sol: &QpSolution,
+    opts: &pounce_qp::QpOptions,
+) -> bool {
+    let (n, m) = (data.n, data.m);
+    let (p, lam, z) = (&sol.x, &sol.lambda_g, &sol.lambda_x);
+    if p.len() != n || lam.len() != m || z.len() != n {
+        return false;
+    }
+    let feas = LIFT_KKT_SLACK * opts.feas_tol;
+    let stab = data.stabilization().unwrap_or(0.0);
+    let lam0 = data.stabilization_multipliers();
+    let mut jp = vec![0.0; m];
+    let mut r = h_times_x(data.unlifted_h(), p);
+    let hp_inf = r.iter().fold(0.0, |a: Number, v| a.max(v.abs()));
+    let (ir, jc, av) = (data.a.irows(), data.a.jcols(), data.a.values());
+    for t in 0..av.len() {
+        let (i, j) = ((ir[t] - 1) as usize, (jc[t] - 1) as usize);
+        jp[i] += av[t] * p[j];
+        r[j] += av[t] * lam[i];
+    }
+    for i in 0..m {
+        let slack = stab * (lam[i].abs() + lam0.map_or(0.0, |l| l[i].abs()));
+        let tol = feas * bl[i].abs().max(bu[i].abs()).max(1.0) + slack;
+        if !(jp[i] >= bl[i] - tol && jp[i] <= bu[i] + tol) {
+            return false;
+        }
+    }
+    let g_inf = data.g[..n].iter().fold(0.0, |a: Number, v| a.max(v.abs()));
+    let stat = LIFT_KKT_SLACK * opts.opt_tol * g_inf.max(hp_inf).max(1.0);
+    (0..n).all(|v| {
+        let tol = feas * data.xl[v].abs().max(data.xu[v].abs()).max(1.0);
+        let res = r[v] + data.g[v] - z[v];
+        p[v] >= data.xl[v] - tol && p[v] <= data.xu[v] + tol && res.abs() <= stat
+    })
+}
+
 impl QpPresolve {
     /// Reduce `data` with general-row bounds `bl` / `bu` (its own, or the
     /// second-order correction's re-centred ones). `None` when there is
@@ -171,6 +236,11 @@ impl QpPresolve {
         let (xl, xu) = (&data.xl[..n], &data.xu[..n]);
         let (bl, bu) = (&bl[..m], &bu[..m]);
         let rows = rows_of(m, &data.a);
+        let row_min = ROW_MIN_REL
+            * rows
+                .iter()
+                .flatten()
+                .fold(1.0, |a: Number, &(_, v)| a.max(v.abs()));
 
         // Every variable starts as its own survivor with its own box.
         let mut rep: Vec<(usize, Number, Number)> = (0..n).map(|v| (v, 1.0, 0.0)).collect();
@@ -206,7 +276,7 @@ impl QpPresolve {
                 continue;
             }
             let ((i, a_i), (j, a_j)) = (row[0], row[1]);
-            if fixed[i] || fixed[j] {
+            if fixed[i] || fixed[j] || a_i.abs().max(a_j.abs()) < row_min {
                 continue;
             }
             let ((si, ali, bei), (sj, alj, bej)) = (rep[i], rep[j]);
@@ -998,6 +1068,113 @@ mod tests {
             QpStatus::Unbounded,
         ] {
             assert!(!reduced_outcome_is_final(&with(status)), "{status:?}");
+        }
+    }
+
+    /// Two-variable equality rows `rows[r] = (a, b, rhs)`: `a x_0 + b x_1 =
+    /// rhs`, `H = I`, `g = 0`, `x` free.
+    fn pair_rows(rows: &[(Number, Number, Number)]) -> SqpQpData {
+        let m = rows.len();
+        let (mut ir, mut jc, mut v) = (vec![], vec![], vec![]);
+        for (r, &(a, b, _)) in rows.iter().enumerate() {
+            ir.extend([(r + 1) as Index, (r + 1) as Index]);
+            jc.extend([1, 2]);
+            v.extend([a, b]);
+        }
+        let rhs: Vec<Number> = rows.iter().map(|r| r.2).collect();
+        SqpQpData::build(
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &vec![0.0; m],
+            &rhs,
+            &rhs,
+            &[NLP_LOWER_BOUND_INF; 2],
+            &[INF; 2],
+            Triplet {
+                n_rows: m,
+                n_cols: 2,
+                irow: ir,
+                jcol: jc,
+                vals: v,
+            },
+            Triplet {
+                n_rows: 2,
+                n_cols: 2,
+                irow: vec![1, 2],
+                jcol: vec![1, 2],
+                vals: vec![1.0, 1.0],
+            },
+            HessianInertia::Psd,
+        )
+    }
+
+    /// `ssebnln` in review of gh#1344: a bilinear row linearized where its
+    /// variables are ~1e-22 has entries ~1e-21. Their ratio passes the pivot
+    /// test, but eliminating through the row made its multiplier a residual
+    /// divided by 1e-21: 3e24, against 1.2e3 unreduced, and the SQP stopped
+    /// at dual infeasibility 396 instead of converging. Such a row is kept.
+    #[test]
+    fn a_numerically_empty_doubleton_is_kept() {
+        let data = pair_rows(&[(1.5e-21, -4.7e-22, 0.0)]);
+        assert!(QpPresolve::build(&data, &data.bl, &data.bu).is_none());
+        // The same row at ordinary scale is eliminated.
+        let data = pair_rows(&[(1.5, -0.47, 0.0)]);
+        assert!(QpPresolve::build(&data, &data.bl, &data.bu).is_some());
+    }
+
+    /// `infeasible_equalities` (L-BFGS) in review of gh#1344: two nearly
+    /// parallel equality rows. Substituting the first into the second
+    /// cancels it to a coefficient of ~1e-8, and the reduced QP ended
+    /// `Optimal` at a step of ~1e11 that is a KKT point of nothing. The
+    /// lifted answer is now checked against the full QP and, failing,
+    /// solved unreduced: the presolved solve reports what the plain one does.
+    #[test]
+    fn a_lifted_answer_that_is_no_kkt_point_is_solved_unreduced() {
+        let rows = [
+            (4.009716556889212e4, 4.009716556888027e4, 1.0),
+            (1.0, 1.0, 2.0),
+        ];
+        let data = pair_rows(&rows);
+        let (pre, reduced) = QpPresolve::build(&data, &data.bl, &data.bu).unwrap();
+        let (red, _) = solve(&reduced);
+        let lifted = pre.lift_solution(&data, red);
+        if lifted.status == QpStatus::Optimal {
+            assert!(
+                !lifted_is_kkt(
+                    &data,
+                    &data.bl,
+                    &data.bu,
+                    &lifted,
+                    &QpOptions::sqp_subproblem()
+                ),
+                "lifted step {:?} passed the KKT test",
+                lifted.x
+            );
+        }
+        let (plain, _) = solve(&pair_rows(&rows));
+        let (presolved, _) = solve(&pair_rows(&rows).with_presolve(true));
+        assert_eq!(presolved.status, plain.status);
+        assert_ne!(
+            plain.status,
+            QpStatus::Optimal,
+            "the rows contradict each other"
+        );
+    }
+
+    /// The KKT test passes every lifted optimum of the well-posed QPs above.
+    #[test]
+    fn sound_lifted_optima_pass_the_kkt_test() {
+        let opts = QpOptions::sqp_subproblem();
+        for data in [
+            collocation(8, 2.0, 0.0),
+            collocation(8, -0.3, 0.02),
+            small_alpha_merge(),
+        ] {
+            let (pre, reduced) = QpPresolve::build(&data, &data.bl, &data.bu).unwrap();
+            let (red, _) = solve(&reduced);
+            let lifted = pre.lift_solution(&data, red);
+            assert_eq!(lifted.status, QpStatus::Optimal);
+            assert!(lifted_is_kkt(&data, &data.bl, &data.bu, &lifted, &opts));
         }
     }
 }
