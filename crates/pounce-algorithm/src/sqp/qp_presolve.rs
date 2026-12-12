@@ -626,16 +626,26 @@ impl QpPresolve {
         for col in 0..self.survivor.len() {
             let zr = sol.lambda_x[col];
             let status = sol.working.bounds[col];
-            let owner = if zr > 0.0 {
-                self.lo_owner[col]
-            } else if zr < 0.0 {
-                self.up_owner[col]
-            } else {
-                match status {
-                    BoundStatus::AtLower | BoundStatus::Fixed => self.lo_owner[col],
-                    BoundStatus::AtUpper => self.up_owner[col],
-                    BoundStatus::Inactive => None,
+            // An active one-sided status names the bound; the multiplier's
+            // sign only decides where the status does not (`Fixed`, both
+            // sides active, or inactive). Sign first would let a round-off
+            // `zr = +1e-17` on a survivor `AtUpper` mark its variable
+            // `AtLower`, or drop the status when there is no lower owner,
+            // and the next warm start would pin the wrong bound.
+            let by_sign = || {
+                if zr > 0.0 {
+                    self.lo_owner[col]
+                } else if zr < 0.0 {
+                    self.up_owner[col]
+                } else {
+                    None
                 }
+            };
+            let owner = match status {
+                BoundStatus::AtLower => self.lo_owner[col],
+                BoundStatus::AtUpper => self.up_owner[col],
+                BoundStatus::Fixed => by_sign().or(self.lo_owner[col]),
+                BoundStatus::Inactive => by_sign(),
             };
             if let Some((v, side)) = owner {
                 z[v] = zr / self.rep[v].1;
@@ -1280,5 +1290,43 @@ mod tests {
         // p = (−1, −1): Hp = (−1, −1) cancelled by λ = −1 and z = (−2, 0).
         let bad = with(vec![-1.0, -1.0], vec![-1.0], vec![-2.0, 0.0]);
         assert!(!lifted_is_kkt(&bound, &bound.bl, &bound.bu, &bad, &opts));
+    }
+
+    /// Review of gh#1344: a survivor `AtUpper` whose multiplier is round-off
+    /// of the wrong sign. Picking the owner bound by sign first marked the
+    /// variable `AtLower` while it sat at its upper bound, and the next warm
+    /// start pinned the wrong side. The active status now names the bound.
+    #[test]
+    fn an_active_status_names_the_owner_bound_whatever_the_multiplier_sign() {
+        // `x0 − x1 = 0`; `x0 ≤ 1` and `x1 ≥ −5`, so the survivor's box is
+        // `[−5, 1]` with its upper end owned by `x0`, its lower by `x1`.
+        let mut data = pair_rows(&[(1.0, -1.0, 0.0)]);
+        data.xu[0] = 1.0;
+        data.xl[1] = -5.0;
+        let (pre, reduced) = QpPresolve::build(&data, &data.bl, &data.bu).unwrap();
+        assert_eq!(pre.reduced_dims(), (1, 0));
+        let (base, _) = solve(&reduced);
+        let alpha = pre.rep[0].1;
+        let at_upper = |zr: Number| QpSolution {
+            x: vec![(1.0 - pre.rep[0].2) / alpha],
+            lambda_x: vec![zr],
+            working: WorkingSet {
+                bounds: vec![if alpha > 0.0 {
+                    BoundStatus::AtUpper
+                } else {
+                    BoundStatus::AtLower
+                }],
+                constraints: vec![],
+            },
+            ..base.clone()
+        };
+        for zr in [1e-17, -1e-17, 0.0] {
+            let lifted = pre.lift_solution(&data, at_upper(zr));
+            assert_eq!(
+                lifted.working.bounds,
+                vec![BoundStatus::AtUpper, BoundStatus::Inactive],
+                "zr = {zr:e}"
+            );
+        }
     }
 }
