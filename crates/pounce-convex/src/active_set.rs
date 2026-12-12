@@ -1644,6 +1644,49 @@ fn natural_scale(prob: &QpProblem, sol: &QpSolution) -> f64 {
         .max(sol.obj.abs())
 }
 
+/// Largest `ε·`[`multiplier_gradient_ratio`] at which a point's stationarity
+/// residual can still certify it: at least two decimal digits of the gradient
+/// above the rounding floor of the multiplier terms (see
+/// [`adjudicated_kkt_error`], gh#1347).
+const GRADIENT_RESOLUTION: f64 = 1e-2;
+
+/// How far the multiplier terms of `sol` outweigh the gradient they balance,
+/// in the Ruiz-equilibrated metric:
+/// `‖ |Â|ᵀ|ŷ| + |Ĝ|ᵀ|ẑ| + ẑ_lb + ẑ_ub ‖∞ / max(‖ |ĉ| + |P̂||x̂| ‖∞, 1)`.
+///
+/// Both sides are column sums of absolute terms, so the ratio reads the
+/// magnitudes that are *summed* in the stationarity row, not what survives
+/// the sum: that is what the residual's rounding floor is proportional to.
+/// Equilibrated, because a row scale moves a multiplier without moving the
+/// conditioning (`1e-12·x ≤ 1` has `y = 1e12·c` and is perfectly well
+/// posed), and the cost scale `σ` cancels in the quotient. The `1` floors the
+/// gradient in the metric where the data's entries are `O(1)`: with no
+/// objective (`ĉ = 0`, `P̂ = 0`) any multipliers in `null(Âᵀ)` are valid, and
+/// they are refused only at `1/ε`-size, where they carry nothing.
+fn multiplier_gradient_ratio(prob: &QpProblem, sol: &QpSolution) -> f64 {
+    let (scaled, scaling) = crate::equilibrate::equilibrate(prob);
+    let ssol = scaling.scale_solution(sol);
+    let n = scaled.n;
+    let mut grad: Vec<f64> = scaled.c.iter().map(|c| c.abs()).collect();
+    for t in &scaled.p_lower {
+        grad[t.row] += t.val.abs() * ssol.x[t.col].abs();
+        if t.row != t.col {
+            grad[t.col] += t.val.abs() * ssol.x[t.row].abs();
+        }
+    }
+    let mut mult = vec![0.0; n];
+    for t in &scaled.a {
+        mult[t.col] += t.val.abs() * ssol.y[t.row].abs();
+    }
+    for t in &scaled.g {
+        mult[t.col] += t.val.abs() * ssol.z[t.row].abs();
+    }
+    for (j, m) in mult.iter_mut().enumerate() {
+        *m += ssol.z_lb.get(j).map_or(0.0, |z| z.abs()) + ssol.z_ub.get(j).map_or(0.0, |z| z.abs());
+    }
+    inf_norm(&mult) / inf_norm(&grad).max(1.0)
+}
+
 /// The KKT error the status bands are measured against: the **absolute**
 /// residual in the original coordinates, with the *stationarity* and
 /// *complementarity* terms relaxed to their scale-relative counterparts where
@@ -1705,7 +1748,36 @@ fn natural_scale(prob: &QpProblem, sol: &QpSolution) -> f64 {
 /// blindness certifies a badly wrong point as optimal. Equilibration is the
 /// diagonal change of variables that removes the spread, so no column can mask
 /// another's violation.
+///
+/// # A residual blind to the gradient certifies nothing (gh#1347)
+///
+/// Both arms above read a residual, and a residual can be satisfied by
+/// multipliers that never balanced the gradient at all. A working set whose
+/// normals are dependent factors with a round-off pivot and returns
+/// multipliers of size `‖g‖/ε`; their terms then cancel among themselves to
+/// within one ulp, and the gradient, a single ulp below them, is absorbed.
+/// gh#1347's LP came back with `y = (2⁵³, 2⁵³)` on `c₂ = −1`: the absolute
+/// residual read exactly `0` (it is `−1`), and on its sibling a residual of
+/// `12` read `1e-15` against multiplier terms of `4e16`. Both are below the
+/// rounding floor of those terms, so no residual test, however tight, can
+/// refute them, and both models are unbounded.
+///
+/// What does tell is the size of the multiplier terms against the gradient
+/// they are supposed to balance, measured in the equilibrated metric so that a
+/// row or column scale cannot pass for it: [`multiplier_gradient_ratio`]. A
+/// working set of condition `κ` gives a ratio of about `κ`, and its
+/// multipliers carry about `−log₁₀(κε)` correct digits. The point is not
+/// certifiable once fewer than two digits of the gradient stand above the
+/// terms' rounding floor, `ratio·ε > 1e-2` ([`GRADIENT_RESOLUTION`]); the error
+/// is then reported as non-finite, which every caller reads as "not solved".
+/// The two points above sit at `ratio·ε = 9.8` and `4.0`. A legitimately
+/// ill-conditioned vertex keeps its verdict up to `κ ≈ 4.5e13`: measured, the
+/// largest ratio on an accepted solve was `2.5e4` across the
+/// `pounce-convex` and `pounce-qp` suites (1434 verifications).
 fn adjudicated_kkt_error(prob: &QpProblem, sol: &QpSolution, tol: f64, obj_constant: f64) -> f64 {
+    if multiplier_gradient_ratio(prob, sol) * f64::EPSILON > GRADIENT_RESOLUTION {
+        return f64::INFINITY;
+    }
     let res = sol.kkt_residuals(prob);
     let err = res.kkt_error();
     if !err.is_finite() || err <= tol {
@@ -1778,6 +1850,12 @@ pub fn verify_status(
     opts: &QpOptions,
 ) -> QpStatus {
     let err = adjudicated_kkt_error(prob, sol, opts.tol, opts.obj_constant);
+    debug_trace(|| {
+        format!(
+            "verify engine={engine:?} err={err:.3e} mult/grad={:.3e}",
+            multiplier_gradient_ratio(prob, sol)
+        )
+    });
     // A refuted point is never salvaged by its residual, on any arm.
     //
     // Every promotion in this function runs through `solved_to`, and every one

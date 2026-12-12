@@ -257,3 +257,99 @@ fn random_dependent_pair_sweep_matches_ipm() {
         bad[0]
     );
 }
+
+// ---- The verification layer, fed the points the unfixed engine returned ----
+
+use pounce_convex::{SecondOrderVerdict, verify_status};
+use pounce_qp::QpStatus as ActiveSetStatus;
+
+fn claimed(prob: &QpProblem, x: &[f64], y: &[f64], z_lb: &[f64], z_ub: &[f64]) -> QpStatus {
+    let sol = QpSolution {
+        status: QpStatus::Optimal,
+        x: x.to_vec(),
+        y: y.to_vec(),
+        z: vec![],
+        z_lb: z_lb.to_vec(),
+        z_ub: z_ub.to_vec(),
+        obj: prob.c.iter().zip(x).map(|(c, x)| c * x).sum(),
+        iters: 0,
+        iterates: Vec::new(),
+    };
+    verify_status(
+        ActiveSetStatus::Optimal,
+        None,
+        SecondOrderVerdict::NotChecked,
+        &sol,
+        prob,
+        &QpOptions::default(),
+    )
+}
+
+#[test]
+fn verifier_refuses_lp3_point() {
+    let p53 = 2f64.powi(53);
+    let s = claimed(
+        &lp3(INF),
+        &[-3.0, 0.0, 0.0],
+        &[p53, p53],
+        &[0.0; 3],
+        &[2.0 * p53, 0.0, 0.0],
+    );
+    assert_ne!(s, QpStatus::Optimal);
+}
+
+#[test]
+fn verifier_refuses_lp4_point() {
+    let s = claimed(
+        &lp4(),
+        &[-2.0, 3.0, 3_484_331.924_103_697_3, 6_968_664.848_207_395],
+        &[1.101_223_539_980_136e16, 1.101_223_539_980_136_2e16],
+        &[0.0, 2.202_447_079_960_271_6e16, 0.0, 0.0],
+        &[4.404_894_159_920_544e16, 0.0, 0.0, 0.0],
+    );
+    assert_ne!(s, QpStatus::Optimal);
+}
+
+/// The verifier's other branch: large multipliers that a nonsingular, merely
+/// ill-conditioned working set *does* determine. Two equality rows at angle
+/// `δ = 1e-9` pin `x = (1, 1)`; balancing `c = (0, −1)` takes `y ≈ ±1/δ`, a
+/// multiplier-to-gradient ratio of about `2e9`, with about seven correct
+/// digits. That is a solve, and it must stay one.
+///
+/// Why not closer to the cutoff: below `δ ≈ 1e-10` the model itself stops
+/// being well posed at the default tolerances. `(0, 2)` violates the second
+/// row by `δ`, inside `tol`, and `d = (−1, 1)` has `‖Ad‖ = δ`; the IPM then
+/// reports `DualInfeasible` and this engine `Optimal` at `−2`, both
+/// tolerance-legal. Measured over `δ = 1e-4 … 1e-14`.
+#[test]
+fn ill_conditioned_but_nonsingular_vertex_keeps_its_verdict() {
+    let delta = 1e-9;
+    let prob = QpProblem {
+        n: 2,
+        p_lower: vec![],
+        c: vec![0.0, -1.0],
+        a: vec![
+            Triplet::new(0, 0, 1.0),
+            Triplet::new(0, 1, 1.0),
+            Triplet::new(1, 0, 1.0),
+            Triplet::new(1, 1, 1.0 + delta),
+        ],
+        b: vec![2.0, 2.0 + delta],
+        g: vec![],
+        h: vec![],
+        lb: vec![-INF; 2],
+        ub: vec![INF; 2],
+    };
+    let reference = ipm(&prob);
+    assert_eq!(reference.status, QpStatus::Optimal, "oracle");
+    let s = active_set(&prob);
+    assert_eq!(s.status, QpStatus::Optimal, "y = {:?}", s.y);
+    assert!(
+        (reference.obj + 1.0).abs() < 1e-4,
+        "oracle obj {}",
+        reference.obj
+    );
+    assert!((s.obj + 1.0).abs() < 1e-6, "obj {}", s.obj);
+    // The multipliers really are large: this fixture reaches the branch.
+    assert!(s.y.iter().any(|y| y.abs() > 1e8), "y = {:?}", s.y);
+}
