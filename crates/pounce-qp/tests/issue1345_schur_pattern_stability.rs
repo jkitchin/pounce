@@ -1313,3 +1313,38 @@ fn a_fill_fallback_whose_stable_refactor_fails_too_leaves_the_layout_off() {
         "the stable layout came back after the refusal: {stable:?}"
     );
 }
+
+/// gh#1345 review 13: a pass that turns the stable layout off without
+/// refusing it (here the fill probe fails: the backend fails factorization
+/// 0) moves to `main`'s layout, every bound slot, from its next reset. The
+/// layout it hands on keeps the trimmed bound slots it had before that, so
+/// the next solve starts stable over the 30 near-active bounds, not over
+/// all 4000.
+#[test]
+fn a_pass_with_the_stable_layout_off_hands_on_the_trimmed_bound_slots() {
+    let toy = Toy::with_dense_rows(100);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let opts = schur_opts();
+    let (mut solver, factored, _) = recording_window(0..1);
+    let sol1 = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol1.status, QpStatus::Optimal);
+    let first = factored.lock().unwrap().len();
+    let trimmed = (toy.n + toy.m + 30) as Index;
+    assert!(
+        factored.lock().unwrap()[1..first]
+            .iter()
+            .any(|p| p.0 > trimmed),
+        "solve 1 never switched to main's layout"
+    );
+
+    let sol2 = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol2.status, QpStatus::Optimal);
+    assert_same_point(&sol2, &reference(&qp, &ws), "solve 2");
+    let pats = factored.lock().unwrap().clone();
+    let k_max: Vec<&Pattern> = pats[first..].iter().filter(|p| p.0 >= trimmed).collect();
+    assert_eq!(
+        k_max[0].0, trimmed,
+        "solve 2 did not start from the trimmed bound slots"
+    );
+}

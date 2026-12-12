@@ -195,6 +195,12 @@ pub struct SchurState {
     /// [`Self::layout`] the next solve starts from, stable or not.
     gated: bool,
 
+    /// The bound slots held before a pass that turned the stable layout off
+    /// without refusing it switched to `main`'s layout. [`Self::layout`]
+    /// hands these on, so the next solve starts from the trimmed layout,
+    /// not from every bound (review 13).
+    trimmed_bound_var: Option<Vec<usize>>,
+
     /// [`pattern_fingerprint`] of the QP this state was laid out for; 0
     /// when it is not pattern-stable.
     fingerprint: u64,
@@ -437,6 +443,7 @@ impl SchurState {
             fill_checked: 0,
             both_singular: 0,
             gated: false,
+            trimmed_bound_var: None,
             fingerprint: 0,
             ever_active: vec![false; m_total],
         }
@@ -541,7 +548,10 @@ impl SchurState {
         self.gated.then(|| SchurLayout {
             n: self.n,
             m: self.m,
-            bound_var: self.bound_var.clone(),
+            bound_var: self
+                .trimmed_bound_var
+                .clone()
+                .unwrap_or_else(|| self.bound_var.clone()),
             ever_active: self.ever_active[..self.m].to_vec(),
             stable_refused: self.stable_refused,
             fill_checked: self.fill_checked,
@@ -910,7 +920,9 @@ impl SchurState {
                         && (qp.xl[j] > NLP_LOWER_BOUND_INF || qp.xu[j] < NLP_UPPER_BOUND_INF)
                 })
                 .collect();
+            let trimmed = (!self.stable_refused).then(|| self.bound_var.clone());
             self.admit(missing);
+            self.trimmed_bound_var = trimmed;
             self.grows = false;
         }
         self.admit_active_bounds(working);
