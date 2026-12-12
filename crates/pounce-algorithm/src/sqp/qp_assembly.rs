@@ -66,6 +66,15 @@
 //! trivially feasible point satisfying *any* working set exactly
 //! ([`SqpQpData::stabilized_start`]), so the QP starts in its primal phase
 //! with no pinned solve, no hint repair and no elastic phase 1.
+//!
+//! The lift is what the active-set logic sees, not what is factored
+//! (gh#1344). Solved with [`SqpQpData::stabilized_columns`] as
+//! `QpOptions::stabilized_columns`, every KKT has the `r` columns eliminated
+//! before it reaches the backend — an active row's slot carries `−σ`, the
+//! `(2,2)` block above — so the factor is `n + |W|`, not `n + m + |W|`, and
+//! the inertia ladder shifts `H` only, never the `1/σ` that *is* the
+//! regularization. Shifting it as well had driven the effective `σ` to
+//! `1e-14` at the ladder's top rung.
 
 use pounce_common::types::{Index, NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linalg::triplet::{GenTMatrix, GenTMatrixSpace, SymTMatrix, SymTMatrixSpace};
@@ -370,6 +379,15 @@ impl SqpQpData {
     /// `σ` when this subproblem is stabilized ([`Self::stabilize`]).
     pub fn stabilization(&self) -> Option<Number> {
         self.stabilization
+    }
+
+    /// The residual columns `n..n + m` of a stabilized subproblem, as
+    /// [`pounce_qp::QpOptions::stabilized_columns`] wants them; `None` when
+    /// this subproblem is not stabilized. Solving with them set factors the
+    /// unlifted `[H Jᵀ; J −σI]` instead of the `n + m`-column lift, and keeps
+    /// the inertia ladder off the `1/σ` diagonal (gh#1344).
+    pub fn stabilized_columns(&self) -> Option<(usize, usize)> {
+        self.stabilization.map(|_| (self.n, self.n + self.m))
     }
 
     /// A feasible point of the stabilized subproblem that satisfies the

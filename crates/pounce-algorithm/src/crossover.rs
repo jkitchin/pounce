@@ -706,7 +706,14 @@ where
         .stabilized_start(&working, qp.bl, qp.bu)
         .zip(qp_data.as_standard_qp(qp.bl, qp.bu));
     let eqp = match stabilized {
-        Some((start, standard)) => match qp_solver.solve(&qp, Some(&start), &eqp_opts) {
+        Some((start, standard)) => match qp_solver.solve(
+            &qp,
+            Some(&start),
+            &QpOptions {
+                stabilized_columns: qp_data.stabilized_columns(),
+                ..eqp_opts.clone()
+            },
+        ) {
             Ok(sol) if sol.status == QpStatus::Optimal => Ok(qp_data.unlift_solution(sol)),
             // A stabilized QP that does not solve falls back to the
             // standard one.

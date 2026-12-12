@@ -325,7 +325,11 @@ impl ParametricActiveSetSolver {
                 // to the soft `QpStatus::TimeLimit`.
                 return Err(QpError::DeadlineExpired);
             }
-            kkt.add_h_diagonal_shift(n_h_rows, next - current);
+            kkt.add_h_diagonal_shift_except(
+                n_h_rows,
+                next - current,
+                self.linsol.stabilized_columns(),
+            );
             current = next;
             if rung < start_rung {
                 next *= opts.inertia_shift_factor;
@@ -1329,8 +1333,12 @@ impl ParametricActiveSetSolver {
         // block further down for how it is used.
         let refined_ray: Option<Vec<Number>> = if delta > 0.0 && opts.certify_recession_ray {
             let mut r = vec![0.0; qp.n + qp.m];
-            for (ri, &xi) in r.iter_mut().zip(rhs[..qp.n].iter()) {
-                *ri = delta * xi;
+            let skip = self.linsol.stabilized_columns();
+            for (i, (ri, &xi)) in r.iter_mut().zip(rhs[..qp.n].iter()).enumerate() {
+                // Not on a stabilized residual column: the shift skipped it.
+                if !skip.is_some_and(|(s, e)| (s..e).contains(&i)) {
+                    *ri = delta * xi;
+                }
             }
             self.linsol.resolve(&mut r).ok().map(|()| {
                 r.truncate(qp.n);
@@ -4421,9 +4429,16 @@ impl ParametricActiveSetSolver {
             // on feral 0.19 — the pivots, not the vertex, decided it.
             if stationary
                 && rank_repair_budget > 0
-                && active_stationarity_residual(qp, &working, &x, &p, &rhs, schur.shift())
-                    > Number::EPSILON.sqrt()
-                        * (1.0 + rhs_backup[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs())))
+                && active_stationarity_residual(
+                    qp,
+                    &working,
+                    &x,
+                    &p,
+                    &rhs,
+                    schur.shift(),
+                    self.linsol.stabilized_columns(),
+                ) > Number::EPSILON.sqrt()
+                    * (1.0 + rhs_backup[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs())))
                 && self.prune_dependent_active(qp, &mut working, &mut n_changes)
             {
                 if trace {
@@ -5118,12 +5133,15 @@ fn active_stationarity_residual(
     p: &[Number],
     rhs: &[Number],
     delta: Number,
+    stabilized: Option<(usize, usize)>,
 ) -> Number {
     let (n, m) = (qp.n, qp.m);
     let hp = h_times_x(qp.h, p);
     let hx = h_times_x(qp.h, x);
+    // The shift skips a stabilized subproblem's residual columns (gh#1344).
+    let shifted = |i: usize| !stabilized.is_some_and(|(s, e)| (s..e).contains(&i));
     let mut r: Vec<Number> = (0..n)
-        .map(|i| hp[i] + delta * p[i] + hx[i] + qp.g[i])
+        .map(|i| hp[i] + if shifted(i) { delta * p[i] } else { 0.0 } + hx[i] + qp.g[i])
         .collect();
     let (ir, jc, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
     for k in 0..ir.len() {
@@ -6141,6 +6159,7 @@ impl QpSolver for ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         // The second-order pass sits *here*, outside `solve_scoped`, for two
         // reasons. It is the one place every route through the engine — box,
         // equality-only, equality-plus-bounds, general, Schur, elastic,
@@ -6162,6 +6181,7 @@ impl QpSolver for ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         let out = self.solve_parametric_scoped(qp_prev, sol_prev, qp_new, opts);
         let mut out = soften_deadline(qp_new, Some(&sol_prev.x), out);
         // Every route through `solve_parametric_scoped` stamps its own source,
@@ -6186,6 +6206,7 @@ impl QpSolver for ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         let out = self.solve_with_working_set_scoped(qp, working, opts);
         soften_deadline(qp, None, out)
     }
@@ -6613,6 +6634,7 @@ impl ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<Option<QpSolution>, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         self.pin_prunes = false;
         let pinned = self.warm_start_from_working_set(qp, working, opts);
         self.pin_prunes = true;

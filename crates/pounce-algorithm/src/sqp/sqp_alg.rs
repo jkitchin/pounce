@@ -3134,7 +3134,13 @@ pub(crate) fn solve_subproblem_qp(
         )
         .zip(data.as_standard_qp(qp.bl, qp.bu));
     if let Some((start, standard)) = stabilized {
-        let sol = solver.solve(&qp, Some(&start), opts);
+        // The residual columns are condensed out of every factorization and
+        // left out of the inertia shifts (gh#1344).
+        let stab_opts = QpOptions {
+            stabilized_columns: data.stabilized_columns(),
+            ..opts.clone()
+        };
+        let sol = solver.solve(&qp, Some(&start), &stab_opts);
         let elapsed = started.elapsed();
         match &sol {
             Ok(s) => tracing::debug!(target: "pounce::sqp::qp",

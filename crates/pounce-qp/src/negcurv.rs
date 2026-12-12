@@ -383,7 +383,7 @@ impl ParametricActiveSetSolver {
         // the first iterate.
         let mut rhs = vec![0.0; dim];
         rhs[..n].copy_from_slice(&seed);
-        kkt.add_h_diagonal_shift(n, hi - current);
+        kkt.add_h_diagonal_shift_except(n, hi - current, self.linsol.stabilized_columns());
         if self
             .linsol
             .factorize_and_solve(&kkt, &mut rhs, Some(expected))
@@ -438,7 +438,7 @@ impl ParametricActiveSetSolver {
         expected: i32,
         dim: usize,
     ) -> Result<bool, QpError> {
-        kkt.add_h_diagonal_shift(n, target - *current);
+        kkt.add_h_diagonal_shift_except(n, target - *current, self.linsol.stabilized_columns());
         *current = target;
         let mut rhs = vec![0.0; dim];
         rhs[..n].copy_from_slice(seed);
