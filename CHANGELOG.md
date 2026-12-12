@@ -455,6 +455,12 @@ changes.
   doubleton on the same two columns, each eliminated variable's
   coefficient is at least 1/16 of the row's larger one, and every check the
   fresh planner applies passes; otherwise the reduction is planned afresh.
+  After its own steps a replay plans every other row fresh, so a plan only
+  grows while it holds: without that, a plan made where few rows qualified
+  held the reduction at that size for the rest of the run, and on
+  `pooling_rt2stp` (L-BFGS) a one-elimination plan replayed for 20 step QPs
+  where the fresh planner eliminated two to five rows, moving the solve from
+  `SearchDirectionBecomesTooSmall`/150 to `MaximumIterationsExceeded`/200.
   Every check is one the fresh planner makes too, so a replayed reduction
   is as exact as a fresh one, and every lifted answer still passes the full
   QP's KKT test. Only runs with `sqp_qp_presolve=yes` change.

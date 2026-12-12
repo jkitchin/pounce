@@ -161,6 +161,13 @@ struct PlanStep {
 /// bound the fresh planner checks. A replay that fails a check declines as a
 /// whole, and the reduction is planned afresh. Every check is one the fresh
 /// planner applies too, so a replayed reduction is as exact as a fresh one.
+///
+/// After its own steps a replay plans every other row fresh, so the plan
+/// only grows while it holds. Without that a plan made at an iterate where
+/// few rows qualified held the reduction at that size for the rest of the
+/// run: on `pooling_rt2stp` (L-BFGS) a one-elimination plan replayed for 20
+/// step QPs where the fresh planner eliminated two to five rows. A new step
+/// changes the reduced pattern once; the steps before it keep theirs.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PresolvePlan {
     n: usize,
@@ -364,26 +371,33 @@ impl QpPresolve {
         }
 
         // Fresh, every row in order, each side chosen here; replayed, the
-        // plan's rows in its order, each side as planned. A check a fresh
-        // planner skips a row on ends a replay (see `PresolvePlan`).
-        let order: Vec<(usize, Option<PlanStep>)> = match prior {
-            Some(p) => p.steps.iter().map(|&s| (s.row, Some(s))).collect(),
-            None => (0..m).map(|r| (r, None)).collect(),
-        };
-        let replay = prior.is_some();
-        macro_rules! skip {
-            () => {
-                if replay {
-                    return None;
-                } else {
-                    continue;
-                }
-            };
+        // plan's rows in its order, each side as planned, then every other
+        // row fresh, so a plan made where few rows qualified grows as more
+        // do instead of holding the reduction at its first size. A check a
+        // fresh planner skips a row on ends a replay at a planned row (see
+        // `PresolvePlan`) and skips the row at any other.
+        let mut order: Vec<(usize, Option<PlanStep>)> = Vec::with_capacity(m);
+        if let Some(p) = prior {
+            order.extend(p.steps.iter().map(|&s| (s.row, Some(s))));
         }
+        let mut planned_row = vec![false; m];
+        for &(r, _) in &order {
+            planned_row[r] = true;
+        }
+        order.extend((0..m).filter(|&r| !planned_row[r]).map(|r| (r, None)));
         let mut elim = Vec::new();
         let mut steps = Vec::new();
         let mut eliminated_row = vec![false; m];
         for (r, planned) in order {
+            macro_rules! skip {
+                () => {
+                    if planned.is_some() {
+                        return None;
+                    } else {
+                        continue;
+                    }
+                };
+            }
             let row = &rows[r];
             let (lo_b, up_b) = (bl[r], bu[r]);
             if row.len() != 2 || !(finite_lo(lo_b) && finite_up(up_b) && lo_b == up_b) {
@@ -1487,6 +1501,32 @@ mod tests {
         assert_eq!((reduced.n, reduced.m), (2, 0));
     }
 
+    /// A replay that holds also plans every other row fresh, so the plan
+    /// grows as rows come to qualify: row 1 is an inequality when the plan is
+    /// made and an equality at the next step QP. Row 0's step is replayed
+    /// (its coefficients moved so the fresh planner would eliminate the
+    /// other side), and row 1 is added after it.
+    #[test]
+    fn a_replayed_plan_grows_by_rows_that_come_to_qualify() {
+        let first = doubletons(4, &[(0, 1.0, 1, -1.2), (2, 1.0, 3, -1.0)]);
+        let bu = vec![0.0, 1.0];
+        let (pre1, _) = QpPresolve::build(&first, &first.bl, &bu).unwrap();
+        assert_eq!(survivors(&pre1), vec![0, 2, 3]);
+
+        let moved = doubletons(4, &[(0, 12.0, 1, -1.0), (2, 1.0, 3, -1.0)]);
+        let (pre2, reduced, replayed) =
+            QpPresolve::build_replaying(&moved, &moved.bl, &moved.bu, Some(pre1.plan())).unwrap();
+        assert!(replayed);
+        assert_eq!(
+            survivors(&pre2),
+            vec![0, 2],
+            "row 0 not replayed or row 1 not added"
+        );
+        assert_eq!(pre2.plan().steps[..1], pre1.plan().steps[..]);
+        assert_eq!(pre2.plan().steps.len(), 2);
+        assert_eq!((reduced.n, reduced.m), (2, 0));
+    }
+
     /// The other branch: a replay that no longer holds is planned afresh,
     /// whichever check it fails. A pivot of 1/20 of the row's larger
     /// coefficient is past `REPLAY_PIVOT_RATIO`; a row that is no longer an
@@ -1537,7 +1577,7 @@ mod tests {
             max_iter: 1000,
             ..QpOptions::sqp_subproblem()
         };
-        let mut grad_push = |rows: &[(usize, Number, usize, Number)]| {
+        let grad_push = |rows: &[(usize, Number, usize, Number)]| {
             let mut d = doubletons(3, rows);
             d.g[2] = -1.0;
             d.with_presolve(true)
