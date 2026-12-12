@@ -325,6 +325,12 @@ impl LinearSolver {
         self.backend.set_reused_scaling_zero_pivot_recheck(on);
     }
 
+    /// `nnz(L)` of the last successful factorization, if the backend
+    /// reports it. See `SparseSymLinearSolverInterface::factor_nnz`.
+    pub(crate) fn factor_nnz(&self) -> Option<usize> {
+        self.backend.factor_nnz()
+    }
+
     /// Whether a cached factor is currently available.
     pub fn has_cached_factor(&self) -> bool {
         self.factored

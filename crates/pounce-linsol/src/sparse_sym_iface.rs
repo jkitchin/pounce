@@ -144,6 +144,15 @@ pub trait SparseSymLinearSolverInterface {
     /// cache has nothing to re-check.
     fn set_reused_scaling_zero_pivot_recheck(&mut self, _on: bool) {}
 
+    /// gh#1345: `nnz(L)` of the last successful factorization, if the
+    /// backend reports it. `pounce-qp`'s Schur path compares its
+    /// pattern-stable K_max against the compact one with it, and gives the
+    /// stable layout up when its fill is out of proportion. Defaults to
+    /// `None`, under which no comparison is made.
+    fn factor_nnz(&self) -> Option<usize> {
+        None
+    }
+
     /// gh#1244: switch static pivoting (force-accepting a failing pivot in
     /// place instead of delaying it) on or off for the factorizations that
     /// follow.

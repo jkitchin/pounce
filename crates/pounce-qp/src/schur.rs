@@ -178,6 +178,11 @@ pub struct SchurState {
     /// off for good. See [`Self::reset`].
     stable_refused: bool,
 
+    /// How many general rows the stable layout held when its fill last
+    /// passed the check against the compact layout ([`FILL_RATIO`]); a
+    /// reset re-checks only when it holds more. See [`Self::reset`].
+    fill_checked: usize,
+
     /// Per K_max slot, whether it has been active at a reset (or started
     /// near-active, P2), so its row stays in the pattern. Monotone over the
     /// life of this state. Read only when `stable`.
@@ -193,10 +198,13 @@ pub struct SchurLayout {
     m: usize,
     bound_var: Vec<usize>,
     ever_active: Vec<bool>,
-    /// A reset of that pass factored the compact layout where the stable one
-    /// failed (gh#1345 review): the QP is in gh#1083's explicit-zero class,
-    /// so the next pass starts compact instead of repeating the failure.
+    /// A reset of that pass gave the stable layout up for the compact one
+    /// (gh#1345 review): the stable layout did not factor where the compact
+    /// one did (gh#1083's explicit-zero class, or FERAL's byte budget), or
+    /// its fill was over [`FILL_RATIO`] times the compact one's. The next
+    /// pass starts compact instead of paying for that again.
     stable_refused: bool,
+    fill_checked: usize,
 }
 
 /// Growths of a pattern-stable K_max after which the next one admits every
@@ -205,6 +213,15 @@ pub struct SchurLayout {
 /// where the trimmed layout stops paying for itself on a QP whose iterate
 /// keeps reaching bounds that were far at its warm start.
 pub const MAX_GROWTHS: u32 = 2;
+
+/// The stable K_max is given up when its factor holds more than this many
+/// times the entries the compact layout's does on the same working set
+/// (`nnz(L)`, [`LinearSolver::factor_nnz`]). The stable layout carries the
+/// rows of inactive general slots (near-active at the start, or active once)
+/// with zero values; their fill is paid at every reset, and on a model with
+/// many dense such rows it dwarfs the symbolic analysis the layout saves
+/// (gh#1345 review: 400 dense near-active rows, a solve 10× slower).
+pub const FILL_RATIO: f64 = 2.0;
 
 /// Fraction of a box's span (or, one-sided, of the bound's magnitude, at
 /// least 1) within which a bound or inequality row counts as near-active when
@@ -377,6 +394,7 @@ impl SchurState {
             grows: false,
             growths: 0,
             stable_refused: false,
+            fill_checked: 0,
             ever_active: vec![false; m_total],
         }
     }
@@ -431,6 +449,7 @@ impl SchurState {
             .collect();
         let mut st = Self::with_bound_vars(qp.n, qp.m, bounded);
         st.stable_refused = prior.is_some_and(|l| l.stable_refused);
+        st.fill_checked = prior.map_or(0, |l| l.fill_checked);
         st.stable = !st.stable_refused;
         st.grows = true;
         let mut ax = vec![0.0; qp.m];
@@ -455,6 +474,7 @@ impl SchurState {
             bound_var: self.bound_var.clone(),
             ever_active: self.ever_active[..self.m].to_vec(),
             stable_refused: self.stable_refused,
+            fill_checked: self.fill_checked,
         })
     }
 
@@ -532,12 +552,18 @@ impl SchurState {
         // Keep each general row's flag; bound slots are always in the
         // pattern-stable layout, so theirs is irrelevant.
         let general = self.ever_active[..self.m].to_vec();
-        let (lean, stable, growths, refused) =
-            (self.lean, self.stable, self.growths, self.stable_refused);
+        let (lean, stable, growths, refused, checked) = (
+            self.lean,
+            self.stable,
+            self.growths,
+            self.stable_refused,
+            self.fill_checked,
+        );
         *self = Self::with_bound_vars(self.n, self.m, bound_var);
         self.lean = lean;
         self.stable = stable;
         self.stable_refused = refused;
+        self.fill_checked = checked;
         self.grows = true;
         self.growths = growths + 1;
         self.ever_active[..self.m].copy_from_slice(&general);
@@ -812,10 +838,40 @@ impl SchurState {
         // here would give up the layout, or send a full-rank set to the
         // rank-repair prune. The re-check costs one factorization, and only
         // when a zero pivot came from a cache hit.
+        // Whether the stable attempt was refused over FERAL's byte budget
+        // (`POUNCE_FERAL_MAX_FACTOR_BYTES`, gh#1249) — a refusal it latched
+        // itself, not one an earlier factorization of this solve left.
+        let mut over_budget = false;
+        // The fill check: when the stable layout holds general rows that are
+        // inactive at this reset, beyond those a check already passed, the
+        // compact layout is factored first and its `nnz(L)` kept to compare
+        // the stable one's against ([`FILL_RATIO`]). Bound slots add one
+        // entry each and no fill, so only general rows can trigger it. Costs
+        // one factorization, once per layout unless its general rows grow.
+        let held_general = self.ever_active[..self.m].iter().filter(|&&b| b).count();
+        let compact_nnz = if self.stable
+            && held_general > self.fill_checked
+            && (0..self.m).any(|i| self.ever_active[i] && !self.base_active[i])
+        {
+            self.stable = false;
+            let compact = self.build_k_max_triplet_indexed(
+                qp,
+                &self.base_active,
+                self.a_rows.as_ref().expect("set just above"),
+            );
+            self.stable = true;
+            let probe = linsol.factorize_and_solve(&compact, &mut rhs, Some(expected_neg));
+            rhs.fill(0.0);
+            probe.ok().and_then(|()| linsol.factor_nnz())
+        } else {
+            None
+        };
         let mut first = if self.stable {
+            let latched_before = pounce_feral::budget_refusal().is_some();
             linsol.set_reused_scaling_zero_pivot_recheck(true);
             let f = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
             linsol.set_reused_scaling_zero_pivot_recheck(false);
+            over_budget = f.is_err() && !latched_before && pounce_feral::budget_refusal().is_some();
             f
         } else {
             linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg))
@@ -837,7 +893,34 @@ impl SchurState {
         // factored, whose verdict `last_factor_singular` now reports. That
         // costs one factorization more than `main` per failed reset (the
         // stable attempt), and nothing else.
-        if self.stable && matches!(&first, Err(e) if e.is_recoverable_factorization_failure()) {
+        //
+        // A refusal over the byte budget is neither: it is fatal, and FERAL
+        // latches it so every later factorization of the solve is refused
+        // too (gh#1249). The stable layout keeps the A rows of inactive
+        // ever-active and near-active slots, so its fill can be over a budget
+        // the compact layout is under, where `main` solved (gh#1345 review).
+        // A refusal the stable attempt latched is therefore lifted and the
+        // compact layout tried; if that is over budget as well, it latches
+        // its own refusal and the solve ends as on `main`.
+        let mut too_much_fill = false;
+        if self.stable
+            && first.is_ok()
+            && let Some(c) = compact_nnz
+            && let Some(nnz) = linsol.factor_nnz()
+        {
+            if nnz as f64 > FILL_RATIO * c as f64 {
+                too_much_fill = true;
+            } else {
+                self.fill_checked = held_general;
+            }
+        }
+        let fall_back = over_budget
+            || too_much_fill
+            || matches!(&first, Err(e) if e.is_recoverable_factorization_failure());
+        if self.stable && fall_back {
+            if over_budget {
+                pounce_feral::clear_budget_refusal();
+            }
             self.stable = false;
             kkt = self.build_k_max_triplet_indexed(
                 qp,

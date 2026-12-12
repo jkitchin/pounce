@@ -23,7 +23,10 @@
 //! layout is given up and the compact one solves). The review's three more:
 //! the zero-pivot re-check is on for the stable layout alone, a
 //! rank-deficient working set does not give the stable layout up, and a
-//! refusal carries into the next solve.
+//! refusal carries into the next solve. The third review's: a stable K_max
+//! over FERAL's byte budget falls back to the compact one, and the fill
+//! check gives up a stable K_max whose factor is out of proportion and
+//! keeps one whose factor is not.
 
 use pounce_common::types::{Index, Number};
 use pounce_feral::FeralSolverInterface;
@@ -117,6 +120,9 @@ impl SparseSymLinearSolverInterface for Recording {
         self.recheck = on;
         self.inner.set_reused_scaling_zero_pivot_recheck(on);
     }
+    fn factor_nnz(&self) -> Option<usize> {
+        self.inner.factor_nnz()
+    }
     fn provides_degeneracy_detection(&self) -> bool {
         self.inner.provides_degeneracy_detection()
     }
@@ -199,8 +205,21 @@ impl Toy {
     /// equality: the warm working set is then rank-deficient in either
     /// layout, the case the active-set loop repairs (gh#1076).
     fn with_rows(duplicate_row: bool) -> Self {
+        Self::build(duplicate_row, 0)
+    }
+
+    /// With `dense` rows appended: `sum x_j <= 0.05` over `j >= 1000`, each
+    /// row the same. They are near-active at `x = 0` and stay inactive (the
+    /// optimum leaves those `x_j` at zero), so the stable K_max carries their
+    /// full rows, with zero values, and the compact one does not.
+    fn with_dense_rows(dense: usize) -> Self {
+        Self::build(false, dense)
+    }
+
+    fn build(duplicate_row: bool, dense: usize) -> Self {
         let (n, m0) = (4000usize, 2000usize);
-        let m = m0 + usize::from(duplicate_row);
+        let m_eq = m0 + usize::from(duplicate_row);
+        let m = m_eq + dense;
         assert!(n + m >= SOFT_DROP_MIN_DIM);
         let h_space = SymTMatrixSpace::new(
             n as Index,
@@ -214,7 +233,14 @@ impl Toy {
             g[2 * j] = -10.0;
         }
         let (mut ai, mut aj, mut av) = (Vec::new(), Vec::new(), Vec::new());
-        for r in 0..m {
+        for r in m_eq..m {
+            for c in 1000..n {
+                ai.push((r + 1) as Index);
+                aj.push((c + 1) as Index);
+                av.push(1.0);
+            }
+        }
+        for r in 0..m_eq {
             let k = if r == m0 { 0 } else { r };
             let (c0, c1, c2) = (2 * k, 2 * k + 1, (2 * k + 2) % n);
             for (c, v) in [(c0, 1.0), (c1, 1.0), (c2, 0.1)] {
@@ -236,8 +262,8 @@ impl Toy {
             h,
             a,
             g,
-            bl: vec![0.0; m],
-            bu: vec![0.0; m],
+            bl: (0..m).map(|r| if r < m_eq { 0.0 } else { -1e20 }).collect(),
+            bu: (0..m).map(|r| if r < m_eq { 0.0 } else { 0.05 }).collect(),
             xl,
             xu: vec![10.0; n],
         }
@@ -269,7 +295,15 @@ impl Toy {
             lambda_x: vec![0.0; self.n],
             working: WorkingSet {
                 bounds,
-                constraints: vec![ConsStatus::Equality; self.m],
+                constraints: (0..self.m)
+                    .map(|r| {
+                        if self.bl[r] == self.bu[r] {
+                            ConsStatus::Equality
+                        } else {
+                            ConsStatus::Inactive
+                        }
+                    })
+                    .collect(),
             },
         }
     }
@@ -562,5 +596,102 @@ fn a_refusal_of_the_stable_layout_carries_into_the_next_solve() {
     assert!(
         pats[first..].iter().all(|p| !is_stable_k_max(p, toy.n)),
         "solve 2 tried the refused stable layout again"
+    );
+}
+
+/// gh#1345 third review: with `max_factor_bytes` set, a stable K_max over
+/// the budget used to latch FERAL's refusal and end the solve in a hard
+/// error, where the compact layout, under budget, solves. 100 dense
+/// near-active rows put the stable layout's predicted peak at ~92 MB and the
+/// compact one's at ~4.2 MB; the budget sits between.
+#[test]
+fn a_stable_k_max_over_the_byte_budget_falls_back_to_the_compact_one() {
+    let toy = Toy::with_dense_rows(100);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    pounce_feral::clear_budget_refusal();
+    let cfg = pounce_feral::FeralConfig {
+        max_factor_bytes: Some(16_000_000),
+        ..Default::default()
+    };
+    let mut solver =
+        ParametricActiveSetSolver::new(Box::new(FeralSolverInterface::with_config(cfg)));
+    let sol = solver.solve(&qp, Some(&ws), &schur_opts());
+    let refusal = pounce_feral::budget_refusal();
+    pounce_feral::clear_budget_refusal();
+    let sol = sol.expect("the compact layout is under budget");
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_eq!(
+        refusal, None,
+        "the stable attempt's refusal was left latched"
+    );
+    assert_same_point(&sol, &reference(&qp, &ws), "budget");
+}
+
+/// gh#1345 third review, found while measuring the budget case: the stable
+/// layout carries every held inactive general row, with zero values, and
+/// FERAL pays for their fill at every reset. With 100 dense near-active rows
+/// its `nnz(L)` is ~11× the compact layout's and a solve was ~3× slower.
+/// The fill check factors the compact layout once, compares, and gives the
+/// stable one up: a compact probe, the stable attempt, then compact only,
+/// in this solve and the next.
+#[test]
+fn a_stable_k_max_with_out_of_proportion_fill_is_given_up() {
+    let toy = Toy::with_dense_rows(100);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(None);
+    let opts = schur_opts();
+    let sol = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "fill refused");
+    let pats = factored.lock().unwrap().clone();
+    let stable: Vec<bool> = pats.iter().map(|p| is_stable_k_max(p, toy.n)).collect();
+    assert!(stable.len() > 3);
+    assert_eq!(
+        &stable[..2],
+        &[false, true],
+        "probe, then the stable attempt"
+    );
+    assert!(
+        stable[2..].iter().all(|&b| !b),
+        "the stable layout was kept: {stable:?}"
+    );
+
+    let first = pats.len();
+    let sol2 = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol2.status, QpStatus::Optimal);
+    let pats = factored.lock().unwrap().clone();
+    assert!(pats[first..].iter().all(|p| !is_stable_k_max(p, toy.n)));
+}
+
+/// The other branch of the fill check: one dense near-active row raises
+/// `nnz(L)` ~1.1×, under `FILL_RATIO`, so the stable layout is kept after
+/// the probe, and a second solve on the same solver, whose layout carries
+/// the passed check, does not probe again.
+#[test]
+fn a_stable_k_max_with_modest_fill_is_kept_and_not_rechecked() {
+    let toy = Toy::with_dense_rows(1);
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(None);
+    let opts = schur_opts();
+    let sol = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_same_point(&sol, &reference(&qp, &ws), "fill kept");
+    let pats = factored.lock().unwrap().clone();
+    assert!(!is_stable_k_max(&pats[0], toy.n), "no compact probe");
+    assert!(
+        pats[1..].iter().all(|p| is_stable_k_max(p, toy.n)),
+        "the stable layout was given up"
+    );
+
+    let first = pats.len();
+    let sol2 = solver.solve(&qp, Some(&ws), &opts).unwrap();
+    assert_eq!(sol2.status, QpStatus::Optimal);
+    let pats = factored.lock().unwrap().clone();
+    assert!(
+        pats[first..].iter().all(|p| is_stable_k_max(p, toy.n)),
+        "solve 2 probed the checked layout again"
     );
 }

@@ -383,6 +383,15 @@ changes.
   zero-pivot re-check under a reused scaling, off in the active-set wrapper
   since gh#1076, is on for the stable layout's unshifted factorization,
   because that pattern now repeats and FERAL's scaling cache hits on it.
+  A stable K_max refused over `POUNCE_FERAL_MAX_FACTOR_BYTES` lifts the
+  refusal it latched and falls back to the compact layout, which solved on
+  `main`. The stable layout also carries inactive general rows with zero
+  values, and their fill is paid at every reset. When it holds such rows, the
+  first reset factors the compact layout too and gives the stable one up if
+  its `nnz(L)` is over twice the compact one's. With 400 dense near-active
+  rows that was 42× the entries and a 10.9 s solve; with the check, 2.3 s
+  (0.85 s warm). The linear-solver trait gains `factor_nnz`, reported by
+  FERAL and `None` elsewhere, which turns the check off.
   Below the gate, nothing
   changes. The issue's P5 (replaying the doubleton plan across SQP
   iterations) needs gh#1344's `sqp_qp_presolve`, which does not exist yet.

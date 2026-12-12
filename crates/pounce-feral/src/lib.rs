@@ -2404,6 +2404,10 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
         self.reused_scaling_zero_pivot_recheck = on;
     }
 
+    fn factor_nnz(&self) -> Option<usize> {
+        self.summary.last_nnz_l
+    }
+
     fn set_static_pivoting(&mut self, on: bool) {
         // `with_static_pivoting` is a builder; it only sets a numeric
         // parameter, so the cached symbolic analysis and scaling survive.
