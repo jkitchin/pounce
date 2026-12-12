@@ -1103,8 +1103,8 @@ impl SchurState {
             // fails as well, the stable layout is refused all the same, for
             // this pass and for later solves on the pattern, so no later
             // failing reset pays two ladders where `main` pays one (reviews
-            // 5, 7). Refusing it leaves `main`'s layout, which is never worse
-            // than `main`.
+            // 5, 7). From the next reset the pass is on `main`'s layout
+            // (review 10; see the start of this function).
             Err(e) if e.is_recoverable_factorization_failure() => {
                 self.reset_compact(linsol, qp, expected_neg, opts)
             }

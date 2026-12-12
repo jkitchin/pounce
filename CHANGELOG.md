@@ -419,8 +419,10 @@ changes.
   `nnz(L)` is over twice the compact one's. If the compact refactor then
   fails, the reset keeps the stable factor it already had, and the next
   reset goes compact. The check runs again only when
-  the held rows that are inactive have more than doubled, and a failed compact factorization leaves the
-  reset, and the rest of the pass, exactly as on `main`. With 400 dense
+  the held rows that are inactive have more than doubled. A failed compact
+  probe ends the reset as `main`'s does, from that failure, and turns the
+  stable layout off for the pass; from the next reset the pass is on
+  `main`'s layout. With 400 dense
   near-active rows the ratio was 42 and a solve took 10.9 s; with the
   check, 2.3 s (0.85 s warm). The linear-solver trait gains `factor_nnz`
   and `reports_factor_nnz`, which FERAL implements. All of this applies
@@ -430,8 +432,10 @@ changes.
   a stable attempt at each of at most two resets on a rank-deficient set
   (both layouts singular; after the second, the stable layout is off for
   the pass), one stable inertia ladder before an exhausted one is refused,
-  one compact probe each time the held inactive rows more than double, and
-  at most three growths of K_max. On the seven fixtures of the counting test
+  one compact probe each time the held inactive rows more than double, at
+  most three growths of K_max, and, once the stable layout is off, one
+  reset if a far bound enters before the next reset switches the pass to
+  `main`'s layout. On the seven fixtures of the counting test
   that comes to at most two factorizations and two symbolic analyses more
   than `main` per solve, and on the issue's toy to 1 symbolic analysis
   where `main` makes 11.
