@@ -931,13 +931,14 @@ fn a_reset_failing_on_both_layouts_gives_the_stable_layout_up_for_the_pass() {
     assert_eq!(sol.status, QpStatus::Optimal);
     assert_same_point(&sol, &reference(&qp, &ws), "both layouts failed");
     // K_max factorizations only: the prune's rank probe factors its own
-    // matrices.
+    // matrices. K_max grows to every bound slot once the stable layout is
+    // given up (`main`'s layout, review 10), hence `>=`.
     let k_max_dim = (toy.n + toy.m + 30) as Index;
     let stable: Vec<bool> = factored
         .lock()
         .unwrap()
         .iter()
-        .filter(|p| p.0 == k_max_dim)
+        .filter(|p| p.0 >= k_max_dim)
         .map(|p| is_stable_k_max(p, toy.n))
         .collect();
     assert!(stable.len() > window.end, "{stable:?}");
@@ -1197,12 +1198,77 @@ fn the_fill_check_reprobes_as_held_rows_go_inactive() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|p| p.0 == k_max_dim)
+        .filter(|p| p.0 >= k_max_dim)
         .map(|p| is_stable_k_max(p, toy.n))
         .collect();
     assert!(stable.iter().any(|&b| b), "never stable: {stable:?}");
     assert!(
         !stable.last().unwrap(),
         "the stable layout kept the dropped dense rows to the end: {stable:?}"
+    );
+}
+
+/// gh#1345 review 10: a refused stable layout means `main`'s layout. With
+/// the stable layout refused at the first reset (a backend that will not
+/// factor its explicit-zero diagonals), 400 far bounds then enter. Left
+/// trimmed and growing, the refused layout paid a reset on a grown pattern
+/// at each growth where `main` makes rank-2 updates. Now the reset after the
+/// refusal lays out every bounded variable, and the next solve on the solver
+/// starts from `main`'s layout: its factorizations and symbolic analyses are
+/// `main`'s exactly, and the refusing solve's are within two of them.
+#[test]
+fn a_refused_layout_is_mains_when_far_bounds_enter() {
+    let mut toy = Toy::new();
+    // Solve 1: six waves of five far bounds, each wave's gradient half the
+    // last, so the waves reach their bounds at separate steps (wave `k` at
+    // step length `20 / g`) and none is near-active when the one before
+    // enters: a trimmed, growing layout grows at each wave until its cap.
+    for k in 0..6 {
+        for i in 0..5 {
+            toy.g[1001 + 2 * (5 * k + i)] = 1000.0 / f64::powi(2.0, k as i32);
+        }
+    }
+    // Solve 2 pushes another 40 far bounds onto theirs, ones solve 1 never
+    // touched: the gradient is not in the pattern fingerprint, so solve 2
+    // starts from the layout solve 1 ended with.
+    let mut g2 = toy.g.clone();
+    for i in 0..30 {
+        g2[1001 + 2 * i] = 0.0;
+    }
+    for i in 0..40 {
+        g2[2001 + 2 * i] = 100.0;
+    }
+    let qp = toy.qp();
+    let qp2 = QpProblem { g: &g2, ..toy.qp() };
+    let ws = toy.warm_start();
+    // Resets only every 200 updates, so a reset for growth is one that
+    // would not have happened anyway.
+    let opts = QpOptions {
+        max_schur_updates_before_refactor: 200,
+        ..schur_opts()
+    };
+    let per_solve = |hide_nnz: bool| {
+        let (mut solver, factored, _) =
+            recording_full(Some(toy.n), ESymSolverStatus::Singular, hide_nnz);
+        let sol1 = solver.solve(&qp, Some(&ws), &opts).unwrap();
+        let first = factored.lock().unwrap().len();
+        let sol2 = solver.solve(&qp2, Some(&ws), &opts).unwrap();
+        let pats = factored.lock().unwrap().clone();
+        assert_eq!(sol1.status, QpStatus::Optimal);
+        assert_eq!(sol2.status, QpStatus::Optimal);
+        assert_same_point(&sol2, &reference(&qp2, &ws), "solve 2");
+        (
+            count(&pats[..first]),
+            count(&pats[first..]),
+            pats[0].clone(),
+        )
+    };
+    let (main1, main2, _) = per_solve(true);
+    let (got1, got2, p0) = per_solve(false);
+    assert!(is_stable_k_max(&p0, toy.n), "no stable attempt to refuse");
+    assert_eq!(got2, main2, "after a refusal the next solve is not main's");
+    assert!(
+        got1.0 <= main1.0 + 2 && got1.1 <= main1.1 + 2,
+        "refusing solve {got1:?} against main's {main1:?}"
     );
 }

@@ -191,6 +191,10 @@ pub struct SchurState {
     /// (review 9).
     both_singular: usize,
 
+    /// Laid out by [`Self::for_problem_at`] above its gate: the state whose
+    /// [`Self::layout`] the next solve starts from, stable or not.
+    gated: bool,
+
     /// [`pattern_fingerprint`] of the QP this state was laid out for; 0
     /// when it is not pattern-stable.
     fingerprint: u64,
@@ -432,6 +436,7 @@ impl SchurState {
             stable_refused: false,
             fill_checked: 0,
             both_singular: 0,
+            gated: false,
             fingerprint: 0,
             ever_active: vec![false; m_total],
         }
@@ -485,6 +490,18 @@ impl SchurState {
         }
         let fingerprint = pattern_fingerprint(qp);
         let prior = prior.filter(|l| l.n == qp.n && l.m == qp.m && l.fingerprint == fingerprint);
+        // A refused stable layout means `main`'s layout, every bounded
+        // variable held and no growth, so a far bound entering is a rank-2
+        // update as on `main` (review 10). The refusal is still carried in
+        // the layout this state hands on.
+        if let Some(l) = prior.filter(|l| l.stable_refused) {
+            let mut st = Self::for_problem(qp);
+            st.gated = true;
+            st.stable_refused = true;
+            st.fill_checked = l.fill_checked;
+            st.fingerprint = fingerprint;
+            return st;
+        }
         let mut kept = vec![false; qp.n];
         if let Some(l) = prior {
             for &j in &l.bound_var {
@@ -500,11 +517,11 @@ impl SchurState {
             })
             .collect();
         let mut st = Self::with_bound_vars(qp.n, qp.m, bounded);
-        st.stable_refused = prior.is_some_and(|l| l.stable_refused);
         st.fill_checked = prior.map_or(0, |l| l.fill_checked);
         st.fingerprint = fingerprint;
-        st.stable = !st.stable_refused;
+        st.stable = true;
         st.grows = true;
+        st.gated = true;
         let mut ax = vec![0.0; qp.m];
         for ((&i, &j), &v) in qp.a.irows().iter().zip(qp.a.jcols()).zip(qp.a.values()) {
             ax[(i - 1) as usize] += v * x[(j - 1) as usize];
@@ -521,7 +538,7 @@ impl SchurState {
     /// The bound slots and pattern rows of a pattern-stable K_max, for the
     /// next [`Self::for_problem_at`]; `None` for any other.
     pub fn layout(&self) -> Option<SchurLayout> {
-        self.grows.then(|| SchurLayout {
+        self.gated.then(|| SchurLayout {
             n: self.n,
             m: self.m,
             bound_var: self.bound_var.clone(),
@@ -622,6 +639,7 @@ impl SchurState {
         self.fill_checked = checked;
         self.fingerprint = fingerprint;
         self.both_singular = both;
+        self.gated = true;
         self.grows = true;
         self.growths = growths + 1;
         self.ever_active[..self.m].copy_from_slice(&general);
@@ -877,6 +895,23 @@ impl SchurState {
         // (review 6), and the updates since then are on that layout.
         if self.stable_refused {
             self.stable = false;
+        }
+        // With the stable layout off (refused, or off for this pass) the
+        // trimmed bound slots and their growth buy nothing: lay out every
+        // bounded variable, `main`'s layout, and stop growing, so a far
+        // bound that enters later is a rank-2 update as on `main` rather
+        // than a reset on a grown pattern (review 10). Done here, before the
+        // reset builds anything, so a pass pays it once, at the reset after
+        // the one that turned the stable layout off.
+        if !self.stable && self.grows {
+            let missing: Vec<usize> = (0..self.n)
+                .filter(|&j| {
+                    self.bound_slot[j].is_none()
+                        && (qp.xl[j] > NLP_LOWER_BOUND_INF || qp.xu[j] < NLP_UPPER_BOUND_INF)
+                })
+                .collect();
+            self.admit(missing);
+            self.grows = false;
         }
         self.admit_active_bounds(working);
         for cs in 0..self.m_total {

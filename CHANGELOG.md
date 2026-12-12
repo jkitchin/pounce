@@ -398,7 +398,9 @@ changes.
   plus explicit zeros. FERAL can refuse a live row's explicit-zero diagonal
   (gh#1083), so a stable K_max that factors singular is tried on the
   compact layout; if that factors, the stable layout is given up for the
-  pass and for later solves on the same solver. A stable K_max that fails on
+  pass and for later solves on the same solver. Giving it up means
+  `main`'s layout: from the next reset, K_max holds every bounded variable
+  and stops growing, and a later solve starts from `main`'s layout. A stable K_max that fails on
   inertia runs the inertia-shift ladder on its own pattern and goes compact
   only if that ladder is exhausted, and the stable layout is then refused
   whether or not the compact ladder succeeds. FERAL's zero-pivot
