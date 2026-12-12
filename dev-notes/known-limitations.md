@@ -2362,32 +2362,38 @@ fixtures that path ends worse.
 ### How big
 
 Fixture sweep, `algorithm=active-set-sqp`, presolve on against off, on
-`5603336`: 19 of 318 fixture-legs move. Status changes:
+`be81f1f`: 18 of 318 fixture-legs move. Status changes:
 
 | leg | fixture | off | on |
 |---|---|---|---|
 | exact | `jit1` | MaxIter/0, f = 262037 | Succeeded/8, f = 173346 |
-| exact | `deb7` | Succeeded/9 | SDBTS/16, same f, dual inf 3.3e-6 |
 | lbfgs | `jit1_node` | Succeeded/32, f = 173346 | SDBTS/35, f = 172595 |
 | lbfgs | `eigena2` | MaxIter/200, f = 82.6 | SDBTS/59, f = 1.8e6 |
 | lbfgs | `pooling_rt2stp` | MaxIter/200, f = -3134.8 | SDBTS/150, f = -3266.0 |
 | lbfgs | `ssebnln` | MaxIter/200 | SDBTS/31, f within 2e-6 relative |
 
-The rest move iteration counts only (`eigenb2`, `mpcc_scholtes4_biactive`,
-`nonconvex_qp`, `dallass`, `jit1`/`jit1_boxed` lbfgs, and the
+The rest move iteration counts only (`eigena2`/`eigenb2` exact,
+`eigenb2`, `jit1`/`jit1_boxed`, `dallass` lbfgs,
+`mpcc_scholtes4_biactive` and `nonconvex_qp`, and the
 `cc:opf_vv_lower_knee` pair's lowered-solve totals). Under `crossover=yes`
-4 legs move, all `cc:opf_vv_lower_knee`, same class and point.
+3 legs move, all `cc:opf_vv_lower_knee`: on the lbfgs leg it ends
+Succeeded/18 instead of Acceptable/19, at the same point, with its lowered
+solves' total iterations 423 → 815.
 
 ### What was tried
 
-Tightening the lifted-answer KKT test from 1e3 to 10 times the QP
-tolerances leaves `deb7` unchanged (one fallback, same exit), so the lifted
-answers are not the inaccuracy. Not yet tried: picking the eliminated rows'
-multipliers by a minimum-norm rule instead of leaf peeling, which would be
-closer to what the unreduced solve returns on a dependent block.
+`deb7` (exact) moved Succeeded/9 → SDBTS/16 here until `be81f1f`: the
+lifted working set took a survivor's owner bound from the multiplier's sign,
+so a round-off multiplier marked a variable at the wrong bound and the next
+warm start pinned it there. With the status naming the bound it is back to
+Succeeded/9. Tightening the lifted-answer KKT test from 1e3 to 10 times the
+QP tolerances changed nothing on it. Not yet tried: picking the eliminated
+rows' multipliers by a minimum-norm rule instead of leaf peeling, closer to
+what the unreduced solve returns on a dependent block.
 
 ### How to tell whether a fix works
 
 Run `scripts/sweep-fixtures.sh` with `algorithm=active-set-sqp
-sqp_qp_presolve=yes` against the same binary with the option off. `deb7`
-(exact) and `jit1_node` (lbfgs) should return to `SolveSucceeded`.
+sqp_qp_presolve=yes` against the same binary with the option off. `jit1_node`
+(lbfgs) should return to `SolveSucceeded`, without `jit1` (exact) losing
+its.
