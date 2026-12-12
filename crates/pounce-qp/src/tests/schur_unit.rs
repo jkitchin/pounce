@@ -1041,3 +1041,260 @@ fn lean_refinement_still_refines_a_residual_above_the_floor() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// gh#1345: the pattern-stable K_max.
+// ---------------------------------------------------------------------------
+
+/// `(i, j) → value` of a lower-triangle triplet, duplicates summed and exact
+/// zeros dropped: the matrix, independent of which zeros are stored.
+fn triplet_matrix(k: &crate::kkt::KktTriplet) -> std::collections::BTreeMap<(i32, i32), f64> {
+    let mut m = std::collections::BTreeMap::new();
+    for t in 0..k.irn.len() {
+        *m.entry((k.irn[t], k.jcn[t])).or_insert(0.0) += k.vals[t];
+    }
+    m.retain(|_, v| *v != 0.0);
+    m
+}
+
+/// gh#1345 P1: the stable layout is the legacy matrix entry for entry, plus
+/// explicit zeros, and its pattern does not move with the active set — over
+/// bound slots, and over every general row in the pattern.
+#[test]
+fn stable_k_max_is_the_same_matrix_on_one_pattern() {
+    let mut rng = Rng(0x1345_0000_beef_0001);
+    for trial in 0..20 {
+        let (n, m) = (6 + trial % 4, 2 + trial % 3);
+        let rq = RandomQp::new(&mut rng, n, m, 2.0);
+        let qp = rq.qp(HessianInertia::Indefinite);
+        let legacy = SchurState::new(n, m);
+        let stable = SchurState::new(n, m).force_pattern_stable(&vec![true; m]);
+        let mut first: Option<(Vec<i32>, Vec<i32>)> = None;
+        for _ in 0..6 {
+            let active: Vec<bool> = (0..m + n).map(|_| rng.below(2) == 0).collect();
+            let a = legacy.build_k_max_triplet(&qp, &active);
+            let b = stable.build_k_max_triplet(&qp, &active);
+            assert_eq!(triplet_matrix(&a), triplet_matrix(&b), "trial {trial}");
+            match &first {
+                None => first = Some((b.irn.clone(), b.jcn.clone())),
+                Some((irn, jcn)) => {
+                    assert_eq!(&b.irn, irn, "trial {trial}: pattern moved");
+                    assert_eq!(&b.jcn, jcn, "trial {trial}: pattern moved");
+                }
+            }
+        }
+    }
+}
+
+/// gh#1345 P1: SMW updates layered on a stable base factor — whose inactive
+/// slots carry explicit zeros beside the sentinel, and active ones a zero
+/// diagonal — still match a fresh factor of the K_max they represent.
+#[test]
+fn schur_updates_on_a_stable_base_match_fresh_factors() {
+    let mut rng = Rng(0x1345_0000_beef_0002);
+    let mut checked = 0;
+    for lean in [false, true] {
+        let opts = QpOptions {
+            schur_lean_backsolves: lean,
+            ..QpOptions::default()
+        };
+        for trial in 0..20 {
+            let (n, m) = (5 + trial % 4, 2 + trial % 3);
+            let rq = RandomQp::new(&mut rng, n, m, 2.0);
+            let qp = rq.qp(HessianInertia::Indefinite);
+            let m_total = m + n;
+            let mut w = WorkingSet::cold(n, m);
+            for _ in 0..rng.below(3) {
+                set_slot(&mut w, m, rng.below(m_total), true);
+            }
+            let mut state = SchurState::new(n, m)
+                .force_pattern_stable(&vec![true; m])
+                .with_lean_backsolves(lean);
+            let mut ls = linsol();
+            let ac = active_count(&w, m_total);
+            if state.reset(&mut ls, &qp, &w, ac as i32, &opts).is_err() || state.shift() != 0.0 {
+                continue;
+            }
+            for _ in 0..8 {
+                let slot = rng.below(m_total);
+                let on = !SchurState::slot_active(&w, slot);
+                if on && active_count(&w, m_total) + 1 >= n {
+                    continue;
+                }
+                state.apply_change(&mut ls, &qp, slot, on).unwrap();
+                set_slot(&mut w, m, slot, on);
+                let rhs: Vec<f64> = (0..n + m_total).map(|_| rng.unit()).collect();
+                let Some((want, _)) = fresh_k_max(&qp, &w, &rhs) else {
+                    continue;
+                };
+                let mut got = rhs.clone();
+                if state.solve(&mut ls, &mut got).is_err() {
+                    continue;
+                }
+                let scale = want.iter().fold(1.0_f64, |a, v| a.max(v.abs()));
+                for (i, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-8 * scale,
+                        "lean {lean} trial {trial} rhs[{i}]: schur={a}, fresh={b}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 80, "only {checked} solves compared");
+}
+
+/// gh#1345: below `SOFT_DROP_MIN_DIM` the layout is `for_problem`'s, every
+/// bounded variable with a slot and no stable pattern, whatever the point.
+#[test]
+fn below_the_gate_the_layout_is_unchanged() {
+    let mut rng = Rng(0x1345_0000_beef_0003);
+    let rq = RandomQp::new(&mut rng, 8, 3, 2.0);
+    let qp = rq.qp(HessianInertia::Indefinite);
+    let w = WorkingSet::cold(8, 3);
+    let x = vec![0.0; 8];
+    let at = SchurState::for_problem_at(&qp, &x, &w, None, true);
+    let plain = SchurState::for_problem(&qp);
+    assert!(!at.is_pattern_stable());
+    assert!(at.layout().is_none());
+    assert_eq!(at.dim, plain.dim);
+    assert_eq!(at.n_bound_slots(), plain.n_bound_slots());
+}
+
+/// FERAL, recording whether each factorization was of a stable-layout
+/// K_max: one with a diagonal entry on every saddle row past `n`.
+struct LayoutLog {
+    inner: FeralSolverInterface,
+    n: usize,
+    current: (usize, Vec<pounce_common::Index>, Vec<pounce_common::Index>),
+    stable: std::rc::Rc<std::cell::RefCell<Vec<bool>>>,
+}
+
+impl pounce_linsol::SparseSymLinearSolverInterface for LayoutLog {
+    fn initialize_structure(
+        &mut self,
+        dim: pounce_common::Index,
+        nonzeros: pounce_common::Index,
+        ia: &[pounce_common::Index],
+        ja: &[pounce_common::Index],
+    ) -> pounce_linsol::ESymSolverStatus {
+        self.current = (dim as usize, ia.to_vec(), ja.to_vec());
+        self.inner.initialize_structure(dim, nonzeros, ia, ja)
+    }
+    fn values_array_mut(&mut self) -> &mut [f64] {
+        self.inner.values_array_mut()
+    }
+    fn multi_solve(
+        &mut self,
+        new_matrix: bool,
+        ia: &[pounce_common::Index],
+        ja: &[pounce_common::Index],
+        nrhs: pounce_common::Index,
+        rhs_vals: &mut [f64],
+        check_neg_evals: bool,
+        number_of_neg_evals: pounce_common::Index,
+    ) -> pounce_linsol::ESymSolverStatus {
+        if new_matrix {
+            let (dim, irn, jcn) = &self.current;
+            let diag = irn
+                .iter()
+                .zip(jcn)
+                .filter(|&(&i, &j)| i == j && i as usize > self.n)
+                .count();
+            self.stable.borrow_mut().push(diag == dim - self.n);
+        }
+        self.inner.multi_solve(
+            new_matrix,
+            ia,
+            ja,
+            nrhs,
+            rhs_vals,
+            check_neg_evals,
+            number_of_neg_evals,
+        )
+    }
+    fn number_of_neg_evals(&self) -> pounce_common::Index {
+        self.inner.number_of_neg_evals()
+    }
+    fn increase_quality(&mut self) -> bool {
+        self.inner.increase_quality()
+    }
+    fn provides_inertia(&self) -> bool {
+        self.inner.provides_inertia()
+    }
+    fn matrix_format(&self) -> pounce_linsol::EMatrixFormat {
+        self.inner.matrix_format()
+    }
+    fn reports_factor_nnz(&self) -> bool {
+        self.inner.reports_factor_nnz()
+    }
+    fn factor_nnz(&self) -> Option<usize> {
+        self.inner.factor_nnz()
+    }
+}
+
+/// gh#1345 review 9: a rank-deficient working set fails the stable layout
+/// and the compact one alike, unshifted. The first such reset keeps the
+/// stable layout for the next (review 2: the set is at fault, and the prune
+/// repairs it). But the prune loop can reset many times in a pass, and each
+/// reset then paid both layouts, alternating patterns so FERAL's one cached
+/// analysis missed on both. After the second such reset the stable layout
+/// is off for the pass, so the stable attempts it pays are bounded at two.
+/// Here every reset is on the same duplicated-row set, as when a prune's
+/// repair does not stick.
+#[test]
+fn repeated_rank_deficient_resets_stop_paying_the_stable_layout() {
+    let (n, m) = (4usize, 3usize);
+    let h_space = SymTMatrixSpace::new(4, vec![1, 2, 3, 4], vec![1, 2, 3, 4]);
+    let mut h = SymTMatrix::new(Rc::clone(&h_space));
+    h.set_values(&[1.0; 4]);
+    // Rows 0 and 2 are the same row.
+    let a_space = GenTMatrixSpace::new(3, 4, vec![1, 1, 2, 2, 3, 3], vec![1, 2, 3, 4, 1, 2]);
+    let mut a = GenTMatrix::new(Rc::clone(&a_space));
+    a.set_values(&[1.0, 1.0, 1.0, -1.0, 1.0, 1.0]);
+    let g = [1.0, -1.0, 0.5, 0.0];
+    let (bl, bu) = ([1.0, 0.0, 1.0], [1.0, 0.0, 1.0]);
+    let xl = [pounce_common::types::NLP_LOWER_BOUND_INF; 4];
+    let xu = [pounce_common::types::NLP_UPPER_BOUND_INF; 4];
+    let qp = QpProblem {
+        n,
+        m,
+        h: &h,
+        g: &g,
+        a: &a,
+        bl: &bl,
+        bu: &bu,
+        xl: &xl,
+        xu: &xu,
+        hessian_inertia: HessianInertia::Psd,
+    };
+    let mut w = WorkingSet::cold(n, m);
+    for r in 0..m {
+        w.constraints[r] = ConsStatus::Equality;
+    }
+    let stable = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut ls = LinearSolver::new(Box::new(LayoutLog {
+        inner: FeralSolverInterface::new(),
+        n,
+        current: (0, Vec::new(), Vec::new()),
+        stable: std::rc::Rc::clone(&stable),
+    }));
+    let mut state = SchurState::new(n, m).force_pattern_stable(&[true; 3]);
+    let opts = QpOptions::default();
+    let mut per_reset = Vec::new();
+    for _ in 0..5 {
+        let before = stable.borrow().len();
+        let r = state.reset(&mut ls, &qp, &w, m as i32, &opts);
+        per_reset.push(stable.borrow()[before..].iter().filter(|&&b| b).count());
+    }
+    assert!(
+        per_reset[0] > 0 && per_reset[1] > 0,
+        "the first two resets did not try the stable layout: {per_reset:?}"
+    );
+    assert_eq!(
+        &per_reset[2..],
+        &[0, 0, 0],
+        "the stable layout was still paid for: {per_reset:?}"
+    );
+}

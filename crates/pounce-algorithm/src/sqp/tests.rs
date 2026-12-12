@@ -4290,3 +4290,110 @@ fn issue1309_stale_multipliers_at_a_still_optimal_point_move_to_the_bounds() {
     assert_eq!(res.status, SqpStatus::Optimal);
     assert_eq!(res.n_iter, 0);
 }
+
+// ─────────────────────────────────────────────────────────────────
+// Review of gh#1344: `sqp_qp_presolve` reaches the rescue step QPs too.
+// They build their own `SqpQpData`; built without the flag, the
+// convexified and trust-region QPs were solved unreduced however the
+// option was set. A doubleton `x0 − x1 = 0` beside a three-term row, with
+// `∇²L = diag(12x0² − 2, 2, 2)` indefinite at `x0 = 0.1`.
+// ─────────────────────────────────────────────────────────────────
+struct Issue1344Rescue;
+
+impl SqpProblemSpec for Issue1344Rescue {
+    fn n(&self) -> usize {
+        3
+    }
+    fn m(&self) -> usize {
+        2
+    }
+    fn x_init(&self) -> Vec<Number> {
+        vec![0.1, 0.1, 0.8]
+    }
+    fn variable_bounds(&self) -> (Vec<Number>, Vec<Number>) {
+        (vec![NLP_LOWER_BOUND_INF; 3], vec![NLP_UPPER_BOUND_INF; 3])
+    }
+    fn constraint_bounds(&self) -> (Vec<Number>, Vec<Number>) {
+        (vec![0.0, 1.0], vec![0.0, 1.0])
+    }
+    fn eval_f(&mut self, x: &[Number]) -> Number {
+        x[0].powi(4) - x[0] * x[0] + x[1] * x[1] + x[2] * x[2]
+    }
+    fn eval_grad_f(&mut self, x: &[Number]) -> Vec<Number> {
+        vec![4.0 * x[0].powi(3) - 2.0 * x[0], 2.0 * x[1], 2.0 * x[2]]
+    }
+    fn eval_c(&mut self, x: &[Number]) -> Vec<Number> {
+        vec![x[0] - x[1], x[0] + x[1] + x[2]]
+    }
+    fn eval_jac_c(&mut self, _x: &[Number]) -> Triplet {
+        Triplet {
+            n_rows: 2,
+            n_cols: 3,
+            irow: vec![1, 1, 2, 2, 2],
+            jcol: vec![1, 2, 1, 2, 3],
+            vals: vec![1.0, -1.0, 1.0, 1.0, 1.0],
+        }
+    }
+    fn eval_hess_lag(&mut self, x: &[Number], _lambda_g: &[Number]) -> Triplet {
+        Triplet {
+            n_rows: 3,
+            n_cols: 3,
+            irow: vec![1, 2, 3],
+            jcol: vec![1, 2, 3],
+            vals: vec![12.0 * x[0] * x[0] - 2.0, 2.0, 2.0],
+        }
+    }
+}
+
+#[test]
+fn issue1344_rescue_step_qps_carry_the_presolve_flag() {
+    use crate::sqp::sqp_alg::{convexified_step_qp, trust_region_step_qp};
+    let mut nlp = Issue1344Rescue;
+    let x = nlp.x_init();
+    let (f_x, g, c) = (nlp.eval_f(&x), nlp.eval_grad_f(&x), nlp.eval_c(&x));
+    let (xl, xu) = nlp.variable_bounds();
+    let (bl, bu) = nlp.constraint_bounds();
+    let h = nlp.eval_hess_lag(&x, &[0.0, 0.0]);
+    let mut solver =
+        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+    let opts = QpOptions::sqp_subproblem();
+    for presolve in [false, true] {
+        let (tried, convex) = convexified_step_qp(
+            &mut nlp,
+            &mut solver,
+            &opts,
+            None,
+            None,
+            presolve,
+            &x,
+            &g,
+            &c,
+            (&bl, &bu, &xl, &xu),
+            h.clone(),
+        );
+        assert!(tried);
+        let (sol, data, _) = convex.expect("the convexified QP solves");
+        assert_eq!(sol.status, QpStatus::Optimal);
+        assert_eq!(data.presolve(), presolve, "convexified");
+
+        let (_, tr) = trust_region_step_qp(
+            &mut nlp,
+            &mut solver,
+            &opts,
+            None,
+            None,
+            presolve,
+            &x,
+            f_x,
+            &g,
+            &c,
+            (&bl, &bu, &xl, &xu),
+            &h,
+            &h,
+            0.5,
+        );
+        let (sol, data, _) = tr.expect("a trust-region step is accepted");
+        assert_eq!(sol.status, QpStatus::Optimal);
+        assert_eq!(data.presolve(), presolve, "trust region");
+    }
+}

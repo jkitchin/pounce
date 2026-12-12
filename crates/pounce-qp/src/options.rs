@@ -431,6 +431,32 @@ pub struct QpOptions {
     /// rounding noise, and an unrejected point keeps the status the engine
     /// already assigned it.
     pub neg_curv_tol: Number,
+    /// Primal columns `start..end` (0-based, half-open) that are the
+    /// residuals `r` of a **stabilized** subproblem (gh#1206, gh#1344): free
+    /// variables whose `H` entry is a single positive diagonal `1/σ` and
+    /// whose only constraint coupling is one general row (`A = [J −I]`).
+    /// `None` (the default) for every other QP.
+    ///
+    /// Two things follow, and nothing else changes — the solver still sees
+    /// the lifted problem, its ratio tests, multipliers and working sets:
+    ///
+    /// * every KKT factorization eliminates those columns before it reaches
+    ///   the backend ([`crate::LinearSolver`]): a column `r_i` coupled to an
+    ///   active slot becomes `−σ` on that slot's diagonal — the `(2,2)` dual
+    ///   regularization `[H Jᵀ; J −σI]` of stabilized SQP — and a decoupled
+    ///   one is solved by its diagonal alone. The backend factors
+    ///   `n + |W|` rows instead of `n + m + |W|`, exactly (the eliminated
+    ///   pivots are positive, so the negative-eigenvalue count is unchanged);
+    /// * the §4.5 inertia ladder shifts the `H` block **except** those
+    ///   columns. Their diagonal `1/σ` is already positive and is the
+    ///   regularization itself: shifting it to `1/σ + δ` drove the effective
+    ///   `σ` to `1/δ ≈ 1e-14` at the top rung, which is the unstabilized
+    ///   subproblem the lift exists to avoid (gh#1344).
+    ///
+    /// A column in the range that does not have that structure in a given
+    /// KKT is simply not eliminated, so the option is safe to set on any QP;
+    /// it is exact, never an approximation.
+    pub stabilized_columns: Option<(usize, usize)>,
 }
 
 impl Default for QpOptions {
@@ -468,6 +494,7 @@ impl Default for QpOptions {
             neg_curv_probe_iters: 20,
             neg_curv_shift_refinements: 8,
             neg_curv_tol: 1e-8,
+            stabilized_columns: None,
         }
     }
 }

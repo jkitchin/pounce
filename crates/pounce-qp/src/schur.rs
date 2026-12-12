@@ -154,6 +154,144 @@ pub struct SchurState {
     /// base-active slot and the round-off stop in refinement. Set with
     /// [`Self::with_lean_backsolves`].
     lean: bool,
+
+    /// Pattern-stable K_max (gh#1345 P1), set by [`Self::for_problem_at`] on
+    /// a QP of `n + m ≥ SOFT_DROP_MIN_DIM`. Every bound slot then carries
+    /// both its `(p, var)` entry and its `(p, p)` diagonal, and every general
+    /// row in `ever_active` both its `A` row and its diagonal, whatever the
+    /// slot's state; the state is in the values alone (`1`/`0` or `0`/`1`).
+    /// A reset after adds and drops among those slots then hands the backend
+    /// the pattern it last analysed, and FERAL reuses the symbolic
+    /// factorization instead of redoing it. The matrix is the same one, entry
+    /// for entry: only explicit zeros are added.
+    stable: bool,
+
+    /// Bound slots are held for near-active bounds only and grown on demand
+    /// ([`Self::for_problem_at`]). Stays set when `stable` is cleared.
+    grows: bool,
+
+    /// Growths since the layout ([`Self::grow_for_entering_bound`]).
+    growths: u32,
+
+    /// The stable layout failed a factorization the compact one passed, in
+    /// this pass or one whose layout this state started from; `stable` stays
+    /// off for good. See [`Self::reset`].
+    stable_refused: bool,
+
+    /// How many general rows the stable layout held *inactive* when its fill
+    /// last passed the check against the compact layout ([`FILL_RATIO`]);
+    /// a reset re-checks only once it holds more than twice as many. Active
+    /// rows are in the compact layout too, so only the inactive ones carry
+    /// the excess fill (review 8). See [`Self::reset`].
+    fill_checked: usize,
+
+    /// Resets of this pass whose stable K_max was singular and whose
+    /// compact one failed unshifted as well: a rank-deficient set. After
+    /// [`MAX_BOTH_SINGULAR`] of them the stable layout is off for the pass
+    /// (review 9).
+    both_singular: usize,
+
+    /// Laid out by [`Self::for_problem_at`] above its gate: the state whose
+    /// [`Self::layout`] the next solve starts from, stable or not.
+    gated: bool,
+
+    /// The bound slots held before a pass that turned the stable layout off
+    /// without refusing it switched to `main`'s layout. [`Self::layout`]
+    /// hands these on, so the next solve starts from the trimmed layout,
+    /// not from every bound (review 13).
+    trimmed_bound_var: Option<Vec<usize>>,
+
+    /// [`pattern_fingerprint`] of the QP this state was laid out for; 0
+    /// when it is not pattern-stable.
+    fingerprint: u64,
+
+    /// Per K_max slot, whether it has been active at a reset (or started
+    /// near-active, P2), so its row stays in the pattern. Monotone over the
+    /// life of this state. Read only when `stable`.
+    ever_active: Vec<bool>,
+}
+
+/// What a pattern-stable K_max held when its Schur pass ended: its bound
+/// slots and the general rows in its pattern (gh#1345 P3). Handed to the next
+/// [`SchurState::for_problem_at`] of the same solver.
+#[derive(Debug, Clone)]
+pub struct SchurLayout {
+    n: usize,
+    m: usize,
+    bound_var: Vec<usize>,
+    ever_active: Vec<bool>,
+    /// A reset of that pass gave the stable layout up for the compact one
+    /// (gh#1345 review): the stable layout did not factor where the compact
+    /// one did (gh#1083's explicit-zero class, or FERAL's byte budget), or
+    /// its fill was over [`FILL_RATIO`] times the compact one's. The next
+    /// pass starts compact instead of paying for that again.
+    stable_refused: bool,
+    fill_checked: usize,
+    /// [`pattern_fingerprint`] of the QP the layout was made for. A prior
+    /// layout is used only by a QP with the same one (gh#1345 review 6):
+    /// its refusal and fill check describe that pattern, not any QP of the
+    /// same shape.
+    fingerprint: u64,
+}
+
+/// A fingerprint of a QP's sparsity: `n`, `m`, and the positions of `A`'s
+/// and `H`'s entries. Values do not enter it: consecutive SQP step QPs
+/// share the pattern and differ in values.
+fn pattern_fingerprint(qp: &QpProblem) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (qp.n, qp.m).hash(&mut h);
+    qp.a.irows().hash(&mut h);
+    qp.a.jcols().hash(&mut h);
+    qp.h.irows().hash(&mut h);
+    qp.h.jcols().hash(&mut h);
+    h.finish()
+}
+
+/// Growths of a pattern-stable K_max after which the next one admits every
+/// bounded variable (gh#1345 review). Each growth is a reset on a new pattern
+/// and so a fresh symbolic analysis; two batches of near-active bounds is
+/// where the trimmed layout stops paying for itself on a QP whose iterate
+/// keeps reaching bounds that were far at its warm start.
+pub const MAX_GROWTHS: u32 = 2;
+
+/// The stable K_max is given up when its factor holds more than this many
+/// times the entries the compact layout's does on the same working set
+/// (`nnz(L)`, [`LinearSolver::factor_nnz`]). The stable layout carries the
+/// rows of inactive general slots (near-active at the start, or active once)
+/// with zero values; their fill is paid at every reset, and on a model with
+/// many dense such rows it dwarfs the symbolic analysis the layout saves
+/// (gh#1345 review: 400 dense near-active rows, a solve 10× slower).
+pub const FILL_RATIO: f64 = 2.0;
+
+/// How many resets of one pass may pay both layouts on a rank-deficient
+/// working set (stable singular, compact failing unshifted) before the
+/// stable layout is off for the rest of the pass (gh#1345 review 9).
+pub const MAX_BOTH_SINGULAR: usize = 2;
+
+/// Fraction of a box's span (or, one-sided, of the bound's magnitude, at
+/// least 1) within which a bound or inequality row counts as near-active when
+/// a pattern-stable K_max is laid out (gh#1345 P1/P2).
+///
+/// Near-active bounds get a K_max slot up front, near-active rows a place in
+/// the pattern. One that turns out further away costs a few explicit zeros
+/// in every factorization; one that was missed costs a reset on a grown
+/// pattern, and a fresh symbolic analysis, the first time it enters.
+const NEAR_ACTIVE_REL: Number = 0.1;
+
+/// Whether `v` lies within [`NEAR_ACTIVE_REL`] of `lo` or `hi` (either may be
+/// infinite). A point outside the box is near; a NaN one is not.
+fn near_active(v: Number, lo: Number, hi: Number) -> bool {
+    let has_lo = lo > NLP_LOWER_BOUND_INF;
+    let has_hi = hi < NLP_UPPER_BOUND_INF;
+    let margin = NEAR_ACTIVE_REL
+        * match (has_lo, has_hi) {
+            (true, true) => hi - lo,
+            (true, false) => lo.abs().max(1.0),
+            (false, true) => hi.abs().max(1.0),
+            (false, false) => return false,
+        };
+    (has_lo && v - lo <= margin) || (has_hi && hi - v <= margin)
 }
 
 /// One rank-2 update `e_p vᵀ + v e_pᵀ`, stored sparse: `u = e_p` by its
@@ -298,7 +436,228 @@ impl SchurState {
             a_rows: None,
             first_solve: None,
             lean: false,
+            stable: false,
+            grows: false,
+            growths: 0,
+            stable_refused: false,
+            fill_checked: 0,
+            both_singular: 0,
+            gated: false,
+            trimmed_bound_var: None,
+            fingerprint: 0,
+            ever_active: vec![false; m_total],
         }
+    }
+
+    /// [`Self::for_problem`], pattern-stable when the QP is large enough for
+    /// that to pay (gh#1345 P1/P2): `n + m ≥ SOFT_DROP_MIN_DIM`, the gate the
+    /// refactor path's soft-drop pattern uses (gh#1083), for the same reason
+    /// — below it a symbolic analysis costs nothing worth saving, and a
+    /// different pattern still moves round-off. Below the gate this *is*
+    /// [`Self::for_problem`].
+    ///
+    /// Above it, K_max holds a bound slot only for a bound active in
+    /// `working` or near-active at `x` ([`near_active`]), not for every
+    /// bounded variable: on gh#1345's collocation step QP ~900 of ~50 000
+    /// bounds are ever active, and the other ~49 000 slots were decoupled
+    /// `(p, p) = 1` rows that every factorization, back-solve and refinement
+    /// matvec paid for. A bound that is not held and becomes active is
+    /// admitted by the next [`Self::reset`] (the caller resets rather than
+    /// update; see [`Self::holds_slot`]), which grows K_max monotonically.
+    /// General rows start in the pattern when active in `working` or, for an
+    /// inequality, near-active at `x` (P2), so a first activation inside an
+    /// update window does not change the pattern at the next reset.
+    ///
+    /// `prior` is the layout a previous Schur pass of the same caller ended
+    /// with ([`Self::layout`]); when it is of a QP the same shape, its bound
+    /// slots and pattern rows are kept too, so consecutive step QPs of one
+    /// SQP run — whose near-active sets move with the iterate — hand the
+    /// backend the pattern it analysed last instead of a new one per QP.
+    pub fn for_problem_at(
+        qp: &QpProblem,
+        x: &[Number],
+        working: &WorkingSet,
+        prior: Option<&SchurLayout>,
+        backend_reports_fill: bool,
+    ) -> Self {
+        // gh#1345 review 5: the stable layout only where it is measured to
+        // win — a PSD Hessian, on a backend whose fill the reset can check
+        // (FERAL). Elsewhere `main`'s layout, unconditionally. An indefinite
+        // step QP fails inertia at resets in either layout, and every
+        // fallback to make the stable layout pay its way there cost a
+        // factorization somewhere else; warm indefinite step QPs this size
+        // are on the refactor path by default anyway
+        // (`qp_schur_indefinite_max_dim`, 5000).
+        if qp.n + qp.m < crate::solver::SOFT_DROP_MIN_DIM
+            || x.len() != qp.n
+            || qp.hessian_inertia != crate::HessianInertia::Psd
+            || !backend_reports_fill
+        {
+            return Self::for_problem(qp);
+        }
+        let fingerprint = pattern_fingerprint(qp);
+        let prior = prior.filter(|l| l.n == qp.n && l.m == qp.m && l.fingerprint == fingerprint);
+        // A refused stable layout means `main`'s layout, every bounded
+        // variable held and no growth, so a far bound entering is a rank-2
+        // update as on `main` (review 10). The refusal is still carried in
+        // the layout this state hands on.
+        if let Some(l) = prior.filter(|l| l.stable_refused) {
+            let mut st = Self::for_problem(qp);
+            st.gated = true;
+            st.stable_refused = true;
+            st.fill_checked = l.fill_checked;
+            st.fingerprint = fingerprint;
+            return st;
+        }
+        let mut kept = vec![false; qp.n];
+        if let Some(l) = prior {
+            for &j in &l.bound_var {
+                kept[j] = true;
+            }
+        }
+        let bounded: Vec<usize> = (0..qp.n)
+            .filter(|&j| {
+                (qp.xl[j] > NLP_LOWER_BOUND_INF || qp.xu[j] < NLP_UPPER_BOUND_INF)
+                    && (kept[j]
+                        || working.bounds[j].is_active()
+                        || near_active(x[j], qp.xl[j], qp.xu[j]))
+            })
+            .collect();
+        let mut st = Self::with_bound_vars(qp.n, qp.m, bounded);
+        st.fill_checked = prior.map_or(0, |l| l.fill_checked);
+        st.fingerprint = fingerprint;
+        st.stable = true;
+        st.grows = true;
+        st.gated = true;
+        let mut ax = vec![0.0; qp.m];
+        for ((&i, &j), &v) in qp.a.irows().iter().zip(qp.a.jcols()).zip(qp.a.values()) {
+            ax[(i - 1) as usize] += v * x[(j - 1) as usize];
+        }
+        for i in 0..qp.m {
+            st.ever_active[i] = prior.is_some_and(|l| l.ever_active[i])
+                || working.constraints[i].is_active()
+                || qp.bl[i] == qp.bu[i]
+                || near_active(ax[i], qp.bl[i], qp.bu[i]);
+        }
+        st
+    }
+
+    /// The bound slots and pattern rows of a pattern-stable K_max, for the
+    /// next [`Self::for_problem_at`]; `None` for any other.
+    pub fn layout(&self) -> Option<SchurLayout> {
+        self.gated.then(|| SchurLayout {
+            n: self.n,
+            m: self.m,
+            bound_var: self
+                .trimmed_bound_var
+                .clone()
+                .unwrap_or_else(|| self.bound_var.clone()),
+            ever_active: self.ever_active[..self.m].to_vec(),
+            stable_refused: self.stable_refused,
+            fill_checked: self.fill_checked,
+            fingerprint: self.fingerprint,
+        })
+    }
+
+    /// Whether K_max holds full-layout slot `slot` (every general row does;
+    /// a bound only if it was given a slot). [`Self::apply_change`] refuses a
+    /// slot it does not hold; a caller about to activate one resets instead,
+    /// and the reset admits it.
+    pub fn holds_slot(&self, slot: usize) -> bool {
+        self.compact_slot(slot).is_some()
+    }
+
+    /// Whether this K_max is pattern-stable (see [`Self::for_problem_at`]).
+    pub fn is_pattern_stable(&self) -> bool {
+        self.stable
+    }
+
+    /// Bound slots K_max holds.
+    pub fn n_bound_slots(&self) -> usize {
+        self.bound_var.len()
+    }
+
+    /// Admit every bound active in `working` that K_max holds no slot for,
+    /// growing it (pattern-stable states only; a [`Self::for_problem`] state
+    /// holds every bound that can be active). The safety net under
+    /// [`Self::grow_for_entering_bound`], which is the growth path the solver
+    /// takes.
+    fn admit_active_bounds(&mut self, working: &WorkingSet) {
+        if !self.grows {
+            return;
+        }
+        let missing: Vec<usize> = (0..self.n)
+            .filter(|&j| self.bound_slot[j].is_none() && working.bounds[j].is_active())
+            .collect();
+        self.admit(missing);
+    }
+
+    /// Grow K_max before the reset that lets a bound it holds no slot for
+    /// enter (gh#1345 review). One entering bound is a symptom: an iterate
+    /// moving toward bounds that were far at the warm start. So this admits,
+    /// with the bound itself, every bound active in `working` or near-active
+    /// at the current `x` ([`near_active`]), and after [`MAX_GROWTHS`]
+    /// growths every bounded variable — the layout of [`Self::for_problem`],
+    /// still pattern-stable. A pass therefore pays at most `MAX_GROWTHS + 1`
+    /// fresh patterns for growth, however many far bounds enter; without the
+    /// cap a QP whose optimum has `k` bounds far from its start paid `k`
+    /// resets, each on a new, larger pattern, where `main` paid `k` rank-2
+    /// updates.
+    pub fn grow_for_entering_bound(&mut self, qp: &QpProblem, x: &[Number], working: &WorkingSet) {
+        if !self.grows {
+            return;
+        }
+        let bounded = |j: usize| qp.xl[j] > NLP_LOWER_BOUND_INF || qp.xu[j] < NLP_UPPER_BOUND_INF;
+        let all = self.growths >= MAX_GROWTHS || x.len() != self.n;
+        let missing: Vec<usize> = (0..self.n)
+            .filter(|&j| {
+                self.bound_slot[j].is_none()
+                    && bounded(j)
+                    && (all
+                        || working.bounds[j].is_active()
+                        || near_active(x[j], qp.xl[j], qp.xu[j]))
+            })
+            .collect();
+        self.admit(missing);
+    }
+
+    /// Give each variable of `missing` (none held) a bound slot, rebuilding
+    /// the state around the grown layout; the caller resets next.
+    fn admit(&mut self, missing: Vec<usize>) {
+        if missing.is_empty() {
+            return;
+        }
+        let mut bound_var = std::mem::take(&mut self.bound_var);
+        bound_var.extend(missing);
+        bound_var.sort_unstable();
+        // Keep each general row's flag; bound slots are always in the
+        // pattern-stable layout, so theirs is irrelevant.
+        let general = self.ever_active[..self.m].to_vec();
+        let (lean, stable, growths, refused, checked, fingerprint, both) = (
+            self.lean,
+            self.stable,
+            self.growths,
+            self.stable_refused,
+            self.fill_checked,
+            self.fingerprint,
+            self.both_singular,
+        );
+        *self = Self::with_bound_vars(self.n, self.m, bound_var);
+        self.lean = lean;
+        self.stable = stable;
+        self.stable_refused = refused;
+        self.fill_checked = checked;
+        self.fingerprint = fingerprint;
+        self.both_singular = both;
+        self.gated = true;
+        self.grows = true;
+        self.growths = growths + 1;
+        self.ever_active[..self.m].copy_from_slice(&general);
+    }
+
+    /// How many times K_max has grown since it was laid out.
+    pub fn n_growths(&self) -> u32 {
+        self.growths
     }
 
     /// Turn [`QpOptions::schur_lean_backsolves`]'s two economies on or off.
@@ -388,7 +747,27 @@ impl SchurState {
         let (row_ptr, row_entries) = (&a_rows.0, &a_rows.1);
         for slot in 0..self.m_total {
             let saddle_row = n_i + (slot as Index) + 1; // 1-based row in K_max
-            if slot_active[slot] {
+            if self.stable && (!self.slot_is_general(slot) || self.ever_active[slot]) {
+                // gh#1345 P1: the slot's row and its diagonal, both always
+                // present; the state picks which is zero. Numerically the
+                // matrix assembled below in the other arm, plus explicit zeros.
+                let on = slot_active[slot];
+                if self.slot_is_general(slot) {
+                    for &k in &row_entries[row_ptr[slot]..row_ptr[slot + 1]] {
+                        irn.push(saddle_row);
+                        jcn.push(a_jcols[k]);
+                        vals.push(if on { a_vals[k] } else { 0.0 });
+                    }
+                } else {
+                    let var = self.bound_var[slot - self.m];
+                    irn.push(saddle_row);
+                    jcn.push((var + 1) as Index);
+                    vals.push(if on { 1.0 } else { 0.0 });
+                }
+                irn.push(saddle_row);
+                jcn.push(saddle_row);
+                vals.push(if on { 0.0 } else { 1.0 });
+            } else if slot_active[slot] {
                 if self.slot_is_general(slot) {
                     // This row's `A` entries, in triplet order.
                     for &k in &row_entries[row_ptr[slot]..row_ptr[slot + 1]] {
@@ -521,8 +900,35 @@ impl SchurState {
         // Whatever this reset ends in, the factor `first_solve` was taken
         // against is gone.
         self.first_solve = None;
+        // A refusal takes effect at the reset after it: a fill refusal whose
+        // compact refactor failed kept the stable factor for its own reset
+        // (review 6), and the updates since then are on that layout.
+        if self.stable_refused {
+            self.stable = false;
+        }
+        // With the stable layout off (refused, or off for this pass) the
+        // trimmed bound slots and their growth buy nothing: lay out every
+        // bounded variable, `main`'s layout, and stop growing, so a far
+        // bound that enters later is a rank-2 update as on `main` rather
+        // than a reset on a grown pattern (review 10). Done here, before the
+        // reset builds anything, so a pass pays it once, at the reset after
+        // the one that turned the stable layout off.
+        if !self.stable && self.grows {
+            let missing: Vec<usize> = (0..self.n)
+                .filter(|&j| {
+                    self.bound_slot[j].is_none()
+                        && (qp.xl[j] > NLP_LOWER_BOUND_INF || qp.xu[j] < NLP_UPPER_BOUND_INF)
+                })
+                .collect();
+            let trimmed = (!self.stable_refused).then(|| self.bound_var.clone());
+            self.admit(missing);
+            self.trimmed_bound_var = trimmed;
+            self.grows = false;
+        }
+        self.admit_active_bounds(working);
         for cs in 0..self.m_total {
             self.base_active[cs] = Self::slot_active(working, self.full_slot(cs));
+            self.ever_active[cs] |= self.base_active[cs];
         }
         let a_rows = a_row_index(qp);
         let mut kkt = self.build_k_max_triplet_indexed(qp, &self.base_active, &a_rows);
@@ -530,9 +936,244 @@ impl SchurState {
         let mut rhs = vec![0.0; self.dim];
 
         // First attempt: no shift.
+        // gh#1345 review: the stable layout hands FERAL one pattern reset
+        // after reset, so its value-bounded MC64 cache now hits on them, and
+        // a zero pivot read under a *reused* scaling is the artefact gh#1076
+        // measured (44 of 47 such pivots on `pooling_rt2stp`). The active-set
+        // wrapper turns FERAL's re-check of those off, because there the
+        // pattern changed at nearly every factorization and the re-check
+        // moved 63 of 138 Maros-Meszaros problems. On the stable layout's
+        // factorizations, unshifted and every ladder rung, it is turned back
+        // on: a spurious `Singular`
+        // here would give up the layout, or send a full-rank set to the
+        // rank-repair prune. The re-check costs one factorization, and only
+        // when a zero pivot came from a cache hit.
+        // Whether the stable attempt was refused over FERAL's byte budget
+        // (`POUNCE_FERAL_MAX_FACTOR_BYTES`, gh#1249) — a refusal it latched
+        // itself, not one an earlier factorization of this solve left.
+        let mut over_budget = false;
+        // The fill check (gh#1345 reviews 3-5). When the stable layout holds
+        // general rows inactive at this reset, the compact layout is factored
+        // first — the factorization `main` makes at this reset — and its
+        // `nnz(L)` kept to compare the stable one's against ([`FILL_RATIO`]).
+        // Bound slots add one entry each and no fill, so only general rows
+        // can trigger it, and only the inactive ones: an active row is in the
+        // compact layout as well. It runs once, and again only when the
+        // held-but-inactive rows have more than doubled since the last
+        // comparison, so a QP whose rows go inactive one at a time pays it a
+        // logarithmic number of times, and a check passed while most held
+        // rows were active is repeated once they drop (review 8).
+        //
+        // If the probe fails, there is nothing to compare, and the reset goes
+        // on exactly as `main`'s does, from that failure, on the compact
+        // layout, which this pass keeps: nothing more than `main` is paid.
+        let held_inactive = (0..self.m)
+            .filter(|&i| self.ever_active[i] && !self.base_active[i])
+            .count();
+        let probe_fill = self.stable && held_inactive > 2 * self.fill_checked;
+        let mut compact_nnz = None;
+        if probe_fill {
+            let compact = self.compact_kkt(qp);
+            let probe = linsol.factorize_and_solve(&compact, &mut rhs, Some(expected_neg));
+            if probe.is_err() {
+                self.stable = false;
+                return self.finish_reset(linsol, compact, probe, expected_neg, opts);
+            }
+            compact_nnz = linsol.factor_nnz();
+            rhs.fill(0.0);
+        }
+        let mut first = if self.stable {
+            let latched_before = pounce_feral::budget_refusal().is_some();
+            linsol.set_reused_scaling_zero_pivot_recheck(true);
+            let f = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+            linsol.set_reused_scaling_zero_pivot_recheck(false);
+            over_budget = f.is_err() && !latched_before && pounce_feral::budget_refusal().is_some();
+            f
+        } else {
+            linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg))
+        };
+        // gh#1345 P1: the pattern-stable layout's explicit zeros are not
+        // inert to FERAL — on a square vertex with every row live, a zero
+        // diagonal on each live row exhausted inertia control where the
+        // compact layout factored (gh#1083's fixture, see
+        // `assemble_soft_active_set_kkt`). So a stable K_max reported
+        // singular unshifted is tried on the compact layout before any shift,
+        // and given up for good (`stable_refused`, kept in the layout the
+        // next solve starts from) only when the compact layout factors. One
+        // that fails on inertia keeps its pattern through the ladder below.
+        //
+        // When the compact layout fails too, the working set is at fault,
+        // not the layout: a rank-deficient set, which the active-set loop
+        // factors on purpose and repairs (gh#1076). The layout stays stable
+        // for the next reset, and this one goes on — inertia ladder, B6
+        // probe, the caller's prune — on the compact matrix already
+        // factored, whose verdict `last_factor_singular` now reports. That
+        // costs one factorization more than `main` per such reset (the
+        // stable attempt), and nothing else.
+        //
+        // A refusal over the byte budget is neither: it is fatal, and FERAL
+        // latches it so every later factorization of the solve is refused
+        // too (gh#1249). The stable layout keeps the A rows of inactive
+        // ever-active and near-active slots, so its fill can be over a budget
+        // the compact layout is under, where `main` solved (gh#1345 review).
+        // A refusal the stable attempt latched is therefore lifted and the
+        // compact layout tried; if that is over budget as well, it latches
+        // its own refusal and the solve ends as on `main`.
+        let singular = matches!(&first, Err(e) if e.is_recoverable_factorization_failure())
+            && linsol.last_factor_singular();
+        if self.stable && (over_budget || singular) {
+            if over_budget {
+                pounce_feral::clear_budget_refusal();
+            }
+            self.stable = false;
+            kkt = self.compact_kkt(qp);
+            rhs.fill(0.0);
+            first = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+            let compact_factored = first.is_ok();
+            let r = self.finish_reset(linsol, kkt, first, expected_neg, opts);
+            // Over budget is a property of the layout, whatever the compact
+            // retry returns (review 7). A singular stable K_max is the
+            // layout's fault only when the compact one factors unshifted. A
+            // compact factor reached on the ladder is not evidence: a
+            // rank-deficient set (a duplicated equality row) fails both
+            // layouts unshifted and then factors compact at a shift, and the
+            // caller's prune repairs it; refusing the layout there gave it up
+            // for a fault of the working set.
+            if over_budget || compact_factored {
+                self.stable_refused = true;
+            } else {
+                // The set is at fault, so the next reset, after the caller's
+                // prune, tries the stable layout again (review 2). But each
+                // such reset pays both layouts, and their patterns alternate,
+                // so FERAL's one cached analysis misses on both: a prune loop
+                // of many resets would pay that at every one. After
+                // `MAX_BOTH_SINGULAR` of them the stable layout is off for
+                // the rest of the pass, not refused: the next pass, on another
+                // working set, starts stable (review 9).
+                self.both_singular += 1;
+                self.stable = self.both_singular < MAX_BOTH_SINGULAR;
+            }
+            return r;
+        }
+        if !self.stable {
+            return self.finish_reset(linsol, kkt, first, expected_neg, opts);
+        }
+        // A stable K_max that failed unshifted on inertia keeps its pattern
+        // through the ladder: an indefinite reduced Hessian fails the compact
+        // layout the same way, so retrying compact first would cost a
+        // factorization more than `main` at every such reset (review 4).
+        // The zero-pivot re-check stays on for the ladder's rungs too: they
+        // refactor the same stable pattern, whose scaling FERAL has cached
+        // (gh#1345 review 6).
+        linsol.set_reused_scaling_zero_pivot_recheck(true);
+        let stable_result = self.finish_reset(linsol, kkt, first, expected_neg, opts);
+        linsol.set_reused_scaling_zero_pivot_recheck(false);
+        match stable_result {
+            Ok(()) => {
+                // The comparison, on the factor this reset keeps, shifted or
+                // not: the shift is on the H diagonal and moves no pattern.
+                if let Some(c) = compact_nnz
+                    && let Some(nnz) = linsol.factor_nnz()
+                {
+                    if nnz as f64 > FILL_RATIO * c as f64 {
+                        // The stable factor this reset reached, at its shift.
+                        let (stable_base, shift) = (self.base_kkt.take(), self.shift);
+                        let compact_err = match self.reset_compact(linsol, qp, expected_neg, opts) {
+                            Err(e) if e.is_recoverable_factorization_failure() => e,
+                            r => return r,
+                        };
+                        // The compact refactor failed where the probe
+                        // factored (its ladder warm-started differently, a
+                        // cache-dependent pivot): refactor the stable layout
+                        // this reset already factored and keep it for this
+                        // reset; the refusal stands for later ones (gh#1345
+                        // review 6).
+                        let Some(kkt) = stable_base else {
+                            return Err(compact_err);
+                        };
+                        self.stable = true;
+                        let mut rhs = vec![0.0; self.dim];
+                        linsol.set_reused_scaling_zero_pivot_recheck(true);
+                        let f = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+                        linsol.set_reused_scaling_zero_pivot_recheck(false);
+                        if f.is_err() {
+                            // Both failed: the reset ends on the refused
+                            // layout's terms, with the compact ladder's error,
+                            // which describes the layout the pass keeps
+                            // (review 12).
+                            self.stable = false;
+                            return Err(compact_err);
+                        }
+                        self.clear_updates();
+                        self.base_kkt = Some(kkt);
+                        self.shift = shift;
+                        self.base_neg = expected_neg;
+                        return Ok(());
+                    }
+                    self.fill_checked = held_inactive;
+                }
+                Ok(())
+            }
+            // The ladder was exhausted on the stable layout: gh#1083's
+            // explicit-zero hazard as it showed, inertia control out to
+            // `δ = 1e14`. The compact layout gets its own ladder. If that
+            // fails as well, the stable layout is refused all the same, for
+            // this pass and for later solves on the pattern, so no later
+            // failing reset pays two ladders where `main` pays one (reviews
+            // 5, 7). From the next reset the pass is on `main`'s layout
+            // (review 10; see the start of this function).
+            Err(e) if e.is_recoverable_factorization_failure() => {
+                self.reset_compact(linsol, qp, expected_neg, opts)
+            }
+            r => r,
+        }
+    }
+
+    /// The compact layout's K_max for the current `base_active`.
+    fn compact_kkt(&mut self, qp: &QpProblem) -> KktTriplet {
+        let stable = std::mem::replace(&mut self.stable, false);
+        let kkt = self.build_k_max_triplet_indexed(
+            qp,
+            &self.base_active,
+            self.a_rows.as_ref().expect("set by reset"),
+        );
+        self.stable = stable;
+        kkt
+    }
+
+    /// Finish a reset on the compact layout after the stable one was given
+    /// up: for excess fill, or after its inertia ladder was exhausted. The
+    /// stable layout is refused (`stable_refused`, kept in the layout the
+    /// next solve starts from) whatever the compact factorization returns.
+    fn reset_compact(
+        &mut self,
+        linsol: &mut LinearSolver,
+        qp: &QpProblem,
+        expected_neg: i32,
+        opts: &QpOptions,
+    ) -> Result<(), QpError> {
+        let kkt = self.compact_kkt(qp);
+        self.stable = false;
+        let mut rhs = vec![0.0; self.dim];
+        let first = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+        self.stable_refused = true;
+        self.finish_reset(linsol, kkt, first, expected_neg, opts)
+    }
+
+    /// The rest of a [`Self::reset`] once the unshifted factorization of
+    /// `kkt` has given `first`: accept it, or run the §4.5 inertia ladder
+    /// (with gh#1206's B6 probe) on `kkt`.
+    fn finish_reset(
+        &mut self,
+        linsol: &mut LinearSolver,
+        mut kkt: KktTriplet,
+        first: Result<(), QpError>,
+        expected_neg: i32,
+        opts: &QpOptions,
+    ) -> Result<(), QpError> {
         let mut current = 0.0;
         let mut last_err: Option<QpError>;
-        match linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg)) {
+        match first {
             Ok(()) => {
                 crate::deadline::record_inertia_rung(
                     None,
@@ -582,7 +1223,7 @@ impl SchurState {
             {
                 return Err(QpError::rank_deficient_working_set());
             }
-            kkt.add_h_diagonal_shift(self.n, next - current);
+            kkt.add_h_diagonal_shift_except(self.n, next - current, linsol.stabilized_columns());
             current = next;
             if rung < start_rung {
                 next *= opts.inertia_shift_factor;
@@ -1027,11 +1668,17 @@ impl SchurState {
         let mut best_x: Vec<Number> = rhs.to_vec();
         let mut best_norm = Number::INFINITY;
         let mut prev = Number::INFINITY;
+        // The residual norm of `rhs` as it stands, once measured; `None`
+        // while a correction applied to it has not been weighed (gh#1345 P4).
+        let mut current_norm: Option<Number> = None;
         for _ in 0..IR_MAX_PASSES {
             let Some((mut r, at_floor)) = self.residual(&b, rhs) else {
+                // No base matrix: `kw_matvec` has none either.
+                current_norm = Some(Number::INFINITY);
                 break;
             };
             let r_norm = r.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+            current_norm = Some(r_norm);
             if !r_norm.is_finite() {
                 break;
             }
@@ -1056,22 +1703,34 @@ impl SchurState {
             for (xi, &dxi) in rhs.iter_mut().zip(r.iter()) {
                 *xi += dxi;
             }
+            current_norm = None;
         }
-        // The loop measures the residual at the TOP of a pass, so whatever
-        // correction it applied last was never weighed. Weigh it here — one
-        // matvec, no back-solve — and fall back to the best iterate when the
-        // last correction was not an improvement. `is_nan()` is spelled out
-        // rather than folded into a negated comparison so a NaN residual takes
-        // the fallback explicitly.
-        let final_norm = self
-            .kw_matvec(rhs)
-            .map(|kx| {
-                b.iter()
-                    .zip(kx.iter())
-                    .map(|(&bi, &ki)| (bi - ki).abs())
-                    .fold(0.0_f64, f64::max)
-            })
-            .unwrap_or(Number::INFINITY);
+        // The loop measures the residual at the TOP of a pass, so a
+        // correction applied by the last pass it ran was never weighed. Weigh
+        // it here — one matvec, no back-solve — and fall back to the best
+        // iterate when the last correction was not an improvement. `is_nan()`
+        // is spelled out rather than folded into a negated comparison so a NaN
+        // residual takes the fallback explicitly.
+        //
+        // Only when `IR_MAX_PASSES` ran out with a correction applied, though
+        // (gh#1345 P4). Every other exit breaks at the top of a pass, after
+        // measuring the residual of `rhs` as it stands — by the same
+        // arithmetic, in the same order, as `kw_matvec` here, so the norm it
+        // measured is this one to the bit — and paying for the matvec again
+        // bought nothing. At `dim ≈ 1.8e5` that was one `nnz(K_0)` pass per
+        // Schur solve.
+        let final_norm = match current_norm {
+            Some(r_norm) => r_norm,
+            None => self
+                .kw_matvec(rhs)
+                .map(|kx| {
+                    b.iter()
+                        .zip(kx.iter())
+                        .map(|(&bi, &ki)| (bi - ki).abs())
+                        .fold(0.0_f64, f64::max)
+                })
+                .unwrap_or(Number::INFINITY),
+        };
         if final_norm.is_nan() || final_norm > best_norm {
             rhs.copy_from_slice(&best_x);
         }
@@ -1230,6 +1889,16 @@ impl SchurState {
         }
         let pos = eig.iter().filter(|&&v| v > 0.0).count() as i32;
         Some(self.base_neg + pos - (s / 2) as i32)
+    }
+
+    /// This state, pattern-stable over every bound slot it holds and the
+    /// general rows flagged in `ever_active_general` — test-only, so the
+    /// stable layout can be reached on a QP below `SOFT_DROP_MIN_DIM`.
+    #[cfg(test)]
+    pub(crate) fn force_pattern_stable(mut self, ever_active_general: &[bool]) -> Self {
+        self.stable = true;
+        self.ever_active[..self.m].copy_from_slice(ever_active_general);
+        self
     }
 
     /// `(changes, stored v entries)` of the update layer — test-only, for

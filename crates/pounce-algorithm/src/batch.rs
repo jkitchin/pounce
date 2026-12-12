@@ -381,6 +381,12 @@ impl SparseSymLinearSolverInterface for PooledFeralBackend {
     fn set_static_pivoting(&mut self, on: bool) {
         self.get().set_static_pivoting(on);
     }
+    fn factor_nnz(&self) -> Option<usize> {
+        self.inner.as_ref().and_then(|s| s.factor_nnz())
+    }
+    fn reports_factor_nnz(&self) -> bool {
+        self.inner.as_ref().is_some_and(|s| s.reports_factor_nnz())
+    }
     fn singularity_certified(&self) -> bool {
         self.inner
             .as_ref()

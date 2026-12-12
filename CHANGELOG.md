@@ -10,6 +10,24 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`sqp_qp_presolve`: exact doubleton-equality presolve of the SQP step
+  QPs (gh#1344).** Opt-in (default `no`), for `algorithm=active-set-sqp`,
+  the crossover's step-3 QP and step-4 SQP, and `ipm_sqp_handover`. Fixed
+  variables and two-variable equality rows are eliminated through
+  `p = Mp̃ + c` (one nonzero per row of `M`), the Hessian becomes `MᵀHM`, and
+  the bounds of coupled copies are intersected onto one survivor. That removes
+  the LICQ-failing `[[1, −1], [1, 0], [0, 1]]` block that duplicated bounds
+  on collocation continuity pairs put in the active Jacobian. The step and
+  every multiplier map back exactly, the eliminated rows' from the
+  stationarity rows. It fails closed: a badly scaled or numerically empty
+  elimination is kept as a row, a kept row the merges cancel (to round-off
+  included) makes it decline, a reduced solve that ends neither optimal nor
+  cut off is repeated unreduced, and so is one whose lifted answer is not a
+  KKT point of the full QP. It reaches every step QP, the rescue QPs included, and
+  composes with
+  `crossover_stabilization` (the reduced QP is stabilized over its kept
+  rows). On the reporter's 50-interval toy the step-3 QP drops from two rank
+  tests to none, at the same point.
 - **Cold startup of a methanol-water tray column as a dynamic MPCC, Gate 3
   of gh#776 (`pounce.examples.startup_column`).** A reboiler and `n_trays`
   trays under a total condenser at total reflux, started cold with dry trays,
@@ -351,6 +369,88 @@ changes.
   and leaves the outer solve's index alone.
 
 ### Changed
+- **The active-set QP's Schur path keeps one sparsity pattern across resets
+  (gh#1345).** Above `SOFT_DROP_MIN_DIM` (`n + m >= 5000`), K_max now gets a
+  bound slot only for a bound that is active or near-active at the warm start
+  (within 10% of its box span, or of `max(|bound|, 1)` when one-sided). It
+  used to get one for every bounded variable. This applies when the QP's
+  Hessian is declared PSD and the linear solver reports its fill (FERAL);
+  an indefinite step QP, or MA57, keeps the old layout exactly. A far bound that enters later
+  is admitted at a reset, and K_max grows. One growth admits every bound
+  active or near-active at that point, and the third admits every bounded
+  variable, so K_max grows at most three times however many far bounds enter
+  (400 far bounds entering on a `n = 40000` toy: 403 factorizations before
+  that cap, 20 with it, against 19 on `main`). Every held slot carries its
+  constraint entries and its `(p, p)` diagonal in every state, so the state is
+  in the values only. Inequality rows near-active at the start are in the
+  pattern from the first factorization. A reset after adds and drops among
+  held slots therefore factors the pattern FERAL analysed last and reuses its
+  symbolic factorization. Before, every reset after a flip was a new pattern.
+  A solver keeps the layout across solves of the same sparsity pattern (`n`,
+  `m` and the positions of `A`'s and `H`'s entries), so consecutive SQP step
+  QPs share it too; a QP with another pattern starts afresh. `pounce-qp`'s linear-solver wrapper skips
+  `initialize_structure` when the pattern is unchanged. Schur refinement no
+  longer repeats a residual matvec it has already measured. On the issue's
+  toy QP (`n = 4000`, `m = 2000`, 11 factorizations) the first solve goes
+  from ~220 ms to ~80 ms and the warm second solve from ~17 ms to ~4.6 ms. At
+  10× that size: ~2.8 s to ~0.7 s (factor time 2.2 s to 0.37 s) and
+  ~225 ms to ~43 ms, with the same optimum. The new K_max is the old matrix
+  plus explicit zeros. FERAL can refuse a live row's explicit-zero diagonal
+  (gh#1083), so a stable K_max that factors singular is tried on the
+  compact layout; if that factors, the stable layout is given up for the
+  pass and for later solves on the same solver. Giving it up means
+  `main`'s layout: from the next reset, K_max holds every bounded variable
+  and stops growing, and a later solve starts from `main`'s layout. A stable K_max that fails on
+  inertia runs the inertia-shift ladder on its own pattern and goes compact
+  only if that ladder is exhausted, and the stable layout is then refused
+  whether or not the compact ladder succeeds. FERAL's zero-pivot
+  re-check under a reused scaling, off in the active-set wrapper since
+  gh#1076, is on for the stable layout's factorizations, unshifted and every
+  inertia-ladder rung, because
+  that pattern now repeats and FERAL's scaling cache hits on it. A stable
+  K_max refused over `POUNCE_FERAL_MAX_FACTOR_BYTES` lifts the refusal it
+  latched and falls back to the compact layout, which solved on `main`;
+  the stable layout is refused even if that compact factorization needs the
+  ladder. A refusal is kept for later solves on the same pattern even when
+  the reset that made it fails.
+  The stable layout also carries inactive general rows with zero values,
+  and their fill is paid at every reset. When it holds such rows, a reset
+  factors the compact layout first and gives the stable one up if its
+  `nnz(L)` is over twice the compact one's. If the compact refactor then
+  fails, the reset keeps the stable factor it already had, and the next
+  reset goes compact. The check runs again only when
+  the held rows that are inactive have more than doubled. A failed compact
+  probe ends the reset as `main`'s does, from that failure, and turns the
+  stable layout off for the pass; from the next reset the pass is on
+  `main`'s layout. With 400 dense
+  near-active rows the ratio was 42 and a solve took 10.9 s; with the
+  check, 2.3 s (0.85 s warm). The linear-solver trait gains `factor_nnz`
+  and `reports_factor_nnz`, which FERAL implements. All of this applies
+  only when the QP's Hessian is declared PSD and the backend reports its
+  fill: an indefinite step QP, or MA57, keeps `main`'s layout exactly. The
+  factorizations the stable layout adds over `main`'s are bounded per pass:
+  a stable attempt at each of at most two resets on a rank-deficient set
+  (both layouts singular; after the second, the stable layout is off for
+  the pass), one stable inertia ladder before an exhausted one is refused,
+  one compact probe each time the held inactive rows more than double, at
+  most three growths of K_max, and, once the stable layout is off, one
+  reset if a far bound enters before the next reset switches the pass to
+  `main`'s layout. On the seven fixtures of the counting test
+  that comes to at most two factorizations and two symbolic analyses more
+  than `main` per solve, and on the issue's toy to 1 symbolic analysis
+  where `main` makes 11.
+  Below the gate, nothing changes. The issue's P5 (replaying
+  `sqp_qp_presolve`'s doubleton plan across SQP iterations) is not part of
+  this change.
+- **Stabilized step QPs are factored unlifted (gh#1344).** Under
+  `crossover_stabilization`, the active-set QP now eliminates the residual
+  columns `r` from every KKT before the backend sees it
+  (`QpOptions::stabilized_columns`): an active row carries `−σ`, the `(2,2)`
+  block of `[H Jᵀ; J −σI]`, and the factor is `n + |W|` rows rather than
+  `n + m + |W|`. The elimination is exact and changes neither the step nor
+  the inertia count. The inertia ladder no longer shifts the `1/σ` diagonal
+  with the rest of `H`, which had driven the effective `σ` to `1e-14` at its
+  top rung. Default solves are untouched.
 - **Convex presolve skips the aggregation planner when it cannot find
   anything new (gh#1246).** Each presolve round ran the doubleton-aggregation
   planner over every equality row. On a round that only narrowed bounds,
@@ -439,6 +539,28 @@ changes.
   test blind to the objective, and the error is now reported unmeasurable.
   Accepted solves sit far below that: at most `2.5e4` across the test suites
   and `3.8e5` over Maros-Mészáros.
+- **An elastic recovery optimum that missed `feas_tol` by its seed's residual
+  is re-pinned, not discarded (gh#1344).** The active-set QP's recovery
+  re-solves after phase 1 step with a zero right-hand side on the active
+  rows, so a seed's own residual there (≈1e-9 from phase 1) survived the
+  pass. On a degenerate collocation QP every recovery reached the optimum
+  1.3e-9 and 4e-9 off an equality, against `feas_tol = 1e-9`, and the solve
+  ended `MaxIter` after 128 working-set changes. Such an optimum is now
+  re-solved once from its working set pinned exactly, and that QP ends
+  `Optimal` at the true optimum; a deadline that expires inside that
+  re-solve is reported as the cut-off it is. Only a recovery that would otherwise be
+  thrown away, and that misses `feas_tol` by at most 100×, takes the new
+  path; uncapped, it re-pinned far-off optima too and moved seven
+  `algorithm=active-set-sqp` fixture-legs, three of them for the worse
+  (`cc:design_cent_3` exact STBS→MaxIter, `jit1_node` Succeeded→STBS,
+  `hs13_bigstart` 37→62 iterations). With the cap the default sweep is
+  empty and four active-set-sqp legs move: `discs` (lbfgs) used to stop at
+  iteration 2 on the QP's iteration limit and now runs to the SQP limit
+  (still MaxIter, objective 58.7→35.9); `ssebnln` (lbfgs) stays MaxIter at
+  200 with the objective moved in the sixth digit; and
+  `cc:opf_vv_lower_knee` / `_held` reach the same point and class with more
+  lowered-solve iterations (72→124, 32→58). That last one is a real cost
+  of the fix.
 - **MPCC product rows now scale with the rows they pair.** `MpccTnlp`
   fixed every complementarity product row's scale at 1; under
   `nlp_scaling_method=user-scaling` a product row now takes its pair's row
