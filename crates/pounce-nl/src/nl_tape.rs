@@ -3460,6 +3460,410 @@ fn cse_contains_funcall(expr: &Expr, built: &HashMap<*const Expr, usize>) -> boo
     false
 }
 
+// ============================================================
+// LoweredSummands: constraint summands with their trees let go
+// (gh#1261, streaming-taping design prototype; see
+// dev-notes/streaming-taping-design.md).
+//
+// `NlTnlp::build` needs every row's tree alive at once for one
+// reason: the shared-CSE hybrid tape promotes a body by counting
+// summands across the whole model, and its keep/drop gates are a
+// ratio over every row. Everything after that (flat tapes, the
+// Hessian pattern, the coloring) reads tapes, not trees.
+//
+// This form keeps exactly what both tapes need, so both can be
+// built after the trees are gone, op for op:
+//   - each summand as `SummandOp`s, a promoted body standing as
+//     `Shared(body id)` at the point the builders reach it;
+//   - each promoted body in the same form, with *every* nested
+//     `Cse` as `Shared(body id)`, because both `build_recursive`
+//     memos (the flat tape's per tape, the prelude's global) key
+//     every `Cse` they meet.
+// Expanding a `Shared` where it stands replays `build_recursive`
+// exactly. Splicing the prelude by DFS or by index order would
+// not: `x^-n` emits its base before its `Const(1)`, and a body
+// already in the prelude was emitted ahead of the body that
+// reaches it.
+// ============================================================
+
+/// `op` with its operand slots `o` replaced by `map[o]`.
+#[cfg(test)]
+fn remap_operands(op: &TapeOp, map: &[u32]) -> TapeOp {
+    let m = |a: &u32| map[*a as usize];
+    match op {
+        TapeOp::Const(_) | TapeOp::Var(_) => op.clone(),
+        TapeOp::Add(a, b) => TapeOp::Add(m(a), m(b)),
+        TapeOp::Sub(a, b) => TapeOp::Sub(m(a), m(b)),
+        TapeOp::Mul(a, b) => TapeOp::Mul(m(a), m(b)),
+        TapeOp::Div(a, b) => TapeOp::Div(m(a), m(b)),
+        TapeOp::Pow(a, b) => TapeOp::Pow(m(a), m(b)),
+        TapeOp::Atan2(a, b) => TapeOp::Atan2(m(a), m(b)),
+        TapeOp::CEntropy(a, b) => TapeOp::CEntropy(m(a), m(b)),
+        TapeOp::Min(a, b) => TapeOp::Min(m(a), m(b)),
+        TapeOp::Max(a, b) => TapeOp::Max(m(a), m(b)),
+        TapeOp::Cmp(c, a, b) => TapeOp::Cmp(*c, m(a), m(b)),
+        TapeOp::And(a, b) => TapeOp::And(m(a), m(b)),
+        TapeOp::Or(a, b) => TapeOp::Or(m(a), m(b)),
+        TapeOp::Not(a) => TapeOp::Not(m(a)),
+        TapeOp::Select(c, t, e) => TapeOp::Select(m(c), m(t), m(e)),
+        TapeOp::Neg(a) => TapeOp::Neg(m(a)),
+        TapeOp::Abs(a) => TapeOp::Abs(m(a)),
+        TapeOp::Sqrt(a) => TapeOp::Sqrt(m(a)),
+        TapeOp::Exp(a) => TapeOp::Exp(m(a)),
+        TapeOp::Log(a) => TapeOp::Log(m(a)),
+        TapeOp::Log10(a) => TapeOp::Log10(m(a)),
+        TapeOp::Sin(a) => TapeOp::Sin(m(a)),
+        TapeOp::Cos(a) => TapeOp::Cos(m(a)),
+        TapeOp::Tan(a) => TapeOp::Tan(m(a)),
+        TapeOp::Atan(a) => TapeOp::Atan(m(a)),
+        TapeOp::Acos(a) => TapeOp::Acos(m(a)),
+        TapeOp::Sinh(a) => TapeOp::Sinh(m(a)),
+        TapeOp::Cosh(a) => TapeOp::Cosh(m(a)),
+        TapeOp::Tanh(a) => TapeOp::Tanh(m(a)),
+        TapeOp::Asin(a) => TapeOp::Asin(m(a)),
+        TapeOp::Acosh(a) => TapeOp::Acosh(m(a)),
+        TapeOp::Asinh(a) => TapeOp::Asinh(m(a)),
+        TapeOp::Atanh(a) => TapeOp::Atanh(m(a)),
+        TapeOp::Erf(a) => TapeOp::Erf(m(a)),
+        TapeOp::XLogX(a) => TapeOp::XLogX(m(a)),
+        TapeOp::Funcall(_) => {
+            unreachable!("LoweredSummands: a funcall never reaches the hybrid path")
+        }
+    }
+}
+
+#[cfg(test)]
+fn binary_tape_op(op: &BinOp, l: usize, r: usize) -> TapeOp {
+    let (l, r) = (slot(l), slot(r));
+    match op {
+        BinOp::Add => TapeOp::Add(l, r),
+        BinOp::Sub => TapeOp::Sub(l, r),
+        BinOp::Mul => TapeOp::Mul(l, r),
+        BinOp::Div => TapeOp::Div(l, r),
+        BinOp::Pow => TapeOp::Pow(l, r),
+        BinOp::Atan2 => TapeOp::Atan2(l, r),
+        BinOp::CEntropy => TapeOp::CEntropy(l, r),
+    }
+}
+
+#[cfg(test)]
+fn unary_tape_op(op: &UnaryOp, v: usize) -> TapeOp {
+    let v = slot(v);
+    match op {
+        UnaryOp::Neg => TapeOp::Neg(v),
+        UnaryOp::Sqrt => TapeOp::Sqrt(v),
+        UnaryOp::Log => TapeOp::Log(v),
+        UnaryOp::Log10 => TapeOp::Log10(v),
+        UnaryOp::Exp => TapeOp::Exp(v),
+        UnaryOp::Abs => TapeOp::Abs(v),
+        UnaryOp::Sin => TapeOp::Sin(v),
+        UnaryOp::Cos => TapeOp::Cos(v),
+        UnaryOp::Tan => TapeOp::Tan(v),
+        UnaryOp::Atan => TapeOp::Atan(v),
+        UnaryOp::Acos => TapeOp::Acos(v),
+        UnaryOp::Sinh => TapeOp::Sinh(v),
+        UnaryOp::Cosh => TapeOp::Cosh(v),
+        UnaryOp::Tanh => TapeOp::Tanh(v),
+        UnaryOp::Asin => TapeOp::Asin(v),
+        UnaryOp::Acosh => TapeOp::Acosh(v),
+        UnaryOp::Asinh => TapeOp::Asinh(v),
+        UnaryOp::Atanh => TapeOp::Atanh(v),
+        UnaryOp::Erf => TapeOp::Erf(v),
+        UnaryOp::XLogX => TapeOp::XLogX(v),
+    }
+}
+
+/// Constraint summands lowered from their trees; see the section comment.
+///
+/// Prototype: holds raw `Cse` pointers in `body_of`, so it is only sound
+/// while the trees it was lowered from are alive. The streaming builder
+/// keys it the way `pounce-py`'s `Materializer` does, by address with a
+/// `Weak` held, before any tree is dropped. Test-only until the builder
+/// that uses it lands (P1 of the design note).
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct LoweredSummands {
+    body_ops: Vec<SummandOp>,
+    body_off: Vec<usize>,
+    body_root: Vec<usize>,
+    body_of: HashMap<*const Expr, usize>,
+    sum_ops: Vec<SummandOp>,
+    sum_off: Vec<usize>,
+    sum_root: Vec<usize>,
+}
+
+#[cfg(test)]
+impl Default for LoweredSummands {
+    fn default() -> Self {
+        LoweredSummands {
+            body_ops: Vec::new(),
+            body_off: vec![0],
+            body_root: Vec::new(),
+            body_of: HashMap::new(),
+            sum_ops: Vec::new(),
+            sum_off: vec![0],
+            sum_root: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl LoweredSummands {
+    /// Lower `roots` as [`HybridTape::build_multi_scaled`] would promote
+    /// their bodies, counting references over `roots` alone.
+    pub(crate) fn lower(roots: &[ScaledExpr<'_>]) -> Self {
+        let mut cse_count: HashMap<*const Expr, usize> = HashMap::new();
+        for e in roots {
+            let mut seen: HashSet<*const Expr> = HashSet::new();
+            count_cse_appearances(e.expr, &mut seen, &mut cse_count);
+        }
+        let mut me = Self::default();
+        for &s in roots {
+            me.push_summand(s, &cse_count);
+        }
+        me
+    }
+
+    pub(crate) fn n_summands(&self) -> usize {
+        self.sum_root.len()
+    }
+
+    fn push_summand(&mut self, s: ScaledExpr<'_>, cse_count: &HashMap<*const Expr, usize>) {
+        let mut ops: Vec<SummandOp> = Vec::new();
+        let mut cache: HashMap<*const Expr, usize> = HashMap::new();
+        let mut leaf = |me: &mut Self, ops: &mut Vec<SummandOp>| {
+            me.lower_rec(s.expr, ops, &mut cache, Some(cse_count))
+        };
+        let root = if s.factor == 1.0 {
+            leaf(self, &mut ops)
+        } else if s.factor == -1.0 {
+            let v = leaf(self, &mut ops);
+            ops.push(SummandOp::Local(TapeOp::Neg(slot(v))));
+            ops.len() - 1
+        } else {
+            let c = ops.len();
+            ops.push(SummandOp::Local(TapeOp::Const(s.factor)));
+            let v = leaf(self, &mut ops);
+            ops.push(SummandOp::Local(TapeOp::Mul(slot(c), slot(v))));
+            ops.len() - 1
+        };
+        self.sum_ops.extend(ops);
+        self.sum_off.push(self.sum_ops.len());
+        self.sum_root.push(root);
+    }
+
+    /// The body id of the `Cse` `body`, lowering it on first sight.
+    fn body(&mut self, key: *const Expr, body: &Expr) -> usize {
+        if let Some(&id) = self.body_of.get(&key) {
+            return id;
+        }
+        let mut ops: Vec<SummandOp> = Vec::new();
+        let mut cache: HashMap<*const Expr, usize> = HashMap::new();
+        let root = self.lower_rec(body, &mut ops, &mut cache, None);
+        let id = self.body_root.len();
+        self.body_ops.extend(ops);
+        self.body_off.push(self.body_ops.len());
+        self.body_root.push(root);
+        self.body_of.insert(key, id);
+        id
+    }
+
+    /// `build_into_summand` (with `cse_count`) or `build_recursive` (with
+    /// `None`: every `Cse` is a body) into `ops`, a promoted `Cse` standing
+    /// as `Shared(body id)`.
+    fn lower_rec(
+        &mut self,
+        expr: &Expr,
+        ops: &mut Vec<SummandOp>,
+        cache: &mut HashMap<*const Expr, usize>,
+        cse_count: Option<&HashMap<*const Expr, usize>>,
+    ) -> usize {
+        let push = |ops: &mut Vec<SummandOp>, op: TapeOp| {
+            ops.push(SummandOp::Local(op));
+            ops.len() - 1
+        };
+        match expr {
+            Expr::Const(c) => push(ops, TapeOp::Const(*c)),
+            Expr::Var(j) => push(ops, TapeOp::Var(slot(*j))),
+            Expr::Binary(op, a, b) => {
+                if let BinOp::Pow = op {
+                    if let Some(c) = peek_const(b) {
+                        if let Some(i) = self.lower_const_pow(a, c, ops, cache, cse_count) {
+                            return i;
+                        }
+                    }
+                }
+                let l = self.lower_rec(a, ops, cache, cse_count);
+                let r = self.lower_rec(b, ops, cache, cse_count);
+                push(ops, binary_tape_op(op, l, r))
+            }
+            Expr::Unary(op, a) => {
+                let v = self.lower_rec(a, ops, cache, cse_count);
+                push(ops, unary_tape_op(op, v))
+            }
+            Expr::Sum(args) => {
+                if args.is_empty() {
+                    return push(ops, TapeOp::Const(0.0));
+                }
+                let mut acc = self.lower_rec(&args[0], ops, cache, cse_count);
+                for a in &args[1..] {
+                    let next = self.lower_rec(a, ops, cache, cse_count);
+                    acc = push(ops, TapeOp::Add(slot(acc), slot(next)));
+                }
+                acc
+            }
+            Expr::Cse(body) => {
+                let key = Arc::as_ptr(body) as *const Expr;
+                if let Some(&i) = cache.get(&key) {
+                    return i;
+                }
+                let promoted = cse_count.is_none_or(|m| m.get(&key).copied().unwrap_or(0) >= 2);
+                let i = if promoted {
+                    let id = self.body(key, body);
+                    ops.push(SummandOp::Shared(id));
+                    ops.len() - 1
+                } else {
+                    self.lower_rec(body, ops, cache, cse_count)
+                };
+                cache.insert(key, i);
+                i
+            }
+            _ => panic!(
+                "LoweredSummands: only the opcodes the hybrid tape supports can be lowered \
+                 (check hybrid_supports first)"
+            ),
+        }
+    }
+
+    /// `try_emit_const_pow`, op for op.
+    fn lower_const_pow(
+        &mut self,
+        base: &Expr,
+        c: f64,
+        ops: &mut Vec<SummandOp>,
+        cache: &mut HashMap<*const Expr, usize>,
+        cse_count: Option<&HashMap<*const Expr, usize>>,
+    ) -> Option<usize> {
+        let push = |ops: &mut Vec<SummandOp>, op: TapeOp| {
+            ops.push(SummandOp::Local(op));
+            ops.len() - 1
+        };
+        if c == 0.0 {
+            return Some(push(ops, TapeOp::Const(1.0)));
+        }
+        if c == 1.0 {
+            return Some(self.lower_rec(base, ops, cache, cse_count));
+        }
+        if c == 0.5 {
+            let b = self.lower_rec(base, ops, cache, cse_count);
+            return Some(push(ops, TapeOp::Sqrt(slot(b))));
+        }
+        if c.is_finite() && c.fract() == 0.0 && c.abs() <= 8.0 {
+            let n = c.abs() as u32;
+            if n == 0 {
+                return Some(push(ops, TapeOp::Const(1.0)));
+            }
+            let b = self.lower_rec(base, ops, cache, cse_count);
+            fn int_pow(base: usize, n: u32, ops: &mut Vec<SummandOp>) -> usize {
+                if n == 1 {
+                    return base;
+                }
+                let half = int_pow(base, n / 2, ops);
+                ops.push(SummandOp::Local(TapeOp::Mul(slot(half), slot(half))));
+                let squared = ops.len() - 1;
+                if n % 2 == 1 {
+                    ops.push(SummandOp::Local(TapeOp::Mul(slot(squared), slot(base))));
+                    ops.len() - 1
+                } else {
+                    squared
+                }
+            }
+            let pos = int_pow(b, n, ops);
+            if c < 0.0 {
+                let one = push(ops, TapeOp::Const(1.0));
+                return Some(push(ops, TapeOp::Div(slot(one), slot(pos))));
+            }
+            return Some(pos);
+        }
+        None
+    }
+
+    /// Replay one form into `out`, expanding each `Shared` body not yet in
+    /// `emitted` where it stands. Returns the slot of `root`.
+    fn expand(
+        &self,
+        form: &[SummandOp],
+        root: usize,
+        out: &mut Vec<TapeOp>,
+        emitted: &mut HashMap<usize, u32>,
+    ) -> u32 {
+        let mut map: Vec<u32> = Vec::with_capacity(form.len());
+        for op in form {
+            let s = match op {
+                SummandOp::Local(t) => {
+                    out.push(remap_operands(t, &map));
+                    slot(out.len() - 1)
+                }
+                SummandOp::Shared(b) => self.expand_body(*b, out, emitted),
+            };
+            map.push(s);
+        }
+        map[root]
+    }
+
+    fn expand_body(
+        &self,
+        b: usize,
+        out: &mut Vec<TapeOp>,
+        emitted: &mut HashMap<usize, u32>,
+    ) -> u32 {
+        if let Some(&s) = emitted.get(&b) {
+            return s;
+        }
+        let form = &self.body_ops[self.body_off[b]..self.body_off[b + 1]];
+        let s = self.expand(form, self.body_root[b], out, emitted);
+        emitted.insert(b, s);
+        s
+    }
+
+    /// Summand `i`'s flat tape: what `Tape::build_scaled_into` builds from
+    /// its tree.
+    pub(crate) fn flat_tape(&self, i: usize) -> Vec<TapeOp> {
+        let form = &self.sum_ops[self.sum_off[i]..self.sum_off[i + 1]];
+        let mut out = Vec::new();
+        self.expand(form, self.sum_root[i], &mut out, &mut HashMap::new());
+        out
+    }
+
+    /// The prelude and each summand's `(ops, root_slot)`: what
+    /// `HybridTape::build_multi_scaled` passes 1 and 2 build from the trees.
+    pub(crate) fn hybrid_parts(&self) -> (Vec<TapeOp>, Vec<(Vec<SummandOp>, usize)>) {
+        let mut prelude: Vec<TapeOp> = Vec::new();
+        let mut emitted: HashMap<usize, u32> = HashMap::new();
+        let mut summands = Vec::with_capacity(self.n_summands());
+        for i in 0..self.n_summands() {
+            let form = &self.sum_ops[self.sum_off[i]..self.sum_off[i + 1]];
+            let ops: Vec<SummandOp> = form
+                .iter()
+                .map(|op| match op {
+                    SummandOp::Local(t) => SummandOp::Local(t.clone()),
+                    SummandOp::Shared(b) => {
+                        SummandOp::Shared(self.expand_body(*b, &mut prelude, &mut emitted) as usize)
+                    }
+                })
+                .collect();
+            summands.push((ops, self.sum_root[i]));
+        }
+        (prelude, summands)
+    }
+
+    /// `(summand ops, body ops)` held: the form's size, against the flat
+    /// tapes' and the hybrid tape's.
+    pub(crate) fn held_ops(&self) -> (usize, usize) {
+        (self.sum_ops.len(), self.body_ops.len())
+    }
+}
+
 /// Pass-1 helper: per-root walk that increments `counts[ptr]` the
 /// first time a Cse pointer is encountered in this root. Recursing
 /// into the body is gated on the first visit to avoid quadratic
