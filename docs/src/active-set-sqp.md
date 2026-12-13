@@ -147,6 +147,7 @@ mirror `SqpOptions::default()`.
 | `sqp_dense_hessian_max_n` | `1000`    | largest `n` at which a quasi-Newton Hessian goes to the QP dense (see §6) |
 | `sqp_proximal`          | `0` (off)   | cap ρ_max on an adaptive proximal term on the step-QP Hessian (see below) |
 | `sqp_local_phase_tol`   | `1e-2`      | KKT residual at or below which `sqp_proximal` applies |
+| `sqp_qp_presolve`       | `no`        | eliminate fixed variables and doubleton equalities from each step QP, exactly (see [Crossover](crossover.md#coupled-copies-of-a-variable-sqp_qp_presolve-gh1344)) |
 
 `max_wall_time` and `max_cpu_time` bound this path too (gh#1054): the budget
 is checked every outer iteration, and what is left of it is handed to each
@@ -234,6 +235,17 @@ qpOASES-extended). With it off, each iteration assembles a fresh
 active-set KKT and factors it from scratch — algorithmically identical,
 but every working-set change repeats the full symbolic analysis, which
 measured 32% of runtime on Q25FV47.
+
+From `n + m ≥ 5000` the Schur path keeps `K_max` on one sparsity pattern
+(gh#1345), when the step QP's Hessian is declared positive semidefinite and
+the linear solver is FERAL. It holds a bound slot only for bounds that are active or within
+10% of their box at the warm start, adding one at the next refactorization
+if a far bound enters. Every slot keeps the same entries in every state, so
+a refactorization after adds and drops reuses the linear solver's symbolic
+analysis, and consecutive step QPs of the same size share the layout. On a
+40 000-variable test QP this took the first solve from about 2.8 s to 0.7 s.
+Where the pattern would carry much more fill than the solver needs (many
+dense inequality rows near their bounds), it is dropped after one comparison.
 
 Left unset, it follows the size of the step QP: on when `n + m ≥ 500`,
 off below (gh#1054). Measured on all 138 Maros-Mészáros problems through

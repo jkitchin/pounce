@@ -26,7 +26,8 @@
 //!
 //! Every value is held, to the bit, against Python's `info["complementarity"]`
 //! for the same model, start and options (`pounce.Problem(complementarity=)`
-//! on the same callbacks; Python 0.16.0 extension). The `PY_*` constants
+//! on the same callbacks; Python 0.16.0 extension; `PY_INFEASIBLE`
+//! regenerated on 0.20.0 for gh#776's cold `<= 0` solve). The `PY_*` constants
 //! were generated from it; the callback frontends share the driver, so they
 //! agree exactly (S1-I5 measured the same for the solve itself). Seconds
 //! are wall time and are only checked to be finite and non-negative.
@@ -312,7 +313,7 @@ const PY_INFEASIBLE: PyRef = PyRef {
     x: &[0.9999314524019693, 0.9999993740040607],
     accepted_by: None,
     fallback: None,
-    total_iterations: 177,
+    total_iterations: 190,
     max_abs_product: 0.9999308264489406,
     solves: &[
         (
@@ -334,6 +335,7 @@ const PY_INFEASIBLE: PyRef = PyRef {
         ("Scholtes continuation", None, 2, 11, 0.9999183334051946),
         ("exact product", Some(1e-06), 2, 13, 0.9999999973697551),
         ("exact product", None, 2, 16, 0.9999308264489406),
+        ("exact product", None, 2, 13, 0.9999999973697536),
         ("l1 penalty", None, 2, 62, 1.000000000050117),
     ],
     class: "none",
@@ -347,7 +349,7 @@ const PY_INFEASIBLE: PyRef = PyRef {
     natural_residual: 0.9999314524019693,
     polish: None,
     polish_threshold: 1e-07,
-    summary: "pounce: complementarity: no formulation produced an answer (8 lowered solves, 177 iterations in all); reporting the exact-product solve's verdict; 1 pair, 0 biactive; stationarity: none (not a stationary point of the model).",
+    summary: "pounce: complementarity: no formulation produced an answer (9 lowered solves, 190 iterations in all); reporting the exact-product solve's verdict; 1 pair, 0 biactive; stationarity: none (not a stationary point of the model).",
 };
 
 /// Python, `PY_NOT_SEARCHED`.

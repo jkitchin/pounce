@@ -150,6 +150,42 @@ jobs:
         if: always()
         run: df -h / && du -sh target 2>/dev/null || true
 
+  # Hold the declared Minimum Supported Rust Version (`rust-version` in the
+  # workspace Cargo.toml, gh#1335) to the truth. Every other job builds on
+  # `stable`, so without this one the floor rises silently the first time
+  # someone uses a newer language feature or std API, or a lockfile bump pulls
+  # in a dependency that needs a newer rustc. `check` rather than `test`: what
+  # moves the floor is what compiles, and `--all-targets` reaches test code.
+  # `--locked` because the lockfile is what CI tests, and resolver 3 keeps it
+  # MSRV-compatible on `cargo update`. Keep the toolchain below equal to
+  # `rust-version`; raising both is a deliberate change (CONTRIBUTING.md,
+  # "Minimum Supported Rust Version").
+  msrv:
+    name: MSRV (Rust 1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.88
+      - name: Key the build cache on the runner image
+        # See the `test` job: rust-cache's key has no OS release in it.
+        shell: bash
+        run: echo "IMAGE_CACHE_KEY=${ImageOS:-unknown}-py$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.IMAGE_CACHE_KEY }}
+      - name: Declared rust-version matches this job's toolchain
+        shell: bash
+        run: |
+          declared=$(sed -nE 's/^rust-version = "([0-9.]+)"/\1/p' Cargo.toml)
+          actual=$(rustc --version | awk '{print $2}')
+          echo "declared=$declared rustc=$actual"
+          case "$actual" in "$declared"|"$declared".*) ;; *)
+            echo "::error::workspace rust-version ($declared) != MSRV job toolchain ($actual); update both together"
+            exit 1 ;;
+          esac
+      - name: cargo check on the MSRV toolchain
+        run: cargo check --workspace --all-targets --locked
+
   # Guard the browser build (crates/pounce-wasm, docs/src/wasm.md). The
   # `test` job type-checks pounce-wasm on the host, which catches neither of
   # the two ways this surface breaks: a dependency that stops compiling for

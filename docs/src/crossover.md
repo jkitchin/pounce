@@ -18,6 +18,7 @@ crossover_max_iter       integer      (default: 30)
 crossover_mult_tol       number       (default: 1e-8)
 crossover_primal_tol     number       (default: 1e-6)
 crossover_stabilization  number       (default: 0, off)
+sqp_qp_presolve          yes | no     (default: no)
 ```
 
 > This is the NLP feature. The convex LP path has its own, separate
@@ -384,7 +385,13 @@ the KKT matrix on the active rows is `[H Jᵀ; J −σI]`: nonsingular however
 dependent the active gradients are. Because `r` is free, every working set
 has a feasible point that satisfies it exactly. The QP starts there, from
 the estimate, so it needs no pinned solve, no hint repair and no phase 1.
-The cost is `m` extra QP variables. A stabilized QP that does not end
+The active-set logic works on the `m` extra QP variables, but the factor does
+not (gh#1344): every KKT has the `r` columns eliminated before it is factored,
+so an active row carries `−σ` on its diagonal and the factor is `n + |W|`
+rows, as for the standard QP. The inertia shifts that correct an indefinite
+`H` leave the `1/σ` of `r` alone. Shifting it with the rest had driven the
+effective `σ` to `1e-14` at the ladder's top rung, which is the unstabilized
+QP again. A stabilized QP that does not end
 `Optimal` falls back to the standard one. Either way the point goes through
 the never-regress test below, so the option cannot make a crossover accept a
 worse point.
@@ -416,6 +423,68 @@ feasible models (`issue981_wachter_biegler` and its redundant-row variant,
 L-BFGS) were declared infeasible. Getting this right takes a primal-dual
 merit function (Gill & Robinson 2013), which is a redesign of the SQP's
 globalization.
+
+## Coupled copies of a variable: `sqp_qp_presolve` (gh#1344)
+
+Collocation, flowsheet and aliased models link copies of a variable with
+two-variable equalities, such as Radau end-stage continuity
+`x_{k,3} − x_{k+1,0} = 0`, and bound both copies. When those bounds are
+active the active Jacobian holds the block `[[1, −1], [1, 0], [0, 1]]`: three
+rows of rank two, LICQ failing once per pair.
+
+`sqp_qp_presolve = yes` removes that structure from each step QP before it is
+solved. This covers the crossover's step-3 QP, the step QPs of its step 4, and
+`ipm_sqp_handover` and `algorithm=active-set-sqp`. Fixed variables, and
+equality rows with exactly two nonzeros `a₁pᵢ + a₂pⱼ = b`, define an exact
+affine map `p = Mp̃ + c` with at most one nonzero per row of `M`. The QP is
+solved in `p̃`, with Hessian `MᵀHM`, gradient `Mᵀ(g + Hc)` and the kept rows
+`J_K M`. Each survivor is bounded by the intersection of the boxes of the
+variables it stands for, so the two duplicated bounds become one. The step
+and the kept rows' and bounds' multipliers map back directly. The eliminated
+rows' multipliers come from the stationarity rows, peeled from the leaves of
+the elimination forest. The interior point is not touched.
+
+The presolve fails closed. On contradictory coupled bounds, a badly scaled
+pivot (each elimination's `|γ|`, and every variable's composed coefficient on
+its survivor, must stay in `[1e-6, 1e6]`), or nothing to eliminate, the QP
+is solved as built; so is a doubleton whose coefficients are numerically
+zero (below 1e-8 of the Jacobian's largest entry), whose multiplier would be
+a residual divided by them, and so is a QP with a kept row that the merges
+cancel, exactly or to round-off (a reduced coefficient within 64 ε of the
+terms that formed it is zero): that dependent row is left to the unreduced
+QP's rank test. A reduced solve that ends anything but `Optimal`
+or cut off by the time limit is not final either: `MᵀHM` can be rescaled by
+up to 1e12, so the unreduced QP is solved on what is left of the budget. Nor
+is a lifted optimum taken on trust: it must be primal feasible and stationary
+for the full QP, or the full QP is solved. Two nearly parallel rows cancel
+under substitution, and the reduced QP can then end `Optimal` at a step that
+is a KKT point of nothing. Every step
+QP of the run is presolved, the rescue QPs (BFGS reset, convexified, trust
+region) included. With
+`crossover_stabilization` the reduced QP is stabilized over its kept rows
+only, and the eliminated rows are held exactly. The lifted limited-memory
+Hessian is not reduced.
+
+Consecutive step QPs keep one reduction (gh#1345). The planner chooses each
+row's eliminated variable from the current coefficients, so on moving
+Jacobians it could reduce each iteration's QP to different variables, and the
+active-set solver then analysed a new KKT pattern every time. The plan a
+reduction made (its fixed variables, its eliminated rows and the side of
+each) is kept and replayed by the next step QP, crossover's step 4 starting
+from step 3's. A replay holds while the same variables are fixed, each
+planned row is still an equality doubleton on the same columns, each
+eliminated variable's coefficient is at least 1/16 of its row's larger one,
+and every check above passes; otherwise the QP is planned afresh. After its
+own steps a replay plans the other rows fresh, so the reduction grows as rows
+come to qualify rather than staying at the size of the first plan.
+
+On the reporter's 50-interval toy (`crates/pounce-algorithm/tests/
+issue1344_coupled_bounds_presolve.rs`), the step-3 QP runs two rank tests
+plain and none with the presolve, stabilization, or both. All four land on the
+same point. On their 90 797-variable collocation model their prototype of
+both changes cut the step-3 QP to 64 536 × 62 573 and 99 s, against 259 s
+stabilized alone. That model is not public, and this implementation has not
+been measured on it.
 
 ## Handing over before convergence (`ipm_sqp_handover`)
 

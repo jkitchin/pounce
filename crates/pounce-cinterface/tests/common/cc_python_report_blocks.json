@@ -293,7 +293,7 @@
   "infeasible_pair_none": {
     "strategy": "both",
     "reported": "verdict",
-    "summary": "pounce: complementarity: no formulation produced an answer (8 lowered solves, 177 iterations in all); reporting the exact-product solve's verdict; 1 pair, 0 biactive; stationarity: none (not a stationary point of the model).",
+    "summary": "pounce: complementarity: no formulation produced an answer (9 lowered solves, 190 iterations in all); reporting the exact-product solve's verdict; 1 pair, 0 biactive; stationarity: none (not a stationary point of the model).",
     "solves": [
       {
         "stage": "Scholtes continuation",
@@ -343,13 +343,19 @@
         "max_abs_product": 0.9999308264489406
       },
       {
+        "stage": "exact product",
+        "status": "Infeasible_Problem_Detected",
+        "iterations": 13,
+        "max_abs_product": 0.9999999973697536
+      },
+      {
         "stage": "l1 penalty",
         "status": "Infeasible_Problem_Detected",
         "iterations": 62,
         "max_abs_product": 1.000000000050117
       }
     ],
-    "total_iterations": 177,
+    "total_iterations": 190,
     "max_abs_product": 0.9999308264489406,
     "certificate": {
       "class": "none",

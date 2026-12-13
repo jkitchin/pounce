@@ -24,6 +24,7 @@ use crate::sqp::line_search::{inf_norm, l1_merit_line_search};
 use crate::sqp::options::{SqpGlobalization, SqpHessianSource, SqpOptions};
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
+use crate::sqp::qp_presolve::{PresolvePlan, QpPresolve, lifted_is_kkt, reduced_outcome_is_final};
 use crate::sqp::result::{SqpError, SqpResult, SqpStatus};
 use pounce_common::types::{Index, NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linalg::triplet::GenTMatrix;
@@ -176,6 +177,13 @@ impl IpmSeed {
 }
 
 impl SqpAlgorithm {
+    /// Start this run's step QPs from `plan`, the doubleton presolve plan of
+    /// a QP solved before it (crossover's step 3, gh#1345 P5); the first
+    /// step QP replays it if it still holds.
+    pub(crate) fn seed_presolve_plan(&mut self, plan: PresolvePlan) {
+        set_presolve_plan(&mut self.qp_solver, plan);
+    }
+
     pub fn new(qp_solver: ParametricActiveSetSolver, opts: SqpOptions) -> Self {
         Self {
             qp_solver,
@@ -916,6 +924,7 @@ impl SqpAlgorithm {
                     self.hessian_inertia(),
                 ),
             };
+            let qp_data = qp_data.with_presolve(self.opts.qp_presolve);
             // A crossover's step 4 after a stabilized step 3 (gh#1206; see
             // `SqpOptions::stabilization`): σ_k = min(σ_max, KKT residual).
             let qp_data = match crate::crossover::stabilization_sigma(
@@ -1170,7 +1179,8 @@ impl SqpAlgorithm {
                     nlp.eval_jac_c(&iter.x),
                     b.as_triplet(),
                     self.hessian_inertia(),
-                );
+                )
+                .with_presolve(self.opts.qp_presolve);
                 let retry = solve_step_qp(
                     &mut self.qp_solver,
                     &qp_data,
@@ -1260,6 +1270,7 @@ impl SqpAlgorithm {
                             &rescue_opts,
                             self.opts.deadline.as_ref(),
                             self.ipm_cold_start.then_some(&self.ipm_seed),
+                            self.opts.qp_presolve,
                             &iter.x,
                             &grad_f,
                             &c_vals,
@@ -1374,6 +1385,7 @@ impl SqpAlgorithm {
                     &rescue_opts,
                     self.opts.deadline.as_ref(),
                     self.ipm_cold_start.then_some(&self.ipm_seed),
+                    self.opts.qp_presolve,
                     &iter.x,
                     &grad_f,
                     &c_vals,
@@ -1611,6 +1623,7 @@ impl SqpAlgorithm {
                     &rescue_opts,
                     self.opts.deadline.as_ref(),
                     self.ipm_cold_start.then_some(&self.ipm_seed),
+                    self.opts.qp_presolve,
                     &iter.x,
                     f_curr,
                     &grad_f,
@@ -1641,6 +1654,7 @@ impl SqpAlgorithm {
                     &rescue_opts,
                     self.opts.deadline.as_ref(),
                     self.ipm_cold_start.then_some(&self.ipm_seed),
+                    self.opts.qp_presolve,
                     &iter.x,
                     &grad_f,
                     &c_vals,
@@ -2709,12 +2723,13 @@ fn negative_curvature_at_kkt_point(
 /// the caller already evaluated it. Returns whether a QP was solved, and its
 /// answer with the convexified data and `δ` when it ended `Optimal`.
 #[allow(clippy::too_many_arguments)]
-fn convexified_step_qp<N: SqpProblemSpec>(
+pub(crate) fn convexified_step_qp<N: SqpProblemSpec>(
     nlp: &mut N,
     solver: &mut ParametricActiveSetSolver,
     qp_opts: &QpOptions,
     deadline: Option<&pounce_common::timing::Deadline>,
     seed: Option<&IpmSeed>,
+    presolve: bool,
     x: &[Number],
     grad_f: &[Number],
     c_vals: &[Number],
@@ -2742,7 +2757,8 @@ fn convexified_step_qp<N: SqpProblemSpec>(
         nlp.eval_jac_c(x),
         h,
         HessianInertia::Psd,
-    );
+    )
+    .with_presolve(presolve);
     match solve_step_qp(
         solver,
         &convex,
@@ -2900,12 +2916,13 @@ const REFLECTED_SHIFT_FLOOR: Number = 1e-6;
 /// `Optimal` (a small box can cut off the linearized constraints) or no
 /// radius is accepted, and the caller convexifies.
 #[allow(clippy::too_many_arguments)]
-fn trust_region_step_qp<N: SqpProblemSpec>(
+pub(crate) fn trust_region_step_qp<N: SqpProblemSpec>(
     nlp: &mut N,
     solver: &mut ParametricActiveSetSolver,
     qp_opts: &QpOptions,
     deadline: Option<&pounce_common::timing::Deadline>,
     seed: Option<&IpmSeed>,
+    presolve: bool,
     x: &[Number],
     f_x: Number,
     grad_f: &[Number],
@@ -2942,7 +2959,8 @@ fn trust_region_step_qp<N: SqpProblemSpec>(
             nlp.eval_jac_c(x),
             h_qp.clone(),
             HessianInertia::Indefinite,
-        );
+        )
+        .with_presolve(presolve);
         solves += 1;
         let opts = rescue_qp_opts(qp_opts, deadline);
         let sol = match solve_step_qp(solver, &data, None, &opts, seed) {
@@ -3098,6 +3116,21 @@ fn solve_step_qp(
 /// feasibly is also given a budget: [`WARM_ITERS_PER_SEED_ITER`] active-set
 /// iterations per iteration the last seed took. A warm solve that would need
 /// more is costing more than seeding it, and is seeded instead.
+/// The presolve plan kept on `solver` by the last reduction solved on it
+/// (gh#1345 P5).
+pub(crate) fn presolve_plan(solver: &mut ParametricActiveSetSolver) -> Option<PresolvePlan> {
+    solver
+        .caller_cache_mut()
+        .as_ref()
+        .and_then(|c| c.downcast_ref::<PresolvePlan>())
+        .cloned()
+}
+
+/// Keep `plan` on `solver` for the next step QP to replay.
+pub(crate) fn set_presolve_plan(solver: &mut ParametricActiveSetSolver, plan: PresolvePlan) {
+    *solver.caller_cache_mut() = Some(Box::new(plan));
+}
+
 pub(crate) fn solve_subproblem_qp(
     solver: &mut ParametricActiveSetSolver,
     data: &SqpQpData,
@@ -3107,6 +3140,59 @@ pub(crate) fn solve_subproblem_qp(
     seed: Option<&IpmSeed>,
     kind: &str,
 ) -> Result<pounce_qp::QpSolution, pounce_qp::QpError> {
+    // `sqp_qp_presolve` (gh#1344): solve the doubleton-reduced QP through
+    // this same function and map its solution back, exactly. The reduced
+    // data never asks for the presolve itself, so this recurses once. A
+    // reduced solve that ends anything but optimal or cut off is not final:
+    // the unreduced QP below is solved on what is left of the budget.
+    //
+    // gh#1345 P5: the plan the last reduction on this solver made is
+    // replayed first, so consecutive step QPs reduce to the same variables
+    // and rows, and the reduced KKT keeps its pattern; see `PresolvePlan`.
+    let presolve_started = std::time::Instant::now();
+    let mut unreduced_opts = None;
+    if data.presolve()
+        && let Some((pre, reduced, replayed)) =
+            QpPresolve::build_replaying(data, qp.bl, qp.bu, presolve_plan(solver).as_ref())
+    {
+        let (kr, mr) = pre.reduced_dims();
+        tracing::debug!(target: "pounce::sqp::qp",
+            "{kind}: presolve n={}→{kr}, m={}→{mr} (plan replayed: {replayed})", data.n, data.m);
+        let warm_r = warm.map(|w| pre.reduce_working_set(w));
+        let sol = solve_subproblem_qp(
+            solver,
+            &reduced,
+            reduced.as_qp(),
+            warm_r.as_ref(),
+            opts,
+            seed,
+            kind,
+        );
+        let sol = sol.map(|s| pre.lift_solution(data, s));
+        let sound = match &sol {
+            Ok(s) if s.status == QpStatus::Optimal => lifted_is_kkt(data, qp.bl, qp.bu, s, opts),
+            _ => true,
+        };
+        if sound && reduced_outcome_is_final(&sol) {
+            set_presolve_plan(solver, pre.plan().clone());
+            return sol;
+        }
+        // A reduction whose solve is not kept is not replayed either: the
+        // next step QP plans afresh rather than pay for the same failed
+        // reduced solve again (a replay can hold a pivot down to
+        // `REPLAY_PIVOT_RATIO`, which a fresh plan would have dropped).
+        *solver.caller_cache_mut() = None;
+        tracing::debug!(target: "pounce::sqp::qp",
+            "{kind}: presolved QP ended {:?} (lifted KKT point: {sound}); solving it unreduced",
+            sol.as_ref().map(|s| s.status));
+        unreduced_opts = Some(QpOptions {
+            time_limit: opts
+                .time_limit
+                .map(|t| t.saturating_sub(presolve_started.elapsed())),
+            ..opts.clone()
+        });
+    }
+    let opts = unreduced_opts.as_ref().unwrap_or(opts);
     let started = std::time::Instant::now();
     let guards_before = solver.rank_guard_calls();
     let split_before = solver.linsol_time_split();
@@ -3134,7 +3220,13 @@ pub(crate) fn solve_subproblem_qp(
         )
         .zip(data.as_standard_qp(qp.bl, qp.bu));
     if let Some((start, standard)) = stabilized {
-        let sol = solver.solve(&qp, Some(&start), opts);
+        // The residual columns are condensed out of every factorization and
+        // left out of the inertia shifts (gh#1344).
+        let stab_opts = QpOptions {
+            stabilized_columns: data.stabilized_columns(),
+            ..opts.clone()
+        };
+        let sol = solver.solve(&qp, Some(&start), &stab_opts);
         let elapsed = started.elapsed();
         match &sol {
             Ok(s) => tracing::debug!(target: "pounce::sqp::qp",

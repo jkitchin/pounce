@@ -854,12 +854,13 @@ fn a_bad_complementarity_option_value_is_refused_at_set_time() {
 }
 
 /// `SetIpoptProblemScaling` under pairs: the lowering wrapper hands the
-/// bridge's factors to the caller's rows and variables and leaves the
-/// product rows unscaled (`MpccTnlp::get_scaling_parameters`). Held against
-/// Python's `set_problem_scaling` with the same factors and
-/// `nlp_scaling_method user-scaling`: its point to the bit, 83 iterations
-/// against 139 unscaled — so a scaling the driver's solves never saw would
-/// fail here.
+/// bridge's factors to the caller's rows and variables, and scales each
+/// product row by its pair's row and variable factors, `d_g[row]·d_x[var]`
+/// (`MpccTnlp::get_scaling_parameters`, gh#776). Held against Python's
+/// `set_problem_scaling` with the same factors and `nlp_scaling_method
+/// user-scaling`: its point to the bit and the same 148 iterations, against
+/// 139 unscaled and 83 when the product rows were left at 1 — so a scaling
+/// the driver's solves never saw would fail here.
 #[test]
 fn user_scaling_reaches_the_lowered_solves() {
     let prob = with_pairs();
@@ -876,17 +877,12 @@ fn user_scaling_reaches_the_lowered_solves() {
     assert_eq!(s.status, SOLVE_SUCCEEDED);
     assert_eq!(
         s.x.map(f64::to_bits),
-        [
-            1.0000197552996812,
-            1.0000098776510076,
-            1.8151812631268459e-10
-        ]
-        .map(f64::to_bits),
+        [1.0000002754538795, 1.0000001377269396, 0.0].map(f64::to_bits),
         "x = {:?}",
         s.x
     );
-    assert_eq!(p.fires - p.starts, 83);
-    assert_eq!(unsafe { GetIpoptIterCount(prob) }, 10);
+    assert_eq!(p.fires - p.starts, 148);
+    assert_eq!(unsafe { GetIpoptIterCount(prob) }, 1);
     free(prob);
 }
 

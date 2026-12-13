@@ -10720,6 +10720,9 @@ fn apply_sqp_options(options: &OptionsList, opts: &mut crate::sqp::SqpOptions) {
     if let Ok((v, true)) = options.get_numeric_value("sqp_local_phase_tol", "") {
         opts.local_phase_tol = v;
     }
+    if let Ok((v, true)) = options.get_bool_value("sqp_qp_presolve", "") {
+        opts.qp_presolve = v;
+    }
 }
 
 /// Populate the active-set SQP **QP-subproblem** options
@@ -11961,6 +11964,9 @@ mod tests {
             "sqp_qp_max_iter".to_string(),
             "sqp_qp_max_schur_updates_before_refactor".to_string(),
             "sqp_qp_opt_tol".to_string(),
+            // Read by `apply_sqp_options`: it chooses how the SQP poses its
+            // step QP, not how `pounce-qp` solves one (gh#1344).
+            "sqp_qp_presolve".to_string(),
             "sqp_qp_use_homotopy".to_string(),
             "sqp_qp_use_schur_updates".to_string(),
         ];

@@ -149,6 +149,16 @@ pub struct ParametricActiveSetSolver {
     /// general pass's first iteration can back-solve against it instead of
     /// factoring the same matrix again (see `factor_pinned_primal`).
     pinned_factor: Option<PinnedFactor>,
+    /// The layout the last top-level pattern-stable Schur pass left K_max in
+    /// (gh#1345 P3), so the next solve of a QP the same shape starts from
+    /// the pattern the backend analysed last. Not taken from or given to
+    /// the elastic phase-1 passes (`pin_repair`), whose QP is another one.
+    schur_layout: Option<crate::schur::SchurLayout>,
+    /// State a caller keeps with this solver from one solve to the next,
+    /// opaque here. The SQP step QP's doubleton presolve keeps its
+    /// elimination plan in it (gh#1345 P5), so consecutive step QPs, solved
+    /// on one solver, reduce to the same variables and rows.
+    caller_cache: Option<Box<dyn std::any::Any>>,
 }
 
 /// What identifies the factor `factor_pinned_primal` left cached: the active
@@ -213,13 +223,28 @@ impl ParametricActiveSetSolver {
             count_prune: CountPrune::default(),
             pin_prunes: true,
             pinned_factor: None,
+            schur_layout: None,
+            caller_cache: None,
         }
+    }
+
+    /// The caller's state kept with this solver across solves (see the
+    /// field). The solver never reads or clears it.
+    pub fn caller_cache_mut(&mut self) -> &mut Option<Box<dyn std::any::Any>> {
+        &mut self.caller_cache
     }
 
     /// Linear-independence rank tests this solver has run, across every
     /// solve since it was built. See [`LinearSolver::rank_guard_calls`].
     pub fn rank_guard_calls(&self) -> u32 {
         self.linsol.rank_guard_calls()
+    }
+
+    /// How many factorizations reused the linear solver's structure instead
+    /// of handing the backend the same pattern again (gh#1345 P3); across
+    /// every solve since this solver was built.
+    pub fn structure_reuses(&self) -> u64 {
+        self.linsol.structure_reuses()
     }
 
     /// Where this solver's linear algebra spent its time, across every solve
@@ -325,7 +350,11 @@ impl ParametricActiveSetSolver {
                 // to the soft `QpStatus::TimeLimit`.
                 return Err(QpError::DeadlineExpired);
             }
-            kkt.add_h_diagonal_shift(n_h_rows, next - current);
+            kkt.add_h_diagonal_shift_except(
+                n_h_rows,
+                next - current,
+                self.linsol.stabilized_columns(),
+            );
             current = next;
             if rung < start_rung {
                 next *= opts.inertia_shift_factor;
@@ -1329,8 +1358,12 @@ impl ParametricActiveSetSolver {
         // block further down for how it is used.
         let refined_ray: Option<Vec<Number>> = if delta > 0.0 && opts.certify_recession_ray {
             let mut r = vec![0.0; qp.n + qp.m];
-            for (ri, &xi) in r.iter_mut().zip(rhs[..qp.n].iter()) {
-                *ri = delta * xi;
+            let skip = self.linsol.stabilized_columns();
+            for (i, (ri, &xi)) in r.iter_mut().zip(rhs[..qp.n].iter()).enumerate() {
+                // Not on a stabilized residual column: the shift skipped it.
+                if !skip.is_some_and(|(s, e)| (s..e).contains(&i)) {
+                    *ri = delta * xi;
+                }
             }
             self.linsol.resolve(&mut r).ok().map(|()| {
                 r.truncate(qp.n);
@@ -3157,6 +3190,45 @@ impl ParametricActiveSetSolver {
                     true,
                 ));
             }
+            // An optimum that misses `feas_tol` only by the seed's own
+            // residual: the warm loop steps with a zero right-hand side on
+            // the active rows, so whatever a seed violates them by survives
+            // the whole pass. Phase 1 leaves ~1e-9 on an equality, and on
+            // gh#1344's degenerate collocation QP that missed `feas_tol =
+            // 1e-9` by 30% on every seed and turned a solved QP into
+            // `MaxIter`. Re-pin the optimum's working set — an exact solve on
+            // its active rows, the warm start `solve_with_working_set` uses —
+            // and re-solve once from there. Only a recovery that would
+            // otherwise be discarded takes this.
+            let rec = if rec.status == QpStatus::Optimal
+                && !self.original_qp_feasible(qp, &rec.x, opts.feas_tol)
+                && self.original_qp_feasible(qp, &rec.x, REPIN_MAX_MISS * opts.feas_tol)
+            {
+                match self.repinned_recovery(qp, &rec.working, opts) {
+                    Ok(Some(again)) => {
+                        spent.add_work(&again.stats);
+                        // A deadline that expires inside the re-pinned solve
+                        // ends the recovery as the one above does, keeping
+                        // its point and reporting the cut-off.
+                        if crate::deadline::cut_off(again.status) {
+                            return Ok(cut_off_solution(
+                                qp,
+                                Some(&again.x),
+                                spent.n_refactor,
+                                spent.n_working_set_changes,
+                                spent.n_schur_updates,
+                                true,
+                            ));
+                        }
+                        again
+                    }
+                    Ok(None) => rec,
+                    Err(QpError::DeadlineExpired) => return Err(QpError::DeadlineExpired),
+                    Err(_) => rec,
+                }
+            } else {
+                rec
+            };
             if rec.status == QpStatus::Optimal
                 && self.original_qp_feasible(qp, &rec.x, opts.feas_tol)
             {
@@ -3751,6 +3823,29 @@ impl ParametricActiveSetSolver {
     /// variable bound to within `feas_tol`. Used to confirm a phase-2
     /// recovery re-solve landed on a genuinely feasible point before its
     /// `Optimal` status is trusted over a false `Infeasible`.
+    /// The re-solve of an elastic recovery pass whose optimum missed
+    /// `feas_tol` (gh#1344): from `working` pinned exactly, on the same
+    /// path the pass took. `None` when the pin is unusable.
+    fn repinned_recovery(
+        &mut self,
+        qp: &QpProblem,
+        working: &crate::working_set::WorkingSet,
+        opts: &QpOptions,
+    ) -> Result<Option<QpSolution>, QpError> {
+        let ws = match self.warm_start_from_working_set(qp, working, opts) {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(_)) => return Err(QpError::DeadlineExpired),
+            Err(e) if e.is_recoverable_factorization_failure() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let out = if opts.use_schur_updates {
+            self.solve_general_schur(qp, Some(&ws), opts)
+        } else {
+            self.solve_general(qp, Some(&ws), opts)
+        };
+        out.map(Some)
+    }
+
     fn original_qp_feasible(&self, qp: &QpProblem, x: &[Number], feas_tol: Number) -> bool {
         let ax = a_times_x(qp.a, x, qp.m);
         for i in 0..qp.m {
@@ -3929,6 +4024,15 @@ impl ParametricActiveSetSolver {
                 };
                 reset = schur.reset(&mut self.linsol, qp, working, ac as i32, &no_probe);
             }
+            // The layout is saved whatever the reset returned: a reset that
+            // fails can still have refused the stable layout, and a later
+            // solve on the same pattern should not pay that failure again
+            // (gh#1345 review 7).
+            if !self.pin_repair
+                && let Some(layout) = schur.layout()
+            {
+                self.schur_layout = Some(layout);
+            }
             match reset {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_recoverable_factorization_failure() => {
@@ -4069,6 +4173,17 @@ impl ParametricActiveSetSolver {
         // Set by a rank repair; tells the pin repair to re-freeze its reference
         // residuals (see there).
         let mut pruned = false;
+        // The refactor path's rate-aware rank-tabu (see `solve_general`), for
+        // slots the stationarity prune below drops. A dropped slot is a
+        // combination of the kept ones and has true rate 0 along the next
+        // step; without the tabu its drift rate re-added it at once. gh#1347:
+        // on an unbounded LP the step after the prune was the recession ray,
+        // `‖p‖∞ = 1.6e8`, and the pruned bound `x₂ ≥ 3` read a rate of
+        // `3e-8` against `feas_tol` and blocked it — prune, step, re-add,
+        // prune, until the repair budget ran out and the dependent working
+        // set's `1e16` multipliers were reported `Optimal`.
+        let mut tabu_cons = vec![false; m];
+        let mut tabu_bounds = vec![false; n];
 
         let (mut x, mut working) = if let Some(w) = ws {
             (w.x.clone(), w.working.clone())
@@ -4088,8 +4203,17 @@ impl ParametricActiveSetSolver {
         }
 
         // Initialize Schur and factor the base K_max.
-        let mut schur = crate::schur::SchurState::for_problem(qp)
-            .with_lean_backsolves(opts.schur_lean_backsolves);
+        // Pattern-stable K_max above `SOFT_DROP_MIN_DIM` (gh#1345 P1/P2),
+        // laid out around the warm start.
+        let prior = if self.pin_repair {
+            None
+        } else {
+            self.schur_layout.as_ref()
+        };
+        let reports_fill = self.linsol.reports_factor_nnz();
+        let mut schur =
+            crate::schur::SchurState::for_problem_at(qp, &x, &working, prior, reports_fill)
+                .with_lean_backsolves(opts.schur_lean_backsolves);
         self.schur_reset_rank_repaired(
             &mut schur,
             qp,
@@ -4350,25 +4474,20 @@ impl ParametricActiveSetSolver {
             }
 
             if trace {
-                // True residual of the *active-set* KKT system at (p, λ).
-                // Row block 1: H p + Σ_active a_i λ_i = -(Hx + g)
+                // Residual of the *active-set* KKT system at (p, λ), as the
+                // stationarity guard below measures it (doubled precision,
+                // gh#1347; plain sums printed `0` for a residual of 1).
+                // Row block 1: (H + δI) p + Σ_active a_i λ_i = -(Hx + g)
                 // Row block 2: a_iᵀ p = 0 for every active row / bound.
-                let hp = h_times_x(qp.h, &p);
-                let hxg = h_times_x(qp.h, &x);
-                let mut r1: Vec<Number> = (0..n).map(|i| hp[i] + hxg[i] + qp.g[i]).collect();
-                let (ir, jc, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
-                for k in 0..ir.len() {
-                    let i = (ir[k] - 1) as usize;
-                    let j = (jc[k] - 1) as usize;
-                    if working.constraints[i].is_active() {
-                        r1[j] += av[k] * rhs[n + i];
-                    }
-                }
-                for j in 0..n {
-                    if working.bounds[j].is_active() {
-                        r1[j] += rhs[n + m + j];
-                    }
-                }
+                let r1n = active_stationarity_residual(
+                    qp,
+                    &working,
+                    &x,
+                    &p,
+                    &rhs,
+                    schur.shift(),
+                    self.linsol.stabilized_columns(),
+                );
                 let ap_dbg = a_times_x(qp.a, &p, m);
                 let mut r2 = 0.0_f64;
                 for i in 0..m {
@@ -4381,7 +4500,6 @@ impl ParametricActiveSetSolver {
                         r2 = r2.max(p[j].abs());
                     }
                 }
-                let r1n = r1.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
                 eprintln!(
                     "[qp] it={_iter} RES stat={r1n:.3e} actrow={r2:.3e} pinf={p_inf:.3e} sdim={} nact={}",
                     schur.n_schur_updates() * 2,
@@ -4419,13 +4537,39 @@ impl ParametricActiveSetSolver {
             // `α = 0`, and two-cycled until the cycle guard stopped it. The
             // same run solved on x86 with feral 0.18 and failed on arm64 and
             // on feral 0.19 — the pivots, not the vertex, decided it.
-            if stationary
+            // The pre-prune set, kept only when the guard fires, so the
+            // rank-tabu can mark what the prune dropped.
+            let before_prune = (stationary
                 && rank_repair_budget > 0
-                && active_stationarity_residual(qp, &working, &x, &p, &rhs, schur.shift())
-                    > Number::EPSILON.sqrt()
-                        * (1.0 + rhs_backup[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs())))
+                && active_stationarity_residual(
+                    qp,
+                    &working,
+                    &x,
+                    &p,
+                    &rhs,
+                    schur.shift(),
+                    self.linsol.stabilized_columns(),
+                ) > Number::EPSILON.sqrt()
+                    * (1.0 + rhs_backup[..n].iter().fold(0.0_f64, |a, v| a.max(v.abs()))))
+            .then(|| working.clone());
+            if let Some(before_prune) = before_prune
                 && self.prune_dependent_active(qp, &mut working, &mut n_changes)
             {
+                let dropped = |was: bool, now: bool| was && !now;
+                for ((t, b), w) in tabu_cons
+                    .iter_mut()
+                    .zip(&before_prune.constraints)
+                    .zip(&working.constraints)
+                {
+                    *t |= dropped(b.is_active(), w.is_active());
+                }
+                for ((t, b), w) in tabu_bounds
+                    .iter_mut()
+                    .zip(&before_prune.bounds)
+                    .zip(&working.bounds)
+                {
+                    *t |= dropped(b.is_active(), w.is_active());
+                }
                 if trace {
                     eprintln!(
                         "[qp] it={_iter} PRUNE multipliers fail stationarity nact={}",
@@ -4644,6 +4788,10 @@ impl ParametricActiveSetSolver {
                 if working.bounds[i].is_active() {
                     continue;
                 }
+                // Rank-tabu (rate-aware), as in `solve_general` (gh#1347).
+                if tabu_bounds[i] && p[i].abs() <= TABU_DRIFT_REL * p_inf {
+                    continue;
+                }
                 if p[i] < -opts.feas_tol && qp.xl[i] > NLP_LOWER_BOUND_INF {
                     let r = (x[i] - qp.xl[i]) / -p[i];
                     candidates.push((BlockerTarget::Bound(i, BoundStatus::AtLower), r, p[i].abs()));
@@ -4658,6 +4806,9 @@ impl ParametricActiveSetSolver {
                     continue;
                 }
                 if qp.bl[i] == qp.bu[i] {
+                    continue;
+                }
+                if tabu_cons[i] && ap[i].abs() <= TABU_DRIFT_REL * p_inf {
                     continue;
                 }
                 if ap[i] < -opts.feas_tol && qp.bl[i] > NLP_LOWER_BOUND_INF {
@@ -4694,8 +4845,16 @@ impl ParametricActiveSetSolver {
                 && opts.certify_recession_ray
                 && (!alpha.is_finite() || ray_is_unbounded_descent(qp.h, qp.g, &x, &p))
             {
-                candidates =
-                    direction_scaled_blockers(qp, &working, &x, &ax, &p, &ap, None, opts.feas_tol);
+                candidates = direction_scaled_blockers(
+                    qp,
+                    &working,
+                    &x,
+                    &ax,
+                    &p,
+                    &ap,
+                    Some((&tabu_bounds, &tabu_cons, p_inf)),
+                    opts.feas_tol,
+                );
                 if !candidates.is_empty() {
                     (alpha, blocker) =
                         select_blocker(&candidates, opts, expand_tol, false, alpha_cap);
@@ -4750,6 +4909,12 @@ impl ParametricActiveSetSolver {
                 // non-finite iterate.
                 alpha = 1.0;
             }
+            // As in `solve_general`: a genuine step moves the null space the
+            // tabu was built against, so it is lifted.
+            if alpha > opts.feas_tol {
+                tabu_cons.iter_mut().for_each(|t| *t = false);
+                tabu_bounds.iter_mut().for_each(|t| *t = false);
+            }
             if trace && blocker.is_none() {
                 eprintln!(
                     "[qp] it={_iter} NOBLOCK alpha={alpha:.3e} pinf={p_inf:.3e} obj={:.12e} nact={} ncand={}",
@@ -4785,18 +4950,25 @@ impl ParametricActiveSetSolver {
                         p_inf
                     );
                 }
-                // Same recovery as the drop side: `working` already carries this
-                // add, so a reset against it reproduces the intended state.
-                if let Err(e) = schur.apply_change(&mut self.linsol, qp, slot, true) {
-                    if !e.is_recoverable_factorization_failure() {
-                        return Err(e);
-                    }
+                // A bound the pattern-stable K_max holds no slot for (gh#1345
+                // P1) cannot enter by an update: reset, which admits it. As on
+                // the failure path below, `working` already carries the add.
+                if !schur.holds_slot(slot) {
+                    schur.grow_for_entering_bound(qp, &x, &working);
                     reset_or_stop!('iters);
                     n_refactor += 1;
+                } else {
+                    if let Err(e) = schur.apply_change(&mut self.linsol, qp, slot, true) {
+                        if !e.is_recoverable_factorization_failure() {
+                            return Err(e);
+                        }
+                        reset_or_stop!('iters);
+                        n_refactor += 1;
+                    }
+                    n_schur_updates += 1;
                 }
                 n_changes += 1;
                 crate::deadline::charge_working_set_change();
-                n_schur_updates += 1;
                 if schur.needs_reset(opts) {
                     reset_or_stop!('iters);
                     n_refactor += 1;
@@ -5018,6 +5190,15 @@ const RANK_REL_TOL: Number = 1e-9;
 /// cycle that the working set alone would call closed.
 const CYCLE_REPEAT_LIMIT: u32 = 5;
 
+/// How far past `feas_tol` an elastic recovery optimum may sit and still be
+/// re-pinned and re-solved rather than discarded (gh#1344). The re-pin is for
+/// a seed's own residual surviving the pass — 1.3–4× `feas_tol` on the
+/// issue's QP. A miss larger than this is a different point, not a residual:
+/// re-solving those too (no cap) moved seven `algorithm=active-set-sqp`
+/// fixture-legs, `jit1_node` (L-BFGS) from `Solve_Succeeded` at 32 iterations
+/// to `Search_Direction_Becomes_Too_Small` at a worse objective among them.
+const REPIN_MAX_MISS: Number = 100.0;
+
 /// Two objective values equal to round-off: within 64 ulps of the larger
 /// magnitude (floored at 1). Used by the stationarity prune's cycle guard,
 /// where the objective between visits to the same working set was measured
@@ -5111,6 +5292,26 @@ const TABU_DRIFT_REL: Number = 1e-7;
 /// inertia shift in the factor; leaving it out reads `δ·p` as error, and on
 /// Maros-Meszaros `QSIERRA` (`δ = 1e10`) a `p` of `3e-12` became a residual
 /// of `3e-2` that pruned hundreds of independent slots.
+///
+/// # Accumulated in doubled precision (gh#1347)
+///
+/// The multiplier terms are summed with error-free transformations
+/// ([`CompensatedSum`]), not in plain floating point. A dependent working set
+/// that factors without complaint returns multipliers of size `‖g‖/ε`, and
+/// those are exactly the ones whose terms cancel each other in working
+/// precision: on gh#1347's LP the stationarity row for `x₂` is
+/// `−1 − 2·2⁵³ + 2·2⁵³`, whose exact value is `−1`. Accumulated left to right
+/// the `−1` is absorbed into `−2⁵⁴` and the row reads `0`, so this residual
+/// called the `2⁵³` multipliers a solution, the guard below never fired, and
+/// the engine reported `Optimal` on an unbounded LP at iteration 0. Summed
+/// with the rounding error carried along, the row reads `−1` and the guard
+/// prunes the dependent slot as it was written to.
+///
+/// This measures the residual of the `(p, λ)` actually returned; it does not
+/// tighten the test it feeds. A backward-stable solve of a well-conditioned
+/// system has a true residual far below `√ε·(1 + ‖Hx+g‖)` at any multiplier
+/// size the test can otherwise see, so what reads differently is the class
+/// whose plain-precision sum was hiding a residual that is really there.
 fn active_stationarity_residual(
     qp: &QpProblem,
     working: &WorkingSet,
@@ -5118,26 +5319,75 @@ fn active_stationarity_residual(
     p: &[Number],
     rhs: &[Number],
     delta: Number,
+    stabilized: Option<(usize, usize)>,
 ) -> Number {
     let (n, m) = (qp.n, qp.m);
     let hp = h_times_x(qp.h, p);
     let hx = h_times_x(qp.h, x);
-    let mut r: Vec<Number> = (0..n)
-        .map(|i| hp[i] + delta * p[i] + hx[i] + qp.g[i])
+    // The shift skips a stabilized subproblem's residual columns (gh#1344).
+    let shifted = |i: usize| !stabilized.is_some_and(|(s, e)| (s..e).contains(&i));
+    let mut r: Vec<CompensatedSum> = (0..n)
+        .map(|i| {
+            let mut s = CompensatedSum::default();
+            s.add(hp[i]);
+            if shifted(i) {
+                s.add_product(delta, p[i]);
+            }
+            s.add(hx[i]);
+            s.add(qp.g[i]);
+            s
+        })
         .collect();
     let (ir, jc, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
     for k in 0..ir.len() {
         let i = (ir[k] - 1) as usize;
         if working.constraints[i].is_active() {
-            r[(jc[k] - 1) as usize] += av[k] * rhs[n + i];
+            r[(jc[k] - 1) as usize].add_product(av[k], rhs[n + i]);
         }
     }
     for j in 0..n {
         if working.bounds[j].is_active() {
-            r[j] += rhs[n + m + j];
+            r[j].add(rhs[n + m + j]);
         }
     }
-    r.iter().fold(0.0, |a, v| a.max(v.abs()))
+    r.iter().fold(0.0, |a, v| a.max(v.value().abs()))
+}
+
+/// A running sum carried in doubled working precision: the rounded sum and the
+/// exact rounding error of every addition and product folded into it
+/// (Ogita, Rump and Oishi's `Dot2`, with Neumaier's two-sum). The result is as
+/// accurate as if it had been computed in twice the precision and then
+/// rounded, which is what lets [`active_stationarity_residual`] see a residual
+/// its terms cancel in working precision (gh#1347).
+#[derive(Clone, Copy, Default)]
+struct CompensatedSum {
+    sum: Number,
+    err: Number,
+}
+
+impl CompensatedSum {
+    /// Fold `v` in, keeping the addition's rounding error exactly.
+    fn add(&mut self, v: Number) {
+        let t = self.sum + v;
+        self.err += if self.sum.abs() >= v.abs() {
+            (self.sum - t) + v
+        } else {
+            (v - t) + self.sum
+        };
+        self.sum = t;
+    }
+
+    /// Fold `a·b` in, keeping the product's rounding error exactly (`fma`).
+    fn add_product(&mut self, a: Number, b: Number) {
+        let prod = a * b;
+        let prod_err = a.mul_add(b, -prod);
+        self.add(prod);
+        self.err += prod_err;
+    }
+
+    fn value(&self) -> Number {
+        self.sum + self.err
+    }
 }
 
 /// Equality rows the rank test found linearly dependent on the others, and
@@ -6141,6 +6391,7 @@ impl QpSolver for ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         // The second-order pass sits *here*, outside `solve_scoped`, for two
         // reasons. It is the one place every route through the engine — box,
         // equality-only, equality-plus-bounds, general, Schur, elastic,
@@ -6162,6 +6413,7 @@ impl QpSolver for ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         let out = self.solve_parametric_scoped(qp_prev, sol_prev, qp_new, opts);
         let mut out = soften_deadline(qp_new, Some(&sol_prev.x), out);
         // Every route through `solve_parametric_scoped` stamps its own source,
@@ -6186,6 +6438,7 @@ impl QpSolver for ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         let out = self.solve_with_working_set_scoped(qp, working, opts);
         soften_deadline(qp, None, out)
     }
@@ -6613,6 +6866,7 @@ impl ParametricActiveSetSolver {
         opts: &QpOptions,
     ) -> Result<Option<QpSolution>, QpError> {
         let _deadline = crate::deadline::enter(opts);
+        self.linsol.set_stabilized_columns(opts.stabilized_columns);
         self.pin_prunes = false;
         let pinned = self.warm_start_from_working_set(qp, working, opts);
         self.pin_prunes = true;

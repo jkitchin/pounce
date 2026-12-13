@@ -1,5 +1,5 @@
 {
- "generated_by": "pounce 0.16.0",
+ "generated_by": "pounce 0.20.0",
  "rows": {
   "qpec_small": {
    "fixture": "qpec_small",
@@ -511,7 +511,7 @@
    "complementarity": {
     "strategy": "both",
     "reported": "verdict",
-    "summary": "pounce: complementarity: no formulation produced an answer (8 lowered solves, 178 iterations in all); reporting the exact-product solve's verdict; 1 pair, 0 biactive; stationarity: none (the point violates a row or bound by 5.5e-1, beyond constr_viol_tol).",
+    "summary": "pounce: complementarity: no formulation produced an answer (9 lowered solves, 192 iterations in all); reporting the exact-product solve's verdict; 1 pair, 0 biactive; stationarity: none (the point violates a row or bound by 5.5e-1, beyond constr_viol_tol).",
     "solves": [
      {
       "stage": "Scholtes continuation",
@@ -561,13 +561,19 @@
       "max_abs_product": 0.4316319728979083
      },
      {
+      "stage": "exact product",
+      "status": "Infeasible_Problem_Detected",
+      "iterations": 14,
+      "max_abs_product": 0.43365583606654406
+     },
+     {
       "stage": "l1 penalty",
       "status": "Infeasible_Problem_Detected",
       "iterations": 70,
       "max_abs_product": 0.38587665850743447
      }
     ],
-    "total_iterations": 178,
+    "total_iterations": 192,
     "max_abs_product": 0.4316319728979083,
     "certificate": {
      "class": "none",
@@ -1431,7 +1437,7 @@
    "complementarity": {
     "strategy": "both",
     "reported": "verdict",
-    "summary": "pounce: complementarity: no formulation produced an answer (8 lowered solves, 3206 iterations in all); reporting the exact-product solve's verdict; 1 pair, 0 biactive; stationarity: none (the point violates a row or bound by 3.0e-1, beyond constr_viol_tol).",
+    "summary": "pounce: complementarity: no formulation produced an answer (9 lowered solves, 3237 iterations in all); reporting the exact-product solve's verdict; 1 pair, 0 biactive; stationarity: none (the point violates a row or bound by 3.0e-1, beyond constr_viol_tol).",
     "solves": [
      {
       "stage": "Scholtes continuation",
@@ -1481,13 +1487,19 @@
       "max_abs_product": 0.5445903452277225
      },
      {
+      "stage": "exact product",
+      "status": "Infeasible_Problem_Detected",
+      "iterations": 31,
+      "max_abs_product": 0.5073936316011873
+     },
+     {
       "stage": "l1 penalty",
       "status": "Maximum_Iterations_Exceeded",
       "iterations": 3035,
       "max_abs_product": 0.00015304576554272685
      }
     ],
-    "total_iterations": 3206,
+    "total_iterations": 3237,
     "max_abs_product": 0.5445903452277225,
     "certificate": {
      "class": "none",
