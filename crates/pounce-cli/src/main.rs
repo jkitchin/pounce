@@ -6459,8 +6459,8 @@ mod lp_nlp_fallback_tests {
 #[cfg(test)]
 mod nlp_unboundedness_tests {
     use super::nlp_unboundedness_certified;
-    use pounce_nlp::return_codes::ApplicationReturnStatus as A;
     use pounce_convex::{QpProblem, QpSolution, QpStatus, Triplet};
+    use pounce_nlp::return_codes::ApplicationReturnStatus as A;
 
     /// gh#1351's first model; `x1_ub` finite blocks the ray `(1, 1, 0)`.
     fn model(x1_ub: f64) -> QpProblem {
