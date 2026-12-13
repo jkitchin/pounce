@@ -1036,7 +1036,7 @@ class _Racer:
         winner's budget, and a rung boundary is a point where the driver
         simply stops stepping it.
         """
-        from ._pounce import ResumableSolver
+        from . import ResumableSolver
 
         problem, pobj = state["problem"], state["problem_obj"]
         strs, nums, ints = problem.options_snapshot()

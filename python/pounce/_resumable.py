@@ -15,7 +15,7 @@ from typing import Callable, Optional, Sequence
 
 import numpy as np
 
-from ._pounce import ResumableSolver
+from . import ResumableSolver
 
 __all__ = ["solve_lockstep"]
 

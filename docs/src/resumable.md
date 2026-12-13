@@ -245,7 +245,9 @@ batch across candidates the way `solve_lockstep` does.
   200, against 70 µs sequentially. This matters only when an
   evaluation is cheap; when it is expensive, batching dominates.
 * **No WebAssembly.** The coroutine library underneath has no wasm32
-  backend.
+  backend, so the Pyodide build of `pounce` leaves the resumable solve
+  out: `ResumableSolver(...)` raises `NotImplementedError` there, and so
+  does `race_starts(..., resume="native")`.
 
 ## From Rust
 

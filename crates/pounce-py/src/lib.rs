@@ -33,6 +33,7 @@ mod nl_problem;
 mod nlp_batch;
 mod problem;
 mod qp;
+#[cfg(not(target_os = "emscripten"))]
 mod resumable;
 mod sens_port;
 mod solver;
@@ -98,8 +99,11 @@ fn _pounce(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     pounce_observability::init_subscriber();
     m.add_class::<PyProblem>()?;
     m.add_class::<PySolver>()?;
-    m.add_class::<resumable::PyResumableSolver>()?;
-    m.add_class::<resumable::PyEvalRequest>()?;
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        m.add_class::<resumable::PyResumableSolver>()?;
+        m.add_class::<resumable::PyEvalRequest>()?;
+    }
     m.add_class::<PyNlProblem>()?;
     m.add_class::<PyNlExpr>()?;
     m.add_class::<sparse_lu::PySparseLu>()?;

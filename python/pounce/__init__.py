@@ -16,9 +16,25 @@ in JAX when it is not installed.
 from ._pounce import (
     Problem, Solver, NlProblem, NlExpr, read_nl, parse_nl_text,
     build_nl_problem, NlProblemBuilder, classify_working_set, print_banner,
-    ResumableSolver, EvalRequest,
     current_trajectory, __version__,
 )
+try:
+    from ._pounce import ResumableSolver, EvalRequest
+except ImportError:
+    # The Pyodide build has no resumable solve: the coroutine it runs on
+    # has no wasm32 backend (gh#1284). Keep the names, fail on use.
+    class ResumableSolver:  # type: ignore[no-redef]
+        """Not available in this build (WebAssembly / Pyodide)."""
+
+        def __init__(self, *args, **kwargs):
+            raise NotImplementedError(
+                "pounce.ResumableSolver is not available in the WebAssembly "
+                "(Pyodide) build: its coroutine backend does not support "
+                "wasm32"
+            )
+
+    class EvalRequest:  # type: ignore[no-redef]
+        """Not available in this build (WebAssembly / Pyodide)."""
 # Installs the Problem.solve(warm_start=...) wrapper as an import side
 # effect — keep this import directly after ._pounce.
 from ._warm_start import (
