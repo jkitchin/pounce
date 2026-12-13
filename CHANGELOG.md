@@ -547,6 +547,26 @@ changes.
     23 s.
 
 ### Fixed
+- **`qp-active-set` no longer reports `optimal` on an unbounded LP with
+  `2^53` multipliers (gh#1347).** The simplex seed can hand the engine a
+  working set whose normals are dependent; it factors without complaint and
+  the multipliers come back at `‖g‖/ε`. The Schur loop's guard for exactly
+  this case summed its stationarity residual in plain floating point, where
+  `-1 - 2·2^53 + 2·2^53` reads `0`, so it never fired and the solve ended
+  `Solve_Succeeded` at iteration 0 with every residual 0. The residual is now
+  accumulated in doubled precision (TwoSum/TwoProduct). Where the guard did
+  fire, the slot it pruned re-entered on its drift rate along the next step,
+  so it cycled until the repair budget ran out and reported `optimal` anyway;
+  the Schur path now carries the refactor path's rate-aware rank-tabu. Over
+  12 000 random integer LPs and QPs of 2 to 4 variables, half built around a
+  dependent pair of rows, 6 came back solved where the IPM said
+  `dual_infeasible`; now none do, and no objective or status disagrees.
+  The active-set result check also no longer accepts such a point on its
+  residual alone: multipliers whose terms dwarf the gradient they balance
+  (by more than `1e-2/ε` in the equilibrated metric) make every residual
+  test blind to the objective, and the error is now reported unmeasurable.
+  Accepted solves sit far below that: at most `2.5e4` across the test suites
+  and `3.8e5` over Maros-Mészáros.
 - **An elastic recovery optimum that missed `feas_tol` by its seed's residual
   is re-pinned, not discarded (gh#1344).** The active-set QP's recovery
   re-solves after phase 1 step with a zero right-hand side on the active
