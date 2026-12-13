@@ -487,9 +487,22 @@ impl PyResumableSolver {
             .solve
             .outcome()
             .ok_or_else(|| PyRuntimeError::new_err("the solve has not finished"))?;
-        let sol = run.solve.solution().ok_or_else(|| {
-            PyRuntimeError::new_err("the solve finished without reporting a point")
-        })?;
+        // A solve refused before it starts (an option the solver rejects at
+        // run time, such as `fixed_variable_treatment=make_constraint`)
+        // reports a status and no point. Report it the way `Problem.solve`
+        // does, with zeros and a NaN objective, instead of raising.
+        let spec = run.solve.spec();
+        let (x, obj_value, g, lambda, z_l, z_u) = match run.solve.solution() {
+            Some(s) => (s.x, s.obj_value, s.g, s.lambda, s.z_l, s.z_u),
+            None => (
+                vec![0.0; spec.n],
+                Number::NAN,
+                vec![0.0; spec.m],
+                vec![0.0; spec.m],
+                vec![0.0; spec.n],
+                vec![0.0; spec.n],
+            ),
+        };
         let s = &out.statistics;
         let info = PyDict::new_bound(py);
         info.set_item("status", out.status as i32)?;
@@ -502,11 +515,11 @@ impl PyResumableSolver {
                     | pounce_nlp::return_codes::ApplicationReturnStatus::SolvedToAcceptableLevel
             ),
         )?;
-        info.set_item("obj_val", sol.obj_value)?;
-        info.set_item("g", sol.g.clone().into_pyarray_bound(py))?;
-        info.set_item("mult_g", sol.lambda.clone().into_pyarray_bound(py))?;
-        info.set_item("mult_x_L", sol.z_l.clone().into_pyarray_bound(py))?;
-        info.set_item("mult_x_U", sol.z_u.clone().into_pyarray_bound(py))?;
+        info.set_item("obj_val", obj_value)?;
+        info.set_item("g", g.into_pyarray_bound(py))?;
+        info.set_item("mult_g", lambda.into_pyarray_bound(py))?;
+        info.set_item("mult_x_L", z_l.into_pyarray_bound(py))?;
+        info.set_item("mult_x_U", z_u.into_pyarray_bound(py))?;
         info.set_item("iter_count", s.iteration_count as Index)?;
         info.set_item("num_obj_evals", s.num_obj_evals)?;
         info.set_item("num_constr_evals", s.num_constr_evals)?;
@@ -518,6 +531,6 @@ impl PyResumableSolver {
         so.set_item("tried", out.second_opinion_tried.clone())?;
         so.set_item("promoted_by", out.second_opinion_promoted_by)?;
         info.set_item("second_opinion", so)?;
-        Ok((sol.x.clone().into_pyarray_bound(py), info))
+        Ok((x.into_pyarray_bound(py), info))
     }
 }

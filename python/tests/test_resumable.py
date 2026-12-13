@@ -331,3 +331,108 @@ def test_iterate_rides_on_iteration_requests():
     assert last["obj_val"] == pytest.approx(info["obj_val"])
     with pytest.raises(ValueError, match="yield_iterations"):
         ResumableSolver(2, 0, iterate_in_iterations=True)
+
+
+# ── fixed variables (lb == ub) ──────────────────────────────────────
+#
+# gh#1284 asks for per-start fixings through the bounds as the way to keep
+# shapes uniform. The solver removes, relaxes or constrains a fixed
+# variable depending on `fixed_variable_treatment`, so each treatment is a
+# separate branch: the request vectors stay in the full x space in every
+# one, and the result must match `Problem.solve` bitwise in every one.
+
+FIXED_TREATMENTS = ["make_parameter", "make_parameter_nodual",
+                    "relax_bounds", "make_constraint"]
+
+
+@pytest.mark.parametrize("with_hessian", [True, False])
+@pytest.mark.parametrize("treatment", FIXED_TREATMENTS)
+def test_fixed_variable_matches_problem_solve(treatment, with_hessian):
+    # x[3] fixed at 2.0, away from its value at the free optimum (~1.38),
+    # so fixing it changes the answer.
+    m = HS071()
+    x_l = [1.0, 1.0, 1.0, 2.0]
+    x_u = [5.0, 5.0, 5.0, 2.0]
+    x0 = np.array([1.0, 4.0, 4.0, 2.0])
+    opts = {**QUIET, "fixed_variable_treatment": treatment}
+    s = ResumableSolver(
+        4, 2, x_l=x_l, x_u=x_u, g_l=HS_BOUNDS["g_l"], g_u=HS_BOUNDS["g_u"],
+        jac_structure=m.jacobianstructure(),
+        hess_structure=m.hessianstructure() if with_hessian else None,
+        options=opts,
+    )
+    s.start(x0)
+    while (req := s.step()).kind != "done":
+        assert req.x.shape == (4,), "requests stay in the full x space"
+        s.provide(answer(m, req))
+    x, info = s.result()
+
+    obj = m
+    if not with_hessian:
+        class NoHess:
+            pass
+        obj = NoHess()
+        for name in ("objective", "gradient", "constraints", "jacobian",
+                     "jacobianstructure"):
+            setattr(obj, name, getattr(m, name))
+    p = pounce.Problem(n=4, m=2, problem_obj=obj, lb=x_l, ub=x_u,
+                       cl=HS_BOUNDS["g_l"], cu=HS_BOUNDS["g_u"])
+    for k, v in opts.items():
+        p.add_option(k, v)
+    x_ref, info_ref = p.solve(x0)
+
+    # Whatever the treatment does, the resumable solve does the same.
+    assert info["status"] == info_ref["status"]
+    assert info["iter_count"] == info_ref["iter_count"]
+    np.testing.assert_array_equal(x, x_ref)
+    for key in ("mult_g", "mult_x_L", "mult_x_U"):
+        np.testing.assert_array_equal(info[key], info_ref[key], err_msg=key)
+
+    if treatment == "make_constraint":
+        # Registered for Ipopt option files but refused at run time
+        # (jkitchin/pounce#1326): reported as a status, not raised.
+        assert info["status"] == -12
+        assert np.isnan(info["obj_val"]) and np.isnan(info_ref["obj_val"])
+        return
+    assert info["status"] == 0
+    assert info["obj_val"] == info_ref["obj_val"]
+    if treatment == "relax_bounds":
+        # The bounds are relaxed by bound_relax_factor (1e-8, relative).
+        assert abs(x[3] - 2.0) <= 1e-8 * 2.0 + 1e-15
+    else:
+        assert x[3] == 2.0
+    # The fixed variable really moved the optimum.
+    assert info["obj_val"] > 17.0140173 + 1e-3
+
+
+def test_lockstep_with_per_start_fixings_matches_solo():
+    # One shape, a different coordinate fixed (lb == ub) in each start, and
+    # one start with nothing fixed: shapes stay uniform, so every request
+    # of a kind stacks into one call.
+    n = 4
+    fixings = [None, (0, 0.5), (1, -0.25), (3, 1.5), (2, 0.0)]
+
+    def make(fix):
+        x_l, x_u = [-INF] * n, [INF] * n
+        if fix is not None:
+            i, v = fix
+            x_l[i] = x_u[i] = v
+        return ResumableSolver(n, 1, x_l=x_l, x_u=x_u, g_l=[-1.0], g_u=[INF],
+                               options=QUIET)
+
+    x0s = []
+    for k, fix in enumerate(fixings):
+        x0 = np.full(n, -0.8) + 0.1 * k
+        if fix is not None:
+            x0[fix[0]] = fix[1]
+        x0s.append(x0)
+    results, stats = solve_lockstep([make(f) for f in fixings], x0s,
+                                    rosen_batch)
+    assert stats["calls"] < sum(stats["points"].values()), "batched"
+    for fix, x0, (x, info) in zip(fixings, x0s, results):
+        x_solo, info_solo = solo(make(fix), x0)
+        assert info["status"] == info_solo["status"] == 0
+        assert info["iter_count"] == info_solo["iter_count"]
+        np.testing.assert_array_equal(x, x_solo)
+        if fix is not None:
+            assert x[fix[0]] == fix[1]
