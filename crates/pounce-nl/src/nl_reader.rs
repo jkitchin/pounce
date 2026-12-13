@@ -37,7 +37,8 @@ use crate::nl_quadratic::{
     quad_form_readout, recognize_expr, recognize_factored_quadratic,
 };
 use crate::nl_tape::{
-    ColorSeed, HybridTape, ScaledExpr, Tape, TapeOp, TapeRef, TapeSet, hybrid_supports,
+    ColorSeed, HybridOpCounts, HybridTape, ScaledExpr, Tape, TapeOp, TapeRef, TapeSet,
+    hybrid_supports,
 };
 use pounce_common::types::{Index, Number, lower_bound_present, upper_bound_present};
 use pounce_nlp::constant_derivatives::{DerivativeProof, DerivativeProofs};
@@ -3890,6 +3891,41 @@ enum HybridPolicy {
     Always,
 }
 
+#[path = "nl_stream.rs"]
+mod stream;
+pub use stream::NlTnlpBuilder;
+
+/// What [`NlTnlp::assemble`] needs: every tape built, every row's Jacobian
+/// columns and Hessian pairs taken, and no tree read from here on. Both
+/// [`NlTnlp::build`] and [`NlTnlpBuilder::finish`] fill it (gh#1261).
+struct TapedParts {
+    prob: NlProblem,
+    obj_tapes: Vec<Tape>,
+    con_tapes: TapeSet,
+    /// Whether the flat constraint tapes are kept (see `NlTnlp::con_flat`).
+    con_flat: bool,
+    hybrid_tape: Option<HybridTape>,
+    use_for_jac: bool,
+    use_for_hess: bool,
+    /// Summand range of each row in the hybrid tape, `m + 1` entries.
+    row_start: Vec<usize>,
+    quad: QuadraticStructure,
+    lin_folded: Vec<bool>,
+    /// Every tape's structural Hessian pairs, deduplicated as they grew but
+    /// not yet sorted.
+    tape_pairs: Vec<(usize, usize)>,
+    jac_cols: JacCols,
+    jac_nnz: usize,
+    max_tape_n: usize,
+    /// Flat constraint ops and summands counted as they were built, for the
+    /// stats line (the flat tapes may not be kept).
+    flat_ops: usize,
+    n_con_summands: usize,
+    /// The hybrid tape's op counts when one could have been built but no
+    /// gate kept it, for the stats line.
+    dropped_hybrid: Option<HybridOpCounts>,
+}
+
 /// Constraint-block [`HybridTape`]: one local op list per summand plus a
 /// **shared prelude** holding every CSE body referenced by two or more
 /// summands, evaluated once per sweep.
@@ -5461,17 +5497,18 @@ fn row_linear<'a>(
 /// dropped from the form like any other (`push_linear`).
 fn fold_frontend_linear_row(
     quad: &mut QuadraticStructure,
-    prob: &NlProblem,
-    k: usize,
+    frontend_dag: bool,
+    body: &NlBody,
+    linear: &[(usize, Number)],
 ) -> Option<u32> {
-    if !prob.frontend_dag || prob.con_linear[k].is_empty() {
+    if !frontend_dag || linear.is_empty() {
         return None;
     }
-    let c = match prob.con_nonlinear[k].tree()? {
+    let c = match body.tree()? {
         Expr::Const(c) => *c,
         _ => return None,
     };
-    let mut lin = prob.con_linear[k].clone();
+    let mut lin = linear.to_vec();
     lin.sort_by_key(|&(v, _)| v); // stable: repeats merge in the order given
     let mut merged: Vec<(usize, Number)> = Vec::with_capacity(lin.len());
     for (v, coef) in lin {
@@ -5686,7 +5723,12 @@ impl NlTnlp {
                 // The fold first: its constant expression on its own is a
                 // (constant-only) form `push_body_form` would admit, which
                 // would leave the linear segment outside the form.
-                if let Some(f) = fold_frontend_linear_row(&mut quad, &prob, k) {
+                if let Some(f) = fold_frontend_linear_row(
+                    &mut quad,
+                    prob.frontend_dag,
+                    &prob.con_nonlinear[k],
+                    &prob.con_linear[k],
+                ) {
                     quad.assign_row(k, f);
                     if lin_folded.is_empty() {
                         lin_folded = vec![false; prob.m];
@@ -5913,6 +5955,51 @@ impl NlTnlp {
         }
         drop(con_roots);
         drop(con_bodies);
+        Ok(Self::assemble(TapedParts {
+            prob,
+            obj_tapes,
+            con_tapes,
+            con_flat,
+            hybrid_tape,
+            use_for_jac,
+            use_for_hess,
+            row_start,
+            quad,
+            lin_folded,
+            tape_pairs,
+            jac_cols,
+            jac_nnz,
+            max_tape_n,
+            flat_ops,
+            n_con_summands,
+            dropped_hybrid,
+        }))
+    }
+
+    /// Everything [`Self::build`] does once every constraint is taped: the
+    /// Hessian pattern, the constant-structure slots, the coloring and the
+    /// peel veto. Reads tapes only, never a tree, so the streaming
+    /// [`NlTnlpBuilder`] calls it too (gh#1261).
+    fn assemble(parts: TapedParts) -> Self {
+        let TapedParts {
+            prob,
+            obj_tapes,
+            con_tapes,
+            con_flat,
+            hybrid_tape,
+            use_for_jac,
+            use_for_hess,
+            row_start,
+            mut quad,
+            lin_folded,
+            mut tape_pairs,
+            jac_cols,
+            jac_nnz,
+            max_tape_n,
+            flat_ops,
+            n_con_summands,
+            dropped_hybrid,
+        } = parts;
         tape_pairs.sort_unstable();
         tape_pairs.dedup();
         tape_pairs.shrink_to_fit();
@@ -6168,7 +6255,7 @@ impl NlTnlp {
             serial_eval: false,
         };
         me.veto_ill_conditioned_peels();
-        Ok(me)
+        me
     }
 
     /// Un-peel any dense column whose own pass is too ill-scaled to read

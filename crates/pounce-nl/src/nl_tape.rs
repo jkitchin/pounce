@@ -840,6 +840,24 @@ impl TapeSet {
         }
     }
 
+    /// A set from its raw arrays: tape `t` is `ops[tape_off[t]..tape_off[t +
+    /// 1]]` and row `i` is tapes `row_off[i]..row_off[i + 1]`. For a caller
+    /// that lays the arena out itself (`crate::nl_lowered`, gh#1261).
+    pub(crate) fn from_parts(ops: Vec<TapeOp>, tape_off: Vec<u32>, row_off: Vec<u32>) -> Self {
+        debug_assert_eq!(tape_off.first(), Some(&0));
+        debug_assert_eq!(tape_off.last().map(|&o| o as usize), Some(ops.len()));
+        debug_assert_eq!(row_off.first(), Some(&0));
+        debug_assert_eq!(
+            row_off.last().map(|&r| r as usize),
+            Some(tape_off.len() - 1)
+        );
+        TapeSet {
+            ops,
+            tape_off,
+            row_off,
+        }
+    }
+
     /// Append `ops` as the next tape of the current row.
     pub fn push_tape(&mut self, ops: &[TapeOp]) {
         self.ops.extend_from_slice(ops);

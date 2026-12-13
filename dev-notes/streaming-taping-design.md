@@ -1,7 +1,9 @@
 # Taping rows a chunk at a time (gh#1261, remaining item)
 
-Status: P1 done (`crates/pounce-nl/src/nl_lowered.rs`, crate-private and not
-yet called by the build). Nothing user-facing has changed yet.
+Status: P2 done. `NlTnlpBuilder` (`crates/pounce-nl/src/nl_stream.rs`) builds
+an `NlTnlp` from chunks of rows, on top of the lowered form of P1
+(`crates/pounce-nl/src/nl_lowered.rs`). It is public in `pounce-nl` but nothing
+calls it yet: the Python surface is P3.
 
 ## What is left of gh#1261
 
@@ -193,16 +195,27 @@ Also:
 - The key map is transient: its entries die with their chunk's trees and are
   pruned.
 
-**Expected, not measured.** The stranded heap should fall from about
+**As built (P2).** A body-free summand's flat tape goes into one `direct`
+arena when its chunk is lowered, and nothing else of it is kept. A summand
+that reaches a body keeps its form. At finalize `into_flat_tapes` grows
+`direct` to the total flat length, moves the direct tapes backward into their
+final places, and expands each form into the gap left for it: one arena, no
+second copy. The one transient is the `Vec` growth itself, when the
+allocator cannot extend in place. On the target rows, which reach no body,
+the arena already holds every op and the growth is zero.
+
+**Expected, not measured (P3 measures it).** The stranded heap should fall from about
 0.5–0.8 KiB/row to about one chunk's trees. Peak RSS should fall by about the
 same amount.
 
 ## API
 
-- **Rust** (`pounce-nl`): `NlTnlpBuilder::new(n, x_l, x_u, x0, var_names)`,
+- **Rust** (`pounce-nl`): `NlTnlpBuilder::new(x_l, x_u, x0, var_names)`,
   `add_rows(rows, g_l, g_u, con_linear, con_names)` (validates the whole
   chunk first, like `NlProblemBuilder`), and
-  `finish(objective, minimize, obj_constant) -> Result<NlTnlp, String>`. The
+  `finish(objective, minimize, obj_constant) -> Result<NlTnlp, String>`
+  (`check_objective` first, to retry a bad objective without losing the
+  builder). The
   objective is taped from its tree at `finish`, as today. It is not part of
   the hybrid tape. The result is an `NlTnlp` whose bodies are all
   `NlBody::Taped`, the same as `keep_expressions=False`: `con_expr` panics,
@@ -222,20 +235,43 @@ same amount.
 - Not done, moved to P2: writing body-free summands straight into the
   `TapeSet` (see Memory). It needs the `TapeSet` the build owns.
 
-**P2. `NlTnlpBuilder` in `pounce-nl`.**
-- Body-free summands straight into the `TapeSet`, reserved ranges for the
-  rest (see Memory).
-- Factor `NlTnlp::build`'s tree-free tail (steps 5–6 plus assembly) into
-  `assemble`, called by both paths.
-- Make `QuadraticStructure` growable by rows.
-- Differential test: the builder against `NlTnlp::try_new` followed by
-  `drop_expression_trees`, compared op for op and entry for entry on every
-  table (flat and hybrid tapes, gates, `jac_cols`, Hessian pattern and mask,
-  `var_color`, decoding, peel set, quadratic forms). Run it on the fixtures,
-  the random DAGs, and #1232- and #1261-shaped models.
-- Run the fixture sweep against a baseline binary. The sweep drives the `.nl`
-  path, so it diffs empty unless the `assemble` refactor moves something, and
-  that refactor is exactly what it checks.
+**P2. `NlTnlpBuilder` in `pounce-nl`. Done.**
+- Body-free summands into one arena, expanded in place at finalize (see
+  Memory).
+- `NlTnlp::build`'s tree-free tail is `NlTnlp::assemble(TapedParts)`, called
+  by both paths. `TapeSet::from_parts` and `QuadraticStructure::add_rows`
+  are new; `fold_frontend_linear_row` takes the quadratic store and the
+  `frontend_dag` flag instead of the problem.
+- `add_rows` checks the whole chunk before storing anything, so a refused
+  chunk leaves the builder as it was.
+- **The one difference from the one-call build is a quadratic form's id.**
+  The one-call build pushes the objective's form first; the builder pushes it
+  last, because the objective comes last. Forms are evaluated by role (the
+  objective's, then each row's), never by id, so no table outside the store
+  and no evaluated number moves. The test compares forms by role.
+- Differential test (`nl_stream.rs`): the builder against `NlTnlp::build` +
+  `drop_expression_trees`, on every field of the `NlTnlp` through `Debug`
+  (tapes, hybrid tape and gates, `con_flat`, `jac_cols`, Hessian pattern and
+  mask, coloring, decoding, peel set, the `Taped` bodies), the forms by role,
+  and the bits of `eval_f`, gradient, `eval_g`, Jacobian and Hessian
+  structure and values, and `hessian_vector_products`, at two points. Over
+  four chunkings (one chunk, one row each, thirds, an empty chunk between
+  halves), both quadratic settings and all three hybrid policies, each chunk
+  deep-copied so the trees are really freed as they go:
+  - 60 random shared-body models with quadratic rows, folded constant rows,
+    linear parts and names. Reached: a folded row in 45, an objective form
+    after row forms in 31, a promoted body in 57, a hybrid kept by a gate in 3.
+  - a heavy shared body in every row (#1232's shape: both gates on, flat
+    tapes never laid out) and a light one (`WhenUsed` drops it);
+  - `m = 0`, and every row a form;
+  - all 152 `.nl` fixtures without external functions, objective linear part
+    folded into the tree.
+  - Mutations caught (8 of 8): linear columns of folded rows, trees kept,
+    `lin_folded` always handed on, `row_start` off by one, flat tapes always
+    laid out, Hessian gate never on, quadratic rows off, `jac_nnz` off by one.
+- Fixture sweep against `main` (5fb4ae23): **empty diff** over 318
+  fixture-legs (159 exact, 159 L-BFGS). It drives the `.nl` path, so it
+  checks the `assemble` extraction, not the builder.
 
 **P3. Python.**
 - The constructor argument.
@@ -259,9 +295,8 @@ tests are the bar.
    decides the gates *before* building either tape (gh#1235), and on #1232's
    reproducer the forms would add a transient about the size of the hybrid
    tape. Keep it separate until that is measured.
-3. **`max_tape_n` and scratch sizing.** These are read off the flat tape
-   lengths, which are known at lowering (see Memory), so they can be sized as
-   chunks arrive.
+3. ~~`max_tape_n` and scratch sizing.~~ Settled in P2: read off each flat
+   tape as its chunk is lowered.
 4. **Recursion depth.** Lowering recurses like `build_recursive`, and replay
    recurses once per level of body nesting. Both must run on `pounce-py`'s
    deep stack, as the build does now.

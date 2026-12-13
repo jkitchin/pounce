@@ -488,6 +488,13 @@ impl QuadraticStructure {
         f as FormId
     }
 
+    /// Append `k` constraint rows with no form, for a caller that learns the
+    /// row count a chunk at a time (pounce gh#1261). `new(m)` is `new(0)`
+    /// followed by `add_rows(m)`.
+    pub fn add_rows(&mut self, k: usize) {
+        self.form_of_row.resize(self.form_of_row.len() + k, NO_FORM);
+    }
+
     /// Attach form `f` to constraint row `i`.
     pub fn assign_row(&mut self, i: usize, f: FormId) {
         self.form_of_row[i] = f;

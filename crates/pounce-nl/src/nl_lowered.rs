@@ -60,7 +60,8 @@ use std::sync::{Arc, Weak};
 
 use crate::nl_reader::{BinOp, Expr, UnaryOp};
 use crate::nl_tape::{
-    HybridOpCounts, HybridTape, ScaledExpr, SummandOp, TapeOp, hybrid_supports, peek_const, slot,
+    HybridOpCounts, HybridTape, ScaledExpr, SummandOp, TapeOp, TapeSet, hybrid_supports,
+    peek_const, slot,
 };
 
 /// See the module docs.
@@ -78,9 +79,19 @@ pub(crate) struct LoweredSummands {
     keys: HashMap<usize, (Weak<Expr>, u32)>,
     /// Entries left by the last [`Self::prune`] that scanned.
     kept: usize,
-    /// Every summand's form, back to back, in summand order.
+    /// The form of every summand that reaches a body, back to back.
     sum_ops: Vec<SummandOp>,
-    sum_off: Vec<usize>,
+    /// The flat tape of every summand that reaches no body, back to back:
+    /// its form is its flat tape op for op, so it is stored as one, in the
+    /// arena that becomes the final `TapeSet` ([`Self::into_flat_tapes`]).
+    /// Under the frontend-DAG split that is nearly every summand.
+    direct: Vec<TapeOp>,
+    /// Summand `i` is `direct[dir_end[i]..dir_end[i + 1]]` when that is
+    /// non-empty, else `sum_ops[form_end[i]..form_end[i + 1]]`. No summand
+    /// is empty: each has at least its root.
+    form_end: Vec<usize>,
+    dir_end: Vec<usize>,
+    /// Each form's root slot. A flat tape's root is its last op.
     sum_root: Vec<u32>,
     /// `(summand, body)` for each body a summand touches without emitting,
     /// in summand order. Almost always empty.
@@ -101,7 +112,9 @@ impl Default for LoweredSummands {
             keys: HashMap::new(),
             kept: 0,
             sum_ops: Vec::new(),
-            sum_off: vec![0],
+            direct: Vec::new(),
+            form_end: vec![0],
+            dir_end: vec![0],
             sum_root: Vec::new(),
             sum_touched: Vec::new(),
             hybrid_ok: true,
@@ -197,9 +210,22 @@ impl LoweredSummands {
         self.hybrid_ok
     }
 
-    /// Ops held: `(summand forms, body forms)`.
+    /// Ops held: `(summands, bodies)`, the summands' as flat tapes or forms.
     pub(crate) fn held_ops(&self) -> (usize, usize) {
-        (self.sum_ops.len(), self.body_ops.len())
+        (self.sum_ops.len() + self.direct.len(), self.body_ops.len())
+    }
+
+    /// Summand `i` as stored.
+    fn view(&self, i: usize) -> View<'_> {
+        let (a, b) = (self.dir_end[i], self.dir_end[i + 1]);
+        if b > a {
+            View::Flat(&self.direct[a..b])
+        } else {
+            View::Form(
+                &self.sum_ops[self.form_end[i]..self.form_end[i + 1]],
+                self.sum_root[i] as usize,
+            )
+        }
     }
 
     /// Lower the next chunk's summands, in the order the model lists them.
@@ -217,8 +243,17 @@ impl LoweredSummands {
             sc.clear();
             let root = self.lower_scaled(s, &mut ops, &mut sc);
             let i = slot(self.n_summands());
-            self.sum_ops.append(&mut ops);
-            self.sum_off.push(self.sum_ops.len());
+            if ops.iter().any(|op| matches!(op, SummandOp::Shared(_))) {
+                self.sum_ops.append(&mut ops);
+            } else {
+                debug_assert_eq!(root, ops.len() - 1, "a flat tape's root is its last op");
+                self.direct.extend(ops.drain(..).map(|op| match op {
+                    SummandOp::Local(t) => t,
+                    SummandOp::Shared(_) => unreachable!("checked above"),
+                }));
+            }
+            self.form_end.push(self.sum_ops.len());
+            self.dir_end.push(self.direct.len());
             self.sum_root.push(slot(root));
             self.sum_touched.extend(sc.touched.iter().map(|&b| (i, b)));
         }
@@ -437,10 +472,6 @@ impl LoweredSummands {
         &self.body_ops[self.body_off[b]..self.body_off[b + 1]]
     }
 
-    fn sum_form(&self, i: usize) -> &[SummandOp] {
-        &self.sum_ops[self.sum_off[i]..self.sum_off[i + 1]]
-    }
-
     /// Replay `form` into `out`, expanding each body not yet in this
     /// output's memo where it stands. Returns `root`'s slot.
     fn expand<S: Sink<TapeOp>>(
@@ -476,8 +507,83 @@ impl LoweredSummands {
     /// `Tape::build_scaled_into` builds from its tree.
     pub(crate) fn flat_tape_into(&self, i: usize, out: &mut Vec<TapeOp>, rp: &mut Replay) {
         out.clear();
-        rp.start(self.n_bodies());
-        self.expand(self.sum_form(i), self.sum_root[i] as usize, out, rp);
+        match self.view(i) {
+            View::Flat(ops) => out.extend_from_slice(ops),
+            View::Form(form, root) => {
+                rp.start(self.n_bodies());
+                self.expand(form, root, out, rp);
+            }
+        }
+    }
+
+    /// The length of summand `i`'s flat tape, without building it.
+    fn flat_len(&self, i: usize, rp: &mut Replay) -> usize {
+        match self.view(i) {
+            View::Flat(ops) => ops.len(),
+            View::Form(form, root) => {
+                let mut n = Count::default();
+                rp.start(self.n_bodies());
+                self.expand(form, root, &mut n, rp);
+                n.0
+            }
+        }
+    }
+
+    /// Every summand's flat tape, in one `TapeSet` whose row `k` is summands
+    /// `row_start[k]..row_start[k + 1]`: what `NlTnlp::build` pushes tape by
+    /// tape from the trees.
+    ///
+    /// Built in place over the flat-tape arena, which already holds every
+    /// summand that reaches no body. The arena is grown once to the final
+    /// length, and the tapes are moved to their final places from the last
+    /// one back, each form summand expanded into its gap on the way. Every
+    /// tape's final start is at or after its start in the arena, so walking
+    /// backwards never overwrites one not yet moved. The flat tapes are
+    /// therefore never held twice.
+    pub(crate) fn into_flat_tapes(mut self, row_start: &[usize]) -> TapeSet {
+        let n = self.n_summands();
+        assert_eq!(
+            row_start.last().copied(),
+            Some(n),
+            "row_start must end at n_summands"
+        );
+        let mut rp = Replay::default();
+        let lens: Vec<usize> = (0..n).map(|i| self.flat_len(i, &mut rp)).collect();
+        let total: usize = lens.iter().sum();
+        let mut ops = std::mem::take(&mut self.direct);
+        ops.resize(total, TapeOp::Const(0.0));
+        let mut scratch: Vec<TapeOp> = Vec::new();
+        let mut end = total;
+        for i in (0..n).rev() {
+            let start = end - lens[i];
+            let (a, b) = (self.dir_end[i], self.dir_end[i + 1]);
+            if b > a {
+                debug_assert!(a <= start);
+                // A backwards move by swaps: `TapeOp` is not `Copy`.
+                for k in (0..b - a).rev() {
+                    ops.swap(a + k, start + k);
+                }
+            } else {
+                let form = &self.sum_ops[self.form_end[i]..self.form_end[i + 1]];
+                scratch.clear();
+                rp.start(self.n_bodies());
+                self.expand(form, self.sum_root[i] as usize, &mut scratch, &mut rp);
+                for (k, op) in scratch.drain(..).enumerate() {
+                    ops[start + k] = op;
+                }
+            }
+            end = start;
+        }
+        debug_assert_eq!(end, 0);
+        let mut tape_off: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut at = 0usize;
+        tape_off.push(0);
+        for l in &lens {
+            at += l;
+            tape_off.push(slot(at));
+        }
+        let row_off: Vec<u32> = row_start.iter().map(|&r| slot(r)).collect();
+        TapeSet::from_parts(ops, tape_off, row_off)
     }
 
     /// Which bodies the hybrid tape promotes: those two or more summands
@@ -491,9 +597,11 @@ impl LoweredSummands {
         let mut t = 0usize;
         for i in 0..self.n_summands() {
             let mark = slot(i);
-            for op in self.sum_form(i) {
-                if let SummandOp::Shared(b) = op {
-                    stack.push(slot(*b));
+            if let View::Form(form, _) = self.view(i) {
+                for op in form {
+                    if let SummandOp::Shared(b) = op {
+                        stack.push(slot(*b));
+                    }
                 }
             }
             while t < self.sum_touched.len() && self.sum_touched[t].0 == mark {
@@ -571,7 +679,15 @@ impl LoweredSummands {
         let mut prelude = Count::default();
         let (mut flat, mut local) = (0usize, 0usize);
         for i in 0..self.n_summands() {
-            let (form, root) = (self.sum_form(i), self.sum_root[i] as usize);
+            let (form, root) = match self.view(i) {
+                // A flat tape is its own hybrid summand, op for op.
+                View::Flat(ops) => {
+                    flat += ops.len();
+                    local += ops.len();
+                    continue;
+                }
+                View::Form(form, root) => (form, root),
+            };
             let mut f = Count::default();
             frp.start(nb);
             self.expand(form, root, &mut f, &mut frp);
@@ -609,11 +725,19 @@ impl LoweredSummands {
         let mut prelude: Vec<TapeOp> = Vec::new();
         let mut parts = Vec::with_capacity(self.n_summands());
         for i in 0..self.n_summands() {
+            let (form, root) = match self.view(i) {
+                View::Flat(ops) => {
+                    let local = ops.iter().map(|t| SummandOp::Local(t.clone())).collect();
+                    parts.push((local, ops.len() - 1));
+                    continue;
+                }
+                View::Form(form, root) => (form, root),
+            };
             let mut local: Vec<SummandOp> = Vec::new();
             lrp.start(nb);
             let root = self.hybrid_form(
-                self.sum_form(i),
-                self.sum_root[i] as usize,
+                form,
+                root,
                 promoted,
                 &mut local,
                 &mut lrp,
@@ -624,6 +748,14 @@ impl LoweredSummands {
         }
         HybridTape::from_parts(prelude, parts)
     }
+}
+
+/// A summand as [`LoweredSummands`] stores it.
+enum View<'a> {
+    /// Its flat tape: it reaches no body.
+    Flat(&'a [TapeOp]),
+    /// Its form and root slot.
+    Form(&'a [SummandOp], usize),
 }
 
 const FUNCALL: &str = "LoweredSummands: AMPL external function calls cannot be lowered \
@@ -731,7 +863,7 @@ fn unary_op(op: &UnaryOp, v: usize) -> TapeOp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::nl_reader::{read_nl_file, split_body};
     use crate::nl_tape::Tape;
@@ -741,16 +873,16 @@ mod tests {
     fn dbg<T: std::fmt::Debug>(t: &T) -> String {
         format!("{t:?}")
     }
-    fn v(i: usize) -> Expr {
+    pub(crate) fn v(i: usize) -> Expr {
         Expr::Var(i)
     }
-    fn c(x: f64) -> Expr {
+    pub(crate) fn c(x: f64) -> Expr {
         Expr::Const(x)
     }
-    fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
+    pub(crate) fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
         Expr::Binary(op, Box::new(a), Box::new(b))
     }
-    fn cse(e: Expr) -> Expr {
+    pub(crate) fn cse(e: Expr) -> Expr {
         Expr::Cse(Arc::new(e))
     }
 
@@ -801,6 +933,26 @@ mod tests {
         promoted.iter().filter(|&&p| p).count()
     }
 
+    /// `into_flat_tapes` against the `TapeSet` `NlTnlp::build` pushes tape by
+    /// tape, over rows of two summands each after one empty row.
+    fn check_tapes(low: LoweredSummands, reference: &[ScaledExpr<'_>], what: &str) {
+        let resolver = crate::nl_external::ExternalResolver::default();
+        let n = reference.len();
+        let mut row_start = vec![0, 0];
+        while *row_start.last().unwrap() < n {
+            row_start.push((row_start.last().unwrap() + 2).min(n));
+        }
+        let mut want = TapeSet::default();
+        for w in row_start.windows(2) {
+            for s in &reference[w[0]..w[1]] {
+                want.push_tape(&Tape::build_scaled(*s, &resolver).ops);
+            }
+            want.end_row();
+        }
+        let got = low.into_flat_tapes(&row_start);
+        assert_eq!(dbg(&got), dbg(&want), "{what}: TapeSet");
+    }
+
     /// `check` with the summands in one chunk, one per summand, and cut at
     /// every third: where the chunks fall must not matter.
     fn check_chunkings(roots: &[ScaledExpr<'_>], what: &str) -> usize {
@@ -817,6 +969,13 @@ mod tests {
         );
         let thirds: Vec<&[ScaledExpr<'_>]> = roots.chunks(3).collect();
         let third = check(&lower_chunks(&thirds), roots, &format!("{what}, by three"));
+        check_tapes(lower_chunks(&[roots]), roots, &format!("{what}, one chunk"));
+        check_tapes(
+            lower_chunks(&singles),
+            roots,
+            &format!("{what}, per summand"),
+        );
+        check_tapes(lower_chunks(&thirds), roots, &format!("{what}, by three"));
         assert_eq!(
             (one, one),
             (each, third),
@@ -1043,16 +1202,16 @@ mod tests {
         assert_eq!(held[1], 1000, "the frontend split reaches no Cse here");
     }
 
-    struct Lcg(u64);
+    pub(crate) struct Lcg(pub(crate) u64);
     impl Lcg {
-        fn next(&mut self) -> u64 {
+        pub(crate) fn next(&mut self) -> u64 {
             self.0 = self
                 .0
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             self.0 >> 33
         }
-        fn below(&mut self, n: u64) -> usize {
+        pub(crate) fn below(&mut self, n: u64) -> usize {
             (self.next() % n) as usize
         }
     }
@@ -1069,7 +1228,7 @@ mod tests {
         }
     }
 
-    fn random_expr(r: &mut Lcg, pool: &[Expr], depth: u32) -> Expr {
+    pub(crate) fn random_expr(r: &mut Lcg, pool: &[Expr], depth: u32) -> Expr {
         if depth == 0 {
             return leaf(r, pool);
         }
@@ -1100,7 +1259,7 @@ mod tests {
 
     /// Rows over a pool of shared bodies, some nested in others, some bare
     /// constants used as exponents.
-    fn random_rows(seed: u64) -> Vec<Expr> {
+    pub(crate) fn random_rows(seed: u64) -> Vec<Expr> {
         let mut r = Lcg(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
         let mut pool: Vec<Expr> = Vec::new();
         for _ in 0..(1 + r.below(8)) {
@@ -1153,7 +1312,7 @@ mod tests {
 
     /// A copy of `e` with its sharing, `Cse` for `Cse`: an original body
     /// reached again maps to the same copy while that copy is alive.
-    fn copy_dag(e: &Expr, copies: &mut HashMap<usize, Weak<Expr>>) -> Expr {
+    pub(crate) fn copy_dag(e: &Expr, copies: &mut HashMap<usize, Weak<Expr>>) -> Expr {
         let mut rec = |x: &Expr| Box::new(copy_dag(x, copies));
         match e {
             Expr::Const(_) | Expr::Var(_) => e.clone(),
@@ -1169,11 +1328,26 @@ mod tests {
                 copies.insert(key, Arc::downgrade(&done));
                 Expr::Cse(done)
             }
-            _ => unreachable!("the random rows hold no other opcode"),
+            Expr::Funcall { .. } => unreachable!("lowering refuses external functions"),
+            Expr::Compare(op, a, b) => Expr::Compare(*op, rec(a), rec(b)),
+            Expr::And(a, b) => Expr::And(rec(a), rec(b)),
+            Expr::Or(a, b) => Expr::Or(rec(a), rec(b)),
+            Expr::Not(a) => Expr::Not(rec(a)),
+            Expr::Cond { cond, then_, else_ } => Expr::Cond {
+                cond: rec(cond),
+                then_: rec(then_),
+                else_: rec(else_),
+            },
+            Expr::MinList(args) => {
+                Expr::MinList(args.iter().map(|a| copy_dag(a, copies)).collect())
+            }
+            Expr::MaxList(args) => {
+                Expr::MaxList(args.iter().map(|a| copy_dag(a, copies)).collect())
+            }
         }
     }
 
-    fn cse_keys(e: &Expr, out: &mut HashSet<usize>) {
+    pub(crate) fn cse_keys(e: &Expr, out: &mut HashSet<usize>) {
         match e {
             Expr::Const(_) | Expr::Var(_) => {}
             Expr::Binary(_, a, b) => {
@@ -1240,6 +1414,7 @@ mod tests {
             }
             check(&low, &reference, &format!("seed {seed}, freed chunks"));
             bodies += low.n_bodies();
+            check_tapes(low, &reference, &format!("seed {seed}, freed chunks"));
         }
         // These maps stay below the pruning threshold; pruning itself is
         // `prune_forgets_dead_keys_and_keeps_live_ones`'.
