@@ -145,3 +145,161 @@ fn blocked_ray_twins_still_solve() {
         assert!((r.x[2] - cap).abs() <= 1e-6 * cap.max(1.0), "x = {:?}", r.x);
     }
 }
+
+/// The issue's rate measurement, both branches: random integer QPs with 2–4
+/// variables, `P = k·BᵀB` with `B` of rank `n − 1` (entries in `−3..3`), so
+/// `null(P)` is exactly the integer cofactor vector `d` of `B`; `c` is signed
+/// so `c·d < 0`, and the box admits `d`. Each draw is solved twice: as drawn
+/// (unbounded) and with one bound blocking `d` (bounded, since `−d` ascends).
+///
+/// The issue measured 14/1014 false `OptimalInaccurate` at `k = 100` and
+/// 24/983 at `k = 1000` (Python 0.20.0). On this generator the pre-fix code
+/// misreports 5/600 at `k = 100`; after the fix none, at any `k`. No bounded
+/// twin reads as unbounded, but none ends `OptimalInaccurate` either (printed
+/// as a count), so this sweep does not reach the reject branch: that branch
+/// is pinned by the unit tests beside `inaccurate_runaway_is_unbounded`.
+#[test]
+#[ignore = "sweep, run with --ignored"]
+fn planted_ray_sweep_both_branches() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn int(&mut self, lo: i64, hi: i64) -> i64 {
+            lo + (self.next() % ((hi - lo + 1) as u64)) as i64
+        }
+    }
+    fn det(m: &[Vec<i64>]) -> i64 {
+        match m.len() {
+            0 => 1,
+            1 => m[0][0],
+            _ => (0..m.len())
+                .map(|j| {
+                    let minor: Vec<Vec<i64>> = m[1..]
+                        .iter()
+                        .map(|r| {
+                            r.iter()
+                                .enumerate()
+                                .filter(|&(k, _)| k != j)
+                                .map(|(_, &v)| v)
+                                .collect()
+                        })
+                        .collect();
+                    let s = if j % 2 == 0 { 1 } else { -1 };
+                    s * m[0][j] * det(&minor)
+                })
+                .sum(),
+        }
+    }
+    let mut rng = Rng(0x1351_1351_dead_beef);
+    for k in [1.0, 10.0, 100.0, 1000.0] {
+        let (mut drawn, mut unb_wrong, mut bnd_wrong, mut bnd_inacc) = (0, 0, 0, 0);
+        while drawn < 600 {
+            let n = 2 + (rng.next() % 3) as usize;
+            let b: Vec<Vec<i64>> = (0..n - 1)
+                .map(|_| (0..n).map(|_| rng.int(-3, 3)).collect())
+                .collect();
+            // Cofactor vector: d_j = (−1)^j · det(B without column j).
+            let mut d: Vec<i64> = (0..n)
+                .map(|j| {
+                    let minor: Vec<Vec<i64>> = b
+                        .iter()
+                        .map(|r| {
+                            r.iter()
+                                .enumerate()
+                                .filter(|&(c, _)| c != j)
+                                .map(|(_, &v)| v)
+                                .collect()
+                        })
+                        .collect();
+                    if j % 2 == 0 {
+                        det(&minor)
+                    } else {
+                        -det(&minor)
+                    }
+                })
+                .collect();
+            if d.iter().all(|&v| v == 0) {
+                continue;
+            }
+            let c: Vec<i64> = (0..n).map(|_| rng.int(-3, 3)).collect();
+            let cd: i64 = c.iter().zip(&d).map(|(a, b)| a * b).sum();
+            if cd == 0 {
+                continue;
+            }
+            if cd > 0 {
+                d.iter_mut().for_each(|v| *v = -*v);
+            }
+            let mut p_lower = vec![];
+            for i in 0..n {
+                for j in 0..=i {
+                    let v: i64 = b.iter().map(|r| r[i] * r[j]).sum();
+                    if v != 0 {
+                        p_lower.push(Triplet::new(i, j, k * v as f64));
+                    }
+                }
+            }
+            let mut lb = vec![-INF; n];
+            let mut ub = vec![INF; n];
+            for j in 0..n {
+                let lo = rng.int(-4, 3) as f64;
+                match d[j].signum() {
+                    1 => lb[j] = lo,
+                    -1 => ub[j] = lo,
+                    _ => {
+                        if rng.next().is_multiple_of(2) {
+                            lb[j] = lo;
+                        }
+                        if rng.next().is_multiple_of(2) {
+                            ub[j] = lo + rng.int(0, 4) as f64;
+                        }
+                    }
+                }
+            }
+            let unbounded = QpProblem {
+                n,
+                p_lower,
+                c: c.iter().map(|&v| v as f64).collect(),
+                a: vec![],
+                b: vec![],
+                g: vec![],
+                h: vec![],
+                lb: lb.clone(),
+                ub: ub.clone(),
+            };
+            let Some(jb) = (0..n).find(|&j| d[j] != 0) else {
+                continue;
+            };
+            let mut bounded = unbounded.clone();
+            if d[jb] > 0 {
+                bounded.ub[jb] = bounded.lb[jb] + 5.0;
+            } else {
+                bounded.lb[jb] = bounded.ub[jb] - 5.0;
+            }
+            drawn += 1;
+            let ru = ipm(&unbounded);
+            if ru.status != QpStatus::DualInfeasible {
+                unb_wrong += 1;
+                eprintln!("k={k} unbounded {:?}: {unbounded:?}", ru.status);
+            }
+            let rb = ipm(&bounded);
+            if rb.status == QpStatus::OptimalInaccurate {
+                bnd_inacc += 1;
+            }
+            if !matches!(rb.status, QpStatus::Optimal | QpStatus::OptimalInaccurate) {
+                bnd_wrong += 1;
+                eprintln!("k={k} bounded {:?}: {bounded:?}", rb.status);
+            }
+        }
+        eprintln!(
+            "k={k}: {drawn} draws, unbounded misreported {unb_wrong}, \
+             bounded misreported {bnd_wrong}, bounded OptimalInaccurate {bnd_inacc}"
+        );
+        assert_eq!(unb_wrong, 0, "k = {k}");
+        assert_eq!(bnd_wrong, 0, "k = {k}");
+    }
+}
