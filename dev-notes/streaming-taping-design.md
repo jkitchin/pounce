@@ -1,7 +1,7 @@
 # Taping rows a chunk at a time (gh#1261, remaining item)
 
-Status: design, with the core claim prototyped and tested. Nothing user-facing
-has changed yet.
+Status: P1 done (`crates/pounce-nl/src/nl_lowered.rs`, crate-private and not
+yet called by the build). Nothing user-facing has changed yet.
 
 ## What is left of gh#1261
 
@@ -54,21 +54,24 @@ Each chunk's rows are lowered into a tree-free form that holds what both the
 flat tapes and the hybrid tape are built from. The trees then go.
 
 - **Summand form.** Each summand is a list of `SummandOp`s: the ops
-  `build_into_summand` would emit, with a promoted CSE standing as
+  `build_recursive` would emit, with **every** `Cse` standing as
   `Shared(body id)` at the point the builder reaches it.
-- **Body form.** Each promoted body is stored in the same form, with **every**
-  nested `Cse` as `Shared(body id)`. Both `build_recursive` memos key every
-  `Cse` they meet: the flat tape's memo is per tape, the prelude's is global.
+- **Body form.** Each body is stored once in the same form, its nested `Cse`s
+  again as `Shared(body id)`. Both `build_recursive` memos key every `Cse`
+  they meet: the flat tape's memo is per tape, the prelude's is global.
 
 From these:
 
 - **A flat tape** is the summand form replayed. Each `Shared` body not yet
   emitted in this tape is expanded at the point where it stands. That is
   exactly `Tape::build_scaled_into`'s emission order.
-- **The hybrid tape** replays the summand forms in order. Each `Shared` becomes
-  a prelude slot, and a body is expanded into the prelude the first time it is
-  reached. That is exactly `HybridTape::build_multi_scaled` passes 1 and 2.
-  Pass 3 (reach and variables) reads only ops, so it runs unchanged.
+- **The hybrid tape** replays the summand forms in order. A promoted body is
+  expanded into the prelude the first time any summand reaches it, and stands
+  as `Shared(prelude slot)`. A body that is not promoted is inlined, memoized
+  per summand, which is what `build_into_summand` does with a `Cse` below the
+  bar. That is exactly `HybridTape::build_multi_scaled` passes 1 and 2. Pass 3
+  (reach and variables) reads only ops, and is now `HybridTape::from_parts`,
+  which both paths call.
 
 ### Why not splice the prelude into each summand
 
@@ -85,85 +88,114 @@ summation order:
 The body form records where each nested body is reached, which is the
 information a splice loses.
 
-### Prototype and evidence
+### Evidence
 
-`LoweredSummands` in `crates/pounce-nl/src/nl_tape.rs` implements the form
-(crate-private, with raw-pointer keys for now; see below). The tests in
-`nl_reader.rs` (`lowered_summands_tests`) assert, op for op through `Debug`,
-that the form rebuilds:
+The tests in `nl_lowered.rs` assert, op for op through `Debug`, that the form
+rebuilds:
 
 - every summand's flat tape (`Tape::build_scaled`);
-- the hybrid prelude and every hybrid summand's ops and root slot
-  (`HybridTape::build_multi_scaled`);
-- the flat op count `HybridTape::op_counts` predicts, so the gates are fed
-  the same numbers.
+- the hybrid prelude and every hybrid summand, reach and variable lists
+  included (`HybridTape::build_multi_scaled`);
+- the op counts `HybridTape::op_counts` reports, so the gates are fed the
+  same numbers.
 
-They run under both summand splits (`.nl` and frontend DAG with hand-offs), on:
+Each case runs under both summand splits (`.nl` and frontend DAG with
+hand-offs), and with the summands in one chunk, one per chunk, and in chunks
+of three. All of them must agree.
 
-| test | cases | promotes a body |
-|---|---:|---:|
-| synthetic: `x^-n` on shared bodies, a body reached after it entered the prelude, a body reached twice in one summand | 2 | 2 |
-| every `.nl` fixture in `crates/pounce-cli/tests/fixtures` | 152 × 2 | **0** |
-| seeded random DAGs: nested shared bodies, every constant-power case, exponents behind a `Cse`, scaled sums | 300 × 2 | ≥ 300 (asserted) |
+| test | cases | branch it reaches |
+|---|---:|---|
+| synthetic: `x^-n` on shared bodies, a body reached after it entered the prelude, a body reached twice in one summand | 2 | promotion |
+| touched: a body that is a `Cse` exponent in one summand, or the base of `x^0`, and emitted in another | 1 | promotion through touched bodies |
+| every `.nl` fixture in `crates/pounce-cli/tests/fixtures` | 152 × 2 | **no sharing only** (none promotes, none is flat-only) |
+| conditionals, comparisons, logic and min/max lists inside shared bodies, in a second chunk | 2 | flat-only |
+| seeded random DAGs: nested shared bodies, constant bodies used as exponents, every constant-power case, scaled sums | 300 × 2 | promotion (≥ 300 asserted) |
+| the same rows built a chunk at a time and **freed after each chunk**, keeping alive only bodies a later chunk reaches | 120 | promotion across chunks, address reuse |
+| prune: 200 chunks of dead keys plus one live one | 1 | pruning |
+| kinetics rows, measured (below) | 2 | both splits |
 
-**The fixture corpus does not reach promotion at all.** No fixture's rows
-share a CSE across summands, so the fixture test only shows that the
-no-sharing branch is exact. Mutation check: lowering `x^-n` in splice order
-fails all three tests. Inlining nested bodies (the second rule above) fails the
-synthetic and random tests, and the fixture test stays green. The random test
-is the guard for the promoting branch, and the frontend-DAG shapes of #1232
-and #1261 should be added as fixtures when the builder lands.
+Mutation checks. Each one below fails at least one test:
+
+| mutation | caught by |
+|---|---|
+| no touch for a `Cse` exponent | touched, random |
+| no touch for the base of `x^0` | touched, random, freed chunks |
+| promote at a count of 1 | synthetic, random, freed chunks |
+| `x^-n` in splice order | every test but touched and prune |
+| no per-summand memo for inlined bodies | random, freed chunks |
+| prune live keys too | prune only |
+
+The fixture test catches none of the promotion mutations, because no fixture
+reaches promotion.
 
 ## Promotion across chunks
 
-One-shot promotion counts summands over every row. A chunk only sees its own.
-Two rules make the count exact without holding trees:
+One-shot promotion counts summands over every row. P1 makes the count exact
+for any chunking:
 
-1. **What becomes a body.** A `Cse` is lowered as a body if it is referenced
-   at least twice within its chunk (all references, not just per summand), or
-   if an earlier chunk already made it a body. Otherwise it is inlined, as
-   `build_into_summand` inlines a non-promoted body.
-2. **Promotion at finalize.** A body's summand count (`count_cse_appearances`'
-   semantics: once per summand that reaches it, transitively through bodies)
-   is summed over chunks. Whether it is promoted is decided in `finish`. A body
-   that ends up not promoted is inlined into each summand's local ops when the
-   hybrid summands are built, with a per-summand memo. That is what
-   `build_into_summand` does with a non-promoted `Cse`.
+1. **Every `Cse` is a body**, not only the ones a chunk sees twice (open
+   question 1, option (c)). A body reached once in each of two chunks has one
+   id and is counted twice. Before P1 the design inlined single-reference
+   bodies and relied on the `Materializer` never sending one across chunks.
+   That is no longer needed.
+2. **Promotion is decided at finalize** (`LoweredSummands::promoted`): a body
+   is promoted when two or more summands reach it, transitively through
+   bodies, as `count_cse_appearances` counts.
+3. **Touched bodies count.** `count_cse_appearances` also counts `Cse`s in
+   positions no builder emits: an exponent behind a `Cse`, which `peek_const`
+   reads through, and the base of `x^0`. Lowering records these as *touched*
+   (per summand, and among a body's kids) so the count is the same number.
+   Without this, a body reached that way in one summand and emitted in another
+   would be promoted by one call and not here. The prototype got this right
+   only because it counted over the trees.
 
-With these rules the hybrid tape matches the one-shot build whenever every
-`Cse` that recurs across chunks was referenced at least twice in the first
-chunk that held it. `pounce-py`'s `Materializer` only ever produces that case.
-It shares a body across chunks only after some chunk has reached it twice, and
-otherwise inlines distinct copies. A Rust caller handing over its own `Arc`s
-could break the condition. Flat tapes stay exact even then; only the hybrid
-prelude could come out smaller than one call's. Open question 1 covers this.
-
-**Keys.** Body ids are keyed by the problem tree's `Cse` address. The
-prototype's raw pointers are sound only while the trees live. The builder
-keys bodies the way `Materializer` does: by address, holding a `Weak`, so a
-freed address cannot be reused and mistaken for a known body. It prunes on
-the same doubling schedule.
+**Keys.** A body is keyed by its `Cse`'s address, holding a `Weak`. The `Weak`
+keeps the allocation, so the address cannot be reused while the entry exists.
+It does not keep the tree. `add_chunk` drops entries whose tree is gone, once
+the map has doubled since the last scan (the `Materializer`'s schedule). A
+dropped entry's body keeps its id and form, which is all the tapes need.
 
 ## Memory during the build
 
-- **Summands that reach no body.** These are almost all of discopt's
-  nonlinear rows. Their flat tape is built directly into the `TapeSet` arena
-  when the chunk is lowered, so they cost no form. If the hybrid tape ends up
-  serving every evaluator, they are wrapped as `Local` ops at finalize.
-- **Summands that reach a body** (kinetics rows) keep their form until
-  finalize. The forms are stored in one arena per chunk. At finalize, each
-  chunk is expanded into flat tapes and/or hybrid summands and its arena is
-  dropped, so the transient is about one chunk plus the body forms.
+**Measured (P1), kinetics rows** (`what_the_form_holds_on_kinetics_rows`: 64
+steps × 28 rows, five rate bodies per step):
+
+| split | flat tapes | form |
+|---|---:|---:|
+| `.nl` | 336 B/row | 158 B/row (144 summands + 14 bodies) |
+| frontend DAG (what `pounce-py` builds) | 336 B/row | **336 B/row** |
+
+Under the frontend split each rate is a summand's hand-off, and
+`split_top_sums_handoffs` looks through it. So no summand reaches a `Cse`, the
+form is the flat tapes op for op, and nothing is shared. (One call over every
+row shares nothing on these rows either.) Discopt's nonlinear rows have no
+sharing at all. So on the rows this work targets, **the form is a full second
+copy of the flat tapes** until finalize expands it.
+
+That makes the next point a requirement for P2, not an option:
+
+- **A summand that reaches no body is written straight into the final
+  `TapeSet` arena when its chunk is lowered.** A summand that reaches a body
+  gets a reserved range of exactly its expanded length (computable at
+  lowering, as `op_counts` does) and keeps its form. Finalize fills the
+  reserved ranges in place. With no body anywhere, the form then holds
+  nothing and the flat tapes are never copied. If the hybrid ends up serving
+  every evaluator, it reads the body-free summands back out of the arena as
+  `Local` ops.
+
+Also:
+
 - Everything held across chunks lives in a few large `Vec`s, not small boxes,
   so freeing it returns memory instead of stranding it.
 - `TapedBody` summaries (support, affine proof, quadratic read-out) are
   computed per row from the tree at lowering, exactly as
   `drop_expression_trees` does now.
+- The key map is transient: its entries die with their chunk's trees and are
+  pruned.
 
 **Expected, not measured.** The stranded heap should fall from about
 0.5–0.8 KiB/row to about one chunk's trees. Peak RSS should fall by about the
-same amount. Peak becomes in-use-after-build plus one chunk plus the finalize
-transient (coloring and pattern), which exists today too.
+same amount.
 
 ## API
 
@@ -182,20 +214,17 @@ transient (coloring and pattern), which exists today too.
 
 ## Plan
 
-**P1. Productionize `LoweredSummands`.**
-- `Weak` keys and pruning.
-- The chunk rules above, with promotion moved to finalize.
-- Per-chunk arenas, and flat tapes built directly for summands that reach no
-  body.
-- Tests:
-  - the existing op-for-op tests;
-  - chunk-split invariance: the same rows in 1, k, or m chunks give identical
-    flat tapes, prelude, and hybrid summands whenever the cross-chunk
-    condition holds;
-  - one fixture where the condition fails, asserting that flat tapes stay
-    exact.
+**P1. Productionize `LoweredSummands`. Done.**
+- `Weak` keys and pruning; every `Cse` a body; touched bodies; promotion at
+  finalize; all opcodes lowered, with a flat-only flag once a chunk holds one
+  the hybrid refuses; `HybridTape::from_parts`.
+- Tests and mutation checks above.
+- Not done, moved to P2: writing body-free summands straight into the
+  `TapeSet` (see Memory). It needs the `TapeSet` the build owns.
 
 **P2. `NlTnlpBuilder` in `pounce-nl`.**
+- Body-free summands straight into the `TapeSet`, reserved ranges for the
+  rest (see Memory).
 - Factor `NlTnlp::build`'s tree-free tail (steps 5–6 plus assembly) into
   `assemble`, called by both paths.
 - Make `QuadraticStructure` growable by rows.
@@ -223,23 +252,18 @@ tests are the bar.
 
 ## Open questions
 
-1. **Cross-chunk single references from a Rust caller.** Options:
-   - (a) document that flat tapes are exact and the hybrid prelude may be
-     smaller;
-   - (b) track each inlined `Cse` by `Weak` too, so a recurrence is detected
-     and reported;
-   - (c) lower every `Cse` as a body.
-
-   (b) and (c) cost a map entry per private `Cse`. Pick after measuring how
-   many there are on discopt's rows.
+1. ~~Cross-chunk single references from a Rust caller.~~ Settled by making
+   every `Cse` a body (P1).
 2. **Should the one-shot `.nl` path use the lowered form too?** One code path
    would make the equivalence hold by construction. But the one-shot path
    decides the gates *before* building either tape (gh#1235), and on #1232's
    reproducer the forms would add a transient about the size of the hybrid
    tape. Keep it separate until that is measured.
 3. **`max_tape_n` and scratch sizing.** These are read off the flat tape
-   lengths. Summands kept as forms only know their expanded length at
-   finalize. That is fine because sizing happens at finalize, but it must not
-   be read earlier.
+   lengths, which are known at lowering (see Memory), so they can be sized as
+   chunks arrive.
+4. **Recursion depth.** Lowering recurses like `build_recursive`, and replay
+   recurses once per level of body nesting. Both must run on `pounce-py`'s
+   deep stack, as the build does now.
 
 [jkitchin/pounce#1263]: https://github.com/jkitchin/pounce/pull/1263
