@@ -2872,12 +2872,18 @@ fn real_main() -> ExitCode {
         let convex_rel = ch.declined.sol.relative_kkt_residuals_at(declared, &scale);
         let nlp_kkt_error = nlp_rel.map(|r| r.max());
         let convex_kkt_error = convex_rel.max();
-        let convex_wins = convex_candidate_wins(
-            convex_kkt_error,
-            ch.declined.sol.status,
-            nlp_kkt_error,
-            nlp_solve_succeeded(status),
-        );
+        // gh#1351: an NLP `Diverging_Iterates` whose point's direction is a
+        // verified recession ray of the declared model proves there is no
+        // optimum, so no convex "optimum" may outrank it on residuals: the
+        // diverged point's relative error reads `1` by construction.
+        let nlp_unbounded = nlp_unboundedness_certified(status, declared, nlp_point.as_ref());
+        let convex_wins = !nlp_unbounded
+            && convex_candidate_wins(
+                convex_kkt_error,
+                ch.declined.sol.status,
+                nlp_kkt_error,
+                nlp_solve_succeeded(status),
+            );
         // The replay needs the parsed problem, which the challenger does not
         // keep (see its memory note). The `NlTnlp` the NLP arm just solved
         // owns it, unmodified, so borrow it there (gh#1255) rather than
@@ -4022,6 +4028,38 @@ fn convex_candidate_wins(
         Some(e) if !e.is_nan() => convex_kkt_error < e,
         _ => true,
     }
+}
+
+/// gh#1351: does the NLP arm's `Diverging_Iterates` carry a proof?
+///
+/// The gh #1183 fallback ranks its two candidates by relative KKT error, and
+/// a diverged NLP point reads `1` on that ruler whatever the model, so an
+/// unbounded QP the convex arm misreported as `OptimalInaccurate` kept the
+/// wrong answer and dropped the right one. The NLP point's direction is
+/// checked as a recession ray of the declared model, with the same
+/// certificate every `DualInfeasible` frontend reports
+/// ([`pounce_convex::certificate`]); only a verified one counts. A divergence
+/// on a bounded model (a soft mode the NLP arm ran off along, say) fails the
+/// curvature or descent test and leaves the comparison as it was.
+fn nlp_unboundedness_certified(
+    status: ApplicationReturnStatus,
+    declared: &pounce_convex::QpProblem,
+    nlp_point: Option<&pounce_convex::QpSolution>,
+) -> bool {
+    if status != ApplicationReturnStatus::DivergingIterates {
+        return false;
+    }
+    let Some(point) = nlp_point else {
+        return false;
+    };
+    let ray = pounce_convex::QpSolution {
+        status: pounce_convex::QpStatus::DualInfeasible,
+        ..point.clone()
+    };
+    matches!(
+        pounce_convex::certificate(declared, &[], &ray),
+        Some(pounce_convex::Certificate::DualInfeasible(c)) if c.verified
+    )
 }
 
 /// Solve a classified LP / convex-QP `.nl` problem through the
@@ -6418,6 +6456,84 @@ mod lp_nlp_fallback_tests {
 /// gh #1183: which candidate of the LP / convex-QP → NLP fallback reports.
 /// One test per branch of [`convex_candidate_wins`]; the end-to-end versions
 /// on NETLIB models are in `tests/issue_1183_fallback_keeps_the_better_answer.rs`.
+#[cfg(test)]
+mod nlp_unboundedness_tests {
+    use super::nlp_unboundedness_certified;
+    use pounce_nlp::return_codes::ApplicationReturnStatus as A;
+    use pounce_convex::{QpProblem, QpSolution, QpStatus, Triplet};
+
+    /// gh#1351's first model; `x1_ub` finite blocks the ray `(1, 1, 0)`.
+    fn model(x1_ub: f64) -> QpProblem {
+        QpProblem {
+            n: 3,
+            p_lower: vec![
+                Triplet::new(0, 0, 400.0),
+                Triplet::new(1, 0, -400.0),
+                Triplet::new(1, 1, 400.0),
+                Triplet::new(2, 2, 400.0),
+            ],
+            c: vec![0.0, -1.0, -3.0],
+            a: vec![],
+            b: vec![],
+            g: vec![],
+            h: vec![],
+            lb: vec![-4.0, 3.0, f64::NEG_INFINITY],
+            ub: vec![f64::INFINITY, x1_ub, -2.0],
+        }
+    }
+
+    fn point(x: Vec<f64>) -> QpSolution {
+        QpSolution {
+            status: QpStatus::OptimalInaccurate,
+            x,
+            y: vec![],
+            z: vec![],
+            z_lb: vec![0.0; 3],
+            z_ub: vec![0.0; 3],
+            obj: 0.0,
+            iters: 26,
+            iterates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn diverged_along_a_ray_is_certified() {
+        let p = point(vec![1e20, 1e20, -2.0]);
+        assert!(nlp_unboundedness_certified(
+            A::DivergingIterates,
+            &model(f64::INFINITY),
+            Some(&p)
+        ));
+    }
+
+    /// The other branches: no point, another status, or a direction the
+    /// model does not admit (the ray is blocked) all leave the comparison
+    /// to residuals.
+    #[test]
+    fn anything_else_is_not() {
+        let p = point(vec![1e20, 1e20, -2.0]);
+        let m = model(f64::INFINITY);
+        assert!(!nlp_unboundedness_certified(A::DivergingIterates, &m, None));
+        assert!(!nlp_unboundedness_certified(
+            A::SolveSucceeded,
+            &m,
+            Some(&p)
+        ));
+        assert!(!nlp_unboundedness_certified(
+            A::DivergingIterates,
+            &model(10.0),
+            Some(&p)
+        ));
+        // Diverged along a direction with curvature: bounded, no proof.
+        let curved = point(vec![1e20, 0.0, -2.0]);
+        assert!(!nlp_unboundedness_certified(
+            A::DivergingIterates,
+            &m,
+            Some(&curved)
+        ));
+    }
+}
+
 #[cfg(test)]
 mod convex_candidate_tests {
     use super::convex_candidate_wins;

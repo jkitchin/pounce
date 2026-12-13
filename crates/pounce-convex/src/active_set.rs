@@ -2138,7 +2138,7 @@ const RECESSION_CURV_TOL: f64 = 1e-20;
 /// nothing more — `w` must pass the same certificate any other ray does, so
 /// a projection that lands somewhere useless costs a factorization and changes
 /// no verdict.
-fn recession_rescue<F>(
+pub(crate) fn recession_rescue<F>(
     prob: &QpProblem,
     x: &[f64],
     engine_ray: Option<&[f64]>,
