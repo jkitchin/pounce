@@ -77,6 +77,12 @@ const ROW_MIN_REL: Number = 1e-8;
 /// magnitudes that summed to it is cancellation round-off, and is zero.
 const CANCEL_EPS: Number = 64.0 * Number::EPSILON;
 
+/// A replayed elimination (see [`PresolvePlan`]) keeps its eliminated
+/// variable only while that variable's composed coefficient is at least this
+/// fraction of the row's larger one. Below it the fresh planner would pick
+/// the other side, and the replay declines rather than pivot on it.
+const REPLAY_PIVOT_RATIO: Number = 1.0 / 16.0;
+
 /// Relative tolerance on an empty intersection of coupled bounds. Beyond it
 /// the coupled boxes contradict each other and the presolve declines (the
 /// unreduced QP then reports the infeasibility in its own terms); within it
@@ -128,6 +134,52 @@ struct ElimRow {
     a_j: Number,
 }
 
+/// One elimination of a [`PresolvePlan`]: row `row`, whose two columns are
+/// `i < j`, eliminated through the survivor of `j` when `eliminate_j`, else
+/// through that of `i`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlanStep {
+    row: usize,
+    i: usize,
+    j: usize,
+    eliminate_j: bool,
+}
+
+/// The choices a reduction made, apart from values: which variables were
+/// fixed, which rows it eliminated, and which side of each (gh#1345 P5).
+///
+/// The fresh planner decides each side from the current coefficients, so
+/// across SQP iterations, whose Jacobians move, it can pick a different
+/// side or row and hand the step QP a reduced QP on different variables:
+/// on the issue's collocation model ~15 columns drifted per iteration, and
+/// each drift was a fresh symbolic analysis of the reduced KKT. Replayed
+/// ([`QpPresolve::build_replaying`]), a plan makes the same choices against
+/// the new values, and so the same survivors and kept rows, as long as each
+/// still holds: the same fixed variables, each planned row still an
+/// equality doubleton on the same two columns, and each pivot within
+/// [`REPLAY_PIVOT_RATIO`] of the row's larger coefficient and inside every
+/// bound the fresh planner checks. A replay that fails a check declines as a
+/// whole, and the reduction is planned afresh. Every check is one the fresh
+/// planner applies too, so each replayed elimination is as exact as a fresh
+/// one; but a replay can pivot on a coefficient between 1/16 and 1/10 of its
+/// row's larger one, which the fresh planner never picks. A plan is kept
+/// only from a reduction whose solve was kept: one that fell back to the
+/// unreduced QP is dropped, and the next step QP is planned afresh.
+///
+/// After its own steps a replay plans every other row fresh, so the plan
+/// only grows while it holds. Without that a plan made at an iterate where
+/// few rows qualified held the reduction at that size for the rest of the
+/// run: on `pooling_rt2stp` (L-BFGS) a one-elimination plan replayed for 20
+/// step QPs where the fresh planner eliminated two to five rows. A new step
+/// changes the reduced pattern once; the steps before it keep theirs.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PresolvePlan {
+    n: usize,
+    m: usize,
+    fixed: Vec<usize>,
+    steps: Vec<PlanStep>,
+}
+
 /// The affine reduction of one step QP; see the module docs.
 pub(crate) struct QpPresolve {
     n: usize,
@@ -148,6 +200,8 @@ pub(crate) struct QpPresolve {
     point_box: Vec<bool>,
     /// `½cᵀHc + gᵀc`: full objective minus reduced objective.
     obj_const: Number,
+    /// The choices this reduction made, for the next step QP to replay.
+    plan: PresolvePlan,
 }
 
 fn finite_lo(v: Number) -> bool {
@@ -243,10 +297,44 @@ impl QpPresolve {
         bl: &[Number],
         bu: &[Number],
     ) -> Option<(Self, SqpQpData)> {
+        Self::build_planned(data, bl, bu, None)
+    }
+
+    /// [`Self::build`], replaying `prior` first when there is one (see
+    /// [`PresolvePlan`]); the flag says whether the replay held. A replay
+    /// that declines falls back to a fresh plan.
+    pub(crate) fn build_replaying(
+        data: &SqpQpData,
+        bl: &[Number],
+        bu: &[Number],
+        prior: Option<&PresolvePlan>,
+    ) -> Option<(Self, SqpQpData, bool)> {
+        if let Some(plan) = prior
+            && let Some((pre, reduced)) = Self::build_planned(data, bl, bu, Some(plan))
+        {
+            return Some((pre, reduced, true));
+        }
+        Self::build_planned(data, bl, bu, None).map(|(pre, reduced)| (pre, reduced, false))
+    }
+
+    /// The choices this reduction made.
+    pub(crate) fn plan(&self) -> &PresolvePlan {
+        &self.plan
+    }
+
+    fn build_planned(
+        data: &SqpQpData,
+        bl: &[Number],
+        bu: &[Number],
+        prior: Option<&PresolvePlan>,
+    ) -> Option<(Self, SqpQpData)> {
         if data.is_low_rank() {
             return None;
         }
         let (n, m) = (data.n, data.m);
+        if prior.is_some_and(|p| p.n != n || p.m != m) {
+            return None;
+        }
         let (xl, xu) = (&data.xl[..n], &data.xu[..n]);
         let (bl, bu) = (&bl[..m], &bu[..m]);
         let rows = rows_of(m, &data.a);
@@ -281,21 +369,54 @@ impl QpPresolve {
                 n_fixed += 1;
             }
         }
+        let fixed_list: Vec<usize> = (0..n).filter(|&v| fixed[v]).collect();
+        if prior.is_some_and(|p| p.fixed != fixed_list) {
+            return None;
+        }
 
+        // Fresh, every row in order, each side chosen here; replayed, the
+        // plan's rows in its order, each side as planned, then every other
+        // row fresh, so a plan made where few rows qualified grows as more
+        // do instead of holding the reduction at its first size. A check a
+        // fresh planner skips a row on ends a replay at a planned row (see
+        // `PresolvePlan`) and skips the row at any other.
+        let mut order: Vec<(usize, Option<PlanStep>)> = Vec::with_capacity(m);
+        if let Some(p) = prior {
+            order.extend(p.steps.iter().map(|&s| (s.row, Some(s))));
+        }
+        let mut planned_row = vec![false; m];
+        for &(r, _) in &order {
+            planned_row[r] = true;
+        }
+        order.extend((0..m).filter(|&r| !planned_row[r]).map(|r| (r, None)));
         let mut elim = Vec::new();
+        let mut steps = Vec::new();
         let mut eliminated_row = vec![false; m];
-        for (r, row) in rows.iter().enumerate() {
+        for (r, planned) in order {
+            macro_rules! skip {
+                () => {
+                    if planned.is_some() {
+                        return None;
+                    } else {
+                        continue;
+                    }
+                };
+            }
+            let row = &rows[r];
             let (lo_b, up_b) = (bl[r], bu[r]);
             if row.len() != 2 || !(finite_lo(lo_b) && finite_up(up_b) && lo_b == up_b) {
-                continue;
+                skip!();
             }
             let ((i, a_i), (j, a_j)) = (row[0], row[1]);
+            if planned.is_some_and(|s| (s.i, s.j) != (i, j)) {
+                return None;
+            }
             if fixed[i] || fixed[j] || a_i.abs().max(a_j.abs()) < row_min {
-                continue;
+                skip!();
             }
             let ((si, ali, bei), (sj, alj, bej)) = (rep[i], rep[j]);
             if si == sj {
-                continue;
+                skip!();
             }
             // a_i(α_i p_si + β_i) + a_j(α_j p_sj + β_j) = b.
             let (ci, cj) = (a_i * ali, a_j * alj);
@@ -303,11 +424,22 @@ impl QpPresolve {
             // Eliminate the survivor with the larger pivot; between pivots
             // within a factor of 10, the smaller component, so a long chain
             // is not re-pointed member by member at every link.
-            let comparable = ci.abs().max(cj.abs()) <= 10.0 * ci.abs().min(cj.abs());
-            let eliminate_j = if comparable {
-                members[sj].len() <= members[si].len()
-            } else {
-                cj.abs() > ci.abs()
+            let eliminate_j = match planned {
+                Some(s) => {
+                    let pivot = if s.eliminate_j { cj } else { ci };
+                    if pivot.abs() < REPLAY_PIVOT_RATIO * ci.abs().max(cj.abs()) {
+                        return None;
+                    }
+                    s.eliminate_j
+                }
+                None => {
+                    let comparable = ci.abs().max(cj.abs()) <= 10.0 * ci.abs().min(cj.abs());
+                    if comparable {
+                        members[sj].len() <= members[si].len()
+                    } else {
+                        cj.abs() > ci.abs()
+                    }
+                }
             };
             let (e, k, ce, ck) = if eliminate_j {
                 (sj, si, cj, ci)
@@ -328,7 +460,7 @@ impl QpPresolve {
                     !(PIVOT_MIN..=PIVOT_MAX).contains(&alpha)
                 })
             {
-                continue;
+                skip!();
             }
             // p_e = γ p_k + δ: map e's box onto p_k and intersect.
             let (from_lo, from_up) = if gamma > 0.0 {
@@ -372,6 +504,12 @@ impl QpPresolve {
             }
             members[k].extend(moved);
             eliminated_row[r] = true;
+            steps.push(PlanStep {
+                row: r,
+                i,
+                j,
+                eliminate_j,
+            });
             elim.push(ElimRow {
                 row: r,
                 i,
@@ -560,6 +698,12 @@ impl QpPresolve {
                 up_owner,
                 point_box,
                 obj_const,
+                plan: PresolvePlan {
+                    n,
+                    m,
+                    fixed: fixed_list,
+                    steps,
+                },
             },
             reduced,
         ))
@@ -1328,5 +1472,196 @@ mod tests {
                 "zr = {zr:e}"
             );
         }
+    }
+
+    /// Survivor variables of a reduction, by original index.
+    fn survivors(pre: &QpPresolve) -> Vec<usize> {
+        pre.survivor.clone()
+    }
+
+    /// gh#1345 P5: a value change that flips the fresh planner's choice
+    /// leaves a replayed plan's. `x0 − 1.2 x1 = 0` has comparable pivots, and
+    /// the fresh planner eliminates `x1` (the tie goes to `j`).
+    /// `12 x0 − x1 = 0` has them a factor 12 apart, and the fresh planner
+    /// eliminates `x0`, the larger pivot: another survivor, and another
+    /// reduced QP. Replayed, the first plan still eliminates `x1`, whose
+    /// pivot is 1/12 of the row's larger coefficient, inside
+    /// `REPLAY_PIVOT_RATIO`.
+    #[test]
+    fn a_replayed_plan_keeps_its_survivors_where_a_fresh_one_moves() {
+        let first = doubletons(3, &[(0, 1.0, 1, -1.2)]);
+        let (pre1, _) = QpPresolve::build(&first, &first.bl, &first.bu).unwrap();
+        assert_eq!(survivors(&pre1), vec![0, 2]);
+
+        let moved = doubletons(3, &[(0, 12.0, 1, -1.0)]);
+        let (fresh, _) = QpPresolve::build(&moved, &moved.bl, &moved.bu).unwrap();
+        assert_eq!(survivors(&fresh), vec![1, 2], "the fresh plan did not move");
+
+        let (pre2, reduced, replayed) =
+            QpPresolve::build_replaying(&moved, &moved.bl, &moved.bu, Some(pre1.plan())).unwrap();
+        assert!(replayed);
+        assert_eq!(survivors(&pre2), survivors(&pre1));
+        assert_eq!(pre2.plan(), pre1.plan());
+        assert_eq!((reduced.n, reduced.m), (2, 0));
+    }
+
+    /// A replay that holds also plans every other row fresh, so the plan
+    /// grows as rows come to qualify: row 1 is an inequality when the plan is
+    /// made and an equality at the next step QP. Row 0's step is replayed
+    /// (its coefficients moved so the fresh planner would eliminate the
+    /// other side), and row 1 is added after it.
+    #[test]
+    fn a_replayed_plan_grows_by_rows_that_come_to_qualify() {
+        let first = doubletons(4, &[(0, 1.0, 1, -1.2), (2, 1.0, 3, -1.0)]);
+        let bu = vec![0.0, 1.0];
+        let (pre1, _) = QpPresolve::build(&first, &first.bl, &bu).unwrap();
+        assert_eq!(survivors(&pre1), vec![0, 2, 3]);
+
+        let moved = doubletons(4, &[(0, 12.0, 1, -1.0), (2, 1.0, 3, -1.0)]);
+        let (pre2, reduced, replayed) =
+            QpPresolve::build_replaying(&moved, &moved.bl, &moved.bu, Some(pre1.plan())).unwrap();
+        assert!(replayed);
+        assert_eq!(
+            survivors(&pre2),
+            vec![0, 2],
+            "row 0 not replayed or row 1 not added"
+        );
+        assert_eq!(pre2.plan().steps[..1], pre1.plan().steps[..]);
+        assert_eq!(pre2.plan().steps.len(), 2);
+        assert_eq!((reduced.n, reduced.m), (2, 0));
+    }
+
+    /// The other branch: a replay that no longer holds is planned afresh,
+    /// whichever check it fails. A pivot of 1/20 of the row's larger
+    /// coefficient is past `REPLAY_PIVOT_RATIO`; a row that is no longer an
+    /// equality, a newly fixed variable, or another shape ends it too.
+    #[test]
+    fn a_replay_that_no_longer_holds_is_planned_afresh() {
+        let first = doubletons(3, &[(0, 1.0, 1, -1.2)]);
+        let (pre1, _) = QpPresolve::build(&first, &first.bl, &first.bu).unwrap();
+        let plan = pre1.plan();
+
+        let small_pivot = doubletons(3, &[(0, 20.0, 1, -1.0)]);
+        let (pre, _, replayed) =
+            QpPresolve::build_replaying(&small_pivot, &small_pivot.bl, &small_pivot.bu, Some(plan))
+                .unwrap();
+        assert!(!replayed);
+        assert_eq!(survivors(&pre), vec![1, 2]);
+
+        // The row relaxed to an inequality: nothing to eliminate at all.
+        let bu = vec![1.0];
+        assert!(QpPresolve::build_replaying(&first, &first.bl, &bu, Some(plan)).is_none());
+
+        // A variable newly fixed: the replay declines, the fresh plan fixes
+        // it and still eliminates the row.
+        let mut fixed = doubletons(3, &[(0, 1.0, 1, -1.2)]);
+        fixed.xl[2] = 0.5;
+        fixed.xu[2] = 0.5;
+        let (pre, _, replayed) =
+            QpPresolve::build_replaying(&fixed, &fixed.bl, &fixed.bu, Some(plan)).unwrap();
+        assert!(!replayed);
+        assert_eq!(survivors(&pre), vec![0]);
+
+        // Another shape.
+        let wider = doubletons(4, &[(0, 1.0, 1, -1.2)]);
+        let (_, _, replayed) =
+            QpPresolve::build_replaying(&wider, &wider.bl, &wider.bu, Some(plan)).unwrap();
+        assert!(!replayed);
+    }
+
+    /// The other branch of keeping a plan: a reduced solve that is not kept
+    /// (here the reduced QP is infeasible, so the unreduced one is solved)
+    /// leaves no plan on the solver, and a plan an earlier QP left is dropped.
+    #[test]
+    fn a_reduction_whose_solve_falls_back_leaves_no_plan() {
+        let mut solver =
+            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let opts = QpOptions {
+            max_iter: 1000,
+            ..QpOptions::sqp_subproblem()
+        };
+        let feasible = doubletons(3, &[(0, 1.0, 1, -1.2)]).with_presolve(true);
+        solve_subproblem_qp(
+            &mut solver,
+            &feasible,
+            feasible.as_qp(),
+            None,
+            &opts,
+            None,
+            "test",
+        )
+        .unwrap();
+        assert!(crate::sqp::sqp_alg::presolve_plan(&mut solver).is_some());
+
+        // x0 = 1.2 x1 (eliminated), and x0 + x2 <= -1 with every x >= 0.
+        let mut infeasible = doubletons(3, &[(0, 1.0, 1, -1.2), (0, 1.0, 2, 1.0)]);
+        infeasible.bl[1] = -INF;
+        infeasible.bu[1] = -1.0;
+        let infeasible = infeasible.with_presolve(true);
+        assert!(
+            QpPresolve::build(&infeasible, &infeasible.bl, &infeasible.bu).is_some(),
+            "the presolve must reduce this QP for the test to reach the fallback"
+        );
+        let sol = solve_subproblem_qp(
+            &mut solver,
+            &infeasible,
+            infeasible.as_qp(),
+            None,
+            &opts,
+            None,
+            "test",
+        );
+        assert!(!matches!(&sol, Ok(s) if s.status == QpStatus::Optimal));
+        assert!(
+            crate::sqp::sqp_alg::presolve_plan(&mut solver).is_none(),
+            "a plan whose reduced solve fell back was kept"
+        );
+    }
+
+    /// End to end through `solve_subproblem_qp`: two consecutive step QPs on
+    /// one solver, the second with the moved coefficients. The second is
+    /// reduced by replaying the first's plan, which the solver kept, and
+    /// its lifted step is the unreduced QP's KKT point.
+    #[test]
+    fn consecutive_step_qps_on_one_solver_replay_the_plan() {
+        let mut solver =
+            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let opts = QpOptions {
+            max_iter: 1000,
+            ..QpOptions::sqp_subproblem()
+        };
+        let grad_push = |rows: &[(usize, Number, usize, Number)]| {
+            let mut d = doubletons(3, rows);
+            d.g[2] = -1.0;
+            d.with_presolve(true)
+        };
+        let first = grad_push(&[(0, 1.0, 1, -1.2)]);
+        solve_subproblem_qp(
+            &mut solver,
+            &first,
+            first.as_qp(),
+            None,
+            &opts,
+            None,
+            "test",
+        )
+        .unwrap();
+        let plan1 = crate::sqp::sqp_alg::presolve_plan(&mut solver).expect("no plan kept");
+
+        let moved = grad_push(&[(0, 12.0, 1, -1.0)]);
+        let sol = solve_subproblem_qp(
+            &mut solver,
+            &moved,
+            moved.as_qp(),
+            None,
+            &opts,
+            None,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(sol.status, QpStatus::Optimal);
+        assert_kkt(&moved, &sol, 1e-8);
+        let plan2 = crate::sqp::sqp_alg::presolve_plan(&mut solver).unwrap();
+        assert_eq!(plan2, plan1, "the second step QP did not replay the plan");
     }
 }

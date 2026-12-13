@@ -24,7 +24,7 @@ use crate::sqp::line_search::{inf_norm, l1_merit_line_search};
 use crate::sqp::options::{SqpGlobalization, SqpHessianSource, SqpOptions};
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
-use crate::sqp::qp_presolve::{QpPresolve, lifted_is_kkt, reduced_outcome_is_final};
+use crate::sqp::qp_presolve::{PresolvePlan, QpPresolve, lifted_is_kkt, reduced_outcome_is_final};
 use crate::sqp::result::{SqpError, SqpResult, SqpStatus};
 use pounce_common::types::{Index, NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linalg::triplet::GenTMatrix;
@@ -177,6 +177,13 @@ impl IpmSeed {
 }
 
 impl SqpAlgorithm {
+    /// Start this run's step QPs from `plan`, the doubleton presolve plan of
+    /// a QP solved before it (crossover's step 3, gh#1345 P5); the first
+    /// step QP replays it if it still holds.
+    pub(crate) fn seed_presolve_plan(&mut self, plan: PresolvePlan) {
+        set_presolve_plan(&mut self.qp_solver, plan);
+    }
+
     pub fn new(qp_solver: ParametricActiveSetSolver, opts: SqpOptions) -> Self {
         Self {
             qp_solver,
@@ -3109,6 +3116,21 @@ fn solve_step_qp(
 /// feasibly is also given a budget: [`WARM_ITERS_PER_SEED_ITER`] active-set
 /// iterations per iteration the last seed took. A warm solve that would need
 /// more is costing more than seeding it, and is seeded instead.
+/// The presolve plan kept on `solver` by the last reduction solved on it
+/// (gh#1345 P5).
+pub(crate) fn presolve_plan(solver: &mut ParametricActiveSetSolver) -> Option<PresolvePlan> {
+    solver
+        .caller_cache_mut()
+        .as_ref()
+        .and_then(|c| c.downcast_ref::<PresolvePlan>())
+        .cloned()
+}
+
+/// Keep `plan` on `solver` for the next step QP to replay.
+pub(crate) fn set_presolve_plan(solver: &mut ParametricActiveSetSolver, plan: PresolvePlan) {
+    *solver.caller_cache_mut() = Some(Box::new(plan));
+}
+
 pub(crate) fn solve_subproblem_qp(
     solver: &mut ParametricActiveSetSolver,
     data: &SqpQpData,
@@ -3123,14 +3145,19 @@ pub(crate) fn solve_subproblem_qp(
     // data never asks for the presolve itself, so this recurses once. A
     // reduced solve that ends anything but optimal or cut off is not final:
     // the unreduced QP below is solved on what is left of the budget.
+    //
+    // gh#1345 P5: the plan the last reduction on this solver made is
+    // replayed first, so consecutive step QPs reduce to the same variables
+    // and rows, and the reduced KKT keeps its pattern; see `PresolvePlan`.
     let presolve_started = std::time::Instant::now();
     let mut unreduced_opts = None;
     if data.presolve()
-        && let Some((pre, reduced)) = QpPresolve::build(data, qp.bl, qp.bu)
+        && let Some((pre, reduced, replayed)) =
+            QpPresolve::build_replaying(data, qp.bl, qp.bu, presolve_plan(solver).as_ref())
     {
         let (kr, mr) = pre.reduced_dims();
         tracing::debug!(target: "pounce::sqp::qp",
-            "{kind}: presolve n={}→{kr}, m={}→{mr}", data.n, data.m);
+            "{kind}: presolve n={}→{kr}, m={}→{mr} (plan replayed: {replayed})", data.n, data.m);
         let warm_r = warm.map(|w| pre.reduce_working_set(w));
         let sol = solve_subproblem_qp(
             solver,
@@ -3147,8 +3174,14 @@ pub(crate) fn solve_subproblem_qp(
             _ => true,
         };
         if sound && reduced_outcome_is_final(&sol) {
+            set_presolve_plan(solver, pre.plan().clone());
             return sol;
         }
+        // A reduction whose solve is not kept is not replayed either: the
+        // next step QP plans afresh rather than pay for the same failed
+        // reduced solve again (a replay can hold a pivot down to
+        // `REPLAY_PIVOT_RATIO`, which a fresh plan would have dropped).
+        *solver.caller_cache_mut() = None;
         tracing::debug!(target: "pounce::sqp::qp",
             "{kind}: presolved QP ended {:?} (lifted KKT point: {sound}); solving it unreduced",
             sol.as_ref().map(|s| s.status));

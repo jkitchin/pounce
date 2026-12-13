@@ -154,6 +154,11 @@ pub struct ParametricActiveSetSolver {
     /// the pattern the backend analysed last. Not taken from or given to
     /// the elastic phase-1 passes (`pin_repair`), whose QP is another one.
     schur_layout: Option<crate::schur::SchurLayout>,
+    /// State a caller keeps with this solver from one solve to the next,
+    /// opaque here. The SQP step QP's doubleton presolve keeps its
+    /// elimination plan in it (gh#1345 P5), so consecutive step QPs, solved
+    /// on one solver, reduce to the same variables and rows.
+    caller_cache: Option<Box<dyn std::any::Any>>,
 }
 
 /// What identifies the factor `factor_pinned_primal` left cached: the active
@@ -219,7 +224,14 @@ impl ParametricActiveSetSolver {
             pin_prunes: true,
             pinned_factor: None,
             schur_layout: None,
+            caller_cache: None,
         }
+    }
+
+    /// The caller's state kept with this solver across solves (see the
+    /// field). The solver never reads or clears it.
+    pub fn caller_cache_mut(&mut self) -> &mut Option<Box<dyn std::any::Any>> {
+        &mut self.caller_cache
     }
 
     /// Linear-independence rank tests this solver has run, across every

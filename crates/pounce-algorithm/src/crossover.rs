@@ -734,6 +734,9 @@ where
         .qp_presolve
         .then(|| QpPresolve::build(&qp_data, &qp_data.bl, &qp_data.bu))
         .flatten();
+    // gh#1345 P5: step 4's first step QP is step 3's QP re-centred, so its
+    // reduction replays step 3's plan (handed to step 4's solver below).
+    let step3_plan = presolved.as_ref().map(|(pre, _)| pre.plan().clone());
     let eqp = match presolved {
         Some((pre, reduced)) => {
             let (kr, mr) = pre.reduced_dims();
@@ -932,6 +935,9 @@ where
             None,
         );
     };
+    if let Some(plan) = step3_plan {
+        sqp.seed_presolve_plan(plan);
+    }
     iter.working = Some(step3_working.unwrap_or(working));
     let res = match sqp.optimize_with_warm_start(nlp, Some(iter)) {
         Ok(r) => r,
