@@ -1,10 +1,11 @@
 # Taping rows a chunk at a time (gh#1261, remaining item)
 
-Status: P3 done. `pounce.NlProblemBuilder(n, ..., keep_expressions=False)`
-tapes each chunk as it is added, through `NlTnlpBuilder`
-(`crates/pounce-nl/src/nl_stream.rs`, P2) and the lowered form
-(`crates/pounce-nl/src/nl_lowered.rs`, P1). Left: P4, discopt passing the
-flag.
+Status: P4 done on a discopt branch, not yet merged there.
+`pounce.NlProblemBuilder(n, ..., keep_expressions=False)` tapes each chunk as
+it is added, through `NlTnlpBuilder` (`crates/pounce-nl/src/nl_stream.rs`, P2)
+and the lowered form (`crates/pounce-nl/src/nl_lowered.rs`, P1). discopt's
+chunked build passes the flag when the installed pounce takes it, so it
+reaches discopt users with the first pounce release that has it.
 
 ## What is left of gh#1261
 
@@ -317,7 +318,31 @@ guards this.
   3 of 3: no keep guard, linear parts dropped, objective not materialized.
 - Measurement above; CHANGELOG, `docs/src/python.md`.
 
-**P4. discopt.** Pass the flag in its chunked build (discopt#2324).
+**P4. discopt. Done** on discopt branch `claude/charming-heisenberg-tdtwia`
+(0e700c0). `TapeNLPEvaluator._build_chunked` makes its builder with
+`keep_expressions=False` when `NlProblemBuilder.__text_signature__` names it
+(`pounce_builder_tapes_chunks`); an older pounce gets the old call. Its
+bit-identical tests (`test_2324_chunked_build.py`, the MINLPLib corpus
+included) now run through the taping builder.
+
+Measured inside discopt on #2293's reproducer (`TapeNLPEvaluator` on the
+model; `VmHWM` reset after the model is built), N = 8192, B/row, without ->
+with the flag:
+
+| | peak RSS | held after | stranded after | in use after |
+|---|---:|---:|---:|---:|
+| nonlinear | 3660 -> 3581 | 3221 -> 2514 | 1411 -> 704 | 1810 |
+| shared | 4068 -> 3562 | 3731 -> 2906 | 1366 -> 539 | 2365 |
+
+At N = 2048 the nonlinear rows gain less (stranded 1379 -> 1209); the shared
+rows gain about the same (1578 -> 728).
+
+**The peak is no longer pounce's on nonlinear rows.** Traced at the entry and
+exit of `_build_chunked`: the process has already peaked at 3581 B/row before
+the build starts, with 1977 resident. Something in discopt's evaluator set-up
+before the build holds ~1.6 KiB/row transiently; it was not traced further.
+On shared rows the build still sets the peak, and the flag cuts its rise
+above the entry point from 2355 to 1855 B/row.
 
 Not a trajectory change. No evaluated number may move, and the differential
 tests are the bar.
