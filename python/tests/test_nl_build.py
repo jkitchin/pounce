@@ -1378,8 +1378,10 @@ def _whole(n, chunks, **kw):
     )
 
 
-def _built(n, chunks, per_call, keep_expressions=True):
-    b = pounce.NlProblemBuilder(n)
+def _built(n, chunks, per_call, keep_expressions=True, stream=False):
+    """``stream=True`` makes the builder with ``keep_expressions=False``, so
+    it tapes each chunk as it arrives (gh#1261)."""
+    b = pounce.NlProblemBuilder(n, keep_expressions=not stream)
     for k in range(0, len(chunks), per_call):
         part = chunks[k : k + per_call]
         rows, g_l, g_u, names, ip, ix, dv = [], [], [], [], [0], [], []
@@ -1393,6 +1395,8 @@ def _built(n, chunks, per_call, keep_expressions=True):
             dv += d
         b.add_constraints(rows, g_l=g_l, g_u=g_u, con_linear=(ip, ix, dv), con_names=names)
     assert b.m == sum(len(c[0]) for c in chunks)
+    if stream:
+        return b.build(0.0)
     return b.build(0.0, keep_expressions=keep_expressions)
 
 
@@ -1411,6 +1415,10 @@ def _assert_bit_for_bit(a, b, m):
         assert np.array_equal(a.constraints(x), b.constraints(x))
         assert np.array_equal(a.jacobian(x), b.jacobian(x))
         assert np.array_equal(a.hessian(x, lam, 0.7), b.hessian(x, lam, 0.7))
+        v = rng.normal(size=(a.n, 2))
+        assert np.array_equal(
+            a.hessian_vector_product(x, v, lam, 0.7), b.hessian_vector_product(x, v, lam, 0.7)
+        )
 
 
 @pytest.mark.parametrize("per_call", [1, 3, 12])
@@ -1495,3 +1503,162 @@ def test_builder_refuses_an_out_of_range_variable_when_it_is_added():
     assert b.m == 2
     p = b.build(x[0] + x[1])
     assert p.m == 2
+
+
+# --- NlProblemBuilder(keep_expressions=False): tape each chunk (gh#1261) ----
+
+
+@pytest.mark.parametrize("per_call", [1, 3, 12])
+def test_taping_builder_is_the_tree_builder_bit_for_bit(per_call):
+    """Taping each chunk as it arrives builds what keeping every tree and
+    dropping them at ``build`` does, wherever the chunks fall."""
+    n, chunks = _kinetics(12)
+    trees = _built(n, chunks, per_call, keep_expressions=False)
+    taped = _built(n, chunks, per_call, stream=True)
+    _assert_bit_for_bit(taped, trees, trees.m)
+    _assert_bit_for_bit(taped, _whole(n, chunks, keep_expressions=False), trees.m)
+
+
+def _taped_pair(model, sizes):
+    """``model`` (``build_nl_problem`` keywords, ``con_linear`` a CSR triple)
+    through ``build_nl_problem(keep_expressions=False)``, and through a
+    taping builder in chunks of ``sizes``."""
+    ref = pounce.build_nl_problem(keep_expressions=False, **model)
+    b = pounce.NlProblemBuilder(model["n"], keep_expressions=False)
+    rows = model["constraints"]
+    ip, ix, dv = model["con_linear"]
+    at = 0
+    for k in sizes:
+        lo, hi = ip[at], ip[at + k]
+        b.add_constraints(
+            rows[at : at + k],
+            g_l=model["g_l"][at : at + k],
+            g_u=model["g_u"][at : at + k],
+            con_linear=([p - lo for p in ip[at : at + k + 1]], ix[lo:hi], dv[lo:hi]),
+        )
+        at += k
+    assert at == len(rows) == b.m
+    return ref, b.build(model["objective"])
+
+
+def _folded_model():
+    """Quadratic rows, constant rows whose linear part is folded into a form,
+    a nonlinear row, and a quadratic objective: every row kind there is."""
+    x = pounce.NlExpr.vars(4)
+    return dict(
+        n=4,
+        objective=(x[0] - 1) ** 2 + x[1] * x[3],
+        constraints=[x[2].exp(), 0.0, x[0] * x[1], -1.0, 3.0],
+        con_linear=(
+            [0, 2, 5, 6, 10, 14],
+            [0, 3, 1, 2, 3, 1, 0, 1, 2, 3, 3, 1, 0, 2],
+            [2.0, -1.0, 1.0, -0.5, 3.0, 1.5, 1.0, 1.0, 1.0, 1.0, 0.1, 1.0, -0.7, 1.0],
+        ),
+        g_l=[0.0] * 3 + [-10.0] * 2,
+        g_u=[1.0] * 3 + [10.0] * 2,
+    )
+
+
+@pytest.mark.parametrize("sizes", [[5], [1] * 5, [2, 0, 3]])
+def test_taping_builder_folded_and_quadratic_rows_bit_for_bit(sizes):
+    ref, taped = _taped_pair(_folded_model(), sizes)
+    _assert_bit_for_bit(taped, ref, ref.m)
+    x = np.array([0.3, -0.2, 0.7, 1.1])
+    assert taped.objective(x) == ref.objective(x)
+    assert np.array_equal(taped.gradient(x), ref.gradient(x))
+
+
+def test_taping_builder_solves_identically():
+    ref, taped = _taped_pair(_folded_model(), [2, 3])
+    (xa, ia), (xb, ib) = pounce.solve_nlp_batch([ref, taped], parallel=False)
+    assert ia["status_msg"] == ib["status_msg"] == "Solve_Succeeded"
+    assert ia["iter_count"] == ib["iter_count"]
+    assert np.array_equal(xa, xb)
+    n, chunks = _kinetics(4)
+    trees = _built(n, chunks, 1, keep_expressions=False)
+    taped = _built(n, chunks, 1, stream=True)
+    (xa, ia), (xb, ib) = pounce.solve_nlp_batch([trees, taped], parallel=False)
+    assert (ia["status_msg"], ia["iter_count"]) == (ib["status_msg"], ib["iter_count"])
+    assert np.array_equal(xa, xb)
+
+
+def test_taping_builder_on_a_heavily_shared_model():
+    """gh#1232's shape: twelve deep rate bodies shared by 600 rows, so the
+    shared-prelude tape is kept. Chunks of a whole number of the rows that
+    share each body (here 60, every body reached in each chunk) build what
+    one call does, prelude and all."""
+    E = pounce.NlExpr
+    n, pool, depth = 60, 12, 3  # shallow enough to stay finite on the sample
+
+    def rate(i):
+        e = E.var(i % n)
+        for j in range(depth):
+            e = E.exp(e * E.var((i + j) % n)) * 0.5
+        return e
+
+    rates = [rate(i) for i in range(pool)]
+    rows = []
+    for i in range(600):
+        k, x = rates[i % pool], E.var(i % n)
+        rows.append([k + x, 2.0 * (k - x**2) / 3.0, E.sin(k) * E.var((i + 3) % n) + k][i % 3])
+    obj = E.sum(rates[:4])
+    box = dict(x_l=[-1.0] * n, x_u=[1.0] * n)
+    ref = pounce.build_nl_problem(n, obj, constraints=rows, keep_expressions=False, **box)
+    b = pounce.NlProblemBuilder(n, keep_expressions=False, **box)
+    for k in range(0, 600, 60):
+        b.add_constraints(rows[k : k + 60])
+    _assert_bit_for_bit(b.build(obj), ref, ref.m)
+
+
+def test_taping_builder_refuses_to_keep_what_it_freed():
+    x = pounce.NlExpr.vars(2)
+    b = pounce.NlProblemBuilder(2, keep_expressions=False)
+    b.add_constraints([x[0] * x[1]])
+    with pytest.raises(ValueError, match="already freed its rows' trees"):
+        b.build(x[0], keep_expressions=True)
+    assert b.m == 1  # refused before it was consumed
+    p = b.build(x[0], keep_expressions=False)
+    assert p.m == 1
+    with pytest.raises(ValueError, match="already been built"):
+        b.build(x[0])
+
+
+def test_taping_builder_refuses_a_chunk_whole_and_carries_on():
+    """Every check runs before the chunk is taped, the bound screen
+    included, which the tree builder leaves to ``build``."""
+    x = pounce.NlExpr.vars(3)
+    b = pounce.NlProblemBuilder(3, keep_expressions=False)
+    with pytest.raises(ValueError, match=r"NlProblemBuilder.add_constraints: .*g_l\[0\] is NaN"):
+        b.add_constraints([x[0] * x[1]], g_l=[float("nan")])
+    with pytest.raises(ValueError, match=r"row 0 of this chunk \(constraint 0\) references Var\(7\)"):
+        b.add_constraints([pounce.NlExpr.var(7)])
+    with pytest.raises(ValueError, match="con_linear row 0"):
+        b.add_constraints([x[0]], con_linear=([0, 1], [5], [1.0]))
+    assert b.m == 0
+    b.add_constraints([x[0] * x[1]], con_names=["a"])
+    with pytest.raises(ValueError, match="every chunk or for none"):
+        b.add_constraints([x[2].exp()])
+    assert b.m == 1
+    b.add_constraints([])
+    b.add_constraints([x[2].exp()], con_names=["b"])
+    with pytest.raises(ValueError, match=r"NlProblemBuilder.build: objective references Var\(7\)"):
+        b.build(pounce.NlExpr.var(7))
+    with pytest.raises(ValueError, match="NlProblemBuilder.build: .*obj_constant is inf"):
+        b.build(x[0], obj_constant=float("inf"))
+    p = b.build(x[0] + x[2])
+    assert p.con_names == ["a", "b"]
+    ref = pounce.build_nl_problem(
+        3, x[0] + x[2], [x[0] * x[1], x[2].exp()], con_names=["a", "b"], keep_expressions=False
+    )
+    _assert_bit_for_bit(p, ref, 2)
+
+
+def test_taping_builder_problem_is_a_dropped_problem():
+    """What it builds holds no tree, like ``keep_expressions=False``: it
+    evaluates, makes variants, and refuses nothing an evaluator needs."""
+    n, chunks = _kinetics(3)
+    taped = _built(n, chunks, 1, stream=True)
+    v = taped.variant(x0=[0.5] * n)
+    x = np.linspace(0.2, 1.2, n)
+    assert np.array_equal(v.jacobian(x), taped.jacobian(x))
+    assert "NlProblem" in repr(taped)

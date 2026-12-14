@@ -40,8 +40,8 @@ use std::sync::Arc;
 
 use pounce_common::types::Number;
 use pounce_nl::nl_reader::{
-    BinOp, CmpOp, Expr, FuncallArg, NlBody, NlProblem, NlProblemParts, NlTnlp, UnaryOp,
-    render_expression, validate_expression,
+    BinOp, CmpOp, Expr, FuncallArg, NlBody, NlProblem, NlProblemParts, NlTnlp, NlTnlpBuilder,
+    UnaryOp, render_expression, validate_expression,
 };
 use pounce_nl::nl_tape::Tape;
 
@@ -1755,6 +1755,23 @@ pub struct PyNlProblemBuilder {
 
 struct BuilderState {
     n: usize,
+    /// Deepest operand handed over so far, for the walks that touch the
+    /// stored rows: every later chunk's, the build, and the teardown.
+    depth: u32,
+    mat: Materializer,
+    rows: Rows,
+}
+
+/// Where a chunk goes once it is materialized.
+enum Rows {
+    /// Kept as trees until `build` tapes them all (`keep_expressions=True`).
+    Trees(TreeRows),
+    /// Taped at once and the trees freed (`keep_expressions=False`,
+    /// gh#1261): the problem never holds every row's tree.
+    Taped(NlTnlpBuilder),
+}
+
+struct TreeRows {
     x_l: Vec<Number>,
     x_u: Vec<Number>,
     x0: Vec<Number>,
@@ -1769,10 +1786,6 @@ struct BuilderState {
     /// `con_linear`; handed on only if some chunk passed one.
     con_linear: Vec<Vec<(usize, Number)>>,
     any_linear: bool,
-    /// Deepest operand handed over so far, for the walks that touch the
-    /// stored rows: every later chunk's, the build, and the teardown.
-    depth: u32,
-    mat: Materializer,
 }
 
 impl PyNlProblemBuilder {
@@ -1795,25 +1808,39 @@ impl Drop for PyNlProblemBuilder {
     }
 }
 
+/// `NlTnlpBuilder`'s message, under this method's name.
+fn renamed(ctx: &str, e: String) -> PyErr {
+    let e = e
+        .strip_prefix("NlTnlpBuilder::add_rows: ")
+        .or_else(|| e.strip_prefix("NlTnlpBuilder::finish: "))
+        .or_else(|| e.strip_prefix("NlTnlpBuilder: "))
+        .unwrap_or(&e);
+    PyValueError::new_err(format!("{ctx}: {e}"))
+}
+
 #[pymethods]
 impl PyNlProblemBuilder {
     #[new]
-    #[pyo3(signature = (n, x_l=None, x_u=None, x0=None, var_names=None))]
+    #[pyo3(signature = (n, x_l=None, x_u=None, x0=None, var_names=None, keep_expressions=true))]
     fn new(
         n: usize,
         x_l: Option<&Bound<'_, PyAny>>,
         x_u: Option<&Bound<'_, PyAny>>,
         x0: Option<&Bound<'_, PyAny>>,
         var_names: Option<Vec<String>>,
+        keep_expressions: bool,
     ) -> PyResult<Self> {
         let ctx = "NlProblemBuilder";
-        Ok(PyNlProblemBuilder {
-            state: Some(BuilderState {
-                n,
-                x_l: opt_vec(x_l, n, -INF, "x_l", ctx)?,
-                x_u: opt_vec(x_u, n, INF, "x_u", ctx)?,
-                x0: opt_vec(x0, n, 0.0, "x0", ctx)?,
-                var_names: var_names.unwrap_or_default(),
+        let x_l = opt_vec(x_l, n, -INF, "x_l", ctx)?;
+        let x_u = opt_vec(x_u, n, INF, "x_u", ctx)?;
+        let x0 = opt_vec(x0, n, 0.0, "x0", ctx)?;
+        let var_names = var_names.unwrap_or_default();
+        let rows = if keep_expressions {
+            Rows::Trees(TreeRows {
+                x_l,
+                x_u,
+                x0,
+                var_names,
                 constraints: Vec::new(),
                 g_l: Vec::new(),
                 g_u: Vec::new(),
@@ -1821,8 +1848,16 @@ impl PyNlProblemBuilder {
                 con_names: Vec::new(),
                 con_linear: Vec::new(),
                 any_linear: false,
+            })
+        } else {
+            Rows::Taped(NlTnlpBuilder::new(x_l, x_u, x0, var_names).map_err(|e| renamed(ctx, e))?)
+        };
+        Ok(PyNlProblemBuilder {
+            state: Some(BuilderState {
+                n,
                 depth: 1,
                 mat: Materializer::default(),
+                rows,
             }),
         })
     }
@@ -1859,18 +1894,20 @@ impl PyNlProblemBuilder {
         if k == 0 {
             return Ok(());
         }
-        match st.with_names {
-            Some(w) if w != con_names.is_some() => {
-                return Err(PyValueError::new_err(format!(
-                    "{ctx}: con_names must be passed for every chunk or for none"
-                )));
-            }
-            _ => st.with_names = Some(con_names.is_some()),
+        // A taping builder keeps this rule itself (`check_rows` below).
+        let with_names = match &st.rows {
+            Rows::Trees(t) => t.with_names,
+            Rows::Taped(_) => None,
+        };
+        if with_names.is_some_and(|w| w != con_names.is_some()) {
+            return Err(PyValueError::new_err(format!(
+                "{ctx}: con_names must be passed for every chunk or for none"
+            )));
         }
         // Checked here, not left to `build`: by the time `build` runs, the
         // caller has dropped every earlier chunk, and a bad index in one of
         // them could only be fixed by starting over.
-        let (n, first) = (st.n, st.constraints.len());
+        let (n, first) = (st.n, st.m());
         let checked = on_deep_stack(depth, || {
             let mut seen = std::collections::HashSet::new();
             rows.iter().enumerate().try_for_each(|(i, r)| {
@@ -1883,70 +1920,138 @@ impl PyNlProblemBuilder {
             })
         });
         checked.map_err(PyValueError::new_err)?;
+        if let Rows::Taped(b) = &st.rows {
+            // Everything else `add_rows` would refuse (the names rule, a
+            // non-finite bound), before the materializer has seen the chunk.
+            let checked = on_deep_stack(depth, || {
+                b.check_rows(&rows, &g_l, &g_u, lin.as_deref(), con_names.as_deref())
+            });
+            checked.map_err(|e| renamed(ctx, e))?;
+        }
         st.depth = st.depth.max(depth);
         st.mat.prune();
-        let mat = &mut st.mat;
-        let built = on_deep_stack(st.depth, move || {
+        let BuilderState {
+            depth,
+            mat,
+            rows: sink,
+            ..
+        } = st;
+        let lin_rows = lin.unwrap_or_else(|| vec![Vec::new(); k]);
+        let any_linear = lin_rows.iter().any(|r| !r.is_empty());
+        let stored = on_deep_stack(*depth, move || {
             let refs: Vec<&Expr> = rows.iter().collect();
             let built = mat.add(&refs);
             // The caller's operands go here, on the deep stack, too.
             drop(refs);
             drop(rows);
-            built
-        });
-        st.constraints.extend(built);
-        st.g_l.extend(g_l);
-        st.g_u.extend(g_u);
-        st.con_names.extend(con_names.unwrap_or_default());
-        match lin {
-            Some(lin) => {
-                st.any_linear = true;
-                st.con_linear.extend(lin);
+            match sink {
+                Rows::Trees(t) => {
+                    t.constraints.extend(built);
+                    t.g_l.extend(g_l);
+                    t.g_u.extend(g_u);
+                    t.with_names = Some(con_names.is_some());
+                    t.con_names.extend(con_names.unwrap_or_default());
+                    t.any_linear |= any_linear;
+                    t.con_linear.extend(lin_rows);
+                    Ok(())
+                }
+                // Taped and freed here, chunk by chunk.
+                Rows::Taped(b) => b.add_rows(built, g_l, g_u, Some(lin_rows), con_names),
             }
-            None => st
-                .con_linear
-                .extend(std::iter::repeat_with(Vec::new).take(k)),
-        }
-        Ok(())
+        });
+        stored.map_err(|e| renamed(ctx, e))
     }
 
     /// Rows added so far.
     #[getter]
     fn m(&mut self) -> PyResult<usize> {
-        Ok(self.state("m")?.constraints.len())
+        Ok(self.state("m")?.m())
     }
 
     /// Build the problem from the rows added so far, with `objective`.
-    /// The remaining arguments are those of `build_nl_problem`. Consumes
-    /// the builder, even when the build fails: by then its rows have been
-    /// handed to the problem being built.
-    #[pyo3(signature = (objective, minimize=true, obj_constant=0.0, keep_expressions=true))]
+    /// The remaining arguments are those of `build_nl_problem`.
+    /// `keep_expressions` defaults to the builder's own; a builder made
+    /// with `keep_expressions=False` has already freed its rows' trees, so
+    /// asking it to keep them raises. Consumes the builder, even when the
+    /// build fails: by then its rows have been handed to the problem being
+    /// built.
+    #[pyo3(signature = (objective, minimize=true, obj_constant=0.0, keep_expressions=None))]
     fn build(
         &mut self,
         objective: &Bound<'_, PyAny>,
         minimize: bool,
         obj_constant: Number,
-        keep_expressions: bool,
+        keep_expressions: Option<bool>,
     ) -> PyResult<PyNlProblem> {
         let ctx = "NlProblemBuilder.build";
-        let n = self.state("build")?.n;
+        let st = self.state("build")?;
+        let n = st.n;
+        let streamed = matches!(st.rows, Rows::Taped(_));
+        if streamed && keep_expressions == Some(true) {
+            return Err(PyValueError::new_err(format!(
+                "{ctx}: keep_expressions=True, but this builder was made with \
+                 keep_expressions=False and has already freed its rows' trees"
+            )));
+        }
+        let keep_expressions = keep_expressions.unwrap_or(!streamed);
         let objective = coerce(objective, ctx)?;
         // Before the builder is consumed, so a bad objective can be retried.
         on_deep_stack(objective.depth, || {
             validate_expression(&objective.expr, n, &mut std::collections::HashSet::new())
         })
         .map_err(|e| PyValueError::new_err(format!("{ctx}: objective {e}")))?;
-        let mut st = self.state.take().expect("checked above");
+        if let Rows::Taped(b) = &st.rows {
+            on_deep_stack(objective.depth, || {
+                b.check_objective(&objective.expr, obj_constant)
+            })
+            .map_err(|e| renamed(ctx, e))?;
+        }
+        let st = self.state.take().expect("checked above");
         let depth = st.depth.max(objective.depth);
+        let BuilderState { mut mat, rows, .. } = st;
+        let tnlp = on_deep_stack(depth, move || {
+            let obj = objective.expr;
+            let objective = mat.add(&[&obj]).pop().expect("one root in, one out");
+            drop(obj);
+            // The copies `mat` still holds are of bodies the problem's trees
+            // now share or dropped, and can be as deep.
+            drop(mat);
+            match rows {
+                Rows::Trees(t) => t.build(objective, minimize, obj_constant, keep_expressions),
+                Rows::Taped(b) => b.finish(objective, minimize, obj_constant),
+            }
+        });
+        let tnlp = tnlp.map_err(|e| renamed(ctx, e))?;
+        let depth = if keep_expressions { depth } else { 1 };
+        PyNlProblem::from_tnlp(tnlp, ctx, depth)
+    }
+}
+
+impl BuilderState {
+    fn m(&self) -> usize {
+        match &self.rows {
+            Rows::Trees(t) => t.constraints.len(),
+            Rows::Taped(b) => b.m(),
+        }
+    }
+}
+
+impl TreeRows {
+    fn build(
+        mut self,
+        objective: Expr,
+        minimize: bool,
+        obj_constant: Number,
+        keep_expressions: bool,
+    ) -> Result<NlTnlp, String> {
         // Grown a chunk at a time, so up to twice their length: the vectors
         // the problem keeps as they are would keep the slack too.
-        st.constraints.shrink_to_fit();
-        st.g_l.shrink_to_fit();
-        st.g_u.shrink_to_fit();
-        st.con_names.shrink_to_fit();
-        st.con_linear.shrink_to_fit();
-        let BuilderState {
-            n: _,
+        self.constraints.shrink_to_fit();
+        self.g_l.shrink_to_fit();
+        self.g_u.shrink_to_fit();
+        self.con_names.shrink_to_fit();
+        self.con_linear.shrink_to_fit();
+        let TreeRows {
             x_l,
             x_u,
             x0,
@@ -1958,34 +2063,21 @@ impl PyNlProblemBuilder {
             con_names,
             con_linear,
             any_linear,
-            depth: _,
-            ref mut mat,
-        } = st;
-        let tnlp = on_deep_stack(depth, move || {
-            let obj = objective.expr;
-            let objective = mat.add(&[&obj]).pop().expect("one root in, one out");
-            drop(obj);
-            let parts = NlProblemParts {
-                minimize,
-                objective,
-                obj_constant,
-                constraints,
-                x_l,
-                x_u,
-                x0,
-                g_l,
-                g_u,
-                var_names,
-                con_names,
-            };
-            assemble_problem(parts, any_linear.then_some(con_linear), keep_expressions)
-        });
-        // The copies `mat` still holds are of bodies the problem's trees now
-        // share or dropped, and can be as deep.
-        on_deep_stack(depth, move || drop(st.mat));
-        let tnlp = tnlp.map_err(|e| PyValueError::new_err(format!("{ctx}: {e}")))?;
-        let depth = if keep_expressions { depth } else { 1 };
-        PyNlProblem::from_tnlp(tnlp, ctx, depth)
+        } = self;
+        let parts = NlProblemParts {
+            minimize,
+            objective,
+            obj_constant,
+            constraints,
+            x_l,
+            x_u,
+            x0,
+            g_l,
+            g_u,
+            var_names,
+            con_names,
+        };
+        assemble_problem(parts, any_linear.then_some(con_linear), keep_expressions)
     }
 }
 
@@ -2781,6 +2873,51 @@ mod tests {
             "one row a chunk shares nothing"
         );
         assert_values_alike(&mut single, &mut whole, "deep, one row a chunk");
+    }
+
+    /// `NlProblemBuilder(keep_expressions=False)` (gh#1261): each chunk,
+    /// materialized, goes to `NlTnlpBuilder` and is taped and freed at once.
+    /// The result is the tree builder's with its trees dropped, every field
+    /// of it (through `Debug`) and every evaluator, wherever the chunks
+    /// fall: both sides of the shared-prelude tape included.
+    #[test]
+    fn taping_each_chunk_builds_what_dropping_the_trees_does() {
+        let mut kept = Vec::new();
+        for (what, (n, rows), chunk) in [
+            ("kinetics by step", kinetics_rows(12), 6),
+            ("kinetics by row", kinetics_rows(12), 1),
+            ("deep by seven", deep_shared_rows(), 7),
+            ("deep by row", deep_shared_rows(), 1),
+            ("spine by three", spine_shape_rows(), 3),
+        ] {
+            let roots = roots(&rows);
+            let mut trees = assemble(n, materialize_in_chunks(&roots, chunk), true);
+            drop(trees.drop_expression_trees());
+
+            let m = roots.len();
+            let mut b =
+                NlTnlpBuilder::new(vec![-1e19; n], vec![1e19; n], vec![0.3; n], vec![]).unwrap();
+            let mut mat = Materializer::default();
+            for c in roots.chunks(chunk) {
+                mat.prune();
+                let refs: Vec<&Expr> = c.iter().collect();
+                let k = c.len();
+                b.add_rows(mat.add(&refs), vec![-1e19; k], vec![1e19; k], None, None)
+                    .unwrap();
+            }
+            assert_eq!(b.m(), m);
+            let objective = mat.add(&[&Expr::Const(0.0)]).pop().unwrap();
+            let mut taped = b.finish(objective, true, 0.0).unwrap();
+
+            if trees.has_shared_cse_tape() {
+                kept.push(what);
+            }
+            assert_eq!(format!("{taped:?}"), format!("{trees:?}"), "{what}");
+            assert_evaluate_alike(&mut taped, &mut trees, what);
+        }
+        // Both sides of the shared-prelude tape: kept on two models, and
+        // gone from the deep model once no chunk reaches a body twice.
+        assert_eq!(kept, ["deep by seven", "spine by three"]);
     }
 
     /// The two ways chunking decides sharing, one fixture each. A body (and,
