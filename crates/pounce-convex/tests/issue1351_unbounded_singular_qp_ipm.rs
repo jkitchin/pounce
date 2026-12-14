@@ -217,7 +217,9 @@ fn blocked_ray_twins_still_solve() {
 /// 24/983 at `k = 1000` (Python 0.20.0). Half the draws also carry a
 /// nonzero-rhs row block on two extra boxed columns (PR #1352 review), and
 /// `k` runs to `1e5`, where the solve stops near `‖x‖ ~ 1e6` and the feasible
-/// point's offset is large enough to matter. No bounded
+/// point's offset is large enough to matter. Unbounded draws misreported at
+/// `k = 100, 1e3, 1e4, 1e5`: 4, 28, 22, 27 of 600 on `main` before gh#1351;
+/// 1, 6, 10, 15 with only the `null(P)` projection; none now. No bounded
 /// twin reads as unbounded, but none ends `OptimalInaccurate` either (printed
 /// as a count), so this sweep does not reach the reject branch: that branch
 /// is pinned by the unit tests beside `inaccurate_runaway_is_unbounded`.
