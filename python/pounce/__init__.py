@@ -21,20 +21,21 @@ from ._pounce import (
 try:
     from ._pounce import ResumableSolver, EvalRequest
 except ImportError:
-    # The Pyodide build has no resumable solve: the coroutine it runs on
-    # has no wasm32 backend (gh#1284). Keep the names, fail on use.
+    # Builds for targets the coroutine library does not support (wasm32,
+    # so Pyodide; POWER; s390x; Windows on ARM) have no resumable solve
+    # (gh#1284). Keep the names, fail on use.
     class ResumableSolver:  # type: ignore[no-redef]
-        """Not available in this build (WebAssembly / Pyodide)."""
+        """Not available in this build."""
 
         def __init__(self, *args, **kwargs):
             raise NotImplementedError(
-                "pounce.ResumableSolver is not available in the WebAssembly "
-                "(Pyodide) build: its coroutine backend does not support "
-                "wasm32"
+                "pounce.ResumableSolver is not available on this platform: "
+                "its coroutine library has no support for this target "
+                "(for example WebAssembly / Pyodide, POWER, s390x, Windows on ARM)"
             )
 
     class EvalRequest:  # type: ignore[no-redef]
-        """Not available in this build (WebAssembly / Pyodide)."""
+        """Not available in this build."""
 # Installs the Problem.solve(warm_start=...) wrapper as an import side
 # effect — keep this import directly after ._pounce.
 from ._warm_start import (

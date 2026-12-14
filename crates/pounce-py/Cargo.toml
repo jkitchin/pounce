@@ -66,7 +66,13 @@ numpy = "0.22"
 [lints]
 workspace = true
 
-# The resumable solve runs on a stackful coroutine (corosensei), which has
-# no wasm32 backend, so the Pyodide build leaves it out (gh#1284).
-[target.'cfg(not(target_os = "emscripten"))'.dependencies]
+# The resumable solve runs on a stackful coroutine (corosensei), which
+# refuses to compile on targets it has no stack-switching code for: wasm32
+# (so the Pyodide build), s390x, Windows on ARM, and others; its POWER
+# backend needs nightly Rust, so ppc64le is left out too. Building it
+# only where corosensei supports the target keeps `pounce` installable
+# everywhere it was before (gh#1284); `pounce.ResumableSolver` raises
+# NotImplementedError elsewhere. This list mirrors corosensei 0.3's
+# `src/arch/mod.rs`; keep it in sync with the two `cfg`s in `src/lib.rs`.
+[target.'cfg(any(all(any(target_arch = "x86_64", target_arch = "x86"), any(unix, windows)), all(target_arch = "aarch64", unix), all(target_arch = "arm", unix, not(target_vendor = "apple")), all(any(target_arch = "riscv64", target_arch = "riscv32"), unix), all(target_arch = "loongarch64", unix)))'.dependencies]
 pounce-resumable.workspace = true

@@ -436,3 +436,48 @@ def test_lockstep_with_per_start_fixings_matches_solo():
         np.testing.assert_array_equal(x, x_solo)
         if fix is not None:
             assert x[fix[0]] == fix[1]
+
+
+def test_builds_without_the_resumable_solve_still_import(tmp_path):
+    """On targets the coroutine library does not support (wasm32, POWER,
+    s390x, Windows on ARM) the extension has no ResumableSolver. `pounce`
+    must still import there, keep the names, and fail only on use."""
+    import subprocess
+    import sys
+    import textwrap
+
+    import pounce._pounce as ext
+
+    code = textwrap.dedent(f"""
+        import importlib.machinery, importlib.util, sys
+        spec = importlib.util.spec_from_file_location(
+            "pounce._pounce", {ext.__file__!r},
+            loader=importlib.machinery.ExtensionFileLoader(
+                "pounce._pounce", {ext.__file__!r}))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        del mod.ResumableSolver, mod.EvalRequest
+        sys.modules["pounce._pounce"] = mod
+        import pounce
+        from pounce import *  # noqa: F401,F403  every name in __all__ resolves
+        try:
+            pounce.ResumableSolver(2, 0)
+        except NotImplementedError as e:
+            assert "not available on this platform" in str(e)
+        else:
+            raise AssertionError("expected NotImplementedError")
+        import numpy as np
+        try:
+            pounce.race_starts(lambda x: float(x[0] ** 2), np.array([[1.0]]),
+                               bounds=[(-2, 2)], policy="halving",
+                               resume="native", iters=4)
+        except NotImplementedError:
+            pass
+        else:
+            raise AssertionError("expected NotImplementedError")
+        print("ok")
+    """)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                         text=True, cwd=tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().endswith("ok")

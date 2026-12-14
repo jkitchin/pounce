@@ -244,10 +244,14 @@ batch across candidates the way `solve_lockstep` does.
   Rosenbrock, about 80 µs per step with 10 live solves and 250 µs with
   200, against 70 µs sequentially. This matters only when an
   evaluation is cheap; when it is expensive, batching dominates.
-* **No WebAssembly.** The coroutine library underneath has no wasm32
-  backend, so the Pyodide build of `pounce` leaves the resumable solve
-  out: `ResumableSolver(...)` raises `NotImplementedError` there, and so
-  does `race_starts(..., resume="native")`.
+* **Platforms.** The coroutine library underneath supports x86 and
+  x86-64 (Linux, macOS, Windows), and ARM64, ARM, RISC-V and LoongArch
+  on Unix. Elsewhere, including WebAssembly (Pyodide), POWER, s390x and
+  Windows on ARM, `pounce` still installs and works
+  but leaves the resumable solve out: `ResumableSolver(...)` raises
+  `NotImplementedError`, and so does `race_starts(..., resume="native")`.
+  The Linux wheels are tested; the macOS and Windows wheels build but
+  are not yet tested.
 
 ## From Rust
 

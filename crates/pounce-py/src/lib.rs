@@ -33,7 +33,8 @@ mod nl_problem;
 mod nlp_batch;
 mod problem;
 mod qp;
-#[cfg(not(target_os = "emscripten"))]
+// Targets corosensei supports; see the matching dependency in Cargo.toml.
+#[cfg(any(all(any(target_arch = "x86_64", target_arch = "x86"), any(unix, windows)), all(target_arch = "aarch64", unix), all(target_arch = "arm", unix, not(target_vendor = "apple")), all(any(target_arch = "riscv64", target_arch = "riscv32"), unix), all(target_arch = "loongarch64", unix)))]
 mod resumable;
 mod sens_port;
 mod solver;
@@ -99,7 +100,7 @@ fn _pounce(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     pounce_observability::init_subscriber();
     m.add_class::<PyProblem>()?;
     m.add_class::<PySolver>()?;
-    #[cfg(not(target_os = "emscripten"))]
+    #[cfg(any(all(any(target_arch = "x86_64", target_arch = "x86"), any(unix, windows)), all(target_arch = "aarch64", unix), all(target_arch = "arm", unix, not(target_vendor = "apple")), all(any(target_arch = "riscv64", target_arch = "riscv32"), unix), all(target_arch = "loongarch64", unix)))]
     {
         m.add_class::<resumable::PyResumableSolver>()?;
         m.add_class::<resumable::PyEvalRequest>()?;
