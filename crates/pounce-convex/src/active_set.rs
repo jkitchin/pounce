@@ -2085,7 +2085,7 @@ fn stationary_along_own_direction(prob: &QpProblem, x: &[f64]) -> bool {
 ///   negative curvature beyond round-off. A negative quotient passes the
 ///   floor on purpose: on an indefinite `P` that is how a nonconvex QP runs off
 ///   to `−∞` (gh #791), and `ray_certifies_unbounded` decides it.
-fn recession_ray_certifies(prob: &QpProblem, x: &[f64]) -> bool {
+pub(crate) fn recession_ray_certifies(prob: &QpProblem, x: &[f64]) -> bool {
     if x.len() != prob.n || x.iter().any(|v| v.is_nan()) {
         return false;
     }
@@ -2138,6 +2138,30 @@ const RECESSION_CURV_TOL: f64 = 1e-20;
 /// nothing more — `w` must pass the same certificate any other ray does, so
 /// a projection that lands somewhere useless costs a factorization and changes
 /// no verdict.
+///
+/// # And then onto the constraints too (gh#1034, reopened)
+///
+/// The `null(P)` projection fixes the curvature and leaves everything in
+/// `null(P)` alone, including its round-off. `(P + δI)⁻¹` multiplies a
+/// null-space component by `1/δ`, so the `O(ε‖P‖)` rounding in `Pw` comes back
+/// as an `O(ε‖P‖/δ) ≈ 1e-7` drift *within* `null(P)`. Where `null(P)` has more
+/// than one dimension, that drift can sit on a column with a bound, or move a
+/// row, and the row and box slacks of [`ray_certifies_unbounded`] are `1e-7`.
+/// The nightly adversary's instances failed exactly so, each with an engine
+/// ray that was right to within `1e-8`:
+///
+/// * `P` of rank 2 in `n = 4`, `x₂ ≤ 0`: the engine's ray `(0.6, −1, 0, −0.6)`
+///   projected to `w₂ = +1.4e-7`, past the bound's slack;
+/// * `P = vvᵀ`, `n = 3`, an equality row: projected, the row read `2e-6`;
+/// * `P = 0.01·vvᵀ`, `n = 7`, rows and boxes: `w₃`, `w₆ = 1.3e-7` on boxed
+///   columns.
+///
+/// So when the `null(P)` projection does not certify, each candidate is also
+/// projected onto `null(P)` and the rows and bounds it holds
+/// ([`constrained_recession_rescue`]), which pins those components at zero.
+/// That stage also serves an LP, which has no `P` to project out, and the
+/// offset of a runaway iterate that stopped short (gh#1351). Like the first,
+/// it only proposes `w`, and the certificate decides.
 pub(crate) fn recession_rescue<F>(
     prob: &QpProblem,
     x: &[f64],
@@ -2158,6 +2182,23 @@ where
     if let Some(d) = candidates.iter().find(|d| recession_ray_certifies(prob, d)) {
         return Some(d.to_vec());
     }
+    null_p_projection_rescue(prob, &candidates, make_backend).or_else(|| {
+        candidates
+            .iter()
+            .find_map(|d| constrained_recession_rescue(prob, d, make_backend))
+    })
+}
+
+/// [`recession_rescue`]'s first projection: each candidate onto `null(P)`
+/// alone, through one factorization of `P + δI`.
+pub(crate) fn null_p_projection_rescue<F>(
+    prob: &QpProblem,
+    candidates: &[&[f64]],
+    make_backend: &mut F,
+) -> Option<Vec<f64>>
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
     let p_scale = p_inf_scale(prob);
     if p_scale == 0.0 || crate::deadline::expired() {
         // An LP has no range of `P` to project out.
@@ -4506,5 +4547,113 @@ mod tests {
             QpStatus::NumericalFailure,
             "a constraint violation is a constraint violation at any scale"
         );
+    }
+
+    /// gh#1034 (review of the fix): the scaled retry's re-verification reaches
+    /// the constrained projection too. `reverify_after_unscale` sees only the
+    /// iterate the scaled solve ran off along; here that is the ray the engine
+    /// stopped with on each adversary instance, captured from the driver
+    /// (`(x, ray)` handed to `recession_rescue`). On each, the ray as it
+    /// stands and its `null(P)` projection are both rejected, so only the
+    /// constrained stage can re-earn the verdict; the boxed twin, which is
+    /// bounded, must not get one.
+    #[test]
+    fn reverify_after_unscale_reaches_the_constrained_projection() {
+        const INF: f64 = f64::INFINITY;
+        fn lower(p: &[&[f64]]) -> Vec<Triplet> {
+            let mut t = Vec::new();
+            for (i, row) in p.iter().enumerate() {
+                for (j, &v) in row.iter().enumerate().take(i + 1) {
+                    if v != 0.0 {
+                        t.push(Triplet::new(i, j, v));
+                    }
+                }
+            }
+            t
+        }
+        // Instance A of tests/issue1034_singular_qp_active_set_rows.rs.
+        let a = QpProblem {
+            n: 4,
+            p_lower: lower(&[
+                &[13., 9., 10., -2.],
+                &[9., 9., 6., -6.],
+                &[10., 6., 8., 0.],
+                &[-2., -6., 0., 8.],
+            ]),
+            c: vec![1., 1., 0., 3.],
+            a: vec![],
+            b: vec![],
+            g: vec![],
+            h: vec![],
+            lb: vec![-INF; 4],
+            ub: vec![INF, INF, 0., INF],
+        };
+        let ray_a = vec![
+            76744175.17646222,
+            -127906958.93751454,
+            0.0,
+            -76744175.68809012,
+        ];
+        // Instance B: an equality row, an inequality row, `x₁ ≤ 4`.
+        let b = QpProblem {
+            n: 3,
+            p_lower: lower(&[&[4., 6., -6.], &[6., 9., -9.], &[-6., -9., 9.]]),
+            c: vec![4., 2., 0.],
+            a: vec![
+                Triplet::new(0, 0, 2.),
+                Triplet::new(0, 1, -3.),
+                Triplet::new(0, 2, 3.),
+            ],
+            b: vec![-14.],
+            g: vec![
+                Triplet::new(0, 0, -1.),
+                Triplet::new(0, 1, 2.),
+                Triplet::new(0, 2, 2.),
+            ],
+            h: vec![1.],
+            lb: vec![-INF; 3],
+            ub: vec![INF, 4., INF],
+        };
+        let ray_b = vec![0.031249985675963543, -99999991.60443582, -99999991.62526916];
+
+        let opts = QpOptions::default();
+        for (name, prob, x) in [("A", &a, &ray_a), ("B", &b, &ray_b)] {
+            let mut mk = backend;
+            assert!(
+                !recession_ray_certifies(prob, x)
+                    && null_p_projection_rescue(prob, &[x.as_slice()], &mut mk).is_none(),
+                "{name}: an earlier stage reaches this input, so it does not test stage 2"
+            );
+            for scaled in [
+                QpStatus::NumericalFailure,
+                QpStatus::IterationLimit,
+                QpStatus::DualInfeasible,
+            ] {
+                let mut sol = empty_solution(prob.n, prob.m_eq(), prob.m_ineq(), scaled);
+                sol.x = x.clone();
+                let st = reverify_after_unscale(scaled, &mut sol, prob, &opts, &mut mk);
+                assert_eq!(st, QpStatus::DualInfeasible, "{name}, scaled {scaled:?}");
+                assert!(
+                    recession_ray_certifies(prob, &sol.x),
+                    "{name}, scaled {scaled:?}: reported x is not a certified ray: {:?}",
+                    sol.x
+                );
+            }
+
+            // The bounded twin: every variable boxed at 10.
+            let mut boxed = prob.clone();
+            boxed.lb = vec![-10.0; prob.n];
+            boxed.ub = prob.ub.iter().map(|&u| u.min(10.0)).collect();
+            for scaled in [QpStatus::NumericalFailure, QpStatus::DualInfeasible] {
+                let mut sol = empty_solution(boxed.n, boxed.m_eq(), boxed.m_ineq(), scaled);
+                sol.x = x.clone();
+                let st = reverify_after_unscale(scaled, &mut sol, &boxed, &opts, &mut mk);
+                assert_ne!(
+                    st,
+                    QpStatus::DualInfeasible,
+                    "{name} boxed, scaled {scaled:?}: a ray was invented for a bounded QP"
+                );
+            }
+        }
     }
 }

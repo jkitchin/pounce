@@ -633,6 +633,20 @@ changes.
   changes. The probe now runs on macOS too (`malloc_zone_statistics`,
   `proc_pid_rusage`'s footprint, `vmmap`'s `MALLOC_LARGE (empty)`) and takes
   `STEPS` steps per chunk.
+- **`qp-active-set` reports an unbounded convex QP with a singular `P` and
+  bounds or rows as `dual_infeasible`, not `numerical_failure` (gh#1034).**
+  The engine found the recession ray, but only to about `1e-8`, and the
+  check that certifies it needs `uᵀPu ≤ 1e-20`. Projecting the ray onto the
+  null space of `P` fixed the curvature but left round-off of about `1e-7`
+  in the other null-space directions. Where that landed on a bounded column
+  or moved a row, the ray failed the bound or row test, and the solve ended
+  `numerical_failure` (CLI `Error_In_Step_Computation`) while `qp-ipm`
+  reported `Diverging_Iterates`. A ray that still fails is now also
+  projected onto the null space of `P` and the rows and bounds it holds,
+  the step gh#1351 added for `qp-ipm`. The three instances the nightly
+  adversary found after the original fix now end `dual_infeasible`, with the
+  ray in `x`. The projection only proposes a direction: it is reported only
+  if it passes the same certificate as before.
 - **`qp-ipm` and `auto` no longer report an unbounded convex QP as solved
   (gh#1351).** On small integer QPs unbounded along the null space of an
   exactly singular, large `P`, the interior point ran off along the ray to
