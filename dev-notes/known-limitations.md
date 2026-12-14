@@ -2397,3 +2397,82 @@ Run `scripts/sweep-fixtures.sh` with `algorithm=active-set-sqp
 sqp_qp_presolve=yes` against the same binary with the option off. `jit1_node`
 (lbfgs) should return to `SolveSucceeded`, without `jit1` (exact) losing
 its.
+
+---
+
+## Taping builder: about 70–120 B/row more macOS footprint than the tree-keeping builder on shared-body rows (gh#1356)
+
+### What is wrong
+
+On macOS, `NlProblemBuilder(keep_expressions=False)` still ends a build of
+`python/benchmarks/builder_memory_probe.py`'s `shared` shape with a larger
+physical footprint than the builder that keeps trees, though less heap is
+held and the same is in use. Measured after gh#1356's fix (N = 8192,
+229,376 rows, macOS arm64, Darwin 25.6, two runs, B/row):
+
+| steps per chunk | trees | taped | `MALLOC_LARGE (empty)`, taped |
+|---|---:|---:|---:|
+| 1 | 1049 | 1138–1173 | 47.6 MiB |
+| 37 | 1106 | 1165–1173 | 44.5 MiB |
+
+Before the fix the taped footprint was 1440–1473 and 1451–1460, with 105–118
+MiB of freed large blocks kept. `nonlinear` rows are unaffected (674–681
+taped against 935–961). Not seen on glibc, which grows and shrinks a mapped
+block with `mremap` and returns what it frees.
+
+### Why
+
+macOS keeps freed large blocks resident for reuse (`MALLOC_LARGE (empty)` in
+`vmmap`; `MallocLargeCache=0` in the environment removes the whole effect,
+taped 698 against trees 853 at 1 step per chunk). What the taping builder
+still frees that nothing reuses:
+
+* the summand form store's growth: it now grows 4× at a time, so its growth
+  frees blocks adding up to a third of its final size (about 27 MiB here);
+* `NlTnlp::assemble`'s own transients (`build_color_tables`, about 20 MiB),
+  which the one-call build frees too. After a tree-keeping build later
+  allocations happen to reuse them, and after a taping build they do not.
+
+### What was tried
+
+Measured with the probe, `shared`, 1 / 37 steps per chunk, B/row:
+
+* The form store reserved to its final size up front (an oracle, from a
+  previous run) and shrunk in place as it is replayed: 1085 at 1 step.
+  This is the fix's mechanism with no growth frees at all, but the builder
+  cannot know the final size.
+* Every other builder table reserved to its final size, the form store not:
+  1274. The other tables' doubling frees are not the cause.
+* The form store in 64 KiB pieces that are never reallocated, each freed as
+  the replay passes it: 1154–1189 / 1191–1237, with the stranded heap up
+  100–200 B/row (the pieces go back to the small-block zone, not the
+  system). Rejected for that, and because on glibc the pieces would come
+  from the heap rather than a mapping.
+* Shrinking in place alone, with `Vec`'s doubling: 1212–1268 / 1148–1150.
+* The replay scratch kept across chunks alone: no change to the footprint
+  (it is a per-chunk `O(bodies)` cost, fixed for that reason).
+
+### Through discopt
+
+discopt#2293's reproducer, built through discopt `main` (94ffd73), shows a
+far larger difference (nonlinear, N = 8192: 6.8 KiB/row footprint taped
+against 2.3 trees, about 1 GiB of `MALLOC_LARGE (empty)`; shared, 5.1
+against 3.0), and gh#1356's fix does not change it (nonlinear 6.76 → 6.61,
+shared 5.14 → 5.18; one run each). Mapping each kept block back to the free
+that made it (a `DYLD_INSERT_LIBRARIES` interposer logging frees of 1 MiB
+or more with backtraces, matched to `vmmap` regions) puts nearly all of it
+outside POUNCE: discopt's `ExprArena::intern` hash-table rehashes (162, 81,
+40 MiB), `ExprArena::disable_interning` (324 MiB), `model_to_repr` (100, 50
+MiB) and NumPy arrays (8 × 16 MiB and more), all freed before or during the
+evaluator build. POUNCE's own kept blocks there total about 20 MiB. The
+tree-keeping build's final allocations evidently reuse those cached blocks
+and the taping build's do not, which is an inference from the two arms'
+totals, not a trace of the reuse.
+
+### How to tell whether a fix works
+
+`STEPS=1` and `STEPS=37 python python/benchmarks/builder_memory_probe.py
+{trees,taped} shared 8192` on macOS, one process per run: the taped `foot`
+should be at or below the trees one, with `large_empty` near the trees
+arm's 7 MiB. Check `nonlinear` does not move, and that glibc's `held` and
+`stranded` do not rise.

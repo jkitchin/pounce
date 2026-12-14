@@ -6,7 +6,7 @@
 //! [`NlTnlp::build`] does and hands them to the same [`NlTnlp::assemble`].
 
 use super::*;
-use crate::nl_lowered::LoweredSummands;
+use crate::nl_lowered::{LoweredSummands, Replay};
 
 /// Builds the [`NlTnlp`] that [`NlProblem::from_expressions`] (with every
 /// row's linear part set and `frontend_dag` on, as `pounce-py` builds it),
@@ -62,6 +62,15 @@ pub struct NlTnlpBuilder {
     flat_ops: usize,
     jac_cols: JacCols,
     jac_nnz: usize,
+    /// Scratch kept across chunks, never handed on (gh#1356). `rp` holds two
+    /// `u32` per body *in the whole model*, not in the chunk: made afresh
+    /// per chunk, it was allocated, zeroed and freed once per `add_rows`, an
+    /// `O(bodies)` cost per chunk, and past 32768 bodies a large block
+    /// allocated and freed per chunk
+    /// (`tests/issue1356_builder_large_frees.rs`).
+    rp: Replay,
+    scratch: Vec<TapeOp>,
+    cols: Vec<usize>,
 }
 
 impl NlTnlpBuilder {
@@ -146,6 +155,9 @@ impl NlTnlpBuilder {
             flat_ops: 0,
             jac_cols: JacCols::default(),
             jac_nnz: 0,
+            rp: Replay::default(),
+            scratch: Vec::new(),
+            cols: Vec::new(),
         })
     }
 
@@ -297,9 +309,9 @@ impl NlTnlpBuilder {
 
         // Each row's Jacobian columns and every summand's Hessian pairs, off
         // its flat tape, as `NlTnlp::build`'s row loop takes them.
-        let mut scratch: Vec<TapeOp> = Vec::new();
-        let mut rp = crate::nl_lowered::Replay::default();
-        let mut cols: Vec<usize> = Vec::new();
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut rp = std::mem::take(&mut self.rp);
+        let mut cols = std::mem::take(&mut self.cols);
         for i in 0..k {
             let r = first + i;
             cols.clear();
@@ -327,6 +339,7 @@ impl NlTnlpBuilder {
             self.jac_cols.push_row(&cols);
             self.row_start.push(base + starts[i + 1]);
         }
+        (self.scratch, self.rp, self.cols) = (scratch, rp, cols);
 
         // The trees go now, each replaced by what the evaluator still asks
         // of it, as `drop_expression_trees` does after a one-call build.
@@ -381,6 +394,9 @@ impl NlTnlpBuilder {
             flat_ops,
             mut jac_cols,
             jac_nnz,
+            rp: _,
+            scratch: _,
+            cols: _,
         } = self;
         let m = g_l.len();
         // Grown a chunk at a time, so up to twice their length; the one-call

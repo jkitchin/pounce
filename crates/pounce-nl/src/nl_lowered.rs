@@ -80,6 +80,13 @@ pub(crate) struct LoweredSummands {
     /// Entries left by the last [`Self::prune`] that scanned.
     kept: usize,
     /// The form of every summand that reaches a body, back to back.
+    ///
+    /// Transient: it lives from the first chunk until
+    /// [`Self::into_flat_tapes`] has replayed it, and on a model whose
+    /// summands reach bodies it is the largest thing the builder holds (80
+    /// MiB at 229k rows on `builder_memory_probe.py`'s `shared` shape). How
+    /// it grows and goes is therefore chosen for what the allocator keeps
+    /// (gh#1356): see [`Self::push_form`] and [`Self::release_forms_from`].
     sum_ops: Vec<SummandOp>,
     /// The flat tape of every summand that reaches no body, back to back:
     /// its form is its flat tape op for op, so it is stored as one, in the
@@ -121,6 +128,13 @@ impl Default for LoweredSummands {
         }
     }
 }
+
+/// Growth factor of the summand form store (`LoweredSummands::push_form`).
+const FORM_GROWTH: usize = 4;
+
+/// How much of the summand form store `into_flat_tapes` lets go dead before
+/// giving it back (`LoweredSummands::release_forms_from`).
+const FORM_RELEASE_BYTES: usize = 1 << 20;
 
 /// Scratch for one form being lowered: the `Cse` memo (address → slot) and
 /// the distinct bodies it reached, emitted or touched.
@@ -244,7 +258,7 @@ impl LoweredSummands {
             let root = self.lower_scaled(s, &mut ops, &mut sc);
             let i = slot(self.n_summands());
             if ops.iter().any(|op| matches!(op, SummandOp::Shared(_))) {
-                self.sum_ops.append(&mut ops);
+                self.push_form(&mut ops);
             } else {
                 debug_assert_eq!(root, ops.len() - 1, "a flat tape's root is its last op");
                 self.direct.extend(ops.drain(..).map(|op| match op {
@@ -256,6 +270,39 @@ impl LoweredSummands {
             self.dir_end.push(self.direct.len());
             self.sum_root.push(slot(root));
             self.sum_touched.extend(sc.touched.iter().map(|&b| (i, b)));
+        }
+    }
+
+    /// Append one summand's form to `sum_ops`, moving `ops` out.
+    ///
+    /// `sum_ops` grows by [`FORM_GROWTH`], not `Vec`'s doubling. Each
+    /// growth that moves the store frees the old block, and over a build
+    /// those blocks add up to `1 / (FORM_GROWTH - 1)` of the final store:
+    /// all of it when doubling. On macOS a freed large block stays resident
+    /// for reuse, nothing later asks for one that size, and the process kept
+    /// them: about 300-400 B/row above the tree-keeping builder with the
+    /// release below, measured (gh#1356). The capacity that is never written
+    /// costs address space, not memory, and goes back when the store is
+    /// released.
+    fn push_form(&mut self, ops: &mut Vec<SummandOp>) {
+        let free = self.sum_ops.capacity() - self.sum_ops.len();
+        if free < ops.len() {
+            let more = ops.len().max((FORM_GROWTH - 1) * self.sum_ops.capacity());
+            self.sum_ops.reserve_exact(more);
+        }
+        self.sum_ops.append(ops);
+    }
+
+    /// Give back the forms from offset `keep` on, which will not be read
+    /// again, once they make up at least [`FORM_RELEASE_BYTES`] (or the
+    /// store is empty). Shrinking a large block in place returns its tail
+    /// pages to the system at once, where freeing the whole block after the
+    /// replay handed 80 MiB to an allocator that keeps it (gh#1356).
+    fn release_forms_from(&mut self, keep: usize) {
+        let dead = self.sum_ops.capacity() - keep;
+        if dead * std::mem::size_of::<SummandOp>() >= FORM_RELEASE_BYTES || keep == 0 {
+            self.sum_ops.truncate(keep);
+            self.sum_ops.shrink_to_fit();
         }
     }
 
@@ -571,9 +618,13 @@ impl LoweredSummands {
                 for (k, op) in scratch.drain(..).enumerate() {
                     ops[start + k] = op;
                 }
+                // Summands `i..` are laid out: their forms go back now, a
+                // step at a time, not all at once once the arena is full.
+                self.release_forms_from(self.form_end[i]);
             }
             end = start;
         }
+        debug_assert_eq!(self.sum_ops.capacity(), 0, "every form was released");
         debug_assert_eq!(end, 0);
         // `direct` grew a chunk at a time, so its capacity can be up to
         // twice what the tapes hold; the one-call build's arena is exact.
@@ -1441,5 +1492,78 @@ pub(crate) mod tests {
             unreachable!()
         };
         assert!(low.keys.contains_key(&(Arc::as_ptr(arc) as usize)));
+    }
+
+    /// gh#1356: the form store grows by `FORM_GROWTH`, not by doubling, on
+    /// every growth, and `release_forms_from` gives back a tail only once it
+    /// is `FORM_RELEASE_BYTES`, and everything at offset 0.
+    #[test]
+    fn the_form_store_grows_by_its_factor_and_releases_its_dead_tail() {
+        let mut low = LoweredSummands::default();
+        let mut caps = vec![0usize];
+        // Capacities 2, 8, 32, ...: 2 * 4^9 ops end exactly full.
+        for i in 0..4usize.pow(9) {
+            let mut ops = vec![SummandOp::Shared(i), SummandOp::Shared(i + 1)];
+            low.push_form(&mut ops);
+            assert!(ops.is_empty());
+            if low.sum_ops.capacity() != *caps.last().unwrap() {
+                caps.push(low.sum_ops.capacity());
+            }
+        }
+        assert!(caps.len() > 5, "{caps:?}");
+        for w in caps.windows(2).skip(1) {
+            assert!(
+                w[1] >= FORM_GROWTH * w[0],
+                "grew {} -> {}: {caps:?}",
+                w[0],
+                w[1]
+            );
+        }
+        let step = FORM_RELEASE_BYTES / std::mem::size_of::<SummandOp>();
+        // Less than a step dead, counting the unwritten capacity: kept.
+        let (len, cap) = (low.sum_ops.len(), low.sum_ops.capacity());
+        assert!(
+            cap - len < step,
+            "the test needs a store under a step from full"
+        );
+        low.release_forms_from(len - (step - 1 - (cap - len)));
+        assert_eq!((low.sum_ops.len(), low.sum_ops.capacity()), (len, cap));
+        // A step dead: the tail goes, and what is left is intact.
+        let keep = len - step;
+        low.release_forms_from(keep);
+        assert_eq!((low.sum_ops.len(), low.sum_ops.capacity()), (keep, keep));
+        assert_eq!(dbg(&low.sum_ops[1]), dbg(&SummandOp::Shared(1)));
+        low.release_forms_from(0);
+        assert_eq!(low.sum_ops.capacity(), 0);
+    }
+
+    /// A form store of several MiB, grown and then released a step at a time
+    /// by `into_flat_tapes`' backwards walk, replays to `NlTnlp::build`'s
+    /// tapes under every chunking. The other tests' stores stay under one
+    /// release step, so they reach only the final release at offset 0.
+    #[test]
+    fn replays_a_form_store_released_as_it_is_laid_out() {
+        let mut rows = Vec::new();
+        for k in 0..10_000 {
+            let y = |s: usize| v(k % 37 + s);
+            let r = cse(bin(
+                BinOp::Mul,
+                Expr::Unary(UnaryOp::Exp, Box::new(y(0))),
+                y(1),
+            ));
+            for s in 0..6 {
+                // One summand reaching the body: held as a form.
+                rows.push(bin(BinOp::Mul, bin(BinOp::Sub, r.clone(), y(s)), y(s + 2)));
+            }
+        }
+        let roots = split_all(&rows, true);
+        let low = lower_chunks(&[&roots]);
+        assert!(
+            low.direct.is_empty(),
+            "every summand must be held as a form"
+        );
+        let bytes = low.sum_ops.len() * std::mem::size_of::<SummandOp>();
+        assert!(bytes > 3 * FORM_RELEASE_BYTES, "{bytes} B of forms");
+        check_chunkings(&roots, "a released form store");
     }
 }

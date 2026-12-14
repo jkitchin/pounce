@@ -575,6 +575,34 @@ changes.
     23 s.
 
 ### Fixed
+- **`NlProblemBuilder(keep_expressions=False)` no longer leaves a larger
+  macOS footprint than the builder that keeps trees (gh#1356).** On models
+  whose summands reach shared bodies, the taping builder's summand form
+  store (80 MiB at 229k rows) was one `Vec` grown a chunk at a time and
+  dropped whole after the flat tapes were laid out. macOS keeps freed large
+  blocks resident for reuse, nothing later asked for blocks that size, and
+  the process kept them: about 300–430 B/row above the tree-keeping builder,
+  though less heap was in use. The store now grows 4× at a time, so the
+  blocks its growth frees add up to a third of it rather than all of it, and
+  `into_flat_tapes` shrinks it in place a MiB at a time as it replays it,
+  which hands the pages back at once. The replay scratch, two `u32` per body
+  in the whole model, is also kept across chunks instead of being made,
+  zeroed and freed in every `add_rows` (an `O(bodies)` cost per chunk). On
+  `python/benchmarks/builder_memory_probe.py` (N = 8192, 229,376 rows,
+  macOS arm64, physical footprint after the build, B/row, two runs):
+
+  | shape, steps per chunk | trees | taped before | taped after |
+  |---|---:|---:|---:|
+  | shared, 1 | 1040–1100 | 1440–1473 | 1138–1173 |
+  | shared, 37 | 1106–1117 | 1451–1460 | 1165–1173 |
+  | nonlinear, 1 | 935–959 | 666–673 | 674 |
+  | nonlinear, 37 | 953–961 | 673–681 | 681 |
+
+  The rest of the `shared` gap is recorded in
+  `dev-notes/known-limitations.md`. Nothing the problem holds or evaluates
+  changes. The probe now runs on macOS too (`malloc_zone_statistics`,
+  `proc_pid_rusage`'s footprint, `vmmap`'s `MALLOC_LARGE (empty)`) and takes
+  `STEPS` steps per chunk.
 - **`qp-ipm` and `auto` no longer report an unbounded convex QP as solved
   (gh#1351).** On small integer QPs unbounded along the null space of an
   exactly singular, large `P`, the interior point ran off along the ray to
