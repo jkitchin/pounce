@@ -554,11 +554,14 @@ changes.
   the iterate's size. `solve_qp` returned `optimal_inaccurate` with
   `success=True`, and the CLI ended `Solved_To_Acceptable_Level`. Every
   `optimal_inaccurate` answer is now checked for a certified recession ray
-  (the iterate's direction, projected onto `null(P)`), and one that has it
-  reports `dual_infeasible` / `Diverging_Iterates`. The `auto` fallback also
+  (the iterate's direction, projected onto `null(P)` and, failing that, onto
+  `null(P)` and the rows and bounds a ray must keep, which removes the
+  feasible point's offset when the solve stopped nearer `‖x‖ ~ 1e6`), and one
+  that has it reports `dual_infeasible` / `Diverging_Iterates`. The `auto` fallback also
   stops ranking a certified NLP `Diverging_Iterates` below a convex answer on
-  KKT residual. On the issue's random family the false-success rate at
-  `P = 100·BᵀB` goes from 5/600 to 0.
+  KKT residual. On the issue's random family, with a nonzero-rhs row block
+  on half the draws, false successes go from 1, 6, 10 and 15 of 600 at
+  `P = k·BᵀB`, `k = 100 … 1e5`, to none.
 - **`qp-active-set` no longer reports `optimal` on an unbounded LP with
   `2^53` multipliers (gh#1347).** The simplex seed can hand the engine a
   working set whose normals are dependent; it factors without complaint and

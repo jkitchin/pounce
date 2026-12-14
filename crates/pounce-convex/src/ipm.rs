@@ -475,15 +475,21 @@ where
 ///
 /// So a reduced-accuracy optimum is asked the active-set driver's gh#1034
 /// question: is the iterate's direction, projected onto `null(P)`, a
-/// certified recession ray ([`crate::active_set::recession_rescue`])? The
+/// certified recession ray ([`crate::active_set::recession_rescue`])? Failing
+/// that, the same direction projected onto `null(P)` and the rows and bounds a
+/// ray must keep ([`crate::active_set::constrained_recession_rescue`]): at
+/// `s >= 1e4` the solve stops nearer `‖x‖ ~ 1e6`, where the feasible point's
+/// offset on columns `P` does not touch (a nonzero-rhs equality row) breaks
+/// the row slack and survives the `null(P)` projection (PR #1352 review). The
 /// certificate needs `uᵀPu/‖u‖² <= 1e-20` and strict descent `cᵀu < 0` along
 /// a direction the rows and box admit, which a bounded problem cannot supply,
 /// so a genuine inaccurate optimum keeps its status. Only `OptimalInaccurate`
 /// is asked: a clean `Optimal` has a dual residual within `tol`, which along
 /// a feasible zero-curvature direction already forces `cᵀu >= -tol`. The
 /// direction that earned the verdict is reported in `x`, as the active-set
-/// driver does (gh#1318). Costs one factorization of `P + δI`, and only on an
-/// `OptimalInaccurate` QP that the cheap unprojected test did not settle.
+/// driver does (gh#1318). Costs at most two factorizations (`P + δI`, then the
+/// constrained KKT matrix), and only on an `OptimalInaccurate` QP that the
+/// cheap unprojected test did not settle.
 fn inaccurate_runaway_is_unbounded<F>(
     prob: &QpProblem,
     sol: QpSolution,
