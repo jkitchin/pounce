@@ -1413,3 +1413,59 @@ fn the_indefinite_opt_in_keeps_the_stable_layout_and_saves_analyses() {
     let (_, pats_hidden) = solve(true, true);
     assert_eq!(pats_hidden, pats_main, "no fill reports: not main's layout");
 }
+
+/// gh#1360: a warm start from a working set pins its point on the stable
+/// K_max the Schur pass is about to factor, when the solver kept a layout of
+/// this QP's shape from an earlier pass. The pin used to factor the compact
+/// active-set KKT, so every such solve alternated two patterns, and FERAL,
+/// keeping one analysis, re-analysed at each: on crossover's step 4 under
+/// METIS, most of the cost of a large step QP. The first solve has no layout
+/// to pin on and pins compact as before.
+#[test]
+fn a_warm_pin_shares_the_stable_layouts_pattern() {
+    let toy = Toy::new();
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored) = recording(None);
+    let opts = schur_opts();
+
+    let sol1 = solver
+        .solve_with_working_set(&qp, &ws.working, &opts)
+        .unwrap();
+    assert_eq!(sol1.status, QpStatus::Optimal);
+    assert_same_point(&sol1, &reference(&qp, &ws), "solve 1");
+    let first = factored.lock().unwrap().len();
+    let k_max = factored.lock().unwrap()[first - 1].clone();
+    assert!(
+        is_stable_k_max(&k_max, toy.n),
+        "solve 1 ended off the stable layout"
+    );
+
+    // Solve 2: a perturbed gradient, warm-started from solve 1's working set.
+    let mut g2 = toy.g.clone();
+    g2[0] = -10.5;
+    let qp2 = QpProblem { g: &g2, ..qp };
+    let sol2 = solver
+        .solve_with_working_set(&qp2, &sol1.working, &opts)
+        .unwrap();
+    assert_eq!(sol2.status, QpStatus::Optimal);
+    let ws2 = QpWarmStart {
+        x: sol1.x.clone(),
+        lambda_g: sol1.lambda_g.clone(),
+        lambda_x: sol1.lambda_x.clone(),
+        working: sol1.working.clone(),
+    };
+    assert_same_point(&sol2, &reference(&qp2, &ws2), "solve 2");
+
+    let pats = factored.lock().unwrap().clone();
+    assert!(pats.len() > first, "solve 2 factored nothing");
+    for (k, p) in pats[first..].iter().enumerate() {
+        assert!(
+            p == &k_max,
+            "solve 2, factorization {k}: not solve 1's stable K_max (dim {} vs {}), \
+             so the pin and the pass analysed two patterns",
+            p.0,
+            k_max.0
+        );
+    }
+}

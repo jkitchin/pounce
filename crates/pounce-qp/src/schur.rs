@@ -549,6 +549,83 @@ impl SchurState {
         st
     }
 
+    /// The stable K_max the next Schur pass will most likely factor, for the
+    /// warm-start pin that runs before it (gh#1360): `layout` as the last
+    /// pass left it, plus a slot for every bound in `active_bounds` and a
+    /// pattern row for every row in `active_cons`. `None` where
+    /// [`Self::for_problem_at`] would not build a stable layout from
+    /// `layout` (another QP shape or pattern, a refused layout, or its gate).
+    ///
+    /// The pass lays out its own K_max at the pinned point, from the same
+    /// `layout`, so the two patterns agree unless a bound or row near-active
+    /// at that point is new to it. Where they agree, the pin and the pass's
+    /// first reset share one symbolic analysis; until now the pin factored
+    /// the compact active-set KKT, so every warm step QP alternated two
+    /// patterns and paid two analyses.
+    pub(crate) fn for_pin(
+        qp: &QpProblem,
+        layout: &SchurLayout,
+        active_cons: &[usize],
+        active_bounds: &[usize],
+        backend_reports_fill: bool,
+        allow_indefinite: bool,
+    ) -> Option<Self> {
+        if qp.n + qp.m < crate::solver::SOFT_DROP_MIN_DIM
+            || (qp.hessian_inertia != crate::HessianInertia::Psd && !allow_indefinite)
+            || !backend_reports_fill
+            || layout.n != qp.n
+            || layout.m != qp.m
+            || layout.stable_refused
+            || layout.fingerprint != pattern_fingerprint(qp)
+        {
+            return None;
+        }
+        let mut held = vec![false; qp.n];
+        for &j in layout.bound_var.iter().chain(active_bounds) {
+            held[j] = true;
+        }
+        let bound_var: Vec<usize> = (0..qp.n).filter(|&j| held[j]).collect();
+        let mut st = Self::with_bound_vars(qp.n, qp.m, bound_var);
+        st.stable = true;
+        st.gated = true;
+        st.fingerprint = layout.fingerprint;
+        st.ever_active[..qp.m].copy_from_slice(&layout.ever_active);
+        for &i in active_cons {
+            st.ever_active[i] = true;
+        }
+        for i in 0..qp.m {
+            st.ever_active[i] |= qp.bl[i] == qp.bu[i];
+        }
+        Some(st)
+    }
+
+    /// The K_max of [`Self::for_pin`] with `active_cons` and `active_bounds`
+    /// active and every other slot decoupled, and the K_max row of each,
+    /// in the same order.
+    pub(crate) fn pin_kkt(
+        &self,
+        qp: &QpProblem,
+        active_cons: &[usize],
+        active_bounds: &[usize],
+    ) -> (KktTriplet, Vec<usize>, Vec<usize>) {
+        let mut on = vec![false; self.m_total];
+        let cons_rows: Vec<usize> = active_cons.iter().map(|&i| self.n + i).collect();
+        let bound_rows: Vec<usize> = active_bounds
+            .iter()
+            .map(|&j| {
+                self.n
+                    + self
+                        .compact_slot(self.m + j)
+                        .expect("for_pin holds every active bound")
+            })
+            .collect();
+        for &r in cons_rows.iter().chain(&bound_rows) {
+            on[r - self.n] = true;
+        }
+        let kkt = self.build_k_max_triplet_indexed(qp, &on, &a_row_index(qp));
+        (kkt, cons_rows, bound_rows)
+    }
+
     /// The bound slots and pattern rows of a pattern-stable K_max, for the
     /// next [`Self::for_problem_at`]; `None` for any other.
     pub fn layout(&self) -> Option<SchurLayout> {

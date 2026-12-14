@@ -166,6 +166,9 @@ pub struct ParametricActiveSetSolver {
 /// and the factor and rank-test counts when it was made. Any other
 /// factorization or rank test since, or another problem, and it is stale.
 struct PinnedFactor {
+    /// Factored on a stable K_max (gh#1360), not the compact active-set
+    /// KKT the refactor path's first iteration assembles; never reused there.
+    on_k_max: bool,
     cons: Vec<usize>,
     bounds: Vec<usize>,
     h: *const SymTMatrix,
@@ -388,6 +391,81 @@ impl ParametricActiveSetSolver {
         )))
     }
 
+    /// [`Self::factor_pinned_primal`] on the stable K_max the Schur pass that
+    /// follows will factor (gh#1360), or `None` to pin as before, on the
+    /// compact active-set KKT.
+    ///
+    /// The Schur pass lays out a pattern-stable K_max and FERAL keeps one
+    /// symbolic analysis, so a compact pin before it meant two patterns per
+    /// warm step QP, each a fresh analysis: under METIS, most of the cost of
+    /// a large step QP. The stable K_max with the hint's slots active holds
+    /// the same numbers as the compact KKT plus explicit zeros and decoupled
+    /// `(p, p) = 1` slots, whose components solve to zero, so its first `n`
+    /// solution entries are the pinned primal.
+    ///
+    /// Only where the solver kept a stable layout of this QP's shape from an
+    /// earlier Schur pass ([`crate::schur::SchurState::for_pin`]), so the
+    /// first step QP of a run pins as before. One unshifted attempt, with
+    /// the zero-pivot re-check the stable layout's resets use; anything but
+    /// a factorization of the expected inertia goes back to the compact pin,
+    /// which has the inertia ladder and the rank guard. A stable K_max that
+    /// fails where the compact one would not is gh#1083's explicit-zero
+    /// class, and costs one factorization more than before, at that pin only.
+    fn factor_pinned_primal_on_k_max(
+        &mut self,
+        qp: &QpProblem,
+        active_cons: &[usize],
+        cons_targets: &[Number],
+        active_bounds: &[usize],
+        bound_targets: &[Number],
+        opts: &QpOptions,
+    ) -> Option<Vec<Number>> {
+        if !opts.use_schur_updates || self.pin_repair {
+            return None;
+        }
+        let state = crate::schur::SchurState::for_pin(
+            qp,
+            self.schur_layout.as_ref()?,
+            active_cons,
+            active_bounds,
+            self.linsol.reports_factor_nnz(),
+            opts.schur_stable_indefinite,
+        )?;
+        let (kkt, cons_rows, bound_rows) = state.pin_kkt(qp, active_cons, active_bounds);
+        let mut rhs = vec![0.0; kkt.dim];
+        for (rhs_i, &g_i) in rhs[..qp.n].iter_mut().zip(qp.g.iter()) {
+            *rhs_i = -g_i;
+        }
+        for (&r, &t) in cons_rows.iter().zip(cons_targets) {
+            rhs[r] = t;
+        }
+        for (&r, &t) in bound_rows.iter().zip(bound_targets) {
+            rhs[r] = t;
+        }
+        self.pinned_factor = None;
+        self.linsol.set_reused_scaling_zero_pivot_recheck(true);
+        let f = self.linsol.factorize_and_solve(
+            &kkt,
+            &mut rhs,
+            Some((active_cons.len() + active_bounds.len()) as i32),
+        );
+        self.linsol.set_reused_scaling_zero_pivot_recheck(false);
+        if f.is_err() || rhs[..qp.n].iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        self.pinned_factor = Some(PinnedFactor {
+            on_k_max: true,
+            cons: active_cons.to_vec(),
+            bounds: active_bounds.to_vec(),
+            h: qp.h,
+            a: qp.a,
+            n_factor: self.linsol.time_split().n_factor,
+            rank_guard_calls: self.linsol.rank_guard_calls(),
+        });
+        rhs.truncate(qp.n);
+        Some(rhs)
+    }
+
     /// Assemble and factor the pinned active-set KKT
     /// `[H Aᵀ_W Eᵀ_W; A_W 0 0; E_W 0 0]` with right-hand side
     /// `[-g; cons_targets; bound_targets]`, returning the primal `x`
@@ -406,6 +484,16 @@ impl ParametricActiveSetSolver {
         bound_targets: &[Number],
         opts: &QpOptions,
     ) -> Result<Vec<Number>, QpError> {
+        if let Some(x) = self.factor_pinned_primal_on_k_max(
+            qp,
+            active_cons,
+            cons_targets,
+            active_bounds,
+            bound_targets,
+            opts,
+        ) {
+            return Ok(x);
+        }
         let n = qp.n;
         let k_c = active_cons.len();
         let k_b = active_bounds.len();
@@ -430,6 +518,7 @@ impl ParametricActiveSetSolver {
         };
         if delta == 0.0 {
             self.pinned_factor = Some(PinnedFactor {
+                on_k_max: false,
                 cons: active_cons.to_vec(),
                 bounds: active_bounds.to_vec(),
                 h: qp.h,
@@ -1749,6 +1838,7 @@ impl ParametricActiveSetSolver {
             // working-set changes.
             let pin_matches = pinned.take().is_some_and(|f| {
                 compact
+                    && !f.on_k_max
                     && f.cons == active_cons
                     && f.bounds == active_bounds
                     && std::ptr::eq(f.h, qp.h)
