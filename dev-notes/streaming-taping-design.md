@@ -1,9 +1,10 @@
 # Taping rows a chunk at a time (gh#1261, remaining item)
 
-Status: P2 done. `NlTnlpBuilder` (`crates/pounce-nl/src/nl_stream.rs`) builds
-an `NlTnlp` from chunks of rows, on top of the lowered form of P1
-(`crates/pounce-nl/src/nl_lowered.rs`). It is public in `pounce-nl` but nothing
-calls it yet: the Python surface is P3.
+Status: P3 done. `pounce.NlProblemBuilder(n, ..., keep_expressions=False)`
+tapes each chunk as it is added, through `NlTnlpBuilder`
+(`crates/pounce-nl/src/nl_stream.rs`, P2) and the lowered form
+(`crates/pounce-nl/src/nl_lowered.rs`, P1). Left: P4, discopt passing the
+flag.
 
 ## What is left of gh#1261
 
@@ -204,9 +205,31 @@ second copy. The one transient is the `Vec` growth itself, when the
 allocator cannot extend in place. On the target rows, which reach no body,
 the arena already holds every op and the growth is zero.
 
-**Expected, not measured (P3 measures it).** The stranded heap should fall from about
-0.5–0.8 KiB/row to about one chunk's trees. Peak RSS should fall by about the
-same amount.
+**Measured (P3)** with `python/benchmarks/builder_memory_probe.py`: N steps
+× 28 states, linear parts via `con_linear`, one step per chunk, one process
+per run, N = 8192 (N = 2048 within 1%, except shared rows' stranded heap,
+156). B/row:
+
+| | peak RSS | held after | in use after | stranded after |
+|---|---:|---:|---:|---:|
+| nonlinear, `build_nl_problem` | 2667 | 2422 | 709 | 1713 |
+| nonlinear, builder keeping trees | 1421 | 1356 | 709 | 647 |
+| nonlinear, **taping builder** | **902** | **801** | 711 | **90** |
+| shared, `build_nl_problem` | 2383 | 2190 | 910 | 1280 |
+| shared, builder keeping trees | 1461 | 1438 | 911 | 527 |
+| shared, **taping builder** | **1169** | **1094** | 913 | **182** |
+
+This probe's rows are not discopt's arena lowering, so its absolute figures
+differ from the #1263 table at the top (shared rows: 911 against 1284 B/row
+in use). The comparisons within it are like for like.
+
+The first measurement had the taping builder at 780 B/row in use on
+nonlinear rows, 71 more than the tree builder, though every table compared
+equal through `Debug`. It was capacity: `direct` and the per-row vectors
+(`con_nonlinear`, `con_linear`, bounds, names) grew by doubling, while the
+one-call build allocates them exactly. `finish` and `into_flat_tapes` now
+shrink them. A `Debug` comparison cannot see capacity, so only the probe
+guards this.
 
 ## API
 
@@ -273,13 +296,26 @@ same amount.
   fixture-legs (159 exact, 159 L-BFGS). It drives the `.nl` path, so it
   checks the `assemble` extraction, not the builder.
 
-**P3. Python.**
-- The constructor argument.
-- Bit-for-bit tests against `build_nl_problem(keep_expressions=False)`:
-  values, Jacobian, Hessian, sparsity, an identical solve.
-- Measure with the #1263 probe (`mallinfo2`, `ru_maxrss`, N = 2048 and 8192,
-  both row shapes), and report against the table above.
-- CHANGELOG, `docs/src/python.md`.
+**P3. Python. Done.**
+- `NlProblemBuilder(..., keep_expressions=False)`: each chunk is
+  materialized as before (`Materializer`), then handed to
+  `NlTnlpBuilder::add_rows` and freed. `build`'s `keep_expressions` defaults
+  to the builder's; `True` on a taping builder raises before consuming it.
+- The whole chunk is checked before the materializer sees it, through
+  `NlTnlpBuilder::check_rows` (which now also screens bounds, at add rather
+  than at `build`). That keeps a refused chunk from leaving sharing state
+  behind. Nothing observable from Python depends on it, so no test pins it.
+- Rust (`pounce-py`): `taping_each_chunk_builds_what_dropping_the_trees_does`,
+  the whole `NlTnlp` through `Debug` and every evaluator, on kinetics, deep
+  and spine rows, at chunkings that keep the shared-prelude tape (deep by
+  seven, spine by three) and that lose it (deep by row).
+- Python (`test_nl_build.py`, 11 new): bit for bit against the tree builder
+  and `build_nl_problem(keep_expressions=False)`, including the
+  Hessian-vector product, at 1/3/12 steps per chunk; folded, quadratic and
+  nonlinear rows with a quadratic objective, chunk sizes including an empty
+  one; gh#1232's shared shape; identical solves; refusals. Mutations caught,
+  3 of 3: no keep guard, linear parts dropped, objective not materialized.
+- Measurement above; CHANGELOG, `docs/src/python.md`.
 
 **P4. discopt.** Pass the flag in its chunked build (discopt#2324).
 

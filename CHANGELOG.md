@@ -10,6 +10,34 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`pounce.NlProblemBuilder(n, ..., keep_expressions=False)` tapes each
+  chunk as it is added and frees its trees at once (gh#1261).** The builder
+  before this kept every row's tree until `build` taped them all. That was
+  the last copy of the whole model alive at once, and on glibc the freed
+  trees were left behind as stranded heap.
+  - **Unchanged.** The problem is the one `build(objective,
+    keep_expressions=False)` gives on a builder that kept its trees, bit for
+    bit: values, derivatives, both sparsity patterns, the shared-prelude
+    tape and its gates, and solves. The default stays `True`.
+  - **New behaviour on such a builder.** `build(..., keep_expressions=True)`
+    raises, before consuming the builder. A non-finite bound is refused when
+    its chunk is added, not at `build`.
+  - **Measured.** Rows shaped like discopt#2293's reproducer (N steps × 28
+    states, linear parts via `con_linear`), one step per chunk, N = 8192,
+    against the same builder keeping its trees and dropping them at `build`
+    (`python/benchmarks/builder_memory_probe.py`, one process per run):
+
+    | | peak RSS | heap held after | stranded after |
+    |---|---:|---:|---:|
+    | nonlinear rows | 1421 → 902 B/row | 1356 → 801 | 647 → 90 |
+    | shared kinetics rows | 1461 → 1169 B/row | 1438 → 1094 | 527 → 182 |
+
+    N = 2048 agrees to within 1%, except shared rows' stranded heap (156).
+    Heap in use after the build is the same within 0.5% (~710 and ~912
+    B/row).
+  - **Rust API.** `pounce_nl::nl_reader::NlTnlpBuilder` (`new`,
+    `check_rows`, `add_rows`, `check_objective`, `finish`) is the same thing
+    for a Rust frontend.
 - **`sqp_qp_presolve`: exact doubleton-equality presolve of the SQP step
   QPs (gh#1344).** Opt-in (default `no`), for `algorithm=active-set-sqp`,
   the crossover's step-3 QP and step-4 SQP, and `ipm_sqp_handover`. Fixed

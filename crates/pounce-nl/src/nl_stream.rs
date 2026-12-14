@@ -154,21 +154,16 @@ impl NlTnlpBuilder {
         self.g_l.len()
     }
 
-    /// Append a chunk of rows: row `i` is `g_l[i] <= rows[i](x) +
-    /// sum(c * x[j] for (j, c) in con_linear[i]) <= g_u[i]`. `con_linear`,
-    /// if given, has one entry per row; `con_names` must be given for every
-    /// chunk or for none.
-    ///
-    /// The chunk is checked in full before anything is stored, so a refused
-    /// chunk leaves the builder as it was. On success the rows are taped and
-    /// their trees freed before this returns.
-    pub fn add_rows(
-        &mut self,
-        rows: Vec<Expr>,
-        g_l: Vec<Number>,
-        g_u: Vec<Number>,
-        con_linear: Option<Vec<Vec<(usize, Number)>>>,
-        con_names: Option<Vec<String>>,
+    /// Check a chunk as [`Self::add_rows`] would, without adding it: the
+    /// lengths, every linear index and coefficient, the names rule, the
+    /// bounds, and every row's variable indices.
+    pub fn check_rows(
+        &self,
+        rows: &[Expr],
+        g_l: &[Number],
+        g_u: &[Number],
+        con_linear: Option<&[Vec<(usize, Number)>]>,
+        con_names: Option<&[String]>,
     ) -> Result<(), String> {
         let k = rows.len();
         let first = self.m();
@@ -182,7 +177,7 @@ impl NlTnlpBuilder {
         };
         check("g_l", g_l.len())?;
         check("g_u", g_u.len())?;
-        if let Some(lin) = &con_linear {
+        if let Some(lin) = con_linear {
             check("con_linear", lin.len())?;
             for (i, row) in lin.iter().enumerate() {
                 for &(j, c) in row {
@@ -199,7 +194,7 @@ impl NlTnlpBuilder {
                 }
             }
         }
-        if let Some(names) = &con_names {
+        if let Some(names) = con_names {
             check("con_names", names.len())?;
         }
         if k == 0 {
@@ -210,13 +205,12 @@ impl NlTnlpBuilder {
                 "{ctx}: con_names must be given for every chunk or for none"
             ));
         }
-        let (mut g_l, mut g_u) = (g_l, g_u);
-        for (i, v) in g_l.iter_mut().enumerate() {
-            *v = finite_bound_or_err(&format!("g_l[{}]", first + i), *v, true)
+        for (i, v) in g_l.iter().enumerate() {
+            finite_bound_or_err(&format!("g_l[{}]", first + i), *v, true)
                 .map_err(|e| format!("{ctx}: {e}"))?;
         }
-        for (i, v) in g_u.iter_mut().enumerate() {
-            *v = finite_bound_or_err(&format!("g_u[{}]", first + i), *v, false)
+        for (i, v) in g_u.iter().enumerate() {
+            finite_bound_or_err(&format!("g_u[{}]", first + i), *v, false)
                 .map_err(|e| format!("{ctx}: {e}"))?;
         }
         let mut seen: std::collections::HashSet<*const Expr> = std::collections::HashSet::new();
@@ -224,9 +218,44 @@ impl NlTnlpBuilder {
             validate_expr(row, self.n, &mut seen)
                 .map_err(|e| format!("{ctx}: constraint {} {e}", first + i))?;
         }
-        drop(seen);
+        Ok(())
+    }
+
+    /// Append a chunk of rows: row `i` is `g_l[i] <= rows[i](x) +
+    /// sum(c * x[j] for (j, c) in con_linear[i]) <= g_u[i]`. `con_linear`,
+    /// if given, has one entry per row; `con_names` must be given for every
+    /// chunk or for none.
+    ///
+    /// The chunk is checked in full before anything is stored, so a refused
+    /// chunk leaves the builder as it was. On success the rows are taped and
+    /// their trees freed before this returns.
+    pub fn add_rows(
+        &mut self,
+        rows: Vec<Expr>,
+        g_l: Vec<Number>,
+        g_u: Vec<Number>,
+        con_linear: Option<Vec<Vec<(usize, Number)>>>,
+        con_names: Option<Vec<String>>,
+    ) -> Result<(), String> {
+        self.check_rows(
+            &rows,
+            &g_l,
+            &g_u,
+            con_linear.as_deref(),
+            con_names.as_deref(),
+        )?;
+        let k = rows.len();
+        if k == 0 {
+            return Ok(());
+        }
+        let first = self.m();
 
         // Checked: from here nothing fails.
+        let bound = |v: Number, lower: bool| {
+            finite_bound_or_err("", v, lower).expect("checked by check_rows")
+        };
+        let g_l = g_l.into_iter().map(|v| bound(v, true));
+        let g_u = g_u.into_iter().map(|v| bound(v, false));
         self.with_names = Some(con_names.is_some());
         self.con_names.extend(con_names.unwrap_or_default());
         self.g_l.extend(g_l);
@@ -354,6 +383,18 @@ impl NlTnlpBuilder {
             jac_nnz,
         } = self;
         let m = g_l.len();
+        // Grown a chunk at a time, so up to twice their length; the one-call
+        // build collects each at its exact size, and the problem keeps them.
+        let (mut g_l, mut g_u, mut con_names) = (g_l, g_u, con_names);
+        let (mut con_linear, mut con_nonlinear) = (con_linear, con_nonlinear);
+        let (mut row_start, mut lin_folded) = (row_start, lin_folded);
+        g_l.shrink_to_fit();
+        g_u.shrink_to_fit();
+        con_names.shrink_to_fit();
+        con_linear.shrink_to_fit();
+        con_nonlinear.shrink_to_fit();
+        row_start.shrink_to_fit();
+        lin_folded.shrink_to_fit();
 
         let mut obj_body = NlBody::Tree(objective);
         if use_quadratic {

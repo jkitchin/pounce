@@ -575,6 +575,9 @@ impl LoweredSummands {
             end = start;
         }
         debug_assert_eq!(end, 0);
+        // `direct` grew a chunk at a time, so its capacity can be up to
+        // twice what the tapes hold; the one-call build's arena is exact.
+        ops.shrink_to_fit();
         let mut tape_off: Vec<u32> = Vec::with_capacity(n + 1);
         let mut at = 0usize;
         tape_off.push(0);
