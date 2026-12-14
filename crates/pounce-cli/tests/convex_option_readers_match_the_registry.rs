@@ -184,6 +184,10 @@ const PROBES: &[(&str, &[Probe])] = &[
         "sqp_qp_certify_second_order",
         &[Probe::Str("yes"), Probe::Str("no")],
     ),
+    (
+        "sqp_qp_schur_stable_indefinite",
+        &[Probe::Str("yes"), Probe::Str("no")],
+    ),
 ];
 
 #[test]

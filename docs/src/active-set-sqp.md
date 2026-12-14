@@ -199,6 +199,7 @@ only on the SQP path.
 | `sqp_qp_use_homotopy`                       | `no`     | trace the parametric homotopy on a cold QP solve             |
 | `sqp_qp_use_schur_updates`                  | by size  | absorb working-set changes as rank-2 Schur updates; unset, on when `n + m ≥ 500` (warm, Hessian not PSD: and `< 5000`) |
 | `sqp_qp_max_schur_updates_before_refactor`  | `50`     | updates to absorb before refactoring (Schur path only)       |
+| `sqp_qp_schur_stable_indefinite`            | `no`     | keep the stable `K_max` pattern when the Hessian is not PSD (Schur path only) |
 
 Three of these are worth more than a table row.
 
@@ -246,6 +247,23 @@ analysis, and consecutive step QPs of the same size share the layout. On a
 40 000-variable test QP this took the first solve from about 2.8 s to 0.7 s.
 Where the pattern would carry much more fill than the solver needs (many
 dense inequality rows near their bounds), it is dropped after one comparison.
+
+A step QP whose Hessian is not declared PSD gets the pattern-stable `K_max`
+only with **`sqp_qp_schur_stable_indefinite yes`** (gh#1354). Without it,
+each reset of such a QP factors a `K_max` whose pattern follows the working
+set, so the linear solver repeats its symbolic analysis every time. With
+`feral_ordering=amd` that is cheap. With `feral_ordering=metis` it is most of
+the factorization: on a 20 000 × 10 000 indefinite QP the Schur pass took
+16.1 s (14 factorizations, nearly all of it METIS) and 0.9 s with the option,
+at the same objective. On a 77 342-variable collocation model's crossover
+step-3 QP, the reporter measured 14.7 s per factorization fall to 2.9 s, and
+the step went from `TimeLimit` to `Optimal` within
+`ipm_sqp_handover_time_ratio 2.0`. It is off by default because on an
+indefinite QP the stable layout's inertia fallbacks add factorizations (67 to
+75 on the test toy, while analyses go from 21 to 3), which only a costly
+ordering pays back. A warm step QP that large whose Hessian is not PSD is on
+the refactor path anyway unless `sqp_qp_use_schur_updates yes` is set, so the
+option matters only together with that.
 
 Left unset, it follows the size of the step QP: on when `n + m ≥ 500`,
 off below (gh#1054). Measured on all 138 Maros-Mészáros problems through

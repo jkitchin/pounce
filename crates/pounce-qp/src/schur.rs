@@ -479,6 +479,7 @@ impl SchurState {
         working: &WorkingSet,
         prior: Option<&SchurLayout>,
         backend_reports_fill: bool,
+        allow_indefinite: bool,
     ) -> Self {
         // gh#1345 review 5: the stable layout only where it is measured to
         // win — a PSD Hessian, on a backend whose fill the reset can check
@@ -488,9 +489,15 @@ impl SchurState {
         // factorization somewhere else; warm indefinite step QPs this size
         // are on the refactor path by default anyway
         // (`qp_schur_indefinite_max_dim`, 5000).
+        //
+        // gh#1354: `allow_indefinite` (`QpOptions::schur_stable_indefinite`)
+        // lifts the PSD half of the gate for a caller who forced Schur
+        // updates on such a QP, where `main`'s layout repeats the symbolic
+        // analysis at every reset and a METIS analysis costs more than the
+        // factorizations the stable layout adds.
         if qp.n + qp.m < crate::solver::SOFT_DROP_MIN_DIM
             || x.len() != qp.n
-            || qp.hessian_inertia != crate::HessianInertia::Psd
+            || (qp.hessian_inertia != crate::HessianInertia::Psd && !allow_indefinite)
             || !backend_reports_fill
         {
             return Self::for_problem(qp);

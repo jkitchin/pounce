@@ -424,13 +424,25 @@ chunks instead. Each chunk is copied into the problem's own compact form
 when it is added, so the caller can drop it before building the next:
 
 ```python
-b = pounce.NlProblemBuilder(n, x_l=x_l, x_u=x_u, x0=x0)
+b = pounce.NlProblemBuilder(n, x_l=x_l, x_u=x_u, x0=x0, keep_expressions=False)
 for k in range(steps):
     rows, lo, hi, lin = rows_of_step(k)          # this step's NlExpr
     b.add_constraints(rows, g_l=lo, g_u=hi, con_linear=lin)
     del rows                                     # freed now
-p = b.build(objective, keep_expressions=False)
+p = b.build(objective)
 ```
+
+With `keep_expressions=False` **on the builder**, each chunk is taped as it
+is added and its trees are freed at once, so the problem never holds every
+row's tree. The result is the one `build(objective, keep_expressions=False)`
+on a builder that kept them gives, bit for bit: every value, derivative,
+sparsity pattern and solve. A builder made this way refuses
+`build(..., keep_expressions=True)`, since it has nothing left to keep. It
+also screens each chunk's bounds when the chunk is added, rather than at
+`build`. On discretized kinetics rows, one time step per chunk, it cut peak
+RSS by 20–37% against keeping the trees until `build`, and left 0.09–0.18
+KiB/row stranded instead of 0.53–0.65
+([gh#1261](https://github.com/jkitchin/pounce/issues/1261)).
 
 **Put every row that shares a subexpression in the same chunk**, a time
 step's rows together for instance; the last paragraph of this section says
@@ -441,7 +453,8 @@ why.
 variable indices included, before it keeps anything: a refused chunk leaves
 the builder as it was. `con_names` must be
 passed for every chunk or for none. `build` takes the objective and the
-remaining options, and consumes the builder. On discretized kinetics rows,
+remaining options, and consumes the builder; its `keep_expressions` defaults
+to the builder's. On discretized kinetics rows,
 one time step per chunk cut peak RSS by a third to a half and left half as
 much heap stranded after the build.
 

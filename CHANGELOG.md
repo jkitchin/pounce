@@ -10,6 +10,46 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`sqp_qp_schur_stable_indefinite`: the pattern-stable Schur `K_max` for
+  step QPs whose Hessian is not PSD (gh#1354).** Opt-in (default `no`). The
+  gh#1345 layout, which lets every reset of a Schur pass reuse one symbolic
+  analysis, was gated to PSD Hessians, so an exact-Hessian step QP with
+  `sqp_qp_use_schur_updates yes` repeated the analysis at every reset. Under
+  `feral_ordering=metis` that dominated the solve: a 20 000 × 10 000
+  indefinite QP's Schur pass takes 16.1 s without the option and 0.9 s with
+  it, at the same objective, and the reporter's collocation crossover step-3
+  QP went from 14.7 s to 2.9 s per factorization and from `TimeLimit` to
+  `Optimal`. Off by default because the stable layout's inertia fallbacks add
+  factorizations on an indefinite QP (67 to 75 on the test toy), which a
+  cheap AMD analysis does not pay back.
+- **`pounce.NlProblemBuilder(n, ..., keep_expressions=False)` tapes each
+  chunk as it is added and frees its trees at once (gh#1261).** The builder
+  before this kept every row's tree until `build` taped them all. That was
+  the last copy of the whole model alive at once, and on glibc the freed
+  trees were left behind as stranded heap.
+  - **Unchanged.** The problem is the one `build(objective,
+    keep_expressions=False)` gives on a builder that kept its trees, bit for
+    bit: values, derivatives, both sparsity patterns, the shared-prelude
+    tape and its gates, and solves. The default stays `True`.
+  - **New behaviour on such a builder.** `build(..., keep_expressions=True)`
+    raises, before consuming the builder. A non-finite bound is refused when
+    its chunk is added, not at `build`.
+  - **Measured.** Rows shaped like discopt#2293's reproducer (N steps × 28
+    states, linear parts via `con_linear`), one step per chunk, N = 8192,
+    against the same builder keeping its trees and dropping them at `build`
+    (`python/benchmarks/builder_memory_probe.py`, one process per run):
+
+    | | peak RSS | heap held after | stranded after |
+    |---|---:|---:|---:|
+    | nonlinear rows | 1421 → 902 B/row | 1356 → 801 | 647 → 90 |
+    | shared kinetics rows | 1461 → 1169 B/row | 1438 → 1094 | 527 → 182 |
+
+    N = 2048 agrees to within 1%, except shared rows' stranded heap (156).
+    Heap in use after the build is the same within 0.5% (~710 and ~912
+    B/row).
+  - **Rust API.** `pounce_nl::nl_reader::NlTnlpBuilder` (`new`,
+    `check_rows`, `add_rows`, `check_objective`, `finish`) is the same thing
+    for a Rust frontend.
 - **`sqp_qp_presolve`: exact doubleton-equality presolve of the SQP step
   QPs (gh#1344).** Opt-in (default `no`), for `algorithm=active-set-sqp`,
   the crossover's step-3 QP and step-4 SQP, and `ipm_sqp_handover`. Fixed
@@ -565,6 +605,34 @@ changes.
   1 non-optimal) to none, and the active-set route from 1 to none. All four
   of the issue's models now solve to the optimum on both `auto` and
   `qp-active-set`.
+- **`NlProblemBuilder(keep_expressions=False)` no longer leaves a larger
+  macOS footprint than the builder that keeps trees (gh#1356).** On models
+  whose summands reach shared bodies, the taping builder's summand form
+  store (80 MiB at 229k rows) was one `Vec` grown a chunk at a time and
+  dropped whole after the flat tapes were laid out. macOS keeps freed large
+  blocks resident for reuse, nothing later asked for blocks that size, and
+  the process kept them: about 300–430 B/row above the tree-keeping builder,
+  though less heap was in use. The store now grows 4× at a time, so the
+  blocks its growth frees add up to a third of it rather than all of it, and
+  `into_flat_tapes` shrinks it in place a MiB at a time as it replays it,
+  which hands the pages back at once. The replay scratch, two `u32` per body
+  in the whole model, is also kept across chunks instead of being made,
+  zeroed and freed in every `add_rows` (an `O(bodies)` cost per chunk). On
+  `python/benchmarks/builder_memory_probe.py` (N = 8192, 229,376 rows,
+  macOS arm64, physical footprint after the build, B/row, two runs):
+
+  | shape, steps per chunk | trees | taped before | taped after |
+  |---|---:|---:|---:|
+  | shared, 1 | 1040–1100 | 1440–1473 | 1138–1173 |
+  | shared, 37 | 1106–1117 | 1451–1460 | 1165–1173 |
+  | nonlinear, 1 | 935–959 | 666–673 | 674 |
+  | nonlinear, 37 | 953–961 | 673–681 | 681 |
+
+  The rest of the `shared` gap is recorded in
+  `dev-notes/known-limitations.md`. Nothing the problem holds or evaluates
+  changes. The probe now runs on macOS too (`malloc_zone_statistics`,
+  `proc_pid_rusage`'s footprint, `vmmap`'s `MALLOC_LARGE (empty)`) and takes
+  `STEPS` steps per chunk.
 - **`qp-ipm` and `auto` no longer report an unbounded convex QP as solved
   (gh#1351).** On small integer QPs unbounded along the null space of an
   exactly singular, large `P`, the interior point ran off along the ray to
