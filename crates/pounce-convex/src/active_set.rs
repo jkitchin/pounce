@@ -479,6 +479,13 @@ where
         // over on the strength of the wrong problem's numbers.
         retry.sol.status =
             reverify_after_unscale(retry.sol.status, &mut retry.sol, prob, opts, make_backend);
+        // The same last test as an unscaled attempt's verdict (see
+        // [`ray_survives_cleaning`]), against the original problem.
+        if retry.sol.status == QpStatus::DualInfeasible
+            && unclean_ray_verdict(prob, &retry.sol.x, None, make_backend)
+        {
+            retry.sol.status = QpStatus::NumericalFailure;
+        }
         spent += retry.sol.iters;
         // Keep the original failure when the retry also fails, so the reported
         // status describes the attempt made on the problem as the user posed it.
@@ -1241,6 +1248,15 @@ where
         sol.z_lb = vec![0.0; n];
         sol.z_ub = vec![0.0; n];
         sol.status = QpStatus::PrimalInfeasible;
+    }
+    // Every `DualInfeasible` this attempt reports carries its ray in `x`, and
+    // the ray has to survive cleaning: a direction that only fits inside the
+    // certificate's slack is not a ray (see [`ray_survives_cleaning`]).
+    if sol.status == QpStatus::DualInfeasible
+        && unclean_ray_verdict(prob, &sol.x, qsol.unbounded_ray.as_deref(), make_backend)
+    {
+        debug_trace(|| "DualInfeasible ray does not survive cleaning -> NumericalFailure".into());
+        sol.status = QpStatus::NumericalFailure;
     }
     debug_trace(|| {
         format!(
@@ -2364,6 +2380,270 @@ where
     }
     None
 }
+
+/// Does the ray `d` that earned a `DualInfeasible` verdict survive being
+/// cleaned of noise? The last test every unboundedness verdict this crate
+/// reports passes (both engines).
+///
+/// # Why the slack test is not enough
+///
+/// [`ray_certifies_unbounded`] holds `Ad`, `Gd` and the bounds to a slack of
+/// `1e-7·‖d‖∞`, because the rays it judges come out of finite-precision
+/// computations and carry noise about that size in every component. Within
+/// that slack a direction that leaves the feasible set *slowly* looks the same
+/// as a noisy ray. On the LP `min −x₀` with `x₁ + ε·x₀ ≤ h`, `x ≥ 0` (bounded:
+/// `x₀* = h/ε`), `d = (1, 0)` gives `Gd = ε`, inside the slack for every
+/// `ε ≤ 1e-7`, so the IPM reported it unbounded at default options for
+/// `ε = 1e-8, h = 1`, whose optimum is `x₀ = 1e8`, and the active set did at
+/// `ε = 1e-9`. No rule that only compares against a slack can separate the
+/// two: the error a noisy ray's components make in a row depends on all of
+/// the row's coefficients, so the wedge's `ε·d₀` is within it.
+///
+/// # The test
+///
+/// What separates them is whether a *true* ray lies within the noise of `d`.
+/// A ray needs only `Ad = 0`, `Gd ≤ 0` and to stay on the open side of each
+/// finite bound, so a constraint `u = d/‖d‖∞` satisfies, even barely,
+/// constrains nothing, and one it *leaves*, however slightly, must hold with
+/// equality. So `u` is projected onto `null(C)`, `C` the equality rows plus
+/// every inequality row and bound `u` leaves (above round-off: `1e-15` of the
+/// terms summed into the row, any negative value at a bound), each row scaled
+/// to unit size. Holding one constraint can push the projection across
+/// another (the wedge's row, held alone, tilts `w` below `x₁ ≥ 0`), so what
+/// the projection newly leaves is added and it is projected again, until
+/// nothing new is left ([`CLEAN_ROUNDS`] at most). For a zero-curvature ray
+/// the projection also removes `range(P)`; for a negative-curvature ray it
+/// does not, since that ray is not meant to lie in `null(P)`.
+///
+/// A noisy genuine ray moves by about its noise, `~1e-7`. The wedge's `C`
+/// ends up holding the row and the bound on `x₁`, whose only common null
+/// vector is `0`, so `u` moves by `1`. The mirror case `x₁ − ε·x₀ ≤ h` is
+/// unbounded along `(1, 0)`, which satisfies the row strictly (`Gd = −ε`):
+/// nothing is held and the verdict stands at every `ε`. The verdict stands
+/// only when `u` moved by at most [`CLEAN_MOVE_TOL`] and the cleaned
+/// direction passes [`ray_certifies_unbounded`] itself.
+///
+/// The cost is a factorization of size `n + |C|` per round, paid only on a
+/// `DualInfeasible` verdict. A direction is judged *not* clean when the
+/// factorization fails or the rounds run out, so the failure mode is a
+/// missing verdict, never a wrong one.
+pub(crate) fn ray_survives_cleaning<F>(prob: &QpProblem, d: &[f64], make_backend: &mut F) -> bool
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    use pounce_common::types::Index;
+    let n = prob.n;
+    if d.len() != n || d.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let dn = inf_norm(d);
+    if dn == 0.0 {
+        return false;
+    }
+    let u: Vec<f64> = d.iter().map(|v| v / dn).collect();
+    if !ray_certifies_unbounded(prob, &u) {
+        return false;
+    }
+
+    let mut a_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); prob.m_eq()];
+    for t in &prob.a {
+        a_rows[t.row].push((t.col, t.val));
+    }
+    let mut g_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); prob.m_ineq()];
+    for t in &prob.g {
+        g_rows[t.row].push((t.col, t.val));
+    }
+    let has_lb: Vec<bool> = (0..n).map(|j| prob.lb_of(j) > crate::qp::NEG_INF).collect();
+    let has_ub: Vec<bool> = (0..n).map(|j| prob.ub_of(j) < crate::qp::POS_INF).collect();
+
+    let mut pu = vec![0.0; n];
+    prob.p_mul(&u, &mut pu);
+    let curvature: f64 = u.iter().zip(&pu).map(|(a, b)| a * b).sum();
+    let p_scale = p_inf_scale(prob);
+    let use_p = curvature >= -1e-8 * p_scale && p_scale > 0.0;
+    let delta = 1e-10 * p_scale.max(1.0);
+    // Round-off floor for "leaves", relative to the terms summed into the row:
+    // that is what a dot product's rounding error scales with. Relative to the
+    // row's *norm* it would hide the wedge again, whose `(ε, 1)·(1, 0) = ε` is
+    // exact however small `ε` is. Holding a constraint that only read positive
+    // by rounding is harmless (the projection then makes it exactly `0`), so
+    // the floor errs low; a bound is left at any strictly negative value.
+    const LEAVE_TOL: f64 = 1e-15;
+
+    // Which inequality rows and bounds `w` leaves, however slightly. A ray
+    // needs only `Gw ≤ 0` and to stay on the open side of each finite bound,
+    // so a constraint it satisfies, even barely, constrains nothing; one it
+    // leaves is held at equality.
+    let leaves = |w: &[f64], held_g: &mut [bool], held_b: &mut [bool]| -> bool {
+        let mut grew = false;
+        for (i, row) in g_rows.iter().enumerate() {
+            let (gw, terms) = row.iter().fold((0.0, 0.0), |(s, t), &(j, v)| {
+                (s + v * w[j], t + (v * w[j]).abs())
+            });
+            if !held_g[i] && gw > LEAVE_TOL * terms {
+                held_g[i] = true;
+                grew = true;
+            }
+        }
+        for j in 0..n {
+            if !held_b[j] && ((has_lb[j] && w[j] < 0.0) || (has_ub[j] && w[j] > 0.0)) {
+                held_b[j] = true;
+                grew = true;
+            }
+        }
+        grew
+    };
+
+    // `[[I + P/δ, Cᵀ], [C, −ρI]]`, `C` the equality rows and the held rows
+    // and bounds, each scaled to unit infinity norm: the projection in the
+    // metric `I + P/δ`, which damps `range(P)` by `δ/(λ + δ)` per solve and
+    // keeps `null(P)`. `ρ` has to sit below the squared singular values of
+    // `C` that carry the answer: the wedge's held row `(ε, 1)` and bound
+    // `(0, 1)` are independent only at `σ² ≈ ε²`, and a `ρ` above that
+    // projects onto the wrong space. Rows that are exactly dependent (a bound
+    // and a row that say the same thing) make the matrix singular at `ρ → 0`,
+    // so the smallest `ρ` that factors is used.
+    let project = |held_g: &[bool], held_b: &[bool], make_backend: &mut F| -> Option<Vec<f64>> {
+        let mut c_rows: Vec<Triplet> = Vec::new();
+        let mut m = 0usize;
+        let mut push_row = |row: &[(usize, f64)]| {
+            let nrm = row.iter().fold(0.0_f64, |a, &(_, v)| a.max(v.abs()));
+            if nrm > 0.0 {
+                c_rows.extend(row.iter().map(|&(j, v)| Triplet::new(m, j, v / nrm)));
+                m += 1;
+            }
+        };
+        for row in &a_rows {
+            push_row(row);
+        }
+        for (row, &h) in g_rows.iter().zip(held_g) {
+            if h {
+                push_row(row);
+            }
+        }
+        for (j, &h) in held_b.iter().enumerate() {
+            if h {
+                push_row(&[(j, 1.0)]);
+            }
+        }
+        if m == 0 && !use_p {
+            return Some(u.clone());
+        }
+        let dim = n + m;
+        let factor = |rho: f64, make_backend: &mut F| {
+            let mut entries: std::collections::BTreeMap<(usize, usize), f64> =
+                (0..n).map(|i| ((i, i), 1.0)).collect();
+            if use_p {
+                for t in &prob.p_lower {
+                    let key = if t.row >= t.col {
+                        (t.row, t.col)
+                    } else {
+                        (t.col, t.row)
+                    };
+                    *entries.entry(key).or_insert(0.0) += t.val / delta;
+                }
+            }
+            for t in &c_rows {
+                *entries.entry((n + t.row, t.col)).or_insert(0.0) += t.val;
+            }
+            for i in 0..m {
+                entries.insert((n + i, n + i), -rho);
+            }
+            let (mut airn, mut ajcn, mut vals) = (vec![], vec![], vec![]);
+            for ((r, c), v) in entries {
+                airn.push((r + 1) as Index);
+                ajcn.push((c + 1) as Index);
+                vals.push(v);
+            }
+            pounce_linsol::Factorization::new(dim as Index, airn, ajcn, vals, make_backend()).ok()
+        };
+        // `(I + P/δ)w + Cᵀμ = w_prev, Cw = ρμ`, twice, as in
+        // `constrained_recession_rescue`.
+        let solve = |fact: &mut pounce_linsol::Factorization| -> Option<Vec<f64>> {
+            let mut w = u.clone();
+            for _ in 0..2 {
+                let mut rhs = vec![0.0; dim];
+                rhs[..n].copy_from_slice(&w);
+                if fact.solve_one(&mut rhs).is_err() || rhs[..n].iter().any(|v| !v.is_finite()) {
+                    return None;
+                }
+                w = rhs[..n].to_vec();
+            }
+            Some(w)
+        };
+        [1e-32, 1e-24, 1e-16, 1e-12]
+            .into_iter()
+            .find_map(|rho| factor(rho, make_backend).and_then(|mut f| solve(&mut f)))
+    };
+
+    // Hold what `u` leaves, project, and repeat with whatever the projection
+    // newly leaves: holding one row can push `w` across another (the wedge's
+    // row, held alone, tilts `w` below the bound on `x₁`). The held set only
+    // grows, so this ends; a ray still leaving something after
+    // [`CLEAN_ROUNDS`] is not judged clean (a missing verdict, not a wrong one).
+    let mut held_g = vec![false; prob.m_ineq()];
+    let mut held_b = vec![false; n];
+    leaves(&u, &mut held_g, &mut held_b);
+    let mut w = u.clone();
+    let mut settled = false;
+    for _ in 0..CLEAN_ROUNDS {
+        let Some(next) = project(&held_g, &held_b, make_backend) else {
+            return false;
+        };
+        w = next;
+        if !leaves(&w, &mut held_g, &mut held_b) {
+            settled = true;
+            break;
+        }
+    }
+    let moved = w
+        .iter()
+        .zip(&u)
+        .fold(0.0_f64, |a, (wi, ui)| a.max((wi - ui).abs()));
+    settled && moved <= CLEAN_MOVE_TOL && ray_certifies_unbounded(prob, &w)
+}
+
+/// Is a `DualInfeasible` verdict resting on a ray that does not survive
+/// cleaning? Judged on the directions the verdict can be resting on, `x` (where
+/// a verdict carries its ray, gh#1318) and the engine's own ray: `true` when
+/// one of them passes [`ray_certifies_unbounded`] as it stands and none
+/// survives [`ray_survives_cleaning`]. A verdict reached without either, by
+/// the negative-curvature screens that certify a direction they do not store,
+/// has nothing here to judge and is left alone.
+pub(crate) fn unclean_ray_verdict<F>(
+    prob: &QpProblem,
+    x: &[f64],
+    engine_ray: Option<&[f64]>,
+    make_backend: &mut F,
+) -> bool
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    let candidates: Vec<&[f64]> = std::iter::once(x)
+        .chain(engine_ray)
+        .filter(|d| {
+            d.len() == prob.n && d.iter().all(|v| v.is_finite()) && {
+                let dn = inf_norm(d);
+                dn > 0.0
+                    && ray_certifies_unbounded(prob, &d.iter().map(|v| v / dn).collect::<Vec<_>>())
+            }
+        })
+        .collect();
+    !candidates.is_empty()
+        && !candidates
+            .iter()
+            .any(|d| ray_survives_cleaning(prob, d, make_backend))
+}
+
+/// How far cleaning may move a unit ray before its verdict is withdrawn (see
+/// [`ray_survives_cleaning`]). A noisy genuine ray moves by about its noise,
+/// `1e-7`; a direction that only looked like a ray within the slack is
+/// projected to (near) `0` and moves by about `1`.
+const CLEAN_MOVE_TOL: f64 = 1e-4;
+
+/// Most projections [`ray_survives_cleaning`] makes before giving up on a ray
+/// whose projection keeps leaving another constraint.
+const CLEAN_ROUNDS: usize = 20;
 
 /// A factorization of `P + δI` (stored lower triangle, 1-based, the
 /// convention [`Factorization`](pounce_linsol::Factorization) takes).

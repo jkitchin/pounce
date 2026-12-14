@@ -459,7 +459,71 @@ where
     };
     let sol = demote_uncertified_sigma_optimum(sol, sigma_uncertified);
     let sol = demote_optimum_above_tol(prob, finite_or_failed(prob, sol), opts);
-    inaccurate_runaway_is_unbounded(prob, sol, &mut make_backend)
+    let sol = inaccurate_runaway_is_unbounded(prob, sol, &mut make_backend);
+    unclean_ray_resolved(prob, sol, opts, &mut make_backend)
+}
+
+/// The last test on a `DualInfeasible` verdict: its ray must survive cleaning
+/// ([`crate::active_set::ray_survives_cleaning`]).
+///
+/// The recession test inside the iteration holds `Gd` to a slack of
+/// `1e-7·‖d‖`, so a direction that leaves the feasible set slowly passes it:
+/// `min −x₀` with `x₁ + 1e-8·x₀ ≤ 1`, `x ≥ 0` (optimum `x₀ = 1e8`) came back
+/// `DualInfeasible` at default options, and so did every `ε ≤ 1e-7` of that
+/// family. Such a verdict is withdrawn and the question asked again of the
+/// direct driver on the equilibrated problem, where Ruiz scaling lifts the
+/// tiny coefficient that hid the row (the gh #293 cross-check, which was gated
+/// to `P ≠ 0` on the reasoning that an LP's unboundedness is exact; this
+/// family is the counterexample). Its answer is returned, with a
+/// `DualInfeasible` among them held to the same test: one that fails it is
+/// reported as `NumericalFailure`, never as unbounded. Costs one factorization
+/// on every `DualInfeasible`, and a re-solve only on one that fails.
+fn unclean_ray_resolved<F>(
+    prob: &QpProblem,
+    sol: QpSolution,
+    opts: &QpOptions,
+    make_backend: &mut F,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    if sol.status != QpStatus::DualInfeasible
+        || crate::debug_stop::requested()
+        || !crate::active_set::unclean_ray_verdict(prob, &sol.x, None, make_backend)
+    {
+        return sol;
+    }
+    if crate::deadline::expired() {
+        return QpSolution {
+            status: QpStatus::NumericalFailure,
+            ..sol
+        };
+    }
+    let pre_verify = crate::hsde_scalars::peek();
+    let (mut verify, verify_scalars) = crate::hsde_scalars::tracked(|| {
+        equilibrated_solve(prob, opts, /* use_hsde */ false, make_backend, None)
+    });
+    if verify.status == QpStatus::DualInfeasible
+        && crate::active_set::unclean_ray_verdict(prob, &verify.x, None, make_backend)
+    {
+        verify.status = QpStatus::NumericalFailure;
+    }
+    let solved = matches!(
+        verify.status,
+        QpStatus::Optimal | QpStatus::OptimalInaccurate | QpStatus::PrimalInfeasible
+    ) || verify.status == QpStatus::DualInfeasible;
+    if !solved && (verify.status == QpStatus::TimeLimit || !verify.obj.is_finite()) {
+        // The re-solve settled nothing and has no better point to offer (it ran
+        // out of budget, or broke down to a non-finite one): the first solve's
+        // point, without its verdict.
+        crate::hsde_scalars::set(pre_verify);
+        return QpSolution {
+            status: QpStatus::NumericalFailure,
+            ..sol
+        };
+    }
+    crate::hsde_scalars::set(verify_scalars);
+    verify
 }
 
 /// gh#1351: an `OptimalInaccurate` that is really a recession ray.

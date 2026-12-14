@@ -4954,10 +4954,12 @@ impl IpoptApplication {
             &qp_opts,
             || {
                 let mut f = self.make_backend_factory();
-                // `make_backend_factory` ships the workspace-default
-                // backend regardless of the choice passed, exactly as the
-                // SQP path's `build_sqp_with_backend` call does; naming
-                // `Feral` here keeps that visible rather than implicit.
+                // `make_backend_factory` honours the choice it is passed, so
+                // this asks for FERAL by name: crossover runs on FERAL
+                // whatever `linear_solver` says. Step 4's driver does too, by
+                // default rather than by name: `algorithm_builder_snapshot`
+                // does not carry `linear_solver`, so its builder keeps
+                // `AlgorithmBuilder`'s default, FERAL.
                 f(crate::alg_builder::LinearSolverChoice::Feral)
             },
             |step4_opts| {
