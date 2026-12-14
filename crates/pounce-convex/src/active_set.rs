@@ -4548,4 +4548,112 @@ mod tests {
             "a constraint violation is a constraint violation at any scale"
         );
     }
+
+    /// gh#1034 (review of the fix): the scaled retry's re-verification reaches
+    /// the constrained projection too. `reverify_after_unscale` sees only the
+    /// iterate the scaled solve ran off along; here that is the ray the engine
+    /// stopped with on each adversary instance, captured from the driver
+    /// (`(x, ray)` handed to `recession_rescue`). On each, the ray as it
+    /// stands and its `null(P)` projection are both rejected, so only the
+    /// constrained stage can re-earn the verdict; the boxed twin, which is
+    /// bounded, must not get one.
+    #[test]
+    fn reverify_after_unscale_reaches_the_constrained_projection() {
+        const INF: f64 = f64::INFINITY;
+        fn lower(p: &[&[f64]]) -> Vec<Triplet> {
+            let mut t = Vec::new();
+            for (i, row) in p.iter().enumerate() {
+                for (j, &v) in row.iter().enumerate().take(i + 1) {
+                    if v != 0.0 {
+                        t.push(Triplet::new(i, j, v));
+                    }
+                }
+            }
+            t
+        }
+        // Instance A of tests/issue1034_singular_qp_active_set_rows.rs.
+        let a = QpProblem {
+            n: 4,
+            p_lower: lower(&[
+                &[13., 9., 10., -2.],
+                &[9., 9., 6., -6.],
+                &[10., 6., 8., 0.],
+                &[-2., -6., 0., 8.],
+            ]),
+            c: vec![1., 1., 0., 3.],
+            a: vec![],
+            b: vec![],
+            g: vec![],
+            h: vec![],
+            lb: vec![-INF; 4],
+            ub: vec![INF, INF, 0., INF],
+        };
+        let ray_a = vec![
+            76744175.17646222,
+            -127906958.93751454,
+            0.0,
+            -76744175.68809012,
+        ];
+        // Instance B: an equality row, an inequality row, `x₁ ≤ 4`.
+        let b = QpProblem {
+            n: 3,
+            p_lower: lower(&[&[4., 6., -6.], &[6., 9., -9.], &[-6., -9., 9.]]),
+            c: vec![4., 2., 0.],
+            a: vec![
+                Triplet::new(0, 0, 2.),
+                Triplet::new(0, 1, -3.),
+                Triplet::new(0, 2, 3.),
+            ],
+            b: vec![-14.],
+            g: vec![
+                Triplet::new(0, 0, -1.),
+                Triplet::new(0, 1, 2.),
+                Triplet::new(0, 2, 2.),
+            ],
+            h: vec![1.],
+            lb: vec![-INF; 3],
+            ub: vec![INF, 4., INF],
+        };
+        let ray_b = vec![0.031249985675963543, -99999991.60443582, -99999991.62526916];
+
+        let opts = QpOptions::default();
+        for (name, prob, x) in [("A", &a, &ray_a), ("B", &b, &ray_b)] {
+            let mut mk = backend;
+            assert!(
+                !recession_ray_certifies(prob, x)
+                    && null_p_projection_rescue(prob, &[x.as_slice()], &mut mk).is_none(),
+                "{name}: an earlier stage reaches this input, so it does not test stage 2"
+            );
+            for scaled in [
+                QpStatus::NumericalFailure,
+                QpStatus::IterationLimit,
+                QpStatus::DualInfeasible,
+            ] {
+                let mut sol = empty_solution(prob.n, prob.m_eq(), prob.m_ineq(), scaled);
+                sol.x = x.clone();
+                let st = reverify_after_unscale(scaled, &mut sol, prob, &opts, &mut mk);
+                assert_eq!(st, QpStatus::DualInfeasible, "{name}, scaled {scaled:?}");
+                assert!(
+                    recession_ray_certifies(prob, &sol.x),
+                    "{name}, scaled {scaled:?}: reported x is not a certified ray: {:?}",
+                    sol.x
+                );
+            }
+
+            // The bounded twin: every variable boxed at 10.
+            let mut boxed = prob.clone();
+            boxed.lb = vec![-10.0; prob.n];
+            boxed.ub = prob.ub.iter().map(|&u| u.min(10.0)).collect();
+            for scaled in [QpStatus::NumericalFailure, QpStatus::DualInfeasible] {
+                let mut sol = empty_solution(boxed.n, boxed.m_eq(), boxed.m_ineq(), scaled);
+                sol.x = x.clone();
+                let st = reverify_after_unscale(scaled, &mut sol, &boxed, &opts, &mut mk);
+                assert_ne!(
+                    st,
+                    QpStatus::DualInfeasible,
+                    "{name} boxed, scaled {scaled:?}: a ray was invented for a bounded QP"
+                );
+            }
+        }
+    }
 }
