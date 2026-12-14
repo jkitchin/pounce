@@ -232,6 +232,22 @@ one-call build allocates them exactly. `finish` and `into_flat_tapes` now
 shrink them. A `Debug` comparison cannot see capacity, so only the probe
 guards this.
 
+**macOS (gh#1356).** The P3 measurement was glibc only. On macOS the same
+probe had the taping builder's physical footprint 300–430 B/row *above* the
+tree builder's on `shared` rows, though it held less heap: macOS keeps freed
+large blocks resident for reuse, and `sum_ops`, the summand form store, was
+the one large transient only this builder has. Grown by doubling, it freed
+blocks adding up to its whole size while chunks arrived, then freed its 80
+MiB block whole after `into_flat_tapes`; nothing later asked for blocks that
+size. It now grows 4× at a time (`LoweredSummands::push_form`) and is shrunk
+in place a MiB at a time as `into_flat_tapes` replays it
+(`release_forms_from`), which returns its pages at once. The replay scratch
+(`Replay`, two `u32` per body in the model) is also kept across chunks on the
+builder, instead of being allocated, zeroed and freed per `add_rows`. What
+was traced, what was tried and the remaining gap are in
+`dev-notes/known-limitations.md`; the probe now runs on macOS (`STEPS=` sets
+steps per chunk).
+
 ## API
 
 - **Rust** (`pounce-nl`): `NlTnlpBuilder::new(x_l, x_u, x0, var_names)`,
