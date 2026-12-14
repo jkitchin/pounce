@@ -1146,7 +1146,8 @@ fn schur_updates_on_a_stable_base_match_fresh_factors() {
 }
 
 /// gh#1345: below `SOFT_DROP_MIN_DIM` the layout is `for_problem`'s, every
-/// bounded variable with a slot and no stable pattern, whatever the point.
+/// bounded variable with a slot and no stable pattern, whatever the point —
+/// and whether or not an indefinite Hessian is let through (gh#1354).
 #[test]
 fn below_the_gate_the_layout_is_unchanged() {
     let mut rng = Rng(0x1345_0000_beef_0003);
@@ -1154,7 +1155,7 @@ fn below_the_gate_the_layout_is_unchanged() {
     let qp = rq.qp(HessianInertia::Indefinite);
     let w = WorkingSet::cold(8, 3);
     let x = vec![0.0; 8];
-    let at = SchurState::for_problem_at(&qp, &x, &w, None, true);
+    let at = SchurState::for_problem_at(&qp, &x, &w, None, true, true);
     let plain = SchurState::for_problem(&qp);
     assert!(!at.is_pattern_stable());
     assert!(at.layout().is_none());

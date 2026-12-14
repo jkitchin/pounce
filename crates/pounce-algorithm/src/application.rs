@@ -11871,7 +11871,8 @@ mod tests {
              sqp_qp_use_schur_updates yes\n\
              sqp_qp_max_schur_updates_before_refactor 12\n\
              sqp_qp_use_homotopy yes\n\
-             sqp_qp_certify_second_order yes\n",
+             sqp_qp_certify_second_order yes\n\
+             sqp_qp_schur_stable_indefinite yes\n",
         )
         .expect("every sqp_qp_* option must be registered (gh #360)");
 
@@ -11893,6 +11894,8 @@ mod tests {
         // live is `yes` — asserting the default would pass on a reader that
         // never ran.
         assert!(qp.certify_second_order);
+        // gh#1354. Off by default, so `yes` is the value that proves the wire.
+        assert!(qp.schur_stable_indefinite);
 
         // Untouched options must keep the SQP subproblem base, not be
         // overwritten with zeros by the "explicitly set" gate. That base is
@@ -11967,6 +11970,7 @@ mod tests {
             // Read by `apply_sqp_options`: it chooses how the SQP poses its
             // step QP, not how `pounce-qp` solves one (gh#1344).
             "sqp_qp_presolve".to_string(),
+            "sqp_qp_schur_stable_indefinite".to_string(),
             "sqp_qp_use_homotopy".to_string(),
             "sqp_qp_use_schur_updates".to_string(),
         ];

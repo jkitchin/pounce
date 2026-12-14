@@ -247,6 +247,30 @@ pub struct QpOptions {
     /// gated by this.
     pub schur_lean_backsolves: bool,
 
+    /// Keep the pattern-stable `K_max` of gh#1345 on a QP whose Hessian is
+    /// not declared PSD (`Indefinite` or `Unknown`), gh#1354. Without it
+    /// [`crate::schur::SchurState::for_problem_at`] builds such a QP the
+    /// layout whose pattern changes with the working set, so every reset of
+    /// a Schur pass repeats the linear solver's symbolic analysis. With a
+    /// nested-dissection ordering that analysis is the whole cost: on the
+    /// reporter's 20 000 × 10 000 indefinite QP under FERAL + METIS it took
+    /// the pass from 16.1 s to 0.9 s at the same objective and the same
+    /// working-set changes, and on their 77 342-variable collocation step-3
+    /// QP from 14.7 s to 2.9 s per factorization.
+    ///
+    /// **Off by default**, on measurement (gh#1345 review 5): on the
+    /// synthetic indefinite toy of `tests/issue1345_schur_pattern_stability.rs`
+    /// the stable layout costs factorizations — negative curvature fails
+    /// inertia at resets in either layout, and the stable one's fallbacks
+    /// add some — while an AMD analysis is cheap enough that saving it does
+    /// not pay them back. Warm indefinite step QPs from `n + m ≥ 5000` are on
+    /// the refactor path by default anyway (`qp_schur_indefinite_max_dim`),
+    /// so this matters to a caller who has forced Schur updates on
+    /// (`sqp_qp_use_schur_updates yes`) for an indefinite QP that large.
+    /// Every other gate of the stable layout (size, a backend that reports
+    /// its fill) still applies. Option `sqp_qp_schur_stable_indefinite`.
+    pub schur_stable_indefinite: bool,
+
     /// Seed the l1-elastic phase 1 at the pinned warm-start point, not at
     /// the origin, when [`crate::QpSolver::solve_with_working_set`]'s hint
     /// pins to an infeasible point the pin repair cannot rescue (gh#1206
@@ -483,6 +507,7 @@ impl Default for QpOptions {
             use_schur_updates: false,
             schur_drop_inertia_test: true,
             schur_lean_backsolves: false,
+            schur_stable_indefinite: false,
             elastic_seed_from_hint: false,
             use_homotopy: false,
             expand_tol_initial: 1e-12,
@@ -581,6 +606,7 @@ pub struct ActiveSetOverrides {
     pub use_homotopy: Option<bool>,
     pub max_schur_updates_before_refactor: Option<u32>,
     pub certify_second_order: Option<bool>,
+    pub schur_stable_indefinite: Option<bool>,
 }
 
 impl ActiveSetOverrides {
@@ -617,6 +643,9 @@ impl ActiveSetOverrides {
         }
         if let Some(v) = self.certify_second_order {
             o.certify_second_order = v;
+        }
+        if let Some(v) = self.schur_stable_indefinite {
+            o.schur_stable_indefinite = v;
         }
     }
 
@@ -730,6 +759,15 @@ impl ActiveSetOverrides {
         if explicitly_set {
             parsed.certify_second_order =
                 Some(options.get_bool_value("sqp_qp_certify_second_order", "")?.0);
+        }
+
+        let (_, explicitly_set) = options.get_string_value("sqp_qp_schur_stable_indefinite", "")?;
+        if explicitly_set {
+            parsed.schur_stable_indefinite = Some(
+                options
+                    .get_bool_value("sqp_qp_schur_stable_indefinite", "")?
+                    .0,
+            );
         }
 
         Ok(parsed)
