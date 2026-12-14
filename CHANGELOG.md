@@ -10,6 +10,18 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`sqp_qp_schur_stable_indefinite`: the pattern-stable Schur `K_max` for
+  step QPs whose Hessian is not PSD (gh#1354).** Opt-in (default `no`). The
+  gh#1345 layout, which lets every reset of a Schur pass reuse one symbolic
+  analysis, was gated to PSD Hessians, so an exact-Hessian step QP with
+  `sqp_qp_use_schur_updates yes` repeated the analysis at every reset. Under
+  `feral_ordering=metis` that dominated the solve: a 20 000 × 10 000
+  indefinite QP's Schur pass takes 16.1 s without the option and 0.9 s with
+  it, at the same objective, and the reporter's collocation crossover step-3
+  QP went from 14.7 s to 2.9 s per factorization and from `TimeLimit` to
+  `Optimal`. Off by default because the stable layout's inertia fallbacks add
+  factorizations on an indefinite QP (67 to 75 on the test toy), which a
+  cheap AMD analysis does not pay back.
 - **`sqp_qp_presolve`: exact doubleton-equality presolve of the SQP step
   QPs (gh#1344).** Opt-in (default `no`), for `algorithm=active-set-sqp`,
   the crossover's step-3 QP and step-4 SQP, and `ipm_sqp_handover`. Fixed

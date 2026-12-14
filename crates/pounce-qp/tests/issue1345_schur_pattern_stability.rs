@@ -1348,3 +1348,68 @@ fn a_pass_with_the_stable_layout_off_hands_on_the_trimmed_bound_slots() {
         "solve 2 did not start from the trimmed bound slots"
     );
 }
+
+/// gh#1354: `QpOptions::schur_stable_indefinite` lifts the PSD gate. On the
+/// indefinite toy of `factorizations_per_solve_stay_within_two_of_mains_layout`
+/// — the case review 5 gated off — the option off must still be `main`'s
+/// layout exactly, and on it must reach the same point on the stable layout
+/// with fewer symbolic analyses than `main`'s, which is what the option is
+/// for: under a METIS ordering each analysis is most of a factorization.
+/// Measured: `main`'s layout 67 factorizations / 21 analyses, option on
+/// 75 / 3 — the eight extra factorizations review 5 gated it off for.
+#[test]
+fn the_indefinite_opt_in_keeps_the_stable_layout_and_saves_analyses() {
+    let mut toy = Toy::new();
+    let mut hv = vec![2.0; toy.n];
+    for r in 1500..1520 {
+        hv[2 * r + 1] = -4.0;
+    }
+    toy.h.set_values(&hv);
+    let mut qp = toy.qp();
+    qp.hessian_inertia = HessianInertia::Indefinite;
+    let ws = toy.warm_start();
+
+    let solve = |hide_nnz: bool, allow: bool| {
+        let (mut solver, factored, _) = recording_full(None, ESymSolverStatus::Singular, hide_nnz);
+        let opts = QpOptions {
+            schur_stable_indefinite: allow,
+            ..schur_opts()
+        };
+        let sol = solver.solve(&qp, Some(&ws), &opts).unwrap();
+        assert_eq!(sol.status, QpStatus::Optimal);
+        let pats = factored.lock().unwrap().clone();
+        (sol, pats)
+    };
+
+    let (sol_main, pats_main) = solve(true, false);
+    let (sol_off, pats_off) = solve(false, false);
+    let (sol_on, pats_on) = solve(false, true);
+
+    // Off by default: the gate holds, `main`'s layout factorization for
+    // factorization.
+    assert!(!QpOptions::default().schur_stable_indefinite);
+    assert_eq!(pats_off, pats_main, "option off: not main's layout");
+    assert_same_point(&sol_off, &sol_main, "option off");
+
+    // On: the stable layout, the same answer, fewer analyses.
+    assert_same_point(&sol_on, &sol_main, "option on");
+    assert_same_point(&sol_on, &reference(&qp, &ws), "option on vs refactor path");
+    assert!(
+        pats_on.iter().any(|p| is_stable_k_max(p, toy.n)),
+        "option on never factored the stable layout"
+    );
+    let (f_main, s_main) = count(&pats_main);
+    let (f_on, s_on) = count(&pats_on);
+    println!(
+        "COUNT indefinite opt-in: main layout {f_main} factorizations / {s_main} analyses, \
+         option on {f_on} / {s_on}"
+    );
+    assert!(
+        s_on < s_main,
+        "option on: {s_on} symbolic analyses, main's layout {s_main}"
+    );
+
+    // A backend that cannot report fill stays on `main`'s layout either way.
+    let (_, pats_hidden) = solve(true, true);
+    assert_eq!(pats_hidden, pats_main, "no fill reports: not main's layout");
+}
