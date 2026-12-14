@@ -495,7 +495,9 @@ where
     if sol.status != QpStatus::OptimalInaccurate || crate::deadline::expired() {
         return sol;
     }
-    match crate::active_set::recession_rescue(prob, &sol.x, None, make_backend) {
+    let ray = crate::active_set::recession_rescue(prob, &sol.x, None, make_backend)
+        .or_else(|| crate::active_set::constrained_recession_rescue(prob, &sol.x, make_backend));
+    match ray {
         Some(d) => QpSolution {
             status: QpStatus::DualInfeasible,
             x: d,
@@ -9787,6 +9789,71 @@ mod issue1351_inaccurate_runaway_tests {
             assert_eq!(out.status, QpStatus::OptimalInaccurate, "eps = {eps}");
             assert_eq!(out.x[0], 3.12e8);
         }
+    }
+
+    /// PR #1352 review: the model above plus `x₃, x₄ ∈ [0, 10]` tied by
+    /// `x₃ + x₄ = 1`. `eps = 0` is unbounded along `(1, 1, 0, 0, 0)`; `eps > 0`
+    /// is bounded.
+    fn model_with_row(eps: f64) -> QpProblem {
+        let mut p = model(eps);
+        p.n = 5;
+        p.c.extend([0.0, 0.0]);
+        p.lb.extend([0.0, 0.0]);
+        p.ub.extend([10.0, 10.0]);
+        p.a = vec![Triplet::new(0, 3, 1.0), Triplet::new(0, 4, 1.0)];
+        p.b = vec![1.0];
+        p
+    }
+
+    /// Where the HSDE stopped on that model at `s = 1e4`: `‖x‖∞ ~ 5e6`, so
+    /// the feasible point's `x₃ = x₄ = 0.5` is `1e-7` of the ray.
+    fn row_point(t: f64) -> Vec<f64> {
+        vec![t, t + 1.25e-3, -2.0, 0.5, 0.5]
+    }
+
+    /// Both stages, each branch. The `null(P)` projection alone cannot
+    /// certify the unbounded model (the offset sits on columns `P` does not
+    /// touch, so `Au = 2e-7` fails the row slack); the constrained one can,
+    /// and refuses every bounded near-ray.
+    #[test]
+    fn constrained_projection_removes_the_row_offset_and_only_that() {
+        let x = row_point(5e6);
+        let mut mk = backend;
+        let unbounded = model_with_row(0.0);
+        assert!(
+            crate::active_set::recession_rescue(&unbounded, &x, None, &mut mk).is_none(),
+            "stage 1 must not reach this case, or the test below is not about stage 2"
+        );
+        let d = crate::active_set::constrained_recession_rescue(&unbounded, &x, &mut mk)
+            .expect("constrained projection certifies the ray");
+        assert!(d[3].abs() < 1e-12 && d[4].abs() < 1e-12, "{d:?}");
+        let out = inaccurate_runaway_is_unbounded(
+            &unbounded,
+            QpSolution {
+                x: x.clone(),
+                z_lb: vec![0.0; 5],
+                z_ub: vec![0.0; 5],
+                y: vec![0.0],
+                ..inaccurate(QpStatus::OptimalInaccurate, 0.0)
+            },
+            &mut mk,
+        );
+        assert_eq!(out.status, QpStatus::DualInfeasible);
+        for eps in [1e-6, 1e-9, 1e-12] {
+            let bounded = model_with_row(eps);
+            assert!(
+                crate::active_set::constrained_recession_rescue(&bounded, &x, &mut mk).is_none(),
+                "eps = {eps}"
+            );
+        }
+        // A ray the bounds block: `x₁ ≤ 1e7` makes `(1, 1, 0, 0, 0)` leave
+        // the box, and no projection may hide that.
+        let mut blocked = model_with_row(0.0);
+        blocked.ub[1] = 1e7;
+        assert!(
+            crate::active_set::constrained_recession_rescue(&blocked, &x, &mut mk).is_none(),
+            "blocked"
+        );
     }
 
     /// Only `OptimalInaccurate` is asked: a clean `Optimal`, or any other

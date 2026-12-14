@@ -76,7 +76,9 @@ fn instance_b(x2_ub: f64) -> QpProblem {
 }
 
 /// The reported `x` is a recession ray of `prob`: checked against the data,
-/// nothing borrowed from the solver.
+/// nothing borrowed from the solver. Bound crossings are allowed to the
+/// certificate's own slack, `1e-7` of the ray: a direction certified before
+/// any projection still carries the feasible point's offset at `~1e-9`.
 fn assert_ray(prob: &QpProblem, d: &[f64]) {
     let dn = d.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     assert!(dn > 0.0 && dn.is_finite(), "ray {d:?}");
@@ -88,11 +90,11 @@ fn assert_ray(prob: &QpProblem, d: &[f64]) {
     assert!(slope < -1e-3, "c·u = {slope}");
     for (j, &uj) in u.iter().enumerate() {
         assert!(
-            !(uj < -1e-9 && prob.lb[j].is_finite()),
+            !(uj < -1e-7 && prob.lb[j].is_finite()),
             "u[{j}] = {uj} leaves lb"
         );
         assert!(
-            !(uj > 1e-9 && prob.ub[j].is_finite()),
+            !(uj > 1e-7 && prob.ub[j].is_finite()),
             "u[{j}] = {uj} leaves ub"
         );
     }
@@ -117,6 +119,54 @@ fn second_instance_is_unbounded() {
     assert_ray(&prob, &r.x);
 }
 
+/// The issue's model plus two boxed columns `x₃, x₄ ∈ [0, 10]` tied by
+/// `x₃ + x₄ = rhs` (the row duplicated when `dup`). Still feasible and
+/// unbounded along `(1, 1, 0, 0, 0)`; with `x1_ub` finite, bounded.
+fn with_row(s: f64, rhs: f64, dup: bool, x1_ub: f64) -> QpProblem {
+    let mut prob = instance_a(s, x1_ub);
+    prob.n = 5;
+    prob.c.extend([0.0, 0.0]);
+    prob.lb.extend([0.0, 0.0]);
+    prob.ub.extend([10.0, 10.0]);
+    let rows = if dup { 2 } else { 1 };
+    for r in 0..rows {
+        prob.a.push(Triplet::new(r, 3, 1.0));
+        prob.a.push(Triplet::new(r, 4, 1.0));
+        prob.b.push(rhs);
+    }
+    prob
+}
+
+/// PR #1352 review: at `s ≥ 1e4` the solve stops at `‖x‖∞ ~ 1e6`, so the
+/// feasible point's offset (`x₃ = x₄ = rhs/2`) is `~1e-6` of the ray and,
+/// on columns `P` does not touch, survives the `null(P)` projection: `Au`
+/// failed the row slack and the model stayed `OptimalInaccurate` whenever
+/// `rhs ≠ 0`. The rows and held bounds are now projected out too.
+#[test]
+fn nonzero_rhs_row_offset_does_not_hide_the_ray() {
+    for dup in [false, true] {
+        for s in [400.0, 1e4, 1e5] {
+            for rhs in [0.0, 1.0, 10.0] {
+                let prob = with_row(s, rhs, dup, INF);
+                let r = ipm(&prob);
+                assert_eq!(
+                    r.status,
+                    QpStatus::DualInfeasible,
+                    "dup = {dup}, s = {s}, rhs = {rhs}, x = {:?}",
+                    r.x
+                );
+                assert_ray(&prob, &r.x);
+                let xn = r.x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                assert!(
+                    r.x[3].abs() < 1e-7 * xn && r.x[4].abs() < 1e-7 * xn,
+                    "x = {:?}",
+                    r.x
+                );
+            }
+        }
+    }
+}
+
 /// The other branch: the same `P` and `c` with the ray blocked by a bound far
 /// out, so the optimum sits at a large `x` and is genuine.
 #[test]
@@ -132,6 +182,17 @@ fn blocked_ray_twins_still_solve() {
         );
         // x₁ = cap, x₀ = cap (P's null pair), x₂ at its bound or interior.
         assert!((r.x[1] - cap).abs() <= 1e-6 * cap.max(1.0), "x = {:?}", r.x);
+    }
+    for s in [1e4, 1e5] {
+        let prob = with_row(s, 1.0, true, 1e6);
+        let r = ipm(&prob);
+        assert!(
+            matches!(r.status, QpStatus::Optimal | QpStatus::OptimalInaccurate),
+            "row twin s = {s}: {:?}, x = {:?}",
+            r.status,
+            r.x
+        );
+        assert!((r.x[1] - 1e6).abs() <= 1.0, "x = {:?}", r.x);
     }
     for cap in [5.0, 1e6] {
         let prob = instance_b(cap);
@@ -153,8 +214,10 @@ fn blocked_ray_twins_still_solve() {
 /// (unbounded) and with one bound blocking `d` (bounded, since `−d` ascends).
 ///
 /// The issue measured 14/1014 false `OptimalInaccurate` at `k = 100` and
-/// 24/983 at `k = 1000` (Python 0.20.0). On this generator the pre-fix code
-/// misreports 5/600 at `k = 100`; after the fix none, at any `k`. No bounded
+/// 24/983 at `k = 1000` (Python 0.20.0). Half the draws also carry a
+/// nonzero-rhs row block on two extra boxed columns (PR #1352 review), and
+/// `k` runs to `1e5`, where the solve stops near `‖x‖ ~ 1e6` and the feasible
+/// point's offset is large enough to matter. No bounded
 /// twin reads as unbounded, but none ends `OptimalInaccurate` either (printed
 /// as a count), so this sweep does not reach the reject branch: that branch
 /// is pinned by the unit tests beside `inaccurate_runaway_is_unbounded`.
@@ -196,7 +259,7 @@ fn planted_ray_sweep_both_branches() {
         }
     }
     let mut rng = Rng(0x1351_1351_dead_beef);
-    for k in [1.0, 10.0, 100.0, 1000.0] {
+    for k in [1.0, 10.0, 100.0, 1000.0, 1e4, 1e5] {
         let (mut drawn, mut unb_wrong, mut bnd_wrong, mut bnd_inacc) = (0, 0, 0, 0);
         while drawn < 600 {
             let n = 2 + (rng.next() % 3) as usize;
@@ -260,7 +323,7 @@ fn planted_ray_sweep_both_branches() {
                     }
                 }
             }
-            let unbounded = QpProblem {
+            let mut unbounded = QpProblem {
                 n,
                 p_lower,
                 c: c.iter().map(|&v| v as f64).collect(),
@@ -271,6 +334,31 @@ fn planted_ray_sweep_both_branches() {
                 lb: lb.clone(),
                 ub: ub.clone(),
             };
+            // PR #1352 review: half the draws get two boxed columns tied by
+            // a nonzero-rhs equality row (duplicated half of those), and
+            // sometimes an inequality row over them, so the feasible point's
+            // offset sits on columns `P` does not touch.
+            if rng.next().is_multiple_of(2) {
+                let (ja, jb) = (n, n + 1);
+                unbounded.n += 2;
+                unbounded
+                    .c
+                    .extend([rng.int(-3, 3) as f64, rng.int(-3, 3) as f64]);
+                unbounded.lb.extend([0.0, 0.0]);
+                unbounded.ub.extend([10.0, 10.0]);
+                let rhs = rng.int(1, 10) as f64;
+                let rows = 1 + (rng.next() % 2) as usize;
+                for r in 0..rows {
+                    unbounded.a.push(Triplet::new(r, ja, 1.0));
+                    unbounded.a.push(Triplet::new(r, jb, 1.0));
+                    unbounded.b.push(rhs);
+                }
+                if rng.next().is_multiple_of(2) {
+                    unbounded.g.push(Triplet::new(0, ja, 1.0));
+                    unbounded.g.push(Triplet::new(0, jb, -1.0));
+                    unbounded.h.push(rng.int(0, 5) as f64);
+                }
+            }
             let Some(jb) = (0..n).find(|&j| d[j] != 0) else {
                 continue;
             };
