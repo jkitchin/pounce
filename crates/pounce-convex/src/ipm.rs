@@ -501,9 +501,9 @@ where
     if sol.status != QpStatus::OptimalInaccurate || crate::deadline::expired() {
         return sol;
     }
-    let ray = crate::active_set::recession_rescue(prob, &sol.x, None, make_backend)
-        .or_else(|| crate::active_set::constrained_recession_rescue(prob, &sol.x, make_backend));
-    match ray {
+    // Both projections: `recession_rescue` runs the constrained one itself
+    // when the `null(P)` one does not certify (gh#1034).
+    match crate::active_set::recession_rescue(prob, &sol.x, None, make_backend) {
         Some(d) => QpSolution {
             status: QpStatus::DualInfeasible,
             x: d,
@@ -9826,8 +9826,13 @@ mod issue1351_inaccurate_runaway_tests {
         let x = row_point(5e6);
         let mut mk = backend;
         let unbounded = model_with_row(0.0);
+        // `recession_rescue` now runs both stages itself (gh#1034), so stage 1
+        // is checked here on its own: the direction as returned, then its
+        // `null(P)` projection.
         assert!(
-            crate::active_set::recession_rescue(&unbounded, &x, None, &mut mk).is_none(),
+            !crate::active_set::recession_ray_certifies(&unbounded, &x)
+                && crate::active_set::null_p_projection_rescue(&unbounded, &[&x], &mut mk)
+                    .is_none(),
             "stage 1 must not reach this case, or the test below is not about stage 2"
         );
         let d = crate::active_set::constrained_recession_rescue(&unbounded, &x, &mut mk)

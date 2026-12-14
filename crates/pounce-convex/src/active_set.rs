@@ -2085,7 +2085,7 @@ fn stationary_along_own_direction(prob: &QpProblem, x: &[f64]) -> bool {
 ///   negative curvature beyond round-off. A negative quotient passes the
 ///   floor on purpose: on an indefinite `P` that is how a nonconvex QP runs off
 ///   to `−∞` (gh #791), and `ray_certifies_unbounded` decides it.
-fn recession_ray_certifies(prob: &QpProblem, x: &[f64]) -> bool {
+pub(crate) fn recession_ray_certifies(prob: &QpProblem, x: &[f64]) -> bool {
     if x.len() != prob.n || x.iter().any(|v| v.is_nan()) {
         return false;
     }
@@ -2138,6 +2138,30 @@ const RECESSION_CURV_TOL: f64 = 1e-20;
 /// nothing more — `w` must pass the same certificate any other ray does, so
 /// a projection that lands somewhere useless costs a factorization and changes
 /// no verdict.
+///
+/// # And then onto the constraints too (gh#1034, reopened)
+///
+/// The `null(P)` projection fixes the curvature and leaves everything in
+/// `null(P)` alone, including its round-off. `(P + δI)⁻¹` multiplies a
+/// null-space component by `1/δ`, so the `O(ε‖P‖)` rounding in `Pw` comes back
+/// as an `O(ε‖P‖/δ) ≈ 1e-7` drift *within* `null(P)`. Where `null(P)` has more
+/// than one dimension, that drift can sit on a column with a bound, or move a
+/// row, and the row and box slacks of [`ray_certifies_unbounded`] are `1e-7`.
+/// The nightly adversary's instances failed exactly so, each with an engine
+/// ray that was right to within `1e-8`:
+///
+/// * `P` of rank 2 in `n = 4`, `x₂ ≤ 0`: the engine's ray `(0.6, −1, 0, −0.6)`
+///   projected to `w₂ = +1.4e-7`, past the bound's slack;
+/// * `P = vvᵀ`, `n = 3`, an equality row: projected, the row read `2e-6`;
+/// * `P = 0.01·vvᵀ`, `n = 7`, rows and boxes: `w₃`, `w₆ = 1.3e-7` on boxed
+///   columns.
+///
+/// So when the `null(P)` projection does not certify, each candidate is also
+/// projected onto `null(P)` and the rows and bounds it holds
+/// ([`constrained_recession_rescue`]), which pins those components at zero.
+/// That stage also serves an LP, which has no `P` to project out, and the
+/// offset of a runaway iterate that stopped short (gh#1351). Like the first,
+/// it only proposes `w`, and the certificate decides.
 pub(crate) fn recession_rescue<F>(
     prob: &QpProblem,
     x: &[f64],
@@ -2158,6 +2182,23 @@ where
     if let Some(d) = candidates.iter().find(|d| recession_ray_certifies(prob, d)) {
         return Some(d.to_vec());
     }
+    null_p_projection_rescue(prob, &candidates, make_backend).or_else(|| {
+        candidates
+            .iter()
+            .find_map(|d| constrained_recession_rescue(prob, d, make_backend))
+    })
+}
+
+/// [`recession_rescue`]'s first projection: each candidate onto `null(P)`
+/// alone, through one factorization of `P + δI`.
+pub(crate) fn null_p_projection_rescue<F>(
+    prob: &QpProblem,
+    candidates: &[&[f64]],
+    make_backend: &mut F,
+) -> Option<Vec<f64>>
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
     let p_scale = p_inf_scale(prob);
     if p_scale == 0.0 || crate::deadline::expired() {
         // An LP has no range of `P` to project out.
