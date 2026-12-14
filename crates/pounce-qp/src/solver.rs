@@ -240,6 +240,19 @@ impl ParametricActiveSetSolver {
         self.linsol.rank_guard_calls()
     }
 
+    /// Forget the pinned hint's cached factor (see `factor_pinned_primal`),
+    /// for a caller handing this solver to code that will solve QPs built
+    /// from other matrices (gh#1354: crossover step 3 to step 4). The cache
+    /// is identified by the addresses of the matrices it was made from and
+    /// by factor counts; once those matrices are freed, a new one allocated
+    /// at the same address would read as the same problem. Everything else
+    /// the solver keeps is checked against the problem it is next given:
+    /// the linear solver's structure against the full pattern, the Schur
+    /// layout against the QP's shape and pattern fingerprint.
+    pub fn discard_pinned_factor(&mut self) {
+        self.pinned_factor = None;
+    }
+
     /// How many factorizations reused the linear solver's structure instead
     /// of handing the backend the same pattern again (gh#1345 P3); across
     /// every solve since this solver was built.

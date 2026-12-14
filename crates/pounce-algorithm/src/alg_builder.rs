@@ -1647,6 +1647,22 @@ impl AlgorithmBuilder {
         }
     }
 
+    /// The linear-solver backend the active-set SQP's QP solver factors
+    /// with: the custom solver, without the interior point's layout or
+    /// metadata (the QP KKT is not its augmented system), else `factory`'s
+    /// backend for `linear_solver`. [`Self::build_sqp_with_backend`] builds
+    /// its QP solver on it, and the crossover's step-3 QP solver is built on
+    /// it too, because step 4 continues on that solver (gh#1354).
+    pub fn sqp_qp_backend(
+        &self,
+        factory: &mut LinearBackendFactory,
+    ) -> Box<dyn SparseSymLinearSolverInterface> {
+        match &self.custom_linear_solver {
+            Some(custom) => custom.without_metadata().make_backend(),
+            None => factory(self.linear_solver),
+        }
+    }
+
     /// Phase 5b assembly path for the SQP algorithm. Consults
     /// `self.algorithm`: when `ActiveSetSqp`, constructs an
     /// `SqpAlgorithm` using the supplied backend factory for the
@@ -1663,12 +1679,7 @@ impl AlgorithmBuilder {
         if !matches!(self.algorithm, AlgorithmChoice::ActiveSetSqp) {
             return None;
         }
-        // The QP subproblem KKT is not the interior point's augmented
-        // system, so the custom solver gets no layout or metadata here.
-        let backend = match &self.custom_linear_solver {
-            Some(custom) => custom.without_metadata().make_backend(),
-            None => factory(self.linear_solver),
-        };
+        let backend = self.sqp_qp_backend(&mut factory);
         // The cold step QP's interior-point seed factors with the same
         // configured backend (gh#1219 §3.6). The seed and its PSD certificate
         // need inertia, so a custom solver that cannot report it keeps the

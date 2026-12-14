@@ -184,6 +184,19 @@ impl SqpAlgorithm {
         set_presolve_plan(&mut self.qp_solver, plan);
     }
 
+    /// Solve this run's step QPs on `solver`, a QP solver that has already
+    /// solved a QP of the same model (crossover's step 3, gh#1354), in place
+    /// of the one this driver was built with. It keeps what that solve left:
+    /// the linear solver's symbolic analysis, the Schur layout (with its fill
+    /// check) and any presolve plan, so a first step QP with the same
+    /// pattern neither re-analyses nor re-probes. `solver` must be built on
+    /// the backend this driver would have used; the crossover callers build
+    /// both with [`crate::alg_builder::AlgorithmBuilder::sqp_qp_backend`].
+    pub(crate) fn adopt_qp_solver(&mut self, mut solver: ParametricActiveSetSolver) {
+        solver.discard_pinned_factor();
+        self.qp_solver = solver;
+    }
+
     pub fn new(qp_solver: ParametricActiveSetSolver, opts: SqpOptions) -> Self {
         Self {
             qp_solver,

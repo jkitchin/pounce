@@ -539,11 +539,14 @@ fn count_active(w: &WorkingSet) -> (usize, usize) {
 /// Run the crossover phase (paper §7 steps 2-4).
 ///
 /// `seed` is the converged interior iterate. `make_backend` supplies the
-/// sparse symmetric linear solver for the active-set engine — the same
-/// factory the IPM used, so crossover inherits the caller's `linear_solver`
-/// choice. `make_sqp` builds the step-4 driver; it is a closure rather than a
-/// value because step 4 needs its own iteration budget and `ν₀`, and it is
-/// never called at all on the step-3 path.
+/// sparse symmetric linear solver for the step-3 QP. It must be the backend
+/// the driver `make_sqp` builds would factor with, because step 4 continues
+/// on step 3's QP solver (gh#1354); the application builds both with
+/// [`crate::alg_builder::AlgorithmBuilder::sqp_qp_backend`], so crossover
+/// inherits the caller's `linear_solver` choice or custom solver. `make_sqp`
+/// builds the step-4 driver; it is a closure rather than a value because
+/// step 4 needs its own iteration budget and `ν₀`, and it is never called at
+/// all on the step-3 path.
 ///
 /// Returns the report always, and the replacement solution only when it was
 /// accepted.
@@ -935,6 +938,13 @@ where
             None,
         );
     };
+    // gh#1354: step 4 continues on step 3's QP solver. Its first step QP is
+    // step 3's re-centred (gh#1214), so on a fresh solver it repeated step
+    // 3's symbolic analysis and, on the pattern-stable Schur layout, its fill
+    // probe: 19 s of one iteration on the reporter's collocation model under
+    // METIS. Both are checked against the QP they are next given, so a
+    // different pattern costs what it did before.
+    sqp.adopt_qp_solver(qp_solver);
     if let Some(plan) = step3_plan {
         sqp.seed_presolve_plan(plan);
     }

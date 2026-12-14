@@ -4678,7 +4678,9 @@ impl IpoptApplication {
                 &x,
                 &sqp_opts,
                 &qp_opts,
-                || (backend.borrow_mut())(crate::alg_builder::LinearSolverChoice::Feral),
+                // The backend step 4's driver factors with (gh#1354): step 4
+                // continues on this QP solver.
+                || snapshot.sqp_qp_backend(&mut backend.borrow_mut()),
                 |step4_opts| {
                     let mut b = snapshot.clone();
                     b.algorithm = crate::alg_builder::AlgorithmChoice::ActiveSetSqp;
@@ -4952,13 +4954,14 @@ impl IpoptApplication {
             &xopts,
             &sqp_opts,
             &qp_opts,
+            // The backend step 4's driver factors with (gh#1354): step 4
+            // continues on this QP solver. Until then step 3 asked the
+            // factory for FERAL by name, which it honours, so under
+            // `linear_solver ma57` or a custom solver step 3 and step 4 ran
+            // on different backends.
             || {
-                let mut f = self.make_backend_factory();
-                // `make_backend_factory` ships the workspace-default
-                // backend regardless of the choice passed, exactly as the
-                // SQP path's `build_sqp_with_backend` call does; naming
-                // `Feral` here keeps that visible rather than implicit.
-                f(crate::alg_builder::LinearSolverChoice::Feral)
+                self.algorithm_builder_snapshot()
+                    .sqp_qp_backend(&mut self.make_backend_factory())
             },
             |step4_opts| {
                 let mut b = self.algorithm_builder_snapshot();
