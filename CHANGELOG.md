@@ -547,6 +547,24 @@ changes.
     23 s.
 
 ### Fixed
+- **Convex presolve no longer reads its own rounding residue as structure
+  (gh#1355).** Implied-free substitution, doubleton aggregation and the
+  free-column-singleton substitution compute `v - f·w` into coefficients,
+  costs and right-hand sides. Where that cancels in exact arithmetic the
+  result was left as a residue of a few ULPs, and the next round took it
+  for structure. On small integer LPs with a redundant equality row, a row
+  became `2.2e-16·x₀ = 7.1e-15` and fixed `x₀ = 32`, so the solve ended
+  `Solve_Succeeded` at 288 instead of 228. A free column was left with
+  cost `8.9e-16` and read as a proof of unboundedness, and an emptied row
+  `0 = 7.1e-15` as a proof of infeasibility. Each substitution now snaps a
+  result within `1e-12` of the magnitude of the terms that produced it to
+  zero, and implied-free substitution applies to the rows it empties the same
+  `EMPTY_ROW_TOL` test that aggregation and fixing already applied. On
+  20 000 random integer LPs with a known optimum, presolved `qp-ipm` goes
+  from 169 wrong verdicts (129 unbounded, 35 infeasible, 4 wrong optimum,
+  1 non-optimal) to none, and the active-set route from 1 to none. All four
+  of the issue's models now solve to the optimum on both `auto` and
+  `qp-active-set`.
 - **`qp-ipm` and `auto` no longer report an unbounded convex QP as solved
   (gh#1351).** On small integer QPs unbounded along the null space of an
   exactly singular, large `P`, the interior point ran off along the ray to
