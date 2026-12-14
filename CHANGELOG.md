@@ -409,6 +409,17 @@ changes.
   and leaves the outer solve's index alone.
 
 ### Changed
+- **A warm step QP pins its working set on the stable Schur `K_max` pattern
+  (gh#1360).** With a stable layout in hand from an earlier step QP, the
+  warm-start pin now factors `K_max` with the pinned slots active instead of
+  a compact active-set KKT, so the following reset reuses its symbolic
+  analysis. Before, each warm QP alternated the two patterns and FERAL
+  re-analysed at every factorization. On a 60 000-variable banded test NLP,
+  crossover step 4 went from 9 analyses to 5 (9 factorizations either way)
+  and from 3.1 s to 1.5 s, at the same answer; at 12 000 variables, 0.49 s
+  to 0.23 s. Engages only on the Schur path's stable layout (`n + m >= 5000`
+  and a PSD Hessian or `sqp_qp_schur_stable_indefinite yes`); a pin that
+  fails to factor on `K_max` falls back to the compact one.
 - **The active-set QP's Schur path keeps one sparsity pattern across resets
   (gh#1345).** Above `SOFT_DROP_MIN_DIM` (`n + m >= 5000`), K_max now gets a
   bound slot only for a bound that is active or near-active at the warm start
