@@ -80,7 +80,9 @@ use pounce_presolve::linear_eq_plan::{
     EliminationPlan, PlanConfig, PlanInput, VarRecovery, build_plan,
 };
 
-use crate::presolve::{EMPTY_ROW_TOL, at_bound, group_by_row, merge_sort_coeffs};
+use crate::presolve::{
+    EMPTY_ROW_TOL, at_bound, group_by_row, merge_sort_coeffs_cancelling, snap_cancelled,
+};
 use crate::qp::{BOUND_INF, QpProblem, QpSolution, Triplet};
 
 /// A survivor's leftover reduced cost below this is noise, not a bound
@@ -204,6 +206,10 @@ pub(crate) fn reduce(prob: &QpProblem, plan: &EliminationPlan) -> Option<(QpProb
     let maps = col_maps(plan)?;
     let k = plan.n_reduced_vars();
     let mut new_c = vec![0.0; k];
+    // Magnitude of the terms summed into each reduced cost, so a cost that
+    // cancels to rounding residue is snapped to zero rather than read by the
+    // next round as a direction of descent (gh#1355).
+    let mut c_mag = vec![0.0; k];
     let mut offset = 0.0;
 
     // --- objective: 0.5 xᵀPx + cᵀx under x = M y + d ---
@@ -211,11 +217,17 @@ pub(crate) fn reduce(prob: &QpProblem, plan: &EliminationPlan) -> Option<(QpProb
     // term `0.5·v·x_i²` and an off-diagonal entry means `v·x_i·x_j` (both
     // halves at once). Both shapes are expanded below in those terms, so
     // the emitted triangle carries the same convention back.
-    let mut pacc: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut pacc: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
     {
         let mut add_p = |i: usize, j: usize, v: f64| {
             let key = if i >= j { (i, j) } else { (j, i) };
-            *pacc.entry(key).or_insert(0.0) += v;
+            let e = pacc.entry(key).or_insert((0.0, 0.0));
+            e.0 += v;
+            e.1 += v.abs();
+        };
+        let mut add_c = |p: usize, v: f64| {
+            new_c[p] += v;
+            c_mag[p] += v.abs();
         };
         for t in &prob.p_lower {
             if t.val == 0.0 {
@@ -229,7 +241,7 @@ pub(crate) fn reduce(prob: &QpProblem, plan: &EliminationPlan) -> Option<(QpProb
                     if a.mult != 0.0 {
                         add_p(p, p, v * a.mult * a.mult);
                     }
-                    new_c[p] += v * a.mult * a.shift;
+                    add_c(p, v * a.mult * a.shift);
                 }
                 offset += 0.5 * v * a.shift * a.shift;
             } else {
@@ -249,10 +261,10 @@ pub(crate) fn reduce(prob: &QpProblem, plan: &EliminationPlan) -> Option<(QpProb
                     }
                 }
                 if let Some(p) = a.rep {
-                    new_c[p] += v * a.mult * b.shift;
+                    add_c(p, v * a.mult * b.shift);
                 }
                 if let Some(q) = b.rep {
-                    new_c[q] += v * b.mult * a.shift;
+                    add_c(q, v * b.mult * a.shift);
                 }
                 offset += v * a.shift * b.shift;
             }
@@ -266,11 +278,16 @@ pub(crate) fn reduce(prob: &QpProblem, plan: &EliminationPlan) -> Option<(QpProb
         let m = &maps[j];
         if let Some(p) = m.rep {
             new_c[p] += cj * m.mult;
+            c_mag[p] += (cj * m.mult).abs();
         }
         offset += cj * m.shift;
     }
+    for (v, &mag) in new_c.iter_mut().zip(&c_mag) {
+        *v = snap_cancelled(*v, mag);
+    }
     let mut new_p: Vec<Triplet> = pacc
         .into_iter()
+        .map(|(key, (v, mag))| (key, snap_cancelled(v, mag)))
         .filter(|&(_, v)| v != 0.0)
         .map(|((i, j), v)| Triplet::new(i, j, v))
         .collect();
@@ -304,7 +321,9 @@ pub(crate) fn reduce(prob: &QpProblem, plan: &EliminationPlan) -> Option<(QpProb
             rhs -= term;
             scale = scale.max(term.abs());
         }
-        merge_sort_coeffs(&mut coeffs);
+        // Two columns folded onto one survivor can cancel; what is left of an
+        // exact cancellation is rounding residue, not a coefficient (gh#1355).
+        merge_sort_coeffs_cancelling(&mut coeffs);
         if coeffs.is_empty() && rhs.abs() <= EMPTY_ROW_TOL * (1.0 + scale) {
             rhs = 0.0;
         }

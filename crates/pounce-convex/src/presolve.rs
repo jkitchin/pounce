@@ -2461,6 +2461,11 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
     let mut b = prob.b.clone();
     let mut h = prob.h.clone();
     let mut c = prob.c.clone();
+    // Magnitude of the terms summed into each right-hand side and cost, so a
+    // result that cancels to rounding residue is snapped to zero (gh#1355).
+    let mut b_mag: Vec<f64> = b.iter().map(|v| v.abs()).collect();
+    let mut h_mag: Vec<f64> = h.iter().map(|v| v.abs()).collect();
+    let mut c_mag: Vec<f64> = c.iter().map(|v| v.abs()).collect();
     let mut offset = 0.0;
     let mut stack = Vec::with_capacity(chosen.len());
     for &(r, j, a) in &chosen {
@@ -2471,15 +2476,16 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
                 continue;
             }
             let f = aij / a;
-            let (row, rhs) = if i < m_eq {
-                (&mut eq_new[i], &mut b[i])
+            let (row, rhs, mag) = if i < m_eq {
+                (&mut eq_new[i], &mut b[i], &mut b_mag[i])
             } else {
-                (&mut g_new[i - m_eq], &mut h[i - m_eq])
+                (&mut g_new[i - m_eq], &mut h[i - m_eq], &mut h_mag[i - m_eq])
             };
             for &(k, v) in pivot_row {
                 row.push((k, -f * v));
             }
             *rhs -= f * br;
+            *mag += (f * br).abs();
         }
         let cj = prob.c[j];
         if cj != 0.0 {
@@ -2487,6 +2493,7 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
             for &(k, v) in pivot_row {
                 if k != j {
                     c[k] -= f * v;
+                    c_mag[k] += (f * v).abs();
                 }
             }
             offset += f * br;
@@ -2497,9 +2504,21 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
             a_coef: a,
         });
     }
+    // A cost or right-hand side the substitution cancelled is exactly zero,
+    // not the rounding residue it was computed as (gh#1355).
+    for (v, &mag) in c.iter_mut().zip(&c_mag) {
+        *v = snap_cancelled(*v, mag);
+    }
+    for (v, &mag) in b.iter_mut().zip(&b_mag) {
+        *v = snap_cancelled(*v, mag);
+    }
+    for (v, &mag) in h.iter_mut().zip(&h_mag) {
+        *v = snap_cancelled(*v, mag);
+    }
     // Merge, drop the eliminated column (its coefficient cancels to zero in
     // every rewritten row; it is dropped exactly rather than trusted to
-    // cancel) and exact zeros.
+    // cancel), entries that cancel to rounding residue (gh#1355) and exact
+    // zeros.
     let mut kept_cols = Vec::with_capacity(n - chosen.len());
     let mut col_new = vec![usize::MAX; n];
     for j in 0..n {
@@ -2510,26 +2529,46 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
     }
     let flatten = |rows: Vec<Vec<(usize, f64)>>,
                    keep: &dyn Fn(usize) -> bool|
-     -> (Vec<Triplet>, Vec<usize>) {
+     -> (Vec<Triplet>, Vec<usize>, Vec<usize>) {
         let mut ts = Vec::new();
         let mut kept = Vec::new();
+        let mut emptied = Vec::new();
         for (i, mut row) in rows.into_iter().enumerate() {
             if !keep(i) {
                 continue;
             }
-            merge_sort_coeffs(&mut row);
+            merge_sort_coeffs_cancelling(&mut row);
             let newr = kept.len();
             kept.push(i);
+            let before = ts.len();
             for (k, v) in row {
                 if v != 0.0 && col_new[k] != usize::MAX {
                     ts.push(Triplet::new(newr, col_new[k], v));
                 }
             }
+            if ts.len() == before {
+                emptied.push(i);
+            }
         }
-        (ts, kept)
+        (ts, kept, emptied)
     };
-    let (a_new, kept_eq) = flatten(eq_new, &|i| !row_used[i]);
-    let (g_trip, kept_ineq) = flatten(g_new, &|_| true);
+    let (a_new, kept_eq, emptied_eq) = flatten(eq_new, &|i| !row_used[i]);
+    let (g_trip, kept_ineq, emptied_ineq) = flatten(g_new, &|_| true);
+    // A row the substitution emptied is left as `0 (cmp) rhs` for the next
+    // round's empty-row screen, which compares against exact zero: snap a
+    // residual within `EMPTY_ROW_TOL x (1 + scale)` to zero, the test
+    // `aggregate::reduce` and `build_rows` apply to a row they empty (gh#496,
+    // gh#1355). A real conflict is far larger and keeps its value.
+    for i in emptied_eq {
+        if b[i].abs() <= EMPTY_ROW_TOL * (1.0 + b_mag[i]) {
+            b[i] = 0.0;
+        }
+    }
+    for i in emptied_ineq {
+        if h[i].abs() <= EMPTY_ROW_TOL * (1.0 + h_mag[i]) {
+            h[i] = 0.0;
+        }
+    }
     let pick = |v: &[f64]| -> Vec<f64> {
         if v.is_empty() {
             Vec::new()
@@ -3481,6 +3520,8 @@ fn presolve_once(
     // `−c_col / a_col`, recovered in postsolve.
     let mut substituted = vec![false; n];
     let mut c_adjust = vec![0.0; n];
+    // Magnitude of the terms summed into `c_adjust` (gh#1355).
+    let mut c_adjust_mag = vec![0.0; n];
     let mut subst_offset = 0.0;
     for col in 0..n {
         if fixed[col].is_some() || substituted[col] {
@@ -3503,7 +3544,9 @@ fn presolve_once(
         subst_offset += c_col * prob.b[row] / a_col;
         for t in &prob.a {
             if t.row == row && t.col != col && t.val != ZERO_TOL {
-                c_adjust[t.col] -= c_col * t.val / a_col;
+                let shift = c_col * t.val / a_col;
+                c_adjust[t.col] -= shift;
+                c_adjust_mag[t.col] += shift.abs();
             }
         }
         substituted[col] = true;
@@ -4144,8 +4187,10 @@ fn presolve_once(
     // Surviving variables' linear cost is their original `c` plus any
     // cost shifted onto them by a free-column-singleton substitution.
     let mut new_c = vec![0.0; kept_cols.len()];
+    let mut c_mag = vec![0.0; kept_cols.len()];
     for (newc, &oldc) in kept_cols.iter().enumerate() {
         new_c[newc] = prob.c[oldc] + c_adjust[oldc];
+        c_mag[newc] = prob.c[oldc].abs() + c_adjust_mag[oldc];
     }
     let mut offset = subst_offset;
     for (c, &fixed_c) in fixed.iter().enumerate() {
@@ -4172,9 +4217,21 @@ fn presolve_once(
                     offset += v * fixval(i) * fixval(j);
                 }
             }
-            (true, false) => new_c[col_new[j]] += v * fixval(i),
-            (false, true) => new_c[col_new[i]] += v * fixval(j),
+            (true, false) => {
+                new_c[col_new[j]] += v * fixval(i);
+                c_mag[col_new[j]] += (v * fixval(i)).abs();
+            }
+            (false, true) => {
+                new_c[col_new[i]] += v * fixval(j);
+                c_mag[col_new[i]] += (v * fixval(j)).abs();
+            }
         }
+    }
+    // A cost the substitutions above cancelled is exactly zero, not the
+    // rounding residue it was computed as: on a free column the next round
+    // would read `8.9e-16` as a proof of unboundedness (gh#1355).
+    for (v, &mag) in new_c.iter_mut().zip(&c_mag) {
+        *v = snap_cancelled(*v, mag);
     }
 
     // --- build reduced rows (after substitution), then dedup ---
@@ -4463,6 +4520,58 @@ fn merge_sort_slice(coeffs: &mut [(usize, f64)]) -> usize {
         }
     }
     k
+}
+
+/// Relative size below which a sum computed by a presolve substitution is
+/// taken to be an exact cancellation (gh#1355).
+///
+/// A substitution writes `v_k - f*w_k` into a coefficient, a cost or a
+/// right-hand side. When those terms cancel in exact arithmetic the computed
+/// result is not zero but a residue of a few ULPs of the terms, and the next
+/// round reads that residue as structure: a redundant row `2.2e-16*x = 7.1e-15`
+/// becomes a singleton that fixes `x = 32` (a wrong `Optimal`), a cost of
+/// `8.9e-16` on a free column becomes a proof of unboundedness. So a result
+/// within `CANCEL_TOL` of the magnitude of the terms that produced it is
+/// snapped to zero. `1e-12` is a few thousand ULPs: room for the handful of
+/// operations a substitution chains, and still far below any coefficient a
+/// model means. A value that small relative to the terms it came from is
+/// noise whatever it is: its own relative error is already `~1e-4`.
+pub(crate) const CANCEL_TOL: f64 = 1e-12;
+
+/// `sum` snapped to zero when it is within [`CANCEL_TOL`] of `mag`, the sum
+/// of the magnitudes of the terms that produced it (gh#1355).
+pub(crate) fn snap_cancelled(sum: f64, mag: f64) -> f64 {
+    if sum.abs() <= CANCEL_TOL * mag {
+        0.0
+    } else {
+        sum
+    }
+}
+
+/// [`merge_sort_coeffs`] for a row a substitution has just rewritten:
+/// duplicate columns are merged, and a merged entry that cancels to within
+/// [`CANCEL_TOL`] of the terms summed into it is dropped as an exact zero
+/// (gh#1355). A column that appears once is never touched.
+pub(crate) fn merge_sort_coeffs_cancelling(coeffs: &mut Vec<(usize, f64)>) {
+    coeffs.sort_by_key(|&(c, _)| c);
+    let mut merged: Vec<(usize, f64, f64)> = Vec::with_capacity(coeffs.len());
+    for &(c, v) in coeffs.iter() {
+        if let Some(last) = merged.last_mut()
+            && last.0 == c
+        {
+            last.1 += v;
+            last.2 += v.abs();
+            continue;
+        }
+        merged.push((c, v, v.abs()));
+    }
+    coeffs.clear();
+    coeffs.extend(
+        merged
+            .into_iter()
+            .map(|(c, v, mag)| (c, snap_cancelled(v, mag)))
+            .filter(|&(_, v)| v != 0.0),
+    );
 }
 
 /// Sort coefficients by column and merge any duplicate columns (a
