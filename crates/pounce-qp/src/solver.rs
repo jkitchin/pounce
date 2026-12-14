@@ -169,6 +169,13 @@ struct PinnedFactor {
     /// Factored on a stable K_max (gh#1360), not the compact active-set
     /// KKT the refactor path's first iteration assembles; never reused there.
     on_k_max: bool,
+    /// The stable K_max the pin factored, when `on_k_max`: offered to the
+    /// Schur pass's first reset, which skips its factorization when it
+    /// would factor the same matrix (gh#1360). Taken by that reset.
+    k_max: Option<KktTriplet>,
+    /// The negative-eigenvalue count the pin's factorization was checked
+    /// against.
+    expected_neg: i32,
     cons: Vec<usize>,
     bounds: Vec<usize>,
     h: *const SymTMatrix,
@@ -235,6 +242,19 @@ impl ParametricActiveSetSolver {
     /// field). The solver never reads or clears it.
     pub fn caller_cache_mut(&mut self) -> &mut Option<Box<dyn std::any::Any>> {
         &mut self.caller_cache
+    }
+
+    /// Forget the pinned hint's cached factor (see `factor_pinned_primal`),
+    /// for a caller handing this solver to code that solves QPs built from
+    /// other matrices (gh#1360: crossover step 3 to step 4). The cache is
+    /// identified by the addresses of the matrices it was made from and by
+    /// factor counts; once those matrices are freed, a new one allocated at
+    /// the same address would read as the same problem. Everything else the
+    /// solver keeps is checked against the problem it is next given: the
+    /// linear solver's structure against the full pattern, the Schur layout
+    /// against the QP's shape and pattern fingerprint.
+    pub fn discard_pinned_factor(&mut self) {
+        self.pinned_factor = None;
     }
 
     /// Linear-independence rank tests this solver has run, across every
@@ -444,17 +464,18 @@ impl ParametricActiveSetSolver {
         }
         self.pinned_factor = None;
         self.linsol.set_reused_scaling_zero_pivot_recheck(true);
-        let f = self.linsol.factorize_and_solve(
-            &kkt,
-            &mut rhs,
-            Some((active_cons.len() + active_bounds.len()) as i32),
-        );
+        let expected_neg = (active_cons.len() + active_bounds.len()) as i32;
+        let f = self
+            .linsol
+            .factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
         self.linsol.set_reused_scaling_zero_pivot_recheck(false);
         if f.is_err() || rhs[..qp.n].iter().any(|v| !v.is_finite()) {
             return None;
         }
         self.pinned_factor = Some(PinnedFactor {
             on_k_max: true,
+            k_max: Some(kkt),
+            expected_neg,
             cons: active_cons.to_vec(),
             bounds: active_bounds.to_vec(),
             h: qp.h,
@@ -519,6 +540,8 @@ impl ParametricActiveSetSolver {
         if delta == 0.0 {
             self.pinned_factor = Some(PinnedFactor {
                 on_k_max: false,
+                k_max: None,
+                expected_neg: (k_c + k_b) as i32,
                 cons: active_cons.to_vec(),
                 bounds: active_bounds.to_vec(),
                 h: qp.h,
@@ -4310,6 +4333,20 @@ impl ParametricActiveSetSolver {
             opts.schur_stable_indefinite,
         )
         .with_lean_backsolves(opts.schur_lean_backsolves);
+        // gh#1360: a warm start pinned on this pass's stable K_max left that
+        // factor in the linear solver. If nothing was factored or rank-tested
+        // since, the first reset reuses it when it would factor the same
+        // matrix, bit for bit, against the same inertia.
+        if let Some(pf) = self.pinned_factor.as_mut()
+            && pf.on_k_max
+            && std::ptr::eq(pf.h, qp.h)
+            && std::ptr::eq(pf.a, qp.a)
+            && pf.n_factor == self.linsol.time_split().n_factor
+            && pf.rank_guard_calls == self.linsol.rank_guard_calls()
+            && let Some(kkt) = pf.k_max.take()
+        {
+            schur.offer_factor(kkt, pf.expected_neg, pf.n_factor);
+        }
         self.schur_reset_rank_repaired(
             &mut schur,
             qp,

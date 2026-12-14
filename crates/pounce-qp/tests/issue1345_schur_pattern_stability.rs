@@ -63,6 +63,8 @@ struct Recording {
     /// Factorizations (by index, counted from 0) reported `WrongInertia`
     /// whatever the matrix: a reset that no shift on either layout repairs.
     fail_window: Option<std::ops::Range<usize>>,
+    /// Each factorization's values, bitwise, when set (gh#1360).
+    values: Option<Log<Vec<u64>>>,
 }
 
 impl SparseSymLinearSolverInterface for Recording {
@@ -92,6 +94,10 @@ impl SparseSymLinearSolverInterface for Recording {
         if new_matrix {
             let k = self.factored.lock().unwrap().len();
             self.factored.lock().unwrap().push(self.current.clone());
+            if let Some(values) = &self.values {
+                let bits = self.inner.values_array_mut().iter().map(|v| v.to_bits());
+                values.lock().unwrap().push(bits.collect());
+            }
             if self.fail_window.as_ref().is_some_and(|w| w.contains(&k)) {
                 self.recheck_log.lock().unwrap().push(self.recheck);
                 return ESymSolverStatus::WrongInertia;
@@ -192,6 +198,7 @@ fn recording_full(
         hide_nnz,
         refuse_as,
         fail_window: None,
+        values: None,
     };
     (
         ParametricActiveSetSolver::new(Box::new(backend)),
@@ -925,6 +932,7 @@ fn a_reset_failing_on_both_layouts_gives_the_stable_layout_up_for_the_pass() {
         hide_nnz: false,
         refuse_as: ESymSolverStatus::Singular,
         fail_window: Some(window.clone()),
+        values: None,
     };
     let mut solver = ParametricActiveSetSolver::new(Box::new(backend));
     let sol = solver.solve(&qp, Some(&ws), &opts).unwrap();
@@ -966,6 +974,7 @@ fn recording_window(
         hide_nnz: false,
         refuse_as: ESymSolverStatus::Singular,
         fail_window: Some(window),
+        values: None,
     };
     (
         ParametricActiveSetSolver::new(Box::new(backend)),
@@ -1118,6 +1127,7 @@ fn an_over_budget_refusal_stands_when_the_compact_retry_needs_the_ladder() {
         hide_nnz: false,
         refuse_as: ESymSolverStatus::Singular,
         fail_window: Some(2..3),
+        values: None,
     };
     let mut solver = ParametricActiveSetSolver::new(Box::new(backend));
     let opts = schur_opts();
@@ -1466,6 +1476,78 @@ fn a_warm_pin_shares_the_stable_layouts_pattern() {
              so the pin and the pass analysed two patterns",
             p.0,
             k_max.0
+        );
+    }
+}
+
+/// A [`recording`] backend that also logs each factorization's values.
+fn recording_values() -> (ParametricActiveSetSolver, Log<Pattern>, Log<Vec<u64>>) {
+    let factored = Arc::new(Mutex::new(Vec::new()));
+    let values = Arc::new(Mutex::new(Vec::new()));
+    let backend = Recording {
+        inner: FeralSolverInterface::new(),
+        current: (0, Vec::new(), Vec::new()),
+        factored: Arc::clone(&factored),
+        refuse_zero_diag: None,
+        recheck: false,
+        recheck_log: Arc::new(Mutex::new(Vec::new())),
+        hide_nnz: false,
+        refuse_as: ESymSolverStatus::Singular,
+        fail_window: None,
+        values: Some(Arc::clone(&values)),
+    };
+    (
+        ParametricActiveSetSolver::new(Box::new(backend)),
+        factored,
+        values,
+    )
+}
+
+/// gh#1360: a warm start pinned on the stable K_max leaves that factor in
+/// the linear solver, and the Schur pass's first reset factors the same
+/// matrix when the pin kept its working set. That reset reuses the pin's
+/// factor instead of computing it again, so no two consecutive
+/// factorizations of the warm solve are of the same matrix, and the answer
+/// is the reference's.
+#[test]
+fn the_first_reset_reuses_the_pins_factor() {
+    let toy = Toy::new();
+    let qp = toy.qp();
+    let ws = toy.warm_start();
+    let (mut solver, factored, values) = recording_values();
+    let opts = schur_opts();
+
+    let sol1 = solver
+        .solve_with_working_set(&qp, &ws.working, &opts)
+        .unwrap();
+    assert_eq!(sol1.status, QpStatus::Optimal);
+    let first = factored.lock().unwrap().len();
+
+    let mut g2 = toy.g.clone();
+    g2[0] = -10.5;
+    let qp2 = QpProblem { g: &g2, ..qp };
+    let sol2 = solver
+        .solve_with_working_set(&qp2, &sol1.working, &opts)
+        .unwrap();
+    assert_eq!(sol2.status, QpStatus::Optimal);
+    let ws2 = QpWarmStart {
+        x: sol1.x.clone(),
+        lambda_g: sol1.lambda_g.clone(),
+        lambda_x: sol1.lambda_x.clone(),
+        working: sol1.working.clone(),
+    };
+    assert_same_point(&sol2, &reference(&qp2, &ws2), "solve 2");
+
+    let pats = factored.lock().unwrap().clone();
+    let vals = values.lock().unwrap().clone();
+    assert_eq!(pats.len(), vals.len());
+    assert!(pats.len() > first, "solve 2 factored nothing");
+    for k in first + 1..pats.len() {
+        assert!(
+            !(pats[k] == pats[k - 1] && vals[k] == vals[k - 1]),
+            "solve 2 factored the same matrix twice in a row (factorizations {} and {})",
+            k - 1 - first,
+            k - first
         );
     }
 }

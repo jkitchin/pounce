@@ -270,13 +270,13 @@ solver already holds a stable layout of the same pattern from an earlier step
 QP, that pin is factored on `K_max` with the pinned slots active, rather than
 on a compact active-set KKT (gh#1360). Both are the same equality-constrained
 QP, so the pinned point does not change, but the pin now shares the reset's
-pattern and the reset reuses its symbolic analysis instead of re-analysing.
-Before, every warm step QP alternated the two patterns and analysed twice. On
-a 60 000-variable banded test NLP, crossover step 4 went from 9 analyses to 5
-for its 9 factorizations and from 3.1 s to 1.5 s, at the same answer. The
-first step QP of a fresh solver still pins compactly, since there is no layout
-to pin on yet. If the pin on `K_max` fails to factor, it falls back to the
-compact pin.
+pattern, and when the reset would factor exactly the matrix the pin did, it
+keeps the pin's factor instead of computing it again. If the pin on `K_max`
+fails to factor, it falls back to the compact pin. Crossover step 4 continues
+on step 3's QP solver, so its first step QP already has step 3's layout and
+analysis. On a 60 000-variable banded test NLP this took the crossover from 9
+analyses and 9 factorizations to 3 and 6, and step 4 from 6 factorizations to
+3 (one per step QP) and from about 2.9 s to 0.4 s, at the same answer.
 
 Left unset, it follows the size of the step QP: on when `n + m ≥ 500`,
 off below (gh#1054). Measured on all 138 Maros-Mészáros problems through
