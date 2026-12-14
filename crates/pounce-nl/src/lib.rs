@@ -28,6 +28,7 @@
 
 pub mod nl_external;
 pub mod nl_fbbt_translate;
+mod nl_lowered;
 pub mod nl_quadratic;
 pub mod nl_reader;
 pub mod nl_scaling;

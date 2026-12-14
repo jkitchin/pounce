@@ -840,6 +840,24 @@ impl TapeSet {
         }
     }
 
+    /// A set from its raw arrays: tape `t` is `ops[tape_off[t]..tape_off[t +
+    /// 1]]` and row `i` is tapes `row_off[i]..row_off[i + 1]`. For a caller
+    /// that lays the arena out itself (`crate::nl_lowered`, gh#1261).
+    pub(crate) fn from_parts(ops: Vec<TapeOp>, tape_off: Vec<u32>, row_off: Vec<u32>) -> Self {
+        debug_assert_eq!(tape_off.first(), Some(&0));
+        debug_assert_eq!(tape_off.last().map(|&o| o as usize), Some(ops.len()));
+        debug_assert_eq!(row_off.first(), Some(&0));
+        debug_assert_eq!(
+            row_off.last().map(|&r| r as usize),
+            Some(tape_off.len() - 1)
+        );
+        TapeSet {
+            ops,
+            tape_off,
+            row_off,
+        }
+    }
+
     /// Append `ops` as the next tape of the current row.
     pub fn push_tape(&mut self, ops: &[TapeOp]) {
         self.ops.extend_from_slice(ops);
@@ -2699,7 +2717,7 @@ fn build_recursive(
 /// Resolve `e` to a literal constant if it is one (transparently
 /// peering through `Cse` wrappers, which AMPL emits around shared
 /// constants in CSE-heavy problems).
-fn peek_const(e: &Expr) -> Option<f64> {
+pub(crate) fn peek_const(e: &Expr) -> Option<f64> {
     match e {
         Expr::Const(c) => Some(*c),
         Expr::Cse(body) => peek_const(body),
@@ -2904,7 +2922,7 @@ impl HybridTape {
         // are actually referenced from multiple summands.
         let mut prelude: Vec<TapeOp> = Vec::new();
         let mut prelude_map: HashMap<*const Expr, usize> = HashMap::new();
-        let mut summands: Vec<Summand> = Vec::with_capacity(exprs.len());
+        let mut summands: Vec<(Vec<SummandOp>, usize)> = Vec::with_capacity(exprs.len());
         for e in exprs {
             let mut local: Vec<SummandOp> = Vec::new();
             let mut local_cache: HashMap<*const Expr, usize> = HashMap::new();
@@ -2916,16 +2934,28 @@ impl HybridTape {
                 &mut prelude_map,
                 &cse_count,
             );
-            summands.push(Summand {
-                ops: local,
+            summands.push((local, root_slot));
+        }
+        Self::from_parts(prelude, summands)
+    }
+
+    /// The tape whose prelude and per-summand `(ops, root slot)` are given:
+    /// [`Self::build_multi_scaled`]'s pass 3, the reach and variable lists,
+    /// which read ops only. For a caller that built passes 1 and 2 without
+    /// the trees (`crate::nl_lowered`, gh#1261).
+    pub(crate) fn from_parts(prelude: Vec<TapeOp>, parts: Vec<(Vec<SummandOp>, usize)>) -> Self {
+        let mut summands: Vec<Summand> = parts
+            .into_iter()
+            .map(|(ops, root_slot)| Summand {
+                ops,
                 root_slot,
                 local_reach: Vec::new(),
                 prelude_reach: Arc::from([]),
                 local_vars: Vec::new(),
                 prelude_vars: Arc::from([]),
                 all_vars: Vec::new(),
-            });
-        }
+            })
+            .collect();
 
         // Pass 3: per-summand reach / vars. Prelude reach uses an
         // epoch-tagged shared visited buffer so total cost stays
