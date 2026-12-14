@@ -2138,7 +2138,7 @@ const RECESSION_CURV_TOL: f64 = 1e-20;
 /// nothing more — `w` must pass the same certificate any other ray does, so
 /// a projection that lands somewhere useless costs a factorization and changes
 /// no verdict.
-fn recession_rescue<F>(
+pub(crate) fn recession_rescue<F>(
     prob: &QpProblem,
     x: &[f64],
     engine_ray: Option<&[f64]>,
@@ -2185,6 +2185,143 @@ where
         }
         None
     })
+}
+
+/// [`recession_ray_certifies`] on the direction of `x` projected onto the
+/// null space of `P` **and** of the constraints a ray must keep: the version
+/// of [`recession_rescue`] that also removes the feasible point's offset
+/// (gh#1351 review).
+///
+/// # Why the rows too
+///
+/// `u = x/‖x‖∞` is the ray plus `x_feasible/‖x‖∞`. When the solver stopped at
+/// `‖x‖ ~ 1e6` rather than `1e8`, that offset is `~1e-6` of the ray, and on a
+/// column `P` does not touch it is invisible to the `null(P)` projection: the
+/// adversary's model with `x₃ + x₄ = 1, x₃, x₄ ∈ [0, 10]` had
+/// `u₃ = u₄ ≈ 7e-7`, so `Au ≈ 1.4e-6` against a row slack of `1e-7`, and the
+/// ray went uncertified while `rhs = 0` (no offset) certified.
+///
+/// So `w` solves `min ½(w − u)ᵀ(P/δ + I)(w − u)`-like damping with `Cw = 0`,
+/// one factorization of `[[P + δI, Cᵀ], [C, −εI]]`, where `C` stacks
+///
+/// * every equality row (a ray has `Ad = 0`);
+/// * every inequality row `u` does not clearly leave (`(Gu)ᵢ > −τ‖Gᵢ‖∞`),
+///   which a ray must hold at `≤ 0` and the offset may push above it;
+/// * a unit row for every column with a finite bound that `u` does not
+///   clearly move away from (`u_j < τ` against a lower bound, `u_j > −τ`
+///   against an upper), which covers boxed columns, where a ray is `0`.
+///
+/// `τ = 1e-4`: an offset is `O(data/‖x‖)`, far below it at any runaway this
+/// is reached on, and a genuine ray component that small is only zeroed,
+/// which the certificate then judges. `ε` keeps duplicated rows (the issue's
+/// dependent-pair shape) factorable. Like [`recession_rescue`], this is a
+/// candidate generator only: `w` must pass the same certificate.
+pub(crate) fn constrained_recession_rescue<F>(
+    prob: &QpProblem,
+    x: &[f64],
+    make_backend: &mut F,
+) -> Option<Vec<f64>>
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    use pounce_common::types::Index;
+    const TAU: f64 = 1e-4;
+    let n = prob.n;
+    if x.len() != n || x.iter().any(|v| !v.is_finite()) || crate::deadline::expired() {
+        return None;
+    }
+    let xn = inf_norm(x);
+    if xn == 0.0 {
+        return None;
+    }
+    let u: Vec<f64> = x.iter().map(|v| v / xn).collect();
+
+    // Constraint rows `C`, as (row, col, val) triplets over the `n` columns.
+    let mut c_rows: Vec<Triplet> = Vec::new();
+    let mut m = 0usize;
+    let mut a_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); prob.m_eq()];
+    for t in &prob.a {
+        a_rows[t.row].push((t.col, t.val));
+    }
+    for row in a_rows.into_iter().filter(|r| !r.is_empty()) {
+        c_rows.extend(row.into_iter().map(|(j, v)| Triplet::new(m, j, v)));
+        m += 1;
+    }
+    let mut g_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); prob.m_ineq()];
+    for t in &prob.g {
+        g_rows[t.row].push((t.col, t.val));
+    }
+    for row in g_rows.into_iter().filter(|r| !r.is_empty()) {
+        let gu: f64 = row.iter().map(|&(j, v)| v * u[j]).sum();
+        let gn = row.iter().fold(0.0_f64, |a, &(_, v)| a.max(v.abs()));
+        if gu > -TAU * gn {
+            c_rows.extend(row.into_iter().map(|(j, v)| Triplet::new(m, j, v)));
+            m += 1;
+        }
+    }
+    for (j, &uj) in u.iter().enumerate() {
+        let held_lb = prob.lb_of(j) > crate::qp::NEG_INF && uj < TAU;
+        let held_ub = prob.ub_of(j) < crate::qp::POS_INF && uj > -TAU;
+        if held_lb || held_ub {
+            c_rows.push(Triplet::new(m, j, 1.0));
+            m += 1;
+        }
+    }
+    if m == 0 {
+        // Nothing to add to `recession_rescue`'s projection.
+        return None;
+    }
+
+    let p_scale = p_inf_scale(prob);
+    let delta = 1e-10 * p_scale.max(1.0);
+    let eps = 1e-12 * delta;
+    let mut entries: std::collections::BTreeMap<(usize, usize), f64> =
+        (0..n).map(|i| ((i, i), delta)).collect();
+    for t in &prob.p_lower {
+        let key = if t.row >= t.col {
+            (t.row, t.col)
+        } else {
+            (t.col, t.row)
+        };
+        *entries.entry(key).or_insert(0.0) += t.val;
+    }
+    for t in &c_rows {
+        *entries.entry((n + t.row, t.col)).or_insert(0.0) += t.val;
+    }
+    for i in 0..m {
+        entries.insert((n + i, n + i), -eps);
+    }
+    let (mut airn, mut ajcn, mut vals) = (vec![], vec![], vec![]);
+    for ((r, c), v) in entries {
+        airn.push((r + 1) as Index);
+        ajcn.push((c + 1) as Index);
+        vals.push(v);
+    }
+    let dim = n + m;
+    let mut fact =
+        pounce_linsol::Factorization::new(dim as Index, airn, ajcn, vals, make_backend()).ok()?;
+    // `(P + δI)w + Cᵀλ = δ·w_prev, Cw = ελ`: each pass keeps `w_prev`'s
+    // component in `null(P) ∩ null(C)` and damps the rest; two passes, as in
+    // `recession_rescue`.
+    let mut w = u;
+    for _ in 0..2 {
+        let mut rhs = vec![0.0; dim];
+        for (r, wi) in rhs.iter_mut().zip(&w) {
+            *r = delta * wi;
+        }
+        if fact.solve_one(&mut rhs).is_err() || rhs[..n].iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let wn = inf_norm(&rhs[..n]);
+        if wn == 0.0 {
+            return None;
+        }
+        w = rhs[..n].iter().map(|v| v / wn).collect();
+        if recession_ray_certifies(prob, &w) {
+            return Some(w);
+        }
+    }
+    None
 }
 
 /// A factorization of `P + δI` (stored lower triangle, 1-based, the

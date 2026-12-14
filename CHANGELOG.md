@@ -547,6 +547,21 @@ changes.
     23 s.
 
 ### Fixed
+- **`qp-ipm` and `auto` no longer report an unbounded convex QP as solved
+  (gh#1351).** On small integer QPs unbounded along the null space of an
+  exactly singular, large `P`, the interior point ran off along the ray to
+  `x ~ 3e8` and stopped there with every residual inside `1e3·tol` relative to
+  the iterate's size. `solve_qp` returned `optimal_inaccurate` with
+  `success=True`, and the CLI ended `Solved_To_Acceptable_Level`. Every
+  `optimal_inaccurate` answer is now checked for a certified recession ray
+  (the iterate's direction, projected onto `null(P)` and, failing that, onto
+  `null(P)` and the rows and bounds a ray must keep, which removes the
+  feasible point's offset when the solve stopped nearer `‖x‖ ~ 1e6`), and one
+  that has it reports `dual_infeasible` / `Diverging_Iterates`. The `auto` fallback also
+  stops ranking a certified NLP `Diverging_Iterates` below a convex answer on
+  KKT residual. On the issue's random family, with a nonzero-rhs row block
+  on half the draws, false successes go from 4, 28, 22 and 27 of 600 at
+  `P = k·BᵀB`, `k = 100, 1e3, 1e4, 1e5`, to none.
 - **`qp-active-set` no longer reports `optimal` on an unbounded LP with
   `2^53` multipliers (gh#1347).** The simplex seed can hand the engine a
   working set whose normals are dependent; it factors without complaint and
