@@ -9,7 +9,9 @@ tags:
   - AI-assisted software engineering
 authors:
   # TODO(co-authors): confirm consent, name spelling, ORCID and affiliation.
-  # John Kitchin first; then Dürholt, Bernal Neira, Pattison, Griffith, Heim, Geth.
+  # Kitchin first (organized the project); the rest in increasing order of
+  # commits on GitHub's Contributors page, as of 15 December 2026:
+  # Dürholt 4, Pattison 5, Bernal Neira 43, Heim 75, Geth 103, Griffith 251.
   - name: John R. Kitchin
     orcid: 0000-0003-2625-9232
     corresponding: true
@@ -17,36 +19,36 @@ authors:
   - name: Johannes P. Dürholt
     orcid: 0000-0002-3494-1621
     affiliation: 2
-  - name: David E. Bernal Neira
-    orcid: 0000-0002-8308-5016
-    affiliation: 3
   - name: Richard Pattison
     # TODO(Pattison): ORCID and affiliation.
     orcid: 0000-0000-0000-0000
+    affiliation: 3
+  - name: David E. Bernal Neira
+    orcid: 0000-0002-8308-5016
     affiliation: 4
-  - name: Devin Griffith
-    orcid: 0009-0008-8619-0971
-    affiliation: 5
   - name: Germán Heim
     orcid: 0000-0000-0000-0000
-    affiliation: 6
+    affiliation: 5
   - name: Frederik Geth
     orcid: 0000-0002-9345-2959
+    affiliation: 6
+  - name: Devin Griffith
+    orcid: 0009-0008-8619-0971
     affiliation: 7
 affiliations:
   - name: Department of Chemical Engineering, Carnegie Mellon University, Pittsburgh, PA, United States
     index: 1
   - name: Evonik Operations GmbH, Germany
     index: 2
-  - name: Davidson School of Chemical Engineering, Purdue University, West Lafayette, IN, United States
-    index: 3
   - name: TODO Richard Pattison's affiliation
+    index: 3
+  - name: Davidson School of Chemical Engineering, Purdue University, West Lafayette, IN, United States
     index: 4
-  - name: Griffith Decision Science, Richmond, TX, United States
-    index: 5
   - name: Universidad Nacional del Sur, Bahía Blanca, Argentina
-    index: 6
+    index: 5
   - name: School of Electrical Engineering and Computer Science, The University of Queensland, Brisbane, Australia
+    index: 6
+  - name: Griffith Decision Science, Richmond, TX, United States
     index: 7
 date: 7 November 2026
 bibliography: paper.bib
@@ -144,6 +146,10 @@ Development used Anthropic’s Claude through Claude Code (models Opus 4.7, 4.8,
 AI-written code is checked against evidence independent of the tests written alongside it. The strongest check is a fixture sweep. Any change that can alter the solver's path is run on two Hessian modes and two CPU architectures, and every line that moves must be explained before merge. Every release runs the benchmark suites described above and is compared against upstream Ipopt and published best-known objectives. An adversarial test harness poses problems with known solutions to every engine and reports wrong answers.
 
 The authors take full responsibility for the software and this paper.
+
+# Author contributions
+
+John R. Kitchin organized the project. The other authors are listed in increasing order of their contributions to the repository, measured by commits as ranked on GitHub's Contributors page.
 
 # Acknowledgements
 
