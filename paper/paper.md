@@ -9,39 +9,45 @@ tags:
   - AI-assisted software engineering
 authors:
   # TODO(co-authors): confirm consent, name spelling, ORCID and affiliation.
-  # Germán Heim first, John Kitchin last; the middle is alphabetical by surname.
-  - name: Germán Heim
-    orcid: 0000-0000-0000-0000
+  # John Kitchin first; then Dürholt, Bernal Neira, Pattison, Griffith, Heim, Geth.
+  - name: John R. Kitchin
+    orcid: 0000-0003-2625-9232
+    corresponding: true
     affiliation: 1
-  - name: David E. Bernal Neira
-    orcid: 0000-0002-8308-5016
-    affiliation: 2
   - name: Johannes P. Dürholt
     orcid: 0000-0002-3494-1621
+    affiliation: 2
+  - name: David E. Bernal Neira
+    orcid: 0000-0002-8308-5016
     affiliation: 3
-  - name: Frederik Geth
-    orcid: 0000-0002-9345-2959
+  - name: Richard Pattison
+    # TODO(Pattison): ORCID and affiliation.
+    orcid: 0000-0000-0000-0000
     affiliation: 4
   - name: Devin Griffith
     orcid: 0009-0008-8619-0971
     affiliation: 5
-  - name: John R. Kitchin
-    orcid: 0000-0003-2625-9232
-    corresponding: true
+  - name: Germán Heim
+    orcid: 0000-0000-0000-0000
     affiliation: 6
+  - name: Frederik Geth
+    orcid: 0000-0002-9345-2959
+    affiliation: 7
 affiliations:
-  - name: Universidad Nacional del Sur, Bahía Blanca, Argentina
+  - name: Department of Chemical Engineering, Carnegie Mellon University, Pittsburgh, PA, United States
     index: 1
-  - name: Davidson School of Chemical Engineering, Purdue University, West Lafayette, IN, United States
-    index: 2
   - name: Evonik Operations GmbH, Germany
+    index: 2
+  - name: Davidson School of Chemical Engineering, Purdue University, West Lafayette, IN, United States
     index: 3
-  - name: School of Electrical Engineering and Computer Science, The University of Queensland, Brisbane, Australia
+  - name: TODO Richard Pattison's affiliation
     index: 4
   - name: Griffith Decision Science, Richmond, TX, United States
     index: 5
-  - name: Department of Chemical Engineering, Carnegie Mellon University, Pittsburgh, PA, United States
+  - name: Universidad Nacional del Sur, Bahía Blanca, Argentina
     index: 6
+  - name: School of Electrical Engineering and Computer Science, The University of Queensland, Brisbane, Australia
+    index: 7
 date: 7 November 2026
 bibliography: paper.bib
 ---
