@@ -10,7 +10,7 @@ tags:
 authors:
   # TODO(co-authors): confirm consent, name spelling, ORCID and affiliation.
   # Kitchin first (organized the project); the rest in increasing order of
-  # commits on GitHub's Contributors page, as of 15 December 2026:
+  # commits over the whole project history (GitHub, 15 December 2026):
   # Dürholt 4, Pattison 5, Bernal Neira 43, Heim 75, Geth 103, Griffith 251.
   - name: John R. Kitchin
     orcid: 0000-0003-2625-9232
@@ -149,7 +149,7 @@ The authors take full responsibility for the software and this paper.
 
 # Author contributions
 
-John R. Kitchin organized the project. The other authors are listed in increasing order of their contributions to the repository, measured by commits as ranked on GitHub's Contributors page.
+John R. Kitchin organized the project. The other authors are listed in increasing order of their contributions to the repository, measured by their commits over the project's whole history on GitHub.
 
 # Acknowledgements
 
