@@ -409,6 +409,27 @@ changes.
   and leaves the outer solve's index alone.
 
 ### Changed
+- **Crossover step 4 factors each warm step QP once (gh#1360).** Three
+  changes, measured together on a banded test NLP (FERAL with METIS, Schur
+  updates on, 3 interleaved runs, same answer on every run):
+  - A warm step QP pins its working set on the stable Schur `K_max` when the
+    solver already holds that layout, instead of on a compact active-set
+    KKT of another pattern. Before, each warm step QP alternated the two
+    patterns and FERAL re-analysed at every factorization.
+  - The Schur pass's first reset reuses the pin's factor when it would
+    factor the same matrix, bit for bit, against the same inertia, with
+    nothing factored since.
+  - Step 4 continues on step 3's QP solver, so its first step QP starts
+    from step 3's analysis and stable layout.
+
+  On 60 000 variables the whole crossover went from 9 analyses and 9
+  factorizations to 3 and 6, and from 4.1-4.6 s to 1.8-1.9 s. Step 3 is
+  unchanged (3 factorizations), so step 4 went from 6 factorizations to 3,
+  one per step QP, and from 2.7-3.0 s to 0.39-0.42 s. On 12 000 variables,
+  step 4 went from 0.44-0.54 s to 0.045-0.052 s. The pin engages
+  only on the stable layout (`n + m >= 5000` and a PSD Hessian or
+  `sqp_qp_schur_stable_indefinite yes`); a pin that fails to factor on
+  `K_max` falls back to the compact one.
 - **The active-set QP's Schur path keeps one sparsity pattern across resets
   (gh#1345).** Above `SOFT_DROP_MIN_DIM` (`n + m >= 5000`), K_max now gets a
   bound slot only for a bound that is active or near-active at the warm start

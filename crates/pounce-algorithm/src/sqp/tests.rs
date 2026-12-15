@@ -4397,3 +4397,416 @@ fn issue1344_rescue_step_qps_carry_the_presolve_flag() {
         assert_eq!(data.presolve(), presolve, "trust region");
     }
 }
+
+// ─────────────────────────────────────────────────────────────────
+// gh#1360: crossover step 4's step QPs, measured.
+// ─────────────────────────────────────────────────────────────────
+
+/// `min ½‖x − t‖²  s.t.  x₂ᵣ + x₂ᵣ₊₁ + 0.1 x₂ᵣ₊₂ + 0.5 x₂ᵣ² = 0`
+/// (`m = n/2`, cyclic), every variable in `[−10, 10]` but every 200th in
+/// `[0, 10]` with a target below it, so a few dozen bounds are active at the
+/// optimum. Banded and nonlinear, so crossover's step 4 iterates; at
+/// `n = 12 000` its step QPs are above `SOFT_DROP_MIN_DIM`.
+struct BandedRingNlp {
+    n: usize,
+}
+
+impl BandedRingNlp {
+    fn target(j: usize) -> f64 {
+        if j % 200 == 0 {
+            -3.0
+        } else {
+            0.3 * (((j * 7919) % 11) as f64 / 5.0 - 1.0)
+        }
+    }
+    fn cols(&self, r: usize) -> [usize; 3] {
+        [2 * r, 2 * r + 1, (2 * r + 2) % self.n]
+    }
+}
+
+impl SqpProblemSpec for BandedRingNlp {
+    fn n(&self) -> usize {
+        self.n
+    }
+    fn m(&self) -> usize {
+        self.n / 2
+    }
+    fn x_init(&self) -> Vec<f64> {
+        vec![0.0; self.n]
+    }
+    fn variable_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+        let xl = (0..self.n)
+            .map(|j| if j % 200 == 0 { 0.0 } else { -10.0 })
+            .collect();
+        (xl, vec![10.0; self.n])
+    }
+    fn constraint_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+        (vec![0.0; self.n / 2], vec![0.0; self.n / 2])
+    }
+    fn eval_f(&mut self, x: &[f64]) -> f64 {
+        x.iter()
+            .enumerate()
+            .map(|(j, &v)| 0.5 * (v - Self::target(j)).powi(2))
+            .sum()
+    }
+    fn eval_grad_f(&mut self, x: &[f64]) -> Vec<f64> {
+        x.iter()
+            .enumerate()
+            .map(|(j, &v)| v - Self::target(j))
+            .collect()
+    }
+    fn eval_c(&mut self, x: &[f64]) -> Vec<f64> {
+        (0..self.n / 2)
+            .map(|r| {
+                let [a, b, c] = self.cols(r);
+                x[a] + x[b] + 0.1 * x[c] + 0.5 * x[a] * x[a]
+            })
+            .collect()
+    }
+    fn eval_jac_c(&mut self, x: &[f64]) -> Triplet {
+        let (mut irow, mut jcol, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+        for r in 0..self.n / 2 {
+            let [a, b, c] = self.cols(r);
+            for (col, v) in [(a, 1.0 + x[a]), (b, 1.0), (c, 0.1)] {
+                irow.push(r as Index + 1);
+                jcol.push(col as Index + 1);
+                vals.push(v);
+            }
+        }
+        Triplet {
+            n_rows: self.n / 2,
+            n_cols: self.n,
+            irow,
+            jcol,
+            vals,
+        }
+    }
+    fn eval_hess_lag(&mut self, _x: &[f64], lambda_g: &[f64]) -> Triplet {
+        let mut d = vec![1.0; self.n];
+        for (r, &l) in lambda_g.iter().enumerate() {
+            d[2 * r] += l;
+        }
+        Triplet {
+            n_rows: self.n,
+            n_cols: self.n,
+            irow: (1..=self.n as Index).collect(),
+            jcol: (1..=self.n as Index).collect(),
+            vals: d,
+        }
+    }
+}
+
+/// Backend wrapper for the gh#1360 measurement: counts symbolic analyses
+/// (`initialize_structure`) and numeric factorizations, with their time, in
+/// [`Counts`] shared with the test, and delegates everything else unchanged.
+struct Counting(
+    Box<dyn pounce_linsol::SparseSymLinearSolverInterface>,
+    std::sync::Arc<Counts>,
+);
+
+/// What a [`Counting`] backend saw: analyses, their time in ns,
+/// factorizations, their time in ns.
+#[derive(Default)]
+struct Counts([std::sync::atomic::AtomicU64; 4]);
+
+impl Counts {
+    fn get(&self) -> [u64; 4] {
+        self.0
+            .each_ref()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    fn add(&self, k: usize, v: u64) {
+        self.0[k].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl pounce_linsol::SparseSymLinearSolverInterface for Counting {
+    fn initialize_structure(
+        &mut self,
+        dim: Index,
+        nonzeros: Index,
+        ia: &[Index],
+        ja: &[Index],
+    ) -> pounce_linsol::ESymSolverStatus {
+        let t = std::time::Instant::now();
+        let st = self.0.initialize_structure(dim, nonzeros, ia, ja);
+        self.1.add(0, 1);
+        if std::env::var("POUNCE_1360_TRACE").is_ok() {
+            eprintln!("TRACE analysis dim={dim} nnz={nonzeros}");
+        }
+        self.1.add(1, t.elapsed().as_nanos() as u64);
+        st
+    }
+    fn values_array_mut(&mut self) -> &mut [Number] {
+        self.0.values_array_mut()
+    }
+    fn multi_solve(
+        &mut self,
+        new_matrix: bool,
+        ia: &[Index],
+        ja: &[Index],
+        nrhs: Index,
+        rhs_vals: &mut [Number],
+        check_neg_evals: bool,
+        number_of_neg_evals: Index,
+    ) -> pounce_linsol::ESymSolverStatus {
+        let t = std::time::Instant::now();
+        let st = self.0.multi_solve(
+            new_matrix,
+            ia,
+            ja,
+            nrhs,
+            rhs_vals,
+            check_neg_evals,
+            number_of_neg_evals,
+        );
+        if new_matrix {
+            self.1.add(2, 1);
+            self.1.add(3, t.elapsed().as_nanos() as u64);
+        }
+        st
+    }
+    fn number_of_neg_evals(&self) -> Index {
+        self.0.number_of_neg_evals()
+    }
+    fn increase_quality(&mut self) -> bool {
+        self.0.increase_quality()
+    }
+    fn provides_inertia(&self) -> bool {
+        self.0.provides_inertia()
+    }
+    fn singularity_certified(&self) -> bool {
+        self.0.singularity_certified()
+    }
+    fn set_reused_scaling_zero_pivot_recheck(&mut self, on: bool) {
+        self.0.set_reused_scaling_zero_pivot_recheck(on)
+    }
+    fn factor_nnz(&self) -> Option<usize> {
+        self.0.factor_nnz()
+    }
+    fn reports_factor_nnz(&self) -> bool {
+        self.0.reports_factor_nnz()
+    }
+    fn set_static_pivoting(&mut self, on: bool) {
+        self.0.set_static_pivoting(on)
+    }
+    fn multi_solve_matches_single_solve(&self, nrhs: usize) -> bool {
+        self.0.multi_solve_matches_single_solve(nrhs)
+    }
+    fn matrix_format(&self) -> pounce_linsol::EMatrixFormat {
+        self.0.matrix_format()
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.0.as_any()
+    }
+    fn provides_degeneracy_detection(&self) -> bool {
+        self.0.provides_degeneracy_detection()
+    }
+    fn determine_dependent_rows(
+        &mut self,
+        n_rows: Index,
+        n_cols: Index,
+        irn: &[Index],
+        jcn: &[Index],
+        vals: &[Number],
+        c_deps: &mut Vec<Index>,
+    ) -> pounce_linsol::ESymSolverStatus {
+        self.0
+            .determine_dependent_rows(n_rows, n_cols, irn, jcn, vals, c_deps)
+    }
+    fn factor_pattern(&self, want_values: bool) -> Option<pounce_linsol::FactorPattern> {
+        self.0.factor_pattern(want_values)
+    }
+}
+
+/// gh#1360 measurement, not a check: crossover on [`BandedRingNlp`] with
+/// FERAL under METIS, Schur updates forced on and the pattern-stable
+/// layout let through for the indefinite step QPs, as in the report. Run
+/// with `--ignored --nocapture`; `POUNCE_1360_N` sets `n`.
+#[test]
+#[ignore]
+fn issue_1360_measure_step4_on_a_banded_ring() {
+    use crate::crossover::{CrossoverOptions, CrossoverSeed};
+    let n: usize = std::env::var("POUNCE_1360_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12_000);
+    let counts = std::sync::Arc::new(Counts::default());
+    let feral = || {
+        Box::new(Counting(
+            Box::new(pounce_feral::FeralSolverInterface::with_config(
+                pounce_feral::FeralConfig {
+                    ordering: pounce_feral::OrderingMethod::MetisND,
+                    ..pounce_feral::FeralConfig::default()
+                },
+            )),
+            std::sync::Arc::clone(&counts),
+        )) as Box<dyn pounce_linsol::SparseSymLinearSolverInterface>
+    };
+    let qp_opts = QpOptions {
+        use_schur_updates: true,
+        schur_stable_indefinite: true,
+        ..QpOptions::sqp_subproblem()
+    };
+    let sqp_opts = SqpOptions {
+        qp_schur_min_dim: None,
+        ..SqpOptions::default()
+    };
+    let off: f64 = std::env::var("POUNCE_1360_OFF")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5e-2);
+    // The reference optimum, then a seed off it, as an interior point stops.
+    let t0 = std::time::Instant::now();
+    let reference = SqpAlgorithm::new(ParametricActiveSetSolver::new(feral()), sqp_opts.clone())
+        .with_qp_options(qp_opts.clone())
+        .optimize(&mut BandedRingNlp { n })
+        .expect("reference solve");
+    assert_eq!(reference.status, SqpStatus::Optimal);
+    println!(
+        "reference: {:.2} s, {} iterations",
+        t0.elapsed().as_secs_f64(),
+        reference.n_iter
+    );
+    let seed = CrossoverSeed {
+        x: reference.x.iter().map(|&v| v + off).collect(),
+        lambda_g: reference.lambda_g.clone(),
+        lambda_x: reference.lambda_x.clone(),
+    };
+    let before = counts.get();
+    let t0 = std::time::Instant::now();
+    let (report, accepted) = crate::crossover::run(
+        &mut BandedRingNlp { n },
+        &seed,
+        &CrossoverOptions {
+            enabled: true,
+            ..CrossoverOptions::default()
+        },
+        &sqp_opts,
+        &qp_opts,
+        feral,
+        |o| {
+            Some(
+                SqpAlgorithm::new(ParametricActiveSetSolver::new(feral()), o)
+                    .with_qp_options(qp_opts.clone()),
+            )
+        },
+    );
+    let total = t0.elapsed().as_secs_f64();
+    let after = counts.get();
+    let d: Vec<u64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
+    println!(
+        "COUNTS n={n}: crossover {} analyses ({:.3} s), {} factorizations ({:.3} s)",
+        d[0],
+        d[1] as f64 * 1e-9,
+        d[2],
+        d[3] as f64 * 1e-9
+    );
+    let eqp = report.eqp.as_ref().expect("step 3 ran");
+    let res = accepted.expect("crossover accepted");
+    let dx = res
+        .x
+        .iter()
+        .zip(&reference.x)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    println!(
+        "MEASURE n={n}: total {total:.3} s, step 3 {:.3} s ({} factors, {:.3} s), \
+         step 4 {:.3} s ({} iterations, {} QP solves), |x - x*|inf {dx:.2e}",
+        eqp.time.as_secs_f64(),
+        eqp.linsol_times.n_factor,
+        eqp.linsol_times.factor.as_secs_f64(),
+        total - eqp.time.as_secs_f64(),
+        res.n_iter,
+        res.n_qp_solves,
+    );
+}
+
+/// gh#1360: crossover step 4 continues on step 3's QP solver, and each of
+/// its warm step QPs factors once. Step 3's solver holds the stable Schur
+/// layout, so step 4's first warm start pins on it instead of on a compact
+/// KKT of another pattern, and every Schur reset that follows a pin reuses
+/// the pin's factor. Before, step 4 built its own QP solver and each step QP
+/// factored the pin and then the Schur pass's K_max as well.
+#[test]
+fn crossover_step4_continues_on_step3s_qp_solver_and_factors_once_per_qp() {
+    use crate::crossover::{CrossoverOptions, CrossoverSeed};
+    // n + m = 6000, above the stable layout's threshold.
+    let n = 4000;
+    let counting = |counts: &std::sync::Arc<Counts>| {
+        Box::new(Counting(
+            Box::new(pounce_feral::FeralSolverInterface::new()),
+            std::sync::Arc::clone(counts),
+        )) as Box<dyn pounce_linsol::SparseSymLinearSolverInterface>
+    };
+    let qp_opts = QpOptions {
+        use_schur_updates: true,
+        schur_stable_indefinite: true,
+        ..QpOptions::sqp_subproblem()
+    };
+    let sqp_opts = SqpOptions {
+        qp_schur_min_dim: None,
+        ..SqpOptions::default()
+    };
+    let reference = SqpAlgorithm::new(
+        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new())),
+        sqp_opts.clone(),
+    )
+    .with_qp_options(qp_opts.clone())
+    .optimize(&mut BandedRingNlp { n })
+    .expect("reference solve");
+    assert_eq!(reference.status, SqpStatus::Optimal);
+    let seed = CrossoverSeed {
+        x: reference.x.iter().map(|&v| v + 5e-2).collect(),
+        lambda_g: reference.lambda_g.clone(),
+        lambda_x: reference.lambda_x.clone(),
+    };
+    let step3 = std::sync::Arc::new(Counts::default());
+    let driver = std::sync::Arc::new(Counts::default());
+    let (report, accepted) = crate::crossover::run(
+        &mut BandedRingNlp { n },
+        &seed,
+        &CrossoverOptions {
+            enabled: true,
+            ..CrossoverOptions::default()
+        },
+        &sqp_opts,
+        &qp_opts,
+        || counting(&step3),
+        |o| {
+            Some(
+                SqpAlgorithm::new(ParametricActiveSetSolver::new(counting(&driver)), o)
+                    .with_qp_options(qp_opts.clone()),
+            )
+        },
+    );
+    let res = accepted.expect("crossover accepted");
+    let dx = res
+        .x
+        .iter()
+        .zip(&reference.x)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(
+        dx < 1e-8,
+        "crossover moved off the optimum: |x - x*|inf = {dx:e}"
+    );
+    assert_eq!(
+        driver.get()[2],
+        0,
+        "step 4 factored on the QP solver its driver was built with, not step 3's"
+    );
+    let step3_factors = report
+        .eqp
+        .as_ref()
+        .expect("step 3 ran")
+        .linsol_times
+        .n_factor;
+    let step4_factors = step3.get()[2] - step3_factors;
+    assert!(res.n_qp_solves > 0, "step 4 solved no step QP");
+    assert_eq!(
+        step4_factors, res.n_qp_solves as u64,
+        "step 4 factored {step4_factors} times for {} step QPs: a reset refactored its pin",
+        res.n_qp_solves
+    );
+}

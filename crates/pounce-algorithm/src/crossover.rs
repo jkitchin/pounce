@@ -541,7 +541,10 @@ fn count_active(w: &WorkingSet) -> (usize, usize) {
 /// `seed` is the converged interior iterate. `make_backend` supplies the
 /// sparse symmetric linear solver for the active-set engine — the same
 /// factory the IPM used, so crossover inherits the caller's `linear_solver`
-/// choice. `make_sqp` builds the step-4 driver; it is a closure rather than a
+/// choice. Step 4 continues on step 3's QP solver (gh#1360), so it must be
+/// the backend the driver `make_sqp` builds would factor with; the
+/// application's callers give both FERAL. `make_sqp` builds the step-4
+/// driver; it is a closure rather than a
 /// value because step 4 needs its own iteration budget and `ν₀`, and it is
 /// never called at all on the step-3 path.
 ///
@@ -767,7 +770,8 @@ where
         }
         None => solve3(&qp_data, &working, &eqp_opts),
     };
-    drop(solve3);
+    // `solve3`'s borrow of `qp_solver` ends at its last use above; an explicit
+    // `drop` of a closure, which has no `Drop`, is a no-op clippy rejects.
     n_qp_solves += 1;
     let eqp_report = EqpReport {
         outcome: eqp.as_ref().map(|sol| sol.status).map_err(Clone::clone),
@@ -935,6 +939,14 @@ where
             None,
         );
     };
+    // gh#1360: step 4 continues on step 3's QP solver. Its first step QP is
+    // step 3's re-centred (gh#1214), so a fresh solver repeated step 3's
+    // symbolic analysis and, having no stable Schur layout yet, pinned its
+    // warm start on the compact KKT: two analyses before its first reset.
+    // On step 3's solver it pins on step 3's layout and the reset reuses
+    // that factor. Everything the solver keeps is checked against the QP it
+    // is next given, so a different pattern costs what it did before.
+    sqp.adopt_qp_solver(qp_solver);
     if let Some(plan) = step3_plan {
         sqp.seed_presolve_plan(plan);
     }

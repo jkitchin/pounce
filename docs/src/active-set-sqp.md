@@ -265,6 +265,19 @@ ordering pays back. A warm step QP that large whose Hessian is not PSD is on
 the refactor path anyway unless `sqp_qp_use_schur_updates yes` is set, so the
 option matters only together with that.
 
+A warm start pins its working set before the Schur pass begins. When the
+solver already holds a stable layout of the same pattern from an earlier step
+QP, that pin is factored on `K_max` with the pinned slots active, rather than
+on a compact active-set KKT (gh#1360). Both are the same equality-constrained
+QP, so the pinned point does not change, but the pin now shares the reset's
+pattern, and when the reset would factor exactly the matrix the pin did, it
+keeps the pin's factor instead of computing it again. If the pin on `K_max`
+fails to factor, it falls back to the compact pin. Crossover step 4 continues
+on step 3's QP solver, so its first step QP already has step 3's layout and
+analysis. On a 60 000-variable banded test NLP this took the crossover from 9
+analyses and 9 factorizations to 3 and 6, and step 4 from 6 factorizations to
+3 (one per step QP) and from about 2.9 s to 0.4 s, at the same answer.
+
 Left unset, it follows the size of the step QP: on when `n + m ≥ 500`,
 off below (gh#1054). Measured on all 138 Maros-Mészáros problems through
 `algorithm=active-set-sqp`, each with `max_wall_time=60`:

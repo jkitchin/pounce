@@ -150,6 +150,13 @@ pub struct SchurState {
     /// Cleared by [`Self::reset`], the only thing that changes `K_0`.
     first_solve: Option<(Vec<Number>, Vec<Number>)>,
 
+    /// A factor the linear solver already holds, offered by
+    /// [`Self::offer_factor`]: the matrix, the inertia it was checked
+    /// against, and the factorization count it was taken at (gh#1360).
+    /// Taken by the next [`Self::reset`], which uses it only when it would
+    /// factor that same matrix and nothing was factored since.
+    held_factor: Option<(KktTriplet, i32, u64)>,
+
     /// [`QpOptions::schur_lean_backsolves`]: the one-back-solve drop of a
     /// base-active slot and the round-off stop in refinement. Set with
     /// [`Self::with_lean_backsolves`].
@@ -435,6 +442,7 @@ impl SchurState {
             base_neg: 0,
             a_rows: None,
             first_solve: None,
+            held_factor: None,
             lean: false,
             stable: false,
             grows: false,
@@ -547,6 +555,94 @@ impl SchurState {
                 || near_active(ax[i], qp.bl[i], qp.bu[i]);
         }
         st
+    }
+
+    /// The stable K_max the next Schur pass will most likely factor, for the
+    /// warm-start pin that runs before it (gh#1360): `layout` as the last
+    /// pass left it, plus a slot for every bound in `active_bounds` and a
+    /// pattern row for every row in `active_cons`. `None` where
+    /// [`Self::for_problem_at`] would not build a stable layout from
+    /// `layout` (another QP shape or pattern, a refused layout, or its gate).
+    ///
+    /// The pass lays out its own K_max at the pinned point, from the same
+    /// `layout`, so the two patterns agree unless a bound or row near-active
+    /// at that point is new to it. Where they agree, the pin and the pass's
+    /// first reset share one symbolic analysis; until now the pin factored
+    /// the compact active-set KKT, so every warm step QP alternated two
+    /// patterns and paid two analyses.
+    pub(crate) fn for_pin(
+        qp: &QpProblem,
+        layout: &SchurLayout,
+        active_cons: &[usize],
+        active_bounds: &[usize],
+        backend_reports_fill: bool,
+        allow_indefinite: bool,
+    ) -> Option<Self> {
+        if qp.n + qp.m < crate::solver::SOFT_DROP_MIN_DIM
+            || (qp.hessian_inertia != crate::HessianInertia::Psd && !allow_indefinite)
+            || !backend_reports_fill
+            || layout.n != qp.n
+            || layout.m != qp.m
+            || layout.stable_refused
+            || layout.fingerprint != pattern_fingerprint(qp)
+        {
+            return None;
+        }
+        let mut held = vec![false; qp.n];
+        for &j in layout.bound_var.iter().chain(active_bounds) {
+            held[j] = true;
+        }
+        let bound_var: Vec<usize> = (0..qp.n).filter(|&j| held[j]).collect();
+        let mut st = Self::with_bound_vars(qp.n, qp.m, bound_var);
+        st.stable = true;
+        st.gated = true;
+        st.fingerprint = layout.fingerprint;
+        st.ever_active[..qp.m].copy_from_slice(&layout.ever_active);
+        for &i in active_cons {
+            st.ever_active[i] = true;
+        }
+        for i in 0..qp.m {
+            st.ever_active[i] |= qp.bl[i] == qp.bu[i];
+        }
+        Some(st)
+    }
+
+    /// Offer the next [`Self::reset`] the factor of `kkt` the linear solver
+    /// holds, taken when its factorization count was `n_factor` and checked
+    /// against `expected_neg` negative eigenvalues (gh#1360: a warm start's
+    /// pin on this layout). The reset skips its unshifted stable
+    /// factorization only when it would factor exactly this matrix, bit for
+    /// bit, against the same inertia, with no factorization since: then the
+    /// factor it would compute is the one held.
+    pub(crate) fn offer_factor(&mut self, kkt: KktTriplet, expected_neg: i32, n_factor: u64) {
+        self.held_factor = Some((kkt, expected_neg, n_factor));
+    }
+
+    /// The K_max of [`Self::for_pin`] with `active_cons` and `active_bounds`
+    /// active and every other slot decoupled, and the K_max row of each,
+    /// in the same order.
+    pub(crate) fn pin_kkt(
+        &self,
+        qp: &QpProblem,
+        active_cons: &[usize],
+        active_bounds: &[usize],
+    ) -> (KktTriplet, Vec<usize>, Vec<usize>) {
+        let mut on = vec![false; self.m_total];
+        let cons_rows: Vec<usize> = active_cons.iter().map(|&i| self.n + i).collect();
+        let bound_rows: Vec<usize> = active_bounds
+            .iter()
+            .map(|&j| {
+                self.n
+                    + self
+                        .compact_slot(self.m + j)
+                        .expect("for_pin holds every active bound")
+            })
+            .collect();
+        for &r in cons_rows.iter().chain(&bound_rows) {
+            on[r - self.n] = true;
+        }
+        let kkt = self.build_k_max_triplet_indexed(qp, &on, &a_row_index(qp));
+        (kkt, cons_rows, bound_rows)
     }
 
     /// The bound slots and pattern rows of a pattern-stable K_max, for the
@@ -907,6 +1003,8 @@ impl SchurState {
         // Whatever this reset ends in, the factor `first_solve` was taken
         // against is gone.
         self.first_solve = None;
+        // Only the first reset after `offer_factor` may use the held factor.
+        let held = self.held_factor.take();
         // A refusal takes effect at the reset after it: a fill refusal whose
         // compact refactor failed kept the stable factor for its own reset
         // (review 6), and the updates since then are on that layout.
@@ -991,9 +1089,25 @@ impl SchurState {
         }
         let mut first = if self.stable {
             let latched_before = pounce_feral::budget_refusal().is_some();
-            linsol.set_reused_scaling_zero_pivot_recheck(true);
-            let f = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
-            linsol.set_reused_scaling_zero_pivot_recheck(false);
+            // gh#1360: the factor a warm start's pin left on this layout, if
+            // it is of this exact matrix and nothing was factored since. The
+            // pin factored it unshifted, with the same zero-pivot re-check
+            // and the same inertia check, so the factorization below would
+            // reproduce it.
+            let reuse = held.is_some_and(|(h, neg, n_factor)| {
+                neg == expected_neg
+                    && n_factor == linsol.time_split().n_factor
+                    && linsol.has_cached_factor()
+                    && same_triplet(&h, &kkt)
+            });
+            let f = if reuse {
+                Ok(())
+            } else {
+                linsol.set_reused_scaling_zero_pivot_recheck(true);
+                let f = linsol.factorize_and_solve(&kkt, &mut rhs, Some(expected_neg));
+                linsol.set_reused_scaling_zero_pivot_recheck(false);
+                f
+            };
             over_budget = f.is_err() && !latched_before && pounce_feral::budget_refusal().is_some();
             f
         } else {
@@ -2086,4 +2200,17 @@ fn small_dense_lu_solve(
         x[k] = s / a[k * dim + k];
     }
     Ok(x)
+}
+
+/// Whether `a` and `b` are the same matrix entry for entry, values compared
+/// bitwise (gh#1360), so a factor of one is a factor of the other.
+fn same_triplet(a: &KktTriplet, b: &KktTriplet) -> bool {
+    a.dim == b.dim
+        && a.irn == b.irn
+        && a.jcn == b.jcn
+        && a.vals.len() == b.vals.len()
+        && a.vals
+            .iter()
+            .zip(&b.vals)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
 }
