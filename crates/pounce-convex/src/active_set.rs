@@ -2591,11 +2591,15 @@ where
     leaves(&u, &mut held_g, &mut held_b);
     let mut w = u.clone();
     let mut settled = false;
-    for _ in 0..CLEAN_ROUNDS {
-        // Up to four factorizations a round: past the deadline the ray is
-        // not judged clean, and the caller reports `TimeLimit`
-        // ([`withdrawn_verdict_status`]).
-        if crate::deadline::expired() {
+    for round in 0..CLEAN_ROUNDS {
+        // Each round factors a KKT of size `n + |C|` (up to four times, on
+        // the ρ ladder). The first round always runs, so a ray that needs
+        // one, as a genuine ray does, is judged however late it arrives:
+        // a deadline must not erase a verdict (`ipm::mark_timed_out`). A
+        // ray still being cleaned past the deadline is not judged clean,
+        // and the caller reports `TimeLimit` ([`withdrawn_verdict_status`]):
+        // a missing verdict, never a wrong one.
+        if round > 0 && crate::deadline::expired() {
             return false;
         }
         let Some(next) = project(&held_g, &held_b, make_backend) else {
@@ -2658,8 +2662,9 @@ const CLEAN_ROUNDS: usize = 20;
 
 /// The status a `DualInfeasible` takes when its ray does not survive cleaning:
 /// `NumericalFailure`, or `TimeLimit` when the deadline has passed, because
-/// cleaning stops judging there ([`ray_survives_cleaning`]) and an
-/// unfinished check is a give-up, not a finding about the ray.
+/// cleaning stops judging there after its first round
+/// ([`ray_survives_cleaning`]) and an unfinished check is a give-up, not a
+/// finding about the ray.
 pub(crate) fn withdrawn_verdict_status() -> QpStatus {
     if crate::deadline::expired() {
         QpStatus::TimeLimit
@@ -4958,5 +4963,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Review of PR #1363: a deadline must not erase a verdict
+    /// (`ipm::mark_timed_out`), so cleaning past the deadline still judges
+    /// its first round. The genuine ray (the mirror cone `x₁ − ε·x₀ ≤ 1`,
+    /// which leaves nothing) survives with the deadline already passed. The
+    /// wedge's ray (`x₁ + ε·x₀ ≤ 1`), which needs a second round once the row
+    /// is held and `x₁` is pushed below its bound, is not judged clean,
+    /// with or without a deadline.
+    #[test]
+    fn cleaning_past_the_deadline_keeps_a_genuine_ray_and_drops_the_wedge() {
+        let lp = |sign: f64| QpProblem {
+            n: 2,
+            p_lower: vec![],
+            c: vec![-1.0, 0.0],
+            a: vec![],
+            b: vec![],
+            g: vec![Triplet::new(0, 1, 1.0), Triplet::new(0, 0, sign * 1e-8)],
+            h: vec![1.0],
+            lb: vec![0.0, 0.0],
+            ub: vec![POS_INF, POS_INF],
+        };
+        let d = [1.0, 0.0];
+        let mut mk = backend;
+        let past = |f: &mut dyn FnMut() -> bool| {
+            crate::deadline::with_deadline(Some(std::time::Duration::ZERO), || {
+                assert!(crate::deadline::expired());
+                f()
+            })
+        };
+        assert!(ray_survives_cleaning(&lp(-1.0), &d, &mut mk));
+        assert!(
+            past(&mut || ray_survives_cleaning(&lp(-1.0), &d, &mut mk)),
+            "a genuine ray lost its verdict to the deadline"
+        );
+        assert!(!ray_survives_cleaning(&lp(1.0), &d, &mut mk));
+        assert!(!past(&mut || ray_survives_cleaning(&lp(1.0), &d, &mut mk)));
     }
 }

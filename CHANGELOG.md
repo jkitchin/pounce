@@ -605,9 +605,12 @@ changes.
   or `numerical_failure` where it stops short), or its first point as
   `numerical_failure` where the re-solve times out or breaks down, never
   `dual_infeasible`. The mirror case,
-  `x₁ − ε·x₀ ≤ h`, is unbounded at every `ε` and still reported so. Costs a
-  few small factorizations per `dual_infeasible` verdict. Found in review of
-  the gh#1034 fix (PR #1361).
+  `x₁ − ε·x₀ ≤ h`, is unbounded at every `ε` and still reported so. Costs
+  one factorization the size of the problem's KKT system per cleaning round
+  (usually one round, at most 20) on every `dual_infeasible` verdict. Past
+  `time_limit` the first round still runs, so a genuine ray keeps its
+  verdict; a ray that needs more rounds then is reported `time_limit`, not
+  `dual_infeasible`. Found in review of the gh#1034 fix (PR #1361).
 - **Convex presolve no longer reads its own rounding residue as structure
   (gh#1355).** Implied-free substitution, doubleton aggregation and the
   free-column-singleton substitution compute `v - f·w` into coefficients,
