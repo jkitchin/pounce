@@ -27,7 +27,7 @@ authors:
     orcid: 0000-0002-8308-5016
     affiliation: 4
   - name: Germán Heim
-    orcid: 0000-0000-0000-0000
+    orcid: 0009-0007-9834-7924
     affiliation: 5
   - name: Frederik Geth
     orcid: 0000-0002-9345-2959
@@ -44,8 +44,9 @@ affiliations:
     index: 3
   - name: Davidson School of Chemical Engineering, Purdue University, West Lafayette, IN, United States
     index: 4
-  - name: Universidad Nacional del Sur, Bahía Blanca, Argentina
+  - name: Universidad Nacional del Sur, Department of Chemical Engineering, Bahía Blanca, Buenos Aires, Argentina
     index: 5
+    ror: 028crwz56
   - name: School of Electrical Engineering and Computer Science, The University of Queensland, Brisbane, Australia
     index: 6
   - name: Griffith Decision Science, Richmond, TX, United States
@@ -56,9 +57,9 @@ bibliography: paper.bib
 
 # Summary
 
-Many problems in engineering and science are optimization problems: choose the operating conditions of a chemical plant, fit a model to data, or set the power flows on a grid, subject to physical laws written as equations and limits written as constraints. POUNCE solves these problems. Its core is a port of Ipopt [@Wachter2006], the interior-point solver most widely used for large, sparse, smooth nonlinear programs. Around that core it adds engines for linear, convex quadratic and conic programs, active-set QP and SQP, parametric sensitivity [@Pirnay2012], multistart searches for several local minima, and problems with complementarity constraints (MPCCs), in which one of two quantities must be zero at every pair.
+Many problems in engineering and science are optimization problems: choose the operating conditions of a chemical plant, fit a model to data, or set the power flows on a grid, subject to physical laws written as equations and limits written as constraints. POUNCE solves these problems. Its core is a port of Ipopt [@Wachter2006], the interior-point solver most widely used for large, sparse, smooth nonlinear programs. Around that core it adds engines for linear, convex quadratic and conic programs, sum-of-squares (Lasserre) relaxations for polynomial optimization, active-set QP and SQP, parametric sensitivity [@Pirnay2012], multistart searches for several local minima, and problems with complementarity constraints (MPCCs), in which one of two quantities must be zero at every pair.
 
-POUNCE is written entirely in Rust, including its default sparse symmetric-indefinite linear solver, FERAL. It has no Fortran, BLAS or external linear algebra dependency, so it builds from `cargo`, installs from `pip` on Linux, macOS and Windows, and runs in a web browser through WebAssembly and Pyodide. It reads AMPL `.nl` files and is available from Python (a `scipy.optimize.minimize`-compatible API and a `Problem` API), Pyomo [@Bynum2021], CasADi [@Andersson2019], Julia through JuMP and MathOptInterface [@Lubin2023; @Legat2022], GAMS, a C API, and a container image. The source is at <https://github.com/jkitchin/pounce> under the Eclipse Public License 2.0, and the documentation is at <https://jkitchin.github.io/pounce/>.
+POUNCE is written entirely in Rust, including its default sparse symmetric-indefinite linear solver, FERAL [@kitchin_2026_23664362]. It has no Fortran, BLAS or external linear algebra dependency, so it builds from `cargo`, installs from `pip` on Linux, macOS and Windows, and runs in a web browser through WebAssembly and Pyodide. It reads AMPL `.nl` files and is available from Python (a `scipy.optimize.minimize`-compatible API and a `Problem` API), Pyomo [@Bynum2021], CasADi [@Andersson2019], Julia through JuMP and MathOptInterface [@Lubin2023; @Legat2022], GAMS, a C API, and a container image. The source is at <https://github.com/jkitchin/pounce> under the Eclipse Public License 2.0, and the documentation is at <https://jkitchin.github.io/pounce/>.
 
 POUNCE is also designed to be operated by AI agents, not only by people. Its interior-point loop has an interactive debugger with a self-describing JSON protocol. An MCP server and an agent skill diagnose solves, and an independent checker verifies a claimed solution against the model.
 
@@ -68,7 +69,7 @@ POUNCE was built AI-first. We set the scope, the architecture and the standards 
 
 Ipopt is a standard local NLP solver in most algebraic modeling systems. Using it well has a practical cost. Good performance needs a licensed HSL linear solver [@Duff2004], and the Fortran and C++ toolchain makes it hard to ship in a Python wheel or a browser and is a challenge for new users. Teaching, web demonstrations, and research codes that people install with a single `pip install` all run into this cost. POUNCE removes all those issues. It keeps Ipopt's algorithm, option names and console output, so existing models, option files and experience carry over practically unchanged.
 
-The second need is for solver features that are usually separate programs. POUNCE routes each model to the most specialized engine it supports. A convex QP goes to a homogeneous self-dual interior point [@Ye1994], a general NLP to the Ipopt port, and a model with declared complementarity pairs to a driver that runs Scholtes regularization [@Scholtes2001] and an exact product formulation, then certifies the answer as strongly or weakly stationary. Sensitivity of the solution to parameters, a multistart search for distinct local minima, and a machine-readable JSON solve report are built in, not add-ons.
+The second need is for solver features that are usually separate programs. Interior-point and active-set methods behave differently depending on problem structure, initialization and whether related problems are solved repeatedly, which is why Knitro offers several algorithms [@Byrd2006]. POUNCE routes each model to the most specialized engine it supports. A convex QP goes to a homogeneous self-dual interior point [@Ye1994], a general NLP to the Ipopt port, and a model with declared complementarity pairs to a driver that runs Scholtes regularization [@Scholtes2001] and an exact product formulation, then certifies the answer as strongly or weakly stationary. Sensitivity of the solution to parameters, a multistart search for distinct local minima, and a machine-readable JSON solve report are built in, not add-ons.
 
 The third need is new. Users increasingly ask an AI agent to formulate, solve and debug their models. A conventional solver gives that agent a log to read and a status to trust. An agent needs an interface it can drive, a structured record of what the solver did, and a way to check an answer without trusting the solver that produced it. POUNCE provides these.
 
@@ -76,7 +77,7 @@ The intended users are researchers and students in process systems engineering, 
 
 # State of the field
 
-Ipopt [@Wachter2006] is the reference implementation that POUNCE follows. MadNLP [@Shin2024] is a Julia interior-point solver that targets GPUs and condensed-space methods. Uno [@Vanaret2026] is a composable C++ framework that can reproduce several existing solver designs. Clarabel [@Goulart2024] is a Rust conic solver for convex problems only. None of these is a dependency-free, drop-in replacement for Ipopt that can also be shipped to WebAssembly.
+Ipopt [@Wachter2006] is the reference implementation that POUNCE follows. MadNLP [@Shin2024] is a Julia interior-point solver that targets GPUs and condensed-space methods. Uno [@Vanaret2026] is a composable C++ framework that can reproduce several existing solver designs. Clarabel [@Goulart2026] is a Rust conic solver for convex problems only. None of these is a dependency-free, drop-in replacement for Ipopt that can also be shipped to WebAssembly.
 
 From the KKT factorization of one converged solve, POUNCE computes the first-order change in the primal solution, the multipliers and the objective with respect to declared parameters; each further perturbation costs one back-solve. sIPOPT [@Pirnay2012] computes the same step and fixes and releases bounds when the active set changes, and k_aug [@Thierry2018] returns the sensitivity matrix and the reduced Hessian. POUNCE also classifies each bound and inequality as strongly active, weakly active or inactive, returns directional derivatives at weakly active ones, and follows a perturbation along its path, recording each active-set change. A corrector refines the predicted point with chord steps on one factorization. For a least-squares fit, the same solve gives the parameter covariance and information matrix and flags parameters the data do not identify.
 
@@ -85,6 +86,8 @@ The choice between building and contributing was made in favor of a port. The go
 # Software design
 
 POUNCE is a Cargo workspace of 25 crates. They separate the parts a reviewer would want to check on their own: the NLP algorithm (`pounce-algorithm`, `pounce-nlp`, `pounce-restoration`), linear algebra and linear solvers (`pounce-linalg`, `pounce-linsol`, `pounce-feral`, optional `pounce-hsl`), the convex and active-set engines (`pounce-convex`, `pounce-qp`), presolve, sensitivity, multistart, the `.nl` reader, and the front ends (CLI, Python, C, WebAssembly).
+
+General nonconvex NLPs receive local solutions. Convex models, and polynomial problems whose relaxation is certified, receive global guarantees. Warm starts and the sensitivity tools reuse a factorization across related solves.
 
 Four design decisions follow from the research setting.
 
@@ -124,7 +127,7 @@ Around the debugger, POUNCE ships the tools an agent needs to use a solver well:
 
 # Research impact statement
 
-POUNCE has been public since May 2026 and has had 15 releases. `pounce-solver` has been downloaded about 42,600 times from PyPI since its first release on 25 May 2026, excluding mirrors (about 55,000 including them). `pyomo-pounce` has been downloaded about 14,500 times. Hans Mittelmann's public benchmark of AMPL NLP solvers includes POUNCE [@MittelmannNLP].
+POUNCE has been public since May 2026 and has had 19 releases. `pounce-solver` has been downloaded about 68,000 times from PyPI since its first release on 25 May 2026, excluding mirrors (about 85,500 including them). `pyomo-pounce` has been downloaded about 12,700 times excluding mirrors (about 21,000 including them). Hans Mittelmann's public benchmark of AMPL NLP solvers includes POUNCE [@MittelmannNLP].
 
 POUNCE is in research use outside its authors' group:
 
@@ -132,18 +135,19 @@ POUNCE is in research use outside its authors' group:
   default solver.
 - SiNDAE, which trains neural differential-algebraic equations by the
   simultaneous approach [@Lueg2026], runs its whole pipeline on POUNCE.
-- oximo, a Rust algebraic modeling library, has a POUNCE backend, and
-  tellegen runs live interactive power-flow analysis on it.
+- oximo, a Rust algebraic modeling library [@oximo2026], has a POUNCE
+  backend, and tellegen runs live interactive power-flow analysis in the
+  browser on it [@talkington2026tellegen].
 - The Julia interface was contributed by power-systems researchers and is
   validated against an optimal power flow adapter.
 
-Eleven users besides the lead developer have filed 70 issues, six of them from outside the author list, and five contributors have opened 58 pull requests.
+Eleven users besides the lead developer have filed 98 issues, six of them from outside the author list, and seven contributors have opened 87 pull requests.
 
 On the release benchmark (1,345 problems from the CUTE/Vanderbei AMPL collection, Mittelmann's NLP set, Maros–Mészáros QPs [@Maros1999], LP collections, and application suites), POUNCE solves 1,309 to strict optimality, against 1,260 for Ipopt 3.14 with MA57 under the same 300 s limit. On MacMPEC, it reaches the best known objective on 158 of 178 problems and leaves none unsolved. Performance profiles [@Dolan2002] and the full per-problem tables are in the repository.
 
 # AI usage disclosure
 
-Development used Anthropic’s Claude through Claude Code (models Opus 4.7, 4.8, 5 and 5.5, Fable 5 and 5.1, Sonnet 5 and 5.5; 2,712 of 3,711 commits), with smaller contributions from OpenAI Codex and GitHub Copilot. AI-written work includes the Rust port, tests, benchmark harnesses, documentation, notebooks and a first draft of this paper. We decided what to build, chose the architecture (a faithful port first, extensions behind options, engine routing, the evidence-carrying report) and set how correctness is shown, and when the work was ready to be merged. 
+Development used Anthropic’s Claude through Claude Code (models Opus 4.7, 4.8, 5 and 5.5, Fable 5 and 5.1, Sonnet 5 and 5.5; 3,337 of 4,525 commits), with smaller contributions from OpenAI Codex and GitHub Copilot. AI-written work includes the Rust port, tests, benchmark harnesses, documentation, notebooks and a first draft of this paper. We decided what to build, chose the architecture (a faithful port first, extensions behind options, engine routing, the evidence-carrying report) and set how correctness is shown, and when the work was ready to be merged. 
 
 AI-written code is checked against evidence independent of the tests written alongside it. The strongest check is a fixture sweep. Any change that can alter the solver's path is run on two Hessian modes and two CPU architectures, and every line that moves must be explained before merge. Every release runs the benchmark suites described above and is compared against upstream Ipopt and published best-known objectives. An adversarial test harness poses problems with known solutions to every engine and reports wrong answers.
 
