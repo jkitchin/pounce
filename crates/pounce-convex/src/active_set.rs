@@ -484,7 +484,7 @@ where
         if retry.sol.status == QpStatus::DualInfeasible
             && unclean_ray_verdict(prob, &retry.sol.x, None, make_backend)
         {
-            retry.sol.status = QpStatus::NumericalFailure;
+            retry.sol.status = withdrawn_verdict_status();
         }
         spent += retry.sol.iters;
         // Keep the original failure when the retry also fails, so the reported
@@ -1255,8 +1255,13 @@ where
     if sol.status == QpStatus::DualInfeasible
         && unclean_ray_verdict(prob, &sol.x, qsol.unbounded_ray.as_deref(), make_backend)
     {
-        debug_trace(|| "DualInfeasible ray does not survive cleaning -> NumericalFailure".into());
-        sol.status = QpStatus::NumericalFailure;
+        sol.status = withdrawn_verdict_status();
+        debug_trace(|| {
+            format!(
+                "DualInfeasible ray does not survive cleaning -> {:?}",
+                sol.status
+            )
+        });
     }
     debug_trace(|| {
         format!(
@@ -2587,6 +2592,12 @@ where
     let mut w = u.clone();
     let mut settled = false;
     for _ in 0..CLEAN_ROUNDS {
+        // Up to four factorizations a round: past the deadline the ray is
+        // not judged clean, and the caller reports `TimeLimit`
+        // ([`withdrawn_verdict_status`]).
+        if crate::deadline::expired() {
+            return false;
+        }
         let Some(next) = project(&held_g, &held_b, make_backend) else {
             return false;
         };
@@ -2644,6 +2655,18 @@ const CLEAN_MOVE_TOL: f64 = 1e-4;
 /// Most projections [`ray_survives_cleaning`] makes before giving up on a ray
 /// whose projection keeps leaving another constraint.
 const CLEAN_ROUNDS: usize = 20;
+
+/// The status a `DualInfeasible` takes when its ray does not survive cleaning:
+/// `NumericalFailure`, or `TimeLimit` when the deadline has passed, because
+/// cleaning stops judging there ([`ray_survives_cleaning`]) and an
+/// unfinished check is a give-up, not a finding about the ray.
+pub(crate) fn withdrawn_verdict_status() -> QpStatus {
+    if crate::deadline::expired() {
+        QpStatus::TimeLimit
+    } else {
+        QpStatus::NumericalFailure
+    }
+}
 
 /// A factorization of `P + δI` (stored lower triangle, 1-based, the
 /// convention [`Factorization`](pounce_linsol::Factorization) takes).

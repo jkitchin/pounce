@@ -119,3 +119,114 @@ fn a_thin_unbounded_cone_stays_unbounded() {
         }
     }
 }
+
+// The rule's other branches: an equality row (always held), and a QP, whose
+// cleaning also holds `Pw = 0` when `P` is PSD on the ray. Both wedges were
+// `DualInfeasible` on the IPM before the fix (found in review of PR #1363).
+
+/// `min −x₀ + ½·q·x₁²` with `x₁ + ε·x₀` `= 1` (`eq`) or `≤ 1`, `x ≥ 0`:
+/// bounded at `x₀ = 1/ε, x₁ = 0`, objective `−1/ε`.
+fn wedge(eps: f64, q: f64, eq: bool) -> QpProblem {
+    let row = vec![Triplet::new(0, 1, 1.0), Triplet::new(0, 0, eps)];
+    let (a, b, g, h) = if eq {
+        (row, vec![1.0], vec![], vec![])
+    } else {
+        (vec![], vec![], row, vec![1.0])
+    };
+    QpProblem {
+        n: 2,
+        p_lower: if q == 0.0 {
+            vec![]
+        } else {
+            vec![Triplet::new(1, 1, q)]
+        },
+        c: vec![-1.0, 0.0],
+        a,
+        b,
+        g,
+        h,
+        lb: vec![0.0, 0.0],
+        ub: vec![f64::INFINITY, f64::INFINITY],
+    }
+}
+
+fn assert_bounded(p: &QpProblem, opt: f64, what: &str) {
+    for (who, s) in solves(p) {
+        assert_ne!(
+            s.status,
+            QpStatus::DualInfeasible,
+            "{what}, {who}: bounded (optimum {opt:e}) reported unbounded"
+        );
+        if matches!(s.status, QpStatus::Optimal | QpStatus::OptimalInaccurate) {
+            assert!(
+                (s.obj - opt).abs() <= 1e-3 * opt.abs(),
+                "{what}, {who}: {:?} at {} vs {opt}",
+                s.status,
+                s.obj
+            );
+        }
+    }
+}
+
+#[test]
+fn an_equality_row_wedge_is_never_reported_unbounded() {
+    for eps in [1e-8, 1e-10, 1e-12] {
+        assert_bounded(
+            &wedge(eps, 0.0, true),
+            -1.0 / eps,
+            &format!("eq, ε = {eps:e}"),
+        );
+    }
+}
+
+#[test]
+fn a_qp_wedge_is_never_reported_unbounded() {
+    for eps in [1e-8, 1e-10, 1e-12] {
+        assert_bounded(
+            &wedge(eps, 1.0, false),
+            -1.0 / eps,
+            &format!("qp, ε = {eps:e}"),
+        );
+    }
+}
+
+/// `min −x₀ + ½x₁²` with `x₁ ≤ 1`, `x ≥ 0`: unbounded along `(1, 0)`, which
+/// lies in `null(P)` and leaves nothing, so cleaning (with `Pw = 0` held)
+/// must leave it standing.
+#[test]
+fn a_qp_ray_in_the_null_space_of_p_stays_unbounded() {
+    let p = QpProblem {
+        n: 2,
+        p_lower: vec![Triplet::new(1, 1, 1.0)],
+        c: vec![-1.0, 0.0],
+        a: vec![],
+        b: vec![],
+        g: vec![Triplet::new(0, 1, 1.0)],
+        h: vec![1.0],
+        lb: vec![0.0, 0.0],
+        ub: vec![f64::INFINITY, f64::INFINITY],
+    };
+    for (who, s) in solves(&p) {
+        assert_eq!(
+            s.status,
+            QpStatus::DualInfeasible,
+            "{who}: unbounded along (1, 0)"
+        );
+    }
+}
+
+/// The IPM's re-solve arm that stops short. On `x₁ + 1e-8·x₀ ≤ 1` the first
+/// solve's withdrawn verdict rests at `x₀ ≈ 2.5e6`, and the direct driver's
+/// re-solve reaches `x₀ ≈ 1e8` without converging. Its point is the one
+/// reported: preferring the first solve's whenever the re-solve does not
+/// settle (suggested in review of PR #1363) drops this one by a factor of 40.
+#[test]
+fn a_re_solve_that_stops_short_keeps_its_own_point() {
+    let s = solve_qp_ipm(&lp(1.0, 1e-8, 1.0), &QpOptions::default(), backend);
+    assert_ne!(s.status, QpStatus::DualInfeasible);
+    assert!(
+        s.obj <= -0.5e8,
+        "reported a point at obj {} (optimum -1e8), not the re-solve's",
+        s.obj
+    );
+}

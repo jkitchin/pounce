@@ -474,10 +474,16 @@ where
 /// direct driver on the equilibrated problem, where Ruiz scaling lifts the
 /// tiny coefficient that hid the row (the gh #293 cross-check, which was gated
 /// to `P ≠ 0` on the reasoning that an LP's unboundedness is exact; this
-/// family is the counterexample). Its answer is returned, with a
-/// `DualInfeasible` among them held to the same test: one that fails it is
-/// reported as `NumericalFailure`, never as unbounded. Costs one factorization
-/// on every `DualInfeasible`, and a re-solve only on one that fails.
+/// family is the counterexample). Its answer passes the same post-solve checks
+/// as the first, and a `DualInfeasible` among them the same last test: one
+/// that fails it is reported as `NumericalFailure`, never as unbounded. A
+/// re-solve that times out or breaks down to a non-finite point returns the
+/// first solve's point instead, as `NumericalFailure` (`TimeLimit` past the
+/// deadline). Costs up to [`CLEAN_ROUNDS`] rounds of
+/// projection on every `DualInfeasible`, and a re-solve only on one that
+/// fails.
+///
+/// [`CLEAN_ROUNDS`]: crate::active_set::ray_survives_cleaning
 fn unclean_ray_resolved<F>(
     prob: &QpProblem,
     sol: QpSolution,
@@ -495,32 +501,42 @@ where
     }
     if crate::deadline::expired() {
         return QpSolution {
-            status: QpStatus::NumericalFailure,
+            status: crate::active_set::withdrawn_verdict_status(),
             ..sol
         };
     }
     let pre_verify = crate::hsde_scalars::peek();
-    let (mut verify, verify_scalars) = crate::hsde_scalars::tracked(|| {
+    let (verify, verify_scalars) = crate::hsde_scalars::tracked(|| {
         equilibrated_solve(prob, opts, /* use_hsde */ false, make_backend, None)
     });
+    let verify = if crate::deadline::expired() {
+        mark_timed_out(verify)
+    } else {
+        verify
+    };
+    let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
+    if verify.status == QpStatus::TimeLimit || !verify.obj.is_finite() || !finite(&verify.x) {
+        // The re-solve ran out of budget, or broke down to a non-finite point,
+        // and has no better point to offer: the first solve's, without its
+        // verdict.
+        crate::hsde_scalars::set(pre_verify);
+        return QpSolution {
+            status: crate::active_set::withdrawn_verdict_status(),
+            ..sol
+        };
+    }
+    // Otherwise its answer stands, through the checks the first solve's went
+    // through before this gate (gh#984: never `Optimal` beside a KKT error
+    // above `tol`; gh#1351: an inaccurate runaway is a ray), and with its own
+    // ray held to the same last test. A re-solve that stops short keeps its
+    // own point and status: on `x₁ + 1e-8·x₀ ≤ 1` it stops at `x₀ ≈ 1e8`
+    // where the first solve's point was at `2.5e6`.
+    let mut verify = demote_optimum_above_tol(prob, finite_or_failed(prob, verify), opts);
+    verify = inaccurate_runaway_is_unbounded(prob, verify, make_backend);
     if verify.status == QpStatus::DualInfeasible
         && crate::active_set::unclean_ray_verdict(prob, &verify.x, None, make_backend)
     {
-        verify.status = QpStatus::NumericalFailure;
-    }
-    let solved = matches!(
-        verify.status,
-        QpStatus::Optimal | QpStatus::OptimalInaccurate | QpStatus::PrimalInfeasible
-    ) || verify.status == QpStatus::DualInfeasible;
-    if !solved && (verify.status == QpStatus::TimeLimit || !verify.obj.is_finite()) {
-        // The re-solve settled nothing and has no better point to offer (it ran
-        // out of budget, or broke down to a non-finite one): the first solve's
-        // point, without its verdict.
-        crate::hsde_scalars::set(pre_verify);
-        return QpSolution {
-            status: QpStatus::NumericalFailure,
-            ..sol
-        };
+        verify.status = crate::active_set::withdrawn_verdict_status();
     }
     crate::hsde_scalars::set(verify_scalars);
     verify

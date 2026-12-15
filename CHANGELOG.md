@@ -601,10 +601,13 @@ changes.
   the active set reports `numerical_failure` for that attempt and goes on to
   its retries, and the interior-point solver re-solves the equilibrated
   problem with its direct driver (which finds `x₀ = 100` at `ε = 1e-8,
-  h = 1e-6`) and reports that answer, or `numerical_failure` where it does not
-  converge, never `dual_infeasible`. The mirror case, `x₁ − ε·x₀ ≤ h`, is
-  unbounded at every `ε` and still reported so. Costs one factorization per
-  `dual_infeasible` verdict. Found in review of the gh#1034 fix (PR #1361).
+  h = 1e-6`) and reports that answer with its own status (an iteration cap
+  or `numerical_failure` where it stops short), or its first point as
+  `numerical_failure` where the re-solve times out or breaks down, never
+  `dual_infeasible`. The mirror case,
+  `x₁ − ε·x₀ ≤ h`, is unbounded at every `ε` and still reported so. Costs a
+  few small factorizations per `dual_infeasible` verdict. Found in review of
+  the gh#1034 fix (PR #1361).
 - **Convex presolve no longer reads its own rounding residue as structure
   (gh#1355).** Implied-free substitution, doubleton aggregation and the
   free-column-singleton substitution compute `v - f·w` into coefficients,
