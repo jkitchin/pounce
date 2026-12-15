@@ -459,7 +459,87 @@ where
     };
     let sol = demote_uncertified_sigma_optimum(sol, sigma_uncertified);
     let sol = demote_optimum_above_tol(prob, finite_or_failed(prob, sol), opts);
-    inaccurate_runaway_is_unbounded(prob, sol, &mut make_backend)
+    let sol = inaccurate_runaway_is_unbounded(prob, sol, &mut make_backend);
+    unclean_ray_resolved(prob, sol, opts, &mut make_backend)
+}
+
+/// The last test on a `DualInfeasible` verdict: its ray must survive cleaning
+/// ([`crate::active_set::ray_survives_cleaning`]).
+///
+/// The recession test inside the iteration holds `Gd` to a slack of
+/// `1e-7·‖d‖`, so a direction that leaves the feasible set slowly passes it:
+/// `min −x₀` with `x₁ + 1e-8·x₀ ≤ 1`, `x ≥ 0` (optimum `x₀ = 1e8`) came back
+/// `DualInfeasible` at default options, and so did every `ε ≤ 1e-7` of that
+/// family. Such a verdict is withdrawn and the question asked again of the
+/// direct driver on the equilibrated problem, where Ruiz scaling lifts the
+/// tiny coefficient that hid the row (the gh #293 cross-check, which was gated
+/// to `P ≠ 0` on the reasoning that an LP's unboundedness is exact; this
+/// family is the counterexample). Its answer passes the same post-solve checks
+/// as the first, and a `DualInfeasible` among them the same last test: one
+/// that fails it is reported as `NumericalFailure`, never as unbounded. A
+/// re-solve that times out or breaks down to a non-finite point returns the
+/// first solve's point instead, as `NumericalFailure` (`TimeLimit` past the
+/// deadline). Costs up to [`CLEAN_ROUNDS`] rounds of
+/// projection on every `DualInfeasible`, and a re-solve only on one that
+/// fails.
+///
+/// [`CLEAN_ROUNDS`]: crate::active_set::ray_survives_cleaning
+fn unclean_ray_resolved<F>(
+    prob: &QpProblem,
+    sol: QpSolution,
+    opts: &QpOptions,
+    make_backend: &mut F,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    if sol.status != QpStatus::DualInfeasible
+        || crate::debug_stop::requested()
+        || !crate::active_set::unclean_ray_verdict(prob, &sol.x, None, make_backend)
+    {
+        return sol;
+    }
+    if crate::deadline::expired() {
+        return QpSolution {
+            status: crate::active_set::withdrawn_verdict_status(),
+            ..sol
+        };
+    }
+    let pre_verify = crate::hsde_scalars::peek();
+    let (verify, verify_scalars) = crate::hsde_scalars::tracked(|| {
+        equilibrated_solve(prob, opts, /* use_hsde */ false, make_backend, None)
+    });
+    let verify = if crate::deadline::expired() {
+        mark_timed_out(verify)
+    } else {
+        verify
+    };
+    let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
+    if verify.status == QpStatus::TimeLimit || !verify.obj.is_finite() || !finite(&verify.x) {
+        // The re-solve ran out of budget, or broke down to a non-finite point,
+        // and has no better point to offer: the first solve's, without its
+        // verdict.
+        crate::hsde_scalars::set(pre_verify);
+        return QpSolution {
+            status: crate::active_set::withdrawn_verdict_status(),
+            ..sol
+        };
+    }
+    // Otherwise its answer stands, through the checks the first solve's went
+    // through before this gate (gh#984: never `Optimal` beside a KKT error
+    // above `tol`; gh#1351: an inaccurate runaway is a ray), and with its own
+    // ray held to the same last test. A re-solve that stops short keeps its
+    // own point and status: on `x₁ + 1e-8·x₀ ≤ 1` it stops at `x₀ ≈ 1e8`
+    // where the first solve's point was at `2.5e6`.
+    let mut verify = demote_optimum_above_tol(prob, finite_or_failed(prob, verify), opts);
+    verify = inaccurate_runaway_is_unbounded(prob, verify, make_backend);
+    if verify.status == QpStatus::DualInfeasible
+        && crate::active_set::unclean_ray_verdict(prob, &verify.x, None, make_backend)
+    {
+        verify.status = crate::active_set::withdrawn_verdict_status();
+    }
+    crate::hsde_scalars::set(verify_scalars);
+    verify
 }
 
 /// gh#1351: an `OptimalInaccurate` that is really a recession ray.

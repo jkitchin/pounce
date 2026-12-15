@@ -608,6 +608,30 @@ changes.
     23 s.
 
 ### Fixed
+- **A bounded LP or QP whose feasible set is a thin wedge is no longer
+  reported unbounded.** `min −x₀` with `x₁ + ε·x₀ ≤ h`, `x ≥ 0` has its
+  optimum at `x₀ = h/ε`, but along `(1, 0)` the row grows only by `ε`, inside
+  the `1e-7` slack the unboundedness test allows for rounding in a computed
+  ray. The interior-point solver reported every `ε ≤ 1e-7` `dual_infeasible`
+  at default options (`ε = 1e-8, h = 1`, optimum `x₀ = 1e8`, included), and
+  `qp-active-set` did at `ε = 1e-9` and under small iteration caps. Every
+  unboundedness verdict now also has to survive *cleaning*: the ray is
+  projected onto the constraints it leaves, however slightly, and must come
+  out nearly unchanged. A noisy genuine ray moves by about its noise; the
+  wedge's direction is projected to zero. A verdict that fails is withdrawn:
+  the active set reports `numerical_failure` for that attempt and goes on to
+  its retries, and the interior-point solver re-solves the equilibrated
+  problem with its direct driver (which finds `x₀ = 100` at `ε = 1e-8,
+  h = 1e-6`) and reports that answer with its own status (an iteration cap
+  or `numerical_failure` where it stops short), or its first point as
+  `numerical_failure` where the re-solve times out or breaks down, never
+  `dual_infeasible`. The mirror case,
+  `x₁ − ε·x₀ ≤ h`, is unbounded at every `ε` and still reported so. Costs
+  one factorization the size of the problem's KKT system per cleaning round
+  (usually one round, at most 20) on every `dual_infeasible` verdict. Past
+  `time_limit` the first round still runs, so a genuine ray keeps its
+  verdict; a ray that needs more rounds then is reported `time_limit`, not
+  `dual_infeasible`. Found in review of the gh#1034 fix (PR #1361).
 - **Convex presolve no longer reads its own rounding residue as structure
   (gh#1355).** Implied-free substitution, doubleton aggregation and the
   free-column-singleton substitution compute `v - f·w` into coefficients,
