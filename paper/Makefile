@@ -13,6 +13,14 @@ DOCKER_PLATFORM ?= linux/amd64
 INARA_IMAGE     ?= openjournals/inara:latest
 PANDOC          ?= pandoc
 
+# Docker Desktop's config sets credsStore=desktop, but its helper
+# (docker-credential-desktop) lives inside the app bundle, which is often not
+# on PATH; the image pull then fails with "error getting credentials".
+DOCKER_DESKTOP_BIN := /Applications/Docker.app/Contents/Resources/bin
+ifneq ($(wildcard $(DOCKER_DESKTOP_BIN)/docker-credential-desktop),)
+export PATH := $(DOCKER_DESKTOP_BIN):$(PATH)
+endif
+
 .PHONY: pdf html words clean
 
 pdf: paper.pdf
