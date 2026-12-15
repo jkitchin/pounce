@@ -133,6 +133,9 @@ POUNCE is used in research software:
   default solver.
 - SiNDAE, which trains neural differential-algebraic equations by the
   simultaneous approach [@Lueg2026], runs its whole pipeline on POUNCE.
+- BoFire, a Bayesian optimization framework for real experiments
+  [@durholt2024bofire], uses POUNCE by default to compute model-based
+  designs of experiments, starting with version 0.6.0.
 - oximo, a Rust algebraic modeling library [@oximo2026], has a POUNCE
   backend, and tellegen runs live interactive power-flow analysis in the
   browser on it [@talkington2026tellegen].
