@@ -195,6 +195,105 @@ pub struct FeralSolverInterface {
     /// (`Solver::with_max_factor_bytes`). Kept to know whether a latched
     /// [`budget_refusal`] governs this backend.
     max_factor_bytes: Option<u64>,
+
+    /// The parts of a factor record that change only with the symbolic
+    /// analysis, from the last factorization that called
+    /// `last_factor_stats` (gh#965). See [`Self::record_factor`].
+    analysis_record: Option<AnalysisRecord>,
+
+    /// How many factorizations [`Self::record_factor`] recorded by
+    /// [`reused_analysis_record`], so a test can tell the fast path was
+    /// taken and not just that its conditions held.
+    #[cfg(test)]
+    fast_records: usize,
+}
+
+/// What identifies the symbolic analysis a FERAL solver holds: its analysis
+/// count, and the address and length of its supernode list. The count alone
+/// misses an analysis adopted from an ordering race or a re-analysis, which
+/// replace the held one without counting.
+type AnalysisKey = (usize, usize, usize);
+
+fn analysis_key(solver: &Solver) -> Option<AnalysisKey> {
+    let sym = solver.symbolic()?;
+    Some((
+        solver.symbolic_call_count(),
+        sym.supernodes.as_ptr() as usize,
+        sym.supernodes.len(),
+    ))
+}
+
+/// The fields of a [`FactorRecord`] that depend only on the symbolic
+/// analysis and the matrix pattern (gh#965), so a factorization that reuses
+/// both can be recorded without `Solver::last_factor_stats`. That call scans
+/// every entry of `L` for `max_abs_l`, which no record reads, and rebuilds
+/// the work estimate from the elimination tree: about 5% of a serial solve
+/// on a 900 k-row OPF model, 2% on `case10000_goc`.
+#[derive(Debug, Clone)]
+struct AnalysisRecord {
+    key: AnalysisKey,
+    nnz_a: usize,
+    factor_flops: Option<f64>,
+    peak_bytes: Option<usize>,
+    n_supernodes: Option<usize>,
+    max_front_rows: Option<usize>,
+    ordering: Option<String>,
+    ordering_preprocess: Option<String>,
+}
+
+impl AnalysisRecord {
+    fn new(key: AnalysisKey, record: &FactorRecord) -> Self {
+        Self {
+            key,
+            nnz_a: record.nnz_a,
+            factor_flops: record.factor_flops,
+            peak_bytes: record.peak_bytes,
+            n_supernodes: record.n_supernodes,
+            max_front_rows: record.max_front_rows,
+            ordering: record.ordering.clone(),
+            ordering_preprocess: record.ordering_preprocess.clone(),
+        }
+    }
+}
+
+/// [`factor_record`] for a factorization that reused the analysis `analysis`
+/// was taken from, field for field what `last_factor_stats` would give: the
+/// pattern was reused, `nnz_a` and the analysis-level fields are unchanged,
+/// and the rest is read from the factor by the same accessors
+/// `last_factor_stats` uses, without its scan of `L`.
+fn reused_analysis_record(
+    solver: &Solver,
+    analysis: &AnalysisRecord,
+    min_pivot: Option<f64>,
+    factor_secs: f64,
+) -> Option<FactorRecord> {
+    let factors = solver.factors()?;
+    let inertia = solver.inertia()?;
+    let nnz_l = factors.factor_nnz();
+    let pivots = pivot_counts(solver);
+    Some(FactorRecord {
+        pattern_reused: true,
+        fill_ratio: if analysis.nnz_a == 0 {
+            0.0
+        } else {
+            nnz_l as f64 / analysis.nnz_a as f64
+        },
+        min_abs_pivot: min_pivot.unwrap_or(0.0),
+        max_abs_pivot: factors.max_pivot_magnitude().unwrap_or(0.0),
+        inertia: (inertia.positive, inertia.negative, inertia.zero),
+        nnz_a: analysis.nnz_a,
+        nnz_l,
+        factor_secs,
+        factor_flops: analysis.factor_flops,
+        peak_bytes: analysis.peak_bytes,
+        n_supernodes: analysis.n_supernodes,
+        max_front_rows: analysis.max_front_rows,
+        delayed_cols: pivots.map(|p| p.0),
+        two_by_two: pivots.map(|p| p.1),
+        n_tiny: Some(factors.n_tiny()),
+        ordering: analysis.ordering.clone(),
+        ordering_preprocess: analysis.ordering_preprocess.clone(),
+    })
 }
 
 /// Configuration and per-pattern state of the gh#1249 pre-analysis.
@@ -1378,6 +1477,9 @@ impl FeralSolverInterface {
             sink: None,
             preanalysis,
             max_factor_bytes: cfg.max_factor_bytes,
+            analysis_record: None,
+            #[cfg(test)]
+            fast_records: 0,
         }
     }
 
@@ -1484,13 +1586,55 @@ impl FeralSolverInterface {
     /// backends share one sink (see [`LinearSolverSummary::record`]).
     fn record_factor_stats(&mut self, stats: FactorStats, factor_secs: f64) {
         let record = factor_record(&self.solver, &stats, factor_secs);
-        self.summary.record(&record);
+        self.analysis_record = analysis_key(&self.solver).map(|k| AnalysisRecord::new(k, &record));
+        self.fold_factor_record(&record);
+    }
+
+    /// Record the factorization just made (gh#965). One that reused the
+    /// analysis the last full record was taken from (no analysis ran since
+    /// `calls_before` was read, and the solver still holds that analysis) is
+    /// recorded by [`reused_analysis_record`]; any other goes through
+    /// `last_factor_stats`, as every factorization did before.
+    ///
+    /// Returns `Solver::min_pivot_magnitude`, a pass over every pivot, so
+    /// the singularity checks that follow do not make it again.
+    fn record_factor(&mut self, calls_before: usize, factor_secs: f64) -> Option<f64> {
+        let min_pivot = self.solver.min_pivot_magnitude();
+        let fast = self
+            .analysis_record
+            .as_ref()
+            .filter(|a| {
+                self.solver.symbolic_call_count() == calls_before
+                    && analysis_key(&self.solver) == Some(a.key)
+            })
+            .and_then(|a| reused_analysis_record(&self.solver, a, min_pivot, factor_secs));
+        match fast {
+            Some(record) => {
+                #[cfg(test)]
+                {
+                    self.fast_records += 1;
+                }
+                self.fold_factor_record(&record);
+            }
+            None => {
+                if let Some(stats) = self.solver.last_factor_stats() {
+                    self.record_factor_stats(stats, factor_secs);
+                } else {
+                    self.analysis_record = None;
+                }
+            }
+        }
+        min_pivot
+    }
+
+    fn fold_factor_record(&mut self, record: &FactorRecord) {
+        self.summary.record(record);
         if let Some(sink) = self.sink.as_ref() {
             if let Ok(mut guard) = sink.lock() {
                 if guard.solver_name.is_empty() {
                     guard.solver_name = self.summary.solver_name.clone();
                 }
-                guard.record(&record);
+                guard.record(record);
             }
         }
 
@@ -1502,10 +1646,10 @@ impl FeralSolverInterface {
         // span reflects the accepted factorization.
         let span = tracing::Span::current();
         span.record("n", self.dim);
-        span.record("matrix_nnz", stats.nnz_a);
-        span.record("factor_nnz", stats.nnz_l);
-        span.record("inertia_neg", stats.inertia.negative);
-        span.record("fill_ratio", stats.fill_ratio);
+        span.record("matrix_nnz", record.nnz_a);
+        span.record("factor_nnz", record.nnz_l);
+        span.record("inertia_neg", record.inertia.1);
+        span.record("fill_ratio", record.fill_ratio);
         // Borrow rather than move: `OrderingMethod` is no longer `Copy`
         // (FERAL 0.13). FERAL's hand-written `Debug` prints the `External`
         // arm compactly as `External { len: N }`, so this stays a
@@ -1674,6 +1818,7 @@ impl FeralSolverInterface {
 
         let t0 = std::time::Instant::now();
         let hits_before = self.solver.mc64_cache_hit_count();
+        let calls_before = self.solver.symbolic_call_count();
         let mut status = self.solver.factor(matrix, None);
         // gh#1076: a zero pivot read under a *reused* MC64 scaling is
         // confirmed under the matrix's own scaling before it is reported.
@@ -1724,9 +1869,7 @@ impl FeralSolverInterface {
         let factor_secs = t0.elapsed().as_secs_f64();
         match status {
             FactorStatus::Success => {
-                if let Some(stats) = self.solver.last_factor_stats() {
-                    self.record_factor_stats(stats, factor_secs);
-                }
+                let min_pivot = self.record_factor(calls_before, factor_secs);
                 // IPOPT / MA57 convention: `number_of_neg_evals` is the
                 // count of strict negative pivots (MA57's INFO(24)). Zero
                 // pivots are reported separately by signalling `Singular`,
@@ -1771,10 +1914,10 @@ impl FeralSolverInterface {
                     // (pounce gh#1003): see [`sub_floor_count_is_noise`].
                     let floor = inertia_trust_floor(self.inertia_pivot_floor, self.dim as usize);
                     if floor > 0.0 {
-                        if let Some(min_piv) = self.solver.min_pivot_magnitude() {
+                        if let Some(min_piv) = min_pivot {
                             if min_piv < floor {
-                                let flagged = self.solver.last_factor_stats().is_some_and(|s| {
-                                    s.n_tiny > 0 || s.n_threshold_fail_accepts > 0
+                                let flagged = self.solver.factors().is_some_and(|f| {
+                                    f.n_tiny() > 0 || f.n_threshold_fail_accepts() > 0
                                 });
                                 let (below, below_100x) =
                                     sub_floor_pivot_counts(&self.solver, floor);
@@ -1805,7 +1948,7 @@ impl FeralSolverInterface {
                     tracing::debug!(
                         target: "pounce::linsol",
                         got_neg = self.negevals, expected = number_of_neg_evals, dim = self.dim,
-                        min_piv = self.solver.min_pivot_magnitude(), floor,
+                        min_piv = min_pivot, floor,
                         "inertia mismatch"
                     );
                     return ESymSolverStatus::WrongInertia;
@@ -1823,7 +1966,7 @@ impl FeralSolverInterface {
                 // the spectral spread. See
                 // `dev/research/near-singularity-signal.md` (feral) §4.
                 if self.singular_pivot_floor > 0.0 {
-                    if let Some(min_piv) = self.solver.min_pivot_magnitude() {
+                    if let Some(min_piv) = min_pivot {
                         if min_piv < self.singular_pivot_floor {
                             return ESymSolverStatus::Singular;
                         }
@@ -2908,10 +3051,69 @@ mod tests {
         );
     }
 
-    /// ...and a healthy factor with a mismatching count keeps reporting
-    /// `WrongInertia`: the floor must not swallow the ordinary
-    /// negative-curvature signal the `δ_w` ladder exists to answer.
-    /// `[[2, 1], [1, 3]]` is SPD with pivots ≈ 2 and 2.5.
+    /// gh#965: a factorization that reuses the analysis is recorded without
+    /// `last_factor_stats`, and the record is the one that call would give,
+    /// field for field. The fixture is indefinite (a `[[0, 1], [1, 0]]` block,
+    /// so 2x2 pivots), refactored on the same pattern with new values.
+    #[test]
+    fn a_reused_analysis_is_recorded_as_last_factor_stats_would() {
+        let irn: [Index; 6] = [1, 2, 2, 3, 4, 4];
+        let jcn: [Index; 6] = [1, 1, 2, 3, 3, 4];
+        let mut s = FeralSolverInterface::new();
+        assert_eq!(
+            s.initialize_structure(4, 6, &irn, &jcn),
+            ESymSolverStatus::Success
+        );
+        let mut solve = |s: &mut FeralSolverInterface, v: [f64; 6]| {
+            s.values_array_mut().copy_from_slice(&v);
+            let mut rhs = [1.0; 4];
+            s.multi_solve(true, &irn, &jcn, 1, &mut rhs, false, 0)
+        };
+        assert_eq!(
+            solve(&mut s, [0.0, 1.0, 0.0, 1.0, 1.0, 2.0]),
+            ESymSolverStatus::Success
+        );
+        let first = s
+            .analysis_record
+            .clone()
+            .expect("the first factorization is recorded in full");
+        let calls = s.solver.symbolic_call_count();
+        for v in [
+            [1e-3, 2.0, -1e-3, 3.0, 1.5, 4.0],
+            [0.0, -1.0, 0.0, 1.0, 1.0, 1.0 + 1e-9],
+        ] {
+            assert_eq!(solve(&mut s, v), ESymSolverStatus::Success);
+            assert_eq!(
+                s.solver.symbolic_call_count(),
+                calls,
+                "the pattern was re-analysed"
+            );
+            assert_eq!(
+                analysis_key(&s.solver),
+                Some(first.key),
+                "the fast path was not taken"
+            );
+            let fast =
+                reused_analysis_record(&s.solver, &first, s.solver.min_pivot_magnitude(), 0.0)
+                    .expect("factored");
+            let stats = s.solver.last_factor_stats().expect("factored");
+            assert!(stats.pattern_reused);
+            let full = factor_record(&s.solver, &stats, 0.0);
+            assert_eq!(format!("{fast:?}"), format!("{full:?}"));
+            assert_eq!(
+                fast.two_by_two,
+                Some(1),
+                "the fixture is meant to take a 2x2 pivot"
+            );
+        }
+        assert_eq!(s.summary.n_factors, 3);
+        assert_eq!(s.summary.n_pattern_reuse, 2);
+        assert_eq!(
+            s.fast_records, 2,
+            "record_factor did not take the fast path on the refactorizations"
+        );
+    }
+
     /// Factor two decoupled 2x2 blocks `[[1, 1], [1, 1 + t]]` — whose pivots
     /// are `1` and `t` — against an expected count of zero negatives, with
     /// the trust floor pinned at `1e-12`. Returns the verdict and the
@@ -2988,6 +3190,10 @@ mod tests {
         assert!(!sub_floor_count_is_noise(3, 2, false, 1, 9));
     }
 
+    /// ...and a healthy factor with a mismatching count keeps reporting
+    /// `WrongInertia`: the floor must not swallow the ordinary
+    /// negative-curvature signal the `δ_w` ladder exists to answer.
+    /// `[[2, 1], [1, 3]]` is SPD with pivots ≈ 2 and 2.5.
     #[test]
     fn well_conditioned_inertia_mismatch_still_reports_wrong_inertia() {
         let mut s = FeralSolverInterface::new();

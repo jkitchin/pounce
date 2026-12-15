@@ -409,6 +409,19 @@ changes.
   and leaves the outer solve's index alone.
 
 ### Changed
+- **FERAL factorizations that reuse the symbolic analysis are recorded
+  without a full scan of the factor (gh#965).** Every successful
+  factorization fed the solve report through FERAL's `last_factor_stats`,
+  which scans every entry of `L` for a field the report never reads, and
+  rebuilt the work estimate from the elimination tree. A factorization that
+  reuses the analysis, as every one after the first does on a fixed KKT
+  pattern, now reads only what changes per factorization. The singularity
+  checks reuse the smallest pivot the record has just computed, instead of
+  scanning the pivots again. The report is unchanged field for field, and so
+  is the solve. On `pglib_case10000_goc` (one thread, 85 iterations), the
+  `LinearSystemFactorization` timer went from 4.70 s to 4.43 s, with 0.75%
+  fewer instructions retired. An 886 k-row multiconductor OPF case, measured
+  in #965, spent about 5% of a serial solve in that call.
 - **Crossover step 4 factors each warm step QP once (gh#1360).** Three
   changes, measured together on a banded test NLP (FERAL with METIS, Schur
   updates on, 3 interleaved runs, same answer on every run):
