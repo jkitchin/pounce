@@ -200,6 +200,12 @@ pub struct FeralSolverInterface {
     /// analysis, from the last factorization that called
     /// `last_factor_stats` (gh#965). See [`Self::record_factor`].
     analysis_record: Option<AnalysisRecord>,
+
+    /// How many factorizations [`Self::record_factor`] recorded by
+    /// [`reused_analysis_record`], so a test can tell the fast path was
+    /// taken and not just that its conditions held.
+    #[cfg(test)]
+    fast_records: usize,
 }
 
 /// What identifies the symbolic analysis a FERAL solver holds: its analysis
@@ -1472,6 +1478,8 @@ impl FeralSolverInterface {
             preanalysis,
             max_factor_bytes: cfg.max_factor_bytes,
             analysis_record: None,
+            #[cfg(test)]
+            fast_records: 0,
         }
     }
 
@@ -1601,7 +1609,13 @@ impl FeralSolverInterface {
             })
             .and_then(|a| reused_analysis_record(&self.solver, a, min_pivot, factor_secs));
         match fast {
-            Some(record) => self.fold_factor_record(&record),
+            Some(record) => {
+                #[cfg(test)]
+                {
+                    self.fast_records += 1;
+                }
+                self.fold_factor_record(&record);
+            }
             None => {
                 if let Some(stats) = self.solver.last_factor_stats() {
                     self.record_factor_stats(stats, factor_secs);
@@ -1902,8 +1916,8 @@ impl FeralSolverInterface {
                     if floor > 0.0 {
                         if let Some(min_piv) = min_pivot {
                             if min_piv < floor {
-                                let flagged = self.solver.last_factor_stats().is_some_and(|s| {
-                                    s.n_tiny > 0 || s.n_threshold_fail_accepts > 0
+                                let flagged = self.solver.factors().is_some_and(|f| {
+                                    f.n_tiny() > 0 || f.n_threshold_fail_accepts() > 0
                                 });
                                 let (below, below_100x) =
                                     sub_floor_pivot_counts(&self.solver, floor);
@@ -3037,10 +3051,6 @@ mod tests {
         );
     }
 
-    /// ...and a healthy factor with a mismatching count keeps reporting
-    /// `WrongInertia`: the floor must not swallow the ordinary
-    /// negative-curvature signal the `δ_w` ladder exists to answer.
-    /// `[[2, 1], [1, 3]]` is SPD with pivots ≈ 2 and 2.5.
     /// gh#965: a factorization that reuses the analysis is recorded without
     /// `last_factor_stats`, and the record is the one that call would give,
     /// field for field. The fixture is indefinite (a `[[0, 1], [1, 0]]` block,
@@ -3098,6 +3108,10 @@ mod tests {
         }
         assert_eq!(s.summary.n_factors, 3);
         assert_eq!(s.summary.n_pattern_reuse, 2);
+        assert_eq!(
+            s.fast_records, 2,
+            "record_factor did not take the fast path on the refactorizations"
+        );
     }
 
     /// Factor two decoupled 2x2 blocks `[[1, 1], [1, 1 + t]]` — whose pivots
@@ -3176,6 +3190,10 @@ mod tests {
         assert!(!sub_floor_count_is_noise(3, 2, false, 1, 9));
     }
 
+    /// ...and a healthy factor with a mismatching count keeps reporting
+    /// `WrongInertia`: the floor must not swallow the ordinary
+    /// negative-curvature signal the `δ_w` ladder exists to answer.
+    /// `[[2, 1], [1, 3]]` is SPD with pivots ≈ 2 and 2.5.
     #[test]
     fn well_conditioned_inertia_mismatch_still_reports_wrong_inertia() {
         let mut s = FeralSolverInterface::new();

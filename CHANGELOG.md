@@ -420,7 +420,7 @@ changes.
   scanning the pivots again. The report is unchanged field for field, and so
   is the solve. On `pglib_case10000_goc` (one thread, 85 iterations), the
   `LinearSystemFactorization` timer went from 4.70 s to 4.43 s, with 0.75%
-  fewer instructions retired. A 900 k-row multiconductor OPF case, measured
+  fewer instructions retired. An 886 k-row multiconductor OPF case, measured
   in #965, spent about 5% of a serial solve in that call.
 - **Crossover step 4 factors each warm step QP once (gh#1360).** Three
   changes, measured together on a banded test NLP (FERAL with METIS, Schur
