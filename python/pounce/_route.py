@@ -698,7 +698,7 @@ def _all_constraint_hessians(jac_combined, x, m, n):
     return [0.5 * (H + H.T) for H in Hs]
 
 
-def _psd_outer_factor(H, n):
+def _psd_outer_factor(H, n, noise: float = 0.0):
     """Pivoted (rank-revealing) Cholesky of a PSD matrix ``H``: returns the
     factor rows ``f_k`` with ``Σ_k f_k f_kᵀ = H`` (i.e. ``FᵀF = H``).
 
@@ -706,11 +706,21 @@ def _psd_outer_factor(H, n):
     numerical rank, so a rank-deficient ``Q`` yields the minimal cone, and
     complete diagonal pivoting stays stable on the indefinite-looking-but-PSD
     matrices finite precision produces.
+
+    ``noise`` is the absolute entrywise error ``H`` is known to (gh #1368).
+    The CLI's ``Q`` is exact, so ``1e-12·max_diag`` separates rank from
+    roundoff there; a finite-differenced ``H`` is ~1e-10 off, so a direction
+    in ``null(Q)`` leaves a pivot of that size that the relative cutoff
+    keeps. That spurious factor row then absorbs, through the centring step,
+    the part of the linear term outside ``range(Q)``, as an O(1/√noise)
+    offset that the conic IPM cannot resolve. A pivot within 10·n multiples
+    of the noise is indistinguishable from zero, so it is cut; dropping a
+    true one that small relaxes the constraint by at most ``½·tol·‖x‖²``.
     """
     a = np.array(H, dtype=np.float64).reshape(n, n).copy()
     rows = []
     max_diag = max((float(a[i, i]) for i in range(n)), default=0.0)
-    tol = 1e-12 * max(max_diag, 1.0)
+    tol = max(1e-12 * max(max_diag, 1.0), 10.0 * n * float(noise))
     for _ in range(n):
         diag = np.diag(a)
         p = int(np.argmax(diag))
@@ -804,7 +814,11 @@ def classify_and_extract_socp(
                     raise _NotConvex("a quadratic equality is nonconvex")
                 # The Hessian of a true quadratic is constant across probes;
                 # a varying one means a genuinely nonlinear (cubic+) constraint.
-                if float(np.max(np.abs(Qi - Hs2[i]))) > 1e-4 * max(1.0, qscale):
+                # The same difference is the finite-difference noise on Qi:
+                # an exact quadratic's Hessian differs across probes by
+                # nothing else (gh #1368).
+                h_noise = float(np.max(np.abs(Qi - Hs2[i])))
+                if h_noise > 1e-4 * max(1.0, qscale):
                     raise _NotConvex("a constraint Hessian is not constant")
                 # Write g(x) = ½xᵀQx + a_g·x + b_g.
                 a_g = Ji - Qi @ anchor
@@ -844,7 +858,7 @@ def classify_and_extract_socp(
                     raise _NotConvex(
                         "a constraint is quadratic but its feasible set is nonconvex"
                     )
-                f_rows = _psd_outer_factor(H, n)
+                f_rows = _psd_outer_factor(H, n, noise=h_noise)
                 # ½xᵀHx + a_vec·x + b_eff ≤ 0
                 soc_blocks.append((f_rows, a_vec, b_eff))
                 continue
