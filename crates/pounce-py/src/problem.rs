@@ -36,6 +36,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::nl_problem::PyNlProblem;
+use crate::option_values;
 use crate::tnlp_bridge::{PyTnlp, PyTnlpInit, call0, decode_structure};
 use pounce_nlp::tnlp::SparsityRequest;
 
@@ -263,8 +264,12 @@ impl PyProblem {
         })
     }
 
-    /// Set a solver option. Accepts `str`, `int`, or `float` for
-    /// `value`; routed to the matching `OptionsList` setter.
+    /// Set a solver option. Accepts `str`, `int`, `float` or `bool` for
+    /// `value`, and the solve sets it as the option's registered type:
+    /// an `int` sets a number option (`tol=1`), a whole `float` sets an
+    /// integer option (`max_iter=1e4`), and a `str` is parsed as the
+    /// option's type (`tol="1e-8"`). `True` and `False` set "yes" and
+    /// "no".
     fn add_option(&mut self, name: &str, value: Bound<'_, PyAny>) -> PyResult<()> {
         if let Ok(s) = value.extract::<String>() {
             self.str_opts.push((name.to_string(), s));
@@ -1548,8 +1553,7 @@ impl PyProblem {
                 None
             };
             let v_eff = effective.unwrap_or(v.as_str());
-            app.options_mut()
-                .set_string_value(k, v_eff, true, false)
+            option_values::set_text(app.options_mut(), k, v_eff)
                 .map_err(|e| PyRuntimeError::new_err(format!("option {k}={v_eff}: {e}")))?;
         }
         if downgraded_exact {
@@ -1565,13 +1569,11 @@ impl PyProblem {
             );
         }
         for (k, v) in &self.num_opts {
-            app.options_mut()
-                .set_numeric_value(k, *v, true, false)
+            option_values::set_number(app.options_mut(), k, *v)
                 .map_err(|e| PyRuntimeError::new_err(format!("option {k}={v}: {e}")))?;
         }
         for (k, v) in &self.int_opts {
-            app.options_mut()
-                .set_integer_value(k, *v, true, false)
+            option_values::set_integer(app.options_mut(), k, *v)
                 .map_err(|e| PyRuntimeError::new_err(format!("option {k}={v}: {e}")))?;
         }
         // gh#990: the `monotone` pin above is POUNCE's choice, not the
