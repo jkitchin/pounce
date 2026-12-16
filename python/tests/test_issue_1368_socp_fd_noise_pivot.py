@@ -10,10 +10,11 @@ pivot along ``null(Q)``. The gh #1041 centring step then put the component of
 ``socp`` returned ``numerical_failure`` at an infeasible point (``auto`` hid it
 by falling back to the NLP arm).
 
-Two fixes, each tested on its own: rows with an analytic ``jac`` are now
-differenced with the wide box-kept stencil gh #1169 gave the other rows, so
-the Hessian is exact to roundoff (~1e-15), and the rank cutoff has a floor at
-the measured finite-difference noise, as a backstop.
+Rows with an analytic ``jac`` are now differenced with the wide box-kept
+stencil gh #1169 gave the other rows, so the Hessian of a quadratic is exact
+to roundoff (~1e-15). An earlier version of the fix also floored the rank
+cutoff at the measured noise; that cut genuine curvature on a float32 ``jac``
+(``test_float32_jac_keeps_genuine_small_curvature``) and was removed.
 """
 
 import warnings
@@ -72,15 +73,6 @@ def test_full_rank_constraint_still_solves():
     assert res.fun == pytest.approx(ref.fun, abs=1e-6)
 
 
-def test_factor_cuts_a_noise_sized_pivot_only_with_the_noise_floor():
-    H = 2.0 * Q
-    H_noisy = H + 1e-11 * np.eye(3)  # a pivot along null(Q) above 1e-12·max_diag
-    assert len(_psd_outer_factor(H_noisy, 3)) == 3
-    assert len(_psd_outer_factor(H_noisy, 3, noise=3e-10)) == 2
-    # A genuine smallest eigenvalue far above the noise survives the floor.
-    assert len(_psd_outer_factor(H + 1e-3 * np.eye(3), 3, noise=3e-10)) == 3
-
-
 @pytest.mark.parametrize(
     "x", [X0, np.array([3.7, -4.2, 2.9]), np.array([5.0, -5.0, 4.99])]
 )
@@ -94,3 +86,53 @@ def test_analytic_jac_hessian_is_exact_to_roundoff(x):
     (H,) = _all_constraint_hessians(jac, x, 1, 3, lb, ub)
     np.testing.assert_allclose(H, 2 * Q, rtol=0, atol=1e-13)
     assert len(_psd_outer_factor(H, 3)) == 2
+
+
+@pytest.mark.parametrize("selection", ["auto", "socp"])
+def test_float32_jac_keeps_genuine_small_curvature(selection):
+    # x0² + 1e-6·x1² ≤ 1 with a float32 jac, as JAX gives by default. The
+    # Hessian is ~1.7e-7 off between probes, ten times the floor-based
+    # cutoff's 2e-6 pivot: the floor cut the x1 curvature and reported
+    # f = -10000 at violation 99 as success. f* = -1000 at x = (0, 1000).
+    con = {
+        "type": "ineq",
+        "fun": lambda x: 1.0 - x[0] ** 2 - 1e-6 * x[1] ** 2,
+        "jac": lambda x: np.array([-2 * x[0], -2e-6 * x[1]], dtype=np.float32),
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        res = minimize(
+            lambda x: -x[1],
+            np.array([0.1, 1.0]),
+            jac=lambda x: np.array([0.0, -1.0]),
+            bounds=[(-1e4, 1e4)] * 2,
+            constraints=[con],
+            solver_selection=selection,
+        )
+    assert res.success, res.message
+    assert res.fun == pytest.approx(-1000.0, abs=1e-3)
+    assert res.x[0] ** 2 + 1e-6 * res.x[1] ** 2 - 1.0 <= 1e-6
+
+
+def test_router_probes_do_not_warn_outside_the_jac_domain():
+    # The wide stencil steps 0.25 left of x0 = 0.1, where this jac's sqrt is
+    # NaN. That is the router probing, so it must decline the row quietly;
+    # the user's own solve is untouched by this.
+    con = {
+        "type": "ineq",
+        "fun": lambda x: 2.0 - np.sqrt(x[0]) - x[1] ** 2,
+        "jac": lambda x: np.array([-0.5 / np.sqrt(x[0]), -2 * x[1]]),
+    }
+    # Recorded, not raised: the router catches an exception, so "error" would
+    # pass with the warning still printed.
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="not detected as a convex"):
+            minimize(
+                lambda x: x[0] + x[1],
+                np.array([0.1, 0.3]),
+                jac=lambda x: np.ones(2),
+                constraints=[con],
+                solver_selection="socp",
+            )
+    assert not [w for w in seen if issubclass(w.category, RuntimeWarning)]

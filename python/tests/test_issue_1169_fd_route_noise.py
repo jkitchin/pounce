@@ -426,7 +426,7 @@ def test_constraint_jac_is_unchanged_without_fd_rows():
     assert _constraint_jac(None, J, np.array([False, False]), None, None) is J
 
 
-def test_exact_rows_keep_their_old_hessian_bit_for_bit():
+def test_wrapping_fd_rows_leaves_exact_rows_hessian_bit_for_bit():
     # Row 0 analytic, row 1 differenced. Row 0's Hessian must equal what the
     # unwrapped Jacobian gives: wrapping the FD rows leaves it alone.
     def g(x):

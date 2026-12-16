@@ -632,11 +632,14 @@ changes.
   differenced with the wide, box-kept stencil that gh#1169 gave the other
   rows. A quadratic's Jacobian is affine, so that is exact up to roundoff:
   the Hessian error drops from ~3e-11 to ~1e-15. Non-quadratic rows are
-  still rejected by the constancy and held-out gates. As a backstop, the
-  cutoff also has a floor at the measured finite-difference noise of the
-  Hessian. On 900 random integer-data QCQPs (n = 2–4, box [-5, 5]), forced
-  `socp` went from 33 failures to none, with every objective matching the
-  NLP arm. Either change alone also gives none.
+  still rejected by the constancy and held-out gates. On 900 random
+  integer-data QCQPs (n = 2–4, box [-5, 5]), forced `socp` went from 33
+  failures to none, with every objective matching the NLP arm. The rank
+  cutoff stays relative, as in the CLI: a floor at the measured noise was
+  tried and cut genuine curvature (`x0² + 1e-6·x1² ≤ 1` with a float32
+  `jac` reported `f = −10000` at violation 99 as success). The router's
+  stencils no longer print numpy warnings when they step outside a `jac`'s
+  domain.
 - **`Problem.add_option` sets a value as the type its option is
   registered with.** An `int` for a number option (`tol=1`,
   `bound_relax_factor=0`, `nlp_scaling_max_gradient=100`), a `float` for
