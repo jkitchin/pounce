@@ -147,13 +147,18 @@ fn the_reported_statistics_belong_to_the_reported_status() {
     );
 }
 
-/// The whole per-run tally is floored with the certificate (gh#983 item 5):
-/// iteration count, iteration rows, evaluation counts. `eigenb2` under limited
-/// memory is the in-tree case -- its base solve takes 47 iterations and 159
-/// objective evaluations, the losing retry 41 and 86 -- and a report that
-/// carried the base attempt's point and residuals beside the retry's 86
-/// evaluations described no run that happened. Only the wall clock is the
-/// whole invocation's.
+/// The per-attempt tally is floored with the certificate (gh#983 item 5): the
+/// iteration count and iteration rows are the returned run's. `eigenb2` under
+/// limited memory is the in-tree case -- its base solve takes 47 iterations
+/// and 159 objective evaluations, the losing retry 41 and 86 -- and a report
+/// that carried the base attempt's point and residuals beside the retry's 41
+/// iterations described no run that happened.
+///
+/// The evaluation counts are not part of that tally since gh#1373: they are
+/// what the whole invocation cost, like the wall clock, so the losing retry's
+/// evaluations are in them. gh#983 item 5 floored them too, which fixed the
+/// mismatch (the retry's 86 beside the base's point) by reporting the base's
+/// 159 for a run whose model had received 245 and more.
 #[test]
 fn the_floor_restores_the_run_tally_with_the_certificate() {
     let opts = ["hessian_approximation=limited-memory"];
@@ -171,9 +176,12 @@ fn the_floor_restores_the_run_tally_with_the_certificate() {
         "the retry lost, so the reported iteration count is the returned \
          run's, the same one `mu_strategy_fallback=no` reports"
     );
-    assert_eq!(
-        stock.statistics.num_obj_evals, no_retry.statistics.num_obj_evals,
-        "evaluation counts belong to the returned run as well"
+    assert!(
+        stock.statistics.num_obj_evals > no_retry.statistics.num_obj_evals,
+        "the losing retry's evaluations were spent and are reported (gh#1373): \
+         stock {} vs mu_strategy_fallback=no {}",
+        stock.statistics.num_obj_evals,
+        no_retry.statistics.num_obj_evals
     );
 }
 
