@@ -206,6 +206,16 @@ takes no general `constraints` and no zero-width bounds.
 res = pounce.curve_fit(model, x, y, p0=p0, jac=jac, bounds=bounds, method="trf")
 ```
 
+`method="trf"` does not check that the Jacobian is reasonable, only that it is
+finite. If the Jacobian at `p0` is huge but finite, as it can be where a
+black-box model has broken down, the trust region can shrink onto `p0` and the
+solve stops on the step-size (`xtol`) test with `success=True` and `popt`
+equal to `p0`: a fit that never moved. This is `least_squares` behaviour, not
+specific to pounce. If `popt` comes back equal to `p0`, do not trust it: start
+from a point where the model is well behaved, or use the default `ipm` path.
+From a start inside such a region `ipm` may not converge either, but it
+reports `success=False` and warns instead of claiming a fit.
+
 A solve that does not converge, on either path, returns its last iterate with
 `success=False` and emits a `pounce.CurveFitWarning`. Check `res.success`
 before using `popt`. If the covariance cannot be computed at that point,

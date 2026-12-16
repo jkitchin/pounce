@@ -16,7 +16,11 @@ changes.
   Jacobian as the default `method="ipm"`, and assembles the same result
   (covariance, intervals, `active_mask`). `status` keeps the `ipm` codes
   (0 converged, -1 out of evaluations); `options` go to `least_squares`. No
-  general constraints or zero-width bounds on this path.
+  general constraints or zero-width bounds on this path. Known limitation:
+  `least_squares` checks only that the Jacobian is finite, so a huge but
+  finite Jacobian at `p0` can collapse the trust region and return
+  `success=True` with `popt == p0` (an `xtol` stop that never moved); the
+  `ipm` path reports such a start as `success=False` with a warning.
 - **`sqp_qp_schur_stable_indefinite`: the pattern-stable Schur `K_max` for
   step QPs whose Hessian is not PSD (gh#1354).** Opt-in (default `no`). The
   gh#1345 layout, which lets every reset of a Schur pass reuse one symbolic
