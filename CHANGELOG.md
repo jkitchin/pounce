@@ -688,6 +688,35 @@ changes.
   Those counts are from before the stopping fix in the next entry, which
   ends both runs at iteration 32.
   `pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`.
+- **A solve whose gradient noise exceeds `acceptable_tol` stops at the
+  noise floor (gh#1373).** New option `stall_stop_iters`, default 15. When
+  the gradient is computed through something inexact, the NLP error at the
+  minimum is the gradient's noise. Above `acceptable_tol`, no iterate is
+  acceptable and the solve repeated noisy steps at the minimum until its
+  limit. The reporter's ODE-backed fit scatters `|g|_inf` by 0.14 there and
+  ran to its 300 s limit. On a model with no constraint rows solved with
+  exact second derivatives, the run now stops with
+  `Search_Direction_Becomes_Too_Small` and a `stall_stop` warning once
+  neither the scaled error (1% new low) nor the objective (1e-9 relative
+  new low) has progressed for that many iterations outside the acceptable
+  band. A first cut gated on gh#1016's noise-limited mode missed every
+  clean-objective case: with an exact `f` that mode never turns on. On the
+  2-parameter exponential fit, gradient noise `1e-4` to `1e-3`, every run
+  stops in 34 to 72 iterations within the noise of the minimum, against
+  `max_iter` before. The fixture sweep diffs empty on both legs (no fixture
+  reaches the stop); the branch fixtures are in
+  `pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`.
+- **Fewer objective calls in a line search along a noise-uphill direction
+  (gh#1373).** At a noise floor the computed slope `phi'(0) < 0` is mostly
+  gradient error, while `phi` rises linearly along the ray. The sweep then
+  halved the step 20 to 33 times, one objective evaluation each, until the
+  rise fell into round-off. Two rejected trials whose rises scale with the
+  step, at a slope an order below `|phi'(0)|`, now let the sweep jump to the
+  first step any acceptance test could pass. Every trial is still judged.
+  Objective calls on the gradient-noise `1e-3` runs: 906 to 596 and 552 to
+  416. A version without the slope bound moved four fixture-legs and failed
+  `cute_palmer8e` on the L-BFGS leg (a real decrease at `alpha = 2.9e-4`
+  replaced by soft restoration); with it the sweep diffs empty.
 - **A noise-limited solve stops at its minimum instead of running to the
   iteration or time limit (gh#1373).** The gh #533 progress test refuses an
   acceptable-level stop while the NLP error is still moving across the band.
@@ -714,8 +743,8 @@ changes.
     for 61, `Solved_To_Acceptable_Level`, the same point to 5e-8.
   The fixture sweep diffs empty on both legs: no fixture reaches an
   acceptable-level streak with the mode on. A solve whose gradient noise
-  lifts the error above `acceptable_tol`, or whose noise is in the gradient
-  only (the mode never turns on), still runs on: see
+  lifts the error above `acceptable_tol` is the stall stop's (above);
+  gradient-only noise inside the band still costs iterations: see
   `dev-notes/known-limitations.md`.
 - **`minimize(..., solver_selection="socp")` solves a convex QCQP whose
   quadratic constraint has a rank-deficient `Q` (gh#1368).** The constraint

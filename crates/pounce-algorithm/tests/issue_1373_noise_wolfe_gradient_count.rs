@@ -280,7 +280,8 @@ fn run(
 /// fallback declined, fallback promoted. The equality itself is asserted
 /// inside `run`, on every solve this file makes. The promoted case sets
 /// `acceptable_iter = 0`: since the stopping fix, no noise level at default
-/// options leaves the first attempt bad enough for the fallback to win.
+/// options leaves the first attempt bad enough for the fallback to win, and
+/// `stall_stop_iters = 0`, since the stall stop's status is not retried.
 #[test]
 fn reported_counts_are_the_model_s() {
     for (fnz, gnz, acceptable_iter, promoted) in [
@@ -299,6 +300,11 @@ fn reported_counts_are_the_model_s() {
         if let Some(n) = acceptable_iter {
             app.options_mut()
                 .set_integer_value("acceptable_iter", n, true, true)
+                .unwrap();
+            // The stall stop would end the first attempt with a status the
+            // fallback does not retry; the branch under test is the retry.
+            app.options_mut()
+                .set_integer_value("stall_stop_iters", 0, true, true)
                 .unwrap();
         }
         let t = Rc::new(RefCell::new(Fit::new(fnz, gnz)));
@@ -368,7 +374,11 @@ fn a_noise_limited_solve_stops_at_the_minimum() {
     for (fnz, gnz) in [(1e-8, 1e-8), (1e-10, 1e-8), (1e-9, 3e-9)] {
         let (st, it, _nf, ng, nh, x) = run(fnz, gnz, true, None);
         assert!(
-            matches!(st, ApplicationReturnStatus::SolvedToAcceptableLevel),
+            matches!(
+                st,
+                ApplicationReturnStatus::SolvedToAcceptableLevel
+                    | ApplicationReturnStatus::SolveSucceeded
+            ),
             "f noise {fnz:e}, g noise {gnz:e}: {st:?} after {it} iterations"
         );
         assert!(
@@ -383,5 +393,83 @@ fn a_noise_limited_solve_stops_at_the_minimum() {
         for k in 0..2 {
             assert!((x[k] - X_REF[k]).abs() < 1e-6, "x = {x:?}");
         }
+    }
+}
+
+/// gh#1373, the case the acceptable-level stop cannot reach: gradient noise
+/// above `acceptable_tol`, so no iterate is ever acceptable (the reporter's
+/// real model scatters `|g|_inf` by 0.14 at its minimum). Before the stall
+/// stop each of these ran to `max_iter` at the minimum. Now the solve ends
+/// with `Search_Direction_Becomes_Too_Small` and the `stall_stop` warning
+/// once neither the error nor the objective has set a new low for
+/// `stall_stop_iters` iterations, at a point within the gradient's noise of
+/// the minimum. The clean-`f` cases are the ones gh#1016's noise mode never
+/// recognises (the objective is exact), which is why the stop does not wait
+/// for that mode.
+///
+/// The objective-call bound pins the uphill skip in the line search (see
+/// `uphill_skip_alpha`): without it these runs measured 14.5 and 14.4
+/// objective calls per iteration on the 1e-3 cases, with it 10.9 and 10.8.
+#[test]
+fn a_gradient_noisy_past_acceptable_tol_solve_stops_at_the_floor() {
+    for (fnz, gnz) in [(4e-9, 1e-4), (0.0, 1e-3), (4e-9, 1e-3)] {
+        let mut app = IpoptApplication::new();
+        app.initialize().unwrap();
+        app.options_mut()
+            .set_integer_value("print_level", 0, true, true)
+            .unwrap();
+        app.options_mut()
+            .set_integer_value("max_iter", 500, true, true)
+            .unwrap();
+        let t = Rc::new(RefCell::new(Fit::new(fnz, gnz)));
+        let st = app.optimize_tnlp(Rc::clone(&t) as Rc<RefCell<dyn TNLP>>);
+        let warned = app
+            .statistics()
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("stall_stop:"));
+        let b = t.borrow();
+        let (it, nf, ng, nh, x) = (b.iters, b.n_f, b.n_g, b.n_h, b.x.clone());
+        let case =
+            format!("f noise {fnz:e}, g noise {gnz:e}: {st:?}, it {it}, f {nf}, g {ng}, h {nh}");
+        assert!(
+            matches!(st, ApplicationReturnStatus::SearchDirectionBecomesTooSmall),
+            "{case}"
+        );
+        assert!(warned, "{case}: no stall_stop warning");
+        assert!(it <= 100, "{case}");
+        assert!(ng <= 2 * nh, "{case}");
+        assert!(nf <= 12 * it, "{case}: objective calls per iteration");
+        // The gradient's own scatter here is ~1e-2 against a curvature of
+        // order 10, so 2e-3 is the noise floor's radius, not a tolerance
+        // picked to pass.
+        let d = ((x[0] - X_REF[0]).powi(2) + (x[1] - X_REF[1]).powi(2)).sqrt();
+        assert!(d < 2e-3, "{case}: distance {d:e} from the minimum");
+    }
+}
+
+/// The other branch: an exact gradient converges and the stall stop never
+/// speaks, whether the objective is exact or noise-limited.
+#[test]
+fn a_converging_solve_is_not_stalled() {
+    for fnz in [0.0, 1e-8] {
+        let mut app = IpoptApplication::new();
+        app.initialize().unwrap();
+        app.options_mut()
+            .set_integer_value("print_level", 0, true, true)
+            .unwrap();
+        let t = Rc::new(RefCell::new(Fit::new(fnz, 0.0)));
+        let st = app.optimize_tnlp(Rc::clone(&t) as Rc<RefCell<dyn TNLP>>);
+        assert!(
+            matches!(st, ApplicationReturnStatus::SolveSucceeded),
+            "f noise {fnz:e}: {st:?}"
+        );
+        assert!(
+            !app.statistics()
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("stall_stop:")),
+            "f noise {fnz:e}: stall_stop warned on a converging solve"
+        );
     }
 }

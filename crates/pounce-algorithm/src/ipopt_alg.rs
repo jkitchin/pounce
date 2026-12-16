@@ -441,10 +441,10 @@ pub struct IpoptAlgorithm {
     /// application layer, which retries a `StopAtTinyStep` reached this way
     /// as it would an iteration limit.
     pub tiny_stall: crate::tiny_step_stall::TinyStepDualStall,
-    /// gh#1373: ends a noise-limited solve that has stopped making progress
-    /// outside the acceptable band (`noise_floor_stall_iters`); see
-    /// [`crate::noise_floor_stall`].
-    pub noise_stall: crate::noise_floor_stall::NoiseFloorStall,
+    /// gh#1373: ends a solve that has stopped making progress outside the
+    /// acceptable band (`stall_stop_iters`); see
+    /// [`crate::stall_stop`].
+    pub stall_stop: crate::stall_stop::StallStop,
     /// Whether the current iterate passed the acceptable-level test at the
     /// top of this iteration. An acceptable iterate has its own exit
     /// (`acceptable_iter`), so the tiny-step stall rule leaves it to that.
@@ -789,7 +789,7 @@ impl IpoptAlgorithm {
             dual_divergence_signature: false,
             tiny_step_last_iteration: false,
             tiny_stall: crate::tiny_step_stall::TinyStepDualStall::new(10),
-            noise_stall: crate::noise_floor_stall::NoiseFloorStall::new(15),
+            stall_stop: crate::stall_stop::StallStop::new(15),
             curr_iterate_acceptable: false,
             last_resto_entry_x: None,
             last_resto_entry_s: None,
@@ -3018,23 +3018,30 @@ impl IpoptAlgorithm {
                 return IterateOutcome::Terminate(SolverReturn::Success);
             }
         }
-        // gh#1373: a noise-limited solve whose error has stopped setting new
-        // lows outside the acceptable band. See `crate::noise_floor_stall`.
-        if conv_status == ConvergenceStatus::Continue {
-            let noise_limited = self.data.borrow().objective_noise_limited;
-            if self
-                .noise_stall
-                .observe(noise_limited, self.curr_iterate_acceptable, nlp_err)
+        // gh#1373: a solve whose error and objective have both stopped
+        // setting new lows outside the acceptable band. Only on a model with
+        // no constraint rows; see `crate::stall_stop`.
+        if conv_status == ConvergenceStatus::Continue && self.stall_stop.max_iters > 0 {
+            let no_rows = self
+                .data
+                .borrow()
+                .curr
+                .as_ref()
+                .is_some_and(|c| c.y_c.dim() + c.y_d.dim() == 0);
+            let obj = self.cq.borrow().curr_f();
+            if no_rows
+                && self
+                    .stall_stop
+                    .observe(self.curr_iterate_acceptable, nlp_err, obj)
             {
                 timing.check_convergence.end();
                 tracing::info!(
                     target: "pounce::algorithm",
                     iter_count,
                     nlp_err,
-                    best = self.noise_stall.best(),
-                    "stopping: the objective is noise-limited (gh#1016) and the NLP error \
-                     has set no new low for noise_floor_stall_iters iterations, so it is \
-                     the evaluations' noise (gh#1373)"
+                    best_err = self.stall_stop.best_err(),
+                    "stopping: neither the NLP error nor the objective has set a new low \
+                     for stall_stop_iters iterations (gh#1373)"
                 );
                 return IterateOutcome::Terminate(SolverReturn::StopAtTinyStep);
             }
@@ -3923,10 +3930,10 @@ impl IpoptAlgorithm {
         self.tiny_stall.released()
     }
 
-    /// Whether this solve ended on the gh#1373 noise-floor stop; see
-    /// `noise_floor_stall_iters`.
-    pub fn noise_floor_stop(&self) -> bool {
-        self.noise_stall.fired()
+    /// Whether this solve ended on the gh#1373 stall stop; see
+    /// `stall_stop_iters`.
+    pub fn stall_stop_fired(&self) -> bool {
+        self.stall_stop.fired()
     }
 
     pub fn dual_divergence_signature(&self) -> bool {

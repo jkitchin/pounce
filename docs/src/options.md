@@ -1180,6 +1180,48 @@ verdict line when it runs. In the JSON report the two are
 `statistics.dual_divergence_signature` and
 `statistics.dual_divergence_retry_promoted`.
 
+## A solve stalled at its evaluations' noise (`stall_stop_iters`)
+
+POUNCE extension; not an upstream Ipopt option. Default `15`; `0` disables.
+
+When the gradient is computed through something inexact (an adaptive ODE
+solve, a simulation, finite differences), the NLP error at the minimum is
+the gradient's noise. When that noise is above `acceptable_tol` (1e-6), no
+iterate is ever acceptable, and the solve repeats noisy Newton steps at the
+minimum until `max_iter` or its time limit. That is gh#1373: an ODE-backed
+fit, at scipy's least-squares minimum to every printed digit, ran to 300 s.
+
+`stall_stop_iters` ends such a solve. On a model with no constraint rows
+(bounds are allowed) solved with exact second derivatives, it counts
+consecutive iterations in which neither signal of progress moves:
+
+* the scaled NLP error has not fallen below 0.99 times its best value, and
+* the objective has not fallen below its best by `1e-9` relative.
+
+After that many, the solve stops with `Search_Direction_Becomes_Too_Small`
+and a `stall_stop` warning. The status does not claim that the error met
+`acceptable_tol`, and `mu_strategy_fallback` does not retry it. Check the
+gradient's scatter near the returned point before relying on its digits
+beyond that scatter.
+
+Three things it never does:
+
+* It never stops a solve that is getting somewhere. A converging solve
+  lowers its error, and a slow descent lowers its objective; either resets
+  the count.
+* It never pre-empts an acceptable iterate. One inside the acceptable band
+  is left to `acceptable_iter` and the gh #533 progress test.
+* It never judges a constrained model or a quasi-Newton solve. With
+  constraint rows the objective may rise for feasibility. An L-BFGS error
+  can plateau for tens of iterations on a clean model, as gh#1016's dense
+  quadratic does.
+
+On the 2-parameter exponential fit in
+`crates/pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`,
+with gradient noise of `1e-4` to `1e-3` relative, each run now stops in 34
+to 72 iterations at a point within the gradient's noise of the minimum.
+Before, each ran to `max_iter`.
+
 ## A tiny step that never stops (`tiny_step_dual_stall_iters`)
 
 POUNCE extension; not an upstream Ipopt option. Default `10`; `0` is

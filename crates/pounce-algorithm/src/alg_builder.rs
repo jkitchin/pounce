@@ -445,11 +445,11 @@ pub struct AlgorithmBuilder {
     /// multiplier step. Default `10`; `0` is upstream's rule. See
     /// `upstream_options.rs`.
     pub tiny_step_dual_stall_iters: Index,
-    /// `noise_floor_stall_iters` (gh#1373) — iterations, with the objective
-    /// noise-limited and outside the acceptable band, without a 1% new low
-    /// in the NLP error, after which the solve stops. Default `15`; `0`
-    /// disables. See `upstream_options.rs`.
-    pub noise_floor_stall_iters: Index,
+    /// `stall_stop_iters` (gh#1373) — iterations outside the acceptable band
+    /// without a 1% new low in the NLP error or a 1e-9 relative new low in
+    /// the objective, after which a solve with no constraint rows stops.
+    /// Default `15`; `0` disables. See `upstream_options.rs`.
+    pub stall_stop_iters: Index,
     /// `resto_decline_deferrals` (gh #534) — how many times the
     /// acceptable-point restoration decline may be deferred on a solve whose
     /// NLP error is still contracting. Default `1`; `0` restores the pre-#534
@@ -1352,7 +1352,7 @@ impl Default for AlgorithmBuilder {
             dual_divergence_retry_step_tol: 1e-5,
             dual_divergence_retry_du_floor: 1e2,
             tiny_step_dual_stall_iters: 10,
-            noise_floor_stall_iters: 15,
+            stall_stop_iters: 15,
             dual_diverging_streak: 0,
             resto_decline_deferrals: 1,
             resto_decline_progress_ratio: 0.5,
@@ -2151,7 +2151,7 @@ mod tests {
                             dual_divergence_retry_step_tol: 1e-5,
                             dual_divergence_retry_du_floor: 1e2,
                             tiny_step_dual_stall_iters: 10,
-                            noise_floor_stall_iters: 15,
+                            stall_stop_iters: 15,
                             resto_decline_deferrals: 1,
                             resto_decline_progress_ratio: 0.5,
                             neg_curv_escapes: 1,

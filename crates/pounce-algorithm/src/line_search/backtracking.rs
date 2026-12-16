@@ -1673,6 +1673,9 @@ impl BacktrackingLineSearch {
         // noise-limited Wolfe test ends that test for this sweep; see
         // `passes_noise_limited_wolfe`.
         let mut wolfe_slope_too_steep = false;
+        // gh#1373: the previous rejected trial's `(alpha, phi_trial - phi)`
+        // while `phi` rose along a descent direction; see `uphill_skip_alpha`.
+        let mut prev_rise: Option<(Number, Number)> = None;
 
         let mut soc_search_dir = search_dir;
         let (mut c_soc_buf, mut dms_soc_buf) =
@@ -2024,12 +2027,36 @@ impl BacktrackingLineSearch {
                 }
             }
 
-            alpha = if trial < ALPHA_INTERP_MIN_TRIALS {
+            let next = if trial < ALPHA_INTERP_MIN_TRIALS {
                 // The fixed sequence gets the first `ALPHA_INTERP_MIN_TRIALS`
                 // trials to itself; see that constant for why.
                 alpha * self.alpha_red_factor
             } else {
                 self.next_alpha(alpha, phi, d_phi, phi_trial)
+            };
+            let rise = phi_trial - phi;
+            let skip_to = if d_phi < 0.0
+                && rise > 0.0
+                && theta_trial == 0.0
+                && cq.borrow().constraint_violation_rows() == 0
+            {
+                let band = if self.objective_noise_limited && !wolfe_slope_too_steep {
+                    WOLFE_EPS * phi.abs().max(1.0)
+                } else {
+                    10.0 * Number::EPSILON * phi.abs().max(1.0)
+                };
+                let s =
+                    uphill_skip_alpha(prev_rise, alpha, rise, d_phi, band, self.alpha_red_factor)
+                        .filter(|&a| a >= alpha_min_eff);
+                prev_rise = Some((alpha, rise));
+                s
+            } else {
+                prev_rise = None;
+                None
+            };
+            alpha = match skip_to {
+                Some(a) if a < next => a,
+                _ => next,
             };
         }
 
@@ -2250,6 +2277,75 @@ enum TailSocVerdict {
 /// The `O(‖d‖³)` argument behind the tail correction holds for `x + d + p`
 /// itself, so a correction the fraction-to-the-boundary rule would cut is
 /// discarded rather than shortened.
+/// gh#1373: where a backtracking sweep along a direction that is uphill for
+/// the true objective can skip to.
+///
+/// At a noise floor the search direction comes from a gradient whose error
+/// exceeds the gradient itself, so `phi'(0) < 0` as computed while `phi`
+/// actually rises along the ray: `phi(alpha) - phi ~ s * alpha` with
+/// `s > 0`. No trial passes Armijo until that rise falls inside the
+/// round-off slack of `compare_le` (`10 eps |phi|`), which on the
+/// reproducer took up to 33 halvings, each an objective evaluation (an ODE
+/// solve in the report), to accept a step of about `1e-9` that moves
+/// nothing.
+///
+/// Two consecutive rejected trials whose rises scale with their step
+/// lengths (ratio within 25% of linear) establish the regime. The rise at a
+/// shorter step is then predicted from the smaller of the two slopes, and
+/// the sweep jumps to the longest step on its own geometric grid whose
+/// predicted rise is at most twice `band`: the largest rise any acceptance
+/// test could pass (the Armijo slack, or the noise-limited Wolfe band while
+/// that test is live). Every trial is still judged by the acceptor, and the
+/// trials skipped are ones both tests would reject under the linear model,
+/// so the step accepted is the plain sweep's at a fraction of the
+/// evaluations (measured on the reproducer: 906 -> 596 and 552 -> 416
+/// objective calls on the two 1e-3 gradient-noise cases). A curved
+/// `phi`, or one whose rise is noise, fails the linearity check and is left
+/// to the plain sweep; a quadratic fit that tried to cover the curved case
+/// too was measured and rejected, because noise in `phi` made it land in
+/// the wrong place and cost up to 3.4x the evaluations it was meant to save.
+/// With exact derivatives the regime does not arise: an accurate
+/// `phi'(0) < 0` makes `phi` fall at short steps.
+fn uphill_skip_alpha(
+    prev: Option<(Number, Number)>,
+    alpha: Number,
+    rise: Number,
+    d_phi: Number,
+    band: Number,
+    red: Number,
+) -> Option<Number> {
+    let (a0, r0) = prev?;
+    if !(a0 > alpha && alpha > 0.0 && r0 > 0.0 && rise > 0.0 && band > 0.0) {
+        return None;
+    }
+    if !(red > 0.0 && red < 1.0) {
+        return None;
+    }
+    let q = (rise / r0) / (alpha / a0);
+    if !(0.8..=1.25).contains(&q) {
+        return None;
+    }
+    let slope = (rise / alpha).min(r0 / a0);
+    // The computed `phi'(0)` must be mostly error: `phi'(0) = s + e'd` with
+    // `s` the true slope, so an observed `s` an order below `|phi'(0)|` says
+    // the claimed descent is the gradient error's. A rise steeper than that
+    // is the ray's curvature or a barrier term on a long step (measured on
+    // the L-BFGS leg of `cute_palmer8e`, slope 3x `|phi'(0)|`, where
+    // skipping replaced a real decrease at `alpha = 2.9e-4` by soft
+    // restoration and the solve failed).
+    if !(slope <= 0.1 * d_phi.abs()) {
+        return None;
+    }
+    let target = 2.0 * band / slope;
+    if !(target.is_finite() && target < alpha) {
+        return None;
+    }
+    // The longest grid point `alpha * red^k` at or below `target`.
+    let k = ((target / alpha).ln() / red.ln()).ceil().max(1.0);
+    let a = alpha * red.powf(k);
+    (a.is_finite() && a > 0.0).then_some(a)
+}
+
 fn tail_soc_is_full_step(alpha_primal_soc: Number) -> bool {
     alpha_primal_soc >= 1.0
 }
@@ -2307,6 +2403,52 @@ mod tests {
     /// gh#1211 review: the discard half of `try_tail_soc`. Each rejection
     /// branch is reached on its own, and a later check is not consulted once
     /// an earlier one has discarded the point.
+    /// gh#1373: `uphill_skip_alpha` on each branch. A linear rise skips to
+    /// the grid point where the predicted rise first fits in twice the band;
+    /// a curved rise, a first rise and a rise already inside the band do not.
+    #[test]
+    fn uphill_skip_takes_a_linear_rise_and_nothing_else() {
+        let s = 1e-6; // rise per unit step
+        let band = 2e-15;
+        // Linear: halving the step halves the rise.
+        let a = uphill_skip_alpha(Some((1.0, s)), 0.5, 0.5 * s, -1e-4, band, 0.5).unwrap();
+        assert!(
+            s * a <= 2.0 * band,
+            "predicted rise {} over the band",
+            s * a
+        );
+        assert!(
+            s * 2.0 * a > 2.0 * band,
+            "skipped past the first grid point that fits"
+        );
+        // On the sweep's own grid: a power of two below 0.5.
+        let k = (0.5 / a).log2();
+        assert!(
+            (k - k.round()).abs() < 1e-9,
+            "alpha {a} is off the halving grid"
+        );
+        // Curved: the rise falls as alpha^2, so it is not the uphill regime.
+        assert_eq!(
+            uphill_skip_alpha(Some((1.0, s)), 0.5, 0.25 * s, -1e-4, band, 0.5),
+            None
+        );
+        // No earlier rise in this sweep.
+        assert_eq!(
+            uphill_skip_alpha(None, 0.5, 0.5 * s, -1e-4, band, 0.5),
+            None
+        );
+        // Already inside the band: the next plain trial is as far as a skip.
+        assert_eq!(
+            uphill_skip_alpha(Some((2e-9, 2e-15)), 1e-9, 1e-15, -1e-4, band, 0.5),
+            None
+        );
+        // A rise as steep as the claimed descent is curvature, not error.
+        assert_eq!(
+            uphill_skip_alpha(Some((1.0, s)), 0.5, 0.5 * s, -5e-6, band, 0.5),
+            None
+        );
+    }
+
     #[test]
     fn tail_soc_discards_a_correction_on_each_branch() {
         // A boundary-cut correction is never taken, however small the cut.

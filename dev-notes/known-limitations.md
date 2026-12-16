@@ -12,35 +12,58 @@ merges.
 
 ---
 
-## Noisy evaluations: two cases the gh#1373 stopping fix does not reach
+## Noisy evaluations: gradient-only noise inside the acceptable band (gh#1373)
 
 ### What is wrong
 
-gh#1373 lets a noise-limited solve stop at its minimum: once gh#1016's
-noise-limited line-search mode is on and the error has set no new low for a
-whole window, the gh #533 progress test stands aside and the acceptable-level
-count decides. Two noisy cases still run to
-`max_iter` at the right point:
+gh#1373 added two stops for a noisy solve sitting at its minimum:
 
-1. **Gradient noise above `acceptable_tol`.** The NLP error at the minimum
-   is the gradient's noise. When that is above `acceptable_tol` (1e-6), no
-   iterate enters the acceptable band, so there is no streak to stop on.
-2. **Noise in the gradient only.** With an exact objective the line search
-   never enters the noise-limited mode, so the progress test still judges the
-   streak. The error wanders across the band with the gradient's noise and
-   the test refuses until its 1000-refusal budget, or `max_iter`, runs out.
-   The refused certificate is honoured at the end, so the status is
-   `Solved_To_Acceptable_Level`; the cost is iterations.
+* The gh #533 progress test stands aside once gh#1016's noise-limited mode
+  is on and the error has set no new low for a whole window.
+* The stall stop (`stall_stop_iters`) ends an exact-Hessian solve on a
+  model without constraint rows once neither the error nor the objective
+  has progressed for 15 iterations outside the acceptable band.
+
+One case falls between them: **noise in the gradient only, small enough
+that the error sits inside the acceptable band.** With an exact objective
+the line search never enters the noise-limited mode, so the progress test
+still judges the streak. The stall stop leaves acceptable iterates to the
+acceptable exit. The error wanders across the band with the gradient's
+noise, and the progress test refuses for a long time. The refused
+certificate is honoured at the end, so the status is
+`Solved_To_Acceptable_Level`; the cost is iterations.
 
 ### How big
 
 On the 2-parameter, 30-residual exponential fit in
 `crates/pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`
 (relative noise in `f` / `grad f`, exact Hessian, default options,
-`max_iter=500`), measured on the gh#1373 branch:
+`max_iter=500`):
 
-| noise f / g  | status                          | iterations | gradients / Hessians | inf_du at the end |
-|--------------|---------------------------------|------------|----------------------|-------------------|
+| noise f / g  | status                       | iterations | f / grad / Hessian calls |
+|--------------|------------------------------|------------|--------------------------|
+| 0 / 3e-8     | `Solved_To_Acceptable_Level` | 156        | 1464 / 303 / 293         |
+| 1e-12 / 3e-8 | `Solved_To_Acceptable_Level` | 159        | 1881 / 354 / 346         |
+
+Both end within 2.3e-8 of the reference point. Before gh#1373 the second
+row ran 500 iterations. With the noise at `1e-7` instead, the error leaves
+the band, and the stall stop ends the run in 27 iterations.
+
+### What was tried
+
+The progress test cannot tell a gradient-noise wander from `kissing`'s
+genuine one (gh #533) on the evidence it has: both are a spread of a few
+`1e-7` inside the band. Letting the stall stop count acceptable iterates
+would pre-empt the acceptable exit, which owns that band.
+
+### How to tell whether a fix works
+
+Both rows stop within a few dozen iterations at the reference point, while
+gh #533's `kissing` and `NARX_CFy` cases still refuse, and
+`a_wandering_streak_refuses_acceptable_termination` in
+`crates/pounce-algorithm/src/conv_check/opt_error.rs` still passes.
+
+--------------|---------------------------------|------------|----------------------|-------------------|
 | 1e-7 / 1e-7  | `Maximum_Iterations_Exceeded`   | 500        | 1824 / 1000          | 0.85e-6 to 4.5e-6 |
 | 1e-12 / 3e-8 | `Solved_To_Acceptable_Level`    | 500        | 1012 / 1000          | inside the band   |
 
