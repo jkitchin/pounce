@@ -415,6 +415,22 @@ def _infer_param_names(f: Callable) -> list[str] | None:
     return names or None
 
 
+class CurveFitWarning(RuntimeWarning):
+    """A :func:`curve_fit` result that should not be used as a fit as-is: the
+    solve did not converge, or the covariance could not be computed."""
+
+
+def _derivatives_finite(grad, H) -> bool:
+    """Whether a point's objective gradient and Gauss-Newton Hessian are finite.
+
+    A point where either is not is one the solver cannot take a step from, so
+    :func:`curve_fit` reports its objective as NaN and the line search rejects
+    it (gh#1369). Overflow is the realistic way to get here: Jacobian entries
+    of ~1e160 or more make ``J^T J`` infinite.
+    """
+    return bool(np.all(np.isfinite(grad)) and np.all(np.isfinite(H)))
+
+
 def _model_jac_fd(model: Callable, x: np.ndarray, p: np.ndarray) -> np.ndarray:
     """Forward finite-difference df/dp -> (m, n)."""
     f0 = _to_array(model(x, p))
@@ -648,26 +664,48 @@ def _build_fit_problem(
         return r, rho, rho1, rho2
 
     # --- objective / gradient / Gauss-Newton Hessian -------------------
+    # All three come from one evaluation at ``p``, cached on the parameter
+    # bytes. The objective computes the derivatives too, so that a trial point
+    # whose gradient or Gauss-Newton Hessian is not finite can be *rejected*
+    # (objective reported as NaN, which the line search treats as an
+    # evaluation error and backtracks from) instead of accepted and then
+    # handed to the step computation (gh#1369). An ODE- or Newton-backed model
+    # routinely returns a finite value with a Jacobian of 1e267 in part of its
+    # box; ``J^T J`` overflows there, and accepting such a point ended the
+    # solve in ``Error_In_Step_Computation``. The solver asks for the gradient
+    # and Hessian at the point it just accepted, so on accepted points the
+    # cache makes the early Jacobian free; only rejected trials pay for it.
+    cache: dict[str, Any] = {"key": None, "val": None}
+
+    def _evaluate(p):
+        p = _to_array(p)
+        key = p.tobytes()
+        if cache["key"] == key:
+            return cache["val"]
+        r, rho, rho1, rho2 = loss_terms(p)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            obj = float(fs2 * np.sum(rho))
+            J = np.asarray(model_jac(xdata, p), dtype=float)  # (m, n)
+            # d/dp [fs2 * rho(z)] = 2 rho1 r * w * dmodel/dp
+            grad = 2.0 * (J.T @ (rho1 * r * w))
+            # Gauss-Newton: keep the rho1 (first-order) curvature, drop
+            # d2model.  H ~ sum 2 * (rho1 + 2 z rho2) * (w dmodel/dp)(...)^T
+            weight = 2.0 * (rho1 + 2.0 * (r * r) / fs2 * rho2)
+            Jw = J * (w[:, None])
+            H = (Jw.T * weight) @ Jw
+        val = (obj, grad, H, _derivatives_finite(grad, H))
+        cache["key"], cache["val"] = key, val
+        return val
+
     def objective(p):
-        r, rho, _, _ = loss_terms(_to_array(p))
-        return float(fs2 * np.sum(rho))
+        obj, _, _, ok = _evaluate(p)
+        return obj if ok else float("nan")
 
     def gradient(p):
-        p = _to_array(p)
-        r, _, rho1, _ = loss_terms(p)
-        J = model_jac(xdata, p)  # (m, n), d model / dp
-        # d/dp [fs2 * rho(z)] = fs2 * rho1 * (2 r / fs2) * dr/dp = 2 rho1 r * w * dmodel/dp
-        return 2.0 * (J.T @ (rho1 * r * w))
+        return _evaluate(p)[1]
 
     def gn_hessian(p):
-        p = _to_array(p)
-        r, _, rho1, rho2 = loss_terms(p)
-        J = model_jac(xdata, p)
-        # Gauss-Newton: keep the rho1 (first-order) curvature, drop d2model.
-        # H ~ sum 2 * (rho1 + 2 z rho2) * (w dmodel/dp)(...)^T
-        weight = 2.0 * (rho1 + 2.0 * (r * r) / fs2 * rho2)
-        Jw = J * (w[:, None])
-        return (Jw.T * weight) @ Jw
+        return _evaluate(p)[2]
 
     # Probe constraints at the starting seed, not the origin, so a constraint
     # undefined at 0 but defined at p0 does not fail at build time (L47 —
@@ -690,8 +728,115 @@ def _build_fit_problem(
     )
 
 
+_FIT_METHODS = ("ipm", "trf", "dogbox", "lm")
+
+
+def _resolve_method(method) -> str:
+    m = "ipm" if method is None else str(method).lower()
+    if m not in _FIT_METHODS:
+        raise ValueError(
+            f"method must be one of {', '.join(map(repr, _FIT_METHODS))}; "
+            f"got {method!r}"
+        )
+    return m
+
+
+def _solve_least_squares(pr: _FitProblem, p0, method, options):
+    """Solve the fit with :func:`scipy.optimize.least_squares` (gh#1369).
+
+    The interior-point method takes a full Newton step and line-searches
+    along it, so a long first step can land where a black-box model (an ODE,
+    an inner Newton solve) stops being smooth. A trust-region method grows
+    its region only as the model keeps predicting the decrease, which keeps it
+    in the valley on exactly those models. Same residuals, weights, loss and
+    Jacobian as the ``ipm`` path; only the solver differs.
+
+    Returns ``(popt, info, status, message, nit, success, active_mask)``.
+    ``status`` is mapped to the pounce/Ipopt return codes the ``ipm`` path
+    reports (0 converged, -1 evaluation limit, -12 invalid input), so code
+    that branches on ``status`` keeps working; the scipy result is ``info``.
+    """
+    from scipy.optimize import least_squares
+
+    if pr.m_con > 0:
+        raise ValueError(
+            f"method={method!r} does not support general constraints; "
+            f"use method='ipm'"
+        )
+    n = pr.n
+    lb = np.full(n, -np.inf) if pr.lb is None else np.asarray(pr.lb, float)
+    ub = np.full(n, np.inf) if pr.ub is None else np.asarray(pr.ub, float)
+    if np.any(lb == ub):
+        raise ValueError(
+            f"method={method!r} does not support zero-width bounds "
+            f"(lower == upper); use method='ipm', which holds such a "
+            f"parameter fixed"
+        )
+    bounded = bool(np.any(np.isfinite(lb)) or np.any(np.isfinite(ub)))
+
+    # Residual and Jacobian from one cached evaluation. A point whose Jacobian
+    # is not finite reports non-finite residuals, which the trust-region loop
+    # treats as a failed trial and answers by shrinking the region. Unlike the
+    # ``ipm`` objective this does not reject a *finite* Jacobian whose
+    # ``J^T J`` overflows: the trust-region step works from ``J`` itself
+    # (an SVD or LSQR of ``J``), never ``J^T J``, so such a point is usable,
+    # and rejecting it walls the solver in -- measured, a trf solve stalled
+    # at that wall and reported xtol convergence at the wrong point.
+    cache: dict[str, Any] = {"key": None, "val": None}
+
+    def _evaluate(p):
+        p = np.asarray(p, dtype=float)
+        key = p.tobytes()
+        if cache["key"] != key:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                r = np.asarray(pr.residual(p), dtype=float)
+                Jw = np.asarray(pr.model_jac(pr.xdata, p), dtype=float) * pr.w[:, None]
+                if not np.all(np.isfinite(Jw)):
+                    r = np.full_like(r, np.nan)
+            cache["key"], cache["val"] = key, (r, Jw)
+        return cache["val"]
+
+    if _LOSSES.get(pr.loss_name) is not pr.loss_fn:
+        # A user loss returns (rho, rho', rho''); scipy wants a (3, m) array.
+        user_loss = pr.loss_fn
+
+        def ls_loss(z):
+            return np.vstack(user_loss(z))
+    else:
+        # pounce serves the smooth pseudo-Huber under "huber" (see _LOSSES);
+        # scipy's "huber" is the C1 one, so ask scipy for the same function.
+        ls_loss = {"sse": "linear", "linear": "linear", "chi2": "linear",
+                   "huber": "soft_l1"}.get(pr.loss_name, pr.loss_name)
+
+    kw = dict(options or {})
+    x0 = np.asarray(p0, dtype=float)
+    # Overflow at a rejected trial point is expected here, as on the ipm path.
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        res = least_squares(
+            lambda p: _evaluate(p)[0],
+            x0,
+            jac=lambda p: _evaluate(p)[1],
+            bounds=(lb, ub) if bounded else (-np.inf, np.inf),
+            method=method,
+            loss=ls_loss,
+            f_scale=math.sqrt(pr.fs2),
+            **kw,
+        )
+    success = bool(res.success)
+    if success:
+        status = 0
+    elif res.status == 0:
+        status = -1  # Maximum_Iterations_Exceeded (max_nfev)
+    else:
+        status = -12  # Invalid_Option (MINPACK improper input)
+    message = f"least_squares({method}): {res.message}"
+    active = np.asarray(res.active_mask) != 0 if bounded else np.zeros(n, bool)
+    return np.asarray(res.x, dtype=float), res, status, message, int(res.nfev), success, active
+
+
 def _solve_fit(
-    prob: _FitProblem, p0, *, absolute_sigma, alpha, sensitivity, options
+    prob: _FitProblem, p0, *, absolute_sigma, alpha, sensitivity, options,
+    method="ipm",
 ) -> CurveFitResult:
     """Run one pounce solve from ``p0`` against a built ``_FitProblem`` and
     assemble the full :class:`CurveFitResult` (covariance, CIs, sensitivity)."""
@@ -700,7 +845,29 @@ def _solve_fit(
     # ``sensitivity="exakt"`` is *truthy*, so without this it would silently
     # deliver the Gauss-Newton answer under an exact-sounding request.
     sens_mode = _resolve_sensitivity(sensitivity)
+    method = _resolve_method(method)
     pr = prob
+    if method != "ipm":
+        if pr.streaming:
+            raise ValueError("streaming fits support only method='ipm'")
+        (popt, info, status_code, message, nit, success,
+         ls_active) = _solve_least_squares(pr, p0, method, options)
+        solver = None
+        factor_ok = False
+    else:
+        (popt, info, status_code, message, nit, success, solver,
+         factor_ok) = _solve_fit_ipm(pr, p0, options)
+        ls_active = None
+    return _assemble_fit_result(
+        pr, popt, info, status_code, message, nit, success, solver, factor_ok,
+        ls_active, absolute_sigma=absolute_sigma, alpha=alpha,
+        sens_mode=sens_mode,
+    )
+
+
+def _solve_fit_ipm(pr: _FitProblem, p0, options):
+    """The interior-point solve. Returns
+    ``(popt, info, status, message, nit, success, solver, factor_ok)``."""
     problem_obj = _make_problem_obj(
         pr.objective, pr.gradient, pr.gn_hessian, pr.n, pr.m_con,
         pr.g_combined, pr.jac_combined,
@@ -753,6 +920,33 @@ def _solve_fit(
     # were exact and the solve actually held a factor. (Scaling state no
     # longer enters: factor back-solves are scaling-corrected, pounce#128.)
     factor_ok = bool(pr.jac_exact and solver.converged)
+    return (
+        popt, info, status_code, str(info["status_msg"]),
+        int(info["iter_count"]), success, solver, factor_ok,
+    )
+
+
+def _assemble_fit_result(
+    pr: _FitProblem, popt, info, status_code, message, nit, success, solver,
+    factor_ok, ls_active, *, absolute_sigma, alpha, sens_mode,
+) -> CurveFitResult:
+    """Diagnostics, covariance, intervals and sensitivity at ``popt``, for
+    either solve path. ``solver`` is ``None`` off the ``ipm`` path, and
+    ``ls_active`` is then the trust-region solver's own active-bound mask."""
+    import warnings
+
+    if not success:
+        # scipy's curve_fit raises here. pounce returns the result so the
+        # status and the last iterate stay inspectable, but a caller that
+        # does not check ``.success`` must not mistake it for a fit (gh#1369).
+        warnings.warn(
+            f"pounce.curve_fit: the solve did not converge (status "
+            f"{status_code}: {message}); popt is the last iterate, not a "
+            f"fit, and its covariance and intervals do not describe one. "
+            f"Check result.success before using it.",
+            CurveFitWarning,
+            stacklevel=4,
+        )
 
     # --- residual diagnostics (unweighted, for reporting) --------------
     # Both paths produce the same scalar sums; streaming accumulates them over a
@@ -814,20 +1008,37 @@ def _solve_fit(
         hess_diag = np.diag(np.atleast_2d(_to_array(pr.gn_hessian(popt))))
     except Exception:  # noqa: BLE001 -- the verdict falls back to the window
         hess_diag = None
-    active_mask = _active_bounds(popt, pr.lb, pr.ub, info, hess_diag)
-    if pr.streaming:
-        pcov, cov_source = _stream_covariance(
-            solver, popt, pr.data_source, pr.model, pr.model_jac, pr.loss_fn,
-            pr.fs2, s2, pr.is_robust, active_mask, pr.n, pr.m_con, factor_ok,
-            jac_combined=pr.jac_combined, g_combined=pr.g_combined,
-            cl=pr.cl, cu=pr.cu,
-        )
+    if ls_active is not None:
+        active_mask = ls_active
     else:
-        pcov, cov_source = _covariance(
-            solver, popt, pr.model_jac, pr.xdata, pr.w, s2, pr.is_robust,
-            pr.residual, pr.loss_fn, pr.fs2, active_mask, pr.n, pr.m_con, factor_ok,
-            jac_combined=pr.jac_combined, g_combined=pr.g_combined,
-            cl=pr.cl, cu=pr.cu,
+        active_mask = _active_bounds(popt, pr.lb, pr.ub, info, hess_diag)
+    # A failed solve can stop where the model Jacobian is not finite, and the
+    # covariance algebra then raises (``pinv`` -> "SVD did not converge"),
+    # which used to replace the solve's status with a LinAlgError (gh#1369).
+    # Report the covariance as unavailable instead and keep the result.
+    try:
+        if pr.streaming:
+            pcov, cov_source = _stream_covariance(
+                solver, popt, pr.data_source, pr.model, pr.model_jac, pr.loss_fn,
+                pr.fs2, s2, pr.is_robust, active_mask, pr.n, pr.m_con, factor_ok,
+                jac_combined=pr.jac_combined, g_combined=pr.g_combined,
+                cl=pr.cl, cu=pr.cu,
+            )
+        else:
+            pcov, cov_source = _covariance(
+                solver, popt, pr.model_jac, pr.xdata, pr.w, s2, pr.is_robust,
+                pr.residual, pr.loss_fn, pr.fs2, active_mask, pr.n, pr.m_con, factor_ok,
+                jac_combined=pr.jac_combined, g_combined=pr.g_combined,
+                cl=pr.cl, cu=pr.cu,
+            )
+    except (np.linalg.LinAlgError, FloatingPointError) as exc:
+        pcov = np.full((pr.n, pr.n), np.inf)
+        cov_source = "unavailable"
+        warnings.warn(
+            f"pounce.curve_fit: the covariance could not be computed at popt "
+            f"({type(exc).__name__}: {exc}); pcov, perr and ci are inf.",
+            CurveFitWarning,
+            stacklevel=4,
         )
     perr = np.sqrt(np.clip(np.diag(pcov), 0.0, None))
     # Use max(dof, 1) for the quantile so the t-value stays finite; when dof <= 0
@@ -896,12 +1107,20 @@ def _solve_fit(
                     stacklevel=2,
                 )
             hess = _exact_objective_hessian(pr.gradient, popt)
-        dpopt = _data_sensitivity(
-            solver, pr.model_jac, pr.xdata, pr.w, pr.m_con, popt, factor_ok,
-            active_mask=active_mask, jac_combined=pr.jac_combined,
-            g_combined=pr.g_combined, cl=pr.cl, cu=pr.cu,
-            residual=pr.residual, loss_fn=pr.loss_fn, fs2=pr.fs2, hess=hess,
-        )
+        try:
+            dpopt = _data_sensitivity(
+                solver, pr.model_jac, pr.xdata, pr.w, pr.m_con, popt, factor_ok,
+                active_mask=active_mask, jac_combined=pr.jac_combined,
+                g_combined=pr.g_combined, cl=pr.cl, cu=pr.cu,
+                residual=pr.residual, loss_fn=pr.loss_fn, fs2=pr.fs2, hess=hess,
+            )
+        except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            warnings.warn(
+                f"pounce.curve_fit: dpopt/ddata could not be computed at popt "
+                f"({type(exc).__name__}: {exc}); dpopt_ddata is None.",
+                CurveFitWarning,
+                stacklevel=4,
+            )
 
     return CurveFitResult(
         popt=popt,
@@ -922,9 +1141,9 @@ def _solve_fit(
         alpha=alpha,
         loss=pr.loss_name,
         success=success,
-        status=int(info["status"]),
-        message=str(info["status_msg"]),
-        nit=int(info["iter_count"]),
+        status=int(status_code),
+        message=str(message),
+        nit=int(nit),
         cov_source=cov_source,
         optimize_result=info,
         param_names=pr.param_names,
@@ -983,6 +1202,7 @@ def curve_fit(
     alpha: float = 0.05,
     sensitivity: bool | str = False,
     options: Mapping[str, Any] | None = None,
+    method: str = "ipm",
 ) -> CurveFitResult:
     """Fit ``f(x, *params)`` to ``(xdata, ydata)`` using pounce.
 
@@ -1053,6 +1273,36 @@ def curve_fit(
     ``True`` to *rank* points by influence and ``"exact"`` when a specific
     number matters (pounce#923).
 
+    ``method`` picks the solver:
+
+    ``"ipm"`` (default)
+        pounce's interior-point method, with the Gauss-Newton Hessian. Handles
+        general ``constraints`` and zero-width bounds, and reads the
+        covariance from its converged factor.
+    ``"trf"``, ``"dogbox"``, ``"lm"``
+        A trust-region method, :func:`scipy.optimize.least_squares` with that
+        ``method``, on the same weighted residuals, loss and Jacobian. Use it
+        for black-box residual models -- an ODE solve, an inner Newton solve
+        -- that are smooth near the fit but not across the whole box: the
+        interior-point line search can accept a long step into a region where
+        such a model's derivatives blow up, while a trust region only grows as
+        far as the model keeps predicting the decrease (gh#1369). No general
+        constraints or zero-width bounds; ``"lm"`` takes no bounds at all.
+        ``options`` are passed to ``least_squares`` (``max_nfev``,
+        ``x_scale``, ``ftol``, ...) instead of to pounce, ``nit`` counts
+        function evaluations, and ``optimize_result`` is scipy's result.
+        ``status`` uses the ``ipm`` codes: 0 converged, -1 out of evaluations.
+
+    On either path a trial point where the objective gradient or Gauss-Newton
+    Hessian is not finite (Jacobian entries large enough that ``J^T J``
+    overflows) is rejected like a failed evaluation, so the solver backs off
+    rather than stepping from it.
+
+    A solve that does not converge returns its last iterate with
+    ``success=False`` and emits a :class:`CurveFitWarning`; if the covariance
+    cannot be computed there, ``pcov`` is ``inf`` and ``cov_source`` is
+    ``"unavailable"``.
+
     Returns
     -------
     CurveFitResult
@@ -1063,7 +1313,7 @@ def curve_fit(
     return _solve_fit(
         prob, prob.x0,
         absolute_sigma=absolute_sigma, alpha=alpha,
-        sensitivity=sensitivity, options=options,
+        sensitivity=sensitivity, options=options, method=method,
     )
 
 
@@ -1174,6 +1424,11 @@ def _stream_pass(p, data_source, model, model_jac, loss_fn, fs2, n) -> _StreamPa
         raise ValueError(
             "data_source yielded no data; need at least one non-empty batch"
         )
+    # Reject a trial point the solver could not step from (gh#1369; see
+    # ``_build_fit_problem``): the objective reads NaN so the line search
+    # backtracks. ``objective`` is the only closure this changes.
+    if not _derivatives_finite(grad, H):
+        obj = float("nan")
     return _StreamPass(obj, grad, H, n_data, sse, chi2, abs_sum, sum_y, sum_y2)
 
 
@@ -2089,7 +2344,7 @@ def _data_sensitivity(
 
     # An explicit ``hess`` is not the matrix the held factor was built from,
     # so the ``kkt_solve_many`` fast path cannot answer for it.
-    dim = solver.kkt_dim
+    dim = solver.kkt_dim if solver is not None else None
     if hess is not None:
         return _dense(hess)
     if not factor_ok or dim is None or m_con != 0:

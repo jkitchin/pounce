@@ -10,6 +10,13 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **`curve_fit(..., method="trf" | "dogbox" | "lm")`: a trust-region path
+  for black-box residual models (gh#1369).** Runs
+  `scipy.optimize.least_squares` on the same weighted residuals, loss and
+  Jacobian as the default `method="ipm"`, and assembles the same result
+  (covariance, intervals, `active_mask`). `status` keeps the `ipm` codes
+  (0 converged, -1 out of evaluations); `options` go to `least_squares`. No
+  general constraints or zero-width bounds on this path.
 - **`sqp_qp_schur_stable_indefinite`: the pattern-stable Schur `K_max` for
   step QPs whose Hessian is not PSD (gh#1354).** Opt-in (default `no`). The
   gh#1345 layout, which lets every reset of a Schur pass reuse one symbolic
@@ -621,6 +628,24 @@ changes.
     23 s.
 
 ### Fixed
+- **`curve_fit` no longer steps into a region where the model's derivatives
+  blow up, and no longer raises from the covariance after a failed solve
+  (gh#1369).** On ODE- or Newton-backed models the line search accepted a
+  long step to a point with a finite value and a Jacobian of ~1e267; the next
+  step computation failed with `Error_In_Step_Computation`. A trial point
+  whose objective gradient or Gauss-Newton Hessian is not finite now reads as
+  an evaluation error, so the line search backtracks. On a two-parameter
+  model built to have that region, 7 of 80 start/data combinations failed
+  this way before and all 7 now reach the clean model's fit; the other 73 are
+  unchanged. Where the Jacobian at the last iterate was NaN, `_covariance`
+  raised `LinAlgError: SVD did not converge` and the solve status was lost. It
+  now returns `success=False` with `pcov = inf`, `cov_source = "unavailable"`.
+  - **Changed.** A solve that does not converge now emits a
+    `pounce.CurveFitWarning` (new, a `RuntimeWarning`); it still returns the
+    result rather than raising as scipy's `curve_fit` does.
+  - **Cost.** The objective evaluates the model Jacobian too, cached for the
+    gradient and Hessian calls at the same point, so only rejected trial
+    points pay for an extra Jacobian.
 - **A bounded LP or QP whose feasible set is a thin wedge is no longer
   reported unbounded.** `min −x₀` with `x₁ + ε·x₀ ≤ h`, `x ≥ 0` has its
   optimum at `x₀ = h/ε`, but along `(1, 0)` the row grows only by `ε`, inside

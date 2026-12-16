@@ -185,6 +185,32 @@ i = int(np.abs(db).argmax())         # most influential point for b
 print("most influential x:", x[i])
 ```
 
+## Black-box models: `method="trf"`
+
+The default solver (`method="ipm"`) is pounce's interior-point method with a
+Gauss-Newton Hessian. It takes a full Newton step and line-searches along it,
+and a long first step can land where a black-box model (an ODE solve, an inner
+Newton solve) is no longer smooth. A trial point whose objective gradient or
+Gauss-Newton Hessian is not finite is rejected like a failed evaluation, so the
+line search backs off. A model that is merely *noisy* there is not caught by
+that check.
+
+For such models, `method="trf"` (or `"dogbox"`, or `"lm"` without bounds) runs
+`scipy.optimize.least_squares` on the same weighted residuals, loss and
+Jacobian. A trust region grows only as far as the model keeps predicting the
+decrease. `options` then go to `least_squares` (`max_nfev`, `x_scale`, ...),
+`nit` counts function evaluations, and `optimize_result` is scipy's result. It
+takes no general `constraints` and no zero-width bounds.
+
+```python
+res = pounce.curve_fit(model, x, y, p0=p0, jac=jac, bounds=bounds, method="trf")
+```
+
+A solve that does not converge, on either path, returns its last iterate with
+`success=False` and emits a `pounce.CurveFitWarning`. Check `res.success`
+before using `popt`. If the covariance cannot be computed at that point,
+`pcov` is `inf` and `cov_source` is `"unavailable"`.
+
 ## The result object
 
 `CurveFitResult` carries everything in one place and supports dict-style access
