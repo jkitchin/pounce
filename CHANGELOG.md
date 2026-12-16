@@ -621,6 +621,20 @@ changes.
     23 s.
 
 ### Fixed
+- **An iterate that is already optimal is no longer held back by slack lag
+  on inactive inequality rows (gh#1366).** The convergence test measured
+  `|d(x) - s|`, and on an inequality row far from its bound nothing pulls
+  the slack `s` toward the row value `d(x)`. So a point that met every user
+  tolerance could keep iterating, and on `nql180` the variable order
+  decided whether it then wandered into restoration and failed:
+  `nql180_c.nl` hit the wall-clock limit after 66 iterations, while
+  `nql180_b.nl` solved in 33. When your constraint violation already meets
+  `constr_viol_tol`, the check now sets `s = d(x)` on rows strictly inside
+  their bounds, and keeps that only if the point then certifies; otherwise
+  nothing changes. `x` and the multipliers are never moved. Both orders now
+  solve (`_c` in 30 iterations, `_b` in 27) at the same objective. New
+  option `slack_reanchor` (default `yes`) turns it off. Restoration's inner
+  solve never uses it.
 - **A bounded LP or QP whose feasible set is a thin wedge is no longer
   reported unbounded.** `min −x₀` with `x₁ + ε·x₀ ≤ h`, `x ≥ 0` has its
   optimum at `x₀ = h/ε`, but along `(1, 0)` the row grows only by `ε`, inside

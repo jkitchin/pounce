@@ -62,6 +62,16 @@ pub trait ConvCheck {
         false
     }
 
+    /// Whether a `Converged` verdict from this policy certifies the KKT
+    /// conditions of the user's problem, as opposed to ending a phase (the
+    /// restoration adapter's `Converged` means "back in the regular phase").
+    /// Gates the gh#1366 slack re-anchoring, which may only stop a run at a
+    /// point the user's problem accepts. Opt-in: `false` unless a policy
+    /// says otherwise.
+    fn certifies_user_kkt(&self) -> bool {
+        false
+    }
+
     /// Whether this policy ever refused an *acceptable-level* termination it
     /// judged masked (gh #200). Undone differently from a strict refusal — see
     /// `OptErrorConvCheck::acceptable_veto_fired`.
