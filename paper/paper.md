@@ -21,7 +21,7 @@ authors:
     affiliation: 2
   - name: Richard Pattison
     # TODO(Pattison): ORCID and affiliation.
-    orcid: 0000-0000-0000-0000
+    orcid: 0009-0005-9908-1334
     affiliation: 3
   - name: David E. Bernal Neira
     orcid: 0000-0002-8308-5016
@@ -40,7 +40,7 @@ affiliations:
     index: 1
   - name: Evonik Operations GmbH, Germany
     index: 2
-  - name: TODO Richard Pattison's affiliation
+  - name: CrossnoKaye, Santa Barbara, CA, United States
     index: 3
   - name: Davidson School of Chemical Engineering, Purdue University, West Lafayette, IN, United States
     index: 4
@@ -57,7 +57,7 @@ bibliography: paper.bib
 
 # Summary
 
-Many problems in engineering and science are optimization problems: choose the operating conditions of a chemical plant, fit a model to data, or set the power flows on a grid, subject to physical laws written as equations and limits written as constraints. POUNCE solves the continuous ones: smooth nonlinear programs and their linear, quadratic, conic and complementarity-constrained subclasses. Its nonlinear core began as a port of Ipopt [@Wachter2006], the interior-point solver most widely used for large, sparse, smooth nonlinear programs. Around that core it adds engines for linear, convex quadratic and conic programs, sum-of-squares (Lasserre) relaxations for polynomial optimization, active-set QP and SQP, parametric sensitivity [@Pirnay2012], multistart searches for several local minima, and problems with complementarity constraints (MPCCs), in which one of two quantities must be zero at every pair.
+Many problems in engineering and science are optimization problems: choose the operating conditions of a chemical plant, fit a model to data, or set the power flows on a grid, subject to physical laws written as equations and limits written as constraints. POUNCE solves the continuous ones: smooth nonlinear programs and their linear, quadratic, conic and complementarity-constrained subclasses. Its nonlinear core began as a port of Ipopt [@Wachter2006], a widely used interior-point solver for large, sparse, smooth nonlinear programs. Around that core it adds engines for linear, convex quadratic and conic programs, sum-of-squares (Lasserre) relaxations for polynomial optimization, active-set QP and SQP, parametric sensitivity [@Pirnay2012], multistart searches for several local minima, and problems with complementarity constraints (MPCCs), in which one of two quantities must be zero at every pair.
 
 POUNCE is written entirely in Rust, including its default sparse symmetric-indefinite linear solver, FERAL [@kitchin_2026_23664362]. It has no Fortran, BLAS or external linear algebra dependency, so it builds from `cargo`, installs from `pip` on Linux, macOS and Windows, and runs in a web browser through WebAssembly and Pyodide. It reads AMPL `.nl` files and is available from Python (a `scipy.optimize.minimize`-compatible API and a `Problem` API), a C API and a container image. Adapters maintained in the POUNCE repository, not in the modeling systems themselves, connect it to Pyomo [@Bynum2021], CasADi [@Andersson2019], Julia through JuMP and MathOptInterface [@Lubin2023; @Legat2022], and GAMS. The source is at <https://github.com/jkitchin/pounce> under the Eclipse Public License 2.0, and the documentation is at <https://jkitchin.github.io/pounce/>.
 
@@ -69,7 +69,7 @@ Ipopt is a standard local NLP solver in most algebraic modeling systems. Using i
 
 The second need is for solver features that are usually separate programs. Interior-point and active-set methods behave differently depending on problem structure, initialization and whether related problems are solved repeatedly, which is why Knitro offers several algorithms [@Byrd2006]. POUNCE routes each model to the most specialized engine it supports. A convex QP goes to a homogeneous self-dual interior point [@Ye1994], a general NLP to the Ipopt port, and a model with declared complementarity pairs to a driver that runs Scholtes regularization [@Scholtes2001] and an exact product formulation, then certifies the answer as strongly or weakly stationary. Sensitivity of the solution to parameters, a multistart search for distinct local minima, and a machine-readable JSON solve report are built in, not add-ons.
 
-Third, users increasingly ask an AI agent to formulate, solve and debug their models. A conventional solver gives that agent a log to read and a status to trust. An agent needs an interface it can drive, a structured record of what the solver did, and a way to check an answer without trusting the solver that produced it. POUNCE provides these.
+Third, users increasingly ask an AI agent to formulate, solve and debug their models. A conventional solver gives that agent a log to read and an exit status code. An agent needs an interface it can drive, a structured record of what the solver did, and a way to check an answer without trusting the solver that produced it. POUNCE provides these.
 
 The intended users are researchers and students in process systems engineering, power systems and optimal control. They write models in Pyomo, CasADi, JuMP or AMPL and need a solver that installs anywhere and explains its answers.
 
@@ -77,7 +77,7 @@ The intended users are researchers and students in process systems engineering, 
 
 Ipopt [@Wachter2006] is the reference for POUNCE's interior-point engine. MadNLP [@Shin2024] is a Julia interior-point solver that targets GPUs and condensed-space methods. Uno [@Vanaret2026] is a composable C++ framework that can reproduce several existing solver designs. Clarabel [@Goulart2026] is a Rust conic solver for convex problems only. None of these is a dependency-free, drop-in replacement for Ipopt that can also be shipped to WebAssembly.
 
-From the KKT factorization of one converged solve, POUNCE computes the first-order change in the primal solution, the multipliers and the objective with respect to declared parameters; each further perturbation costs one back-solve. sIPOPT [@Pirnay2012] computes the same step and fixes and releases bounds when the active set changes, and k_aug [@Thierry2018] returns the sensitivity matrix and the reduced Hessian. POUNCE also classifies each bound and inequality as strongly active, weakly active or inactive, returns directional derivatives at weakly active ones, and follows a perturbation along its path, recording each active-set change. A corrector refines the predicted point with chord steps on one factorization. For a least-squares fit, the same solve gives the parameter covariance and information matrix and flags parameters the data do not identify.
+From the KKT factorization of one converged solve, POUNCE computes the first-order change in the primal solution, the multipliers and the objective with respect to declared parameters; each further perturbation costs one back-solve. sIPOPT [@Pirnay2012] computes the same step and fixes and releases bounds when the active set changes, and k_aug [@Thierry2018] returns the sensitivity matrix and the reduced Hessian. POUNCE also classifies each bound and inequality as strongly active, weakly active or inactive, returns directional derivatives at weakly active ones, and follows a perturbation along its path, recording each active-set change. A corrector refines the predicted point with chord steps on one factorization. For a least-squares fit, the same solve gives the parameter covariance and information matrix and flags parameters that are unidentifiable.
 
 We built a new solver rather than contribute to an existing one. The goal was Ipopt's behavior without its toolchain, together with the other engines, which cannot be added to Ipopt itself and is a different goal from MadNLP's or Uno's. The Ipopt-derived engine is one of several. It follows upstream closely enough to compare iterate by iterate, and where it departs from upstream it does so behind an option whose documented value restores upstream behavior where possible. The other engines are checked on their own, against known solutions and published best-known objectives.
 
@@ -97,7 +97,7 @@ Four design decisions follow from the research setting.
    most specialized engine available. Every report records which engine
    answered, so a routing change shows up in the record even when the status
    and objective do not move.
-3. **Answers carry their own evidence.** Each solve can emit a versioned JSON
+3. **Answers contain their own certificate.** Each solve can emit a versioned JSON
    report. It contains residuals, the iterations spent in every re-solve and
    fallback, and, for complementarity models, the stationarity certificate
    and how complementary the returned point is. A companion tool,
