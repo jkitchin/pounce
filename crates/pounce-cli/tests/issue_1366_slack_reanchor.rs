@@ -15,7 +15,10 @@
 //! * the move certifies, and the solve stops earlier
 //!   (`scale_audit_bound_active`, base solve 14 -> 13 iterations);
 //! * the move does not certify, and the iterate is restored untouched, so
-//!   the run must be identical to `slack_reanchor=no` (`hs71_obj1e8`);
+//!   the run must be identical to `slack_reanchor=no` (`nonconvex_qcqp`:
+//!   59 iterations either way, objective equal bit for bit; with the restore
+//!   deleted the run changes and this test fails. Its rejected move at
+//!   iteration 53 lowers `nlp_err` from 1.265 to 0.605);
 //! * restoration's inner solve, where the check's `Converged` means "the phase
 //!   ended" and not "the KKT conditions hold", so the re-anchor must not run.
 //!   Before that was excluded, `issue1042_nonfinite_w_handback` went from 78
@@ -24,7 +27,11 @@
 //!
 //! The first two are identified by the debug lines the algorithm emits under
 //! `RUST_LOG=pounce::algorithm=debug`, so a fixture that drifts off its branch
-//! fails here instead of passing vacuously.
+//! fails here instead of passing vacuously. The restore test also requires a
+//! rejected move that changed `nlp_err`: on a fixture where every rejected
+//! move is a no-op (`hs71_obj1e8`, the first choice here, logs
+//! `1.590e-4 -> 1.590e-4`), dropping the restore leaves the run bit for bit
+//! the same, and the test would pass with the restore deleted.
 //!
 //! The third is NOT pinned here, and the test for it says so. `slack_reanchor`
 //! does not reach restoration's inner algorithm, which is switched off
@@ -132,10 +139,23 @@ fn reanchor_certifies_and_stops_earlier() {
     );
 }
 
+/// The `(before, after)` `nlp_err` pairs of every rejected re-anchor in `log`.
+fn rejected_moves(log: &str) -> Vec<(f64, f64)> {
+    log.lines()
+        .filter(|l| l.contains(RESTORED) && l.contains("does not certify"))
+        .filter_map(|l| {
+            let tail = &l[l.find("(nlp_err ")? + "(nlp_err ".len()..];
+            let tail = &tail[..tail.find(')')?];
+            let (a, b) = tail.split_once(" -> ")?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+        .collect()
+}
+
 /// The restore branch: a probe that does not certify must leave no trace.
 #[test]
 fn uncertified_reanchor_restores_the_iterate() {
-    let stem = "hs71_obj1e8";
+    let stem = "nonconvex_qcqp";
     let (on, log_on) = solve(stem, &[]);
     let (off, _) = solve(stem, &["slack_reanchor=no"]);
 
@@ -156,6 +176,16 @@ fn uncertified_reanchor_restores_the_iterate() {
         on.solution.objective.to_bits(),
         off.solution.objective.to_bits(),
         "{stem}: a restored iterate must reproduce the run bit for bit"
+    );
+    // Checked after the comparison, so a missing restore is reported as
+    // such. Without a rejected move that changed the iterate's error, keeping
+    // the move and restoring it are indistinguishable, and the comparison
+    // above could not have failed.
+    let moves = rejected_moves(&log_on);
+    assert!(
+        moves.iter().any(|(a, b)| a != b),
+        "{stem}: every rejected re-anchor is a no-op ({moves:?}), so this test \
+         cannot see a missing restore; log:\n{log_on}"
     );
 }
 

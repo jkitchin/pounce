@@ -521,8 +521,9 @@ point, and on a badly conditioned model it can wander off it (gh#1366:
 With `slack_reanchor=yes` (the default), when the user-facing constraint
 violation is within `constr_viol_tol` but the internal one is not, the
 convergence check sets `s = d(x)` on every row strictly inside its
-(relaxed) bounds and tests again. If the moved point certifies, the solve
-stops there; if not, the original iterate is put back exactly, so the
+(relaxed) bounds and tests again. If the moved point passes the strict
+test, the solve stops there; passing only the acceptable-level test does
+not count, by design; if not, the original iterate is put back exactly, so the
 trajectory is the same as with `slack_reanchor=no`. `x` and the
 multipliers are never changed, and rows at or past a bound keep their
 slack. Restoration's inner solve never re-anchors: its convergence check

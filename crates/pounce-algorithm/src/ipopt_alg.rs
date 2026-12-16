@@ -5308,7 +5308,15 @@ impl IpoptAlgorithm {
     ///
     /// Gated on the user-facing violation already being within
     /// `constr_viol_tol`, so it never claims a point is feasible when `x` is
-    /// not. It can only end a run earlier, never change a step.
+    /// not. Within this solve it can only end the run earlier, never change a
+    /// step. A caller that chains solves (the MPCC driver) hands each one's
+    /// final point to the next, so an earlier end there can change later
+    /// solves; see `dev-notes/known-limitations.md`.
+    ///
+    /// The probe must return strict `Converged`. A moved point that would only
+    /// reach `ConvergedToAcceptable` is restored on purpose: the acceptable
+    /// level counts consecutive iterates, and a moved point is not an iterate
+    /// the algorithm stepped to.
     fn try_reanchor_slacks(&mut self, nlp_err: Number, iter_count: Index) -> Option<Number> {
         // Restoration's inner solve runs this same loop, but its check's
         // `Converged` ends the phase; it does not certify the user's KKT.
