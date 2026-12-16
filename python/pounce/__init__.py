@@ -57,6 +57,7 @@ if TYPE_CHECKING:  # pragma: no cover
         curve_fit_minima,
         curve_fit_streaming,
         CurveFitResult,
+        CurveFitWarning,
     )
     from ._minima import find_minima, MinimaResult
     from .trf import trf_minimize, TRFResult, TRFConfig
@@ -104,6 +105,7 @@ _LAZY = {
     "curve_fit_minima": "_curve_fit",
     "curve_fit_streaming": "_curve_fit",
     "CurveFitResult": "_curve_fit",
+    "CurveFitWarning": "_curve_fit",
     "find_minima": "_minima",
     "MinimaResult": "_minima",
     "trf_minimize": "trf",
@@ -191,6 +193,7 @@ __all__ = [
     "curve_fit_minima",
     "curve_fit_streaming",
     "CurveFitResult",
+    "CurveFitWarning",
     "find_minima",
     "MinimaResult",
     # Glass box / black box (trust-region filter)
