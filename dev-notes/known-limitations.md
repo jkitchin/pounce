@@ -2476,3 +2476,36 @@ totals, not a trace of the reuse.
 should be at or below the trees one, with `large_empty` near the trees
 arm's 7 MiB. Check `nonlinear` does not move, and that glibc's `held` and
 `stranded` do not rise.
+
+## Slack re-anchoring: one failing MPCC sub-solve runs to its cap on Linux L-BFGS (gh#1366)
+
+`slack_reanchor` (default `yes`) lets an iterate certify when only the
+inequality slacks lag `d(x)`. On the declared-pair fixture
+`opf_vv_lower_knee` under `hessian_approximation=limited-memory`, on Linux
+x86_64, the lowered-solve total goes from **506 to 933** iterations. The
+answer does not change: same status, certificate class `W`, polish taken,
+point within `3.6e-8`.
+
+What moves (Python reference row `opf_vv_lower_knee_lbfgs_unmasked` in
+`crates/pounce-cli/tests/common/cinterface_mpcc_python.json`):
+
+- solve 0 (`τ = 1`): 30 → 28 iterations, certified by the re-anchor;
+- solve 2 (`τ` free): 96 → 105, `Solved_To_Acceptable_Level` both ways;
+- solve 11 (`τ` free, after the second continuation): already a failure,
+  `Search_Direction_Becomes_Too_Small` after 77; it now runs to
+  `Maximum_Iterations_Exceeded` at 500;
+- every other solve: the same iteration counts.
+
+The re-anchor cannot change solve 11 directly: an attempt that does not
+certify restores the iterate bit for bit. Solve 11 is the chaotic failing
+tail this fixture's L-BFGS leg already has (the `coupled` continuation
+entry above, and #1136), and it reacts to the marginally different start
+that solves 0 and 2 hand on. On macOS arm64 the same leg is unchanged by
+the option (853 → 853, 19 lowered solves), and the exact-Hessian leg improves
+on both platforms (219 → 212 on Linux, 219 → 214 on macOS).
+
+**How to tell whether a fix works.** Regenerate the reference on Linux
+x86_64 (`gen_cinterface_mpcc_python.py`) and compare solve 11 of that row:
+a fix brings it back under its cap without moving solves 0 and 2 back.
+A budget for the free-`τ` solve, as the coupled continuation already has,
+is the likely lever; it belongs to #1136, not to the re-anchor.
