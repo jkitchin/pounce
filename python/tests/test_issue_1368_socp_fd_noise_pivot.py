@@ -8,8 +8,12 @@ and ``_psd_outer_factor``'s ``1e-12·max_diag`` cutoff kept a noise-sized third
 pivot along ``null(Q)``. The gh #1041 centring step then put the component of
 ``q`` outside ``range(Q)`` on that row as an offset of ~3e5, and forced
 ``socp`` returned ``numerical_failure`` at an infeasible point (``auto`` hid it
-by falling back to the NLP arm). The cutoff now has a floor at the measured
-finite-difference noise of the Hessian.
+by falling back to the NLP arm).
+
+Two fixes, each tested on its own: rows with an analytic ``jac`` are now
+differenced with the wide box-kept stencil gh #1169 gave the other rows, so
+the Hessian is exact to roundoff (~1e-15), and the rank cutoff has a floor at
+the measured finite-difference noise, as a backstop.
 """
 
 import warnings
@@ -17,7 +21,7 @@ import warnings
 import numpy as np
 import pytest
 from pounce import minimize
-from pounce._route import _psd_outer_factor
+from pounce._route import _all_constraint_hessians, _psd_outer_factor
 from scipy.optimize import NonlinearConstraint
 
 M = np.array([[1.0, 0.0, -2.0], [0.0, 1.0, 1.0]])
@@ -75,3 +79,18 @@ def test_factor_cuts_a_noise_sized_pivot_only_with_the_noise_floor():
     assert len(_psd_outer_factor(H_noisy, 3, noise=3e-10)) == 2
     # A genuine smallest eigenvalue far above the noise survives the floor.
     assert len(_psd_outer_factor(H + 1e-3 * np.eye(3), 3, noise=3e-10)) == 3
+
+
+@pytest.mark.parametrize(
+    "x", [X0, np.array([3.7, -4.2, 2.9]), np.array([5.0, -5.0, 4.99])]
+)
+def test_analytic_jac_hessian_is_exact_to_roundoff(x):
+    # Interior, far from the origin, and clipped onto the box (one-sided
+    # stencil). The eps^(1/3) step left ~1e-10 of noise here; the wide stencil
+    # leaves roundoff, so the null direction of Q reads as rank 2 without
+    # needing the noise floor.
+    jac = lambda y: (2 * Q @ y + q)[None, :]  # noqa: E731
+    lb, ub = -5.0 * np.ones(3), 5.0 * np.ones(3)
+    (H,) = _all_constraint_hessians(jac, x, 1, 3, lb, ub)
+    np.testing.assert_allclose(H, 2 * Q, rtol=0, atol=1e-13)
+    assert len(_psd_outer_factor(H, 3)) == 2

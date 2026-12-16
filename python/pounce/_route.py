@@ -652,36 +652,42 @@ def classify_and_extract(
 # ---------------------------------------------------------------------------
 
 
-def _all_constraint_hessians(jac_combined, x, m, n):
-    """Central-difference Hessian of every constraint row from the combined
-    Jacobian, in one pass of ``2n`` Jacobian evaluations.
+def _all_constraint_hessians(jac_combined, x, m, n, lb=None, ub=None):
+    """Hessian of every constraint row from the combined Jacobian, in one pass
+    of ``2n`` Jacobian evaluations.
 
     Returns a list of ``m`` symmetric ``n×n`` arrays; ``Hs[i]`` is the Hessian
     of constraint row ``i``. (The constraint functions come through the scipy
     facade as opaque callables with no user-supplied Hessian, so this is the
     only way to read a quadratic constraint's curvature.)
 
-    When ``jac_combined`` comes from :func:`_constraint_jac`, its
-    finite-differenced rows are differenced again with :func:`_box_diff`'s
-    stencil (exact on the affine Jacobian of a quadratic row, gh #1169), and
-    rows with an analytic Jacobian keep the step and stencil they always had.
+    Every row is differenced with :func:`_box_diff`'s wide stencil, kept in
+    the box ``[lb, ub]`` (taken from ``jac_combined.fd_box`` when
+    :func:`_constraint_jac` attached one). The Jacobian of a quadratic row is
+    affine, so the difference has no truncation error at any step and only
+    round-off, ``~eps·|J|/h``, is left. Rows differenced from ``g`` got this
+    stencil in gh #1169; rows with an analytic Jacobian kept the
+    ``eps^(1/3)`` step until gh #1368, which left ~1e-10 of noise in ``Q``: a
+    pivot of that size along ``null(Q)`` became a spurious cone row. At
+    ``_H_STRUCT`` the error is ~1e-15. A non-quadratic row is still caught by
+    the Hessian-constancy gate and the held-out probes.
     """
     box = getattr(jac_combined, "fd_box", None)
     if box is None:
         exact, fd_idx = jac_combined, None
     else:
         exact, fd_idx = jac_combined.exact, jac_combined.fd_idx
+        lb, ub = box
     Hs = [np.empty((n, n)) for _ in range(m)]
     if exact is not None:
+
+        def J_exact(y):
+            return np.atleast_2d(np.asarray(exact(y), dtype=np.float64))
+
         for j in range(n):
-            step = _H_HESS * max(1.0, abs(x[j]))
-            xp = x.copy()
-            xm = x.copy()
-            xp[j] += step
-            xm[j] -= step
-            Jp = np.atleast_2d(np.asarray(exact(xp), dtype=np.float64))
-            Jm = np.atleast_2d(np.asarray(exact(xm), dtype=np.float64))
-            col = (Jp - Jm) / (2.0 * step)  # shape (m, n): column j of each Hessian
+            col = _box_diff(
+                J_exact, x, j, _H_STRUCT, _H_HESS, lb, ub, quadratic=False
+            )  # shape (m, n): column j of each Hessian
             for i in range(m):
                 Hs[i][:, j] = col[i]
     if fd_idx is not None:
@@ -690,9 +696,7 @@ def _all_constraint_hessians(jac_combined, x, m, n):
             return np.atleast_2d(np.asarray(jac_combined(y), dtype=np.float64))[fd_idx]
 
         for j in range(n):
-            col = _box_diff(
-                J_fd, x, j, _H_STRUCT, _H_HESS, box[0], box[1], quadratic=False
-            )
+            col = _box_diff(J_fd, x, j, _H_STRUCT, _H_HESS, lb, ub, quadratic=False)
             for k, i in enumerate(fd_idx):
                 Hs[i][:, j] = col[k]
     return [0.5 * (H + H.T) for H in Hs]
@@ -709,9 +713,11 @@ def _psd_outer_factor(H, n, noise: float = 0.0):
 
     ``noise`` is the absolute entrywise error ``H`` is known to (gh #1368).
     The CLI's ``Q`` is exact, so ``1e-12·max_diag`` separates rank from
-    roundoff there; a finite-differenced ``H`` is ~1e-10 off, so a direction
-    in ``null(Q)`` leaves a pivot of that size that the relative cutoff
-    keeps. That spurious factor row then absorbs, through the centring step,
+    roundoff there. A finite-differenced ``H`` is not: at the ``eps^(1/3)``
+    step it was ~1e-10 off, so a direction in ``null(Q)`` left a pivot of
+    that size that the relative cutoff kept. The wide stencil of
+    :func:`_all_constraint_hessians` brings that to ~1e-15, and this floor
+    is the backstop for a stencil the box squeezes back to the small step. That spurious factor row then absorbs, through the centring step,
     the part of the linear term outside ``range(Q)``, as an O(1/√noise)
     offset that the conic IPM cannot resolve. A pivot within 10·n multiples
     of the noise is indistinguishable from zero, so it is cut; dropping a
@@ -780,8 +786,10 @@ def classify_and_extract_socp(
         anchor = probes[0]
 
         # Per-constraint models. Each row is linear (Q = 0) or convex-quadratic.
-        Hs = _all_constraint_hessians(jac_combined, anchor, m, n) if m else []
-        Hs2 = _all_constraint_hessians(jac_combined, probes[1], m, n) if m else []
+        Hs = _all_constraint_hessians(jac_combined, anchor, m, n, lb, ub) if m else []
+        Hs2 = (
+            _all_constraint_hessians(jac_combined, probes[1], m, n, lb, ub) if m else []
+        )
         J0 = (
             np.atleast_2d(np.asarray(jac_combined(anchor), dtype=np.float64))
             if m

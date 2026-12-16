@@ -628,10 +628,15 @@ changes.
   `null(Q)`. The centring step (gh#1041) then put the part of the linear
   term outside `range(Q)` on that row, as an offset of ~3e5, and the conic
   solver returned `numerical_failure` at an infeasible point; `auto` hid it
-  by falling back to the NLP arm. The cutoff now has a floor at the measured
-  finite-difference noise of the Hessian. On 900 random integer-data QCQPs
-  (n = 2–4, box [-5, 5]), forced `socp` went from 33 failures to none, with
-  every objective matching the NLP arm.
+  by falling back to the NLP arm. Rows with an analytic `jac` are now
+  differenced with the wide, box-kept stencil that gh#1169 gave the other
+  rows. A quadratic's Jacobian is affine, so that is exact up to roundoff:
+  the Hessian error drops from ~3e-11 to ~1e-15. Non-quadratic rows are
+  still rejected by the constancy and held-out gates. As a backstop, the
+  cutoff also has a floor at the measured finite-difference noise of the
+  Hessian. On 900 random integer-data QCQPs (n = 2–4, box [-5, 5]), forced
+  `socp` went from 33 failures to none, with every objective matching the
+  NLP arm. Either change alone also gives none.
 - **A bounded LP or QP whose feasible set is a thin wedge is no longer
   reported unbounded.** `min −x₀` with `x₁ + ε·x₀ ≤ h`, `x ≥ 0` has its
   optimum at `x₀ = h/ε`, but along `(1, 0)` the row grows only by `ε`, inside
