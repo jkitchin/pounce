@@ -632,6 +632,25 @@ changes.
     23 s.
 
 ### Fixed
+- **`num_*_evals` count every evaluation the run made, not one attempt's
+  (gh#1373).** The five evaluation counts in the statistics (`n_obj_evals`,
+  `n_grad_evals`, … in Python, `num_*_evals` in the JSON report) were copied
+  from one attempt's counters. Every path that solves the model again
+  started fresh ones, and only the reported attempt's evaluations were
+  reported. Those paths are the μ-strategy fallback, the solve-quality
+  audit's re-solve, the dual-divergence retry, the second-opinion ladder and
+  the complementarity driver's stages. A promoted μ-fallback re-solve
+  reported 201 gradients for a run whose model received 1122, and a declined
+  one 918 for 1711. Calls made outside any attempt were never counted: the
+  audit's gradient at the returned point, the ladder's probes and the
+  square-system stage. The counts are now taken at the model's boundary
+  (`pounce_algorithm::run_eval_count`), once per run, and written after the
+  verdict, so no restore of an earlier attempt's statistics rolls them back.
+  `iteration_count` is unchanged (one attempt's); `retry_total_iterations` is
+  the iteration total that goes with these. The console's end-of-solve block
+  still prints each attempt's own counts. Each re-solving path has a test
+  that the reported counts equal the calls the model received, and each
+  fails without the fix.
 - **The noise-limited line search no longer spends a gradient on every
   rejected trial (gh#1373).** Once gh#1016's mode is on, a trial the
   Armijo/filter test rejects is checked against the approximate-Wolfe slope

@@ -709,3 +709,29 @@ fn auto_fallback_preserves_status_on_truly_infeasible_problem() {
 // that read the equality-row index.
 #[allow(dead_code)]
 fn _index_marker(_i: Index) {}
+
+/// gh#1373: the ℓ₁ fallback's passes and the plain attempt before them are
+/// all calls on the model; the reported counts are all of them.
+#[test]
+fn auto_fallback_reports_every_evaluation_the_model_received() {
+    use pounce_algorithm::run_eval_count::{CountingTnlp, RunEvalCounter};
+    let (tnlp, _captured) = BurkeHanLike::new();
+    let seen = Rc::new(RunEvalCounter::default());
+    seen.start_run();
+    let model = CountingTnlp::wrap(Rc::new(RefCell::new(tnlp)), Rc::clone(&seen));
+    let mut app = build_app_with_fallback(1.0);
+    let _ = app.optimize_tnlp(model);
+    let s = app.statistics();
+    assert!(!s.passes.is_empty(), "the premise: the fallback ran passes");
+    let t = seen.tally();
+    assert_eq!(
+        (
+            s.num_obj_evals,
+            s.num_obj_grad_evals,
+            s.num_constr_evals,
+            s.num_constr_jac_evals,
+            s.num_hess_evals
+        ),
+        (t.obj, t.grad, t.constr, t.jac, t.hess)
+    );
+}

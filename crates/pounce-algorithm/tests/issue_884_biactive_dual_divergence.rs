@@ -1141,3 +1141,40 @@ fn the_gh945_retry_gate_is_what_this_fixture_relies_on() {
          the class of regression the fixture sweep exists for"
     );
 }
+
+/// gh#1373: a refused retry floors the reported answer back to the base
+/// attempt, statistics included. The evaluation counts are not part of that
+/// answer: they are every call the model received over both attempts.
+#[test]
+fn a_refused_retry_still_reports_both_attempts_evaluations() {
+    use pounce_algorithm::run_eval_count::{CountingTnlp, RunEvalCounter};
+    let (tnlp, _captured) = QpecSmallProdEq::new(false);
+    let seen = Rc::new(RunEvalCounter::default());
+    seen.start_run();
+    let model = CountingTnlp::wrap(Rc::new(RefCell::new(tnlp)), Rc::clone(&seen));
+    let mut a = app(false, 300);
+    let _ = a
+        .options_mut()
+        .set_numeric_value("acceptable_tol", 1e-30, true, false);
+    let _ = a.optimize_tnlp(model);
+    let s = a.statistics();
+    assert!(
+        s.dual_divergence_signature && !s.dual_divergence_retry_promoted,
+        "the premise: a retry ran and was refused"
+    );
+    assert!(
+        s.retry_total_iterations.unwrap_or(0) > s.iteration_count,
+        "the premise: two attempts ran"
+    );
+    let t = seen.tally();
+    assert_eq!(
+        (
+            s.num_obj_evals,
+            s.num_obj_grad_evals,
+            s.num_constr_evals,
+            s.num_constr_jac_evals,
+            s.num_hess_evals
+        ),
+        (t.obj, t.grad, t.constr, t.jac, t.hess)
+    );
+}

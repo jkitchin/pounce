@@ -265,11 +265,11 @@ the per-iteration history (which lives at the top level when present).
 > report as well, so one binary gave `−36` and `+36` for the same file
 > depending on which engine answered
 > ([#959](https://github.com/jkitchin/pounce/issues/959)).
-| `num_obj_evals` | integer | `eval_f` call count. |
-| `num_constr_evals` | integer | `eval_g` call count. |
-| `num_obj_grad_evals` | integer | `eval_grad_f` count. |
-| `num_constr_jac_evals` | integer | `eval_jac_g` count. |
-| `num_hess_evals` | integer | `eval_h` count. |
+| `num_obj_evals` | integer | `eval_f` calls the model received over the whole run (see below). |
+| `num_constr_evals` | integer | `eval_g` calls, likewise. |
+| `num_obj_grad_evals` | integer | `eval_grad_f` calls, likewise. |
+| `num_constr_jac_evals` | integer | `eval_jac_g` value calls (structure requests are not counted), likewise. |
+| `num_hess_evals` | integer | `eval_h` value calls, likewise. |
 | `total_wallclock_time_secs` | float | Wall time spent inside `optimize_*`. |
 | `restoration_calls` | integer | Number of restoration-phase entries (pounce#12). |
 | `restoration_inner_iters` | integer | Cumulative inner-IPM iterations across all restoration calls. |
@@ -284,11 +284,21 @@ the per-iteration history (which lives at the top level when present).
 | `objective_scaling` | object \| omitted | The objective-scaling decision (gh#990). `factor`: the solver-computed gradient-based factor the **returned** run ended with (`1` when none applied; excludes the caller's own `obj_scaling_factor` and the gh#983 audit's re-solve upscale); `total_factor`: the magnitude of the **whole** multiplier the returned run applied to the objective, i.e. caller's `obj_scaling_factor` × `factor` × the audit's upscale (gh#1001). The IPM minimized `total_factor · f`, so `final_scaled_objective` and every iteration's `mu` are in those units: compare `mu` with `total_factor · \|f\|`, not with `\|f\|`. Omitted on reports written before the field existed; `start_gradient_max`: `max \|grad f\|` at the start as gradient-based scaling measured it; `certificate_refused`: some attempt of this run refused a strict termination certificate because the objective scaling masked it (gh#200) and kept iterating toward the true minimum (the INFO line on stderr); `acceptable_certificate_refused`: same for an acceptable-level certificate. The refusal flags are sticky across a retry or re-solve, so they stay on the record when the returned answer is the re-solve's. Omitted when none of it is known (a path that does not scale the objective). |
 | `passes` | array of object \| omitted | Per-pass summary of a multi-pass solve (gh#987), omitted on an ordinary single-pass solve. One entry per ℓ₁ exact-penalty ρ pass, preceded by an entry with `rho` omitted for the plain attempt when `l1_fallback_on_restoration_failure` ran it first. Entry fields: `rho` (penalty parameter), `iterations` (that pass), `first_row` (index into the concatenated `iterations` array where the pass's rows start; each pass restarts its own `iter` at 0), `slack_sum` (`Σ(p+n)` of the augmented slacks, the BNW steering signal), `constraint_violation` (max violation of the **model's own** constraints at the pass's end, model units; omitted when unmeasurable), `status` (the pass's `ApplicationReturnStatus` variant). Every other `statistics` field describes the last pass, which produced the returned point; `iteration_count` and `iterations` cover all passes. |
 
-Eval counters (`num_*_evals`) populate only on the `.nl`-file path
-because the `pounce` binary's `CountingTnlp` wrapper tracks them.
-Library callers using `IpoptApplication::optimize_tnlp` directly see
-zeros there; the underlying counts are still available through
-upstream's `IpoptCalculatedQuantities` if needed.
+The five `num_*_evals` counts are every call the model received over the
+run, counted at the model's boundary: every attempt (the μ-strategy fallback,
+the solve-quality audit's re-solve, the dual-divergence retry, the ℓ₁
+fallback's passes), the second-opinion ladder's probes and rungs, and the
+complementarity driver's stages and direct checks. They are not tied to
+`iteration_count`, which is one attempt's; `retry_total_iterations` is the
+iteration total they go with. Before gh#1373 they were one attempt's own
+counts, so a run with a retry reported a fraction of its evaluations (201
+gradients for a run whose model received 1122). The console's end-of-solve
+block still prints each attempt's own counts.
+
+Every entry point fills them the same way: `IpoptApplication::optimize_tnlp`
+counts the calls made on the model it is handed. On the `.nl` path that is the
+model behind the CLI's own presolve layer; through the library it is the
+caller's model, with any presolve the solver adds itself counted from outside.
 
 ### `iterations` (array of object, optional)
 

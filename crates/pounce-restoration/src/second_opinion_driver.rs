@@ -254,14 +254,23 @@ pub fn run_second_opinion_ladder(
     // and defers the verdict before it. Releasing on the early returns too is
     // what makes that deferral safe: a run with no ladder still gets its one
     // `EXIT:` line, printed with the base status, from here.
+    //
+    // gh#1373: every exit also reports the run's evaluation counts, which
+    // include whatever the probes and rungs below spent; the statistics a
+    // rung or the base solve left carry only what had been spent by then.
     macro_rules! finish {
         ($st:expr, $outcome:expr) => {{
             if app.release_end_verdict() {
                 app.print_end_verdict($st);
             }
-            return $outcome;
+            let mut outcome = $outcome;
+            app.write_run_eval_counts(&mut outcome.statistics);
+            return outcome;
         }};
     }
+    // gh#1373: the probes and the square-system stage evaluate the model
+    // directly, outside any `optimize_tnlp`; count them into the run too.
+    let tnlp = app.count_run_evals(tnlp);
 
     let Some(trigger) = SecondOpinionTrigger::for_solve(status, &statistics) else {
         finish!(status, SecondOpinionOutcome::unchanged(status, statistics));
@@ -686,6 +695,8 @@ pub fn run_second_opinion_ladder(
     if app.release_end_verdict() {
         app.print_end_verdict(status);
     }
+    let mut statistics = statistics;
+    app.write_run_eval_counts(&mut statistics);
     SecondOpinionOutcome {
         status,
         statistics,

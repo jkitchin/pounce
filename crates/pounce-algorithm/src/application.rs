@@ -1177,6 +1177,12 @@ pub struct IpoptApplication {
     /// budget rather than each starting a new one.
     run_clock: std::cell::Cell<(Number, Number)>,
     run_clock_held: std::cell::Cell<bool>,
+    /// gh#1373: the evaluation calls this run made on the caller's model,
+    /// counted at the model's boundary and written into the statistics'
+    /// `num_*_evals` once the run's verdict is decided. Started where the run
+    /// clock starts, so a held re-solve (the second-opinion ladder, the
+    /// complementarity driver's stages) adds to the run it belongs to.
+    run_evals: Rc<crate::run_eval_count::RunEvalCounter>,
     /// The start conditioner the last solve installed, kept so its report
     /// can be read once the solve has run (gh#1176 review: the jitter's
     /// halvings were computed and never shown). `None` when no conditioner
@@ -1468,6 +1474,7 @@ impl IpoptApplication {
                 pounce_common::utils::cpu_time(),
             )),
             run_clock_held: std::cell::Cell::new(false),
+            run_evals: Rc::default(),
             start_conditioner: RefCell::new(None),
             mu_strategy_pounce_chosen: false,
             dual_divergence_signature: std::cell::Cell::new(false),
@@ -2385,6 +2392,13 @@ impl IpoptApplication {
         // of the same run (the second-opinion ladder), which continues the
         // count.
         let _trajectory_run = (!self.run_clock_held.get()).then(pounce_nlp::trajectory::start_run);
+        // gh#1373: count every evaluation this solve makes on the caller's
+        // model, whichever attempt, retry or probe makes it. A held clock is
+        // a re-solve of a run already under way, which keeps its tally.
+        if !self.run_clock_held.get() {
+            self.run_evals.start_run();
+        }
+        let tnlp = crate::run_eval_count::CountingTnlp::wrap(tnlp, Rc::clone(&self.run_evals));
         if !self.run_clock_held.get() {
             self.run_clock.set((
                 pounce_common::utils::wallclock_time(),
@@ -2429,6 +2443,9 @@ impl IpoptApplication {
         } else {
             status
         };
+        // gh#1373: the run's evaluation counts, written last, so no attempt's
+        // statistics restored above can stand in for them.
+        self.write_run_eval_counts(&mut self.statistics.borrow_mut());
         if !self.run_clock_held.get() {
             self.statistics.borrow_mut().run_wallclock_time_secs =
                 pounce_common::utils::wallclock_time() - self.run_clock.get().0;
@@ -4759,6 +4776,38 @@ impl IpoptApplication {
     /// (gh#1176). The second-opinion ladder holds it across its rungs.
     pub fn hold_run_clock(&self, held: bool) {
         self.run_clock_held.set(held);
+    }
+
+    /// gh#1373: start a new run's evaluation tally. For a driver that starts
+    /// a run itself and holds the clock across the solves it makes (the
+    /// complementarity driver); `optimize_tnlp` starts one on every entry
+    /// whose clock is not held.
+    pub fn start_run_eval_count(&self) {
+        self.run_evals.start_run();
+    }
+
+    /// gh#1373: `tnlp` wrapped so that the evaluations made through it are
+    /// added to this run's tally. For a driver that evaluates the caller's
+    /// model directly as well as through `optimize_tnlp` (the second-opinion
+    /// ladder's probes and square-system stage, the complementarity driver's
+    /// residual checks). Wrapping a model more than once counts each call
+    /// once.
+    pub fn count_run_evals(&self, tnlp: Rc<RefCell<dyn TNLP>>) -> Rc<RefCell<dyn TNLP>> {
+        crate::run_eval_count::CountingTnlp::wrap(tnlp, Rc::clone(&self.run_evals))
+    }
+
+    /// gh#1373: this run's evaluation calls on the caller's model so far.
+    pub fn run_eval_counts(&self) -> crate::run_eval_count::EvalTally {
+        self.run_evals.tally()
+    }
+
+    /// gh#1373: write this run's evaluation counts into `st`'s `num_*_evals`.
+    /// A no-op on an application that has started no run, so statistics
+    /// built by hand are left alone.
+    pub fn write_run_eval_counts(&self, st: &mut SolveStatistics) {
+        if self.run_evals.started() {
+            self.run_evals.tally().write_into(st);
+        }
     }
 
     /// Whether the run clock is held ([`Self::hold_run_clock`]), so a driver

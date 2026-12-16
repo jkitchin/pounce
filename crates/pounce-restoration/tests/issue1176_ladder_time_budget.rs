@@ -446,3 +446,45 @@ fn the_mu_strategy_fallback_re_solve_spends_what_is_left_of_the_run() {
          uncharged it takes {both:.3} s"
     );
 }
+
+/// gh#1373: the ladder's outcome reports every evaluation the model received
+/// over the run (the base solve, the ladder's probes and every rung), not the
+/// promoted or kept solve's alone.
+#[test]
+fn the_ladder_reports_every_evaluation_the_model_received() {
+    use pounce_algorithm::run_eval_count::{CountingTnlp, RunEvalCounter};
+    let mut app = quiet_app(&[]);
+    let seen = Rc::new(RunEvalCounter::default());
+    seen.start_run();
+    let tnlp = CountingTnlp::wrap(
+        Rc::new(RefCell::new(Infeasible {
+            delay: Duration::ZERO,
+        })),
+        Rc::clone(&seen),
+    );
+    let status = app.optimize_tnlp(Rc::clone(&tnlp));
+    let stats = app.statistics();
+    let base = seen.tally();
+    let outcome = run_second_opinion_ladder(&mut app, tnlp, status, stats, &mut |_| {});
+    assert!(
+        !outcome.tried.is_empty(),
+        "the premise: rungs ran: {status:?} {:?}",
+        outcome.tried
+    );
+    let t = seen.tally();
+    assert!(
+        t.obj > base.obj,
+        "the premise: the rungs evaluated the model"
+    );
+    let s = &outcome.statistics;
+    assert_eq!(
+        (
+            s.num_obj_evals,
+            s.num_obj_grad_evals,
+            s.num_constr_evals,
+            s.num_constr_jac_evals,
+            s.num_hess_evals
+        ),
+        (t.obj, t.grad, t.constr, t.jac, t.hess)
+    );
+}

@@ -51,6 +51,7 @@ pub mod mpcc;
 pub mod mu;
 pub mod output;
 pub mod restoration;
+pub mod run_eval_count;
 pub mod second_opinion;
 pub mod sqp;
 pub mod square_system;

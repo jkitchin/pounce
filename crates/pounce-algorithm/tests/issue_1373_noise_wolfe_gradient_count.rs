@@ -18,6 +18,9 @@
 //! once a trial is too steep, since shorter steps along a convex ray are only
 //! steeper: 1711 / 1000 and 1122 / 650 respectively.
 //!
+//! `reported_counts_are_the_model_s` pins the reporting fix found while
+//! measuring this: the evaluation counts are the run's, not one attempt's.
+//!
 //! The second test is the other branch: with an exact gradient the slope test
 //! must still do gh#1016's job and accept, cutting the iteration count against
 //! `objective_noise_wolfe=no`.
@@ -228,8 +231,61 @@ fn run(
     let t = Rc::new(RefCell::new(Fit::new(f_noise, g_noise)));
     let tnlp: Rc<RefCell<dyn TNLP>> = Rc::clone(&t) as _;
     let st = app.optimize_tnlp(tnlp);
+    // The model's own counts are the run's evaluation counts (the reported
+    // ones are checked against them in `reported_counts_are_the_model_s`).
+    let ss = app.statistics();
     let b = t.borrow();
+    // `eval_g` / `eval_jac_g` are not counted by `Fit`: with `m = 0` the
+    // solver still makes one empty call of each per attempt, and the report
+    // counts those as the calls they are.
+    assert_eq!(
+        (
+            ss.num_obj_evals as usize,
+            ss.num_obj_grad_evals as usize,
+            ss.num_hess_evals as usize,
+        ),
+        (b.n_f, b.n_g, b.n_h),
+        "f noise {f_noise:e}, g noise {g_noise:e}, wolfe {wolfe}: reported \
+         (obj, grad, hess) vs the model's own count; mu fallback {:?}",
+        ss.mu_strategy_fallback
+    );
     (st, b.iters, b.n_f, b.n_g, b.n_h, b.x.clone())
+}
+
+/// gh#1373, the reporting half: `num_*_evals` are every call the model
+/// received over the run. Before, they were one attempt's: with the
+/// μ-strategy fallback promoted, 201 gradients were reported for 1122
+/// received; with it declined, 918 for 1711. One case per branch: no retry,
+/// fallback declined, fallback promoted. The equality itself is asserted
+/// inside `run`, on every solve this file makes.
+#[test]
+fn reported_counts_are_the_model_s() {
+    for (fnz, gnz, promoted) in [
+        (1e-8, 0.0, None),
+        (1e-8, 1e-8, Some(false)),
+        (1e-10, 1e-8, Some(true)),
+    ] {
+        let mut app = IpoptApplication::new();
+        app.initialize().unwrap();
+        app.options_mut()
+            .set_integer_value("print_level", 0, true, true)
+            .unwrap();
+        app.options_mut()
+            .set_integer_value("max_iter", 500, true, true)
+            .unwrap();
+        let t = Rc::new(RefCell::new(Fit::new(fnz, gnz)));
+        let _ = app.optimize_tnlp(Rc::clone(&t) as Rc<RefCell<dyn TNLP>>);
+        let ss = app.statistics();
+        assert_eq!(
+            ss.mu_strategy_fallback.as_ref().map(|r| r.promoted),
+            promoted,
+            "the premise: f noise {fnz:e}, g noise {gnz:e} takes this branch"
+        );
+        let b = t.borrow();
+        assert_eq!(ss.num_obj_grad_evals as usize, b.n_g);
+        assert_eq!(ss.num_obj_evals as usize, b.n_f);
+        assert_eq!(ss.num_hess_evals as usize, b.n_h);
+    }
 }
 
 const X_REF: [f64; 2] = [0.980_747_771_572_5, 1.049_278_138_201_4];

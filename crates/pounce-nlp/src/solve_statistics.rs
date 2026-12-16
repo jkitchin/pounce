@@ -221,6 +221,12 @@ pub struct SolveStatistics {
     /// ladder times itself.
     #[cfg_attr(feature = "serde", serde(default))]
     pub run_wallclock_time_secs: Number,
+    /// gh#1373: the five `num_*_evals` are every evaluation call the
+    /// caller's model received over the run -- every attempt, retry, probe
+    /// and ladder rung -- counted at the model's boundary
+    /// (`pounce_algorithm::run_eval_count`). Not one attempt's, unlike
+    /// [`Self::iteration_count`]; [`Self::retry_total_iterations`] is the
+    /// iteration total they go with. Structure requests are not counted.
     pub num_obj_evals: Index,
     pub num_constr_evals: Index,
     pub num_obj_grad_evals: Index,

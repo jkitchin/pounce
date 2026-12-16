@@ -382,3 +382,29 @@ fn the_total_factor_carries_the_callers_factor() {
         st.final_total_obj_scaling_factor
     );
 }
+
+/// gh#1373: the audit's re-solve is a second attempt, and its scaling
+/// measurement evaluates the gradient at the returned point outside either
+/// attempt. The reported evaluation counts are every call the model received,
+/// not the reported attempt's.
+#[test]
+fn lj7_audit_reports_every_evaluation_the_model_received() {
+    use pounce_algorithm::run_eval_count::{CountingTnlp, RunEvalCounter};
+    let seen = Rc::new(RunEvalCounter::default());
+    seen.start_run();
+    let model = CountingTnlp::wrap(Rc::new(RefCell::new(Lj)), Rc::clone(&seen));
+    let (_status, st) = solve(model, &lj_opts("yes"));
+    let total = st.retry_total_iterations.expect("the audit re-solved");
+    assert!(total > st.iteration_count, "the premise: two attempts ran");
+    let t = seen.tally();
+    assert_eq!(
+        (
+            st.num_obj_evals,
+            st.num_obj_grad_evals,
+            st.num_constr_evals,
+            st.num_constr_jac_evals,
+            st.num_hess_evals
+        ),
+        (t.obj, t.grad, t.constr, t.jac, t.hess)
+    );
+}
