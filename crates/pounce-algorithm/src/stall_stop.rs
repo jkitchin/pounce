@@ -74,6 +74,7 @@ pub struct StallStop {
     /// `stall_stop_iters`; `0` disables the stop.
     pub max_iters: usize,
     count: usize,
+    quiet: usize,
     best_err: Number,
     best_obj: Number,
     fired: bool,
@@ -84,6 +85,7 @@ impl StallStop {
         Self {
             max_iters,
             count: 0,
+            quiet: 0,
             best_err: Number::INFINITY,
             best_obj: Number::INFINITY,
             fired: false,
@@ -117,8 +119,10 @@ impl StallStop {
         }
         if progress {
             self.count = 0;
+            self.quiet = 0;
             return false;
         }
+        self.quiet += 1;
         if acceptable {
             return false;
         }
@@ -127,6 +131,13 @@ impl StallStop {
             self.fired = true;
         }
         self.fired
+    }
+
+    /// Consecutive iterations so far without progress, acceptable ones
+    /// included (the stop's own count leaves those out). The line search's
+    /// warm start reads it: a stall inside the band costs the same sweeps.
+    pub fn quiet_iters(&self) -> usize {
+        self.quiet
     }
 
     /// Whether the stop fired in this solve.

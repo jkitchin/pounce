@@ -495,6 +495,9 @@ pub struct BacktrackingLineSearch {
     /// passes [`WOLFE_SIGMA`]/[`WOLFE_DELTA`] (the gradient carries no such
     /// noise floor). Never set on a solve whose line searches behave.
     objective_noise_limited: bool,
+    /// gh#1373: the last accepted step's `(alpha, trials, warm-started)`;
+    /// see [`warm_start_alpha`].
+    last_accept: Option<(Number, i32, bool)>,
     /// Set by the α-loop, instead of accepting, when the step it was about to
     /// accept was a numerical null step on a model with no constraint rows;
     /// read by [`Self::run_alpha_loop`], which then re-runs the loop.
@@ -629,6 +632,7 @@ impl BacktrackingLineSearch {
             max_trials: 50,
             in_watchdog: false,
             objective_noise_limited: false,
+            last_accept: None,
             noise_limit_detected: false,
             watchdog_iterate: None,
             watchdog_delta: None,
@@ -826,6 +830,7 @@ impl BacktrackingLineSearch {
     /// upstream reads it only under `expect_infeasible_problem_`
     /// (cpp:798-804), which pounce does not implement.
     pub fn reset_after_restoration(&mut self) {
+        self.last_accept = None;
         self.in_soft_resto_phase = false;
         self.soft_resto_counter = 0;
         self.watchdog_shortened_iter = 0;
@@ -1692,11 +1697,24 @@ impl BacktrackingLineSearch {
                 (None, None)
             };
 
-        let mut alpha = if skip_first {
+        let alpha_cold = if skip_first {
             alpha_init * self.alpha_red_factor
         } else {
             alpha_init
         };
+        let mut alpha = if skip_first {
+            alpha_init * self.alpha_red_factor
+        } else if !self.in_watchdog && cq.borrow().constraint_violation_rows() == 0 {
+            warm_start_alpha(
+                alpha_init,
+                self.last_accept,
+                data.borrow().stall_iters,
+                self.alpha_red_factor,
+            )
+        } else {
+            alpha_init
+        };
+        let started_warm = alpha < alpha_cold;
         let mut last_alpha = alpha;
         let mut n_steps: i32 = 0;
         // Smallest step allowed before the loop bails. Upstream
@@ -1893,6 +1911,8 @@ impl BacktrackingLineSearch {
                 d.info_alpha_dual = alpha_dual_accepted;
                 d.info_ls_count = trial + 1;
                 d.info_alpha_primal_char = mode;
+                drop(d);
+                self.last_accept = Some((alpha, trial + 1, started_warm));
                 return AlphaResult::Accepted { n_steps: trial };
             }
 
@@ -2346,6 +2366,53 @@ fn uphill_skip_alpha(
     (a.is_finite() && a > 0.0).then_some(a)
 }
 
+/// gh#1373: where a sweep inside a stall starts.
+///
+/// A backtracking sweep starts at the full step every iteration. At a noise
+/// floor the step it accepts is short, about the same length each time, and
+/// reaching it from `alpha = 1` costs a dozen or more objective evaluations
+/// per iteration (measured: 13 to 18 on the reproducer once the iterate sits
+/// at the minimum; one ODE solve each in the report). A trust-region
+/// method keeps its radius between
+/// iterations instead, which is much of why scipy's TRF needs 6 to 14
+/// residual evaluations on the same fit.
+///
+/// Inside a stall (`stall_iters >= 4`: four iterations in a row with no 1%
+/// new low in the error and no 1e-9 relative new low in the objective,
+/// counted as the stall stop counts them but acceptable iterates included)
+/// and after a sweep that took six or more trials,
+/// the sweep starts at `2^3` times the last accepted step, on the sweep's
+/// own grid, instead; a warm-started sweep keeps the next one warm. A clean
+/// solve does not reach this: its objective or its error sets a new low at
+/// nearly every step. A stall that is not a floor grows the start by 8 per
+/// iteration, and the first iteration with progress lifts the warm start
+/// altogether. The threshold is 4 because 2 was measured to reach gh#1016's
+/// own case (a round-off-limited objective, exact gradient) near its
+/// solution and slow it from 9 iterations to 16; at 4 it is unchanged.
+fn warm_start_alpha(
+    alpha_init: Number,
+    last_accept: Option<(Number, i32, bool)>,
+    stall_iters: usize,
+    red: Number,
+) -> Number {
+    const MIN_TRIALS: i32 = 6;
+    const STALL_ITERS: usize = 4;
+    const HEADROOM: i32 = 3;
+    let Some((a, n, warm)) = last_accept else {
+        return alpha_init;
+    };
+    if stall_iters < STALL_ITERS || !(n >= MIN_TRIALS || warm) || !(red > 0.0 && red < 1.0) {
+        return alpha_init;
+    }
+    let start = a / red.powi(HEADROOM);
+    if !(start.is_finite() && start > 0.0) {
+        return alpha_init;
+    }
+    // On the grid `alpha_init * red^k`, the longest point at or below `start`.
+    let k = ((start / alpha_init).ln() / red.ln()).ceil().max(0.0);
+    alpha_init * red.powf(k)
+}
+
 fn tail_soc_is_full_step(alpha_primal_soc: Number) -> bool {
     alpha_primal_soc >= 1.0
 }
@@ -2403,6 +2470,25 @@ mod tests {
     /// gh#1211 review: the discard half of `try_tail_soc`. Each rejection
     /// branch is reached on its own, and a later check is not consulted once
     /// an earlier one has discarded the point.
+    /// gh#1373: `warm_start_alpha` on each branch. Cold unless the solve
+    /// has stalled and the last sweep was long or itself warm; warm starts
+    /// land on the sweep's grid, 8x above the last accepted step.
+    #[test]
+    fn warm_start_only_inside_a_stall_after_a_long_sweep() {
+        let a = 1.0 / 1024.0;
+        // Stalled, long last sweep: 8x the accepted step, on the grid.
+        assert_eq!(warm_start_alpha(1.0, Some((a, 11, false)), 4, 0.5), 8.0 * a);
+        // A warm-started sweep keeps the next warm even when short.
+        assert_eq!(warm_start_alpha(1.0, Some((a, 2, true)), 4, 0.5), 8.0 * a);
+        // Never above the step the direction allows.
+        assert_eq!(warm_start_alpha(0.004, Some((a, 11, false)), 4, 0.5), 0.004);
+        assert_eq!(warm_start_alpha(1.0, Some((0.5, 11, false)), 4, 0.5), 1.0);
+        // Cold: not stalled long enough, a short cold sweep, nothing accepted.
+        assert_eq!(warm_start_alpha(1.0, Some((a, 11, false)), 3, 0.5), 1.0);
+        assert_eq!(warm_start_alpha(1.0, Some((a, 5, false)), 9, 0.5), 1.0);
+        assert_eq!(warm_start_alpha(1.0, None, 9, 0.5), 1.0);
+    }
+
     /// gh#1373: `uphill_skip_alpha` on each branch. A linear rise skips to
     /// the grid point where the predicted rise first fits in twice the band;
     /// a curved rise, a first rise and a rise already inside the band do not.

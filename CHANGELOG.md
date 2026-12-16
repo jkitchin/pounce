@@ -717,6 +717,20 @@ changes.
   416. A version without the slope bound moved four fixture-legs and failed
   `cute_palmer8e` on the L-BFGS leg (a real decrease at `alpha = 2.9e-4`
   replaced by soft restoration); with it the sweep diffs empty.
+- **A line search inside a stall starts near the last accepted step
+  (gh#1373).** Each sweep started at the full step, so at a noise floor it
+  re-learned a short step by a dozen or more halvings every iteration, where
+  a trust-region method keeps its radius. Once four iterations in a row have
+  set no new low in the error or the objective (acceptable iterates
+  included), and the last sweep took six or more trials, the sweep starts
+  at 8x the last accepted step instead. Objective calls on the reproducer:
+  828 to 578 (`1e-8` noise in both), 797 to 435 and 596 to 284 (gradient
+  noise `1e-4` and `1e-3`); one run pays, 337 to 414. A threshold of two
+  iterations slowed gh#1016's converging case from 9 iterations to 16; at
+  four it is unchanged. The sweep diffs empty on both legs. A shorter stall
+  window (10) was measured and kept at 15: it ended the scaling re-solve of
+  `issue880_sigma_uncertified` one iteration before that re-solve reached an
+  exact zero, which swapped its reported certificate for a warning.
 - **A noise-limited solve stops at its minimum instead of running to the
   iteration or time limit (gh#1373).** The gh #533 progress test refuses an
   acceptable-level stop while the NLP error is still moving across the band.

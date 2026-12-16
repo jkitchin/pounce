@@ -3029,11 +3029,16 @@ impl IpoptAlgorithm {
                 .as_ref()
                 .is_some_and(|c| c.y_c.dim() + c.y_d.dim() == 0);
             let obj = self.cq.borrow().curr_f();
-            if no_rows
+            let stop = no_rows
                 && self
                     .stall_stop
-                    .observe(self.curr_iterate_acceptable, nlp_err, obj)
-            {
+                    .observe(self.curr_iterate_acceptable, nlp_err, obj);
+            self.data.borrow_mut().stall_iters = if no_rows {
+                self.stall_stop.quiet_iters()
+            } else {
+                0
+            };
+            if stop {
                 timing.check_convergence.end();
                 tracing::info!(
                     target: "pounce::algorithm",

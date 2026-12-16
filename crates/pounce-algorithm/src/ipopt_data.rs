@@ -139,6 +139,12 @@ pub struct IpoptData {
     /// progress, and it stands aside.
     pub objective_noise_limited: bool,
 
+    /// gh#1373: consecutive iterations without progress, acceptable ones
+    /// included (`StallStop::quiet_iters`), 0 where the stall stop does not
+    /// run. Read by
+    /// the line search, which warm-starts a sweep inside a stall.
+    pub stall_iters: usize,
+
     /// Emergency restoration request from the μ-update layer. Set by
     /// [`AdaptiveMuUpdate`] when the probing oracle's input iterate
     /// is corrupted (`curr_avrg_compl` ≫ `curr_mu`) so the main loop
@@ -298,6 +304,7 @@ impl IpoptData {
             info_string: String::new(),
             tiny_step_flag: false,
             objective_noise_limited: false,
+            stall_iters: 0,
             request_resto: false,
             inf_pr_floor: InfPrFloor::default(),
             warm_start_diagnostics: None,

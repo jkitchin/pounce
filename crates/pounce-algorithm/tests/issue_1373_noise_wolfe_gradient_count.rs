@@ -407,11 +407,15 @@ fn a_noise_limited_solve_stops_at_the_minimum() {
 /// recognises (the objective is exact), which is why the stop does not wait
 /// for that mode.
 ///
-/// The objective-call bound pins the uphill skip in the line search (see
-/// `uphill_skip_alpha`): without it these runs measured 14.5 and 14.4
-/// objective calls per iteration on the 1e-3 cases, with it 10.9 and 10.8.
+/// The objective-call bounds pin the line search's two gh#1373 savings. The
+/// uphill skip (`uphill_skip_alpha`) took the 1e-3 cases from 14.5 and 14.4
+/// objective calls per iteration to 10.9 and 10.8. The warm start inside a
+/// stall (`warm_start_alpha`) then took the three runs together from 1349
+/// calls to 1028 (337 -> 414, 416 -> 330, 596 -> 284: one run pays, so the
+/// bound is on the total).
 #[test]
 fn a_gradient_noisy_past_acceptable_tol_solve_stops_at_the_floor() {
+    let mut total_f = 0;
     for (fnz, gnz) in [(4e-9, 1e-4), (0.0, 1e-3), (4e-9, 1e-3)] {
         let mut app = IpoptApplication::new();
         app.initialize().unwrap();
@@ -440,12 +444,17 @@ fn a_gradient_noisy_past_acceptable_tol_solve_stops_at_the_floor() {
         assert!(it <= 100, "{case}");
         assert!(ng <= 2 * nh, "{case}");
         assert!(nf <= 12 * it, "{case}: objective calls per iteration");
+        total_f += nf;
         // The gradient's own scatter here is ~1e-2 against a curvature of
         // order 10, so 2e-3 is the noise floor's radius, not a tolerance
         // picked to pass.
         let d = ((x[0] - X_REF[0]).powi(2) + (x[1] - X_REF[1]).powi(2)).sqrt();
         assert!(d < 2e-3, "{case}: distance {d:e} from the minimum");
     }
+    assert!(
+        total_f <= 1150,
+        "{total_f} objective calls over the three runs"
+    );
 }
 
 /// The other branch: an exact gradient converges and the stall stop never
