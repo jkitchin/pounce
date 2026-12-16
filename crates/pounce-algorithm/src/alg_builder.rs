@@ -382,6 +382,9 @@ pub struct AlgorithmBuilder {
     /// says it does.
     pub recalc_y: bool,
     pub recalc_y_feas_tol: Number,
+    /// `slack_reanchor` — gh#1366. See
+    /// [`crate::ipopt_alg::IpoptAlgorithm::slack_reanchor`].
+    pub slack_reanchor: bool,
     /// `kappa_d` — weight of the linear damping term added to the barrier
     /// objective/gradient (and dual-infeasibility) to handle one-sided
     /// bounds. Mirrors `IpIpoptCalculatedQuantities.cpp`, default `1e-5`.
@@ -1335,6 +1338,7 @@ impl Default for AlgorithmBuilder {
             ftb_centrality_floor: crate::ftb_floor::DEFAULT_FTB_CENTRALITY_FLOOR,
             recalc_y: false,
             recalc_y_feas_tol: 1e-6,
+            slack_reanchor: true,
             kappa_d: 1e-5,
             s_max: 100.0,
             tiny_step_tol: 10.0 * Number::EPSILON,
@@ -2129,6 +2133,7 @@ mod tests {
                             ftb_centrality_floor: crate::ftb_floor::DEFAULT_FTB_CENTRALITY_FLOOR,
                             recalc_y: false,
                             recalc_y_feas_tol: 1e-6,
+                            slack_reanchor: true,
                             kappa_d: 1e-5,
                             s_max: 100.0,
                             tiny_step_tol: 10.0 * Number::EPSILON,

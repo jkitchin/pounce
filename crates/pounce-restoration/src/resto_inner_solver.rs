@@ -915,6 +915,14 @@ fn run_inner_resto_impl(
     // declines to seed — so this makes the intent explicit rather than leaving
     // it to a representation detail.
     alg.neg_curv_escapes = 0;
+    // gh#1366 for the same reason. The slack re-anchor keeps a moved iterate
+    // only when the convergence check certifies it, and this inner check's
+    // `Converged` means "the restoration phase ended", not "the user's KKT
+    // conditions hold". Left on, it ended phases early and moved
+    // `issue1042_nonfinite_w_handback` from 78 iterations to 16 at a different
+    // objective. `ConvCheck::certifies_user_kkt` declines it here as well;
+    // this makes the intent explicit at the place the inner solve is built.
+    alg.slack_reanchor = false;
     let status = alg.optimize();
 
     // ---- 7. Map status & extract orig_x/orig_s. ---------------------

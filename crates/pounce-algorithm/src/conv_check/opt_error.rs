@@ -939,6 +939,11 @@ impl OptErrorConvCheck {
 }
 
 impl ConvCheck for OptErrorConvCheck {
+    /// The regular-phase check: its `Converged` is the user's KKT verdict.
+    fn certifies_user_kkt(&self) -> bool {
+        true
+    }
+
     /// Snapshot every counter, run the real check, put them back. The
     /// struct is `Clone` for this and only this — the alternative is a
     /// hand-maintained list of the mutable fields, and this type has

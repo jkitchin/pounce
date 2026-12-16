@@ -7574,6 +7574,7 @@ impl IpoptApplication {
         );
         alg.recalc_y = builder.recalc_y;
         alg.recalc_y_feas_tol = builder.recalc_y_feas_tol;
+        alg.slack_reanchor = builder.slack_reanchor;
         // `start_with_resto` — the outer loop is what acts on it. It was
         // previously copied only into the restoration sub-solver's own
         // builder, which has no first outer iteration to force, so
@@ -8420,6 +8421,10 @@ impl IpoptApplication {
         }
         if let Ok((v, true)) = self.options.get_numeric_value("recalc_y_feas_tol", "") {
             builder.recalc_y_feas_tol = v;
+        }
+        // gh#1366: slack re-anchoring at the convergence check.
+        if let Ok((v, true)) = self.options.get_bool_value("slack_reanchor", "") {
+            builder.slack_reanchor = v;
         }
         // `limited_memory_init_val` — σ before any curvature pair exists,
         // and every iteration under `constant`. Also unread until #677;

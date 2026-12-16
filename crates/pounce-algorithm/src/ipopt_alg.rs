@@ -287,6 +287,12 @@ pub struct IpoptAlgorithm {
     /// `recalc_y_feas_tol` — the constraint-violation threshold below
     /// which [`Self::recalc_y`] fires. Upstream default `1e-6`.
     pub recalc_y_feas_tol: Number,
+    /// `slack_reanchor` — gh#1366. When the user's constraint violation
+    /// already meets `constr_viol_tol` but the internal `d(x) - s`
+    /// residual blocks the certificate, try `s_i = d_i(x)` on rows
+    /// strictly inside their bounds and keep it only if that certifies.
+    /// See [`Self::try_reanchor_slacks`]. Default `true`.
+    pub slack_reanchor: bool,
     pub max_iter: Index,
     /// `start_with_resto` — force the feasibility restoration phase in
     /// the first iteration.
@@ -756,6 +762,7 @@ impl IpoptAlgorithm {
             slack_based_scaling: false,
             recalc_y: false,
             recalc_y_feas_tol: 1e-6,
+            slack_reanchor: true,
             max_iter: 3000,
             start_with_resto: false,
             alpha_init: 1.0,
@@ -2917,6 +2924,11 @@ impl IpoptAlgorithm {
                 return IterateOutcome::Terminate(SolverReturn::DivergingIterates);
             }
         }
+        // gh#1366: a point that is KKT for the user's problem but not for the
+        // slack-augmented one, only because inequality slacks lag `d(x)`.
+        let nlp_err = self
+            .try_reanchor_slacks(nlp_err, iter_count)
+            .unwrap_or(nlp_err);
         let conv_status = self
             .bundle
             .conv_check
@@ -5268,6 +5280,95 @@ impl IpoptAlgorithm {
             iter_count,
         );
         self.data.borrow_mut().set_curr(curr_backup);
+    }
+
+    /// Re-anchor the inequality slacks of rows strictly inside their bounds
+    /// to `d(x)` when that, and only that, lets the current iterate pass the
+    /// convergence check (gh#1366). Returns the new `nlp_err` with the moved
+    /// iterate installed, or `None` with the iterate untouched.
+    ///
+    /// The check measures primal feasibility on the slack-augmented problem,
+    /// `max(|c|, |d - s|)`. Far from its bound a row's slack is only loosely
+    /// tied to `d(x)`: its multiplier is ~`mu/gap`, so the KKT matrix barely
+    /// weighs it and the slack can trail `d(x)` by far more than `tol` while
+    /// `x` and every multiplier are converged. On nql180 (129 601 variables)
+    /// one variable ordering certifies at iteration 33 and the other reaches
+    /// the same point at 31, with every `d(x)` inside its bound, but sits
+    /// at `|d - s| = 1e-4` for eight iterations, then falls into restoration
+    /// and fails.
+    ///
+    /// Setting `s_i = d_i(x)` on such a row is exact for the user's problem:
+    /// `x`, `y` and the bound multipliers do not move, the row's `d - s`
+    /// becomes zero, and its slack to the bound becomes `x`'s own. The moved
+    /// point is kept only if [`ConvergenceCheck::probe_convergence`] returns
+    /// `Converged` for it, so complementarity (which reads the slack) and
+    /// every veto are judged on the point actually reported. The real
+    /// check then runs on it as usual. Rows at or past a bound keep their
+    /// slack, because there `s` is what holds the iterate interior.
+    ///
+    /// Gated on the user-facing violation already being within
+    /// `constr_viol_tol`, so it never claims a point is feasible when `x` is
+    /// not. It can only end a run earlier, never change a step.
+    fn try_reanchor_slacks(&mut self, nlp_err: Number, iter_count: Index) -> Option<Number> {
+        // Restoration's inner solve runs this same loop, but its check's
+        // `Converged` ends the phase; it does not certify the user's KKT.
+        if !self.slack_reanchor || !self.bundle.conv_check.certifies_user_kkt() {
+            return None;
+        }
+        let constr_viol_tol = self.bundle.conv_check.constr_viol_tol_or_default();
+        {
+            let cq = self.cq.borrow();
+            let internal = cq.curr_unscaled_primal_infeasibility_max();
+            let user = cq.curr_unscaled_nlp_constraint_violation_max();
+            if !(user.is_finite() && internal.is_finite())
+                || user > constr_viol_tol
+                || internal <= user
+            {
+                return None;
+            }
+        }
+        if self
+            .bundle
+            .conv_check
+            .probe_convergence(nlp_err, iter_count, &self.data, &self.cq)
+            != ConvergenceStatus::Continue
+        {
+            return None;
+        }
+        let new_s = self.cq.borrow().curr_s_reanchored_to_d()?;
+        let backup = self.data.borrow().curr.clone()?;
+        self.data
+            .borrow_mut()
+            .set_curr(crate::iterates_vector::IteratesVector::new(
+                backup.x.clone(),
+                new_s,
+                backup.y_c.clone(),
+                backup.y_d.clone(),
+                backup.z_l.clone(),
+                backup.z_u.clone(),
+                backup.v_l.clone(),
+                backup.v_u.clone(),
+            ));
+        let new_err = self.cq.borrow().curr_nlp_error();
+        if new_err.is_finite()
+            && self
+                .bundle
+                .conv_check
+                .probe_convergence(new_err, iter_count, &self.data, &self.cq)
+                == ConvergenceStatus::Converged
+        {
+            tracing::debug!(target: "pounce::algorithm",
+                "gh#1366: slacks re-anchored to d(x) at iter {}: nlp_err {:.3e} -> {:.3e}",
+                iter_count, nlp_err, new_err,
+            );
+            return Some(new_err);
+        }
+        tracing::debug!(target: "pounce::algorithm",
+            "gh#1366: re-anchoring slacks at iter {} does not certify (nlp_err {:.3e} -> {:.3e}); restored",
+            iter_count, nlp_err, new_err,
+        );
+        self.data.borrow_mut().set_curr(backup);
+        None
     }
 
     /// Port of `IpIpoptAlg::correct_bound_multiplier`
