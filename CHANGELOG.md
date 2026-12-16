@@ -646,6 +646,20 @@ changes.
   - **Cost.** The objective evaluates the model Jacobian too, cached for the
     gradient and Hessian calls at the same point, so only rejected trial
     points pay for an extra Jacobian.
+- **`Problem.add_option` sets a value as the type its option is
+  registered with.** An `int` for a number option (`tol=1`,
+  `bound_relax_factor=0`, `nlp_scaling_max_gradient=100`), a `float` for
+  an integer option (`max_iter=1e4`) and a numeric `str` for either
+  (`tol="1e-8"`) raised `OPTION_INVALID`, while the `pounce` executable
+  and Pyomo's ASL route, which pass options as text, took them. This hit
+  every in-process solve: `pounce.Problem`, `pounce.Solver`,
+  `solve_nlp_batch`, a pyomo-pounce solve of a declared model, and every
+  solve in Pyodide. An `int` now sets a number option, a whole `float`
+  sets an integer option, and a `str` is parsed as the option's type, as
+  an options file does. A `float` with a fractional part for an integer
+  option is an error that names the option. `solve_nlp_batch` also
+  rejects an `int` outside the 32-bit range instead of wrapping it, as
+  `add_option` already did.
 - **An iterate that is already optimal is no longer held back by slack lag
   on inactive inequality rows (gh#1366).** The convergence test measured
   `|d(x) - s|`, and on an inequality row far from its bound nothing pulls

@@ -46,6 +46,7 @@ use pounce_restoration::resto_inner_solver::{
 use std::sync::Arc;
 
 use crate::nl_problem::PyNlProblem;
+use crate::option_values;
 use crate::problem::{PyProblem, extract_f64_vec, status_message};
 use crate::tnlp_bridge::PyTnlp;
 
@@ -126,7 +127,15 @@ fn decode_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<BatchOptions>
             }
         }
         if let Ok(i) = value.extract::<i64>() {
-            out.int_opts.push((name, i as Index));
+            let i = Index::try_from(i).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "solve_nlp_batch: option {name}: integer value {i} is out of range \
+                     (must be between {} and {})",
+                    Index::MIN,
+                    Index::MAX
+                ))
+            })?;
+            out.int_opts.push((name, i));
             continue;
         }
         if let Ok(f) = value.extract::<f64>() {
@@ -149,18 +158,15 @@ fn decode_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<BatchOptions>
 /// rejected option as an error.
 fn apply_options(app: &mut IpoptApplication, opts: &BatchOptions) -> Result<(), String> {
     for (k, v) in &opts.str_opts {
-        app.options_mut()
-            .set_string_value(k, v, true, false)
+        option_values::set_text(app.options_mut(), k, v)
             .map_err(|e| format!("option {k}={v}: {e}"))?;
     }
     for (k, v) in &opts.num_opts {
-        app.options_mut()
-            .set_numeric_value(k, *v, true, false)
+        option_values::set_number(app.options_mut(), k, *v)
             .map_err(|e| format!("option {k}={v}: {e}"))?;
     }
     for (k, v) in &opts.int_opts {
-        app.options_mut()
-            .set_integer_value(k, *v, true, false)
+        option_values::set_integer(app.options_mut(), k, *v)
             .map_err(|e| format!("option {k}={v}: {e}"))?;
     }
     if opts.mu_strategy_pounce_chosen {
