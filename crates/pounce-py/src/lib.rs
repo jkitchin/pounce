@@ -31,6 +31,7 @@ mod minima;
 mod nl_expr;
 mod nl_problem;
 mod nlp_batch;
+mod option_values;
 mod problem;
 mod qp;
 mod sens_port;

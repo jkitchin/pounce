@@ -2924,6 +2924,12 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
     )?;
 
     r.add_bool_option(
+        "slack_reanchor",
+        "Certify an iterate whose only remaining residual is slack lag on inequality rows inside their bounds.",
+        true,
+        "gh#1366. POUNCE carries a slack s for each inequality row d(x) and certifies on the internal residual max(|c|, |d - s|). On a row far from its bound the barrier multiplier is about mu/gap, so nothing pulls s toward d(x) and the slack can lag by 1e-4 to 1e-1 while every user-facing KKT condition already holds. nql180 (129601 variables) sat at the optimum's objective for eight iterations under one variable order because of this, then entered restoration and failed. When set, at a convergence check where the user's constraint violation already meets constr_viol_tol but the internal one does not, s_i is set to d_i(x) on each row strictly inside its (relaxed) bounds -- rows at or past a bound keep their slack -- and the moved iterate is kept ONLY if the convergence test then certifies it at the strict level (Converged; a move that would only reach the acceptable level is deliberately restored, since the acceptable count is for iterates the algorithm stepped to); otherwise the original iterate is restored unchanged. x and every multiplier are untouched. Never runs inside restoration, whose convergence test means the phase ended rather than the KKT conditions holding. Set to no for the previous behaviour.",
+    )?;
+    r.add_bool_option(
         "solve_quality_audit",
         "Audit a success verdict against the model's own scale: re-solve once when the objective scaling is wrong, and attach structured warnings.",
         true,

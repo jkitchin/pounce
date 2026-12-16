@@ -185,6 +185,42 @@ i = int(np.abs(db).argmax())         # most influential point for b
 print("most influential x:", x[i])
 ```
 
+## Black-box models: `method="trf"`
+
+The default solver (`method="ipm"`) is pounce's interior-point method with a
+Gauss-Newton Hessian. It takes a full Newton step and line-searches along it,
+and a long first step can land where a black-box model (an ODE solve, an inner
+Newton solve) is no longer smooth. A trial point whose objective gradient or
+Gauss-Newton Hessian is not finite is rejected like a failed evaluation, so the
+line search backs off. A model that is merely *noisy* there is not caught by
+that check.
+
+For such models, `method="trf"` (or `"dogbox"`, or `"lm"` without bounds) runs
+`scipy.optimize.least_squares` on the same weighted residuals, loss and
+Jacobian. A trust region grows only as far as the model keeps predicting the
+decrease. `options` then go to `least_squares` (`max_nfev`, `x_scale`, ...),
+`nit` counts function evaluations, and `optimize_result` is scipy's result. It
+takes no general `constraints` and no zero-width bounds.
+
+```python
+res = pounce.curve_fit(model, x, y, p0=p0, jac=jac, bounds=bounds, method="trf")
+```
+
+`method="trf"` does not check that the Jacobian is reasonable, only that it is
+finite. If the Jacobian at `p0` is huge but finite, as it can be where a
+black-box model has broken down, the trust region can shrink onto `p0` and the
+solve stops on the step-size (`xtol`) test with `success=True` and `popt`
+equal to `p0`: a fit that never moved. This is `least_squares` behaviour, not
+specific to pounce. If `popt` comes back equal to `p0`, do not trust it: start
+from a point where the model is well behaved, or use the default `ipm` path.
+From a start inside such a region `ipm` may not converge either, but it
+reports `success=False` and warns instead of claiming a fit.
+
+A solve that does not converge, on either path, returns its last iterate with
+`success=False` and emits a `pounce.CurveFitWarning`. Check `res.success`
+before using `popt`. If the covariance cannot be computed at that point,
+`pcov` is `inf` and `cov_source` is `"unavailable"`.
+
 ## The result object
 
 `CurveFitResult` carries everything in one place and supports dict-style access

@@ -1422,6 +1422,19 @@ mod tests {
         assert_eq!(s, RestoConvergenceStatus::Continue);
     }
 
+    /// gh#1366: the outer loop's slack re-anchor keeps a moved iterate only
+    /// when the check certifies it. Here `Converged` means the restoration
+    /// phase ended, which says nothing about the user's KKT conditions, so
+    /// the adapter must not claim to certify them. The outer check does.
+    #[test]
+    fn adapter_does_not_certify_user_kkt() {
+        use pounce_algorithm::conv_check::r#trait::ConvCheck;
+        let a = RestoConvCheckAdapter::new(1e-8, 1e-6, 15, 3000, 3000);
+        assert!(!a.certifies_user_kkt());
+        let outer = pounce_algorithm::conv_check::opt_error::OptErrorConvCheck::default();
+        assert!(outer.certifies_user_kkt());
+    }
+
     #[test]
     fn adapter_converges_at_inner_stationarity_tol() {
         use pounce_algorithm::conv_check::r#trait::{ConvCheck, ConvergenceStatus};
