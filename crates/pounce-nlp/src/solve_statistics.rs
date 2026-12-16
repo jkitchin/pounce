@@ -223,10 +223,19 @@ pub struct SolveStatistics {
     pub run_wallclock_time_secs: Number,
     /// gh#1373: the five `num_*_evals` are every evaluation call the
     /// caller's model received over the run -- every attempt, retry, probe
-    /// and ladder rung -- counted at the model's boundary
+    /// and ladder rung, plus the calls made outside any attempt (the
+    /// gradient-based scaling's evaluations at the start, the checks after
+    /// the solve) -- counted at the model's boundary
     /// (`pounce_algorithm::run_eval_count`). Not one attempt's, unlike
-    /// [`Self::iteration_count`]; [`Self::retry_total_iterations`] is the
-    /// iteration total they go with. Structure requests are not counted.
+    /// [`Self::iteration_count`]. The iteration total they go with is
+    /// [`Self::spent_iteration_count`]: [`Self::retry_total_iterations`] when
+    /// a gh#983 scale re-solve or a gh#884 retry ran, otherwise
+    /// `iteration_count` plus the other attempt in
+    /// [`Self::mu_strategy_fallback`]. The second-opinion ladder and the
+    /// complementarity driver keep theirs as `total_iterations` on their own
+    /// outcomes. Structure requests are not counted. The console's
+    /// end-of-solve block keeps Ipopt's convention (one attempt's solve
+    /// alone), so it differs from these on every NLP solve.
     pub num_obj_evals: Index,
     pub num_constr_evals: Index,
     pub num_obj_grad_evals: Index,

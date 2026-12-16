@@ -287,18 +287,33 @@ the per-iteration history (which lives at the top level when present).
 The five `num_*_evals` counts are every call the model received over the
 run, counted at the model's boundary: every attempt (the μ-strategy fallback,
 the solve-quality audit's re-solve, the dual-divergence retry, the ℓ₁
-fallback's passes), the second-opinion ladder's probes and rungs, and the
-complementarity driver's stages and direct checks. They are not tied to
-`iteration_count`, which is one attempt's; `retry_total_iterations` is the
-iteration total they go with. Before gh#1373 they were one attempt's own
-counts, so a run with a retry reported a fraction of its evaluations (201
-gradients for a run whose model received 1122). The console's end-of-solve
-block still prints each attempt's own counts.
+fallback's passes), the second-opinion ladder's probes and rungs, the
+complementarity driver's stages and direct checks, and the calls made outside
+any attempt (gradient-based scaling's evaluations at the start, the checks
+after the solve). Before gh#1373 they were one attempt's own counts, so a run
+with a retry reported a fraction of its evaluations (201 gradients for a run
+whose model received 1122).
 
-Every entry point fills them the same way: `IpoptApplication::optimize_tnlp`
-counts the calls made on the model it is handed. On the `.nl` path that is the
+They are not tied to `iteration_count`, which is one attempt's. The iteration
+total that goes with them depends on what re-solved: `retry_total_iterations`
+when a gh#983 scale re-solve or a gh#884 dual-divergence retry ran (it is
+omitted otherwise); `iteration_count` plus `mu_strategy_fallback`'s other
+attempt when the μ fallback was the only re-solve; and the `second_opinion`
+block's `total_iteration_count` on a laddered run.
+
+The console's end-of-solve block ("Number of objective function evaluations",
+…) keeps Ipopt's convention: one attempt's solve alone, without the scaling's
+evaluations or the checks after it. So the console and these fields differ on
+every NLP solve, not only after a retry: on `autocorr_bern55-06`, a plain
+solve, the console reads 76 / 1 / 76 / 73 / 73 (f, ∇f, g, Jacobian, Hessian)
+and the report 77 / 3 / 77 / 74 / 73.
+
+These counts are filled on the NLP path, by `IpoptApplication::optimize_tnlp`,
+from the calls made on the model it is handed. On the `.nl` path that is the
 model behind the CLI's own presolve layer; through the library it is the
-caller's model, with any presolve the solver adds itself counted from outside.
+caller's model. The CLI's convex routes (`cvx-qp`, `cvx-qcqp`,
+`qp-active-set`) read the problem from the `.nl` file directly and make no
+evaluation calls, so they report 0 for all five.
 
 ### `iterations` (array of object, optional)
 

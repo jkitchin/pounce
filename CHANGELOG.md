@@ -646,11 +646,27 @@ changes.
   square-system stage. The counts are now taken at the model's boundary
   (`pounce_algorithm::run_eval_count`), once per run, and written after the
   verdict, so no restore of an earlier attempt's statistics rolls them back.
-  `iteration_count` is unchanged (one attempt's); `retry_total_iterations` is
-  the iteration total that goes with these. The console's end-of-solve block
-  still prints each attempt's own counts. Each re-solving path has a test
-  that the reported counts equal the calls the model received, and each
-  fails without the fix.
+  The calls made outside any attempt (gradient-based scaling's evaluations at
+  the start, the checks after the solve) are counted too, so even a plain
+  solve can read a little higher than before (`autocorr_bern55-06`: 77 / 3 /
+  77 / 74 / 73 for f, ∇f, g, Jacobian, Hessian, against 76 / 1 / 76 / 73 / 73).
+  - **Reverses gh#983 item 5 for these counts.** A losing μ-fallback retry's
+    evaluations used to be dropped with the rest of its statistics; they were
+    spent, so they are now reported. The point, residuals and
+    `iteration_count` are still the returned attempt's.
+  - **Iteration totals to read them against.** `iteration_count` is still one
+    attempt's. The run's total is `retry_total_iterations` when a scale
+    re-solve or a dual-divergence retry ran, `iteration_count` plus
+    `mu_strategy_fallback`'s other attempt when the μ fallback was the only
+    re-solve, and `second_opinion.total_iteration_count` on a laddered run.
+  - **The console no longer matches.** Its end-of-solve block keeps Ipopt's
+    convention (one attempt's solve alone), so it differs from the report and
+    from Python's `info` on every NLP solve, not only after a retry.
+  - **Convex routes report 0.** The CLI's `cvx-qp`, `cvx-qcqp` and
+    `qp-active-set` routes read the `.nl` directly and make no evaluation
+    calls.
+  Each re-solving path has a test that the reported counts equal the calls the
+  model received, and each fails without the fix.
 - **The noise-limited line search no longer spends a gradient on every
   rejected trial (gh#1373).** Once gh#1016's mode is on, a trial the
   Armijo/filter test rejects is checked against the approximate-Wolfe slope
@@ -661,8 +677,11 @@ changes.
   gradients per Hessian and a time-limit exit. A sweep now stops checking
   once a trial is too steep, since shorter steps along a ray where `phi` is
   convex are only steeper. On a 2-parameter exponential fit with `1e-8`
-  noise in `f` and `grad f`, exact Hessian: 11539 gradients for 813
-  Hessians before, 1711 for 1000 after. With an exact gradient the slope
+  noise in `f` and `grad f`, exact Hessian, `max_iter=500`: 11539 gradients
+  for 813 Hessians before (`Solve_Succeeded` in 312 iterations, reached when
+  a noisy slope check passed by chance), 1711 for 1000 after
+  (`Solved_To_Acceptable_Level` at the cap, the same point to 1e-7, as with
+  `objective_noise_wolfe=no`). With an exact gradient the slope
   test still accepts. The fixture sweep diffs empty on both legs, and the
   one fixture that enters the mode, `scale_audit_retry_meyer3` (exact
   leg), keeps its trajectory while its slope checks drop from 6340 to 590.
