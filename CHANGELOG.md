@@ -621,6 +621,20 @@ changes.
     23 s.
 
 ### Fixed
+- **`Problem.add_option` sets a value as the type its option is
+  registered with.** An `int` for a number option (`tol=1`,
+  `bound_relax_factor=0`, `nlp_scaling_max_gradient=100`), a `float` for
+  an integer option (`max_iter=1e4`) and a numeric `str` for either
+  (`tol="1e-8"`) raised `OPTION_INVALID`, while the `pounce` executable
+  and Pyomo's ASL route, which pass options as text, took them. This hit
+  every in-process solve: `pounce.Problem`, `pounce.Solver`,
+  `solve_nlp_batch`, a pyomo-pounce solve of a declared model, and every
+  solve in Pyodide. An `int` now sets a number option, a whole `float`
+  sets an integer option, and a `str` is parsed as the option's type, as
+  an options file does. A `float` with a fractional part for an integer
+  option is an error that names the option. `solve_nlp_batch` also
+  rejects an `int` outside the 32-bit range instead of wrapping it, as
+  `add_option` already did.
 - **A bounded LP or QP whose feasible set is a thin wedge is no longer
   reported unbounded.** `min −x₀` with `x₁ + ε·x₀ ≤ h`, `x ≥ 0` has its
   optimum at `x₀ = h/ε`, but along `(1, 0)` the row grows only by `ε`, inside

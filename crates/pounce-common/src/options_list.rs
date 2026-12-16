@@ -471,7 +471,10 @@ impl OptionsList {
         }
     }
 
-    fn set_from_text(
+    /// Set `tag` from the text `value`, parsed as the option's
+    /// registered type, the way an options file sets it. Without a
+    /// registry the value is stored as a string.
+    pub fn set_from_text(
         &mut self,
         tag: &str,
         value: &str,

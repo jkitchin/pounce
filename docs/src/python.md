@@ -81,6 +81,12 @@ x, info = prob.solve(x0=np.array([1.0, 5.0, 5.0, 1.0]))
 print(info['status_msg'], info['obj_val'], x)
 ```
 
+`add_option` sets each value as the type the option is registered with,
+as an options file does. An `int` sets a number option (`tol=1`), a
+whole `float` sets an integer option (`max_iter=1e4`), and a `str` is
+parsed as the option's type (`tol="1e-8"`). A `float` with a fractional
+part for an integer option is an error.
+
 `objective` is required; `gradient` is required for any real solve.
 Everything else is conditional or optional, on cyipopt's rules:
 
