@@ -49,6 +49,7 @@ pub mod line_search;
 pub mod linear_solver_provider;
 pub mod mpcc;
 pub mod mu;
+pub mod noise_floor_stall;
 pub mod output;
 pub mod restoration;
 pub mod run_eval_count;

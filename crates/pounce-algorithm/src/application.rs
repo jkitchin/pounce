@@ -7641,6 +7641,15 @@ impl IpoptApplication {
         alg.tiny_stall = crate::tiny_step_stall::TinyStepDualStall::new(
             builder.tiny_step_dual_stall_iters.max(0) as usize,
         );
+        // Exact second derivatives only: see `crate::noise_floor_stall` for
+        // why a quasi-Newton error is not judged this way.
+        alg.noise_stall = crate::noise_floor_stall::NoiseFloorStall::new(
+            if matches!(builder.hessian_approximation, HessianApproxChoice::Exact) {
+                builder.noise_floor_stall_iters.max(0) as usize
+            } else {
+                0
+            },
+        );
         alg.resto_decline_deferrals = builder.resto_decline_deferrals.max(0) as usize;
         alg.resto_decline_progress_ratio = builder.resto_decline_progress_ratio;
         alg.neg_curv_escapes = builder.neg_curv_escapes.max(0) as usize;
@@ -7797,6 +7806,21 @@ impl IpoptApplication {
             stats.dual_divergence_signature = self.dual_divergence_signature.get();
             stats.returned_run_dual_divergence_signature = alg.dual_divergence_signature();
             self.tiny_step_dual_stall.set(alg.tiny_step_dual_stall());
+            // gh#1373: say why a run stopped with `Search_Direction_Becomes_Too_Small`
+            // when the noise-floor stop ended it.
+            if alg.noise_floor_stop() {
+                push_warning_once(
+                    &mut stats.warnings,
+                    format!(
+                        "noise_floor_stop: the objective is noise-limited and the NLP error \
+                         has set no new low for noise_floor_stall_iters iterations (best \
+                         {:.2e}); the run stopped at the accuracy its evaluations allow, \
+                         without meeting acceptable_tol. Evaluation noise in the gradient \
+                         is the usual cause (gh#1373)",
+                        alg.noise_stall.best()
+                    ),
+                );
+            }
             stats.dual_divergence_retry_promoted = self.dual_divergence_retry_promoted.get();
             stats.mu_strategy_fallback = self.mu_strategy_fallback_record.borrow().clone();
             stats.derivative_check = self.derivative_check.borrow().clone();
@@ -8785,6 +8809,9 @@ impl IpoptApplication {
         }
         if let Some(v) = read_int("tiny_step_dual_stall_iters") {
             builder.tiny_step_dual_stall_iters = v;
+        }
+        if let Some(v) = read_int("noise_floor_stall_iters") {
+            builder.noise_floor_stall_iters = v;
         }
         if let Some(v) = read_int("resto_decline_deferrals") {
             builder.resto_decline_deferrals = v;
