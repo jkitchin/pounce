@@ -1593,7 +1593,19 @@ impl BacktrackingLineSearch {
 
     /// gh#1016: the approximate-Wolfe override. See
     /// [`Self::objective_noise_limited`]. The trial has been staged in
-    /// `data.trial`; costs one objective-gradient evaluation.
+    /// `data.trial`; costs one objective-gradient evaluation when it gets
+    /// as far as the slope, and nothing otherwise.
+    ///
+    /// gh#1373: `slope_too_steep` is set when the slope was read and is
+    /// still steeper than `WOLFE_SIGMA * phi'(0)`. The caller then stops
+    /// asking for the rest of the sweep: the trials after it are shorter
+    /// steps along the same ray, and where `phi` is convex along that ray
+    /// its slope only gets steeper as `alpha` shrinks, so none of them can
+    /// pass. Without that, a sweep whose `phi'(0)` sits at the gradient's
+    /// own noise level spends one gradient per trial on a test it cannot
+    /// pass (measured: ~14 gradients per Hessian on a noisy least-squares
+    /// fit, `tests/issue_1373_noise_wolfe_gradient_count.rs`).
+    #[allow(clippy::too_many_arguments)]
     fn passes_noise_limited_wolfe(
         &self,
         cq: &IpoptCqHandle,
@@ -1603,6 +1615,7 @@ impl BacktrackingLineSearch {
         phi: Number,
         d_phi: Number,
         phi_trial: Number,
+        slope_too_steep: &mut bool,
     ) -> bool {
         let band = 10.0 * Number::EPSILON;
         if !self.objective_noise_limited
@@ -1616,9 +1629,14 @@ impl BacktrackingLineSearch {
         let cq_ref = cq.borrow();
         let d_phi_trial = cq_ref.trial_grad_barrier_obj_x().dot(&*delta.x)
             + cq_ref.trial_grad_barrier_obj_s().dot(&*delta.s);
-        d_phi_trial.is_finite()
-            && d_phi_trial >= WOLFE_SIGMA * d_phi
-            && d_phi_trial <= (2.0 * WOLFE_DELTA - 1.0) * d_phi
+        if !d_phi_trial.is_finite() {
+            return false;
+        }
+        if d_phi_trial < WOLFE_SIGMA * d_phi {
+            *slope_too_steep = true;
+            return false;
+        }
+        d_phi_trial <= (2.0 * WOLFE_DELTA - 1.0) * d_phi
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1648,6 +1666,10 @@ impl BacktrackingLineSearch {
         };
 
         let mut evaluation_error = false;
+        // gh#1373: a trial whose slope was still too steep for the
+        // noise-limited Wolfe test ends that test for this sweep; see
+        // `passes_noise_limited_wolfe`.
+        let mut wolfe_slope_too_steep = false;
 
         let mut soc_search_dir = search_dir;
         let (mut c_soc_buf, mut dms_soc_buf) =
@@ -1773,6 +1795,7 @@ impl BacktrackingLineSearch {
             };
             let judged_by_acceptor = !force_accept && decision == AcceptDecision::Accept;
             if decision == AcceptDecision::Reject
+                && !wolfe_slope_too_steep
                 && self.passes_noise_limited_wolfe(
                     cq,
                     delta,
@@ -1781,6 +1804,7 @@ impl BacktrackingLineSearch {
                     phi,
                     d_phi,
                     phi_trial,
+                    &mut wolfe_slope_too_steep,
                 )
             {
                 decision = AcceptDecision::Accept;

@@ -1,0 +1,274 @@
+//! gh #1373 — once gh#1016's noise-limited line search is on, a sweep whose
+//! starting slope `phi'(0)` sits at the gradient's own noise level spent one
+//! objective gradient per rejected trial on a slope test it could not pass.
+//!
+//! The model is a 2-parameter, 30-residual exponential fit (two Arrhenius-like
+//! rates), exact Hessian, with deterministic evaluation noise injected into
+//! `f` and `grad f` as a hash of the bits of `x` — the shape of an objective
+//! computed through an adaptive ODE solve, which is where the report came
+//! from. Measured before the fix (`f` noise, `grad` noise relative):
+//!
+//! | noise f / g   | gradients | Hessians | grad / Hess |
+//! |---------------|-----------|----------|-------------|
+//! | 1e-8 / 1e-8   | 11539     | 813      | 14.2        |
+//! | 1e-10 / 1e-8  | 11764     | 1000     | 11.8        |
+//!
+//! Almost every slope check failed on the "still too steep" side
+//! (`phi'(alpha) / phi'(0)` of 1.1–2.7). After the fix a sweep stops asking
+//! once a trial is too steep, since shorter steps along a convex ray are only
+//! steeper: 1711 / 1000 and 1122 / 650 respectively.
+//!
+//! The second test is the other branch: with an exact gradient the slope test
+//! must still do gh#1016's job and accept, cutting the iteration count against
+//! `objective_noise_wolfe=no`.
+use pounce_algorithm::application::IpoptApplication;
+use pounce_common::types::Number;
+use pounce_nlp::return_codes::ApplicationReturnStatus;
+use pounce_nlp::tnlp::{
+    BoundsInfo, IndexStyle, IpoptCq, IpoptData, IterStats, NlpInfo, Solution, SparsityRequest,
+    StartingPoint, TNLP,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn hash_noise(x: &[f64], salt: u64) -> f64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ salt;
+    for v in x {
+        h ^= v.to_bits();
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+        h ^= h >> 32;
+    }
+    ((h >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
+}
+
+struct Fit {
+    t: Vec<f64>,
+    y: Vec<f64>,
+    f_noise: f64,
+    g_noise: f64,
+    n_f: usize,
+    n_g: usize,
+    n_h: usize,
+    iters: usize,
+    x: Vec<f64>,
+}
+
+impl Fit {
+    fn new(f_noise: f64, g_noise: f64) -> Self {
+        let t: Vec<f64> = (0..30).map(|i| 0.1 + 0.1 * i as f64).collect();
+        let mut s = 7u64;
+        let y = t
+            .iter()
+            .map(|&ti| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((s >> 11) as f64) / ((1u64 << 53) as f64) - 0.5;
+                Self::model(&[0.98, 1.05], ti) + 0.02 * u
+            })
+            .collect();
+        Fit {
+            t,
+            y,
+            f_noise,
+            g_noise,
+            n_f: 0,
+            n_g: 0,
+            n_h: 0,
+            iters: 0,
+            x: vec![],
+        }
+    }
+    // two Arrhenius-like rates
+    fn rates(p: &[f64]) -> (f64, f64) {
+        ((4.0 * (1.0 - p[0])).exp() * 3.0, (4.0 * (1.0 - p[1])).exp())
+    }
+    fn model(p: &[f64], t: f64) -> f64 {
+        let (k1, k2) = Self::rates(p);
+        (-k1 * t).exp() + 0.5 * (-k2 * t).exp()
+    }
+    fn resid_jac(&self, p: &[f64]) -> (Vec<f64>, Vec<[f64; 2]>, Vec<[f64; 3]>) {
+        let (k1, k2) = Self::rates(p);
+        let (dk1, dk2) = (-4.0 * k1, -4.0 * k2);
+        let mut r = vec![];
+        let mut j = vec![];
+        let mut h = vec![];
+        for (&t, &y) in self.t.iter().zip(&self.y) {
+            let e1 = (-k1 * t).exp();
+            let e2 = 0.5 * (-k2 * t).exp();
+            r.push(e1 + e2 - y);
+            // d e1/dp0 = e1 * (-t) * dk1
+            let j0 = e1 * (-t) * dk1;
+            let j1 = e2 * (-t) * dk2;
+            j.push([j0, j1]);
+            // second derivs: d/dp0 (e1*(-t)*dk1) = e1*t^2*dk1^2 + e1*(-t)*(-4 dk1)
+            let h00 = e1 * t * t * dk1 * dk1 + e1 * (-t) * (-4.0 * dk1);
+            let h11 = e2 * t * t * dk2 * dk2 + e2 * (-t) * (-4.0 * dk2);
+            h.push([h00, 0.0, h11]);
+        }
+        (r, j, h)
+    }
+}
+
+impl TNLP for Fit {
+    fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        Some(NlpInfo {
+            n: 2,
+            m: 0,
+            nnz_jac_g: 0,
+            nnz_h_lag: 3,
+            index_style: IndexStyle::C,
+        })
+    }
+    fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+        b.x_l.fill(0.5);
+        b.x_u.fill(1.5);
+        true
+    }
+    fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+        sp.x[0] = 0.8;
+        sp.x[1] = 1.3;
+        true
+    }
+    fn eval_f(&mut self, x: &[Number], _n: bool) -> Option<Number> {
+        self.n_f += 1;
+        let (r, _, _) = self.resid_jac(x);
+        let f: f64 = r.iter().map(|v| v * v).sum();
+        Some(f * (1.0 + self.f_noise * hash_noise(x, 1)))
+    }
+    fn eval_grad_f(&mut self, x: &[Number], _n: bool, g: &mut [Number]) -> bool {
+        self.n_g += 1;
+        let (r, j, _) = self.resid_jac(x);
+        g.fill(0.0);
+        for (ri, ji) in r.iter().zip(&j) {
+            g[0] += 2.0 * ri * ji[0];
+            g[1] += 2.0 * ri * ji[1];
+        }
+        let scale: f64 = j.iter().map(|v| v[0].abs() + v[1].abs()).sum::<f64>();
+        g[0] += self.g_noise * scale * hash_noise(x, 2);
+        g[1] += self.g_noise * scale * hash_noise(x, 3);
+        true
+    }
+    fn eval_g(&mut self, _x: &[Number], _n: bool, _g: &mut [Number]) -> bool {
+        true
+    }
+    fn eval_jac_g(&mut self, _x: Option<&[Number]>, _n: bool, _m: SparsityRequest<'_>) -> bool {
+        true
+    }
+    fn eval_h(
+        &mut self,
+        x: Option<&[Number]>,
+        _n: bool,
+        o: Number,
+        _l: Option<&[Number]>,
+        _nl: bool,
+        m: SparsityRequest<'_>,
+    ) -> bool {
+        match m {
+            SparsityRequest::Structure { irow, jcol } => {
+                irow.copy_from_slice(&[0, 1, 1]);
+                jcol.copy_from_slice(&[0, 0, 1]);
+            }
+            SparsityRequest::Values { values } => {
+                self.n_h += 1;
+                let x = x.unwrap();
+                let (r, j, h) = self.resid_jac(x);
+                let mut v = [0.0; 3];
+                for ((ri, ji), hi) in r.iter().zip(&j).zip(&h) {
+                    v[0] += 2.0 * (ji[0] * ji[0] + ri * hi[0]);
+                    v[1] += 2.0 * (ji[1] * ji[0]);
+                    v[2] += 2.0 * (ji[1] * ji[1] + ri * hi[2]);
+                }
+                for k in 0..3 {
+                    values[k] = o * v[k];
+                }
+            }
+        }
+        true
+    }
+    fn intermediate_callback(&mut self, st: IterStats, _d: &IpoptData, _q: &IpoptCq) -> bool {
+        self.iters = st.iter as usize;
+        true
+    }
+    fn finalize_solution(&mut self, s: Solution<'_>, _d: &IpoptData, _q: &IpoptCq) {
+        self.x = s.x.to_vec();
+    }
+}
+
+fn run(
+    f_noise: f64,
+    g_noise: f64,
+    wolfe: bool,
+) -> (
+    ApplicationReturnStatus,
+    usize,
+    usize,
+    usize,
+    usize,
+    Vec<f64>,
+) {
+    let mut app = IpoptApplication::new();
+    app.initialize().unwrap();
+    app.options_mut()
+        .set_integer_value("print_level", 0, true, true)
+        .unwrap();
+    app.options_mut()
+        .set_integer_value("max_iter", 500, true, true)
+        .unwrap();
+    app.options_mut()
+        .set_string_value(
+            "objective_noise_wolfe",
+            if wolfe { "yes" } else { "no" },
+            true,
+            true,
+        )
+        .unwrap();
+    let t = Rc::new(RefCell::new(Fit::new(f_noise, g_noise)));
+    let tnlp: Rc<RefCell<dyn TNLP>> = Rc::clone(&t) as _;
+    let st = app.optimize_tnlp(tnlp);
+    let b = t.borrow();
+    (st, b.iters, b.n_f, b.n_g, b.n_h, b.x.clone())
+}
+
+const X_REF: [f64; 2] = [0.980_747_771_572_5, 1.049_278_138_201_4];
+
+#[test]
+fn noisy_gradient_does_not_cost_a_gradient_per_trial() {
+    for (fnz, gnz) in [(1e-8, 1e-8), (1e-10, 1e-8)] {
+        let (st, it, _nf, ng, nh, x) = run(fnz, gnz, true);
+        assert!(
+            ng <= 3 * nh,
+            "f noise {fnz:e}, g noise {gnz:e}: {ng} gradients for {nh} Hessians ({st:?}, {it} iterations)"
+        );
+        assert!(
+            matches!(
+                st,
+                ApplicationReturnStatus::SolveSucceeded
+                    | ApplicationReturnStatus::SolvedToAcceptableLevel
+            ),
+            "f noise {fnz:e}, g noise {gnz:e}: {st:?}"
+        );
+        for k in 0..2 {
+            assert!((x[k] - X_REF[k]).abs() < 1e-6, "x = {x:?}");
+        }
+    }
+}
+
+#[test]
+fn exact_gradient_slope_test_still_accepts() {
+    // f noisy, gradient exact: the noise-limited mode turns on and its slope
+    // test passes, which is gh#1016's benefit (9 iterations against 16).
+    let (st_on, it_on, ..) = run(1e-8, 0.0, true);
+    let (st_off, it_off, ..) = run(1e-8, 0.0, false);
+    assert!(
+        matches!(st_on, ApplicationReturnStatus::SolveSucceeded),
+        "{st_on:?}"
+    );
+    assert!(
+        matches!(st_off, ApplicationReturnStatus::SolveSucceeded),
+        "{st_off:?}"
+    );
+    assert!(it_on < it_off, "wolfe on {it_on}, off {it_off}");
+}

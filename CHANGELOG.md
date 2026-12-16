@@ -621,6 +621,22 @@ changes.
     23 s.
 
 ### Fixed
+- **The noise-limited line search no longer spends a gradient on every
+  rejected trial (gh#1373).** Once gh#1016's mode is on, a trial the
+  Armijo/filter test rejects is checked against the approximate-Wolfe slope
+  conditions, at one objective gradient per check. When `phi'(0)` sits at
+  the gradient's own noise level, almost every check fails because the
+  slope at the trial is still too steep, so a backtracking sweep cost one
+  gradient per trial. On an ODE-backed 2-parameter fit that was ~7
+  gradients per Hessian and a time-limit exit. A sweep now stops checking
+  once a trial is too steep, since shorter steps along a ray where `phi` is
+  convex are only steeper. On a 2-parameter exponential fit with `1e-8`
+  noise in `f` and `grad f`, exact Hessian: 11539 gradients for 813
+  Hessians before, 1711 for 1000 after. With an exact gradient the slope
+  test still accepts. The fixture sweep diffs empty on both legs, and the
+  one fixture that enters the mode, `scale_audit_retry_meyer3` (exact
+  leg), keeps its trajectory while its slope checks drop from 6340 to 590.
+  `pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`.
 - **`Problem.add_option` sets a value as the type its option is
   registered with.** An `int` for a number option (`tol=1`,
   `bound_relax_factor=0`, `nlp_scaling_max_gradient=100`), a `float` for
