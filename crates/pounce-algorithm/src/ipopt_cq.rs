@@ -755,6 +755,74 @@ impl IpoptCalculatedQuantities {
         rc_from(tmp)
     }
 
+    /// The current slacks with every row that lies strictly inside its
+    /// (relaxed) bounds re-anchored to `d(x)`; rows at or past a bound keep
+    /// their slack. `None` when nothing would move or the vectors are not
+    /// dense.
+    ///
+    /// The slack `s` of an inequality row only stands in for `d(x)`. A row
+    /// strictly inside its bounds is satisfied by `x` alone, so setting its
+    /// slack to `d(x)` removes that row's `d - s` from the primal residual
+    /// without touching `x` or any multiplier. That residual can otherwise keep
+    /// a run from certifying a point at which the user's KKT conditions
+    /// already hold (gh#1366). Whether the moved point passes the check
+    /// (complementarity included, since `s` moves) is for the caller to test.
+    pub(crate) fn curr_s_reanchored_to_d(&self) -> Option<Rc<dyn Vector>> {
+        let iv = self.curr_iv();
+        let d = self.curr_d();
+        let nlp = self.nlp.borrow();
+        let blocked = {
+            let pd_l = nlp.pd_l();
+            let pd_u = nlp.pd_u();
+            // gl = Pdᵀ_l d − d_l, gu = d_u − Pdᵀ_u d  (compressed spaces).
+            let mut gl = Self::calc_slack_l_box(&*pd_l, &*d, nlp.d_l());
+            let mut gu = Self::calc_slack_u_box(&*pd_u, &*d, nlp.d_u());
+            for g in [&mut gl, &mut gu] {
+                let dv = g.as_any_mut().downcast_mut::<DenseVector>()?;
+                let flags: Vec<Number> = dv
+                    .expanded_values()
+                    .iter()
+                    .map(|&v| if v > 0.0 { 0.0 } else { 1.0 })
+                    .collect();
+                dv.set_values(&flags);
+            }
+            let mut blocked = iv.s.make_new();
+            blocked.set(0.0);
+            pd_l.mult_vector(1.0, &*gl, 0.0, &mut *blocked);
+            pd_u.mult_vector(1.0, &*gu, 1.0, &mut *blocked);
+            blocked
+        };
+        drop(nlp);
+        let as_vals = |v: &dyn Vector| {
+            v.as_any()
+                .downcast_ref::<DenseVector>()
+                .map(|dv| dv.expanded_values())
+        };
+        let (s, dv, bl) = (as_vals(&*iv.s)?, as_vals(&*d)?, as_vals(&*blocked)?);
+        let mut moved = false;
+        let new_s: Vec<Number> = s
+            .iter()
+            .zip(&dv)
+            .zip(&bl)
+            .map(|((&si, &di), &b)| {
+                if b == 0.0 && di.is_finite() && si != di {
+                    moved = true;
+                    di
+                } else {
+                    si
+                }
+            })
+            .collect();
+        if !moved {
+            return None;
+        }
+        let mut out = iv.s.make_new();
+        out.as_any_mut()
+            .downcast_mut::<DenseVector>()?
+            .set_values(&new_s);
+        Some(rc_from(out))
+    }
+
     pub fn trial_d_minus_s(&self) -> Rc<dyn Vector> {
         let iv = self.trial_iv();
         let d = self.trial_d();
@@ -4339,5 +4407,69 @@ mod tests {
                 "above-quantum residual must survive at row scaling {k}",
             );
         }
+    }
+
+    // ── gh#1366: re-anchoring inequality slacks to d(x) ──────────────────
+    //
+    // The mock has one inequality row d(x) = x[0] with d ≥ 1 and s = 4.
+    // `curr_s_reanchored_to_d` branches on where d(x) sits relative to the
+    // bounds; each test below takes one branch.
+
+    fn reanchored(nlp: MockNlp, x0: Number) -> Option<Vec<Number>> {
+        let cq = fixture_with_x(nlp, &[x0, 3.0]);
+        cq.curr_s_reanchored_to_d().map(|v| {
+            v.as_any()
+                .downcast_ref::<DenseVector>()
+                .unwrap()
+                .expanded_values()
+        })
+    }
+
+    fn with_upper(nlp: MockNlp, du: Number) -> MockNlp {
+        MockNlp {
+            d_u: dvec(&[du]),
+            pd_u: StdRc::new(ExpansionMatrix::new(ExpansionMatrixSpace::new(
+                1,
+                1,
+                &[0],
+                0,
+            ))),
+            ..nlp
+        }
+    }
+
+    #[test]
+    fn reanchor_moves_a_row_strictly_inside_its_bounds() {
+        // d = 2 > 1: the row is satisfied by x alone, so s goes to d(x).
+        assert_eq!(reanchored(MockNlp::new(), 2.0), Some(vec![2.0]));
+        // Same with a finite upper bound the row also clears.
+        assert_eq!(
+            reanchored(with_upper(MockNlp::new(), 3.0), 2.0),
+            Some(vec![2.0])
+        );
+    }
+
+    #[test]
+    fn reanchor_keeps_a_row_at_its_lower_bound() {
+        // d = 1 = d_l: zero slack to the bound; s is what keeps it interior.
+        assert_eq!(reanchored(MockNlp::new(), 1.0), None);
+    }
+
+    #[test]
+    fn reanchor_keeps_a_row_past_its_lower_bound() {
+        // d = 0.5 < 1: x violates the row, so the slack must not follow it.
+        assert_eq!(reanchored(MockNlp::new(), 0.5), None);
+    }
+
+    #[test]
+    fn reanchor_keeps_a_row_past_its_upper_bound() {
+        // d = 3.5 > d_u = 3, though above d_l: blocked by the upper side.
+        assert_eq!(reanchored(with_upper(MockNlp::new(), 3.0), 3.5), None);
+    }
+
+    #[test]
+    fn reanchor_reports_nothing_when_s_already_equals_d() {
+        // s = 4 = d(x): a move that changes nothing is not offered.
+        assert_eq!(reanchored(MockNlp::new(), 4.0), None);
     }
 }

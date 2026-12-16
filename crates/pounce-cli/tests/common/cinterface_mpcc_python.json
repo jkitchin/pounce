@@ -597,39 +597,39 @@
    "fixture": "opf_vv_lower_knee",
    "options": [],
    "status": "SolveSucceeded",
-   "objective": -0.3954730633597743,
+   "objective": -0.39547306259736587,
    "x": [
-    0.7999999986002522,
-    0.9399999999741856,
-    0.2999999999971592,
-    0.032561776805887954,
-    -0.3954730633597743,
-    1.876608463282568e-14,
-    1.1957421502725641e-13,
-    3.689077849722624e-14,
-    6.75634002114731e-14,
-    5.234361089183536e-14,
-    3.800178403340057e-14,
-    7.160133132437393e-11,
-    0.04000000002593393,
-    0.08000000002585132,
-    0.12000000002588201,
-    0.13000000002586667,
-    0.1800000000258525,
-    -0.18189225903472095,
-    9.383042310509386e-15,
-    5.978710753489572e-14,
-    1.844538923568749e-14,
-    3.378170011766307e-14,
-    2.617180542009669e-14,
-    1.9000891999263925e-14
+    0.7999999978203752,
+    0.9399999999422107,
+    0.29999999977448755,
+    0.03256177673957052,
+    -0.39547306259736587,
+    2.869895655092039e-11,
+    1.0221198817179336e-11,
+    2.010025774741302e-11,
+    7.942342147623612e-12,
+    1.2614681724410879e-11,
+    9.111957730648034e-12,
+    3.559842003683958e-11,
+    0.0400000000680105,
+    0.08000000007788946,
+    0.12000000006573172,
+    0.1300000000704041,
+    0.18000000006690137,
+    -0.18189225888303454,
+    1.4349478275427997e-11,
+    5.110599408584687e-12,
+    1.0050128873716773e-11,
+    3.9711710738142674e-12,
+    6.30734086220585e-12,
+    4.555978865324714e-12
    ],
-   "iteration_count": 8,
+   "iteration_count": 6,
    "complementarity": {
     "strategy": "both",
     "fallback": "Scholtes continuation",
     "reported": "weak_fallback",
-    "summary": "pounce: complementarity: no formulation produced a strongly stationary answer (16 lowered solves, 219 iterations in all); reporting the Scholtes continuation formulation's weakly stationary point (violation = 4.1e-15); 6 pairs, 1 biactive; stationarity: W only (a biactive pair has a wrong-sign multiplier: a branch may still descend).",
+    "summary": "pounce: complementarity: no formulation produced a strongly stationary answer (16 lowered solves, 212 iterations in all); reporting the Scholtes continuation formulation's weakly stationary point (violation = 8.2e-13); 6 pairs, 1 biactive; stationarity: W only (a biactive pair has a wrong-sign multiplier: a branch may still descend).",
     "solves": [
      {
       "stage": "Scholtes continuation",
@@ -655,36 +655,36 @@
       "stage": "Scholtes continuation",
       "tau": 0.1,
       "status": "Solve_Succeeded",
-      "iterations": 27,
-      "max_abs_product": 0.07688767117158957
+      "iterations": 24,
+      "max_abs_product": 0.08409462917111017
      },
      {
       "stage": "Scholtes continuation",
       "tau": 0.01,
       "status": "Solve_Succeeded",
-      "iterations": 23,
-      "max_abs_product": 0.007676591786983555
+      "iterations": 18,
+      "max_abs_product": 0.009718454407787104
      },
      {
       "stage": "Scholtes continuation",
       "tau": 0.001,
       "status": "Solve_Succeeded",
-      "iterations": 24,
-      "max_abs_product": 0.0008948920465358676
+      "iterations": 28,
+      "max_abs_product": 0.0008879467185319608
      },
      {
       "stage": "Scholtes continuation",
       "tau": 0.0001,
       "status": "Solve_Succeeded",
-      "iterations": 17,
-      "max_abs_product": 0.00009999936813076215
+      "iterations": 16,
+      "max_abs_product": 0.00009999942316364181
      },
      {
       "stage": "Scholtes continuation",
       "tau": 0.00001,
       "status": "Solve_Succeeded",
       "iterations": 8,
-      "max_abs_product": 9.999854913205736e-6
+      "max_abs_product": 9.999854913205738e-6
      },
      {
       "stage": "Scholtes continuation",
@@ -698,7 +698,7 @@
       "tau": 1e-7,
       "status": "Solve_Succeeded",
       "iterations": 9,
-      "max_abs_product": 9.998683541515155e-8
+      "max_abs_product": 9.998683541515154e-8
      },
      {
       "stage": "Scholtes continuation",
@@ -736,22 +736,22 @@
      {
       "stage": "branch polish",
       "status": "Solve_Succeeded",
-      "iterations": 8,
-      "max_abs_product": 4.053804014993907e-15
+      "iterations": 6,
+      "max_abs_product": 8.200761960632498e-13
      }
     ],
-    "total_iterations": 219,
-    "max_abs_product": 4.053804014993907e-15,
+    "total_iterations": 212,
+    "max_abs_product": 8.200761960632498e-13,
     "certificate": {
      "class": "W",
      "n_pairs": 6,
      "n_biactive": 1,
      "n_neither": 0,
      "multipliers_unique": false,
-     "residual": 1.1102230246251565e-15,
-     "resid_tol": 0.0011384305381419157,
+     "residual": 1.27675647831893e-15,
+     "resid_tol": 0.0011384305380815966,
      "tight": true,
-     "primal_violation": 4.576816703405484e-11,
+     "primal_violation": 5.088973686895315e-11,
      "feasible": true
     },
     "b_stationarity": {
@@ -763,11 +763,11 @@
     },
     "escapes": 0,
     "lifted": 0,
-    "natural_residual": 5.978710753489572e-14,
+    "natural_residual": 1.4349478275427997e-11,
     "polish": {
      "taken": true,
-     "residual_before": 0.00007837004978165345,
-     "residual_after": 5.978710753489572e-14,
+     "residual_before": 0.00007837004978165876,
+     "residual_after": 1.4349478275427997e-11,
      "reason": null
     },
     "polish_threshold": 1e-7
@@ -1525,46 +1525,46 @@
     "hessian_approximation=limited-memory"
    ],
    "status": "SolveSucceeded",
-   "objective": -0.39546823927205776,
+   "objective": -0.39546827432831755,
    "x": [
-    0.7999950864175972,
-    0.9399999113904572,
-    0.29999999998226035,
-    0.0325613227159806,
-    -0.39546823927205776,
-    4.747013926486153e-15,
-    3.0787814966926403e-12,
-    4.942420282246776e-12,
-    1.0523061747146132e-23,
-    2.6265050410659265e-11,
-    3.429327029629469e-12,
-    8.865411771162301e-8,
-    0.0400000886126214,
-    0.080000088614485,
-    0.12000008860954282,
-    0.13000008863580778,
-    0.18000008861297215,
-    -0.18189261139959043,
-    2.3986844314606416e-15,
-    1.5393907477395387e-12,
-    2.471210138604944e-12,
-    5.261530871472955e-24,
-    1.3132525202699403e-11,
-    1.7146635134196202e-12
+    0.7999951221391914,
+    0.9399999120142563,
+    0.2999999998703419,
+    0.03256132602185676,
+    -0.39546827432831755,
+    3.242160804782082e-16,
+    1.6258513191082123e-19,
+    2.0278561779841336e-17,
+    1.6258513190758805e-19,
+    8.33460023743889e-18,
+    6.020074721403618e-18,
+    8.953637774206682e-8,
+    0.040000087985743685,
+    0.08000008798574372,
+    0.1200000879857437,
+    0.13000008798574372,
+    0.1800000879857439,
+    -0.1818926086090365,
+    1.6210773881346894e-16,
+    8.129256591986095e-20,
+    1.0139280885486635e-17,
+    8.129256591824517e-20,
+    4.1673001168970275e-18,
+    3.0100373593854716e-18
    ],
-   "iteration_count": 13,
+   "iteration_count": 10,
    "complementarity": {
     "strategy": "both",
     "fallback": "Scholtes continuation",
     "reported": "weak_fallback",
-    "summary": "pounce: complementarity: no formulation produced a strongly stationary answer (16 lowered solves, 506 iterations in all); reporting the Scholtes continuation formulation's weakly stationary point (violation = 1.7e-12); 6 pairs, 1 biactive; stationarity: W only (a biactive pair has a wrong-sign multiplier: a branch may still descend).",
+    "summary": "pounce: complementarity: no formulation produced a strongly stationary answer (16 lowered solves, 933 iterations in all); reporting the Scholtes continuation formulation's weakly stationary point (violation = 8.1e-19); 6 pairs, 1 biactive; stationarity: W only (a biactive pair has a wrong-sign multiplier: a branch may still descend).",
     "solves": [
      {
       "stage": "Scholtes continuation",
       "tau": 1.0,
       "status": "Solve_Succeeded",
-      "iterations": 30,
-      "max_abs_product": 0.7574001610298289
+      "iterations": 28,
+      "max_abs_product": 0.7573978385242904
      },
      {
       "stage": "Scholtes continuation",
@@ -1576,29 +1576,29 @@
      {
       "stage": "Scholtes continuation",
       "status": "Solved_To_Acceptable_Level",
-      "iterations": 96,
-      "max_abs_product": 6.977015714383089e-34
+      "iterations": 105,
+      "max_abs_product": 2.2929069435972516e-31
      },
      {
       "stage": "Scholtes continuation",
       "tau": 0.1,
       "status": "Solve_Succeeded",
       "iterations": 11,
-      "max_abs_product": 0.08638764855155501
+      "max_abs_product": 0.08638816198667267
      },
      {
       "stage": "Scholtes continuation",
       "tau": 0.01,
       "status": "Solve_Succeeded",
       "iterations": 8,
-      "max_abs_product": 0.00982968194137127
+      "max_abs_product": 0.009829676862829196
      },
      {
       "stage": "Scholtes continuation",
       "tau": 0.001,
       "status": "Solve_Succeeded",
       "iterations": 13,
-      "max_abs_product": 0.0008539844112941274
+      "max_abs_product": 0.0008539830625154394
      },
      {
       "stage": "Scholtes continuation",
@@ -1626,20 +1626,20 @@
       "tau": 1e-7,
       "status": "Solve_Succeeded",
       "iterations": 15,
-      "max_abs_product": 9.99998683191337e-8
+      "max_abs_product": 9.999986831913368e-8
      },
      {
       "stage": "Scholtes continuation",
       "tau": 1e-8,
       "status": "Solve_Succeeded",
       "iterations": 19,
-      "max_abs_product": 9.999958635873533e-9
+      "max_abs_product": 9.999958635873531e-9
      },
      {
       "stage": "Scholtes continuation",
-      "status": "Search_Direction_Becomes_Too_Small",
-      "iterations": 77,
-      "max_abs_product": 2.264567561390725e-21
+      "status": "Maximum_Iterations_Exceeded",
+      "iterations": 500,
+      "max_abs_product": 1.9930440130762414e-20
      },
      {
       "stage": "exact product",
@@ -1664,12 +1664,12 @@
      {
       "stage": "branch polish",
       "status": "Solve_Succeeded",
-      "iterations": 13,
-      "max_abs_product": 1.707229440362902e-12
+      "iterations": 10,
+      "max_abs_product": 8.111433629511003e-19
      }
     ],
-    "total_iterations": 506,
-    "max_abs_product": 1.707229440362902e-12,
+    "total_iterations": 933,
+    "max_abs_product": 8.111433629511003e-19,
     "certificate": {
      "class": "W",
      "n_pairs": 6,
@@ -1677,9 +1677,9 @@
      "n_neither": 0,
      "multipliers_unique": false,
      "residual": 6.106226635438361e-16,
-     "resid_tol": 0.0011384304349071283,
+     "resid_tol": 0.001138430435608532,
      "tight": true,
-     "primal_violation": 4.45702363904843e-11,
+     "primal_violation": 1.5506337325277286e-9,
      "feasible": true
     },
     "b_stationarity": {
@@ -1691,11 +1691,11 @@
     },
     "escapes": 0,
     "lifted": 0,
-    "natural_residual": 1.3132525202699403e-11,
+    "natural_residual": 1.6210773881346894e-16,
     "polish": {
      "taken": true,
-     "residual_before": 0.00007837073704514712,
-     "residual_after": 1.3132525202699403e-11,
+     "residual_before": 0.00007837073704513652,
+     "residual_after": 1.6210773881346894e-16,
      "reason": null
     },
     "polish_threshold": 1e-7
