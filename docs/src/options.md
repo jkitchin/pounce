@@ -507,6 +507,27 @@ Where `delta_c` is the right remedy this never fires: on `eigena2` and
 (`maybe_withdraw_delta_c`) and
 `dev-notes/issue-592-restart-non-idempotence.md`.
 
+### Certifying through slack lag (`slack_reanchor`)
+
+The interior-point method keeps a slack `s` for every inequality row and
+tests convergence on `max(|c(x)|, |d(x) - s|)`. On a row far from its
+bound the barrier multiplier is about `mu / gap`, so almost nothing pulls
+`s` toward `d(x)`, and the slack can lag by `1e-4` to `1e-1` after every
+condition you asked for (constraint violation, dual infeasibility,
+complementarity) is met. The solve then keeps iterating at an optimal
+point, and on a badly conditioned model it can wander off it (gh#1366:
+`nql180` failed or succeeded depending on the `.nl` variable order).
+
+With `slack_reanchor=yes` (the default), when the user-facing constraint
+violation is within `constr_viol_tol` but the internal one is not, the
+convergence check sets `s = d(x)` on every row strictly inside its
+(relaxed) bounds and tests again. If the moved point certifies, the solve
+stops there; if not, the original iterate is put back exactly, so the
+trajectory is the same as with `slack_reanchor=no`. `x` and the
+multipliers are never changed, and rows at or past a bound keep their
+slack. Restoration's inner solve never re-anchors: its convergence check
+reports that a phase ended, not that the KKT conditions hold.
+
 ### Budgeting the slack perturbation (`perturb_slack_max_rows`, `perturb_slack_fact`)
 
 POUNCE extensions; not upstream Ipopt options. Defaults `1000` and `1`.
