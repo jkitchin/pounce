@@ -667,6 +667,25 @@ changes.
   one fixture that enters the mode, `scale_audit_retry_meyer3` (exact
   leg), keeps its trajectory while its slope checks drop from 6340 to 590.
   `pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`.
+- **`minimize(..., solver_selection="socp")` solves a convex QCQP whose
+  quadratic constraint has a rank-deficient `Q` (gh#1368).** The constraint
+  Hessian is finite-differenced from `jac`, so it is ~1e-10 off, and the
+  factor's `1e-12·max_diag` rank cutoff kept a noise-sized pivot along
+  `null(Q)`. The centring step (gh#1041) then put the part of the linear
+  term outside `range(Q)` on that row, as an offset of ~3e5, and the conic
+  solver returned `numerical_failure` at an infeasible point; `auto` hid it
+  by falling back to the NLP arm. Rows with an analytic `jac` are now
+  differenced with the wide, box-kept stencil that gh#1169 gave the other
+  rows. A quadratic's Jacobian is affine, so that is exact up to roundoff:
+  the Hessian error drops from ~3e-11 to ~1e-15. Non-quadratic rows are
+  still rejected by the constancy and held-out gates. On 900 random
+  integer-data QCQPs (n = 2–4, box [-5, 5]), forced `socp` went from 33
+  failures to none, with every objective matching the NLP arm. The rank
+  cutoff stays relative, as in the CLI: a floor at the measured noise was
+  tried and cut genuine curvature (`x0² + 1e-6·x1² ≤ 1` with a float32
+  `jac` reported `f = −10000` at violation 99 as success). The router's
+  stencils no longer print numpy warnings when they step outside a `jac`'s
+  domain.
 - **`curve_fit` no longer steps into a region where the model's derivatives
   blow up, and no longer raises from the covariance after a failed solve
   (gh#1369).** On ODE- or Newton-backed models the line search accepted a
