@@ -20,7 +20,6 @@ authors:
     orcid: 0000-0002-3494-1621
     affiliation: 2
   - name: Richard Pattison
-    # TODO(Pattison): ORCID and affiliation.
     orcid: 0009-0005-9908-1334
     affiliation: 3
   - name: David E. Bernal Neira
