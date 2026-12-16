@@ -667,8 +667,9 @@ const FXG: &str = "g3 1 1 0\t# 3 vars one fixed, objective flat only at the star
 /// A stage that runs and does not promote must leave everything the user
 /// reads exactly as `square_system_recovery=no` leaves it: the `.sol`
 /// byte-for-byte, and the JSON statistics and linear-solver summary up to
-/// wall-clock fields. Only `second_opinion` may differ — it records that the
-/// stage ran.
+/// what the run cost: wall-clock fields and, since gh#1373, the evaluation
+/// counts, which include the stage's own calls on the model. Only
+/// `second_opinion` may differ otherwise — it records that the stage ran.
 ///
 /// Mutation-checked: calling `finalize_solution` on the `∇f`-rejection path
 /// of `square_system::run` (so a rejected point still reaches the TNLP)
@@ -685,7 +686,7 @@ fn a_stage_that_does_not_promote_changes_nothing_the_user_reads() {
     fn untimed(v: &serde_json::Value) -> serde_json::Value {
         let mut v = v.clone();
         if let Some(o) = v.as_object_mut() {
-            o.retain(|k, _| !k.ends_with("_secs") && !k.contains("time"));
+            o.retain(|k, _| !k.ends_with("_secs") && !k.contains("time") && !k.ends_with("_evals"));
         }
         v
     }
@@ -696,6 +697,24 @@ fn a_stage_that_does_not_promote_changes_nothing_the_user_reads() {
             "{block} differs"
         );
     }
+    // The cost side: the stage's evaluations are reported, never fewer.
+    let evals = |r: &serde_json::Value| -> Vec<i64> {
+        [
+            "num_obj_evals",
+            "num_obj_grad_evals",
+            "num_constr_evals",
+            "num_constr_jac_evals",
+            "num_hess_evals",
+        ]
+        .iter()
+        .map(|k| r["statistics"][*k].as_i64().expect(k))
+        .collect()
+    };
+    let (e_on, e_off) = (evals(&on.report), evals(&off.report));
+    assert!(
+        e_on.iter().zip(&e_off).all(|(a, b)| a >= b) && e_on != e_off,
+        "the stage's evaluations must be counted: on {e_on:?}, off {e_off:?}"
+    );
 }
 
 /// Gradient-based row scaling with a row of `‖∇c_0‖∞ = 4000`, its maximum
