@@ -967,6 +967,15 @@ Three things bound what this can do:
 * **A genuine stall flattens.** When the iterate, the objective and the
   error are all pinned — the case the acceptable-level exit exists for —
   the window is flat and termination happens as before.
+* **It stands aside on a noise-limited objective (gh#1373).** Once the line
+  search has found that the objective's evaluation noise exceeds the
+  decrease a step can deliver (`objective_noise_wolfe`, gh#1016), and the
+  error has set no new low for a whole window, the streak's movement is
+  noise, which no number of iterations settles. The count alone decides
+  there, as in upstream Ipopt. An error that still falls keeps the test
+  in force: gh#1016's own case, an objective limited by round-off with an
+  exact gradient, still runs on to a strict certificate. Before this, an
+  ODE-backed fit sat at its minimum until its time limit.
 
 Set `acceptable_progress_kappa = 0` to switch the progress test off and
 restore upstream Ipopt's bare consecutive-count criterion. Widening

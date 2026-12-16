@@ -1911,6 +1911,8 @@ impl AlgorithmBuilder {
                 acceptable_progress_kappa: self.conv_check.acceptable_progress_kappa,
                 acceptable_window: std::collections::VecDeque::new(),
                 acceptable_progress_refusals: 0,
+                acceptable_streak_best_err: Number::INFINITY,
+                acceptable_streak_best_age: 0,
                 dual_inf_scale_kappa: self.conv_check.dual_inf_scale_kappa,
                 dual_floor_reported: false,
                 veto_fired: false,

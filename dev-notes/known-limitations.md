@@ -12,6 +12,58 @@ merges.
 
 ---
 
+## Noisy evaluations: two cases the gh#1373 stopping fix does not reach
+
+### What is wrong
+
+gh#1373 lets a noise-limited solve stop at its minimum: once gh#1016's
+noise-limited line-search mode is on and the error has set no new low for a
+whole window, the gh #533 progress test stands aside and the acceptable-level
+count decides. Two noisy cases still run to
+`max_iter` at the right point:
+
+1. **Gradient noise above `acceptable_tol`.** The NLP error at the minimum
+   is the gradient's noise. When that is above `acceptable_tol` (1e-6), no
+   iterate enters the acceptable band, so there is no streak to stop on.
+2. **Noise in the gradient only.** With an exact objective the line search
+   never enters the noise-limited mode, so the progress test still judges the
+   streak. The error wanders across the band with the gradient's noise and
+   the test refuses until its 1000-refusal budget, or `max_iter`, runs out.
+   The refused certificate is honoured at the end, so the status is
+   `Solved_To_Acceptable_Level`; the cost is iterations.
+
+### How big
+
+On the 2-parameter, 30-residual exponential fit in
+`crates/pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`
+(relative noise in `f` / `grad f`, exact Hessian, default options,
+`max_iter=500`), measured on the gh#1373 branch:
+
+| noise f / g  | status                          | iterations | gradients / Hessians | inf_du at the end |
+|--------------|---------------------------------|------------|----------------------|-------------------|
+| 1e-7 / 1e-7  | `Maximum_Iterations_Exceeded`   | 500        | 1824 / 1000          | 0.85e-6 to 4.5e-6 |
+| 1e-12 / 3e-8 | `Solved_To_Acceptable_Level`    | 500        | 1012 / 1000          | inside the band   |
+
+The 1e-7 / 1e-7 run ends within 1e-7 of the reference point. The neighbouring
+1e-8 / 1e-8 case stops at iteration 32.
+
+### What was tried
+
+Nothing beyond the gh#1373 fix. Case 1 needs a stopping test that measures
+the gradient's noise and accepts an error at that level, which nothing in
+the solver estimates today. Case 2 needs the progress test to tell a
+gradient-noise wander from `kissing`'s genuine one (gh #533), which on the
+evidence in hand look alike: a spread of a few `1e-7` inside the band.
+
+### How to tell whether a fix works
+
+Both rows above stop within a few dozen iterations at the reference point,
+while gh #533's `kissing` and `NARX_CFy` cases still refuse, and
+`a_wandering_streak_refuses_acceptable_termination` in
+`crates/pounce-algorithm/src/conv_check/opt_error.rs` still passes.
+
+---
+
 ## MPCC: `complementarity_lift=auto` leaves the startup column unlifted, and the declared route does not answer (gh#776)
 
 ### What is wrong

@@ -1555,6 +1555,9 @@ impl BacktrackingLineSearch {
         // step.
         if self.noise_limit_detected {
             self.objective_noise_limited = true;
+            // gh#1373: the convergence check needs to know too (see
+            // `IpoptData::objective_noise_limited`).
+            data.borrow_mut().objective_noise_limited = true;
             tracing::info!(
                 phi,
                 d_phi,

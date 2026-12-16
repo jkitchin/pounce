@@ -685,7 +685,38 @@ changes.
   test still accepts. The fixture sweep diffs empty on both legs, and the
   one fixture that enters the mode, `scale_audit_retry_meyer3` (exact
   leg), keeps its trajectory while its slope checks drop from 6340 to 590.
+  Those counts are from before the stopping fix in the next entry, which
+  ends both runs at iteration 32.
   `pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`.
+- **A noise-limited solve stops at its minimum instead of running to the
+  iteration or time limit (gh#1373).** The gh #533 progress test refuses an
+  acceptable-level stop while the NLP error is still moving across the band.
+  Once gh#1016's noise-limited mode is on, that movement is evaluation
+  noise, and more iterations cannot settle it. So the test refused every
+  streak until its 1000-refusal budget ran out, while the iterate sat at the
+  minimum. The reporter's ODE-backed fit matched scipy's TRF minimum to
+  every printed digit and ran on to its time limit. The test now stands
+  aside once the line search has found the objective noise-limited and the
+  error has set no new low for a whole window (`acceptable_iter` iterates),
+  which restores upstream Ipopt's count-only acceptable rule there. The
+  second condition matters: on gh#1016's own L-BFGS dense quadratic the
+  objective is round-off-limited but the gradient is exact, and the error
+  keeps falling to a strict certificate; standing aside on the mode alone
+  turned that into `Solved_To_Acceptable_Level`, and with both conditions
+  its iteration counts are unchanged (86, 390, 479). On the
+  2-parameter exponential fit, exact Hessian, default options, 500-iteration
+  cap:
+  - `1e-8` noise in `f` and `grad f`: 500 iterations and 1711 gradients for
+    1000 Hessians before (`Solved_To_Acceptable_Level` at the cap), 32
+    iterations and 97 for 61 after.
+  - `1e-10` / `1e-8`: 149 iterations through the mu-strategy fallback, 1122
+    gradients for 650 Hessians, `Solve_Succeeded`; after, 32 iterations, 96
+    for 61, `Solved_To_Acceptable_Level`, the same point to 5e-8.
+  The fixture sweep diffs empty on both legs: no fixture reaches an
+  acceptable-level streak with the mode on. A solve whose gradient noise
+  lifts the error above `acceptable_tol`, or whose noise is in the gradient
+  only (the mode never turns on), still runs on: see
+  `dev-notes/known-limitations.md`.
 - **`minimize(..., solver_selection="socp")` solves a convex QCQP whose
   quadratic constraint has a rank-deficient `Q` (gh#1368).** The constraint
   Hessian is finite-differenced from `jac`, so it is ~1e-10 off, and the

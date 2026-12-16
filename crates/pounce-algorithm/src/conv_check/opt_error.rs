@@ -80,6 +80,13 @@ pub struct OptErrorConvCheck {
     /// which the test stands aside and the streak terminates as it would
     /// without it.
     pub acceptable_progress_refusals: Index,
+    /// Lowest NLP error seen in the current acceptable-level streak, and how
+    /// many qualifying iterates have passed since it was last lowered
+    /// (gh#1373). Reset whenever the streak breaks. Read only on a solve
+    /// whose objective is noise-limited: see [`Self::note_acceptable`].
+    pub acceptable_streak_best_err: Number,
+    /// See [`Self::acceptable_streak_best_err`].
+    pub acceptable_streak_best_age: usize,
     /// Safety factor on the scale-relative floor the **strict** gate judges
     /// `dual_inf` against (gh #532); see [`Self::dual_inf_bound`]. `0` disables
     /// the floor, restoring upstream Ipopt's bare-absolute `dual_inf_tol`.
@@ -302,6 +309,8 @@ impl Default for OptErrorConvCheck {
             // conservative end of the range.
             acceptable_progress_kappa: 1e-1,
             acceptable_window: std::collections::VecDeque::new(),
+            acceptable_streak_best_err: Number::INFINITY,
+            acceptable_streak_best_age: 0,
             acceptable_progress_refusals: 0,
             dual_inf_scale_kappa: 1.0,
             dual_floor_reported: false,
@@ -645,20 +654,34 @@ impl OptErrorConvCheck {
     /// [`Self::streak_has_flattened`]. Everything about the count is unchanged
     /// by it: the streak advances on the band test alone, so a progress refusal
     /// still records exactly the iterate the unvetoed run would have returned.
+    ///
+    /// `noise_limited` (gh#1373) says the line search has entered gh#1016's
+    /// noise-limited mode on this solve. The progress test then stands aside
+    /// once a whole window has passed without a new lowest error, and the
+    /// streak terminates as upstream's does: see the comment at the test.
     fn note_acceptable(
         &mut self,
         acceptable_now: bool,
         masked: bool,
+        noise_limited: bool,
         nlp_err: Number,
         curr_f: Number,
     ) -> bool {
         if !acceptable_now {
             self.acceptable_count = 0;
             self.acceptable_window.clear();
+            self.acceptable_streak_best_err = Number::INFINITY;
+            self.acceptable_streak_best_age = 0;
             return false;
         }
         self.acceptable_count += 1;
         self.push_progress_sample(nlp_err, curr_f);
+        if nlp_err < self.acceptable_streak_best_err {
+            self.acceptable_streak_best_err = nlp_err;
+            self.acceptable_streak_best_age = 0;
+        } else {
+            self.acceptable_streak_best_age += 1;
+        }
         if self.acceptable_count < self.acceptable_iter {
             return false;
         }
@@ -672,7 +695,41 @@ impl OptErrorConvCheck {
         // has stopped moving. Refuse the termination while the window shows it
         // has not, and let the run continue — the refusal is recorded, so a run
         // that goes nowhere still ends at this point under this status.
-        if !self.streak_has_flattened()
+        //
+        // gh#1373: not once the objective is noise-limited AND the error has
+        // stopped making new lows. With gh#1016's mode on, the objective's
+        // spread across the window is evaluation noise, so the objective
+        // signal says nothing; and when the gradient is noisy too, the
+        // error's spread is that noise re-sampled at each iterate. Neither
+        // shrinks with more iterations, so the test refused every streak
+        // until its budget of ACCEPTABLE_PROGRESS_MAX_REFUSALS ran out: an
+        // ODE-backed fit sat at the minimum, inside the band, until its time
+        // limit, and a noisy reproducer cycled at its optimum to `max_iter`.
+        //
+        // The mode alone is not enough to stand aside. On gh#1016's own case
+        // (an L-BFGS dense quadratic whose `f` is round-off-limited) the
+        // gradient is exact, the slope test keeps the solve descending, and
+        // the error keeps falling to a strict certificate: there the bet
+        // gh #533 makes is still right. What tells the two apart is whether
+        // the error still sets new lows. A whole window (the streak's own
+        // length) without one is the noise floor, and the count decides, as
+        // in upstream Ipopt.
+        let flattened = self.streak_has_flattened();
+        let noise_settled =
+            noise_limited && self.acceptable_streak_best_age >= self.progress_window_len();
+        if !flattened && noise_settled {
+            tracing::info!(
+                nlp_err,
+                obj = curr_f,
+                acceptable_tol = self.acceptable_tol,
+                "acceptable-level termination with the error still moving across the band: \
+                 the objective is noise-limited (gh#1016) and the error has set no new low \
+                 in a whole window, so the movement is evaluation noise and more \
+                 iterations cannot settle it (gh#1373)"
+            );
+        }
+        if !flattened
+            && !noise_settled
             && self.acceptable_progress_refusals < ACCEPTABLE_PROGRESS_MAX_REFUSALS
         {
             if !self.acceptable_veto_fired {
@@ -1251,7 +1308,8 @@ impl ConvCheck for OptErrorConvCheck {
         if rel_veto_blocked {
             self.rel_infeas_extra_iters += 1;
         }
-        if self.note_acceptable(acceptable_now, masked, nlp_err, curr_f) {
+        let noise_limited = data.borrow().objective_noise_limited;
+        if self.note_acceptable(acceptable_now, masked, noise_limited, nlp_err, curr_f) {
             return ConvergenceStatus::ConvergedToAcceptable;
         }
         if iter_count >= self.max_iter {
@@ -1760,14 +1818,14 @@ mod tests {
         // 14 qualifying iterates while unmasked: no termination yet.
         for i in 0..14 {
             assert!(
-                !c.note_acceptable(true, false, ERR, OBJ),
+                !c.note_acceptable(true, false, false, ERR, OBJ),
                 "terminated early at {i}"
             );
         }
         // The 15th qualifies too, but the veto is now engaged. The streak must
         // be honoured — recorded as a refused termination, not discarded.
         assert!(
-            !c.note_acceptable(true, true, ERR, OBJ),
+            !c.note_acceptable(true, true, false, ERR, OBJ),
             "a masked iterate must not terminate the run"
         );
         assert!(
@@ -1789,10 +1847,10 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..14 {
-            assert!(!c.note_acceptable(true, true, ERR, OBJ));
+            assert!(!c.note_acceptable(true, true, false, ERR, OBJ));
         }
         assert!(
-            c.note_acceptable(true, false, ERR, OBJ),
+            c.note_acceptable(true, false, false, ERR, OBJ),
             "the veto lifted with the streak already at 14; the 15th qualifying iterate \
              must terminate exactly as it would without the mechanism"
         );
@@ -1802,8 +1860,8 @@ mod tests {
             acceptable_iter: 3,
             ..Default::default()
         };
-        assert!(!c.note_acceptable(true, false, ERR, OBJ));
-        assert!(!c.note_acceptable(false, true, ERR, OBJ));
+        assert!(!c.note_acceptable(true, false, false, ERR, OBJ));
+        assert!(!c.note_acceptable(false, true, false, ERR, OBJ));
         assert_eq!(
             c.acceptable_count, 0,
             "a non-qualifying iterate resets the streak"
@@ -1812,10 +1870,10 @@ mod tests {
             c.acceptable_window.is_empty(),
             "and clears the streak window"
         );
-        assert!(!c.note_acceptable(true, false, ERR, OBJ));
-        assert!(!c.note_acceptable(true, false, ERR, OBJ));
+        assert!(!c.note_acceptable(true, false, false, ERR, OBJ));
+        assert!(!c.note_acceptable(true, false, false, ERR, OBJ));
         assert!(
-            c.note_acceptable(true, false, ERR, OBJ),
+            c.note_acceptable(true, false, false, ERR, OBJ),
             "3 consecutive qualifying iterates terminate"
         );
     }
@@ -1838,7 +1896,7 @@ mod tests {
         };
         for (i, &err) in kissing_tail.iter().enumerate() {
             assert!(
-                !c.note_acceptable(true, false, err, 1.0000011),
+                !c.note_acceptable(true, false, false, err, 1.0000011),
                 "the streak must not terminate at iterate {i}: the error is still \
                  wandering across the acceptable band"
             );
@@ -1860,12 +1918,90 @@ mod tests {
         // window has slid clear of the wandering tail — and the streak
         // terminates exactly as it would have without the mechanism.
         for _ in 0..2 {
-            assert!(!c.note_acceptable(true, false, 4.15e-07, 1.0000011));
+            assert!(!c.note_acceptable(true, false, false, 4.15e-07, 1.0000011));
         }
         assert!(
-            c.note_acceptable(true, false, 4.15e-07, 1.0000011),
+            c.note_acceptable(true, false, false, 4.15e-07, 1.0000011),
             "a window of four identical iterates is settled; nothing is left to refuse"
         );
+    }
+
+    /// gh#1373. A streak wandering across the band on a solve whose objective
+    /// is noise-limited (gh#1016), and whose error has stopped setting new
+    /// lows: the wander is evaluation noise, more iterations cannot settle it,
+    /// and the streak terminates once a whole window passes without a new low.
+    /// The branches it is told apart from are below: the same cycle without
+    /// the noise flag, and a noise-limited streak whose error still falls.
+    #[test]
+    fn a_noise_limited_streak_terminates_once_the_error_stops_falling() {
+        // The noisy reproducer's cycle at its optimum
+        // (`tests/issue_1373_noise_wolfe_gradient_count.rs`): inf_du
+        // 5.03e-07 → 1.22e-07 → 5.29e-07 → 3.60e-07, spread 4.1e-07 against a
+        // flat bar of 1e-07, repeating.
+        let noisy_cycle = [5.03e-07, 1.22e-07, 5.29e-07, 3.60e-07];
+        let f = 1.112_046_2e-3;
+        let mut c = OptErrorConvCheck {
+            acceptable_iter: 4,
+            ..Default::default()
+        };
+        let mut terminated_at = None;
+        for (k, &err) in noisy_cycle.iter().cycle().take(40).enumerate() {
+            if c.note_acceptable(true, false, true, err, f) {
+                terminated_at = Some(k);
+                break;
+            }
+        }
+        // The lowest error, 1.22e-7, is set at k = 1; a window of four
+        // iterates without a new low has passed at k = 5. The streak reached
+        // its count at k = 3, so k = 3 and k = 4 are refused.
+        assert_eq!(terminated_at, Some(5));
+        assert_eq!(c.acceptable_progress_refusals, 2);
+
+        // Without the noise flag the same cycle refuses for as long as it runs.
+        let mut c = OptErrorConvCheck {
+            acceptable_iter: 4,
+            ..Default::default()
+        };
+        for &err in noisy_cycle.iter().cycle().take(40) {
+            assert!(!c.note_acceptable(true, false, false, err, f));
+        }
+        assert_eq!(c.acceptable_progress_refusals, 37);
+
+        // The flag does not bypass the masked-scale veto (gh #200).
+        let mut c = OptErrorConvCheck {
+            acceptable_iter: 4,
+            ..Default::default()
+        };
+        for &err in noisy_cycle.iter().cycle().take(40) {
+            assert!(!c.note_acceptable(true, true, true, err, f));
+        }
+        assert!(c.masked_acceptable_veto_fired);
+    }
+
+    /// gh#1373, the branch gh#1016's own case takes: the objective is
+    /// noise-limited but the gradient is exact, and the error, wandering by
+    /// more than the flat bar, keeps setting new lows on its way to a strict
+    /// certificate. The progress test must still refuse there.
+    #[test]
+    fn a_noise_limited_streak_whose_error_still_falls_is_refused() {
+        let mut c = OptErrorConvCheck {
+            acceptable_iter: 4,
+            ..Default::default()
+        };
+        // Falling, with a bounce of 3e-7 every other iterate: spread above the
+        // 1e-7 bar in every window, and a new low every second iterate.
+        let mut err: Number = 9.9e-7;
+        for k in 0..30 {
+            let e = if k % 2 == 0 { err } else { err + 3e-7 };
+            assert!(
+                !c.note_acceptable(true, false, true, e.min(9.9e-7), 1.0),
+                "iterate {k}: the error is still falling"
+            );
+            if k % 2 == 0 {
+                err *= 0.8;
+            }
+        }
+        assert!(c.acceptable_progress_refusals > 0);
     }
 
     /// The other reported signal: `NARX_CFy`'s objective was still descending
@@ -1883,7 +2019,7 @@ mod tests {
         let objs = [8.6592e-03, 8.6588e-03, 8.6584e-03, 8.6580e-03];
         for (i, &f) in objs.iter().enumerate() {
             assert!(
-                !c.note_acceptable(true, false, 1.5e-07, f),
+                !c.note_acceptable(true, false, false, 1.5e-07, f),
                 "the streak must not terminate at iterate {i}: the objective is still \
                  descending"
             );
@@ -1902,7 +2038,7 @@ mod tests {
         };
         let kissing_tail = [3.35e-08, 8.18e-08, 1.08e-07, 4.15e-07];
         for (i, &err) in kissing_tail.iter().enumerate() {
-            let terminated = c.note_acceptable(true, false, err, 1.0000011);
+            let terminated = c.note_acceptable(true, false, false, err, 1.0000011);
             assert_eq!(
                 terminated,
                 i == 3,
@@ -1926,7 +2062,7 @@ mod tests {
         let mut terminated_at = None;
         for k in 0..(ACCEPTABLE_PROGRESS_MAX_REFUSALS + 10) {
             let err = if k % 2 == 0 { 1e-7 } else { 9e-7 };
-            if c.note_acceptable(true, false, err, 1.0) {
+            if c.note_acceptable(true, false, false, err, 1.0) {
                 terminated_at = Some(k);
                 break;
             }
@@ -1951,15 +2087,15 @@ mod tests {
             ..Default::default()
         };
         // Entering the band while still descending: refused.
-        assert!(!c.note_acceptable(true, false, 9e-7, 1.0));
-        assert!(!c.note_acceptable(true, false, 5e-7, 1.0));
-        assert!(!c.note_acceptable(true, false, 2e-7, 1.0));
+        assert!(!c.note_acceptable(true, false, false, 9e-7, 1.0));
+        assert!(!c.note_acceptable(true, false, false, 5e-7, 1.0));
+        assert!(!c.note_acceptable(true, false, false, 2e-7, 1.0));
         assert!(c.acceptable_veto_fired);
         // Then it plateaus. Two iterates later the descent has slid out of the
         // three-long window and the solve is judged settled.
-        assert!(!c.note_acceptable(true, false, 2e-7, 1.0));
+        assert!(!c.note_acceptable(true, false, false, 2e-7, 1.0));
         assert!(
-            c.note_acceptable(true, false, 2e-7, 1.0),
+            c.note_acceptable(true, false, false, 2e-7, 1.0),
             "the window must slide, or an early transient blocks every later termination"
         );
     }
@@ -1973,7 +2109,7 @@ mod tests {
             acceptable_iter: 1,
             ..Default::default()
         };
-        assert!(c.note_acceptable(true, false, 4.15e-07, 1.0));
+        assert!(c.note_acceptable(true, false, false, 4.15e-07, 1.0));
         assert!(!c.acceptable_veto_fired);
     }
 
@@ -1986,9 +2122,9 @@ mod tests {
                 acceptable_iter: 2,
                 ..Default::default()
             };
-            assert!(!c.note_acceptable(true, false, bad, 1.0));
+            assert!(!c.note_acceptable(true, false, false, bad, 1.0));
             assert!(
-                c.note_acceptable(true, false, 1e-7, 1.0),
+                c.note_acceptable(true, false, false, 1e-7, 1.0),
                 "a {bad} sample in the window must not be treated as a progress signal"
             );
         }

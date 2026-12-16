@@ -18,8 +18,23 @@
 //! once a trial is too steep, since shorter steps along a convex ray are only
 //! steeper: 1711 / 1000 and 1122 / 650 respectively.
 //!
+//! Those runs set `acceptable_iter = 0`, which keeps the solve in the
+//! noise-limited regime for all 500 iterations: that is where the line-search
+//! fix acts, so it is where its test has to look.
+//!
 //! `reported_counts_are_the_model_s` pins the reporting fix found while
 //! measuring this: the evaluation counts are the run's, not one attempt's.
+//!
+//! `a_noise_limited_solve_stops_at_the_minimum` pins the stopping fix. At
+//! default options both noisy runs sat at the minimum from about iteration 6,
+//! with `inf_du` cycling between 1.2e-7 and 5.3e-7: under `acceptable_tol`,
+//! over `tol`. The gh #533 progress test read that cycle as a streak still
+//! moving across the acceptable band and refused every termination, so the
+//! 1e-8 / 1e-8 run went to `max_iter` (500 iterations, 1711 gradients) and the
+//! 1e-10 / 1e-8 run to 149 via the mu-strategy fallback (1122 gradients). With
+//! the test standing aside once the objective is noise-limited and the error
+//! has set no new low for a whole window, both stop at iteration 32 with about
+//! 97 gradients for 61 Hessians (both attempts), at the same point.
 //!
 //! The second test is the other branch: with an exact gradient the slope test
 //! must still do gh#1016's job and accept, cutting the iteration count against
@@ -204,6 +219,7 @@ fn run(
     f_noise: f64,
     g_noise: f64,
     wolfe: bool,
+    acceptable_iter: Option<i32>,
 ) -> (
     ApplicationReturnStatus,
     usize,
@@ -228,6 +244,11 @@ fn run(
             true,
         )
         .unwrap();
+    if let Some(n) = acceptable_iter {
+        app.options_mut()
+            .set_integer_value("acceptable_iter", n, true, true)
+            .unwrap();
+    }
     let t = Rc::new(RefCell::new(Fit::new(f_noise, g_noise)));
     let tnlp: Rc<RefCell<dyn TNLP>> = Rc::clone(&t) as _;
     let st = app.optimize_tnlp(tnlp);
@@ -257,13 +278,15 @@ fn run(
 /// μ-strategy fallback promoted, 201 gradients were reported for 1122
 /// received; with it declined, 918 for 1711. One case per branch: no retry,
 /// fallback declined, fallback promoted. The equality itself is asserted
-/// inside `run`, on every solve this file makes.
+/// inside `run`, on every solve this file makes. The promoted case sets
+/// `acceptable_iter = 0`: since the stopping fix, no noise level at default
+/// options leaves the first attempt bad enough for the fallback to win.
 #[test]
 fn reported_counts_are_the_model_s() {
-    for (fnz, gnz, promoted) in [
-        (1e-8, 0.0, None),
-        (1e-8, 1e-8, Some(false)),
-        (1e-10, 1e-8, Some(true)),
+    for (fnz, gnz, acceptable_iter, promoted) in [
+        (1e-8, 0.0, None, None),
+        (1e-8, 1e-8, None, Some(false)),
+        (1e-10, 1e-8, Some(0), Some(true)),
     ] {
         let mut app = IpoptApplication::new();
         app.initialize().unwrap();
@@ -273,6 +296,11 @@ fn reported_counts_are_the_model_s() {
         app.options_mut()
             .set_integer_value("max_iter", 500, true, true)
             .unwrap();
+        if let Some(n) = acceptable_iter {
+            app.options_mut()
+                .set_integer_value("acceptable_iter", n, true, true)
+                .unwrap();
+        }
         let t = Rc::new(RefCell::new(Fit::new(fnz, gnz)));
         let _ = app.optimize_tnlp(Rc::clone(&t) as Rc<RefCell<dyn TNLP>>);
         let ss = app.statistics();
@@ -292,19 +320,19 @@ const X_REF: [f64; 2] = [0.980_747_771_572_5, 1.049_278_138_201_4];
 
 #[test]
 fn noisy_gradient_does_not_cost_a_gradient_per_trial() {
+    // `acceptable_iter = 0`: no acceptable-level stop, so the solve stays in
+    // the noise-limited regime, where the guard acts, for hundreds of
+    // iterations (see the module comment).
     for (fnz, gnz) in [(1e-8, 1e-8), (1e-10, 1e-8)] {
-        let (st, it, _nf, ng, nh, x) = run(fnz, gnz, true);
+        let (st, it, _nf, ng, nh, x) = run(fnz, gnz, true, Some(0));
+        assert!(
+            it >= 100,
+            "the premise: f noise {fnz:e}, g noise {gnz:e} stays in the regime \
+             ({st:?} after {it} iterations)"
+        );
         assert!(
             ng <= 3 * nh,
             "f noise {fnz:e}, g noise {gnz:e}: {ng} gradients for {nh} Hessians ({st:?}, {it} iterations)"
-        );
-        assert!(
-            matches!(
-                st,
-                ApplicationReturnStatus::SolveSucceeded
-                    | ApplicationReturnStatus::SolvedToAcceptableLevel
-            ),
-            "f noise {fnz:e}, g noise {gnz:e}: {st:?}"
         );
         for k in 0..2 {
             assert!((x[k] - X_REF[k]).abs() < 1e-6, "x = {x:?}");
@@ -316,8 +344,8 @@ fn noisy_gradient_does_not_cost_a_gradient_per_trial() {
 fn exact_gradient_slope_test_still_accepts() {
     // f noisy, gradient exact: the noise-limited mode turns on and its slope
     // test passes, which is gh#1016's benefit (9 iterations against 16).
-    let (st_on, it_on, ..) = run(1e-8, 0.0, true);
-    let (st_off, it_off, ..) = run(1e-8, 0.0, false);
+    let (st_on, it_on, ..) = run(1e-8, 0.0, true, None);
+    let (st_off, it_off, ..) = run(1e-8, 0.0, false, None);
     assert!(
         matches!(st_on, ApplicationReturnStatus::SolveSucceeded),
         "{st_on:?}"
@@ -327,4 +355,33 @@ fn exact_gradient_slope_test_still_accepts() {
         "{st_off:?}"
     );
     assert!(it_on < it_off, "wolfe on {it_on}, off {it_off}");
+}
+
+/// gh#1373, the stopping half (see the module comment). The reporter's
+/// criterion, on this model: stop, at the minimum, with at most two gradients
+/// per Hessian over the whole run. The other branch, a solve whose objective
+/// is not noise-limited still having its wandering streak refused, is
+/// `a_wandering_streak_refuses_acceptable_termination` in
+/// `conv_check/opt_error.rs` and the gh #533 tests.
+#[test]
+fn a_noise_limited_solve_stops_at_the_minimum() {
+    for (fnz, gnz) in [(1e-8, 1e-8), (1e-10, 1e-8), (1e-9, 3e-9)] {
+        let (st, it, _nf, ng, nh, x) = run(fnz, gnz, true, None);
+        assert!(
+            matches!(st, ApplicationReturnStatus::SolvedToAcceptableLevel),
+            "f noise {fnz:e}, g noise {gnz:e}: {st:?} after {it} iterations"
+        );
+        assert!(
+            it <= 60,
+            "f noise {fnz:e}, g noise {gnz:e}: {it} iterations; the minimum is reached by \
+             about iteration 6"
+        );
+        assert!(
+            ng <= 2 * nh,
+            "f noise {fnz:e}, g noise {gnz:e}: {ng} gradients for {nh} Hessians"
+        );
+        for k in 0..2 {
+            assert!((x[k] - X_REF[k]).abs() < 1e-6, "x = {x:?}");
+        }
+    }
 }
