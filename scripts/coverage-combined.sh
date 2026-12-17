@@ -44,14 +44,19 @@ done
 
 rm -rf "$COV_OUT"; mkdir -p "$PROFDIR"
 export RUSTFLAGS="-C instrument-coverage ${RUSTFLAGS:-}"
+# No DWARF. Source-based coverage reads the instrument-coverage mapping
+# embedded in each binary, not debuginfo, so the report is unchanged without
+# it. With the default `debug = 2` the instrumented test build filled 102 GB
+# of target/ on a 26.04 runner and left 5 GB free (run 50104524403); runners
+# with less room died mid-run with "No space left on device".
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 # `%8m`: each instrumented binary merges into a pool of 8 raw profiles as its
-# processes exit, instead of one file per process (`%p`). The per-process
-# form wrote ~4,400 files per run, each a full counter dump of a large
-# instrumented binary, and runners with less free disk died mid-run with
-# "No space left on device" (3 of 5 runs on main, 2026-12-17). The merged
-# counts are the same; the runtime locks each pool file while merging.
+# processes exit, instead of one file per process (`%p`, ~4,400 files a
+# run). Measured with it: 617 files, 392 MB at the merge. Merged counts are
+# the same; the runtime locks each pool file while merging.
 export LLVM_PROFILE_FILE="$PROFDIR/pounce-%8m.profraw"
-disk() { echo "    disk: profraw $(du -sh "$PROFDIR" 2>/dev/null | cut -f1), target $(du -sh "$REPO/target" 2>/dev/null | cut -f1), free $(df -h / | awk 'NR==2{print $4}')"; }
+disk() { echo "    disk: profraw $(du -sh "$PROFDIR" 2>/dev/null | cut -f1), target $(du -sh "$REPO/target" 2>/dev/null | cut -f1), free $(df -h / | awk 'NR==2{print $4}')"
+  du -sh "$REPO"/target/*/ "$REPO"/target/debug/{deps,build,incremental} 2>/dev/null | sort -rh | head -6 | sed 's/^/      /'; }
 
 echo "==> [1/5] building instrumented Rust test binaries"
 # --no-run so nothing executes before every artifact exists.
