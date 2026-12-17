@@ -4354,7 +4354,10 @@ impl ParametricActiveSetSolver {
         {
             schur.offer_factor(kkt, pf.expected_neg, pf.n_factor);
         }
-        self.schur_reset_rank_repaired(
+        // A deadline that passes inside the reset ends the pass as the loop's
+        // own deadline check does, with the work done so far. Propagated, it
+        // reached the entry point, whose cut-off reports zero counts.
+        match self.schur_reset_rank_repaired(
             &mut schur,
             qp,
             &mut working,
@@ -4362,7 +4365,20 @@ impl ParametricActiveSetSolver {
             &mut n_changes,
             &mut rank_repair_budget,
             &mut pruned,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(QpError::DeadlineExpired) => {
+                return Ok(cut_off_solution(
+                    qp,
+                    Some(&x),
+                    n_refactor,
+                    n_changes,
+                    n_schur_updates,
+                    false,
+                ));
+            }
+            Err(e) => return Err(e),
+        }
         n_refactor += 1;
 
         // GMSW EXPAND τ — same semantics as in solve_general.
@@ -4453,6 +4469,19 @@ impl ParametricActiveSetSolver {
                     Ok(()) => {}
                     Err(e) if reset_failure_ends_pass(&e, rank_repair_budget) => {
                         break $lbl;
+                    }
+                    // As for the reset before the loop: a cut-off with the
+                    // work done, not a bare error the entry point reports
+                    // as zero work.
+                    Err(QpError::DeadlineExpired) => {
+                        return Ok(cut_off_solution(
+                            qp,
+                            Some(&x),
+                            n_refactor,
+                            n_changes,
+                            n_schur_updates,
+                            false,
+                        ));
                     }
                     Err(e) => return Err(e),
                 }
