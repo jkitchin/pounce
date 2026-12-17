@@ -12,6 +12,118 @@ merges.
 
 ---
 
+## Noisy evaluations: the stall stop needs the caller to opt in (gh#1373)
+
+### What is wrong
+
+A solve whose gradient noise keeps the NLP error above `acceptable_tol`
+(gh#1373's ODE-backed fit: `|g|_inf` scatters by 0.14 at the minimum)
+never meets a tolerance and runs to `max_iter` or its time limit at the
+minimum, unless the caller sets `stall_stop_iters=15`. The stop is off by
+default because its two progress signals cannot tell a noise floor from a
+slow clean solve. At 15 it ended `palmer1`, `palmer2a`, `palmer3`,
+`palmer4`, `palmer7e`, `loghairy`, `chebyqad`, `chemrcta` and `deconvb`
+early (16 of the 244 Vanderbei models with `m = 0` moved on the exact leg,
+review of #1374), and its status 3 skips `mu_strategy_fallback` and the
+second-opinion ladder.
+
+### What would fix it
+
+A gate on evidence of noise, not lack of progress. The candidate is one
+extra gradient evaluation when the stop is about to fire, at a point close
+to the current one, compared with the Hessian's prediction: a clean model
+agrees to second order in the distance, a noisy one disagrees by about the
+noise. The open question is the probe distance: an adaptive ODE solve can
+look smooth over a distance of round-off size and scatter only over longer
+ones. gh#1016's `objective_noise_limited` is not enough on its own: it turns
+on late or never when only the gradient is noisy (012b613, 341d0cd).
+
+### How to tell a fix works
+
+Default on, it must give main's status and objective on every Vanderbei
+`m = 0` model on both legs, including the models above;
+`crates/pounce-cli/tests/issue_1373_stall_stop_flag_follows_returned_run.rs`
+pins `palmer1`. It must still stop the three gradient-noise cases in
+`crates/pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`
+(9 to 22 iterations at 15) without the option set.
+
+## Noisy evaluations: gradient-only noise inside the acceptable band (gh#1373)
+
+### What is wrong
+
+gh#1373 added two stops for a noisy solve sitting at its minimum:
+
+* The gh #533 progress test stands aside once gh#1016's noise-limited mode
+  is on and the error has set no new low for a whole window.
+* The stall stop (`stall_stop_iters`, opt-in) ends an exact-Hessian solve
+  on a model without constraint rows once neither the error nor the
+  objective has progressed for 15 iterations outside the acceptable band, or after
+  two line searches that had to backtrack to a null step since the error's
+  last 1% new low.
+
+One case falls between them: **noise in the gradient only, small enough
+that the error sits inside the acceptable band.** With an exact objective
+the line search never enters the noise-limited mode, so the progress test
+still judges the streak. The stall stop leaves acceptable iterates to the
+acceptable exit. The error wanders across the band with the gradient's
+noise, and the progress test refuses for a long time. The refused
+certificate is honoured at the end, so the status is
+`Solved_To_Acceptable_Level`; the cost is iterations.
+
+### How big
+
+On the 2-parameter, 30-residual exponential fit in
+`crates/pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`
+(relative noise in `f` / `grad f`, exact Hessian, default options,
+`max_iter=500`):
+
+| noise f / g  | status                       | iterations | f / grad / Hessian calls |
+|--------------|------------------------------|------------|--------------------------|
+| 0 / 3e-8     | `Solved_To_Acceptable_Level` | 94         | 662 / 141 / 133          |
+| 1e-12 / 3e-8 | `Solved_To_Acceptable_Level` | 82         | 1064 / 207 / 200         |
+
+Both end within 2.3e-8 of the reference point. Before gh#1373 the second
+row ran 500 iterations. With the noise at `1e-7` instead, the error leaves
+the band, and the stall stop ends the run.
+
+### What was tried
+
+The progress test cannot tell a gradient-noise wander from `kissing`'s
+genuine one (gh #533) on the evidence it has: both are a spread of a few
+`1e-7` inside the band. Letting the stall stop count acceptable iterates
+would pre-empt the acceptable exit, which owns that band.
+
+### How to tell whether a fix works
+
+Both rows stop within a few dozen iterations at the reference point, while
+gh #533's `kissing` and `NARX_CFy` cases still refuse, and
+`a_wandering_streak_refuses_acceptable_termination` in
+`crates/pounce-algorithm/src/conv_check/opt_error.rs` still passes.
+
+--------------|---------------------------------|------------|----------------------|-------------------|
+| 1e-7 / 1e-7  | `Maximum_Iterations_Exceeded`   | 500        | 1824 / 1000          | 0.85e-6 to 4.5e-6 |
+| 1e-12 / 3e-8 | `Solved_To_Acceptable_Level`    | 500        | 1012 / 1000          | inside the band   |
+
+The 1e-7 / 1e-7 run ends within 1e-7 of the reference point. The neighbouring
+1e-8 / 1e-8 case stops at iteration 32.
+
+### What was tried
+
+Nothing beyond the gh#1373 fix. Case 1 needs a stopping test that measures
+the gradient's noise and accepts an error at that level, which nothing in
+the solver estimates today. Case 2 needs the progress test to tell a
+gradient-noise wander from `kissing`'s genuine one (gh #533), which on the
+evidence in hand look alike: a spread of a few `1e-7` inside the band.
+
+### How to tell whether a fix works
+
+Both rows above stop within a few dozen iterations at the reference point,
+while gh #533's `kissing` and `NARX_CFy` cases still refuse, and
+`a_wandering_streak_refuses_acceptable_termination` in
+`crates/pounce-algorithm/src/conv_check/opt_error.rs` still passes.
+
+---
+
 ## MPCC: `complementarity_lift=auto` leaves the startup column unlifted, and the declared route does not answer (gh#776)
 
 ### What is wrong

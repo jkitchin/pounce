@@ -265,11 +265,11 @@ the per-iteration history (which lives at the top level when present).
 > report as well, so one binary gave `−36` and `+36` for the same file
 > depending on which engine answered
 > ([#959](https://github.com/jkitchin/pounce/issues/959)).
-| `num_obj_evals` | integer | `eval_f` call count. |
-| `num_constr_evals` | integer | `eval_g` call count. |
-| `num_obj_grad_evals` | integer | `eval_grad_f` count. |
-| `num_constr_jac_evals` | integer | `eval_jac_g` count. |
-| `num_hess_evals` | integer | `eval_h` count. |
+| `num_obj_evals` | integer | `eval_f` calls the model received over the whole run (see below). |
+| `num_constr_evals` | integer | `eval_g` calls, likewise. |
+| `num_obj_grad_evals` | integer | `eval_grad_f` calls, likewise. |
+| `num_constr_jac_evals` | integer | `eval_jac_g` value calls (structure requests are not counted), likewise. |
+| `num_hess_evals` | integer | `eval_h` value calls, likewise. |
 | `total_wallclock_time_secs` | float | Wall time spent inside `optimize_*`. |
 | `restoration_calls` | integer | Number of restoration-phase entries (pounce#12). |
 | `restoration_inner_iters` | integer | Cumulative inner-IPM iterations across all restoration calls. |
@@ -280,15 +280,41 @@ the per-iteration history (which lives at the top level when present).
 | `dual_divergence_retry_promoted` | boolean | A `dual_divergence_retry` re-solve ran **and** its answer was returned. `false` both when none ran and when one ran and lost; in the latter case every other field describes the base attempt. Reads `false` on reports written before the field existed. |
 | `retry_total_iterations` | integer \| omitted | Every attempt's iterations, when the solve re-solved itself: a gh#983 scale re-solve, a gh#884 dual-divergence retry, or both, each with any `mu_strategy_fallback` re-solve inside it. `iteration_count` is one attempt's either way. Omitted otherwise, and on reports written before the field existed. |
 | `warnings` | array of string | Structured solve-quality warnings about the **returned point** (gh#983), each `"<code>: <text>"`. Codes: `objective_scale_small` (the objective gradient is tiny and nothing scales it up, so the absolute complementarity floor is a visible fraction of the objective's scale), `unscaled_stationarity_above_tol` (gradient-based scaling froze a tiny factor at a huge-gradient start and a re-solve with the scaling re-evaluated did not fix it), `large_dual_scale` (the stationarity residual is made of terms of `1e8` or more: failed-constraint-qualification symptom), `unscaled_dual_inf_above_acceptable` (the unscaled dual infeasibility exceeds `acceptable_tol` although the strict gate, which tolerates `dual_inf_tol`, passed). `integer_relaxation` (the CLI solved a `.nl` that declares binary / integer variables as its continuous relaxation, so `status` `solved` is a bound on the MIP optimum, not an integer-feasible point; `solve_result_num` stays in the solved band because Pyomo and AMPL read the `0-99` band as "load this solution", and gh#987). Empty on a clean run; each code at most once. A warning does not change `status` by itself; the one status change the audit makes (a `Solve_Succeeded` from a run that showed the gh#884 signature and still carries an unscaled dual infeasibility above `max(acceptable_tol, 1e-3)` that is not within 64 ulps of its own terms, reported as `Solved_To_Acceptable_Level`) is announced by `unscaled_dual_inf_above_acceptable`. Reads `[]` on reports written before the field existed. On a laddered run these describe the run that produced the returned point. |
+| `stall_stop` | string (optional) | gh#1373. Why the stall stop ended the returned run: `"window"` (neither the NLP error nor the objective set a new low for `stall_stop_iters` iterations) or `"null_steps"` (two line searches since the error's last new low backtracked to a step moving `x` by under `1e-8` relative). Present only when it fired; the status is then `search_direction_becomes_too_small`, which other tiny-step stalls share, so this field is how a reader tells a run stopped at its evaluations' noise floor from those. The `stall_stop:` warning carries the same fact as text. Absent on reports written before the field existed. |
 | `derivative_check` | object \| omitted | The derivative checker's verdict (gh#990), present only when `derivative_test` ran for this solve; the console report on stderr is unchanged. Keys: `mode` (`first-order`, `second-order`, `only-second-order`), `tolerance`, `perturbation`, `checked`, `suspicious`, `missing_structure`, `evaluations`, `clean` (nothing flagged *and* something compared), `max_rel_error_gradient` / `max_rel_error_jacobian` / `max_rel_error_hessian` (largest `\|analytic - fd\| / max(1, \|fd\|)` over the compared entries of that kind; omitted when none was compared), and `flagged` (the first 200 flagged entries, each `{kind, block?, row, col, analytic?, finite_difference, relative_error?}` with `kind` one of `gradient`, `jacobian`, `hessian`, `jacobian_structure`, `hessian_structure`; a structural miss has no `analytic` / `relative_error`; `row` is `-1` for a gradient entry; `block` is `obj` or `g[<row>]` for a Hessian entry). `suspicious` is the exact count, `flagged` may be truncated. |
 | `objective_scaling` | object \| omitted | The objective-scaling decision (gh#990). `factor`: the solver-computed gradient-based factor the **returned** run ended with (`1` when none applied; excludes the caller's own `obj_scaling_factor` and the gh#983 audit's re-solve upscale); `total_factor`: the magnitude of the **whole** multiplier the returned run applied to the objective, i.e. caller's `obj_scaling_factor` × `factor` × the audit's upscale (gh#1001). The IPM minimized `total_factor · f`, so `final_scaled_objective` and every iteration's `mu` are in those units: compare `mu` with `total_factor · \|f\|`, not with `\|f\|`. Omitted on reports written before the field existed; `start_gradient_max`: `max \|grad f\|` at the start as gradient-based scaling measured it; `certificate_refused`: some attempt of this run refused a strict termination certificate because the objective scaling masked it (gh#200) and kept iterating toward the true minimum (the INFO line on stderr); `acceptable_certificate_refused`: same for an acceptable-level certificate. The refusal flags are sticky across a retry or re-solve, so they stay on the record when the returned answer is the re-solve's. Omitted when none of it is known (a path that does not scale the objective). |
 | `passes` | array of object \| omitted | Per-pass summary of a multi-pass solve (gh#987), omitted on an ordinary single-pass solve. One entry per ℓ₁ exact-penalty ρ pass, preceded by an entry with `rho` omitted for the plain attempt when `l1_fallback_on_restoration_failure` ran it first. Entry fields: `rho` (penalty parameter), `iterations` (that pass), `first_row` (index into the concatenated `iterations` array where the pass's rows start; each pass restarts its own `iter` at 0), `slack_sum` (`Σ(p+n)` of the augmented slacks, the BNW steering signal), `constraint_violation` (max violation of the **model's own** constraints at the pass's end, model units; omitted when unmeasurable), `status` (the pass's `ApplicationReturnStatus` variant). Every other `statistics` field describes the last pass, which produced the returned point; `iteration_count` and `iterations` cover all passes. |
 
-Eval counters (`num_*_evals`) populate only on the `.nl`-file path
-because the `pounce` binary's `CountingTnlp` wrapper tracks them.
-Library callers using `IpoptApplication::optimize_tnlp` directly see
-zeros there; the underlying counts are still available through
-upstream's `IpoptCalculatedQuantities` if needed.
+The five `num_*_evals` counts are every call the model received over the
+run, counted at the model's boundary: every attempt (the μ-strategy fallback,
+the solve-quality audit's re-solve, the dual-divergence retry, the ℓ₁
+fallback's passes), the second-opinion ladder's probes and rungs, the
+complementarity driver's stages and direct checks, and the calls made outside
+any attempt (gradient-based scaling's evaluations at the start, the checks
+after the solve). Before gh#1373 they were one attempt's own counts, so a run
+with a retry reported a fraction of its evaluations (201 gradients for a run
+whose model received 1122).
+
+They are not tied to `iteration_count`, which is one attempt's. The iteration
+total that goes with them depends on what re-solved: `retry_total_iterations`
+when a gh#983 scale re-solve or a gh#884 dual-divergence retry ran (it is
+omitted otherwise); `iteration_count` plus `mu_strategy_fallback`'s other
+attempt when the μ fallback was the only re-solve; and the `second_opinion`
+block's `total_iteration_count` on a laddered run.
+
+The console's end-of-solve block ("Number of objective function evaluations",
+…) keeps Ipopt's convention: one attempt's solve alone, without the scaling's
+evaluations or the checks after it. So the console and these fields differ on
+every NLP solve, not only after a retry: on `autocorr_bern55-06`, a plain
+solve, the console reads 76 / 1 / 76 / 73 / 73 (f, ∇f, g, Jacobian, Hessian)
+and the report 77 / 3 / 77 / 74 / 73.
+
+These counts are filled on the NLP path, by `IpoptApplication::optimize_tnlp`,
+from the calls made on the model it is handed. On the `.nl` path that is the
+model behind the CLI's own presolve layer; through the library it is the
+caller's model. The CLI's convex routes (`cvx-qp`, `cvx-qcqp`,
+`qp-active-set`) read the problem from the `.nl` file directly and make no
+evaluation calls, so they report 0 for all five.
 
 ### `iterations` (array of object, optional)
 

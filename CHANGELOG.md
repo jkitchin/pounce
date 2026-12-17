@@ -632,6 +632,183 @@ changes.
     23 s.
 
 ### Fixed
+- **`num_*_evals` count every evaluation the run made, not one attempt's
+  (gh#1373).** The five evaluation counts in the statistics (`n_obj_evals`,
+  `n_grad_evals`, … in Python, `num_*_evals` in the JSON report) were copied
+  from one attempt's counters. Every path that solves the model again
+  started fresh ones, and only the reported attempt's evaluations were
+  reported. Those paths are the μ-strategy fallback, the solve-quality
+  audit's re-solve, the dual-divergence retry, the second-opinion ladder and
+  the complementarity driver's stages. A promoted μ-fallback re-solve
+  reported 201 gradients for a run whose model received 1122, and a declined
+  one 918 for 1711. Calls made outside any attempt were never counted: the
+  audit's gradient at the returned point, the ladder's probes and the
+  square-system stage. The counts are now taken at the model's boundary
+  (`pounce_algorithm::run_eval_count`), once per run, and written after the
+  verdict, so no restore of an earlier attempt's statistics rolls them back.
+  The calls made outside any attempt (gradient-based scaling's evaluations at
+  the start, the checks after the solve) are counted too, so even a plain
+  solve can read a little higher than before (`autocorr_bern55-06`: 77 / 3 /
+  77 / 74 / 73 for f, ∇f, g, Jacobian, Hessian, against 76 / 1 / 76 / 73 / 73).
+  - **Reverses gh#983 item 5 for these counts.** A losing μ-fallback retry's
+    evaluations used to be dropped with the rest of its statistics; they were
+    spent, so they are now reported. The point, residuals and
+    `iteration_count` are still the returned attempt's.
+  - **Iteration totals to read them against.** `iteration_count` is still one
+    attempt's. The run's total is `retry_total_iterations` when a scale
+    re-solve or a dual-divergence retry ran, `iteration_count` plus
+    `mu_strategy_fallback`'s other attempt when the μ fallback was the only
+    re-solve, and `second_opinion.total_iteration_count` on a laddered run.
+  - **The console no longer matches.** Its end-of-solve block keeps Ipopt's
+    convention (one attempt's solve alone), so it differs from the report and
+    from Python's `info` on every NLP solve, not only after a retry.
+  - **Convex routes report 0.** The CLI's `cvx-qp`, `cvx-qcqp` and
+    `qp-active-set` routes read the `.nl` directly and make no evaluation
+    calls.
+  Each re-solving path has a test that the reported counts equal the calls the
+  model received, and each fails without the fix.
+- **The noise-limited line search no longer spends a gradient on every
+  rejected trial (gh#1373).** Once gh#1016's mode is on, a trial the
+  Armijo/filter test rejects is checked against the approximate-Wolfe slope
+  conditions, at one objective gradient per check. When `phi'(0)` sits at
+  the gradient's own noise level, almost every check fails because the
+  slope at the trial is still too steep, so a backtracking sweep cost one
+  gradient per trial. On an ODE-backed 2-parameter fit that was ~7
+  gradients per Hessian and a time-limit exit. A sweep now stops checking
+  once a trial is too steep, since shorter steps along a ray where `phi` is
+  convex are only steeper. On a 2-parameter exponential fit with `1e-8`
+  noise in `f` and `grad f`, exact Hessian, `max_iter=500`: 11539 gradients
+  for 813 Hessians before (`Solve_Succeeded` in 312 iterations, reached when
+  a noisy slope check passed by chance), 1711 for 1000 after
+  (`Solved_To_Acceptable_Level` at the cap, the same point to 1e-7, as with
+  `objective_noise_wolfe=no`). With an exact gradient the slope
+  test still accepts. The fixture sweep diffs empty on both legs, and the
+  one fixture that enters the mode, `scale_audit_retry_meyer3` (exact
+  leg), keeps its trajectory while its slope checks drop from 6340 to 590.
+  Those counts are from before the stopping fix in the next entry, which
+  ends both runs at iteration 32.
+  `pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`.
+- **A solve whose gradient noise exceeds `acceptable_tol` stops at the
+  noise floor (gh#1373).** New option `stall_stop_iters`, **off by default**
+  (`0`; set `15` when the gradient is known to be inexact). When
+  the gradient is computed through something inexact, the NLP error at the
+  minimum is the gradient's noise. Above `acceptable_tol`, no iterate is
+  acceptable and the solve repeated noisy steps at the minimum until its
+  limit. The reporter's ODE-backed fit scatters `|g|_inf` by 0.14 there and
+  ran to its 300 s limit. On a model with no constraint rows solved with
+  exact second derivatives, the run now stops with
+  `Search_Direction_Becomes_Too_Small` and a `stall_stop` warning once
+  neither the scaled error (1% new low) nor the objective (1e-9 relative
+  new low) has progressed for that many iterations outside the acceptable
+  band. A first cut gated on gh#1016's noise-limited mode missed every
+  clean-objective case: with an exact `f` that mode never turns on. On the
+  2-parameter exponential fit, gradient noise `1e-4` to `1e-3`, every run
+  stops in 34 to 72 iterations within the noise of the minimum, against
+  `max_iter` before. The fixture sweep diffs empty on both legs (no fixture
+  reaches the stop); the branch fixtures are in
+  `pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`.
+- **Fewer objective calls in a line search along a noise-uphill direction
+  (gh#1373).** At a noise floor the computed slope `phi'(0) < 0` is mostly
+  gradient error, while `phi` rises linearly along the ray. The sweep then
+  halved the step 20 to 33 times, one objective evaluation each, until the
+  rise fell into round-off. Two rejected trials whose rises scale with the
+  step, at a slope an order below `|phi'(0)|`, now let the sweep jump to the
+  first step any acceptance test could pass. Every trial is still judged.
+  Objective calls on the gradient-noise `1e-3` runs: 906 to 596 and 552 to
+  416. A version without the slope bound moved four fixture-legs and failed
+  `cute_palmer8e` on the L-BFGS leg (a real decrease at `alpha = 2.9e-4`
+  replaced by soft restoration); with it the sweep diffs empty.
+- **The stall stop is flagged in the statistics (gh#1373).** Its exit
+  shares `Search_Direction_Becomes_Too_Small` with other tiny-step stalls,
+  and a caller could tell them apart only by parsing the warning text;
+  discopt maps the status to an iteration limit and raised on a fit that had
+  reached the least-squares minimum. New `SolveStatistics::stall_stop`,
+  `"null_steps"` or `"window"` when the stop fired, `None` otherwise; in the
+  JSON report as `statistics.stall_stop` (omitted when absent, additive to
+  `pounce.solve-report/v1`) and in Python as `info["stall_stop"]`. Like the
+  warnings it describes the attempt whose point is returned. Tested on both
+  values: the three gradient-noise cases stop on `null_steps`,
+  `a_stall_without_null_steps_stops_on_the_window` on `window`. The
+  null-step warning also said "three line searches in a row" where the rule
+  is two since the error's last new low; it now says two.
+  The flag and warning are set only when the stop's own exit is returned:
+  on a non-success exit the algorithm can hand back an earlier certified
+  iterate (gh #200), and `palmer2` and `s368` reported `Solve_Succeeded`
+  with the flag set (review of #1374).
+  `pounce-cli/tests/issue_1373_stall_stop_flag_follows_returned_run.rs`.
+- **`stall_stop_iters` is opt-in (gh#1373, review of #1374).** At the
+  former default of 15 the stop ended clean CUTE solves that main and Ipopt
+  finish: over the 244 Vanderbei models with no constraint rows, 16 moved on
+  the exact-Hessian leg, among them `palmer1` (Succeeded at 11754.60255 to a
+  stop at iteration 30, 11754.69949), `palmer2a`, `palmer3`, `palmer4`,
+  `palmer7e`, `loghairy` and `chebyqad`; `chemrcta` and `deconvb` stopped at
+  a much worse objective. The two progress signals cannot tell a slow clean
+  solve from a noise floor, and status 3 also bypasses `mu_strategy_fallback`
+  and the second-opinion ladder. The default is now `0`. On 13 of those
+  models rebuilt from Vanderbei's `.mod` files, the default reproduces
+  main's status and objective on all 13.
+  `the_stall_stop_is_off_by_default_and_palmer1_converges` pins the default
+  on `palmer1` and keeps the premise (at 15 the stop fires there).
+- **A stall at a noise floor stops on scipy's `xtol` idea (gh#1373).** The
+  stall window waited 15 iterations of no progress, each a full line search
+  at the floor. scipy's TRF stops much sooner on the same fit: its trust
+  radius collapses under `xtol = 1e-8` once the steps it tries keep failing.
+  The line-search analogue is a sweep that had to backtrack to a step moving
+  `x` by at most `1e-8` relative; two of those since the error's last 1% new
+  low now stop the solve under the same status and scope. Only the error
+  resets the count: between null steps a floor still takes small moving
+  steps that set objective records, a random walk over a clean objective.
+  Reproducer, gradient noise `1e-4`/`1e-3`: 48, 38 and 37 iterations to 22,
+  11 and 9; objective calls 414, 330 and 284 to 242, 97 and 90; TRF takes 13
+  to 14 evaluations and stops 9.2e-5 to 3.3e-4 from the minimum, these
+  4.6e-5 to 2.9e-4. A first version reset the count on any moving step and
+  barely fired; counting a null step that itself set an error low was
+  dropped as well. The fixture sweep diffs empty on both legs, and
+  `a_converging_solve_is_not_stalled` (exact gradient, noisy objective,
+  long backtracking sweeps) keeps its strict certificate.
+- **A line search inside a stall starts near the last accepted step
+  (gh#1373).** Each sweep started at the full step, so at a noise floor it
+  re-learned a short step by a dozen or more halvings every iteration, where
+  a trust-region method keeps its radius. Once four iterations in a row have
+  set no new low in the error or the objective (acceptable iterates
+  included), and the last sweep took six or more trials, the sweep starts
+  at 8x the last accepted step instead. Objective calls on the reproducer:
+  828 to 578 (`1e-8` noise in both), 797 to 435 and 596 to 284 (gradient
+  noise `1e-4` and `1e-3`); one run pays, 337 to 414. A threshold of two
+  iterations slowed gh#1016's converging case from 9 iterations to 16; at
+  four it is unchanged. The sweep diffs empty on both legs. A shorter stall
+  window (10) was measured and kept at 15: it ended the scaling re-solve of
+  `issue880_sigma_uncertified` one iteration before that re-solve reached an
+  exact zero, which swapped its reported certificate for a warning.
+- **A noise-limited solve stops at its minimum instead of running to the
+  iteration or time limit (gh#1373).** The gh #533 progress test refuses an
+  acceptable-level stop while the NLP error is still moving across the band.
+  Once gh#1016's noise-limited mode is on, that movement is evaluation
+  noise, and more iterations cannot settle it. So the test refused every
+  streak until its 1000-refusal budget ran out, while the iterate sat at the
+  minimum. The reporter's ODE-backed fit matched scipy's TRF minimum to
+  every printed digit and ran on to its time limit. The test now stands
+  aside once the line search has found the objective noise-limited and the
+  error has set no new low for a whole window (`acceptable_iter` iterates),
+  which restores upstream Ipopt's count-only acceptable rule there. The
+  second condition matters: on gh#1016's own L-BFGS dense quadratic the
+  objective is round-off-limited but the gradient is exact, and the error
+  keeps falling to a strict certificate; standing aside on the mode alone
+  turned that into `Solved_To_Acceptable_Level`, and with both conditions
+  its iteration counts are unchanged (86, 390, 479). On the
+  2-parameter exponential fit, exact Hessian, default options, 500-iteration
+  cap:
+  - `1e-8` noise in `f` and `grad f`: 500 iterations and 1711 gradients for
+    1000 Hessians before (`Solved_To_Acceptable_Level` at the cap), 32
+    iterations and 97 for 61 after.
+  - `1e-10` / `1e-8`: 149 iterations through the mu-strategy fallback, 1122
+    gradients for 650 Hessians, `Solve_Succeeded`; after, 32 iterations, 96
+    for 61, `Solved_To_Acceptable_Level`, the same point to 5e-8.
+  The fixture sweep diffs empty on both legs: no fixture reaches an
+  acceptable-level streak with the mode on. A solve whose gradient noise
+  lifts the error above `acceptable_tol` is the stall stop's (above);
+  gradient-only noise inside the band still costs iterations: see
+  `dev-notes/known-limitations.md`.
 - **`minimize(..., solver_selection="socp")` solves a convex QCQP whose
   quadratic constraint has a rank-deficient `Q` (gh#1368).** The constraint
   Hessian is finite-differenced from `jac`, so it is ~1e-10 off, and the

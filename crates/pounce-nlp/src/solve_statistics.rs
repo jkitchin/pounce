@@ -221,6 +221,21 @@ pub struct SolveStatistics {
     /// ladder times itself.
     #[cfg_attr(feature = "serde", serde(default))]
     pub run_wallclock_time_secs: Number,
+    /// gh#1373: the five `num_*_evals` are every evaluation call the
+    /// caller's model received over the run -- every attempt, retry, probe
+    /// and ladder rung, plus the calls made outside any attempt (the
+    /// gradient-based scaling's evaluations at the start, the checks after
+    /// the solve) -- counted at the model's boundary
+    /// (`pounce_algorithm::run_eval_count`). Not one attempt's, unlike
+    /// [`Self::iteration_count`]. The iteration total they go with is
+    /// [`Self::spent_iteration_count`]: [`Self::retry_total_iterations`] when
+    /// a gh#983 scale re-solve or a gh#884 retry ran, otherwise
+    /// `iteration_count` plus the other attempt in
+    /// [`Self::mu_strategy_fallback`]. The second-opinion ladder and the
+    /// complementarity driver keep theirs as `total_iterations` on their own
+    /// outcomes. Structure requests are not counted. The console's
+    /// end-of-solve block keeps Ipopt's convention (one attempt's solve
+    /// alone), so it differs from these on every NLP solve.
     pub num_obj_evals: Index,
     pub num_constr_evals: Index,
     pub num_obj_grad_evals: Index,
@@ -307,6 +322,17 @@ pub struct SolveStatistics {
     /// `Solved_To_Acceptable_Level`) is announced by the
     /// `unscaled_dual_inf_above_acceptable` warning.
     pub warnings: Vec<String>,
+    /// gh#1373. Why the stall stop ended the run whose point is returned,
+    /// `None` when it did not: `"window"` (no new low in the NLP error or the
+    /// objective for `stall_stop_iters` iterations) or `"null_steps"` (two
+    /// line searches since the error's last new low backtracked to a step
+    /// moving `x` by under 1e-8 relative). The status is then
+    /// `Search_Direction_Becomes_Too_Small`, which other stalls also report;
+    /// this field is how a caller tells a run stopped at its evaluations'
+    /// noise floor from those. Describes the returned attempt, like
+    /// [`Self::warnings`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stall_stop: Option<String>,
     /// gh#990 item 3. The derivative checker's machine-readable verdict, when
     /// `derivative_test` ran for this solve (`None` otherwise). The console
     /// report on stderr is unchanged.
@@ -635,6 +661,7 @@ impl Default for SolveStatistics {
             dual_divergence_retry_promoted: false,
             retry_total_iterations: None,
             mu_strategy_fallback: None,
+            stall_stop: None,
             sqp_qp_solves: 0,
             sqp_qp_working_set_changes: 0,
             sqp_warm_working_set_applied: false,

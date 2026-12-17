@@ -130,6 +130,21 @@ pub struct IpoptData {
     /// the next pass to decide between "tiny step accept" and bail.
     pub tiny_step_flag: bool,
 
+    /// gh#1373: the line search has entered gh#1016's noise-limited mode on
+    /// this solve (the objective's evaluation noise exceeds the decrease a
+    /// step can deliver). Set by `BacktrackingLineSearch` when its own sticky
+    /// flag turns on, never cleared within the solve. Read by the convergence
+    /// check: once the objective cannot resolve progress, the gh#533 test
+    /// that an acceptable-level streak has *flattened* measures noise, not
+    /// progress, and it stands aside.
+    pub objective_noise_limited: bool,
+
+    /// gh#1373: consecutive iterations without progress, acceptable ones
+    /// included (`StallStop::quiet_iters`), 0 where the stall stop does not
+    /// run. Read by
+    /// the line search, which warm-starts a sweep inside a stall.
+    pub stall_iters: usize,
+
     /// Emergency restoration request from the μ-update layer. Set by
     /// [`AdaptiveMuUpdate`] when the probing oracle's input iterate
     /// is corrupted (`curr_avrg_compl` ≫ `curr_mu`) so the main loop
@@ -288,6 +303,8 @@ impl IpoptData {
             info_skip_output: false,
             info_string: String::new(),
             tiny_step_flag: false,
+            objective_noise_limited: false,
+            stall_iters: 0,
             request_resto: false,
             inf_pr_floor: InfPrFloor::default(),
             warm_start_diagnostics: None,

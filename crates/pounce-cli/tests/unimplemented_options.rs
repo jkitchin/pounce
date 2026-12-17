@@ -264,10 +264,15 @@ fn a_proved_constant_hessian_is_evaluated_once() {
         "`∇²L` is provably constant on this model; it must be evaluated \
          once and reused for all {iters} iterations"
     );
+    // Two calls, neither per iteration: gradient-based scaling evaluates the
+    // Jacobian once at the start, and the solve evaluates it once and reuses
+    // it. Before gh#1373 the report counted only the solve's call; it now
+    // counts every call the model received (`nlp_scaling_method=none` reads
+    // 1).
     assert_eq!(
-        jac, 1,
-        "every row is linear; the Jacobian must be evaluated once (got \
-         {jac} over {iters} iterations)"
+        jac, 2,
+        "every row is linear; the Jacobian must be evaluated once by the \
+         solve and once by the scaling (got {jac} over {iters} iterations)"
     );
 }
 

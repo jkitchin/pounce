@@ -356,7 +356,12 @@ pub fn solve_mpcc(
     if !outer_hold {
         app.set_run_clock((wall0, pounce_common::utils::cpu_time()));
         app.hold_run_clock(true);
+        // gh#1373: the run's evaluation tally starts with its clock.
+        app.start_run_eval_count();
     }
+    // gh#1373: the certificate and polish checks evaluate the inner model
+    // directly, between the lowered solves; count them into the run too.
+    let inner = app.count_run_evals(inner);
     // Each lowered solve is charged what is left of the run as its own
     // `max_wall_time` / `max_cpu_time` and restarts the clock's origin; the
     // caller's entries and this run's origin are put back here too, on every
@@ -375,6 +380,11 @@ pub fn solve_mpcc(
     app.set_run_clock(origin);
     app.hold_run_clock(outer_hold);
     let mut out = result.unwrap_or_else(|p| std::panic::resume_unwind(p));
+    // gh#1373: every stage's evaluations and every direct check's, not the
+    // last stage's alone.
+    if let Ok(o) = out.as_mut() {
+        app.write_run_eval_counts(&mut o.statistics);
+    }
     if let Ok(o) = out.as_mut()
         && !outer_hold
     {

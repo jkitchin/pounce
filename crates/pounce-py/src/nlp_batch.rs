@@ -338,6 +338,7 @@ fn build_result<'py>(
         r.stats.final_unscaled_dual_scale,
     )?;
     info.set_item("warnings", r.stats.warnings.clone())?;
+    info.set_item("stall_stop", r.stats.stall_stop.clone())?;
     crate::problem::set_decision_items(info.as_any(), &r.stats)?;
     info.set_item(
         "final_unscaled_constr_viol",

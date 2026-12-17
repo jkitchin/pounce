@@ -441,6 +441,10 @@ pub struct IpoptAlgorithm {
     /// application layer, which retries a `StopAtTinyStep` reached this way
     /// as it would an iteration limit.
     pub tiny_stall: crate::tiny_step_stall::TinyStepDualStall,
+    /// gh#1373: ends a solve that has stopped making progress outside the
+    /// acceptable band (`stall_stop_iters`); see
+    /// [`crate::stall_stop`].
+    pub stall_stop: crate::stall_stop::StallStop,
     /// Whether the current iterate passed the acceptable-level test at the
     /// top of this iteration. An acceptable iterate has its own exit
     /// (`acceptable_iter`), so the tiny-step stall rule leaves it to that.
@@ -785,6 +789,7 @@ impl IpoptAlgorithm {
             dual_divergence_signature: false,
             tiny_step_last_iteration: false,
             tiny_stall: crate::tiny_step_stall::TinyStepDualStall::new(10),
+            stall_stop: crate::stall_stop::StallStop::new(0),
             curr_iterate_acceptable: false,
             last_resto_entry_x: None,
             last_resto_entry_s: None,
@@ -2684,6 +2689,18 @@ impl IpoptAlgorithm {
             );
         }
 
+        // gh#1373: whether the step that reached this iterate was a null
+        // step, read before the per-iteration info is reset: a sweep that
+        // backtracked to an ordinary filter acceptance moving `x` by at most
+        // `NULL_STEP_XTOL` relative. `last_step_rel` is that iteration's
+        // direction, so `alpha * last_step_rel` is the step taken.
+        let null_step = {
+            let d = self.data.borrow();
+            d.info_ls_count >= 2
+                && matches!(d.info_alpha_primal_char, 'f' | 'h')
+                && d.info_alpha_primal * self.last_step_rel <= crate::stall_stop::NULL_STEP_XTOL
+        };
+
         // Reset per-iteration info on data (after printing previous
         // iter's accepted-step info; before the next line search).
         self.data.borrow_mut().reset_info();
@@ -3011,6 +3028,40 @@ impl IpoptAlgorithm {
                     return IterateOutcome::Continue;
                 }
                 return IterateOutcome::Terminate(SolverReturn::Success);
+            }
+        }
+        // gh#1373: a solve whose error and objective have both stopped
+        // setting new lows outside the acceptable band. Only on a model with
+        // no constraint rows; see `crate::stall_stop`.
+        if conv_status == ConvergenceStatus::Continue && self.stall_stop.max_iters > 0 {
+            let no_rows = self
+                .data
+                .borrow()
+                .curr
+                .as_ref()
+                .is_some_and(|c| c.y_c.dim() + c.y_d.dim() == 0);
+            let obj = self.cq.borrow().curr_f();
+            let stop = no_rows
+                && self
+                    .stall_stop
+                    .observe(self.curr_iterate_acceptable, nlp_err, obj, null_step);
+            self.data.borrow_mut().stall_iters = if no_rows {
+                self.stall_stop.quiet_iters()
+            } else {
+                0
+            };
+            if stop {
+                timing.check_convergence.end();
+                tracing::info!(
+                    target: "pounce::algorithm",
+                    iter_count,
+                    nlp_err,
+                    best_err = self.stall_stop.best_err(),
+                    null_steps = self.stall_stop.fired_on_null_steps(),
+                    "stopping: neither the NLP error nor the objective has set a new low, \
+                     for stall_stop_iters iterations or across consecutive null steps (gh#1373)"
+                );
+                return IterateOutcome::Terminate(SolverReturn::StopAtTinyStep);
             }
         }
         match conv_status {
@@ -3895,6 +3946,12 @@ impl IpoptAlgorithm {
     /// solve; see `tiny_step_dual_stall_iters`.
     pub fn tiny_step_dual_stall(&self) -> bool {
         self.tiny_stall.released()
+    }
+
+    /// Whether this solve ended on the gh#1373 stall stop; see
+    /// `stall_stop_iters`.
+    pub fn stall_stop_fired(&self) -> bool {
+        self.stall_stop.fired()
     }
 
     pub fn dual_divergence_signature(&self) -> bool {

@@ -967,6 +967,15 @@ Three things bound what this can do:
 * **A genuine stall flattens.** When the iterate, the objective and the
   error are all pinned — the case the acceptable-level exit exists for —
   the window is flat and termination happens as before.
+* **It stands aside on a noise-limited objective (gh#1373).** Once the line
+  search has found that the objective's evaluation noise exceeds the
+  decrease a step can deliver (`objective_noise_wolfe`, gh#1016), and the
+  error has set no new low for a whole window, the streak's movement is
+  noise, which no number of iterations settles. The count alone decides
+  there, as in upstream Ipopt. An error that still falls keeps the test
+  in force: gh#1016's own case, an objective limited by round-off with an
+  exact gradient, still runs on to a strict certificate. Before this, an
+  ODE-backed fit sat at its minimum until its time limit.
 
 Set `acceptable_progress_kappa = 0` to switch the progress test off and
 restore upstream Ipopt's bare consecutive-count criterion. Widening
@@ -1170,6 +1179,76 @@ a warning over a correct answer is noise), and the retry prints its own
 verdict line when it runs. In the JSON report the two are
 `statistics.dual_divergence_signature` and
 `statistics.dual_divergence_retry_promoted`.
+
+## A solve stalled at its evaluations' noise (`stall_stop_iters`)
+
+POUNCE extension; not an upstream Ipopt option. Default `0` (off). Set it
+to `15` when the gradient is known to be inexact.
+
+**Why it is opt-in.** Lack of progress is not evidence of noise. On clean
+CUTE models a solve can go 15 iterations with neither signal below moving,
+far from the solution, and then converge. With the stop on at 15,
+`palmer1`, `palmer2a`, `palmer3`, `palmer4` and `palmer7e` (bound-constrained
+least-squares fits that main and Ipopt solve) and `deconvb` stopped early at
+a worse objective (review of #1374, over the 244 Vanderbei models with no
+constraint rows). The stop cannot tell those apart from a noise floor, so
+it runs only when the caller says the evaluations are noisy.
+
+When the gradient is computed through something inexact (an adaptive ODE
+solve, a simulation, finite differences), the NLP error at the minimum is
+the gradient's noise. When that noise is above `acceptable_tol` (1e-6), no
+iterate is ever acceptable, and the solve repeats noisy Newton steps at the
+minimum until `max_iter` or its time limit. That is gh#1373: an ODE-backed
+fit, at scipy's least-squares minimum to every printed digit, ran to 300 s.
+
+`stall_stop_iters` ends such a solve. On a model with no constraint rows
+(bounds are allowed) solved with exact second derivatives, it counts
+consecutive iterations in which neither signal of progress moves:
+
+* the scaled NLP error has not fallen below 0.99 times its best value, and
+* the objective has not fallen below its best by `1e-9` relative.
+
+It also stops sooner on a rule modelled on scipy's `xtol`: two line
+searches, since the error's last 1% new low, that had to backtrack to a step
+moving `x` by at most `1e-8` relative. A sweep backtracks that far only when
+the objective does not decrease along the direction at any step it can
+resolve, which means the computed slope was the gradient's noise. scipy's
+TRF stops at the same point for the same reason: its trust radius collapses
+under `xtol`.
+
+Either way, the solve stops with `Search_Direction_Becomes_Too_Small`
+and a `stall_stop` warning. The status does not claim that the error met
+`acceptable_tol`, and `mu_strategy_fallback` does not retry it. Check the
+gradient's scatter near the returned point before relying on its digits
+beyond that scatter.
+
+Other stalls share that status, so the statistics also say which rule
+stopped the run: `stall_stop` is `"null_steps"` or `"window"` when this
+stop fired and absent (`None`) otherwise. It is in the JSON report's
+`statistics.stall_stop`, in Python's `info["stall_stop"]` (and
+`result.info["stall_stop"]` from `pounce.minimize`), and in
+`SolveStatistics::stall_stop` from Rust. A caller that treats this exit as
+"converged as far as the evaluations allow" should branch on it rather than
+on the status code or the warning text.
+
+Three things it never does:
+
+* It never stops a solve that is getting somewhere. A converging solve
+  lowers its error, and a slow descent lowers its objective; either resets
+  the count.
+* It never pre-empts an acceptable iterate. One inside the acceptable band
+  is left to `acceptable_iter` and the gh #533 progress test.
+* It never judges a constrained model or a quasi-Newton solve. With
+  constraint rows the objective may rise for feasibility. An L-BFGS error
+  can plateau for tens of iterations on a clean model, as gh#1016's dense
+  quadratic does.
+
+On the 2-parameter exponential fit in
+`crates/pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`,
+with gradient noise of `1e-4` to `1e-3` relative, each run now stops in 9
+to 22 iterations and 90 to 242 objective calls, at the same or a smaller
+distance from the minimum than scipy's TRF reaches with 13 or 14. Before,
+each ran to `max_iter`.
 
 ## A tiny step that never stops (`tiny_step_dual_stall_iters`)
 

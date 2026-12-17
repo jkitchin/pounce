@@ -1177,6 +1177,12 @@ pub struct IpoptApplication {
     /// budget rather than each starting a new one.
     run_clock: std::cell::Cell<(Number, Number)>,
     run_clock_held: std::cell::Cell<bool>,
+    /// gh#1373: the evaluation calls this run made on the caller's model,
+    /// counted at the model's boundary and written into the statistics'
+    /// `num_*_evals` once the run's verdict is decided. Started where the run
+    /// clock starts, so a held re-solve (the second-opinion ladder, the
+    /// complementarity driver's stages) adds to the run it belongs to.
+    run_evals: Rc<crate::run_eval_count::RunEvalCounter>,
     /// The start conditioner the last solve installed, kept so its report
     /// can be read once the solve has run (gh#1176 review: the jitter's
     /// halvings were computed and never shown). `None` when no conditioner
@@ -1468,6 +1474,7 @@ impl IpoptApplication {
                 pounce_common::utils::cpu_time(),
             )),
             run_clock_held: std::cell::Cell::new(false),
+            run_evals: Rc::default(),
             start_conditioner: RefCell::new(None),
             mu_strategy_pounce_chosen: false,
             dual_divergence_signature: std::cell::Cell::new(false),
@@ -2385,6 +2392,13 @@ impl IpoptApplication {
         // of the same run (the second-opinion ladder), which continues the
         // count.
         let _trajectory_run = (!self.run_clock_held.get()).then(pounce_nlp::trajectory::start_run);
+        // gh#1373: count every evaluation this solve makes on the caller's
+        // model, whichever attempt, retry or probe makes it. A held clock is
+        // a re-solve of a run already under way, which keeps its tally.
+        if !self.run_clock_held.get() {
+            self.run_evals.start_run();
+        }
+        let tnlp = crate::run_eval_count::CountingTnlp::wrap(tnlp, Rc::clone(&self.run_evals));
         if !self.run_clock_held.get() {
             self.run_clock.set((
                 pounce_common::utils::wallclock_time(),
@@ -2429,6 +2443,9 @@ impl IpoptApplication {
         } else {
             status
         };
+        // gh#1373: the run's evaluation counts, written last, so no attempt's
+        // statistics restored above can stand in for them.
+        self.write_run_eval_counts(&mut self.statistics.borrow_mut());
         if !self.run_clock_held.get() {
             self.statistics.borrow_mut().run_wallclock_time_secs =
                 pounce_common::utils::wallclock_time() - self.run_clock.get().0;
@@ -4761,6 +4778,38 @@ impl IpoptApplication {
         self.run_clock_held.set(held);
     }
 
+    /// gh#1373: start a new run's evaluation tally. For a driver that starts
+    /// a run itself and holds the clock across the solves it makes (the
+    /// complementarity driver); `optimize_tnlp` starts one on every entry
+    /// whose clock is not held.
+    pub fn start_run_eval_count(&self) {
+        self.run_evals.start_run();
+    }
+
+    /// gh#1373: `tnlp` wrapped so that the evaluations made through it are
+    /// added to this run's tally. For a driver that evaluates the caller's
+    /// model directly as well as through `optimize_tnlp` (the second-opinion
+    /// ladder's probes and square-system stage, the complementarity driver's
+    /// residual checks). Wrapping a model more than once counts each call
+    /// once.
+    pub fn count_run_evals(&self, tnlp: Rc<RefCell<dyn TNLP>>) -> Rc<RefCell<dyn TNLP>> {
+        crate::run_eval_count::CountingTnlp::wrap(tnlp, Rc::clone(&self.run_evals))
+    }
+
+    /// gh#1373: this run's evaluation calls on the caller's model so far.
+    pub fn run_eval_counts(&self) -> crate::run_eval_count::EvalTally {
+        self.run_evals.tally()
+    }
+
+    /// gh#1373: write this run's evaluation counts into `st`'s `num_*_evals`.
+    /// A no-op on an application that has started no run, so statistics
+    /// built by hand are left alone.
+    pub fn write_run_eval_counts(&self, st: &mut SolveStatistics) {
+        if self.run_evals.started() {
+            self.run_evals.tally().write_into(st);
+        }
+    }
+
     /// Whether the run clock is held ([`Self::hold_run_clock`]), so a driver
     /// that holds it can put back the hold an outer driver set.
     pub fn run_clock_held(&self) -> bool {
@@ -6918,6 +6967,7 @@ impl IpoptApplication {
         // retry restores the floored attempt's own list via
         // `SolutionCertificate`.
         self.statistics.borrow_mut().warnings.clear();
+        self.statistics.borrow_mut().stall_stop = None;
         self.statistics
             .borrow_mut()
             .returned_run_dual_divergence_signature = false;
@@ -7592,6 +7642,15 @@ impl IpoptApplication {
         alg.tiny_stall = crate::tiny_step_stall::TinyStepDualStall::new(
             builder.tiny_step_dual_stall_iters.max(0) as usize,
         );
+        // Exact second derivatives only (the algorithm also requires no
+        // constraint rows): see `crate::stall_stop`.
+        alg.stall_stop = crate::stall_stop::StallStop::new(
+            if matches!(builder.hessian_approximation, HessianApproxChoice::Exact) {
+                builder.stall_stop_iters.max(0) as usize
+            } else {
+                0
+            },
+        );
         alg.resto_decline_deferrals = builder.resto_decline_deferrals.max(0) as usize;
         alg.resto_decline_progress_ratio = builder.resto_decline_progress_ratio;
         alg.neg_curv_escapes = builder.neg_curv_escapes.max(0) as usize;
@@ -7748,6 +7807,43 @@ impl IpoptApplication {
             stats.dual_divergence_signature = self.dual_divergence_signature.get();
             stats.returned_run_dual_divergence_signature = alg.dual_divergence_signature();
             self.tiny_step_dual_stall.set(alg.tiny_step_dual_stall());
+            // gh#1373: say why a run stopped with `Search_Direction_Becomes_Too_Small`
+            // when the stall stop ended it.
+            // Only when the stop's own exit is the one returned: on a
+            // non-success exit `IpoptAlgorithm::optimize` can hand back an
+            // earlier iterate instead (a refused certificate, gh #200; the
+            // best acceptable point; the decline floor), and that run is
+            // not a stall. `palmer2` and `s368` reported `Solve_Succeeded`
+            // with the flag set before this gate.
+            let stall_stopped =
+                alg.stall_stop_fired() && matches!(solver_status, SolverReturn::StopAtTinyStep);
+            stats.stall_stop = stall_stopped.then(|| {
+                if alg.stall_stop.fired_on_null_steps() {
+                    "null_steps"
+                } else {
+                    "window"
+                }
+                .to_string()
+            });
+            if stall_stopped {
+                push_warning_once(
+                    &mut stats.warnings,
+                    format!(
+                        "stall_stop: neither the NLP error (best {:.2e}, scaled) nor the \
+                         objective has set a new low {}, so the run stopped at the accuracy \
+                         its evaluations allow, without meeting acceptable_tol. Evaluation \
+                         noise in the derivatives is the usual cause; check the gradient's \
+                         scatter near the returned point (gh#1373)",
+                        alg.stall_stop.best_err(),
+                        if alg.stall_stop.fired_on_null_steps() {
+                            "since two line searches had to backtrack to a step moving x by \
+                             under 1e-8 relative"
+                        } else {
+                            "for stall_stop_iters iterations"
+                        }
+                    ),
+                );
+            }
             stats.dual_divergence_retry_promoted = self.dual_divergence_retry_promoted.get();
             stats.mu_strategy_fallback = self.mu_strategy_fallback_record.borrow().clone();
             stats.derivative_check = self.derivative_check.borrow().clone();
@@ -8736,6 +8832,9 @@ impl IpoptApplication {
         }
         if let Some(v) = read_int("tiny_step_dual_stall_iters") {
             builder.tiny_step_dual_stall_iters = v;
+        }
+        if let Some(v) = read_int("stall_stop_iters") {
+            builder.stall_stop_iters = v;
         }
         if let Some(v) = read_int("resto_decline_deferrals") {
             builder.resto_decline_deferrals = v;
@@ -10424,6 +10523,7 @@ struct SolutionCertificate {
     warnings: Vec<String>,
     /// gh#983 review item 3: the detector's verdict on this run alone.
     returned_run_signature: bool,
+    stall_stop: Option<String>,
 }
 
 /// A re-solve's counting state between [`IpoptApplication::begin_counted_resolve`]
@@ -10473,6 +10573,7 @@ impl SolutionCertificate {
             start_obj_grad_max: s.start_obj_grad_max,
             warnings: s.warnings.clone(),
             returned_run_signature: s.returned_run_dual_divergence_signature,
+            stall_stop: s.stall_stop.clone(),
         }
     }
 
@@ -10510,6 +10611,7 @@ impl SolutionCertificate {
         s.start_obj_grad_max = self.start_obj_grad_max;
         s.warnings = self.warnings.clone();
         s.returned_run_dual_divergence_signature = self.returned_run_signature;
+        s.stall_stop = self.stall_stop.clone();
     }
 }
 

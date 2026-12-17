@@ -2463,3 +2463,36 @@ fn a_first_rung_that_fails_ends_the_continuation_either_way() {
         );
     }
 }
+
+/// gh#1373: the driver's statistics are its last solve's, but their
+/// evaluation counts are the run's: every lowered solve's calls on the model
+/// and the certificate's direct evaluations between them.
+#[test]
+fn the_driver_reports_every_evaluation_the_model_received() {
+    use pounce_algorithm::run_eval_count::{CountingTnlp, RunEvalCounter};
+    let finalized = Rc::new(RefCell::new(Vec::new()));
+    let mut app = app();
+    let seen = Rc::new(RunEvalCounter::default());
+    seen.start_run();
+    let tnlp = CountingTnlp::wrap(
+        Rc::new(RefCell::new(qpec_small([0.0, 0.5, 0.5], finalized))),
+        Rc::clone(&seen),
+    );
+    let out = solve_mpcc(&mut app, tnlp, qpec_pairs(), &mut |_| {}).unwrap();
+    assert!(
+        out.solves.len() >= 2,
+        "the premise: more than one solve ran"
+    );
+    let t = seen.tally();
+    let s = &out.statistics;
+    assert_eq!(
+        (
+            s.num_obj_evals,
+            s.num_obj_grad_evals,
+            s.num_constr_evals,
+            s.num_constr_jac_evals,
+            s.num_hess_evals
+        ),
+        (t.obj, t.grad, t.constr, t.jac, t.hess)
+    );
+}
