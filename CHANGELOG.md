@@ -9,6 +9,8 @@ changes.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-17
+
 ### Added
 - **`curve_fit(..., method="trf" | "dogbox" | "lm")`: a trust-region path
   for black-box residual models (gh#1369).** Runs
@@ -28801,7 +28803,8 @@ release.
 - Zenodo metadata (`.zenodo.json`) and `CITATION.cff` for
   archival on every GitHub Release.
 
-[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/jkitchin/pounce/releases/tag/v0.21.0
 [0.20.0]: https://github.com/jkitchin/pounce/releases/tag/v0.20.0
 [0.19.0]: https://github.com/jkitchin/pounce/releases/tag/v0.19.0
 [0.18.0]: https://github.com/jkitchin/pounce/releases/tag/v0.18.0
