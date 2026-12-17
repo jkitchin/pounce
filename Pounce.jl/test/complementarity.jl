@@ -424,11 +424,21 @@ if Pounce.supports_complementarity()
             @objective(m, Min, y^2)
             optimize!(m)
             @test value(x) ≈ 0.5 atol = 1e-5
-            @test value(y) ≈ 1 atol = 1e-5
             @test value(c) ≈ [0, 0.5] atol = 1e-5
             @test abs(dual(legacy)) < 1e-5
-            @test MOI.get(backend(m), MOI.LagrangeMultiplier(), index(oracle)) ≈ [2.0] atol =
-                1e-5
+            # The oracle row y >= 1 is active. At the optimum, y = 1 and its
+            # multiplier is 2y = 2. How close the solver lands is set by
+            # compl_inf_tol (1e-4), not tol: the biactive pair's bound
+            # multipliers reach about 3e7, which makes the scaled error's s_c
+            # about 3e5. The limited-memory leg certifies at y - 1 = 6.6e-6,
+            # lambda - 2 = 1.3e-5 (gh#1366's slack re-anchor accepts that
+            # iterate one step earlier). Stationarity, lambda = 2y, holds to
+            # the dual tolerance whatever the iterate. That is the sharp check
+            # that the multiplier landed on the oracle's own row.
+            lambda = MOI.get(backend(m), MOI.LagrangeMultiplier(), index(oracle))
+            @test value(y) ≈ 1 atol = 1e-4
+            @test lambda ≈ [2.0] atol = 1e-4
+            @test lambda ≈ [2 * value(y)] atol = 1e-6
             @test length(MOI.get(m, MOI.NLPBlockDual())) == 1
         end
     end
