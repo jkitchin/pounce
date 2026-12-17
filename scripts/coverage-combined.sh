@@ -44,7 +44,14 @@ done
 
 rm -rf "$COV_OUT"; mkdir -p "$PROFDIR"
 export RUSTFLAGS="-C instrument-coverage ${RUSTFLAGS:-}"
-export LLVM_PROFILE_FILE="$PROFDIR/pounce-%p-%m.profraw"
+# `%8m`: each instrumented binary merges into a pool of 8 raw profiles as its
+# processes exit, instead of one file per process (`%p`). The per-process
+# form wrote ~4,400 files per run, each a full counter dump of a large
+# instrumented binary, and runners with less free disk died mid-run with
+# "No space left on device" (3 of 5 runs on main, 2026-12-17). The merged
+# counts are the same; the runtime locks each pool file while merging.
+export LLVM_PROFILE_FILE="$PROFDIR/pounce-%8m.profraw"
+disk() { echo "    disk: profraw $(du -sh "$PROFDIR" 2>/dev/null | cut -f1), target $(du -sh "$REPO/target" 2>/dev/null | cut -f1), free $(df -h / | awk 'NR==2{print $4}')"; }
 
 echo "==> [1/5] building instrumented Rust test binaries"
 # --no-run so nothing executes before every artifact exists.
@@ -106,6 +113,7 @@ run_pytest() {
   tail -1 "$log" | sed 's/^/    /'
 }
 
+disk
 echo "==> [3/5] running Rust tests"
 # Kept, timestamped, and summarized rather than sent to /dev/null. This phase
 # takes ~5 min on some runners and 33-49 min on others (every Azure-hosted run
@@ -151,6 +159,7 @@ for wall, intest, name in sorted(rows, reverse=True)[:15]:
     it = f"{intest:7.1f}s" if intest is not None else "      -"
     print(f"  wall {wall:7.1f}s  in-test {it}  {name[:110]}")
 PY
+disk
 echo "==> [4/5] running Python + pyomo suites"
 if [ "$QUICK" = "1" ]; then
   (cd python && run_pytest python python -m pytest tests/ -q -x -k "problem or minimize")
@@ -159,6 +168,7 @@ else
   run_pytest pyomo python -m pytest pyomo-pounce/tests -q
 fi
 
+disk
 echo "==> [5/5] merging $(find "$PROFDIR" -name '*.profraw' | wc -l | tr -d ' ') profraw files and reporting"
 "$LLVMBIN/llvm-profdata" merge -sparse "$PROFDIR"/*.profraw -o "$COV_OUT/merged.profdata" || exit 1
 
