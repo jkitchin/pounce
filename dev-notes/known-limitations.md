@@ -209,11 +209,16 @@ previous commit's MacMPEC run (167 models, 600 s limit):
 | `lbfgs cc:infeasible_pair` | 8 solves, 3672 it | 9 solves, 3700 it | the same |
 | `lbfgs cc:design_cent_3` | 6 solves, 5383 it | 7 solves, 5599 it | the same, same verdict and objective; after gh#1341 (`main` `fd6bafbb` against `38b957a0`) 6793 it to 3626, so with gh#1341 the extra solve saves iterations here |
 | MacMPEC `flp4-1` | 17 solves, 551 it, 2.7 s | 17 solves, 698 it, 2.3 s | the cold `= 0` solve hits its budget (393 it) as before; the new `<= 0` solve converges in 174 and its point wins on objective (1.6e-13 against 1.2e-11), so the answer moves from the Scholtes continuation to the exact product, class S both times; the `l1` penalty solve no longer runs |
+| MacMPEC `flp4-3` | 17 solves, 443 it, 2.2 s | 17 solves, 665 it, 2.8 s | as `flp4-1`: the new `<= 0` solve converges in 250 and wins on objective (1.3e-13 against 3.8e-11), class S both times. Found by the 0.21.0 benchmark run (178 models), not the 167-model run above |
+| MacMPEC `siouxfls1` | 8 solves, 4762 it, 126 s | 9 solves, 5120 it, 132 s | an extra Infeasible cold `<= 0` solve (358 it); same answer. Found by the 0.21.0 benchmark run |
+| MacMPEC `incid-set1c-32` | 19 solves, 1735 it, 23 s | 18 solves, 2514 it, 33 s | a gain bought with time: before, no stage reached S and the reported point was the Scholtes continuation's, W only, f = 9.9e-6; the new `<= 0` solve converges in 874 and is the only S answer, f = 2.6e-5, so the higher objective is the price of the certificate. Found by the 0.21.0 benchmark run |
 | C interface QpecSmall, user-scaled (scaling fix) | 83 it | 148 it | point 70 times closer to the answer; 139 it unscaled |
 | `mpcc_compare` `ieee300_reserve_q80` | 4 solves, 7496 it | 5 solves, 7906 it | an extra Infeasible cold `<= 0` solve (410 it) before `l1`; still infeasible |
 | `mpcc_compare` relu_nn, 8 models | 5687 it | 10150 it | one extra cold `<= 0` solve each (148 to 1242 it; the ladder takes 1.8 to 2.5 times as long on `peaks_32x2_s1`, `digits_128x3_img372_eps25` and `styblinski8_64x2_s1`); same objective and class on all 8 |
 
-No other MacMPEC model and no other fixture line moved. `mpcc_compare`'s
+The 167-model run saw only `flp4-1`; the full 178-model benchmark run for
+0.21.0 (`make -C benchmarks macmpec-run`, 300 s limit), bisected to this
+commit (`c2db6354`), adds the last three rows. No other fixture line moved. `mpcc_compare`'s
 pounce-mpcc arm (`7616536d` against `478202a8`, the commit before the
 scaling follow-up `e3886c8d`, which changes only what
 `nlp_scaling_untagged_constr=gradient-based` does) moved 9 of

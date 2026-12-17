@@ -1,13 +1,13 @@
 # POUNCE Benchmark Report
 
-Generated: 2026-11-21 20:41:30
+Generated: 2026-12-17 14:43:44
 
 ## Provenance
 
 | Component | Version / Detail |
 |-----------|------------------|
-| POUNCE | v0.17.0 (HEAD @ f19e6675) |
-| POUNCE binary | pounce 0.17.0 (commit f19e6675, built 2026-11-21T21:48:53Z) |
+| POUNCE | v0.21.0 (HEAD @ aade274f) |
+| POUNCE binary | pounce 0.21.0 (commit aade274f, built 2026-12-17T16:26:12Z) |
 | POUNCE linear solver | feral (default) |
 | Ipopt | Ipopt 3.14.20 (Darwin arm64), ASL(20241202) |
 | Ipopt linear solver | ma57 (via ref/Ipopt/install-ma57) |
@@ -37,11 +37,11 @@ smoke check (`make -C benchmarks gams-bench`) and is not aggregated here.
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Optimal (strict) | **1307/1345** (97.2%) | **1260/1345** (93.7%) |
-| Acceptable (informational, *not* counted as solved) | 7 | 24 |
-| Solved exclusively (strict Optimal) | 51 | 4 |
-| Both Optimal | 1256 | |
-| Matching objectives (< 0.01%) | 1191/1256 | |
+| Optimal (strict) | **1309/1345** (97.3%) | **1260/1345** (93.7%) |
+| Acceptable (informational, *not* counted as solved) | 5 | 24 |
+| Solved exclusively (strict Optimal) | 52 | 3 |
+| Both Optimal | 1257 | |
+| Matching objectives (< 0.01%) | 1192/1257 | |
 
 > **Note:** All headline counts use strict Optimal status only. `Acceptable`
 > means the iterate met relaxed tolerances but not the requested tolerance —
@@ -83,8 +83,8 @@ _1345 problems; solvers: pounce, ipopt._
 | Gas | 4 | 3 (75.0%) | 3 (75.0%) | 0 | 0 | 3 | 3/3 |
 | LargeScale | 6 | 6 (100.0%) | 6 (100.0%) | 0 | 0 | 6 | 6/6 |
 | Mittelmann | 47 | 46 (97.9%) | 41 (87.2%) | 5 | 0 | 41 | 37/41 |
-| QP | 138 | 137 (99.3%) | 133 (96.4%) | 4 | 0 | 133 | 125/133 |
-| LP | 371 | 367 (98.9%) | 352 (94.9%) | 17 | 2 | 350 | 325/350 |
+| QP | 138 | 138 (100.0%) | 133 (96.4%) | 5 | 0 | 133 | 125/133 |
+| LP | 371 | 368 (99.2%) | 352 (94.9%) | 17 | 1 | 351 | 326/351 |
 | LPopt | 4 | 2 (50.0%) | 0 (0.0%) | 2 | 0 | 0 | 0/1 |
 
 ## Vanderbei Reference Cross-Check
@@ -138,16 +138,16 @@ On 681 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 39.0ms | 44.3ms |
-| Total time | 295.07s | 234.88s |
-| Mean iterations | 45.8 | 47.2 |
+| Median time | 33.0ms | 44.3ms |
+| Total time | 253.26s | 234.88s |
+| Mean iterations | 45.3 | 47.2 |
 | Median iterations | 15 | 16 |
 
-- **Geometric mean speedup**: 0.9x
-- **Median speedup**: 1.0x
-- POUNCE faster: 351/681 (52%)
+- **Geometric mean speedup**: 1.1x
+- **Median speedup**: 1.2x
+- POUNCE faster: 513/681 (75%)
 - POUNCE 10x+ faster: 1/681
-- Ipopt faster: 330/681
+- Ipopt faster: 168/681
 
 ## Electrolyte Suite — Performance
 
@@ -155,16 +155,16 @@ On 13 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 34.0ms | 37.6ms |
-| Total time | 447.4ms | 503.3ms |
+| Median time | 28.5ms | 37.6ms |
+| Total time | 375.2ms | 503.3ms |
 | Mean iterations | 9.5 | 12.2 |
 | Median iterations | 7 | 10 |
 
-- **Geometric mean speedup**: 1.1x
-- **Median speedup**: 1.1x
-- POUNCE faster: 10/13 (77%)
+- **Geometric mean speedup**: 1.3x
+- **Median speedup**: 1.3x
+- POUNCE faster: 13/13 (100%)
 - POUNCE 10x+ faster: 0/13
-- Ipopt faster: 3/13
+- Ipopt faster: 0/13
 
 ## Grid Suite — Performance
 
@@ -172,16 +172,16 @@ On 22 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 200.1ms | 88.5ms |
-| Total time | 48.34s | 27.54s |
-| Mean iterations | 41.3 | 59.7 |
+| Median time | 188.7ms | 88.5ms |
+| Total time | 44.32s | 27.54s |
+| Mean iterations | 41.1 | 59.7 |
 | Median iterations | 36 | 36 |
 
 - **Geometric mean speedup**: 0.6x
 - **Median speedup**: 0.5x
-- POUNCE faster: 2/22 (9%)
+- POUNCE faster: 4/22 (18%)
 - POUNCE 10x+ faster: 0/22
-- Ipopt faster: 20/22
+- Ipopt faster: 18/22
 
 ## CHO Suite — Performance
 
@@ -189,8 +189,8 @@ On 1 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 3.05s | 1.76s |
-| Total time | 3.05s | 1.76s |
+| Median time | 2.77s | 1.76s |
+| Total time | 2.77s | 1.76s |
 | Mean iterations | 31.0 | 33.0 |
 | Median iterations | 31 | 33 |
 
@@ -206,16 +206,16 @@ On 6 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 210.7ms | 122.5ms |
-| Total time | 1.53s | 696.0ms |
+| Median time | 103.2ms | 122.5ms |
+| Total time | 734.8ms | 696.0ms |
 | Mean iterations | 233.5 | 205.2 |
 | Median iterations | 197 | 209 |
 
-- **Geometric mean speedup**: 0.5x
-- **Median speedup**: 0.4x
-- POUNCE faster: 0/6 (0%)
+- **Geometric mean speedup**: 1.0x
+- **Median speedup**: 1.0x
+- POUNCE faster: 3/6 (50%)
 - POUNCE 10x+ faster: 0/6
-- Ipopt faster: 6/6
+- Ipopt faster: 3/6
 
 ## Gas Suite — Performance
 
@@ -223,16 +223,16 @@ On 3 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 81.9ms | 113.3ms |
-| Total time | 420.4ms | 374.0ms |
+| Median time | 80.1ms | 113.3ms |
+| Total time | 266.9ms | 374.0ms |
 | Mean iterations | 39.7 | 39.7 |
 | Median iterations | 20 | 20 |
 
-- **Geometric mean speedup**: 1.1x
-- **Median speedup**: 1.3x
-- POUNCE faster: 2/3 (67%)
+- **Geometric mean speedup**: 1.4x
+- **Median speedup**: 1.4x
+- POUNCE faster: 3/3 (100%)
 - POUNCE 10x+ faster: 0/3
-- Ipopt faster: 1/3
+- Ipopt faster: 0/3
 
 ## LargeScale Suite — Performance
 
@@ -240,13 +240,13 @@ On 6 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 2.21s | 1.27s |
-| Total time | 232.23s | 119.55s |
-| Mean iterations | 378.0 | 295.2 |
-| Median iterations | 13 | 6 |
+| Median time | 2.11s | 1.27s |
+| Total time | 221.18s | 119.55s |
+| Mean iterations | 377.5 | 295.2 |
+| Median iterations | 10 | 6 |
 
-- **Geometric mean speedup**: 0.6x
-- **Median speedup**: 0.6x
+- **Geometric mean speedup**: 0.8x
+- **Median speedup**: 0.7x
 - POUNCE faster: 2/6 (33%)
 - POUNCE 10x+ faster: 0/6
 - Ipopt faster: 4/6
@@ -257,13 +257,13 @@ On 41 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 10.00s | 6.88s |
-| Total time | 1106.19s | 2634.84s |
-| Mean iterations | 88.9 | 121.5 |
-| Median iterations | 48 | 55 |
+| Median time | 8.37s | 6.88s |
+| Total time | 951.87s | 2634.84s |
+| Mean iterations | 87.9 | 121.5 |
+| Median iterations | 35 | 55 |
 
-- **Geometric mean speedup**: 0.9x
-- **Median speedup**: 0.7x
+- **Geometric mean speedup**: 1.0x
+- **Median speedup**: 0.8x
 - POUNCE faster: 16/41 (39%)
 - POUNCE 10x+ faster: 4/41
 - Ipopt faster: 25/41
@@ -274,33 +274,33 @@ On 133 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 81.2ms | 92.9ms |
-| Total time | 105.28s | 172.97s |
+| Median time | 64.4ms | 92.9ms |
+| Total time | 59.13s | 172.97s |
 | Mean iterations | 19.1 | 75.6 |
 | Median iterations | 18 | 24 |
 
-- **Geometric mean speedup**: 1.1x
-- **Median speedup**: 1.1x
-- POUNCE faster: 76/133 (57%)
+- **Geometric mean speedup**: 1.5x
+- **Median speedup**: 1.2x
+- POUNCE faster: 100/133 (75%)
 - POUNCE 10x+ faster: 3/133
-- Ipopt faster: 57/133
+- Ipopt faster: 33/133
 
 ## LP Suite — Performance
 
-On 350 commonly-solved problems:
+On 351 commonly-solved problems:
 
 | Metric | POUNCE | Ipopt |
 |--------|--------|-------|
-| Median time | 156.8ms | 156.3ms |
-| Total time | 144.74s | 410.57s |
-| Mean iterations | 26.5 | 106.4 |
-| Median iterations | 25 | 56 |
+| Median time | 103.8ms | 156.3ms |
+| Total time | 89.55s | 418.75s |
+| Mean iterations | 24.6 | 106.8 |
+| Median iterations | 24 | 56 |
 
-- **Geometric mean speedup**: 1.1x
-- **Median speedup**: 1.0x
-- POUNCE faster: 168/350 (48%)
-- POUNCE 10x+ faster: 10/350
-- Ipopt faster: 182/350
+- **Geometric mean speedup**: 1.6x
+- **Median speedup**: 1.3x
+- POUNCE faster: 289/351 (82%)
+- POUNCE 10x+ faster: 16/351
+- Ipopt faster: 62/351
 
 ## Failure Analysis
 
@@ -338,14 +338,14 @@ On 350 commonly-solved problems:
 
 | Failure Mode | POUNCE | Ipopt |
 |-------------|--------|-------|
-| Acceptable | 1 | 4 |
+| Acceptable | 0 | 4 |
 | Maximum_CpuTime_Exceeded | 0 | 1 |
 
 ### LP Suite
 
 | Failure Mode | POUNCE | Ipopt |
 |-------------|--------|-------|
-| Acceptable | 2 | 14 |
+| Acceptable | 1 | 14 |
 | Infeasible_Problem_Detected | 2 | 1 |
 | Maximum_CpuTime_Exceeded | 0 | 1 |
 | Maximum_Iterations_Exceeded | 0 | 1 |
@@ -362,16 +362,16 @@ On 350 commonly-solved problems:
 
 | Problem | Suite | n | m | POUNCE status | Ipopt obj |
 |---------|-------|---|---|--------------|-----------|
-| nsir2 | LP | 5717 | 4451 | Acceptable | -2.717559e+07 |
 | orthrds2 | Vanderbei | 203 | 100 | Acceptable | 1.544297e+03 |
 | pilot | LP | 3652 | 1441 | Acceptable | -5.574897e+02 |
 | ssebnln | Vanderbei | 194 | 96 | Acceptable | 1.617060e+07 |
 
-## Wins (POUNCE Optimal, Ipopt not Optimal) — 51 problems
+## Wins (POUNCE Optimal, Ipopt not Optimal) — 52 problems
 
 | Problem | Suite | n | m | Ipopt status | POUNCE obj |
 |---------|-------|---|---|-------------|------------|
 | BOYD1 | QP | 93261 | 18 | Acceptable | -6.173522e+07 |
+| BOYD2 | QP | 93263 | 186531 | Maximum_CpuTime_Exceeded | 2.125677e+01 |
 | QPILOTNO | QP | 2172 | 975 | Acceptable | 4.728587e+06 |
 | QRECIPE | QP | 180 | 91 | Acceptable | -2.666160e+02 |
 | QSCORPIO | QP | 358 | 388 | Acceptable | 1.880510e+03 |
@@ -413,8 +413,8 @@ On 350 commonly-solved problems:
 | qap15 | LPopt | 22275 | 6330 | Maximum_CpuTime_Exceeded | 1.040994e+03 |
 | qcqp1500-1nc | Mittelmann | 1500 | 10508 | Maximum_CpuTime_Exceeded | 4.778480e+06 |
 | recipe | LP | 180 | 91 | Acceptable | -2.666160e+02 |
-| robot_a | Mittelmann | 1001 | 52013 | Maximum_Iterations_Exceeded | 1.043192e+00 |
-| robot_b | Mittelmann | 1001 | 52013 | Maximum_Iterations_Exceeded | 2.333096e+00 |
+| robot_a | Mittelmann | 1001 | 52013 | Maximum_Iterations_Exceeded | 1.043201e+00 |
+| robot_b | Mittelmann | 1001 | 52013 | Maximum_Iterations_Exceeded | 2.333105e+00 |
 | robot_c | Mittelmann | 1001 | 52013 | Maximum_Iterations_Exceeded | 1.405969e+00 |
 | scfxm1-2r-27 | LP | 6189 | 4088 | Acceptable | 2.886965e+03 |
 | scorpion | LP | 358 | 388 | Acceptable | 1.878125e+03 |
@@ -423,14 +423,12 @@ On 350 commonly-solved problems:
 | steenbrg | Vanderbei | 540 | 126 | Acceptable | 2.747128e+04 |
 | supportcase10 | LPopt | 14630 | 165684 | Maximum_CpuTime_Exceeded | 3.383924e+00 |
 
-## Acceptable (not Optimal) — 7 problems
+## Acceptable (not Optimal) — 5 problems
 
 These problems converged within relaxed tolerances but not strict tolerances.
 
 | Problem | Suite | n | m | Ipopt status | POUNCE obj | Ipopt obj |
 |---------|-------|---|---|-------------|------------|-----------|
-| BOYD2 | QP | 93263 | 186531 | Maximum_CpuTime_Exceeded | 2.125677e+01 | 2.125678e+01 |
-| nsir2 | LP | 5717 | 4451 | Optimal | -2.717559e+07 | -2.717559e+07 |
 | orthrds2 | Vanderbei | 203 | 100 | Optimal | 1.461041e+03 | 1.544297e+03 |
 | pilot | LP | 3652 | 1441 | Optimal | -5.574897e+02 | -5.574897e+02 |
 | ssebnln | Vanderbei | 194 | 96 | Optimal | 1.617060e+07 | 1.617060e+07 |
@@ -445,12 +443,12 @@ These suites currently run POUNCE only — no Ipopt-side comparison is captured 
 
 | Problem | n | m | Status | Objective | Iters | Time |
 |---------|---|---|--------|-----------|-------|------|
-| ex10 | 17,680 | 69,608 | Maximum_CpuTime_Exceeded | N/A | 0 | 300.09s |
-| irish-electricity | 61,728 | 104,259 | Maximum_CpuTime_Exceeded | N/A | 941 | 300.07s |
-| qap15 | 22,275 | 6,330 | Optimal | 1.0410e+03 | 26 | 34.32s |
-| supportcase10 | 14,630 | 165,684 | Optimal | 3.3839e+00 | 32 | 107.81s |
+| ex10 | 17,680 | 69,608 | Maximum_CpuTime_Exceeded | N/A | 0 | 300.07s |
+| irish-electricity | 61,728 | 104,259 | Maximum_CpuTime_Exceeded | N/A | 1101 | 300.05s |
+| qap15 | 22,275 | 6,330 | Optimal | 1.0410e+03 | 28 | 2.99s |
+| supportcase10 | 14,630 | 165,684 | Optimal | 3.3839e+00 | 32 | 48.98s |
 
-POUNCE: **2/4 Optimal** in 742.29s total
+POUNCE: **2/4 Optimal** in 652.09s total
 
 ## Dedicated Convex Solver vs. General NLP (head-to-head)
 
@@ -476,49 +474,49 @@ reference used by the suites above.
 
 | Metric | pounce-convex | pounce-nlp |
 |--------|---------------|------------|
-| Optimal | 366/371 (98.7%) | 360/371 (97.0%) |
-| Solved exclusively | 9 | 3 |
-| Both Optimal | 357 | |
-| Matching objectives (< 0.01%) | 332/357 | |
+| Optimal | 367/371 (98.9%) | 360/371 (97.0%) |
+| Solved exclusively | 9 | 2 |
+| Both Optimal | 358 | |
+| Matching objectives (< 0.01%) | 333/358 | |
 
-On 357 problems solved by both arms:
+On 358 problems solved by both arms:
 
 | Metric | pounce-convex | pounce-nlp |
 |--------|---------------|------------|
-| Median time | 154.1ms | 184.0ms |
-| Total time | 146.81s | 528.86s |
-| Mean iterations | 26.5 | 111.7 |
-| Median iterations | 25 | 56 |
+| Median time | 102.2ms | 172.4ms |
+| Total time | 92.79s | 499.86s |
+| Mean iterations | 24.8 | 112.1 |
+| Median iterations | 24 | 56 |
 
-- **Geometric-mean speedup (pounce-convex over pounce-nlp)**: 1.3x
-- **Median speedup**: 1.1x
-- pounce-convex faster: 239/357 (67%)
-- pounce-convex 10x+ faster: 7/357
-- pounce-nlp faster: 118/357
+- **Geometric-mean speedup (pounce-convex over pounce-nlp)**: 1.8x
+- **Median speedup**: 1.4x
+- pounce-convex faster: 294/358 (82%)
+- pounce-convex 10x+ faster: 15/358
+- pounce-nlp faster: 64/358
 
 ### QP — convex vs NLP
 
 | Metric | pounce-convex | pounce-nlp |
 |--------|---------------|------------|
-| Optimal | 136/138 (98.6%) | 138/138 (100.0%) |
-| Solved exclusively | 0 | 2 |
-| Both Optimal | 136 | |
-| Matching objectives (< 0.01%) | 128/136 | |
+| Optimal | 137/138 (99.3%) | 138/138 (100.0%) |
+| Solved exclusively | 0 | 1 |
+| Both Optimal | 137 | |
+| Matching objectives (< 0.01%) | 129/137 | |
 
-On 136 problems solved by both arms:
+On 137 problems solved by both arms:
 
 | Metric | pounce-convex | pounce-nlp |
 |--------|---------------|------------|
-| Median time | 90.1ms | 94.6ms |
-| Total time | 187.12s | 168.35s |
-| Mean iterations | 19.8 | 75.3 |
+| Median time | 65.6ms | 90.1ms |
+| Total time | 188.25s | 414.43s |
+| Mean iterations | 20.1 | 82.3 |
 | Median iterations | 18 | 24 |
 
-- **Geometric-mean speedup (pounce-convex over pounce-nlp)**: 1.0x
+- **Geometric-mean speedup (pounce-convex over pounce-nlp)**: 1.2x
 - **Median speedup**: 1.0x
-- pounce-convex faster: 62/136 (46%)
-- pounce-convex 10x+ faster: 2/136
-- pounce-nlp faster: 74/136
+- pounce-convex faster: 86/137 (63%)
+- pounce-convex 10x+ faster: 3/137
+- pounce-nlp faster: 51/137
 
 ### Mittelmann — exact vs L-BFGS
 
@@ -533,10 +531,10 @@ On 32 problems solved by both arms:
 
 | Metric | exact Hessian | L-BFGS |
 |--------|---------------|------------|
-| Median time | 10.09s | 10.66s |
-| Total time | 607.42s | 761.01s |
-| Mean iterations | 68.3 | 365.6 |
-| Median iterations | 48 | 71 |
+| Median time | 11.26s | 10.30s |
+| Total time | 513.32s | 645.58s |
+| Mean iterations | 67.3 | 360.1 |
+| Median iterations | 35 | 70 |
 
 - **Geometric-mean speedup (exact Hessian over L-BFGS)**: 1.6x
 - **Median speedup**: 1.6x
@@ -552,9 +550,9 @@ declared pairs; on the `G·H <= 0` rewrite it reports `Optimal` at
 points whose pairs are not complementary, counted below as
 *converged, check failed*.
 
-**MacMPEC** (`make -C benchmarks macmpec-run`, results of 2026-11-21, 178 problems, against best-known objectives): 4 pass, 158 at, 7 BETTER, 5 worse, 4 note; 6198 iterations, 899.0 s.
+**MacMPEC** (`make -C benchmarks macmpec-run`, results of 2026-12-17, 178 problems, against best-known objectives): 4 pass, 158 at, 7 BETTER, 5 worse, 4 note; 6739 iterations, 980.3 s.
 
-**mpcc-compare** (`make -C benchmarks mpcc-compare`; pounce `target/release/pounce` (f19e6675), Ipopt `/Users/jkitchin/.local/bin/ipopt-ma57` (ma57), CCOpt 0.1.0 (registered), MadNLP 0.10.3, defaults):
+**mpcc-compare** (`make -C benchmarks mpcc-compare`; pounce `/private/tmp/claude-501/-Users-jkitchin-projects-pounce/af9228d1-8a89-480a-a279-06f0476e39cc/scratchpad/bench-f19e/target/release/pounce`, Ipopt `/Users/jkitchin/.local/bin/ipopt-ma57` (ma57), CCOpt 0.1.0 (registered), MadNLP 0.10.3, defaults):
 
 | suite | arm | answer | local | FAIL | converged, check failed | at best | iterations | wall (s) |
 |---|---|---|---|---|---|---|---|---|
