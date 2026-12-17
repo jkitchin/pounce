@@ -9,7 +9,7 @@ changes.
 
 ## [Unreleased]
 
-## [0.21.0] - 2026-12-16
+## [0.21.0] - 2026-12-17
 
 ### Added
 - **`curve_fit(..., method="trf" | "dogbox" | "lm")`: a trust-region path
