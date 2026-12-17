@@ -22,7 +22,9 @@ gh#1373 added two stops for a noisy solve sitting at its minimum:
   is on and the error has set no new low for a whole window.
 * The stall stop (`stall_stop_iters`) ends an exact-Hessian solve on a
   model without constraint rows once neither the error nor the objective
-  has progressed for 15 iterations outside the acceptable band.
+  has progressed for 15 iterations outside the acceptable band, or after
+  two line searches that had to backtrack to a null step since the error's
+  last 1% new low.
 
 One case falls between them: **noise in the gradient only, small enough
 that the error sits inside the acceptable band.** With an exact objective
@@ -42,12 +44,12 @@ On the 2-parameter, 30-residual exponential fit in
 
 | noise f / g  | status                       | iterations | f / grad / Hessian calls |
 |--------------|------------------------------|------------|--------------------------|
-| 0 / 3e-8     | `Solved_To_Acceptable_Level` | 156        | 1464 / 303 / 293         |
-| 1e-12 / 3e-8 | `Solved_To_Acceptable_Level` | 159        | 1881 / 354 / 346         |
+| 0 / 3e-8     | `Solved_To_Acceptable_Level` | 94         | 662 / 141 / 133          |
+| 1e-12 / 3e-8 | `Solved_To_Acceptable_Level` | 82         | 1064 / 207 / 200         |
 
 Both end within 2.3e-8 of the reference point. Before gh#1373 the second
 row ran 500 iterations. With the noise at `1e-7` instead, the error leaves
-the band, and the stall stop ends the run in 27 iterations.
+the band, and the stall stop ends the run.
 
 ### What was tried
 
