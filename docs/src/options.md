@@ -1182,7 +1182,17 @@ verdict line when it runs. In the JSON report the two are
 
 ## A solve stalled at its evaluations' noise (`stall_stop_iters`)
 
-POUNCE extension; not an upstream Ipopt option. Default `15`; `0` disables.
+POUNCE extension; not an upstream Ipopt option. Default `0` (off). Set it
+to `15` when the gradient is known to be inexact.
+
+**Why it is opt-in.** Lack of progress is not evidence of noise. On clean
+CUTE models a solve can go 15 iterations with neither signal below moving,
+far from the solution, and then converge. With the stop on at 15,
+`palmer1`, `palmer2a`, `palmer3`, `palmer4` and `palmer7e` (bound-constrained
+least-squares fits that main and Ipopt solve) and `deconvb` stopped early at
+a worse objective (review of #1374, over the 244 Vanderbei models with no
+constraint rows). The stop cannot tell those apart from a noise floor, so
+it runs only when the caller says the evaluations are noisy.
 
 When the gradient is computed through something inexact (an adaptive ODE
 solve, a simulation, finite differences), the NLP error at the minimum is

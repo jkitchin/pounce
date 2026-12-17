@@ -689,7 +689,8 @@ changes.
   ends both runs at iteration 32.
   `pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`.
 - **A solve whose gradient noise exceeds `acceptable_tol` stops at the
-  noise floor (gh#1373).** New option `stall_stop_iters`, default 15. When
+  noise floor (gh#1373).** New option `stall_stop_iters`, **off by default**
+  (`0`; set `15` when the gradient is known to be inexact). When
   the gradient is computed through something inexact, the NLP error at the
   minimum is the gradient's noise. Above `acceptable_tol`, no iterate is
   acceptable and the solve repeated noisy steps at the minimum until its
@@ -735,6 +736,19 @@ changes.
   iterate (gh #200), and `palmer2` and `s368` reported `Solve_Succeeded`
   with the flag set (review of #1374).
   `pounce-cli/tests/issue_1373_stall_stop_flag_follows_returned_run.rs`.
+- **`stall_stop_iters` is opt-in (gh#1373, review of #1374).** At the
+  former default of 15 the stop ended clean CUTE solves that main and Ipopt
+  finish: over the 244 Vanderbei models with no constraint rows, 16 moved on
+  the exact-Hessian leg, among them `palmer1` (Succeeded at 11754.60255 to a
+  stop at iteration 30, 11754.69949), `palmer2a`, `palmer3`, `palmer4`,
+  `palmer7e`, `loghairy` and `chebyqad`; `chemrcta` and `deconvb` stopped at
+  a much worse objective. The two progress signals cannot tell a slow clean
+  solve from a noise floor, and status 3 also bypasses `mu_strategy_fallback`
+  and the second-opinion ladder. The default is now `0`. On 13 of those
+  models rebuilt from Vanderbei's `.mod` files, the default reproduces
+  main's status and objective on all 13.
+  `the_stall_stop_is_off_by_default_and_palmer1_converges` pins the default
+  on `palmer1` and keeps the premise (at 15 the stop fires there).
 - **A stall at a noise floor stops on scipy's `xtol` idea (gh#1373).** The
   stall window waited 15 iterations of no progress, each a full line search
   at the floor. scipy's TRF stops much sooner on the same fit: its trust

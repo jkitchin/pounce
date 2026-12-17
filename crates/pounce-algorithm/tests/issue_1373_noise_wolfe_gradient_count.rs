@@ -425,6 +425,10 @@ fn a_gradient_noisy_past_acceptable_tol_solve_stops_at_the_floor() {
         app.options_mut()
             .set_integer_value("print_level", 0, true, true)
             .unwrap();
+        // Opt-in since review of #1374 (default 0).
+        app.options_mut()
+            .set_integer_value("stall_stop_iters", 15, true, true)
+            .unwrap();
         app.options_mut()
             .set_integer_value("max_iter", 500, true, true)
             .unwrap();
@@ -478,6 +482,10 @@ fn a_converging_solve_is_not_stalled() {
         app.options_mut()
             .set_integer_value("print_level", 0, true, true)
             .unwrap();
+        // Opt-in since review of #1374 (default 0).
+        app.options_mut()
+            .set_integer_value("stall_stop_iters", 15, true, true)
+            .unwrap();
         let t = Rc::new(RefCell::new(Fit::new(fnz, 0.0)));
         let st = app.optimize_tnlp(Rc::clone(&t) as Rc<RefCell<dyn TNLP>>);
         assert!(
@@ -511,6 +519,10 @@ fn a_stall_without_null_steps_stops_on_the_window() {
         app.initialize().unwrap();
         app.options_mut()
             .set_integer_value("print_level", 0, true, true)
+            .unwrap();
+        // Opt-in since review of #1374 (default 0).
+        app.options_mut()
+            .set_integer_value("stall_stop_iters", 15, true, true)
             .unwrap();
         app.options_mut()
             .set_integer_value("max_iter", 500, true, true)

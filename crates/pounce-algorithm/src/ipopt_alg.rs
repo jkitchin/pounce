@@ -789,7 +789,7 @@ impl IpoptAlgorithm {
             dual_divergence_signature: false,
             tiny_step_last_iteration: false,
             tiny_stall: crate::tiny_step_stall::TinyStepDualStall::new(10),
-            stall_stop: crate::stall_stop::StallStop::new(15),
+            stall_stop: crate::stall_stop::StallStop::new(0),
             curr_iterate_acceptable: false,
             last_resto_entry_x: None,
             last_resto_entry_s: None,

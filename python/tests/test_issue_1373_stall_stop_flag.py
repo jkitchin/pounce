@@ -65,7 +65,8 @@ def _fit(g_noise):
         ])
 
     return pounce.minimize(f, [0.8, 1.3], jac=g, hess=h,
-                           bounds=[(0.5, 1.5)] * 2, max_iter=500)
+                           bounds=[(0.5, 1.5)] * 2, max_iter=500,
+                           stall_stop_iters=15)  # opt-in
 
 
 def test_a_stall_stopped_fit_is_flagged():

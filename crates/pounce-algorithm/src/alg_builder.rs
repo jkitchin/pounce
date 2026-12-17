@@ -448,7 +448,8 @@ pub struct AlgorithmBuilder {
     /// `stall_stop_iters` (gh#1373) — iterations outside the acceptable band
     /// without a 1% new low in the NLP error or a 1e-9 relative new low in
     /// the objective, after which a solve with no constraint rows stops.
-    /// Default `15`; `0` disables. See `upstream_options.rs`.
+    /// Default `0` (off; opt-in, 15 suggested for noisy evaluations). See
+    /// `upstream_options.rs`.
     pub stall_stop_iters: Index,
     /// `resto_decline_deferrals` (gh #534) — how many times the
     /// acceptable-point restoration decline may be deferred on a solve whose
@@ -1352,7 +1353,7 @@ impl Default for AlgorithmBuilder {
             dual_divergence_retry_step_tol: 1e-5,
             dual_divergence_retry_du_floor: 1e2,
             tiny_step_dual_stall_iters: 10,
-            stall_stop_iters: 15,
+            stall_stop_iters: 0,
             dual_diverging_streak: 0,
             resto_decline_deferrals: 1,
             resto_decline_progress_ratio: 0.5,
@@ -2151,7 +2152,7 @@ mod tests {
                             dual_divergence_retry_step_tol: 1e-5,
                             dual_divergence_retry_du_floor: 1e2,
                             tiny_step_dual_stall_iters: 10,
-                            stall_stop_iters: 15,
+                            stall_stop_iters: 0,
                             resto_decline_deferrals: 1,
                             resto_decline_progress_ratio: 0.5,
                             neg_curv_escapes: 1,
