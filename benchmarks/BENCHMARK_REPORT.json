@@ -174,7 +174,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1818392.658941749,
+    "pounce_obj": 1818392.6589417704,
     "ipopt_obj": 1818392.658941505,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -184,7 +184,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6498179.351965366,
+    "pounce_obj": 6498179.351965432,
     "ipopt_obj": 6498179.34813813,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -194,7 +194,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6237011.775567414,
+    "pounce_obj": 6237011.775567416,
     "ipopt_obj": 6237011.771856198,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -224,7 +224,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 993.3621465253511,
+    "pounce_obj": 993.3621465254419,
     "ipopt_obj": 993.3621385711631,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -234,7 +234,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 675.2376712751199,
+    "pounce_obj": 675.2376712762845,
     "ipopt_obj": 675.2376688561816,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -244,7 +244,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -4.631925545164477,
+    "pounce_obj": -4.6319255451316765,
     "ipopt_obj": -4.631925592628057,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -254,7 +254,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -4.483219364692034,
+    "pounce_obj": -4.483219364619146,
     "ipopt_obj": -4.483219407231974,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -504,7 +504,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.0,
+    "pounce_obj": -1.753467646303458e-10,
     "ipopt_obj": -7.479521370421455e-09,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -524,7 +524,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -5.519667574404843e-05,
+    "pounce_obj": -5.5196675744048226e-05,
     "ipopt_obj": -5.516937230882902e-05,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1054,7 +1054,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1.9999999979833123,
+    "pounce_obj": -1.9999999979833152,
     "ipopt_obj": -2.0000022639020996,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1324,7 +1324,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2250225.0000000866,
+    "pounce_obj": 2250225.0000000927,
     "ipopt_obj": 2250224.563111137,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1334,7 +1334,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1087511.567321506,
+    "pounce_obj": 1087511.5673215094,
     "ipopt_obj": 1087511.5628245054,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1344,7 +1344,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 81842458.26284069,
+    "pounce_obj": 81842458.26284157,
     "ipopt_obj": 81842457.785841,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1354,7 +1354,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Maximum_CpuTime_Exceeded",
-    "pounce_obj": 115711104.49415296,
+    "pounce_obj": 115711104.49419525,
     "ipopt_obj": 115711110.78519969,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -1394,7 +1394,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Maximum_Iterations_Exceeded",
     "ipopt_status": "Maximum_Iterations_Exceeded",
-    "pounce_obj": 7.973180195069245e-06,
+    "pounce_obj": 2.2813816463346055e-06,
     "ipopt_obj": 6.911085877353293e-10,
     "pounce_solved": false,
     "ipopt_solved": false
@@ -1424,7 +1424,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3.060349109243252,
+    "pounce_obj": 3.060349102166059,
     "ipopt_obj": 3.054879783679254,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1434,7 +1434,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -30.731246013743913,
+    "pounce_obj": -30.731246046722166,
     "ipopt_obj": -30.76399484891752,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1904,7 +1904,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.03501296903313248,
+    "pounce_obj": 0.035012968066430714,
     "ipopt_obj": 0.03501298595774583,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1914,7 +1914,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.03373367207469461,
+    "pounce_obj": 0.033733671388160885,
     "ipopt_obj": 0.03373368048701103,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1924,7 +1924,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.1357558337490443,
+    "pounce_obj": 0.1357558333067552,
     "ipopt_obj": 0.1357558428535766,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1934,7 +1934,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.7460906494585968,
+    "pounce_obj": 0.746090650180572,
     "ipopt_obj": 0.7460906515955696,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1944,7 +1944,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6155.251685873707,
+    "pounce_obj": 6155.251685836415,
     "ipopt_obj": 6155.210610720013,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1954,7 +1954,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3551.3063757300374,
+    "pounce_obj": 3551.3063757558743,
     "ipopt_obj": 3551.3031997824182,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1964,7 +1964,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 427.23256772717264,
+    "pounce_obj": 427.23256774014936,
     "ipopt_obj": 427.23254014874567,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -1974,7 +1974,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 18309.361235288747,
+    "pounce_obj": 18309.361235228844,
     "ipopt_obj": 18309.36006023366,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2014,7 +2014,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.06717998371638453,
+    "pounce_obj": 0.06717998371638464,
     "ipopt_obj": 0.06717998295376071,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2514,7 +2514,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -9.305907792164988e-11,
+    "pounce_obj": -6.230222973886665e-15,
     "ipopt_obj": 1.1525825272667989e-07,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2534,7 +2534,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.00018799871923613084,
+    "pounce_obj": 0.00018799871971109618,
     "ipopt_obj": 0.0001882434125091326,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2544,7 +2544,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.0651554449286778,
+    "pounce_obj": 2.0651554448013485,
     "ipopt_obj": 2.0651549614316784,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2564,7 +2564,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 304.98295596493494,
+    "pounce_obj": 304.9829559647977,
     "ipopt_obj": 304.98295356502666,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2584,7 +2584,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 161.87029450450962,
+    "pounce_obj": 161.87029450425482,
     "ipopt_obj": 161.87028281774508,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2714,7 +2714,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.8807970786778269,
+    "pounce_obj": 0.8807970786780064,
     "ipopt_obj": 0.8807970786778431,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2744,7 +2744,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.7940308753466523,
+    "pounce_obj": 2.794030875346505,
     "ipopt_obj": 2.7940334142631165,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2754,7 +2754,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -45.00036038989022,
+    "pounce_obj": -45.00036038597593,
     "ipopt_obj": -45.000360385975256,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -2804,7 +2804,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.49999999869362327,
+    "pounce_obj": -0.4999999986936232,
     "ipopt_obj": -0.4968338921325527,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -3174,7 +3174,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3.881567942671626e-34,
+    "pounce_obj": -6.230222977119654e-15,
     "ipopt_obj": -7.494096406374967e-09,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -3494,7 +3494,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.11111111129103612,
+    "pounce_obj": 0.11111111174322197,
     "ipopt_obj": 0.11111110699111992,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -3684,7 +3684,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.19285714285714287,
+    "pounce_obj": 0.1928571428571429,
     "ipopt_obj": 0.1928571428571429,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -3894,7 +3894,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -4.681818181638484,
+    "pounce_obj": -4.681818181642933,
     "ipopt_obj": -4.681818216798617,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4314,7 +4314,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 664.8204500070357,
+    "pounce_obj": 664.8204500056278,
     "ipopt_obj": 664.8204424582002,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4334,7 +4334,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -95.95999999812274,
+    "pounce_obj": -95.95999999812265,
     "ipopt_obj": -95.96000007494123,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4354,7 +4354,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.25000000314008197,
+    "pounce_obj": 0.25000000098582476,
     "ipopt_obj": 0.2500000020624673,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4364,7 +4364,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3.881567834708518e-29,
+    "pounce_obj": -6.230222977321697e-15,
     "ipopt_obj": -7.494096406374967e-09,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4404,7 +4404,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 34824488.462216705,
+    "pounce_obj": 34824488.46221659,
     "ipopt_obj": 34824488.46221486,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4414,7 +4414,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 348244884622.17535,
+    "pounce_obj": 348244884622.17334,
     "ipopt_obj": 348244884622.12634,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4514,7 +4514,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.575797924610049,
+    "pounce_obj": 0.5757979246100492,
     "ipopt_obj": 0.5757979196089682,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4754,7 +4754,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2398.415838532387,
+    "pounce_obj": 2398.41583853277,
     "ipopt_obj": 2398.415837489617,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4774,7 +4774,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.03378698910557931,
+    "pounce_obj": 0.03378698936362501,
     "ipopt_obj": 0.03378698824553266,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -4834,7 +4834,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1.0145377126156055e-10,
+    "pounce_obj": 2.7860046096770095e-10,
     "ipopt_obj": 9.023619669887165e-08,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5054,7 +5054,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 5742.163348944456,
+    "pounce_obj": 5742.16334891319,
     "ipopt_obj": 5742.163124647991,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5074,7 +5074,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -952.8754383180553,
+    "pounce_obj": -952.8754383221587,
     "ipopt_obj": -952.8754569598717,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5084,7 +5084,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1597.4822458841209,
+    "pounce_obj": -1597.482245884064,
     "ipopt_obj": -1597.482261738747,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5274,7 +5274,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.635969134687478,
+    "pounce_obj": -0.6359691270532178,
     "ipopt_obj": -0.6332838522530307,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5344,7 +5344,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.397897559565319,
+    "pounce_obj": 1.397897559565318,
     "ipopt_obj": 1.3978975874108135,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5354,7 +5354,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.8750382287865612,
+    "pounce_obj": 2.875038228786562,
     "ipopt_obj": 2.875038052104414,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5364,7 +5364,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.8750382287865612,
+    "pounce_obj": 2.875038228786562,
     "ipopt_obj": 2.8750381314593927,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5474,7 +5474,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.18954247428971088,
+    "pounce_obj": -0.18954247311286143,
     "ipopt_obj": -0.18954247311286143,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5604,7 +5604,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6.250000004304802,
+    "pounce_obj": 6.250000004304797,
     "ipopt_obj": 6.2499999032922355,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -5994,7 +5994,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.7499999980622355,
+    "pounce_obj": -0.7499999980622356,
     "ipopt_obj": -0.750003534066862,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6164,7 +6164,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.02048627501978445,
+    "pounce_obj": 0.020486275978855502,
     "ipopt_obj": 0.02048628955352947,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6174,7 +6174,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.02968924019975061,
+    "pounce_obj": 0.029689239960731924,
     "ipopt_obj": 0.029689264840891127,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6184,7 +6184,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.032749709517414224,
+    "pounce_obj": 0.032749709411793206,
     "ipopt_obj": 0.03274971435810044,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6194,7 +6194,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.02630695111972767,
+    "pounce_obj": 0.026306951716859876,
     "ipopt_obj": 0.02630695606202856,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6204,7 +6204,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.025791798396927166,
+    "pounce_obj": 0.02579179875286452,
     "ipopt_obj": 0.02579181406524005,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6304,7 +6304,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 14433867.279153883,
+    "pounce_obj": 14433867.279153867,
     "ipopt_obj": 14433866.955094006,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6314,7 +6314,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 8293665.507705361,
+    "pounce_obj": 8293665.507705267,
     "ipopt_obj": 8293663.860437476,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6324,7 +6324,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6204391.696320606,
+    "pounce_obj": 6204391.696320535,
     "ipopt_obj": 6204391.6792465,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6434,7 +6434,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.012582484657968733,
+    "pounce_obj": -0.012582484519964686,
     "ipopt_obj": -0.012569938414717501,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6464,7 +6464,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.1865233240371253e-09,
+    "pounce_obj": 1.1865695093149498e-09,
     "ipopt_obj": 1.8139660373811286e-08,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6634,7 +6634,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1.4580304331706395e-10,
+    "pounce_obj": -1.4580304331421834e-10,
     "ipopt_obj": -7.471065817126856e-09,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6644,7 +6644,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.547746949373617e-21,
+    "pounce_obj": -1.5079368247160997e-10,
     "ipopt_obj": -7.421860789345902e-09,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6654,7 +6654,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.9999999982663901,
+    "pounce_obj": 0.9999999982663902,
     "ipopt_obj": 0.999999985006242,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6734,7 +6734,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1.0000000280237025,
+    "pounce_obj": -1.0000000279964307,
     "ipopt_obj": -1.0000000329450425,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6744,7 +6744,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1.000000196285562,
+    "pounce_obj": -1.0000001963040566,
     "ipopt_obj": -1.0000001953377644,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6754,7 +6754,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.5356507715311947,
+    "pounce_obj": 0.5356507715311053,
     "ipopt_obj": 0.5356507648507853,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6874,7 +6874,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 16170600.00000067,
+    "pounce_obj": 16170600.000000117,
     "ipopt_obj": 16170599.811918266,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6924,7 +6924,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 16957.674664827227,
+    "pounce_obj": 16957.674665506802,
     "ipopt_obj": 16957.674661465437,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -6994,7 +6994,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.6666666655479738,
+    "pounce_obj": 0.6666666657432959,
     "ipopt_obj": 0.6666666666666666,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7044,7 +7044,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.6490420922006658,
+    "pounce_obj": 0.6490420922006657,
     "ipopt_obj": 0.6490421003031885,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7134,7 +7134,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.1160008156940406,
+    "pounce_obj": 1.1160008156946688,
     "ipopt_obj": 1.1160008156948171,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7234,7 +7234,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 197.70461557520457,
+    "pounce_obj": 197.70461557464108,
     "ipopt_obj": 196.17747576627835,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7284,7 +7284,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -4.124999999390312,
+    "pounce_obj": -4.124999999651435,
     "ipopt_obj": -4.125000037494694,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7504,7 +7504,7 @@
     "suite": "Grid",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1354031.3156131532,
+    "pounce_obj": 1354031.3163176842,
     "ipopt_obj": 1354031.3162789855,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7574,7 +7574,7 @@
     "suite": "Grid",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 973432.4717634511,
+    "pounce_obj": 973432.471823375,
     "ipopt_obj": 973432.4717722975,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7614,7 +7614,7 @@
     "suite": "Grid",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2251344.066108982,
+    "pounce_obj": 2251344.0661089993,
     "ipopt_obj": 2251344.0664036158,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7644,7 +7644,7 @@
     "suite": "Grid",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 313139.7800093318,
+    "pounce_obj": 313139.7800093921,
     "ipopt_obj": 313139.7800006519,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7824,7 +7824,7 @@
     "suite": "LargeScale",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.09947002322808236,
+    "pounce_obj": 0.09947002322808217,
     "ipopt_obj": 0.09947002322808185,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7894,7 +7894,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.15481837775137747,
+    "pounce_obj": -0.15481837775137897,
     "ipopt_obj": -0.15468031724087145,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7934,7 +7934,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.0006535600812862252,
+    "pounce_obj": 0.0006535600463454666,
     "ipopt_obj": 0.0006627471551313084,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8034,7 +8034,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.06528878555147435,
+    "pounce_obj": 0.06528878555147438,
     "ipopt_obj": 0.06543514582308746,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8094,7 +8094,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 133.2947376354084,
+    "pounce_obj": 133.29473763147317,
     "ipopt_obj": 133.29473763147269,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8124,7 +8124,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Solver_Error",
-    "pounce_obj": -0.9277211161289006,
+    "pounce_obj": -0.9277211151454803,
     "ipopt_obj": null,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -8134,7 +8134,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.12040448050599153,
+    "pounce_obj": -0.12040448118732096,
     "ipopt_obj": -0.12040448118681227,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8244,7 +8244,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -6.63944722284682,
+    "pounce_obj": -6.63944726449744,
     "ipopt_obj": -6.639447264497423,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8264,7 +8264,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Maximum_Iterations_Exceeded",
-    "pounce_obj": 1.0431921407706508,
+    "pounce_obj": 1.0432009063652075,
     "ipopt_obj": 8.173304350449197,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -8274,7 +8274,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Maximum_Iterations_Exceeded",
-    "pounce_obj": 2.333095905024014,
+    "pounce_obj": 2.3331047493269557,
     "ipopt_obj": 15.48468449656994,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -8344,7 +8344,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6498134.739473192,
+    "pounce_obj": 6498134.739473145,
     "ipopt_obj": 6498134.735645631,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8354,7 +8354,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6237012.025567482,
+    "pounce_obj": 6237012.025567441,
     "ipopt_obj": 6237012.021856232,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8384,7 +8384,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 993.3621465253511,
+    "pounce_obj": 993.3621465254419,
     "ipopt_obj": 993.3621385711872,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8394,7 +8394,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 675.2376712751199,
+    "pounce_obj": 675.2376712762845,
     "ipopt_obj": 675.2376688561949,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8404,7 +8404,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": -61735219.64091769,
+    "pounce_obj": -61735219.640932575,
     "ipopt_obj": -61735221.428562656,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -8412,11 +8412,11 @@
   {
     "name": "BOYD2",
     "suite": "QP",
-    "pounce_status": "Acceptable",
+    "pounce_status": "Optimal",
     "ipopt_status": "Maximum_CpuTime_Exceeded",
-    "pounce_obj": 21.256767004098492,
+    "pounce_obj": 21.256767003906766,
     "ipopt_obj": 21.25678233207441,
-    "pounce_solved": false,
+    "pounce_solved": true,
     "ipopt_solved": false
   },
   {
@@ -8424,7 +8424,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -4.563850904324439,
+    "pounce_obj": -4.563850904324411,
     "ipopt_obj": -4.563850909898051,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8434,7 +8434,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -4.644397868763607,
+    "pounce_obj": -4.644397868763599,
     "ipopt_obj": -4.6443978748356525,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8444,7 +8444,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.19552732467645,
+    "pounce_obj": 0.1955273246764458,
     "ipopt_obj": 0.19552732835231365,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8454,7 +8454,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -4.684875920369586,
+    "pounce_obj": -4.684875920369558,
     "ipopt_obj": -4.684875926222778,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8464,7 +8464,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.19248337302816418,
+    "pounce_obj": 0.19248337302816323,
     "ipopt_obj": 0.19248337719088893,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8474,7 +8474,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.19151228607270576,
+    "pounce_obj": 0.19151228607270393,
     "ipopt_obj": 0.19151229230382702,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8484,7 +8484,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 108704799.91546676,
+    "pounce_obj": 108704799.91546865,
     "ipopt_obj": 108704799.44513573,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8494,7 +8494,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1087511.567321506,
+    "pounce_obj": 1087511.5673215094,
     "ipopt_obj": 1087511.5627837568,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8504,7 +8504,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 11590.718119411402,
+    "pounce_obj": 11590.71811940628,
     "ipopt_obj": 11590.7180757414,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8514,7 +8514,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 81842458.26284069,
+    "pounce_obj": 81842458.26284157,
     "ipopt_obj": 81842457.77934478,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8524,7 +8524,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 820155.4310157025,
+    "pounce_obj": 820155.4310156963,
     "ipopt_obj": 820155.4261749024,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8534,7 +8534,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 8120.940477251452,
+    "pounce_obj": 8120.940477252179,
     "ipopt_obj": 8120.940420116289,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8544,7 +8544,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 115711104.49415296,
+    "pounce_obj": 115711104.49419525,
     "ipopt_obj": 115711104.1563345,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8554,7 +8554,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1362828.7415991668,
+    "pounce_obj": 1362828.7416017803,
     "ipopt_obj": 1362828.7375735964,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8564,7 +8564,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 11943.432202299213,
+    "pounce_obj": 11943.432202291691,
     "ipopt_obj": 11943.432175202737,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8594,7 +8594,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.03501296695119359,
+    "pounce_obj": 0.03501296598446654,
     "ipopt_obj": 0.035012983875823196,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8604,7 +8604,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.03373367683317598,
+    "pounce_obj": 0.033733676146644034,
     "ipopt_obj": 0.03373368524549299,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8614,7 +8614,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.13575583769680952,
+    "pounce_obj": 0.13575583725447182,
     "ipopt_obj": 0.13575584680154656,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8624,7 +8624,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.7460908418720258,
+    "pounce_obj": 0.7460908425952834,
     "ipopt_obj": 0.7460908440101484,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8634,7 +8634,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6155.250829473365,
+    "pounce_obj": 6155.250829436074,
     "ipopt_obj": 6155.209754303575,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8644,7 +8644,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3551.3076926215904,
+    "pounce_obj": 3551.307692647424,
     "ipopt_obj": 3551.304516672071,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8654,7 +8654,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 427.23232672747736,
+    "pounce_obj": 427.2323267404542,
     "ipopt_obj": 427.2322991490901,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8664,7 +8664,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 18309.35883267727,
+    "pounce_obj": 18309.35883261737,
     "ipopt_obj": 18309.357657622153,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8674,7 +8674,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -141.843432188858,
+    "pounce_obj": -141.84343218885837,
     "ipopt_obj": -141.84343084904606,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8694,7 +8694,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.00018427482940667196,
+    "pounce_obj": 0.00018427482940667683,
     "ipopt_obj": 0.00018450251580634514,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8704,7 +8704,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.062783971818135,
+    "pounce_obj": 2.062783971821773,
     "ipopt_obj": 2.062783502177796,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8714,7 +8714,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 664.8204500070359,
+    "pounce_obj": 664.8204500056275,
     "ipopt_obj": 664.8204424581926,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8744,7 +8744,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.11111111129103612,
+    "pounce_obj": 0.11111111174322197,
     "ipopt_obj": 0.11111110700101445,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8754,7 +8754,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.2500000005813323,
+    "pounce_obj": 0.2500000033538896,
     "ipopt_obj": 0.250000001960077,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8794,7 +8794,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -4.681818181638484,
+    "pounce_obj": -4.681818181642933,
     "ipopt_obj": -4.681818216798861,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8804,7 +8804,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 34824463.87334562,
+    "pounce_obj": 34824463.873344734,
     "ipopt_obj": 34824463.87334354,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8814,7 +8814,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 348244638733.4567,
+    "pounce_obj": 348244638733.45844,
     "ipopt_obj": 348244638733.4167,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8824,7 +8824,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.5757979412506795,
+    "pounce_obj": 0.5757979412506797,
     "ipopt_obj": 0.5757979357592653,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8964,7 +8964,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2398.415891453753,
+    "pounce_obj": 2398.4158914496516,
     "ipopt_obj": 2398.4158904067713,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8974,7 +8974,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -952.8754430266426,
+    "pounce_obj": -952.8754430307465,
     "ipopt_obj": -952.8754616684276,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -8984,7 +8984,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1597.4821175216266,
+    "pounce_obj": -1597.4821175215736,
     "ipopt_obj": -1597.4821333773791,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9004,7 +9004,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.03501296476763619,
+    "pounce_obj": -0.035012964767636184,
     "ipopt_obj": -0.035012917984657735,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9014,7 +9014,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.03373367597586787,
+    "pounce_obj": -0.03373367597586788,
     "ipopt_obj": -0.03373360228265362,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9024,7 +9024,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.1357558357199277,
+    "pounce_obj": -0.13575583571992775,
     "ipopt_obj": -0.13575575691593725,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9034,7 +9034,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.7460908412736914,
+    "pounce_obj": -0.7460908412736913,
     "ipopt_obj": -0.746090692988298,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9044,7 +9044,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -6155.250829462023,
+    "pounce_obj": -6155.250829462716,
     "ipopt_obj": -6155.252983678175,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9064,7 +9064,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -427.23232677598185,
+    "pounce_obj": -427.2323267759817,
     "ipopt_obj": -427.2331594336422,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9074,7 +9074,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -18309.42978841426,
+    "pounce_obj": -18309.429788414258,
     "ipopt_obj": -18309.434246346937,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9084,7 +9084,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 13744447.892310927,
+    "pounce_obj": 13744447.892304318,
     "ipopt_obj": 13744447.807831159,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9094,7 +9094,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 480318.85854488885,
+    "pounce_obj": 480318.8585447388,
     "ipopt_obj": 480318.8552021643,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9104,7 +9104,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1.590781791881594,
+    "pounce_obj": -1.5907817908737951,
     "ipopt_obj": -1.5907820448014514,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9114,7 +9114,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 16352.34203670232,
+    "pounce_obj": 16352.342036723685,
     "ipopt_obj": 16352.342032635901,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9124,7 +9124,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 164712.060149703,
+    "pounce_obj": 164712.06014970058,
     "ipopt_obj": 164712.06012605235,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9134,7 +9134,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3100.2008018208253,
+    "pounce_obj": 3100.2008018212164,
     "ipopt_obj": 3100.2007904156912,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9144,7 +9144,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 28375.11485681343,
+    "pounce_obj": 28375.1148566353,
     "ipopt_obj": 28375.1147974101,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9154,7 +9154,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 66793293.266387746,
+    "pounce_obj": 66793293.26638726,
     "ipopt_obj": 66793292.49442713,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9164,7 +9164,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 212.65343286976724,
+    "pounce_obj": 212.65343287324322,
     "ipopt_obj": 212.65342769749336,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9174,7 +9174,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 86760.36962575093,
+    "pounce_obj": 86760.36962572973,
     "ipopt_obj": 86760.35859711232,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9184,7 +9184,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 873147.4605185946,
+    "pounce_obj": 873147.4605188,
     "ipopt_obj": 873147.4427798719,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9194,7 +9194,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 7456631460.807247,
+    "pounce_obj": 7456631460.807255,
     "ipopt_obj": 7456631458.010747,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9204,7 +9204,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 100790584870.42355,
+    "pounce_obj": 100790584870.42342,
     "ipopt_obj": 100790584576.92372,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9214,7 +9214,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -101693640.46826549,
+    "pounce_obj": -101693640.46826513,
     "ipopt_obj": -101693640.57203527,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9224,7 +9224,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -149628953.4713753,
+    "pounce_obj": -149628953.47137564,
     "ipopt_obj": -149628953.62558657,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9234,7 +9234,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -42798713.872540556,
+    "pounce_obj": -42798713.872540765,
     "ipopt_obj": -42798713.91311967,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9244,7 +9244,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 25347837.789121654,
+    "pounce_obj": 25347837.789121535,
     "ipopt_obj": 25347837.278282173,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9254,7 +9254,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.007842540946458323,
+    "pounce_obj": -0.007842543267784104,
     "ipopt_obj": -0.007842848469046256,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9264,7 +9264,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 11503914.009768315,
+    "pounce_obj": 11503914.009768264,
     "ipopt_obj": 11503913.75234041,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9274,7 +9274,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 8171962.244330231,
+    "pounce_obj": 8171962.244330264,
     "ipopt_obj": 8171960.274110591,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9284,7 +9284,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6204387.476082753,
+    "pounce_obj": 6204387.476082623,
     "ipopt_obj": 6204387.45900854,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9294,7 +9294,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 4728586.899006419,
+    "pounce_obj": 4728586.899006454,
     "ipopt_obj": 4728585.632263857,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -9304,7 +9304,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.371874999976902,
+    "pounce_obj": 4.371874999998542,
     "ipopt_obj": 4.371874917005603,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9314,7 +9314,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": -266.6159999993127,
+    "pounce_obj": -266.61599999956957,
     "ipopt_obj": -266.61600266855214,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -9324,7 +9324,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -0.005813953009057736,
+    "pounce_obj": -0.005813953172064235,
     "ipopt_obj": -0.005813940272599702,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9334,7 +9334,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 201737938.3707099,
+    "pounce_obj": 201737938.3707114,
     "ipopt_obj": 201737938.14598575,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9344,7 +9344,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 26865948.589022398,
+    "pounce_obj": 26865948.589022223,
     "ipopt_obj": 26865948.585450254,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9354,7 +9354,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 16882691.639312685,
+    "pounce_obj": 16882691.639312863,
     "ipopt_obj": 16882691.484926257,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9364,7 +9364,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 27776161.578604143,
+    "pounce_obj": 27776161.57860667,
     "ipopt_obj": 27776161.380498268,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9374,7 +9374,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 30816354.47086346,
+    "pounce_obj": 30816354.470865376,
     "ipopt_obj": 30816354.2674722,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9384,7 +9384,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 1880.5095519850245,
+    "pounce_obj": 1880.5095528772483,
     "ipopt_obj": 1880.5094498415467,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -9394,7 +9394,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 904.5600138476898,
+    "pounce_obj": 904.5600138521044,
     "ipopt_obj": 904.5600005693974,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9404,7 +9404,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 8.666666669912537,
+    "pounce_obj": 8.666666669912535,
     "ipopt_obj": 8.666650998861607,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9414,7 +9414,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 50.808213899031166,
+    "pounce_obj": 50.80821389903118,
     "ipopt_obj": 50.808186909043044,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9424,7 +9424,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 940.7635742187776,
+    "pounce_obj": 940.7635742187391,
     "ipopt_obj": 940.763520242705,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9434,7 +9434,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1415.8611110519032,
+    "pounce_obj": 1415.8611111060543,
     "ipopt_obj": 1415.8610624853216,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9444,7 +9444,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1735.0264976656579,
+    "pounce_obj": 1735.0264976711524,
     "ipopt_obj": 1735.0264485622297,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9454,7 +9454,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1438.7546809235887,
+    "pounce_obj": 1438.7546809074918,
     "ipopt_obj": 1438.7546303790668,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9464,7 +9464,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 81481800.35682528,
+    "pounce_obj": 81481800.35682099,
     "ipopt_obj": 81481798.63483332,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9474,7 +9474,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 720078.3181540078,
+    "pounce_obj": 720078.3181548854,
     "ipopt_obj": 720078.3181320281,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9484,7 +9484,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 11703.691720649611,
+    "pounce_obj": 11703.691721511628,
     "ipopt_obj": 11703.691268312863,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9494,7 +9494,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1572636842999.0264,
+    "pounce_obj": 1572636842999.0266,
     "ipopt_obj": 1572636839939.3137,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9504,7 +9504,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2420015.5341098136,
+    "pounce_obj": 2420015.5341090094,
     "ipopt_obj": 2420015.5285034594,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9514,7 +9514,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2424993.673004119,
+    "pounce_obj": 2424993.6730039166,
     "ipopt_obj": 2424993.6689381874,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9524,7 +9524,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2376040.6165791973,
+    "pounce_obj": 2376040.616579191,
     "ipopt_obj": 2376040.605414064,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9534,7 +9534,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2385728.8513906565,
+    "pounce_obj": 2385728.8513905476,
     "ipopt_obj": 2385728.8456512373,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9544,7 +9544,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3018876.5771803106,
+    "pounce_obj": 3018876.5771801914,
     "ipopt_obj": 3018876.5641543125,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9554,7 +9554,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3056962.2492782776,
+    "pounce_obj": 3056962.249278293,
     "ipopt_obj": 3056962.2393831746,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9564,7 +9564,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 23750458.178745594,
+    "pounce_obj": 23750458.178741325,
     "ipopt_obj": 23750458.149273343,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9574,7 +9574,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 7985452.756287136,
+    "pounce_obj": 7985452.75628818,
     "ipopt_obj": 7985452.750552084,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9584,7 +9584,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6411.838388891001,
+    "pounce_obj": 6411.838388868114,
     "ipopt_obj": 6411.838081933376,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9634,7 +9634,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 155143.55470395734,
+    "pounce_obj": 155143.55470395728,
     "ipopt_obj": 155143.55462704544,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9644,7 +9644,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 22327.313272417312,
+    "pounce_obj": 22327.313272417294,
     "ipopt_obj": 22327.313254905275,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9664,7 +9664,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.1160008156940406,
+    "pounce_obj": 1.1160008156946688,
     "ipopt_obj": 1.1160008156948165,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9684,7 +9684,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 197.70425594631874,
+    "pounce_obj": 197.704255940912,
     "ipopt_obj": 196.17711948293766,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9694,7 +9694,7 @@
     "suite": "QP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -4.124999999390312,
+    "pounce_obj": -4.124999999651435,
     "ipopt_obj": -4.125000037494696,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9704,7 +9704,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 5501.845888406175,
+    "pounce_obj": 5501.845888352529,
     "ipopt_obj": 5501.8457633975995,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9714,7 +9714,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 987224.1924090897,
+    "pounce_obj": 987224.1924107781,
     "ipopt_obj": 987224.1763348022,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9724,7 +9724,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 55535.43638600913,
+    "pounce_obj": 55535.43638818441,
     "ipopt_obj": 55535.394670384376,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9734,7 +9734,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 49616.363636473456,
+    "pounce_obj": 49616.363636308975,
     "ipopt_obj": 49616.33339479919,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9744,7 +9744,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 49616.36363637389,
+    "pounce_obj": 49616.36363631601,
     "ipopt_obj": 49616.33294602397,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9754,7 +9754,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 25877.609267875578,
+    "pounce_obj": 25877.609267920456,
     "ipopt_obj": 25877.585236662337,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -9764,7 +9764,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 53735.92857090853,
+    "pounce_obj": 53735.92857146332,
     "ipopt_obj": 53735.89656442337,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9774,7 +9774,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 26977.18750011575,
+    "pounce_obj": 26977.18749996555,
     "ipopt_obj": 26977.175828018288,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9784,7 +9784,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 225494.9631613423,
+    "pounce_obj": 225494.96316202573,
     "ipopt_obj": 225494.9616029806,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9794,7 +9794,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -464.7531428235886,
+    "pounce_obj": -464.75314282927843,
     "ipopt_obj": -464.7531476131196,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9804,7 +9804,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -35991767.286576435,
+    "pounce_obj": -35991767.28657642,
     "ipopt_obj": -35991768.4962268,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9814,7 +9814,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -20239252.35597651,
+    "pounce_obj": -20239252.35597697,
     "ipopt_obj": -20239252.41281752,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9824,7 +9824,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 10312115.935090542,
+    "pounce_obj": 10312115.935089614,
     "ipopt_obj": 10312115.829987584,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9834,7 +9834,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 7639.999999759936,
+    "pounce_obj": 7639.999999981995,
     "ipopt_obj": 7639.835316149904,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9844,7 +9844,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 55535.43638600913,
+    "pounce_obj": 55535.43638818441,
     "ipopt_obj": 55535.394670384376,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9854,7 +9854,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 25877.60926740931,
+    "pounce_obj": 25877.609267920456,
     "ipopt_obj": 25877.58524633186,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -9864,7 +9864,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 49616.363636473456,
+    "pounce_obj": 49616.363636308975,
     "ipopt_obj": 49616.33339479919,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9874,7 +9874,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1567.0423540174997,
+    "pounce_obj": 1567.042349548245,
     "ipopt_obj": 1567.0423567836035,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9884,7 +9884,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -158.62801839798044,
+    "pounce_obj": -158.62801834795113,
     "ipopt_obj": -158.62801946180784,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9894,7 +9894,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 33592.48580726155,
+    "pounce_obj": 33592.48580737683,
     "ipopt_obj": 33592.485807076126,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9904,7 +9904,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -30.81214984255908,
+    "pounce_obj": -30.812149841099043,
     "ipopt_obj": -30.81215035260256,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9914,7 +9914,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1977.6295614792964,
+    "pounce_obj": 1977.6295615722302,
     "ipopt_obj": 1977.6291795614775,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9924,7 +9924,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1811.236541047468,
+    "pounce_obj": 1811.2365443892497,
     "ipopt_obj": 1811.2365205644903,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9934,7 +9934,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -335.2135673369463,
+    "pounce_obj": -335.2135673429105,
     "ipopt_obj": -335.21357464412364,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9944,7 +9944,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -315.0187279946894,
+    "pounce_obj": -315.01872789875915,
     "ipopt_obj": -315.0187324122294,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9954,7 +9954,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 1373.080394272721,
+    "pounce_obj": 1373.0803942563803,
     "ipopt_obj": 1373.0803839123494,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -9964,7 +9964,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1518.5098965001473,
+    "pounce_obj": 1518.5098964967428,
     "ipopt_obj": 1518.5098915287044,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9974,7 +9974,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2690.0129138737334,
+    "pounce_obj": 2690.0129141003,
     "ipopt_obj": 2690.0128611642604,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9984,7 +9984,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 581.8930577918163,
+    "pounce_obj": 581.8930577740642,
     "ipopt_obj": 581.8930497993287,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -9994,7 +9994,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 355160.086038558,
+    "pounce_obj": 355160.0860380447,
     "ipopt_obj": 355160.0649545624,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10004,7 +10004,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 925756.370366278,
+    "pounce_obj": 925756.3703676234,
     "ipopt_obj": 925756.3628654466,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10014,7 +10014,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 714469.5537685178,
+    "pounce_obj": 714469.5537510554,
     "ipopt_obj": 714469.5377092436,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -10024,7 +10024,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": -99.66666666657046,
+    "pounce_obj": -99.66666666664352,
     "ipopt_obj": -99.66666819456985,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -10034,7 +10034,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 400133.80747261556,
+    "pounce_obj": 400133.8074728223,
     "ipopt_obj": 400133.8009840115,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -10044,7 +10044,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 28.018500181651692,
+    "pounce_obj": 28.01850020354606,
     "ipopt_obj": 28.018499881530065,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10054,7 +10054,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 20.555555556008233,
+    "pounce_obj": 20.555555503345737,
     "ipopt_obj": 20.555562013781696,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10064,7 +10064,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -5.226393019540883,
+    "pounce_obj": -5.226393000721739,
     "ipopt_obj": -5.2263920121070635,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10074,7 +10074,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2185196.6988565763,
+    "pounce_obj": 2185196.6988562597,
     "ipopt_obj": 2185196.6865596343,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10084,7 +10084,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 122784.21082399727,
+    "pounce_obj": 122784.21081433228,
     "ipopt_obj": 122784.21052466711,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10094,7 +10094,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 315.4916667162148,
+    "pounce_obj": 315.4916666773609,
     "ipopt_obj": 315.4916396314827,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10114,7 +10114,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 13.92473287273282,
+    "pounce_obj": 13.924732856308786,
     "ipopt_obj": 13.923903936426504,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10124,7 +10124,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1435.1779999844987,
+    "pounce_obj": -1435.1779999975518,
     "ipopt_obj": -1435.1780165666119,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10134,7 +10134,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -987.2939999939258,
+    "pounce_obj": -987.2939999943825,
     "ipopt_obj": -987.2940110081616,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10144,7 +10144,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3.0762983962105532,
+    "pounce_obj": 3.0762983874881864,
     "ipopt_obj": 3.073872394802225,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10154,7 +10154,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2358.6088995206,
+    "pounce_obj": 2358.6089003416196,
     "ipopt_obj": 2358.602942316121,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10164,7 +10164,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.8327592719127295,
+    "pounce_obj": 2.832759262674326,
     "ipopt_obj": 2.8303338085904985,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10174,7 +10174,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 9115.545180942585,
+    "pounce_obj": 9115.545180605235,
     "ipopt_obj": 9115.537949802527,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10184,7 +10184,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 158.69366101506594,
+    "pounce_obj": 158.69366057120897,
     "ipopt_obj": 158.69122435544037,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10194,7 +10194,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2287.3040234997125,
+    "pounce_obj": 2287.3040249402234,
     "ipopt_obj": 2287.300741432111,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10204,7 +10204,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 228.43114303157824,
+    "pounce_obj": 228.43114247204846,
     "ipopt_obj": 228.42866270289292,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10214,7 +10214,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 379.95582580572244,
+    "pounce_obj": 379.9558258168367,
     "ipopt_obj": 379.9532167322532,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10224,7 +10224,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 241.23548258171468,
+    "pounce_obj": 241.23548227469973,
     "ipopt_obj": 241.23301075701264,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10234,7 +10234,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 484.1247857750637,
+    "pounce_obj": 484.1247860506627,
     "ipopt_obj": 484.1221298234007,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10244,7 +10244,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 229.10666652104504,
+    "pounce_obj": 229.10666731591206,
     "ipopt_obj": 229.1041966222672,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10254,7 +10254,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 473.4942026740608,
+    "pounce_obj": 473.49420246537835,
     "ipopt_obj": 473.49152466179027,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10264,7 +10264,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 178.6800584225524,
+    "pounce_obj": 178.68005855175696,
     "ipopt_obj": 178.67759441282658,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10274,7 +10274,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2616.6769218559234,
+    "pounce_obj": 2616.6769157972985,
     "ipopt_obj": 2616.6735541111825,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10284,7 +10284,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 153.49854506555877,
+    "pounce_obj": 153.49854506528567,
     "ipopt_obj": 153.49609413869186,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10294,7 +10294,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 737.036784218915,
+    "pounce_obj": 737.036784463792,
     "ipopt_obj": 737.0339892437285,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10304,7 +10304,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 461.5183376477516,
+    "pounce_obj": 461.5183379701405,
     "ipopt_obj": 461.51563955333376,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10314,7 +10314,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 142.13386326020517,
+    "pounce_obj": 142.13386313040138,
     "ipopt_obj": 142.1313638986606,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10324,7 +10324,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2342.1288554566013,
+    "pounce_obj": 2342.128855439544,
     "ipopt_obj": 2342.124271280423,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10334,7 +10334,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 351.6812564161137,
+    "pounce_obj": 351.6812562182951,
     "ipopt_obj": 351.67878555797944,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10344,7 +10344,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 394.7043517100169,
+    "pounce_obj": 394.7043535494181,
     "ipopt_obj": 394.7017771183279,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10354,7 +10354,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 364.9929273664635,
+    "pounce_obj": 364.99292727510476,
     "ipopt_obj": 364.9904451915008,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10364,7 +10364,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 354.11706784555105,
+    "pounce_obj": 354.11706773137877,
     "ipopt_obj": 354.1145983210402,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10374,7 +10374,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 351.41679574827765,
+    "pounce_obj": 351.4167941597823,
     "ipopt_obj": 351.4143440617572,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10384,7 +10384,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 350.2968099212174,
+    "pounce_obj": 350.29680932302847,
     "ipopt_obj": 350.2943580784302,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10394,7 +10394,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 351.61334820339687,
+    "pounce_obj": 351.6133479500039,
     "ipopt_obj": 351.61089616772284,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10404,7 +10404,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 319.4555776725703,
+    "pounce_obj": 319.455576992847,
     "ipopt_obj": 319.45313299021586,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10414,7 +10414,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 297.24564439905924,
+    "pounce_obj": 297.24564377610466,
     "ipopt_obj": 297.24319947475124,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10424,7 +10424,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 275.22564917917134,
+    "pounce_obj": 275.22564894172507,
     "ipopt_obj": 275.2232082594732,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10434,7 +10434,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 253.84022276617995,
+    "pounce_obj": 253.8402221036193,
     "ipopt_obj": 253.83778424221208,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10444,7 +10444,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 234.29851396839766,
+    "pounce_obj": 234.29851335787157,
     "ipopt_obj": 234.2960783141792,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10454,7 +10454,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 216.03920955579977,
+    "pounce_obj": 216.03920923300774,
     "ipopt_obj": 216.03677659829492,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10464,7 +10464,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 200.27165086118237,
+    "pounce_obj": 200.2716504611756,
     "ipopt_obj": 200.2692187332542,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10474,7 +10474,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 189.4374759097139,
+    "pounce_obj": 189.437474919881,
     "ipopt_obj": 189.43504454452076,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10484,7 +10484,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 176.94882083375208,
+    "pounce_obj": 176.94882067478835,
     "ipopt_obj": 176.94639082308422,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10494,7 +10494,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 164.4593091796648,
+    "pounce_obj": 164.4593088826575,
     "ipopt_obj": 164.45687988369102,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10504,7 +10504,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -2.0459196136499904,
+    "pounce_obj": -2.045919613711762,
     "ipopt_obj": -2.045907544472701,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10514,7 +10514,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1.4280350456218587,
+    "pounce_obj": -1.4280350456372697,
     "ipopt_obj": -1.4280150918228256,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10524,7 +10524,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 91.00000007807033,
+    "pounce_obj": 91.0000000324517,
     "ipopt_obj": 90.99995740314986,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10534,7 +10534,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 202079.456538499,
+    "pounce_obj": 202079.4565371075,
     "ipopt_obj": 202079.45174468608,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10544,7 +10544,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -305.198174348652,
+    "pounce_obj": -305.1981748962981,
     "ipopt_obj": -305.1982026818099,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10554,7 +10554,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -11.638929048026355,
+    "pounce_obj": -11.63892904886946,
     "ipopt_obj": -11.638931415304254,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10564,7 +10564,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -755.7152334428382,
+    "pounce_obj": -755.7152333963239,
     "ipopt_obj": -755.7152694678373,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10574,7 +10574,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 17500.00000001355,
+    "pounce_obj": 17500.000000011838,
     "ipopt_obj": 17499.999983956488,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10584,7 +10584,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 555679.5648176108,
+    "pounce_obj": 555679.5648183757,
     "ipopt_obj": 555679.5609233516,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10594,7 +10594,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 172791.06559800013,
+    "pounce_obj": 172791.06559561467,
     "ipopt_obj": 172791.62548855066,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -10604,7 +10604,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -9146.378094821395,
+    "pounce_obj": -9146.378095301716,
     "ipopt_obj": -9146.379059031522,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10624,7 +10624,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -664.218961228231,
+    "pounce_obj": -664.2189612343926,
     "ipopt_obj": -664.2189664420353,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10634,7 +10634,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 18416.75903859884,
+    "pounce_obj": 18416.75903310112,
     "ipopt_obj": 18416.75899115862,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10644,7 +10644,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 18417.065586483328,
+    "pounce_obj": 18417.065576827372,
     "ipopt_obj": 18417.065529688058,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10654,7 +10654,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 18616.04213397748,
+    "pounce_obj": 18616.042143911367,
     "ipopt_obj": 18616.042060618187,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10684,7 +10684,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -109585.73612910039,
+    "pounce_obj": -109585.736129148,
     "ipopt_obj": -109585.73664181864,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10694,7 +10694,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.2928540331769864e-06,
+    "pounce_obj": 1.2646468974679464e-06,
     "ipopt_obj": -1.0974845560297915e-05,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10704,7 +10704,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.2928540331769864e-06,
+    "pounce_obj": 1.2646468974679464e-06,
     "ipopt_obj": -1.0974845560297915e-05,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10714,7 +10714,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3.292790783998441,
+    "pounce_obj": 3.292790783986404,
     "ipopt_obj": 3.2927907839999984,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10724,7 +10724,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.8863121208829934e-06,
+    "pounce_obj": 2.882278931620964e-06,
     "ipopt_obj": -2.221400501318905e-05,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10734,7 +10734,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6902235.99954955,
+    "pounce_obj": 6902235.99955059,
     "ipopt_obj": 6902235.980630916,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10744,7 +10744,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Maximum_Iterations_Exceeded",
-    "pounce_obj": -72555248.12984473,
+    "pounce_obj": -72555248.12984294,
     "ipopt_obj": -55651822.50980404,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -10754,7 +10754,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": -4302260.261185944,
+    "pounce_obj": -4302260.26120237,
     "ipopt_obj": -4302260.302458597,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -10764,7 +10764,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -106870941.29357524,
+    "pounce_obj": -106870941.2935745,
     "ipopt_obj": -106870941.38262118,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10774,7 +10774,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -160834336.48256284,
+    "pounce_obj": -160834336.48256227,
     "ipopt_obj": -160834336.6267415,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10784,7 +10784,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -47787811.81471138,
+    "pounce_obj": -47787811.814711355,
     "ipopt_obj": -47787811.85585012,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10794,7 +10794,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 263486121.14176404,
+    "pounce_obj": 263486121.1417634,
     "ipopt_obj": 263486113.11434382,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10804,7 +10804,7 @@
     "suite": "LP",
     "pounce_status": "Infeasible_Problem_Detected",
     "ipopt_status": "Infeasible_Problem_Detected",
-    "pounce_obj": -1029453.0,
+    "pounce_obj": 64.77540588378906,
     "ipopt_obj": 2714.404056580304,
     "pounce_solved": false,
     "ipopt_solved": false
@@ -10814,7 +10814,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -896644.8218629034,
+    "pounce_obj": -896644.8218626966,
     "ipopt_obj": -896644.8327797493,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10824,7 +10824,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 7028.460512768784,
+    "pounce_obj": 7028.4605127687855,
     "ipopt_obj": 7028.4605054330505,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10834,7 +10834,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1749.9001298734672,
+    "pounce_obj": -1749.9001298659953,
     "ipopt_obj": -1749.9001473518597,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10844,7 +10844,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -9999.99999998925,
+    "pounce_obj": -9999.999999996166,
     "ipopt_obj": -10000.000101092483,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10854,7 +10854,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -999999.9999999928,
+    "pounce_obj": -999999.9999999595,
     "ipopt_obj": -1000000.0001109997,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10864,7 +10864,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -99999999.99999997,
+    "pounce_obj": -100000000.0,
     "ipopt_obj": -100000000.00020984,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10874,7 +10874,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -9999999999.999998,
+    "pounce_obj": -10000000000.0,
     "ipopt_obj": -10000000000.001194,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10884,7 +10884,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -1000000000000.0,
+    "pounce_obj": -999999999999.9999,
     "ipopt_obj": -1000000000000.0109,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10904,7 +10904,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.998235718363143,
+    "pounce_obj": 0.998235714531106,
     "ipopt_obj": 0.9982145535448673,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10914,7 +10914,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 72.60852640001212,
+    "pounce_obj": 72.6085262537631,
     "ipopt_obj": 72.60545668272333,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10924,7 +10924,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 33181.41550488799,
+    "pounce_obj": 33181.41548161997,
     "ipopt_obj": 33181.38955729655,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10934,7 +10934,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.881519645131866,
+    "pounce_obj": 2.881519639038276,
     "ipopt_obj": 2.8784575684122014,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10944,7 +10944,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 24595.487598984295,
+    "pounce_obj": 24595.48759959919,
     "ipopt_obj": 24595.471379111186,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10954,7 +10954,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 174.7063148431611,
+    "pounce_obj": 174.70631465327463,
     "ipopt_obj": 174.70324035468118,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10964,7 +10964,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 411.85286756945254,
+    "pounce_obj": 411.85286764678403,
     "ipopt_obj": 411.84956958234466,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10974,7 +10974,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 247.4492010615832,
+    "pounce_obj": 247.4492010769817,
     "ipopt_obj": 247.44609411026477,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10984,7 +10984,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 502.61153279084044,
+    "pounce_obj": 502.61153284292175,
     "ipopt_obj": 502.6082178277652,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -10994,7 +10994,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 268.11399330112147,
+    "pounce_obj": 268.1139937309582,
     "ipopt_obj": 268.1108815052772,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11004,7 +11004,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 502.8242265900041,
+    "pounce_obj": 502.8242266467105,
     "ipopt_obj": 502.8209116704279,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11014,7 +11014,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 256.2503387567164,
+    "pounce_obj": 256.2503388761233,
     "ipopt_obj": 256.2472279905287,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11024,7 +11024,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 493.5847501233651,
+    "pounce_obj": 493.584748215537,
     "ipopt_obj": 493.5814060381475,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11034,7 +11034,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 199.70116247657444,
+    "pounce_obj": 199.70116253592866,
     "ipopt_obj": 199.6980543532817,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11044,7 +11044,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 571.0062160599446,
+    "pounce_obj": 571.0062159575443,
     "ipopt_obj": 571.0027971564581,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11054,7 +11054,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 171.5760245641062,
+    "pounce_obj": 171.57602473918482,
     "ipopt_obj": 171.572928873208,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11064,7 +11064,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 672.5305670601489,
+    "pounce_obj": 672.5305655057385,
     "ipopt_obj": 672.5271263957015,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11074,7 +11074,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 163.48694000707252,
+    "pounce_obj": 163.48693991524485,
     "ipopt_obj": 163.4838471343139,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11084,7 +11084,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 625.6827376962635,
+    "pounce_obj": 625.6827376859286,
     "ipopt_obj": 625.6793016792952,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11094,7 +11094,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 214.61650890990478,
+    "pounce_obj": 214.61650932660137,
     "ipopt_obj": 214.6131313909894,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11104,7 +11104,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 525.5276859782425,
+    "pounce_obj": 525.5276860316093,
     "ipopt_obj": 525.5244119272409,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11114,7 +11114,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 377.51872965858064,
+    "pounce_obj": 377.51872918425227,
     "ipopt_obj": 377.51561514312306,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11124,7 +11124,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 422.1309931149102,
+    "pounce_obj": 422.1309932403001,
     "ipopt_obj": 422.12769019274236,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11134,7 +11134,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 377.48542576403065,
+    "pounce_obj": 377.48542569898257,
     "ipopt_obj": 377.4823078822544,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11144,7 +11144,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 362.4466675209158,
+    "pounce_obj": 362.44666708421937,
     "ipopt_obj": 362.44356051554763,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11154,7 +11154,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 356.0314335796191,
+    "pounce_obj": 356.03143254803126,
     "ipopt_obj": 356.028345414432,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11164,7 +11164,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 355.44596278991804,
+    "pounce_obj": 355.4459616702256,
     "ipopt_obj": 355.4428749921387,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11174,7 +11174,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 356.375495991799,
+    "pounce_obj": 356.3754959923738,
     "ipopt_obj": 356.3724091655972,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11184,7 +11184,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 333.7056563781031,
+    "pounce_obj": 333.70565620378716,
     "ipopt_obj": 333.7025751897438,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11194,7 +11194,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 311.36505746331954,
+    "pounce_obj": 311.365057169405,
     "ipopt_obj": 311.3619785563909,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11204,7 +11204,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 287.4776084452332,
+    "pounce_obj": 287.4776082608703,
     "ipopt_obj": 287.47453141480725,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11214,7 +11214,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 265.12599251054775,
+    "pounce_obj": 265.12599115763635,
     "ipopt_obj": 265.1229166228277,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11224,7 +11224,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 245.02763154902107,
+    "pounce_obj": 245.02763033326505,
     "ipopt_obj": 245.02455595806282,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11234,7 +11234,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 226.14559014777112,
+    "pounce_obj": 226.1455891505077,
     "ipopt_obj": 226.14251836972502,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11244,7 +11244,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 209.83805055331948,
+    "pounce_obj": 209.8380493422263,
     "ipopt_obj": 209.83497936249236,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11254,7 +11254,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 198.76759468874548,
+    "pounce_obj": 198.76759394806882,
     "ipopt_obj": 198.764523078351,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11264,7 +11264,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 185.60664849019793,
+    "pounce_obj": 185.60664793982818,
     "ipopt_obj": 185.60358047784666,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11274,7 +11274,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 171.06537410712815,
+    "pounce_obj": 171.06537390733675,
     "ipopt_obj": 171.06230536089416,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11284,7 +11284,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -25.264706037864833,
+    "pounce_obj": -25.264706027040546,
     "ipopt_obj": -25.264705854846458,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11294,7 +11294,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": -58063.743699026614,
+    "pounce_obj": -58063.74369702884,
     "ipopt_obj": -58063.744058754826,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -11304,7 +11304,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1497185.1664796658,
+    "pounce_obj": 1497185.1664796427,
     "ipopt_obj": 1497185.166405081,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11324,7 +11324,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -7400.489103923009,
+    "pounce_obj": -7400.489103937158,
     "ipopt_obj": -7400.489269298808,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11334,7 +11334,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 17489.060983379095,
+    "pounce_obj": 17489.060982876712,
     "ipopt_obj": 17489.059450530684,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11344,7 +11344,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1112702.446546621,
+    "pounce_obj": 1112702.4465469138,
     "ipopt_obj": 1112702.4434834474,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11354,7 +11354,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 117507.69182197675,
+    "pounce_obj": 117507.69182260933,
     "ipopt_obj": 117507.69106628485,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11364,7 +11364,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 49380.08549183806,
+    "pounce_obj": 49380.0854923701,
     "ipopt_obj": 49380.081808936135,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11384,7 +11384,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 320.6197297465593,
+    "pounce_obj": 320.6197310539557,
     "ipopt_obj": 320.61846137824364,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11394,7 +11394,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 44404.67652600912,
+    "pounce_obj": 44404.676525737515,
     "ipopt_obj": 44404.67375349555,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11404,7 +11404,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -6792.374279171998,
+    "pounce_obj": -6792.37427928556,
     "ipopt_obj": -6792.374490512165,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11414,7 +11414,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 89772.3335125877,
+    "pounce_obj": 89772.33351564124,
     "ipopt_obj": 89772.33209538597,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11424,7 +11424,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -327415.8356707634,
+    "pounce_obj": -327415.83567076194,
     "ipopt_obj": -327415.8368564889,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11434,7 +11434,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -291794.83608878765,
+    "pounce_obj": -291794.83607600734,
     "ipopt_obj": -291794.83678711316,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11444,7 +11444,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 14076036.487562759,
+    "pounce_obj": 14076036.48756262,
     "ipopt_obj": 14076036.210751375,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11454,7 +11454,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1229264.0078174241,
+    "pounce_obj": 1229264.0078209708,
     "ipopt_obj": 1229263.9917826534,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11464,7 +11464,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -9168554.0,
+    "pounce_obj": -9168553.999999998,
     "ipopt_obj": -9168554.013361499,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11474,7 +11474,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -8203511.999999779,
+    "pounce_obj": -8203511.999999837,
     "ipopt_obj": -8203512.029245055,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11484,7 +11484,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -28909032.999999996,
+    "pounce_obj": -28909033.0,
     "ipopt_obj": -28909033.24985821,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11492,11 +11492,11 @@
   {
     "name": "nsir2",
     "suite": "LP",
-    "pounce_status": "Acceptable",
+    "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -27175593.499561295,
+    "pounce_obj": -27175593.49999998,
     "ipopt_obj": -27175593.90605695,
-    "pounce_solved": false,
+    "pounce_solved": true,
     "ipopt_solved": true
   },
   {
@@ -11504,7 +11504,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 50.00000000625299,
+    "pounce_obj": 49.999999991828126,
     "ipopt_obj": 49.99999771852724,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11514,7 +11514,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 86.00000002581866,
+    "pounce_obj": 85.99999999102121,
     "ipopt_obj": 85.99999086652407,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11524,7 +11524,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 148.00000000810516,
+    "pounce_obj": 147.9999999964391,
     "ipopt_obj": 147.99997957246072,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11534,7 +11534,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 203.50000001010463,
+    "pounce_obj": 203.49999998649292,
     "ipopt_obj": 203.49994396507114,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11544,7 +11544,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 522.8943505682722,
+    "pounce_obj": 522.894350526189,
     "ipopt_obj": 522.8939869556042,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11554,7 +11554,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -504429725.2354145,
+    "pounce_obj": -504429725.2354404,
     "ipopt_obj": -504429743.7875043,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11564,7 +11564,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -586462361.9707474,
+    "pounce_obj": -586462361.9707711,
     "ipopt_obj": -586462382.8152354,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11574,7 +11574,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -584036213.1925656,
+    "pounce_obj": -584036213.1925678,
     "ipopt_obj": -584036234.9143798,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11584,7 +11584,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 672183864.0417042,
+    "pounce_obj": 672183864.0417069,
     "ipopt_obj": 672183849.8590347,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11594,7 +11594,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -583744167.892328,
+    "pounce_obj": -583744167.8923473,
     "ipopt_obj": -583744190.1272225,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11604,7 +11604,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.4847429465896447,
+    "pounce_obj": 0.4847429465633022,
     "ipopt_obj": 0.48474276056987575,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11614,7 +11614,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2520.5717391292874,
+    "pounce_obj": 2520.5717391287476,
     "ipopt_obj": 2520.5716984090773,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11624,7 +11624,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 61796.54505231148,
+    "pounce_obj": 61796.54505242123,
     "ipopt_obj": 61796.54432193654,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11634,7 +11634,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6875.000000013106,
+    "pounce_obj": 6874.999999970045,
     "ipopt_obj": 6874.999867124263,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11644,7 +11644,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 176867.5033499979,
+    "pounce_obj": 176867.50334845603,
     "ipopt_obj": 176867.49297979698,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11654,7 +11654,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1705.128761415035,
+    "pounce_obj": 1705.1287607522515,
     "ipopt_obj": 1705.1257950689826,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11664,7 +11664,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 556000.2766258777,
+    "pounce_obj": 556000.2766258819,
     "ipopt_obj": 556000.2744292311,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11674,7 +11674,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 315.2549019612679,
+    "pounce_obj": 315.25490196145176,
     "ipopt_obj": 315.25407764198985,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11684,7 +11684,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 253964.3546004237,
+    "pounce_obj": 253964.35459835303,
     "ipopt_obj": 253964.34012588856,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11694,7 +11694,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2688.750000000669,
+    "pounce_obj": 2688.750000000949,
     "ipopt_obj": 2688.747361487284,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11704,7 +11704,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -2351871.325024042,
+    "pounce_obj": -2351871.325024024,
     "ipopt_obj": -2351871.8190688235,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11714,7 +11714,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 56809.456888425004,
+    "pounce_obj": 56809.456888370216,
     "ipopt_obj": 56809.45653413305,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11724,7 +11724,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 137416.41961287905,
+    "pounce_obj": 137416.419612773,
     "ipopt_obj": 137416.41872468663,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11734,7 +11734,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -9380.755277429358,
+    "pounce_obj": -9380.755276455857,
     "ipopt_obj": -9380.755546567043,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11744,7 +11744,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 89.99999999999342,
+    "pounce_obj": 89.99999999998491,
     "ipopt_obj": 90.00000000000011,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11754,7 +11754,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 447.32431501199807,
+    "pounce_obj": 447.32431521271474,
     "ipopt_obj": 447.3242893695042,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11764,7 +11764,7 @@
     "suite": "LP",
     "pounce_status": "Acceptable",
     "ipopt_status": "Optimal",
-    "pounce_obj": -557.4897204957917,
+    "pounce_obj": -557.4897204670773,
     "ipopt_obj": -557.4897468585752,
     "pounce_solved": false,
     "ipopt_solved": true
@@ -11774,7 +11774,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": -6113.136465578231,
+    "pounce_obj": -6113.136465578158,
     "ipopt_obj": -6113.137237724252,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -11784,7 +11784,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -2720107.532844909,
+    "pounce_obj": -2720107.532844949,
     "ipopt_obj": -2720107.5538034895,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11794,7 +11794,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -2581.139258274542,
+    "pounce_obj": -2581.1392587523706,
     "ipopt_obj": -2581.139538918964,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11804,7 +11804,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 301.71055180523325,
+    "pounce_obj": 301.7105990935844,
     "ipopt_obj": 301.71035063475375,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11814,7 +11814,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": -4497.27618821885,
+    "pounce_obj": -4497.276188218784,
     "ipopt_obj": -4497.27623367919,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -11824,7 +11824,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.7432812698331515,
+    "pounce_obj": 2.7432812566587974,
     "ipopt_obj": 2.7406768937292947,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11834,7 +11834,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3.8113720847879864,
+    "pounce_obj": 3.811372057496797,
     "ipopt_obj": 3.8087642721459414,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11844,7 +11844,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.065130938243301,
+    "pounce_obj": 4.065130913800267,
     "ipopt_obj": 4.062522996534635,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11854,7 +11854,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.0348883578323465,
+    "pounce_obj": 4.034888329615048,
     "ipopt_obj": 4.032280860560072,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11864,7 +11864,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.182203235284302,
+    "pounce_obj": 4.182203221009934,
     "ipopt_obj": 4.179594961093672,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11874,7 +11874,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.153992633038302,
+    "pounce_obj": 4.153992601196544,
     "ipopt_obj": 4.151384363208925,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11884,7 +11884,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.1824287867469785,
+    "pounce_obj": 4.182428763641248,
     "ipopt_obj": 4.179808938252714,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11894,7 +11894,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.043837710193079,
+    "pounce_obj": 4.043837697720808,
     "ipopt_obj": 4.041208911049876,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11904,7 +11904,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.172145582701584,
+    "pounce_obj": 4.172145560964623,
     "ipopt_obj": 4.169518133923403,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11914,7 +11914,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.543195714827,
+    "pounce_obj": 4.543195698111345,
     "ipopt_obj": 4.540568319300852,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11924,7 +11924,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.827591558902106,
+    "pounce_obj": 4.827591530147947,
     "ipopt_obj": 4.824974041744968,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11934,7 +11934,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.96812558590204,
+    "pounce_obj": 4.968125566015345,
     "ipopt_obj": 4.965518026476352,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11944,7 +11944,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.613329339306196,
+    "pounce_obj": 4.613329319414163,
     "ipopt_obj": 4.6107218989046705,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11954,7 +11954,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -9.663308221931427,
+    "pounce_obj": -9.663308238889725,
     "ipopt_obj": -9.663315694286181,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11964,7 +11964,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -9.479353676627715,
+    "pounce_obj": -9.479353666800948,
     "ipopt_obj": -9.479372009988753,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11974,7 +11974,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 6.02187212348647e-10,
+    "pounce_obj": -1.0109461835653162e-09,
     "ipopt_obj": -1.5996991454255909,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11984,7 +11984,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 760773.214996772,
+    "pounce_obj": 760773.214996281,
     "ipopt_obj": 760773.1588104952,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -11994,7 +11994,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -931.6388452075745,
+    "pounce_obj": -931.6388452324961,
     "ipopt_obj": -931.6389006101173,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12004,7 +12004,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 557831.859040653,
+    "pounce_obj": 557831.8590406585,
     "ipopt_obj": 557831.8568622585,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12014,7 +12014,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1999531.6628792828,
+    "pounce_obj": 1999531.6628986683,
     "ipopt_obj": 1999531.6628207779,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12024,7 +12024,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 3083707.0104438146,
+    "pounce_obj": 3083707.0104416227,
     "ipopt_obj": 3083707.0103803272,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12034,7 +12034,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": -266.6159999920512,
+    "pounce_obj": -266.61599999580994,
     "ipopt_obj": -266.6160026376282,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -12044,7 +12044,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -392691.79999993125,
+    "pounce_obj": -392691.79999996955,
     "ipopt_obj": -392691.801355425,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12054,7 +12054,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -27612.73667053296,
+    "pounce_obj": -27612.736670533584,
     "ipopt_obj": -27612.737006905736,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12064,7 +12064,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -174215.45613358627,
+    "pounce_obj": -174215.456138647,
     "ipopt_obj": -174215.45811650626,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12074,7 +12074,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -54417.5097623355,
+    "pounce_obj": -54417.50976232819,
     "ipopt_obj": -54417.51042616023,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12084,7 +12084,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -20329.70176858312,
+    "pounce_obj": -20329.70176858485,
     "ipopt_obj": -20329.701999982946,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12094,7 +12094,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -42122.67946585644,
+    "pounce_obj": -42122.679465855224,
     "ipopt_obj": -42122.67994658092,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12104,7 +12104,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -52.20206119725563,
+    "pounce_obj": -52.20206118233747,
     "ipopt_obj": -52.202061569646446,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12114,7 +12114,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -52.20206120554968,
+    "pounce_obj": -52.20206119987788,
     "ipopt_obj": -52.2020614361104,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12124,7 +12124,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -10.07049345348904,
+    "pounce_obj": -10.070493450364612,
     "ipopt_obj": -10.070494013331594,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12134,7 +12134,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -55.38771399576352,
+    "pounce_obj": -55.38771398783071,
     "ipopt_obj": -55.387714324965586,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12144,7 +12144,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -10.070493453729243,
+    "pounce_obj": -10.070493453902493,
     "ipopt_obj": -10.070494028482905,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12154,7 +12154,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -15.105740180943611,
+    "pounce_obj": -15.105740181059296,
     "ipopt_obj": -15.105740761924503,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12164,7 +12164,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -55.3877139356279,
+    "pounce_obj": -55.38771398847703,
     "ipopt_obj": -55.38771420311721,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12174,7 +12174,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -60.42296071807155,
+    "pounce_obj": -60.42296072135997,
     "ipopt_obj": -60.42296117683813,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12184,7 +12184,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -10.070493454053267,
+    "pounce_obj": -10.070493453902493,
     "ipopt_obj": -10.07049390045534,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12194,7 +12194,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -30.764114076286855,
+    "pounce_obj": -30.764114076243462,
     "ipopt_obj": -30.764114718589067,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12204,7 +12204,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -55.38771396346066,
+    "pounce_obj": -55.38771398477472,
     "ipopt_obj": -55.387713818144604,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12214,7 +12214,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -60.42296071785873,
+    "pounce_obj": -60.422960721360205,
     "ipopt_obj": -60.422961016656124,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12224,7 +12224,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -64.57507704860392,
+    "pounce_obj": -64.57507704331798,
     "ipopt_obj": -64.57507764193295,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12234,7 +12234,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -69.99999999144482,
+    "pounce_obj": -69.99999999796866,
     "ipopt_obj": -70.00000064800619,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12244,7 +12244,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -14753433.060768243,
+    "pounce_obj": -14753433.060768148,
     "ipopt_obj": -14753433.07068758,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12254,7 +12254,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -2331389.824330472,
+    "pounce_obj": -2331389.8243309157,
     "ipopt_obj": -2331389.826304098,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12264,7 +12264,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -832902.1508426532,
+    "pounce_obj": -832902.1508423076,
     "ipopt_obj": -832902.152275911,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12274,7 +12274,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -832941.327434213,
+    "pounce_obj": -832941.3274345384,
     "ipopt_obj": -832941.328870703,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12284,7 +12284,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -832260.0342453032,
+    "pounce_obj": -832260.0342445512,
     "ipopt_obj": -832260.0356711714,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12294,7 +12294,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -832260.0342447439,
+    "pounce_obj": -832260.0342450225,
     "ipopt_obj": -832260.0356747286,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12304,7 +12304,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -818719.6055107279,
+    "pounce_obj": -818719.605509986,
     "ipopt_obj": -818719.6069214065,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12314,7 +12314,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -834038.8492368071,
+    "pounce_obj": -834038.8492358894,
     "ipopt_obj": -834038.8506652858,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12324,7 +12324,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -832902.151234652,
+    "pounce_obj": -832902.1512341495,
     "ipopt_obj": -832902.1526679519,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12334,7 +12334,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -834038.8492345891,
+    "pounce_obj": -834038.8492337365,
     "ipopt_obj": -834038.8506365061,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12344,7 +12344,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -833543.8170128422,
+    "pounce_obj": -833543.8170135899,
     "ipopt_obj": -833543.8184519302,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12354,7 +12354,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -832902.0936337176,
+    "pounce_obj": -832902.0936344459,
     "ipopt_obj": -832902.0950643219,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12364,7 +12364,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -832902.1508423426,
+    "pounce_obj": -832902.1508424517,
     "ipopt_obj": -832902.1522791572,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12374,7 +12374,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -833834.1038993779,
+    "pounce_obj": -833834.1039070945,
     "ipopt_obj": -833834.1053376208,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12384,7 +12384,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -832902.0434187875,
+    "pounce_obj": -832902.0434179258,
     "ipopt_obj": -832902.0448393169,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12394,7 +12394,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -832902.150842073,
+    "pounce_obj": -832902.1508423521,
     "ipopt_obj": -832902.1522780784,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12404,7 +12404,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 18416.759028739143,
+    "pounce_obj": 18416.759029499506,
     "ipopt_obj": 18416.75898277045,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12414,7 +12414,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2877.563863706571,
+    "pounce_obj": 2877.5638640635425,
     "ipopt_obj": 2877.56384705845,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12424,7 +12424,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2875.9833637189618,
+    "pounce_obj": 2875.9833637315205,
     "ipopt_obj": 2875.9833437809943,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12434,7 +12434,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2875.9833637333963,
+    "pounce_obj": 2875.983363762336,
     "ipopt_obj": 2875.9833437819893,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12444,7 +12444,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2877.563863706588,
+    "pounce_obj": 2877.5638637307907,
     "ipopt_obj": 2877.5638470588024,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12454,7 +12454,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 2886.964613714638,
+    "pounce_obj": 2886.9646137103623,
     "ipopt_obj": 2886.964595318261,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -12464,7 +12464,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2877.5638637068814,
+    "pounce_obj": 2877.5638637066313,
     "ipopt_obj": 2877.563851432123,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12474,7 +12474,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2877.5638637306124,
+    "pounce_obj": 2877.5638637282423,
     "ipopt_obj": 2877.5638437807247,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12484,7 +12484,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2877.563863739536,
+    "pounce_obj": 2877.5638637331986,
     "ipopt_obj": 2877.5638448739955,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12494,7 +12494,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 36660.261569402006,
+    "pounce_obj": 36660.26156675931,
     "ipopt_obj": 36660.261473263534,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12504,7 +12504,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 54901.254552928636,
+    "pounce_obj": 54901.25455251923,
     "ipopt_obj": 54901.25441190871,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12514,7 +12514,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Acceptable",
-    "pounce_obj": 1878.1248224723636,
+    "pounce_obj": 1878.1248226827147,
     "ipopt_obj": 1878.1247196888417,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -12524,7 +12524,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 904.2969538068799,
+    "pounce_obj": 904.2969538009231,
     "ipopt_obj": 904.2969408681445,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12534,7 +12534,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 112.10427552257822,
+    "pounce_obj": 112.10427553415923,
     "ipopt_obj": 112.10424398817455,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12544,7 +12544,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 112.10427543143874,
+    "pounce_obj": 112.10427540549425,
     "ipopt_obj": 112.10417553286857,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12554,7 +12554,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1121.4512286883303,
+    "pounce_obj": 1121.4512286796098,
     "ipopt_obj": 1121.4512653031577,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12564,7 +12564,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 112.43172557274268,
+    "pounce_obj": 112.43172552436572,
     "ipopt_obj": 112.43169383621206,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12574,7 +12574,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 112.15623554509563,
+    "pounce_obj": 112.1562355225906,
     "ipopt_obj": 112.15623703470087,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12584,7 +12584,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 112.10427544530843,
+    "pounce_obj": 112.10427541874095,
     "ipopt_obj": 112.10417564625388,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12594,7 +12594,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 111.88118953037852,
+    "pounce_obj": 111.8811895072226,
     "ipopt_obj": 111.88125757239457,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12604,7 +12604,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 112.41590879184905,
+    "pounce_obj": 112.41590878314662,
     "ipopt_obj": 112.41586048022221,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12614,7 +12614,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1177.345045016128,
+    "pounce_obj": 1177.3450448757144,
     "ipopt_obj": 1177.3452281938478,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12624,7 +12624,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 123.17656477194654,
+    "pounce_obj": 123.17656473651681,
     "ipopt_obj": 123.17653227836553,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12634,7 +12634,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Maximum_CpuTime_Exceeded",
-    "pounce_obj": 1144.1606231774779,
+    "pounce_obj": 1144.1606229924625,
     "ipopt_obj": 1144.1607333082482,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -12644,7 +12644,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 587.1663606235234,
+    "pounce_obj": 587.1663605644309,
     "ipopt_obj": 587.1663335067078,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12654,7 +12654,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 123.17656518897923,
+    "pounce_obj": 123.17656473651678,
     "ipopt_obj": 123.1765641847538,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12664,7 +12664,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 123.17656472470256,
+    "pounce_obj": 123.1765646712749,
     "ipopt_obj": 123.17646485682938,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12674,7 +12674,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 123.17660292927052,
+    "pounce_obj": 123.17660265941592,
     "ipopt_obj": 123.1766656579746,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12684,7 +12684,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1346.0963341837225,
+    "pounce_obj": 1346.0963340355243,
     "ipopt_obj": 1346.0963837484344,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12694,7 +12694,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1122.9708420748495,
+    "pounce_obj": 1122.9708421659236,
     "ipopt_obj": 1122.9707668095077,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12704,7 +12704,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 8.666666667273446,
+    "pounce_obj": 8.666666667273448,
     "ipopt_obj": 8.666650996031688,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12714,7 +12714,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 50.5000000062127,
+    "pounce_obj": 50.50000000621262,
     "ipopt_obj": 50.49997327831414,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12724,7 +12724,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 904.9999991176231,
+    "pounce_obj": 904.9999991176228,
     "ipopt_obj": 904.9999499528782,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12734,7 +12734,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 27.50000000451062,
+    "pounce_obj": 27.49999999993044,
     "ipopt_obj": 27.499998479761395,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12764,7 +12764,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 15.000000000222803,
+    "pounce_obj": 15.000000000222816,
     "ipopt_obj": 14.999997272920869,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12774,7 +12774,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 15.999500022428416,
+    "pounce_obj": 15.999500022428427,
     "ipopt_obj": 15.999501306625813,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12784,7 +12784,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 24.000000025595945,
+    "pounce_obj": 24.00000002559596,
     "ipopt_obj": 24.000004996798406,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12794,7 +12794,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 15.999000026456155,
+    "pounce_obj": 15.999000026456148,
     "ipopt_obj": 15.99900669164452,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12804,7 +12804,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 15.500000000327287,
+    "pounce_obj": 15.500000000327292,
     "ipopt_obj": 15.499997272915426,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12814,7 +12814,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 23.84999796116868,
+    "pounce_obj": 23.849997905090778,
     "ipopt_obj": 23.8500118742686,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12824,7 +12824,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 15.842750026944007,
+    "pounce_obj": 15.842750026944008,
     "ipopt_obj": 15.842767468942897,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12854,7 +12854,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1412.2499998743483,
+    "pounce_obj": 1412.2499999942631,
     "ipopt_obj": 1412.2499511250353,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12864,7 +12864,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 280.8000000005496,
+    "pounce_obj": 280.8000000014505,
     "ipopt_obj": 280.7999961637804,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12874,7 +12874,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 239.24999999736048,
+    "pounce_obj": 239.24999998550686,
     "ipopt_obj": 239.24999661054417,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12884,7 +12884,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 326.4000000037202,
+    "pounce_obj": 326.3999999777508,
     "ipopt_obj": 326.3999950702165,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12894,7 +12894,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 236.24999998031203,
+    "pounce_obj": 236.24999998684552,
     "ipopt_obj": 236.24999651362546,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12904,7 +12904,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 200.39062500839432,
+    "pounce_obj": 200.39062500268284,
     "ipopt_obj": 200.39062326204467,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12914,7 +12914,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 359.0000000009303,
+    "pounce_obj": 358.9999999976455,
     "ipopt_obj": 358.9999962966484,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12924,7 +12924,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 247.50000000138954,
+    "pounce_obj": 247.49999999800283,
     "ipopt_obj": 247.49999784301545,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12934,7 +12934,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 354.000000001162,
+    "pounce_obj": 353.9999999990134,
     "ipopt_obj": 353.9999971387736,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12944,7 +12944,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 280.4999999979047,
+    "pounce_obj": 280.499999994178,
     "ipopt_obj": 280.4999965367959,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12954,7 +12954,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 249.2499999952332,
+    "pounce_obj": 249.24999998771327,
     "ipopt_obj": 249.24999926276402,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12964,7 +12964,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 343.99999999927616,
+    "pounce_obj": 344.000000000247,
     "ipopt_obj": 343.9999989795677,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12974,7 +12974,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 360.49999999996857,
+    "pounce_obj": 360.4999999900469,
     "ipopt_obj": 360.4999959294843,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12984,7 +12984,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 249.99999999778947,
+    "pounce_obj": 249.9999999984466,
     "ipopt_obj": 249.99999684129278,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -12994,7 +12994,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1724.807142824646,
+    "pounce_obj": 1724.8071428250348,
     "ipopt_obj": 1724.8070934467557,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13004,7 +13004,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1423.9999999866516,
+    "pounce_obj": 1423.9999999697231,
     "ipopt_obj": 1423.9999488834765,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13014,7 +13014,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 15711.60000059943,
+    "pounce_obj": 15711.600000223872,
     "ipopt_obj": 15711.599934946978,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13024,7 +13024,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 403.8464741266605,
+    "pounce_obj": 403.8464741412241,
     "ipopt_obj": 403.84647137887623,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13034,7 +13034,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -76589.31857895214,
+    "pounce_obj": -76589.31857896845,
     "ipopt_obj": -76589.31858771516,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13044,7 +13044,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -415.73224075889004,
+    "pounce_obj": -415.73224073331176,
     "ipopt_obj": -415.73224775327964,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13054,7 +13054,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1208825345.9999976,
+    "pounce_obj": 1208825345.999999,
     "ipopt_obj": 1208825345.685057,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13064,7 +13064,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1793324.537970202,
+    "pounce_obj": 1793324.5379680386,
     "ipopt_obj": 1793324.5330891202,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13074,7 +13074,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1798714.7004452534,
+    "pounce_obj": 1798714.700445137,
     "ipopt_obj": 1798714.696747762,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13084,7 +13084,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1909055.2113890941,
+    "pounce_obj": 1909055.2113891502,
     "ipopt_obj": 1909055.1982403852,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13094,7 +13094,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1920098.210534242,
+    "pounce_obj": 1920098.2105343149,
     "ipopt_obj": 1920098.2027418737,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13104,7 +13104,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1470187.9193292689,
+    "pounce_obj": 1470187.9193292763,
     "ipopt_obj": 1470187.9106509495,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13114,7 +13114,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1489236.1344043505,
+    "pounce_obj": 1489236.1344059624,
     "ipopt_obj": 1489236.1292388877,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13124,7 +13124,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 15394362.183631837,
+    "pounce_obj": 15394362.18363154,
     "ipopt_obj": 15394362.151516596,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13134,7 +13134,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 29.895366025310864,
+    "pounce_obj": 29.89536602531085,
     "ipopt_obj": 29.895365609972774,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13144,7 +13144,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 21.28272291894459,
+    "pounce_obj": 21.282722893600365,
     "ipopt_obj": 21.28220644434902,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13154,7 +13154,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2007.6324952393381,
+    "pounce_obj": 2007.6324953524506,
     "ipopt_obj": 2007.6311845234397,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13164,7 +13164,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 37.657640050385254,
+    "pounce_obj": 37.65763986884389,
     "ipopt_obj": 37.65713110394811,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13174,7 +13174,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 185.4368370341799,
+    "pounce_obj": 185.4368373408132,
     "ipopt_obj": 185.43614874001835,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13184,7 +13184,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 54.68444150763192,
+    "pounce_obj": 54.684441376558325,
     "ipopt_obj": 54.68392899429311,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13194,7 +13194,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 34.17168988141228,
+    "pounce_obj": 34.17168979270779,
     "ipopt_obj": 34.171170911929615,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13204,7 +13204,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 24.431347349466556,
+    "pounce_obj": 24.431347268154724,
     "ipopt_obj": 24.430842989034158,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13214,7 +13214,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 13.882469659898302,
+    "pounce_obj": 13.882469646168218,
     "ipopt_obj": 13.881966356288675,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13224,7 +13224,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 8.053826002884662,
+    "pounce_obj": 8.05382596616653,
     "ipopt_obj": 8.053324679241614,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13234,7 +13234,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.908138884652204,
+    "pounce_obj": 4.908138877207458,
     "ipopt_obj": 4.907637525837109,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13244,7 +13244,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.2629109031694283,
+    "pounce_obj": 2.2629108993704206,
     "ipopt_obj": 2.26240962812077,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13254,7 +13254,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.8866428643079927,
+    "pounce_obj": 0.8866428629248091,
     "ipopt_obj": 0.886140950138893,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13264,7 +13264,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.6230623035181101,
+    "pounce_obj": 0.6230622983922419,
     "ipopt_obj": 0.6225608298524781,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13274,7 +13274,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.9630475840667581,
+    "pounce_obj": 0.963047580836745,
     "ipopt_obj": 0.9625452027986529,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13284,7 +13284,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.2298481114273758,
+    "pounce_obj": 1.2298481029978956,
     "ipopt_obj": 1.229334921738692,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13294,7 +13294,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.6804931203276952,
+    "pounce_obj": 1.6804931174204294,
     "ipopt_obj": 1.679980147829401,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13304,7 +13304,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 2.2030894591130767,
+    "pounce_obj": 2.2030894453036245,
     "ipopt_obj": 2.2025759109009253,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13314,7 +13314,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -251.26695118813882,
+    "pounce_obj": -251.26695118427614,
     "ipopt_obj": -251.26695182663642,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13324,7 +13324,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1257.6995000017132,
+    "pounce_obj": 1257.6994999969288,
     "ipopt_obj": 1257.699427419868,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13334,7 +13334,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1406.0175000064758,
+    "pounce_obj": 1406.017499999157,
     "ipopt_obj": 1406.017425879394,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13344,7 +13344,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -41131.97621943289,
+    "pounce_obj": -41131.97621929921,
     "ipopt_obj": -41131.97624366409,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13354,7 +13354,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -39024.40853721552,
+    "pounce_obj": -39024.40853682918,
     "ipopt_obj": -39024.408563482706,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13364,7 +13364,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.29214776524606384,
+    "pounce_obj": 0.2921477662333028,
     "ipopt_obj": 0.29214872091226196,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13374,7 +13374,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 129831.46246148393,
+    "pounce_obj": 129831.46246132071,
     "ipopt_obj": 129831.46158943299,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13384,7 +13384,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.44290241141023,
+    "pounce_obj": 1.4429024090102773,
     "ipopt_obj": 1.442835272805348,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13394,7 +13394,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.304476332947068,
+    "pounce_obj": 1.3044763327043236,
     "ipopt_obj": 1.304438144142272,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13404,7 +13404,7 @@
     "suite": "LP",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": -15060.645240624175,
+    "pounce_obj": -15060.645240628915,
     "ipopt_obj": -15060.645312698494,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -13434,7 +13434,7 @@
     "suite": "LPopt",
     "pounce_status": "Optimal",
     "ipopt_status": "Maximum_CpuTime_Exceeded",
-    "pounce_obj": 1040.9940409832675,
+    "pounce_obj": 1040.9940405341572,
     "ipopt_obj": null,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -13444,7 +13444,7 @@
     "suite": "LPopt",
     "pounce_status": "Optimal",
     "ipopt_status": "Maximum_CpuTime_Exceeded",
-    "pounce_obj": 3.383923666246348,
+    "pounce_obj": 3.3839236661998306,
     "ipopt_obj": null,
     "pounce_solved": true,
     "ipopt_solved": false
