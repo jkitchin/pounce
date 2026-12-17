@@ -44,7 +44,19 @@ done
 
 rm -rf "$COV_OUT"; mkdir -p "$PROFDIR"
 export RUSTFLAGS="-C instrument-coverage ${RUSTFLAGS:-}"
-export LLVM_PROFILE_FILE="$PROFDIR/pounce-%p-%m.profraw"
+# No DWARF. Source-based coverage reads the instrument-coverage mapping
+# embedded in each binary, not debuginfo, so the report is unchanged without
+# it. With the default `debug = 2` the instrumented test build filled 102 GB
+# of target/ on a 26.04 runner and left 5 GB free (run 50104524403); runners
+# with less room died mid-run with "No space left on device".
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+# `%8m`: each instrumented binary merges into a pool of 8 raw profiles as its
+# processes exit, instead of one file per process (`%p`, ~4,400 files a
+# run). Measured with it: 617 files, 392 MB at the merge. Merged counts are
+# the same; the runtime locks each pool file while merging.
+export LLVM_PROFILE_FILE="$PROFDIR/pounce-%8m.profraw"
+disk() { echo "    disk: profraw $(du -sh "$PROFDIR" 2>/dev/null | cut -f1), target $(du -sh "$REPO/target" 2>/dev/null | cut -f1), free $(df -h / | awk 'NR==2{print $4}')"
+  du -sh "$REPO"/target/*/ "$REPO"/target/debug/{deps,build,incremental} 2>/dev/null | sort -rh | head -6 | sed 's/^/      /'; }
 
 echo "==> [1/5] building instrumented Rust test binaries"
 # --no-run so nothing executes before every artifact exists.
@@ -106,6 +118,7 @@ run_pytest() {
   tail -1 "$log" | sed 's/^/    /'
 }
 
+disk
 echo "==> [3/5] running Rust tests"
 # Kept, timestamped, and summarized rather than sent to /dev/null. This phase
 # takes ~5 min on some runners and 33-49 min on others (every Azure-hosted run
@@ -151,6 +164,7 @@ for wall, intest, name in sorted(rows, reverse=True)[:15]:
     it = f"{intest:7.1f}s" if intest is not None else "      -"
     print(f"  wall {wall:7.1f}s  in-test {it}  {name[:110]}")
 PY
+disk
 echo "==> [4/5] running Python + pyomo suites"
 if [ "$QUICK" = "1" ]; then
   (cd python && run_pytest python python -m pytest tests/ -q -x -k "problem or minimize")
@@ -159,6 +173,7 @@ else
   run_pytest pyomo python -m pytest pyomo-pounce/tests -q
 fi
 
+disk
 echo "==> [5/5] merging $(find "$PROFDIR" -name '*.profraw' | wc -l | tr -d ' ') profraw files and reporting"
 "$LLVMBIN/llvm-profdata" merge -sparse "$PROFDIR"/*.profraw -o "$COV_OUT/merged.profdata" || exit 1
 
