@@ -365,8 +365,16 @@ def solved():
 @pytest.mark.slow
 def test_the_drum_solves_to_a_certified_point(solved):
     tr, v, info, _ = solved
-    assert info["status"] == 0
-    cert = info["complementarity"]["certificate"]
+    # Both stages of the driver reach this optimum: the Scholtes
+    # continuation, whose last solve ends at Solved_To_Acceptable_Level,
+    # and the exact product, at Solve_Succeeded. Both are certified S. The
+    # driver keeps the lower objective, and the two agree to round-off, so
+    # which one wins varies with the CPU that JAX compiles the model for.
+    # On some CI runners it is the continuation, and the run reports 1.
+    # The certificate below is the check that the point is right.
+    comp = info["complementarity"]
+    assert info["status"] in (0, 1), (info["status"], comp["summary"], comp["solves"])
+    cert = comp["certificate"]
     assert cert["class"] == "S" and cert["feasible"]
     assert cert["n_pairs"] == 2 * 3 * NE
 

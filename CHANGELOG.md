@@ -9,6 +9,17 @@ changes.
 
 ## [Unreleased]
 
+### Fixed
+- **The active-set QP engine reports a deadline that passes during a
+  rank-deficient Schur reset as `TimeLimit`.** It used to return
+  `LinearSolverFailure("KKT matrix is singular …")`. Once the deadline had
+  passed, the reset's inertia ladder skipped the rank probe and climbed
+  every shift. The rank scan behind the follow-up prune then ran out of
+  time and dropped nothing. The ladder now stops at the deadline, and a
+  prune that drops nothing past it is reported as a cut-off. Only solves
+  given `time_limit` are affected, and only when the deadline lands in such
+  a reset (seen on x86).
+
 ## [0.21.0] - 2026-12-17
 
 ### Added

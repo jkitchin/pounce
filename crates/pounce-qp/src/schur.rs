@@ -1344,6 +1344,14 @@ impl SchurState {
             {
                 return Err(QpError::rank_deficient_working_set());
             }
+            // As in `factorize_with_inertia_control`: a passed deadline ends
+            // the ladder as a cut-off. Climbing on would factor every rung of
+            // a matrix no shift may repair (the B6 probe above is skipped once
+            // the deadline has passed), and the "singular" it then returned
+            // reached the caller as a linear-solver failure, not a time limit.
+            if crate::deadline::expired() {
+                return Err(QpError::DeadlineExpired);
+            }
             kkt.add_h_diagonal_shift_except(self.n, next - current, linsol.stabilized_columns());
             current = next;
             if rung < start_rung {

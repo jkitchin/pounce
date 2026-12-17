@@ -4153,8 +4153,15 @@ impl ParametricActiveSetSolver {
                         return Err(e);
                     }
                     // Already full rank ⇒ the failure is not a rank deficiency
-                    // this guard can repair; do not loop on it.
+                    // this guard can repair; do not loop on it. Unless the
+                    // deadline has passed: the rank scan behind the prune runs
+                    // under it and, past it, reports nothing to drop
+                    // (gh#1206 B5), so "nothing pruned" is then a cut-off, not
+                    // a verdict on the working set.
                     if !self.prune_dependent_active(qp, working, n_changes) {
+                        if crate::deadline::expired() {
+                            return Err(QpError::DeadlineExpired);
+                        }
                         return Err(e);
                     }
                     *budget -= 1;
