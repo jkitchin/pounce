@@ -58,6 +58,29 @@
 //!   (`issue_1016_lbfgs_dense_quadratic.rs`).
 //!
 //! Bounds are allowed: they are what the reported model has.
+//!
+//! **The null-step rule: scipy's `xtol`.** The window above waits for
+//! `max_iters` iterations of no progress, and each costs a full line search
+//! at the floor. scipy's TRF stops much sooner on the same kind of fit: at
+//! the floor the steps it tries fail, its trust radius shrinks by 4 per
+//! failure, and once the step it would take is under `xtol = 1e-8` relative
+//! it stops (status 3). The line-search analogue of that collapse is a sweep
+//! that had to backtrack (two or more trials) to an ordinary filter
+//! acceptance moving `x` by at most [`NULL_STEP_XTOL`] relative: the
+//! objective did not decrease along the direction at any resolvable step,
+//! so the computed slope was wrong. [`NULL_STEPS`] of them since the
+//! error's last 1% new low stop the solve.
+//!
+//! Only the error resets that count. Between null steps a floor still takes
+//! steps that move, and over a clean objective they set small records (a
+//! random walk around a minimum does), so neither a moving step nor an
+//! objective record says the solve is converging; a falling error does. On
+//! the reproducer this ends the gradient-noise runs above `acceptable_tol`
+//! in 9 to 22 iterations and 90 to 242 objective calls, at the same or a
+//! smaller distance from the minimum than TRF reaches
+//! (`tests/issue_1373_noise_wolfe_gradient_count.rs`).
+//! A clean solve takes its short final steps at `alpha = 1` and its error
+//! falls, so it does not reach this rule; the fixture sweep diffs empty.
 
 use pounce_common::types::Number;
 
@@ -69,12 +92,22 @@ const ERR_PROGRESS: Number = 0.99;
 /// module documentation.
 const OBJ_PROGRESS: Number = 1e-9;
 
+/// Largest scale-relative step (`max_i |alpha dx_i| / (1 + |x_i|)`) a
+/// backtracked sweep may accept and still count as a null step: scipy's
+/// `xtol` default. See the module documentation.
+pub const NULL_STEP_XTOL: Number = 1e-8;
+
+/// Consecutive null steps without progress that stop the solve.
+const NULL_STEPS: usize = 2;
+
 #[derive(Debug, Clone)]
 pub struct StallStop {
     /// `stall_stop_iters`; `0` disables the stop.
     pub max_iters: usize,
     count: usize,
     quiet: usize,
+    null_count: usize,
+    fired_on_null_steps: bool,
     best_err: Number,
     best_obj: Number,
     fired: bool,
@@ -86,6 +119,8 @@ impl StallStop {
             max_iters,
             count: 0,
             quiet: 0,
+            null_count: 0,
+            fired_on_null_steps: false,
             best_err: Number::INFINITY,
             best_obj: Number::INFINITY,
             fired: false,
@@ -95,16 +130,25 @@ impl StallStop {
     /// One iteration. `acceptable`: the iterate passes the acceptable-level
     /// test, so it has an exit of its own and is left to it: such an iterate
     /// neither counts nor resets the count. `nlp_err`: the scaled NLP error
-    /// at the iterate. `obj`: the scaled objective. Returns whether the solve
-    /// should stop.
-    pub fn observe(&mut self, acceptable: bool, nlp_err: Number, obj: Number) -> bool {
+    /// at the iterate. `obj`: the scaled objective. `null_step`: the step
+    /// that reached this iterate was a null step (see the module
+    /// documentation). Returns whether the solve should stop.
+    pub fn observe(
+        &mut self,
+        acceptable: bool,
+        nlp_err: Number,
+        obj: Number,
+        null_step: bool,
+    ) -> bool {
         if self.max_iters == 0 {
             return false;
         }
         let mut progress = false;
-        if nlp_err.is_finite() && nlp_err < ERR_PROGRESS * self.best_err {
+        let err_progress = nlp_err.is_finite() && nlp_err < ERR_PROGRESS * self.best_err;
+        if err_progress {
             self.best_err = nlp_err;
             progress = true;
+            self.null_count = 0;
         }
         if obj.is_finite() {
             if !self.best_obj.is_finite() {
@@ -117,6 +161,18 @@ impl StallStop {
                 progress = true;
             }
         }
+        // The null-step count runs since the error's last 1% new low, and
+        // only the error resets it: at a noise floor the objective still
+        // sets small records between null steps (a random walk over a
+        // clean objective does), and those must not hold the stop off.
+        if null_step && !acceptable && !err_progress {
+            self.null_count += 1;
+            if self.null_count >= NULL_STEPS {
+                self.fired = true;
+                self.fired_on_null_steps = true;
+                return true;
+            }
+        }
         if progress {
             self.count = 0;
             self.quiet = 0;
@@ -127,6 +183,7 @@ impl StallStop {
             return false;
         }
         self.count += 1;
+
         if self.count >= self.max_iters {
             self.fired = true;
         }
@@ -138,6 +195,11 @@ impl StallStop {
     /// warm start reads it: a stall inside the band costs the same sweeps.
     pub fn quiet_iters(&self) -> usize {
         self.quiet
+    }
+
+    /// Whether the stop fired on the null-step rule (as against the window).
+    pub fn fired_on_null_steps(&self) -> bool {
+        self.fired_on_null_steps
     }
 
     /// Whether the stop fired in this solve.
@@ -168,7 +230,7 @@ mod tests {
         ];
         let mut stopped_at = None;
         for (k, &(e, f)) in cycle.iter().cycle().take(20).enumerate() {
-            if s.observe(false, e, f) {
+            if s.observe(false, e, f, false) {
                 stopped_at = Some(k);
                 break;
             }
@@ -187,7 +249,7 @@ mod tests {
         let mut e = 1e-2;
         for k in 0..200 {
             let v = if k % 2 == 0 { e } else { 3.0 * e };
-            assert!(!s.observe(false, v, 5.0), "iteration {k}");
+            assert!(!s.observe(false, v, 5.0, false), "iteration {k}");
             if k % 2 == 0 {
                 e *= 0.95;
             }
@@ -206,7 +268,7 @@ mod tests {
             } else {
                 2e-3 + 1e-3 * (k % 3) as f64
             };
-            assert!(!s.observe(false, e, f), "iteration {k}");
+            assert!(!s.observe(false, e, f, false), "iteration {k}");
             f -= 1e-6;
         }
     }
@@ -219,7 +281,7 @@ mod tests {
         let mut s = StallStop::new(15);
         let mut f = 1.0;
         for k in 0..500 {
-            assert!(!s.observe(false, 1.0, f), "iteration {k}");
+            assert!(!s.observe(false, 1.0, f, false), "iteration {k}");
             f -= 2e-10;
         }
     }
@@ -229,7 +291,7 @@ mod tests {
     fn inert_with_zero() {
         let mut s = StallStop::new(0);
         for _ in 0..20 {
-            assert!(!s.observe(false, 1e-3, 1.0));
+            assert!(!s.observe(false, 1e-3, 1.0, false));
         }
     }
 
@@ -238,12 +300,50 @@ mod tests {
     #[test]
     fn acceptable_iterates_are_left_to_the_acceptable_exit() {
         let mut s = StallStop::new(3);
-        assert!(!s.observe(false, 1e-3, 1.0));
-        assert!(!s.observe(false, 2e-3, 1.0));
+        assert!(!s.observe(false, 1e-3, 1.0, false));
+        assert!(!s.observe(false, 2e-3, 1.0, false));
         for _ in 0..10 {
-            assert!(!s.observe(true, 5e-3, 1.0));
+            assert!(!s.observe(true, 5e-3, 1.0, false));
         }
-        assert!(!s.observe(false, 2e-3, 1.0));
-        assert!(s.observe(false, 2e-3, 1.0));
+        assert!(!s.observe(false, 2e-3, 1.0, false));
+        assert!(s.observe(false, 2e-3, 1.0, false));
+    }
+
+    /// The null-step rule on each branch: two null steps since the error's
+    /// last 1% new low stop, whatever moved in between; a new error low
+    /// resets the count; an acceptable iterate is left to its own exit.
+    #[test]
+    fn two_null_steps_since_the_last_error_low_stop() {
+        let mut s = StallStop::new(15);
+        assert!(!s.observe(false, 1e-3, 1.0, false)); // first: progress
+        assert!(!s.observe(false, 1e-3, 1.0, true));
+        // A step that moves, and lowers the objective, does not reset:
+        // at a noise floor those are the steps between the null ones.
+        assert!(!s.observe(false, 1e-3, 0.9, false));
+        assert!(s.observe(false, 1e-3, 0.9, true));
+        assert!(s.fired_on_null_steps());
+    }
+
+    #[test]
+    fn an_error_low_resets_the_null_count_and_acceptable_steps_do_not_count() {
+        let mut s = StallStop::new(15);
+        assert!(!s.observe(false, 1e-3, 1.0, false));
+        assert!(!s.observe(false, 1e-3, 1.0, true));
+        // A 1% new low in the error, reached by a null step: still converging.
+        assert!(!s.observe(false, 0.5e-3, 1.0, true));
+        // An acceptable null step neither counts nor resets.
+        assert!(!s.observe(true, 0.5e-3, 1.0, true));
+        assert!(!s.observe(false, 0.5e-3, 1.0, true));
+        assert!(!s.fired());
+        assert!(s.observe(false, 0.5e-3, 1.0, true));
+        assert!(s.fired_on_null_steps());
+    }
+
+    #[test]
+    fn the_null_step_rule_is_off_with_the_stop() {
+        let mut s = StallStop::new(0);
+        for _ in 0..10 {
+            assert!(!s.observe(false, 1e-3, 1.0, true));
+        }
     }
 }

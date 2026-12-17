@@ -7813,12 +7813,17 @@ impl IpoptApplication {
                     &mut stats.warnings,
                     format!(
                         "stall_stop: neither the NLP error (best {:.2e}, scaled) nor the \
-                         objective has set a new low for stall_stop_iters iterations, so the \
-                         run stopped at the accuracy its evaluations allow, without meeting \
-                         acceptable_tol. Evaluation noise in the derivatives is the usual \
-                         cause; check the gradient's scatter near the returned point \
-                         (gh#1373)",
-                        alg.stall_stop.best_err()
+                         objective has set a new low {}, so the run stopped at the accuracy \
+                         its evaluations allow, without meeting acceptable_tol. Evaluation \
+                         noise in the derivatives is the usual cause; check the gradient's \
+                         scatter near the returned point (gh#1373)",
+                        alg.stall_stop.best_err(),
+                        if alg.stall_stop.fired_on_null_steps() {
+                            "across three line searches in a row that had to backtrack to a \
+                             step moving x by under 1e-8 relative"
+                        } else {
+                            "for stall_stop_iters iterations"
+                        }
                     ),
                 );
             }

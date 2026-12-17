@@ -1198,7 +1198,15 @@ consecutive iterations in which neither signal of progress moves:
 * the scaled NLP error has not fallen below 0.99 times its best value, and
 * the objective has not fallen below its best by `1e-9` relative.
 
-After that many, the solve stops with `Search_Direction_Becomes_Too_Small`
+It also stops sooner on a rule modelled on scipy's `xtol`: two line
+searches, since the error's last 1% new low, that had to backtrack to a step
+moving `x` by at most `1e-8` relative. A sweep backtracks that far only when
+the objective does not decrease along the direction at any step it can
+resolve, which means the computed slope was the gradient's noise. scipy's
+TRF stops at the same point for the same reason: its trust radius collapses
+under `xtol`.
+
+Either way, the solve stops with `Search_Direction_Becomes_Too_Small`
 and a `stall_stop` warning. The status does not claim that the error met
 `acceptable_tol`, and `mu_strategy_fallback` does not retry it. Check the
 gradient's scatter near the returned point before relying on its digits
@@ -1218,9 +1226,10 @@ Three things it never does:
 
 On the 2-parameter exponential fit in
 `crates/pounce-algorithm/tests/issue_1373_noise_wolfe_gradient_count.rs`,
-with gradient noise of `1e-4` to `1e-3` relative, each run now stops in 34
-to 72 iterations at a point within the gradient's noise of the minimum.
-Before, each ran to `max_iter`.
+with gradient noise of `1e-4` to `1e-3` relative, each run now stops in 9
+to 22 iterations and 90 to 242 objective calls, at the same or a smaller
+distance from the minimum than scipy's TRF reaches with 13 or 14. Before,
+each ran to `max_iter`.
 
 ## A tiny step that never stops (`tiny_step_dual_stall_iters`)
 

@@ -717,6 +717,23 @@ changes.
   416. A version without the slope bound moved four fixture-legs and failed
   `cute_palmer8e` on the L-BFGS leg (a real decrease at `alpha = 2.9e-4`
   replaced by soft restoration); with it the sweep diffs empty.
+- **A stall at a noise floor stops on scipy's `xtol` idea (gh#1373).** The
+  stall window waited 15 iterations of no progress, each a full line search
+  at the floor. scipy's TRF stops much sooner on the same fit: its trust
+  radius collapses under `xtol = 1e-8` once the steps it tries keep failing.
+  The line-search analogue is a sweep that had to backtrack to a step moving
+  `x` by at most `1e-8` relative; two of those since the error's last 1% new
+  low now stop the solve under the same status and scope. Only the error
+  resets the count: between null steps a floor still takes small moving
+  steps that set objective records, a random walk over a clean objective.
+  Reproducer, gradient noise `1e-4`/`1e-3`: 48, 38 and 37 iterations to 22,
+  11 and 9; objective calls 414, 330 and 284 to 242, 97 and 90; TRF takes 13
+  to 14 evaluations and stops 9.2e-5 to 3.3e-4 from the minimum, these
+  4.6e-5 to 2.9e-4. A first version reset the count on any moving step and
+  barely fired; counting a null step that itself set an error low was
+  dropped as well. The fixture sweep diffs empty on both legs, and
+  `a_converging_solve_is_not_stalled` (exact gradient, noisy objective,
+  long backtracking sweeps) keeps its strict certificate.
 - **A line search inside a stall starts near the last accepted step
   (gh#1373).** Each sweep started at the full step, so at a noise floor it
   re-learned a short step by a dozen or more halvings every iteration, where

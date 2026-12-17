@@ -411,8 +411,11 @@ fn a_noise_limited_solve_stops_at_the_minimum() {
 /// uphill skip (`uphill_skip_alpha`) took the 1e-3 cases from 14.5 and 14.4
 /// objective calls per iteration to 10.9 and 10.8. The warm start inside a
 /// stall (`warm_start_alpha`) then took the three runs together from 1349
-/// calls to 1028 (337 -> 414, 416 -> 330, 596 -> 284: one run pays, so the
-/// bound is on the total).
+/// calls to 1028. The null-step rule (`crate::stall_stop`, scipy's `xtol`)
+/// then ended them in 22, 11 and 9 iterations instead of 48, 38 and 37: 429
+/// calls in all, against 13, 14 and 14 residual evaluations for scipy's TRF
+/// on the same model, which stops at 9.2e-5, 1.9e-4 and 3.3e-4 from the
+/// minimum where these stop at 5.7e-5, 4.6e-5 and 2.9e-4.
 #[test]
 fn a_gradient_noisy_past_acceptable_tol_solve_stops_at_the_floor() {
     let mut total_f = 0;
@@ -441,7 +444,7 @@ fn a_gradient_noisy_past_acceptable_tol_solve_stops_at_the_floor() {
             "{case}"
         );
         assert!(warned, "{case}: no stall_stop warning");
-        assert!(it <= 100, "{case}");
+        assert!(it <= 30, "{case}");
         assert!(ng <= 2 * nh, "{case}");
         assert!(nf <= 12 * it, "{case}: objective calls per iteration");
         total_f += nf;
@@ -452,7 +455,7 @@ fn a_gradient_noisy_past_acceptable_tol_solve_stops_at_the_floor() {
         assert!(d < 2e-3, "{case}: distance {d:e} from the minimum");
     }
     assert!(
-        total_f <= 1150,
+        total_f <= 500,
         "{total_f} objective calls over the three runs"
     );
 }
