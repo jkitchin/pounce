@@ -913,14 +913,27 @@ fn the_wall_time_limit_covers_the_whole_run() {
         (out, secs, still_set)
     };
     for algorithm in ["interior-point", "active-set-sqp"] {
-        let (free, free_secs, _) = solve(algorithm, None);
+        // The 55% precondition is a property of the model, but one scheduler
+        // stall can break it on a loaded runner: the active-set SQP arm runs
+        // five ~30 ms solves, and on CI one took 280 ms of a 382 ms run. So
+        // the unlimited run is measured up to three times and the first that
+        // holds is used. A model that broke the precondition would fail all
+        // three.
+        let mut attempts = Vec::new();
+        let (free, free_secs) = loop {
+            let (free, free_secs, _) = solve(algorithm, None);
+            assert!(free.solves.len() > 3, "{algorithm}: {:?}", free.solves);
+            let longest = free.solves.iter().map(|s| s.seconds).fold(0.0, Number::max);
+            if longest < 0.55 * free_secs {
+                break (free, free_secs);
+            }
+            attempts.push(format!("{free_secs:.3} s, {:?}", free.solves));
+            assert!(
+                attempts.len() < 3,
+                "no solve may reach the limit alone; {algorithm}: {attempts:#?}"
+            );
+        };
         let ctx = format!("{algorithm}: unlimited {free_secs:.3} s, {:?}", free.solves);
-        assert!(free.solves.len() > 3, "{ctx}");
-        let longest = free.solves.iter().map(|s| s.seconds).fold(0.0, Number::max);
-        assert!(
-            longest < 0.55 * free_secs,
-            "no solve may reach the limit alone; {ctx}"
-        );
         let limit = 0.6 * free_secs;
         let (out, secs, still_set) = solve(algorithm, Some(limit));
         let ctx = format!(
