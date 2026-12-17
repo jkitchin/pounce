@@ -8,6 +8,7 @@
 //! prune. Each fixture counts factorizations through `LinsolTimes`.
 
 use crate::QpSolver;
+use crate::error::QpError;
 use crate::kkt::assemble_active_set_kkt;
 use crate::options::QpOptions;
 use crate::problem::{HessianInertia, QpProblem};
@@ -126,6 +127,30 @@ fn the_schur_reset_reports_a_dependent_working_set_without_climbing() {
         let mut state = SchurState::new(3, 2);
         let _ = state.reset(&mut s.linsol, qp, &w, 2, &no_probe());
         assert!(n_factor(&s) >= 8, "{} factorizations", n_factor(&s));
+    });
+}
+
+/// A deadline that passes during the Schur reset's ladder ends the reset as a
+/// cut-off. With the probe off (the default) the ladder used to climb every
+/// rung past the deadline and return the last rung's error, which reached the
+/// caller as `LinearSolverFailure("KKT matrix is singular …")` instead of a
+/// time limit: the issue1031 engine test hit it on x86 runners, at whichever
+/// deadline happened to land inside a rank-deficient reset.
+#[test]
+fn a_deadline_inside_the_schur_reset_ladder_is_a_cut_off() {
+    dependent_rows_qp([1.0; 3], |qp| {
+        let mut w = WorkingSet::cold(3, 2);
+        w.constraints[0] = ConsStatus::Equality;
+        w.constraints[1] = ConsStatus::Equality;
+        let mut s = solver();
+        let mut state = SchurState::new(3, 2);
+        crate::deadline::expire_after_checks(Some(0));
+        let out = state.reset(&mut s.linsol, qp, &w, 2, &QpOptions::default());
+        let fired = crate::deadline::expiry_fired();
+        crate::deadline::expire_after_checks(None);
+        assert!(fired, "the reset never checked the deadline: {out:?}");
+        assert!(matches!(out, Err(QpError::DeadlineExpired)), "{out:?}");
+        assert_eq!(n_factor(&s), 1, "only the unshifted attempt");
     });
 }
 
