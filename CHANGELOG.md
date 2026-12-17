@@ -730,6 +730,11 @@ changes.
   `a_stall_without_null_steps_stops_on_the_window` on `window`. The
   null-step warning also said "three line searches in a row" where the rule
   is two since the error's last new low; it now says two.
+  The flag and warning are set only when the stop's own exit is returned:
+  on a non-success exit the algorithm can hand back an earlier certified
+  iterate (gh #200), and `palmer2` and `s368` reported `Solve_Succeeded`
+  with the flag set (review of #1374).
+  `pounce-cli/tests/issue_1373_stall_stop_flag_follows_returned_run.rs`.
 - **A stall at a noise floor stops on scipy's `xtol` idea (gh#1373).** The
   stall window waited 15 iterations of no progress, each a full line search
   at the floor. scipy's TRF stops much sooner on the same fit: its trust

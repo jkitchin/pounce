@@ -7809,7 +7809,15 @@ impl IpoptApplication {
             self.tiny_step_dual_stall.set(alg.tiny_step_dual_stall());
             // gh#1373: say why a run stopped with `Search_Direction_Becomes_Too_Small`
             // when the stall stop ended it.
-            stats.stall_stop = alg.stall_stop_fired().then(|| {
+            // Only when the stop's own exit is the one returned: on a
+            // non-success exit `IpoptAlgorithm::optimize` can hand back an
+            // earlier iterate instead (a refused certificate, gh #200; the
+            // best acceptable point; the decline floor), and that run is
+            // not a stall. `palmer2` and `s368` reported `Solve_Succeeded`
+            // with the flag set before this gate.
+            let stall_stopped =
+                alg.stall_stop_fired() && matches!(solver_status, SolverReturn::StopAtTinyStep);
+            stats.stall_stop = stall_stopped.then(|| {
                 if alg.stall_stop.fired_on_null_steps() {
                     "null_steps"
                 } else {
@@ -7817,7 +7825,7 @@ impl IpoptApplication {
                 }
                 .to_string()
             });
-            if alg.stall_stop_fired() {
+            if stall_stopped {
                 push_warning_once(
                     &mut stats.warnings,
                     format!(
