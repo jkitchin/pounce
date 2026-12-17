@@ -2225,6 +2225,8 @@ pub(crate) fn build_info_dict<'py>(
     // gh#983: structured solve-quality warnings (`"<code>: <text>"`), empty
     // on a clean run. Never changes the status.
     info.set_item("warnings", stats.warnings.clone())?;
+    // gh#1373: "window" / "null_steps" when the stall stop ended the run.
+    info.set_item("stall_stop", stats.stall_stop.clone())?;
     set_decision_items(info.as_any(), stats)?;
 
     // DiffHandoff active-set masks (dev-notes/diff-handoff-contract.md):

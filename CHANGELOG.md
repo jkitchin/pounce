@@ -717,6 +717,19 @@ changes.
   416. A version without the slope bound moved four fixture-legs and failed
   `cute_palmer8e` on the L-BFGS leg (a real decrease at `alpha = 2.9e-4`
   replaced by soft restoration); with it the sweep diffs empty.
+- **The stall stop is flagged in the statistics (gh#1373).** Its exit
+  shares `Search_Direction_Becomes_Too_Small` with other tiny-step stalls,
+  and a caller could tell them apart only by parsing the warning text;
+  discopt maps the status to an iteration limit and raised on a fit that had
+  reached the least-squares minimum. New `SolveStatistics::stall_stop`,
+  `"null_steps"` or `"window"` when the stop fired, `None` otherwise; in the
+  JSON report as `statistics.stall_stop` (omitted when absent, additive to
+  `pounce.solve-report/v1`) and in Python as `info["stall_stop"]`. Like the
+  warnings it describes the attempt whose point is returned. Tested on both
+  values: the three gradient-noise cases stop on `null_steps`,
+  `a_stall_without_null_steps_stops_on_the_window` on `window`. The
+  null-step warning also said "three line searches in a row" where the rule
+  is two since the error's last new low; it now says two.
 - **A stall at a noise floor stops on scipy's `xtol` idea (gh#1373).** The
   stall window waited 15 iterations of no progress, each a full line search
   at the floor. scipy's TRF stops much sooner on the same fit: its trust

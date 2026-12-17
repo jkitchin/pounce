@@ -6967,6 +6967,7 @@ impl IpoptApplication {
         // retry restores the floored attempt's own list via
         // `SolutionCertificate`.
         self.statistics.borrow_mut().warnings.clear();
+        self.statistics.borrow_mut().stall_stop = None;
         self.statistics
             .borrow_mut()
             .returned_run_dual_divergence_signature = false;
@@ -7808,6 +7809,14 @@ impl IpoptApplication {
             self.tiny_step_dual_stall.set(alg.tiny_step_dual_stall());
             // gh#1373: say why a run stopped with `Search_Direction_Becomes_Too_Small`
             // when the stall stop ended it.
+            stats.stall_stop = alg.stall_stop_fired().then(|| {
+                if alg.stall_stop.fired_on_null_steps() {
+                    "null_steps"
+                } else {
+                    "window"
+                }
+                .to_string()
+            });
             if alg.stall_stop_fired() {
                 push_warning_once(
                     &mut stats.warnings,
@@ -7819,8 +7828,8 @@ impl IpoptApplication {
                          scatter near the returned point (gh#1373)",
                         alg.stall_stop.best_err(),
                         if alg.stall_stop.fired_on_null_steps() {
-                            "across three line searches in a row that had to backtrack to a \
-                             step moving x by under 1e-8 relative"
+                            "since two line searches had to backtrack to a step moving x by \
+                             under 1e-8 relative"
                         } else {
                             "for stall_stop_iters iterations"
                         }
@@ -10506,6 +10515,7 @@ struct SolutionCertificate {
     warnings: Vec<String>,
     /// gh#983 review item 3: the detector's verdict on this run alone.
     returned_run_signature: bool,
+    stall_stop: Option<String>,
 }
 
 /// A re-solve's counting state between [`IpoptApplication::begin_counted_resolve`]
@@ -10555,6 +10565,7 @@ impl SolutionCertificate {
             start_obj_grad_max: s.start_obj_grad_max,
             warnings: s.warnings.clone(),
             returned_run_signature: s.returned_run_dual_divergence_signature,
+            stall_stop: s.stall_stop.clone(),
         }
     }
 
@@ -10592,6 +10603,7 @@ impl SolutionCertificate {
         s.start_obj_grad_max = self.start_obj_grad_max;
         s.warnings = self.warnings.clone();
         s.returned_run_dual_divergence_signature = self.returned_run_signature;
+        s.stall_stop = self.stall_stop.clone();
     }
 }
 

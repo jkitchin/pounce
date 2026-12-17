@@ -435,6 +435,7 @@ fn a_gradient_noisy_past_acceptable_tol_solve_stops_at_the_floor() {
             .warnings
             .iter()
             .any(|w| w.starts_with("stall_stop:"));
+        let reason = app.statistics().stall_stop.clone();
         let b = t.borrow();
         let (it, nf, ng, nh, x) = (b.iters, b.n_f, b.n_g, b.n_h, b.x.clone());
         let case =
@@ -444,6 +445,13 @@ fn a_gradient_noisy_past_acceptable_tol_solve_stops_at_the_floor() {
             "{case}"
         );
         assert!(warned, "{case}: no stall_stop warning");
+        // The machine-readable flag a caller branches on (discopt maps the
+        // shared status to an iteration limit otherwise).
+        eprintln!("{case}: stall_stop = {reason:?}");
+        assert!(
+            matches!(reason.as_deref(), Some("null_steps" | "window")),
+            "{case}: stall_stop flag {reason:?}"
+        );
         assert!(it <= 30, "{case}");
         assert!(ng <= 2 * nh, "{case}");
         assert!(nf <= 12 * it, "{case}: objective calls per iteration");
@@ -483,5 +491,49 @@ fn a_converging_solve_is_not_stalled() {
                 .any(|w| w.starts_with("stall_stop:")),
             "f noise {fnz:e}: stall_stop warned on a converging solve"
         );
+        assert_eq!(
+            app.statistics().stall_stop,
+            None,
+            "f noise {fnz:e}: stall_stop flag set on a converging solve"
+        );
+    }
+}
+
+/// The flag's other branch. Every case above stops on the null-step rule;
+/// these two (found by scanning f noise 0..1e-6 against g noise 3e-5..3e-2,
+/// where 33 of 35 cells read `null_steps`) never have two backtracked null
+/// steps between error lows and stop on the window instead. A caller reads
+/// the same status either way, so both values must reach the report.
+#[test]
+fn a_stall_without_null_steps_stops_on_the_window() {
+    for (fnz, gnz) in [(1e-7, 3e-5), (1e-9, 1e-4)] {
+        let mut app = IpoptApplication::new();
+        app.initialize().unwrap();
+        app.options_mut()
+            .set_integer_value("print_level", 0, true, true)
+            .unwrap();
+        app.options_mut()
+            .set_integer_value("max_iter", 500, true, true)
+            .unwrap();
+        let t = Rc::new(RefCell::new(Fit::new(fnz, gnz)));
+        let st = app.optimize_tnlp(Rc::clone(&t) as Rc<RefCell<dyn TNLP>>);
+        let stats = app.statistics();
+        let b = t.borrow();
+        let case = format!("f noise {fnz:e}, g noise {gnz:e}: {st:?}, it {}", b.iters);
+        assert!(
+            matches!(st, ApplicationReturnStatus::SearchDirectionBecomesTooSmall),
+            "{case}"
+        );
+        assert_eq!(stats.stall_stop.as_deref(), Some("window"), "{case}");
+        assert!(
+            stats
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("stall_stop:") && w.contains("stall_stop_iters")),
+            "{case}: {:?}",
+            stats.warnings
+        );
+        let d = ((b.x[0] - X_REF[0]).powi(2) + (b.x[1] - X_REF[1]).powi(2)).sqrt();
+        assert!(d < 2e-3, "{case}: distance {d:e} from the minimum");
     }
 }

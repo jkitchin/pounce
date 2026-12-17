@@ -1089,6 +1089,13 @@ pub struct StatisticsInfo {
     /// changes the status. `serde(default)` so older reports still load.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// gh#1373. `"window"` or `"null_steps"` when the stall stop ended the
+    /// returned run (status `Search_Direction_Becomes_Too_Small`, stopped at
+    /// the accuracy its evaluations allow), omitted otherwise. Tells that
+    /// exit from other tiny-step stalls, which share the status. Additive to
+    /// `pounce.solve-report/v1`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stall_stop: Option<String>,
     /// gh#990 item 3. The derivative checker's machine-readable verdict;
     /// present only when `derivative_test` ran for this solve.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -1222,6 +1229,7 @@ impl ReportBuilder {
             retry_total_iterations: src.retry_total_iterations.map(i64::from),
             mu_strategy_fallback: src.mu_strategy_fallback.clone(),
             warnings: src.warnings.clone(),
+            stall_stop: src.stall_stop.clone(),
             derivative_check: src.derivative_check.as_ref().map(DerivativeCheckInfo::from),
             objective_scaling: {
                 let fin = |v: f64| v.is_finite().then_some(v);
@@ -1348,6 +1356,7 @@ fn empty_stats() -> StatisticsInfo {
         retry_total_iterations: None,
         mu_strategy_fallback: None,
         warnings: Vec::new(),
+        stall_stop: None,
         derivative_check: None,
         objective_scaling: None,
         passes: Vec::new(),
@@ -1533,6 +1542,23 @@ fn unix_nanos_to_iso(nanos: i128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gh#1373. The stall-stop flag is written when it fired and omitted
+    /// when it did not, and a report without it reads back as `None`.
+    #[test]
+    fn stall_stop_flag_is_written_only_when_it_fired() {
+        for reason in [None, Some("null_steps"), Some("window")] {
+            let mut src = SolveStatistics::default();
+            src.stall_stop = reason.map(str::to_string);
+            let mut b = ReportBuilder::new(ReportDetail::Summary, InputDescriptor::TnlpDirect);
+            b.ingest_stats(&src);
+            let report = b.finish();
+            let text = serde_json::to_string(&report.statistics).expect("serialize");
+            assert_eq!(text.contains("\"stall_stop\""), reason.is_some(), "{text}");
+            let back: StatisticsInfo = serde_json::from_str(&text).expect("deserialize");
+            assert_eq!(back.stall_stop.as_deref(), reason);
+        }
+    }
 
     /// A per-iteration row whose step norm went non-finite reads back.
     /// `serde_json` writes NaN as `null`; before the reader accepted it, a

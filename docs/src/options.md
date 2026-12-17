@@ -1212,6 +1212,15 @@ and a `stall_stop` warning. The status does not claim that the error met
 gradient's scatter near the returned point before relying on its digits
 beyond that scatter.
 
+Other stalls share that status, so the statistics also say which rule
+stopped the run: `stall_stop` is `"null_steps"` or `"window"` when this
+stop fired and absent (`None`) otherwise. It is in the JSON report's
+`statistics.stall_stop`, in Python's `info["stall_stop"]` (and
+`result.info["stall_stop"]` from `pounce.minimize`), and in
+`SolveStatistics::stall_stop` from Rust. A caller that treats this exit as
+"converged as far as the evaluations allow" should branch on it rather than
+on the status code or the warning text.
+
 Three things it never does:
 
 * It never stops a solve that is getting somewhere. A converging solve
