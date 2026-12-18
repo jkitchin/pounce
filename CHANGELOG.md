@@ -11,6 +11,15 @@ changes.
 
 ## [0.22.0] - 2026-12-18
 
+### Changed
+- **Breaking (pounce-algorithm API):** `square_system::FeasibilityTest`, the
+  acceptance test of `square_system_recovery`, gains a public field `rhs:
+  Vec<Number>`, each row's declared right-hand side, for the scale-relative
+  test (gh#1385). Code that builds the struct by listing its fields must add
+  it; an empty `rhs` judges no row relatively. Its public `passes(c)` is gone:
+  `passes_absolute(c)` is the same check under a new name. The C interface,
+  Python and the CLI are unchanged.
+
 ### Fixed
 - **The active-set QP engine reports more unbounded problems as unbounded, and
   stops reporting some bounded ones that way (gh#1034).** It ended
