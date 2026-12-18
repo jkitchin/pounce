@@ -485,7 +485,8 @@ Levenberg–Marquardt method that uses only the constraint Jacobian
 `Solve_Succeeded` only if the returned point satisfies the bounds exactly, has
 an exactly zero objective gradient, and passes the IPM's own feasibility test
 (`tol` scaled, under the row scaling the IPM computes for the same model,
-`constr_viol_tol` unscaled); the multipliers it reports are zero, which at such
+`constr_viol_tol` unscaled, and no row off by more than about 1% of its own
+nonzero right-hand side); the multipliers it reports are zero, which at such
 a point are exact. Otherwise the verdict stands. "Constant" is tested, not
 proved: the stage opens when `∇f` is exactly zero at the starting point, and
 the promotion re-checks it at the returned point. It honours `max_wall_time`,

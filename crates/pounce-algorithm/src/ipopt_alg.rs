@@ -4857,6 +4857,20 @@ impl IpoptAlgorithm {
                 // from mu at the recovered iterate, blowing up the
                 // next KKT solve's σ = z/s diagonal.
                 self.correct_bound_multiplier();
+                // A square system solved by restoration except for rows too
+                // small for the absolute tolerances to see: correct those
+                // here, since from a point against its bounds there may be
+                // no accepted step left to reach step 8c with (gh#1385).
+                //
+                // Upstream runs all of step 8c on a restored point
+                // (`IpIpoptAlg.cpp:409`). Doing that here was measured and
+                // is not free: it certifies `eigmaxa` at a residual of
+                // 5.6e-9 where one more step reaches 2e-12, and its solve
+                // moves the trajectory of infeasible models even when the
+                // iterate is put back.
+                if self.is_square_problem() && self.only_washed_out_rows_remain() {
+                    self.compute_feasibility_multipliers();
+                }
                 IterateOutcome::Continue
             }
             RestorationOutcome::Failed => {
@@ -5349,12 +5363,286 @@ impl IpoptAlgorithm {
             return;
         }
 
+        self.data.borrow_mut().set_curr(curr_backup.clone());
+        if self.try_polish_square_rows(iter_count) {
+            return;
+        }
+
         tracing::debug!(
             target: "pounce::algorithm",
             "square problem: feasibility multipliers at iter {} did not converge the check, restoring",
             iter_count,
         );
         self.data.borrow_mut().set_curr(curr_backup);
+    }
+
+    /// Whether the current point meets the absolute feasibility tolerance and
+    /// is refused only by the scale-relative band (gh#1385).
+    fn only_washed_out_rows_remain(&self) -> bool {
+        let threshold = self.bundle.conv_check.relative_viol_threshold_or_default();
+        let tol = self.data.borrow().tol;
+        let cq = self.cq.borrow();
+        cq.curr_primal_infeasibility_max() <= tol && cq.relative_c_infeasibility_max() > threshold
+    }
+
+    /// Correct the rows of a square system whose residual is inside the
+    /// absolute tolerances but not inside the scale-relative band, and keep
+    /// the corrected point only if it earns a strict certificate (gh#1385).
+    /// Returns whether it was kept; on `false` the caller restores `curr`.
+    ///
+    /// A row whose declared right-hand side is smaller than `tol` is
+    /// invisible to everything that steers the iterate: restoration stops,
+    /// and the filter is satisfied, on the absolute residual. The success
+    /// veto is the only test that reads such a row against its own size, so
+    /// it refuses a point nothing else will improve. gh#1385 (WaterTAP
+    /// electroNP) has 13 rows with `b = -1.97e-9`, some of them violated by
+    /// 70% of that at a point whose worst residual is `4e-9`.
+    ///
+    /// The veto is right to ask, because a genuinely infeasible model scaled
+    /// down looks the same (gh#390, gh#508). So the rows are *solved*, not
+    /// excused: each correction minimizes
+    ///
+    /// ```text
+    ///   1/2 sum_j (dx_j / gap_j)^2 + 1/2 sum_i ((J dx + c)_i / a_i)^2
+    /// ```
+    ///
+    /// with `gap_j` the distance to the nearest bound and `a_i` a tenth of
+    /// what the certificate allows row `i`. Weighting by the gap is what
+    /// makes it work: the plain Newton step from that electroNP point leaves
+    /// the box through four concentrations sitting near zero, while this one
+    /// finds a root inside it. The certificate itself is unchanged, so a
+    /// model with no such root is refused exactly as before.
+    ///
+    /// Only strict `Converged` is accepted, for the reason given on
+    /// [`Self::try_reanchor_slacks`].
+    fn try_polish_square_rows(&mut self, iter_count: Index) -> bool {
+        const MAX_CORRECTIONS: usize = 3;
+        if !self.bundle.conv_check.certifies_user_kkt() {
+            return false;
+        }
+        let threshold = self.bundle.conv_check.relative_viol_threshold_or_default();
+        let before = self.cq.borrow().relative_c_infeasibility_max();
+        if before.is_nan() || before <= threshold {
+            return false;
+        }
+        tracing::debug!(
+            target: "pounce::algorithm",
+            "gh#1385: square-system row correction attempted at iter {}: relative violation {:.3e}",
+            iter_count, before,
+        );
+        for _ in 0..MAX_CORRECTIONS {
+            let Some((x, s)) = self.square_row_correction(threshold) else {
+                return false;
+            };
+            let Some(curr) = self.data.borrow().curr.clone() else {
+                return false;
+            };
+            self.data
+                .borrow_mut()
+                .set_curr(crate::iterates_vector::IteratesVector::new(
+                    x, s, curr.y_c, curr.y_d, curr.z_l, curr.z_u, curr.v_l, curr.v_u,
+                ));
+            let after = self.cq.borrow().relative_c_infeasibility_max();
+            if after.is_nan() {
+                return false;
+            }
+            if after > threshold {
+                continue;
+            }
+            if self.install_feasibility_multipliers().is_none() {
+                return false;
+            }
+            let nlp_err = self.cq.borrow().curr_nlp_error();
+            let kept = nlp_err.is_finite()
+                && self
+                    .bundle
+                    .conv_check
+                    .probe_convergence(nlp_err, iter_count, &self.data, &self.cq)
+                    == ConvergenceStatus::Converged;
+            tracing::debug!(
+                target: "pounce::algorithm",
+                "gh#1385: square-system row correction at iter {}: relative violation \
+                 {:.3e} -> {:.3e}, kept={}",
+                iter_count, before, after, kept,
+            );
+            if kept {
+                self.data.borrow_mut().append_info_string("p ");
+            }
+            return kept;
+        }
+        false
+    }
+
+    /// One correction of [`Self::try_polish_square_rows`]: the new `(x, s)`,
+    /// strictly inside every bound, or `None` if it could not be computed.
+    ///
+    /// The minimization is the augmented system with `W = 0`. Both weights
+    /// are multiplied by `tol^2`, which leaves the step unchanged and keeps
+    /// `D_c = (a_i/tol)^2` at or below one instead of near `1e-22`.
+    fn square_row_correction(
+        &mut self,
+        threshold: Number,
+    ) -> Option<(Rc<dyn Vector>, Rc<dyn Vector>)> {
+        use crate::kkt::aug_system_solver::{AugSysCoeffs, AugSysRhs, AugSysSol};
+        use pounce_linalg::dense_vector::DenseVector;
+        /// Aim inside the allowance, so the corrected row is not left on it.
+        const AIM: Number = 0.1;
+        const FRACTION_TO_BOUND: Number = 0.99;
+
+        fn values(v: &dyn Vector) -> Option<Vec<Number>> {
+            let v = v.as_any().downcast_ref::<DenseVector>()?;
+            v.is_initialized().then(|| v.expanded_values())
+        }
+        fn with_values(like: &dyn Vector, vals: &[Number]) -> Option<Box<dyn Vector>> {
+            let mut v = like.make_new();
+            v.as_any_mut()
+                .downcast_mut::<DenseVector>()?
+                .set_values(vals);
+            Some(v)
+        }
+        fn inverse_square(gap: &dyn Vector) -> Option<Box<dyn Vector>> {
+            let w: Vec<Number> = values(gap)?.iter().map(|g| 1.0 / (g * g)).collect();
+            with_values(gap, &w)
+        }
+
+        let nlp = self.nlp.as_ref().map(Rc::clone)?;
+        let curr = self.data.borrow().curr.clone()?;
+        let tol = self.data.borrow().tol;
+        if !(tol.is_finite() && tol > 0.0) {
+            return None;
+        }
+        let (c, dms, j_c, j_d, gx_l, gx_u, gs_l, gs_u) = {
+            let cq = self.cq.borrow();
+            (
+                cq.curr_c(),
+                cq.curr_d_minus_s(),
+                cq.curr_jac_c(),
+                cq.curr_jac_d(),
+                cq.curr_slack_x_l(),
+                cq.curr_slack_x_u(),
+                cq.curr_slack_s_l(),
+                cq.curr_slack_s_u(),
+            )
+        };
+        let nlp_ref = nlp.borrow();
+        let rhs = nlp_ref.declared_c_rhs()?;
+        if rhs.len() != c.dim() as usize {
+            return None;
+        }
+
+        // D_x, D_s = tol^2 / gap^2, plus a small length-scaled term so a
+        // variable with no bound is not left unweighted.
+        let free_weight = |v: &dyn Vector| -> Option<Box<dyn Vector>> {
+            let w: Vec<Number> = values(v)?
+                .iter()
+                .map(|x| 1e-8 / x.abs().max(1.0).powi(2))
+                .collect();
+            with_values(v, &w)
+        };
+        let mut d_x = free_weight(&*curr.x)?;
+        nlp_ref
+            .px_l()
+            .mult_vector(1.0, &*inverse_square(&*gx_l)?, 1.0, &mut *d_x);
+        nlp_ref
+            .px_u()
+            .mult_vector(1.0, &*inverse_square(&*gx_u)?, 1.0, &mut *d_x);
+        d_x.scal(tol * tol);
+        let mut d_s = free_weight(&*curr.s)?;
+        nlp_ref
+            .pd_l()
+            .mult_vector(1.0, &*inverse_square(&*gs_l)?, 1.0, &mut *d_s);
+        nlp_ref
+            .pd_u()
+            .mult_vector(1.0, &*inverse_square(&*gs_u)?, 1.0, &mut *d_s);
+        d_s.scal(tol * tol);
+
+        let allowance: Vec<Number> = rhs
+            .iter()
+            .map(|b| {
+                let rel = threshold * b.abs() / tol;
+                // A homogeneous row has no magnitude of its own.
+                let a = if rel > 0.0 { rel.min(1.0) } else { 1.0 };
+                (AIM * a).powi(2)
+            })
+            .collect();
+        let d_c = with_values(&*c, &allowance)?;
+
+        let mut rhs_x = curr.x.make_new();
+        rhs_x.set(0.0);
+        let mut rhs_s = curr.s.make_new();
+        rhs_s.set(0.0);
+        let mut rhs_c = c.make_new();
+        rhs_c.copy(&*c);
+        rhs_c.scal(-1.0);
+        let mut rhs_d = dms.make_new();
+        rhs_d.copy(&*dms);
+        rhs_d.scal(-1.0);
+        let mut dx = curr.x.make_new();
+        let mut ds = curr.s.make_new();
+        let mut y_c = c.make_new();
+        let mut y_d = dms.make_new();
+        let zero_w = nlp_ref.uninitialized_h();
+        let status = {
+            let mut pd = self.search_dir.as_mut()?.pd_solver_mut();
+            let aug = pd.aug_solver_mut();
+            let check_inertia = aug.provides_inertia();
+            aug.solve(
+                &AugSysCoeffs {
+                    w: Some(&*zero_w),
+                    w_factor: 0.0,
+                    d_x: Some(&*d_x),
+                    delta_x: 0.0,
+                    d_s: Some(&*d_s),
+                    delta_s: 0.0,
+                    j_c: &*j_c,
+                    d_c: Some(&*d_c),
+                    delta_c: 0.0,
+                    j_d: &*j_d,
+                    d_d: None,
+                    delta_d: AIM * AIM,
+                },
+                &AugSysRhs {
+                    rhs_x: &*rhs_x,
+                    rhs_s: &*rhs_s,
+                    rhs_c: &*rhs_c,
+                    rhs_d: &*rhs_d,
+                },
+                &mut AugSysSol {
+                    sol_x: &mut *dx,
+                    sol_s: &mut *ds,
+                    sol_c: &mut *y_c,
+                    sol_d: &mut *y_d,
+                },
+                check_inertia,
+                c.dim() + dms.dim(),
+            )
+        };
+        if status != pounce_linsol::ESymSolverStatus::Success
+            || !dx.amax().is_finite()
+            || !ds.amax().is_finite()
+        {
+            return None;
+        }
+
+        // One step length for both blocks, so `d - s` contracts with `c`.
+        let mut alpha: Number = 1.0;
+        for (p, gap, step, sign) in [
+            (nlp_ref.px_l(), &gx_l, &dx, 1.0),
+            (nlp_ref.px_u(), &gx_u, &dx, -1.0),
+            (nlp_ref.pd_l(), &gs_l, &ds, 1.0),
+            (nlp_ref.pd_u(), &gs_u, &ds, -1.0),
+        ] {
+            let mut toward = gap.make_new();
+            p.trans_mult_vector(sign, &**step, 0.0, &mut *toward);
+            alpha = alpha.min(gap.frac_to_bound(&*toward, FRACTION_TO_BOUND));
+        }
+        let mut x = curr.x.make_new();
+        x.copy(&*curr.x);
+        x.axpy(alpha, &*dx);
+        let mut s = curr.s.make_new();
+        s.copy(&*curr.s);
+        s.axpy(alpha, &*ds);
+        Some((Rc::from(x), Rc::from(s)))
     }
 
     /// Re-anchor the inequality slacks of rows strictly inside their bounds
