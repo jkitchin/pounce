@@ -9,6 +9,8 @@ changes.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-18
+
 ### Fixed
 - **The active-set QP engine reports more unbounded problems as unbounded, and
   stops reporting some bounded ones that way (gh#1034).** It ended
@@ -28888,7 +28890,8 @@ release.
 - Zenodo metadata (`.zenodo.json`) and `CITATION.cff` for
   archival on every GitHub Release.
 
-[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/jkitchin/pounce/releases/tag/v0.22.0
 [0.21.0]: https://github.com/jkitchin/pounce/releases/tag/v0.21.0
 [0.20.0]: https://github.com/jkitchin/pounce/releases/tag/v0.20.0
 [0.19.0]: https://github.com/jkitchin/pounce/releases/tag/v0.19.0
