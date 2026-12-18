@@ -112,3 +112,27 @@ fn infeasible_washed_out_row_is_refused_by_the_rescues() {
         );
     }
 }
+
+/// The correction's cost on a model it cannot help. `infeasible_square_scaled_1em4`
+/// (`xy = 1`, `x + y = 0.5`, rows scaled by `1e-4`) has no solution, and its
+/// violation stalls, so the correction failed again on most refused
+/// iterations: about 1.5x the solve's time at 20,000 variables. Once one
+/// attempt fails, the next waits for the violation to halve, and here it
+/// never does. The verdict is the same either way.
+#[test]
+fn a_failed_correction_is_not_retried_at_a_stalled_violation() {
+    for leg in LEGS {
+        let log = solve("infeasible_square_scaled_1em4.nl", leg);
+        assert!(
+            log.contains("Converged to a point of local infeasibility"),
+            "{leg:?}:\n{log}"
+        );
+        let attempts = log.matches("row correction attempted").count();
+        assert_eq!(attempts, 1, "{leg:?}: {attempts} attempts:\n{log}");
+        // Not vacuous: the refused iterations after the first did ask.
+        assert!(
+            log.contains("row correction skipped"),
+            "{leg:?}: no attempt was skipped:\n{log}"
+        );
+    }
+}

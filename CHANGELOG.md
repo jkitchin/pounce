@@ -52,7 +52,10 @@ changes.
   POUNCE now solves such rows with a correction that stays inside the variable
   bounds, and keeps the result only if the unchanged test then passes. A
   scaled-down system with no solution is still refused. The correction runs on
-  accepted steps and on points returned by restoration. electroNP solves in 48
+  accepted steps and on points returned by restoration. Once an attempt fails,
+  the next waits until the row's relative violation has halved: on a refused
+  model the violation stalls, and repeated attempts had made such solves about
+  1.5x slower at 20,000 variables (now about 1.1x). electroNP solves in 48
   iterations with the reported settings, where Ipopt 3.14.19 takes 49.
 - **`square_system_recovery` no longer reports a scaled-down system with no
   solution as `Optimal Solution Found` (gh#1385).** This last rescue for a
