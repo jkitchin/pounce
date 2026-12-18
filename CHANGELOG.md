@@ -10,6 +10,25 @@ changes.
 ## [Unreleased]
 
 ### Fixed
+- **The active-set QP engine reports more unbounded problems as unbounded, and
+  stops reporting some bounded ones that way (gh#1034).** It ended
+  `NumericalFailure` (CLI `Error_In_Step_Computation`) where a recession ray
+  exists, in two situations:
+  - An equality row that is a multiple or combination of others made the
+    projection that checks a ray singular, and a round-off pivot then withdrew
+    a true ray. The projection is now checked before it is believed. The same
+    defect could pass a false ray: `min -x0` over `1e-10*x0 + x1 <= 1` beside a
+    duplicated row is bounded at `x0 = 1e10` and was reported unbounded.
+  - Presolve's substitution can round an exactly singular `P`, which leaves no
+    flat direction to certify. When the active-set solve of a presolved convex
+    problem breaks down, the original problem is now solved with the remaining
+    iteration and time budget. The CLI says so on a `Presolve:` line.
+
+  A certified ray also now replaces an earlier attempt's `OptimalInaccurate`.
+  The interior-point engine shares the ray check and gains the same verdicts.
+  Not covered: a `P` that is singular only before rounding (say, an integer
+  matrix scaled by `0.01`) has real curvature near `1e-18` as stored, and can
+  still end `NumericalFailure`.
 - **The active-set QP engine reports a deadline that passes during a
   rank-deficient Schur reset as `TimeLimit`.** It used to return
   `LinearSolverFailure("KKT matrix is singular …")`. Once the deadline had

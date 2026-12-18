@@ -577,7 +577,12 @@ fn is_final(s: QpStatus) -> bool {
 /// Does a later attempt's `new` replace the best-so-far `old`? The rule each
 /// rung used before — a solve or a certified `PrimalInfeasible` wins over a
 /// failure — plus `Optimal` over `OptimalInaccurate`, so an inaccurate best is
-/// only displaced by a strictly better verdict.
+/// only displaced by a strictly better verdict. A `DualInfeasible` is one: its
+/// ray was checked against the problem and survived cleaning, and an unbounded
+/// problem has no optimum to be near. The inaccurate point it displaces is a
+/// runaway that stopped early (`‖x‖ ~ 4e8` with a dual residual of `1.9`, which
+/// is small only beside `‖x‖`; gh#1034), the case the interior-point driver
+/// settles the same way (gh#1351).
 fn outranks(new: &QpSolution, old: &QpSolution) -> bool {
     let wins = is_solved(new.status)
         || matches!(
@@ -585,7 +590,9 @@ fn outranks(new: &QpSolution, old: &QpSolution) -> bool {
             QpStatus::PrimalInfeasible | QpStatus::DualInfeasible
         );
     match old.status {
-        QpStatus::OptimalInaccurate => new.status == QpStatus::Optimal,
+        QpStatus::OptimalInaccurate => {
+            matches!(new.status, QpStatus::Optimal | QpStatus::DualInfeasible)
+        }
         _ => wins,
     }
 }
@@ -2275,8 +2282,14 @@ where
 ///
 /// `τ = 1e-4`: an offset is `O(data/‖x‖)`, far below it at any runaway this
 /// is reached on, and a genuine ray component that small is only zeroed,
-/// which the certificate then judges. `ε` keeps duplicated rows (the issue's
-/// dependent-pair shape) factorable. Like [`recession_rescue`], this is a
+/// which the certificate then judges. `ε` keeps dependent rows factorable, and
+/// how large it has to be depends on them: eliminating the first block leaves
+/// a round-off of `O(1e-16·‖C‖²/δ)` where an exactly duplicated equality row
+/// should leave `0`, which swamps the smallest `ε` (gh#1034: the
+/// factorization failed outright and a ray right to `4e-8` went uncertified).
+/// So `ε` climbs [`RESCUE_EPS`] until a direction certifies. Its cost is
+/// small even at the top: the right-hand side carries `δ`, so the rows are
+/// missed by `O(ε·δ)`. Like [`recession_rescue`], this is a
 /// candidate generator only: `w` must pass the same certificate.
 pub(crate) fn constrained_recession_rescue<F>(
     prob: &QpProblem,
@@ -2336,7 +2349,6 @@ where
 
     let p_scale = p_inf_scale(prob);
     let delta = 1e-10 * p_scale.max(1.0);
-    let eps = 1e-12 * delta;
     let mut entries: std::collections::BTreeMap<(usize, usize), f64> =
         (0..n).map(|i| ((i, i), delta)).collect();
     for t in &prob.p_lower {
@@ -2350,40 +2362,106 @@ where
     for t in &c_rows {
         *entries.entry((n + t.row, t.col)).or_insert(0.0) += t.val;
     }
-    for i in 0..m {
-        entries.insert((n + i, n + i), -eps);
-    }
-    let (mut airn, mut ajcn, mut vals) = (vec![], vec![], vec![]);
-    for ((r, c), v) in entries {
-        airn.push((r + 1) as Index);
-        ajcn.push((c + 1) as Index);
-        vals.push(v);
-    }
     let dim = n + m;
-    let mut fact =
-        pounce_linsol::Factorization::new(dim as Index, airn, ajcn, vals, make_backend()).ok()?;
-    // `(P + δI)w + Cᵀλ = δ·w_prev, Cw = ελ`: each pass keeps `w_prev`'s
-    // component in `null(P) ∩ null(C)` and damps the rest; two passes, as in
-    // `recession_rescue`.
-    let mut w = u;
-    for _ in 0..2 {
-        let mut rhs = vec![0.0; dim];
-        for (r, wi) in rhs.iter_mut().zip(&w) {
-            *r = delta * wi;
-        }
-        if fact.solve_one(&mut rhs).is_err() || rhs[..n].iter().any(|v| !v.is_finite()) {
+    RESCUE_EPS.into_iter().find_map(|rel_eps| {
+        if crate::deadline::expired() {
             return None;
         }
-        let wn = inf_norm(&rhs[..n]);
-        if wn == 0.0 {
-            return None;
+        for i in 0..m {
+            entries.insert((n + i, n + i), -rel_eps / delta);
         }
-        w = rhs[..n].iter().map(|v| v / wn).collect();
-        if recession_ray_certifies(prob, &w) {
-            return Some(w);
+        let (mut airn, mut ajcn, mut vals) = (vec![], vec![], vec![]);
+        for (&(r, c), &v) in &entries {
+            airn.push((r + 1) as Index);
+            ajcn.push((c + 1) as Index);
+            vals.push(v);
         }
+        let mut fact =
+            pounce_linsol::Factorization::new(dim as Index, airn, ajcn, vals, make_backend())
+                .ok()?;
+        // `(P + δI)w + Cᵀλ = δ·w_prev, Cw = ελ`: each pass keeps `w_prev`'s
+        // component in `null(P) ∩ null(C)` and damps the rest; two passes, as
+        // in `recession_rescue`.
+        let mut w = u.clone();
+        for _ in 0..2 {
+            let mut rhs = vec![0.0; dim];
+            for (r, wi) in rhs.iter_mut().zip(&w) {
+                *r = delta * wi;
+            }
+            if fact.solve_one(&mut rhs).is_err() || rhs[..n].iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+            let wn = inf_norm(&rhs[..n]);
+            if wn == 0.0 {
+                return None;
+            }
+            w = rhs[..n].iter().map(|v| v / wn).collect();
+            if recession_ray_certifies(prob, &w) {
+                return Some(w);
+            }
+        }
+        None
+    })
+}
+
+/// `ε·δ` for each rung of [`constrained_recession_rescue`].
+const RESCUE_EPS: [f64; 4] = [1e-32, 1e-24, 1e-16, 1e-12];
+
+/// Solve `prob` itself when the active-set solve of its **presolved** form
+/// ended in `NumericalFailure`, and keep that answer if it is a verdict.
+/// `sol` is the postsolved answer and `spent` the time already charged to it.
+///
+/// Presolve's arithmetic rounds, and the active set's unboundedness test is
+/// exact on purpose: a ray needs curvature below `1e-20`, the floor that keeps
+/// gh #293's tiny but real curvatures bounded. Aggregating a column rounds
+/// `P`, and a `P` that was exactly singular is then strictly convex as stored.
+/// On the gh#1034 model `min ½(5x₀ − 6x₁ + 9x₂)² + 5x₀ − 4x₁ − 5x₂`,
+/// `−9x₀ − 7x₁ = 26`, `x₀ ≤ 3`, `x₂ ≥ 5`, substituting `x₀` leaves curvature
+/// `1.6e-15` along the true ray, so no test on the reduced problem can certify
+/// it, and loosening the floor to that size would call bounded problems
+/// unbounded. The caller's own data settles it.
+///
+/// Only a convex solve is retried: on an indefinite `P` a `NumericalFailure`
+/// is also how a saddle point is refused (gh #848), which a second solve has
+/// no reason to change. The retry spends what is left of `max_iter` and
+/// `time_limit`, not a fresh budget, and the iterations of both count.
+pub fn resolve_presolved_failure<S>(
+    prob: &QpProblem,
+    opts: &QpOptions,
+    inertia: HessianInertia,
+    sol: QpSolution,
+    spent: std::time::Duration,
+    solve: S,
+) -> QpSolution
+where
+    S: FnOnce(&QpProblem, &QpOptions) -> QpSolution,
+{
+    let max_iter = opts.max_iter.saturating_sub(sol.iters);
+    let time_limit = opts.time_limit.map(|l| l.saturating_sub(spent));
+    if sol.status != QpStatus::NumericalFailure
+        || inertia != HessianInertia::Psd
+        || max_iter == 0
+        || time_limit.is_some_and(|l| l.is_zero())
+        || crate::deadline::expired()
+        || crate::debug_stop::requested()
+    {
+        return sol;
     }
-    None
+    let retry = solve(
+        prob,
+        &QpOptions {
+            max_iter,
+            time_limit,
+            ..*opts
+        },
+    );
+    let iters = sol.iters + retry.iters;
+    match retry.status {
+        QpStatus::Optimal | QpStatus::PrimalInfeasible | QpStatus::DualInfeasible => {
+            QpSolution { iters, ..retry }
+        }
+        _ => QpSolution { iters, ..sol },
+    }
 }
 
 /// Does the ray `d` that earned a `DualInfeasible` verdict survive being
@@ -2499,22 +2577,32 @@ where
         grew
     };
 
-    // `[[I + P/δ, Cᵀ], [C, −ρI]]`, `C` the equality rows and the held rows
-    // and bounds, each scaled to unit infinity norm: the projection in the
-    // metric `I + P/δ`, which damps `range(P)` by `δ/(λ + δ)` per solve and
-    // keeps `null(P)`. `ρ` has to sit below the squared singular values of
-    // `C` that carry the answer: the wedge's held row `(ε, 1)` and bound
-    // `(0, 1)` are independent only at `σ² ≈ ε²`, and a `ρ` above that
-    // projects onto the wrong space. Rows that are exactly dependent (a bound
-    // and a row that say the same thing) make the matrix singular at `ρ → 0`,
-    // so the smallest `ρ` that factors is used.
+    // `[[I + P/δ, Cᵀ], [C, −ρI]]`, `C` the equality rows and the held rows,
+    // each scaled to unit infinity norm: the projection in the metric
+    // `I + P/δ`, which damps `range(P)` by `δ/(λ + δ)` per solve and keeps
+    // `null(P)`. A held bound fixes its component at `0`, so its column is
+    // taken out of the system rather than given a row: the wedge's row
+    // `(ε, 1)` beside a held `x₁` is then the row `(ε)`, scaled to `(1)`,
+    // instead of one that is independent of `(0, 1)` only at `σ² ≈ ε²`.
+    //
+    // `ρ` has to sit below the squared singular values of `C` that carry the
+    // answer, and a `ρ` above them projects onto the wrong space. Rows that
+    // are exactly dependent (one equality row a multiple of another) make the
+    // matrix singular at `ρ → 0`, and then the factorization fails, or
+    // "succeeds" on a round-off pivot and returns garbage. So `ρ` is climbed
+    // from the smallest, and a rung's answer is used only when it solves the
+    // projection it was asked for ([`CLEAN_PROJ_TOL`], [`CLEAN_ROW_TOL`]).
+    // Unchecked, the ladder was wrong both ways on a problem with a
+    // duplicated equality row (gh#1034): garbage `w ≈ 0` at `ρ = 1e-32`
+    // withdrew a true ray, and `ρ = 1e-12` kept a bounded wedge's false one.
     let project = |held_g: &[bool], held_b: &[bool], make_backend: &mut F| -> Option<Vec<f64>> {
         let mut c_rows: Vec<Triplet> = Vec::new();
         let mut m = 0usize;
         let mut push_row = |row: &[(usize, f64)]| {
-            let nrm = row.iter().fold(0.0_f64, |a, &(_, v)| a.max(v.abs()));
+            let free = || row.iter().filter(|&&(j, _)| !held_b[j]);
+            let nrm = free().fold(0.0_f64, |a, &(_, v)| a.max(v.abs()));
             if nrm > 0.0 {
-                c_rows.extend(row.iter().map(|&(j, v)| Triplet::new(m, j, v / nrm)));
+                c_rows.extend(free().map(|&(j, v)| Triplet::new(m, j, v / nrm)));
                 m += 1;
             }
         };
@@ -2526,20 +2614,24 @@ where
                 push_row(row);
             }
         }
-        for (j, &h) in held_b.iter().enumerate() {
-            if h {
-                push_row(&[(j, 1.0)]);
-            }
-        }
+        let start: Vec<f64> = u
+            .iter()
+            .zip(held_b)
+            .map(|(&v, &h)| if h { 0.0 } else { v })
+            .collect();
         if m == 0 && !use_p {
-            return Some(u.clone());
+            return Some(start);
         }
         let dim = n + m;
         let factor = |rho: f64, make_backend: &mut F| {
             let mut entries: std::collections::BTreeMap<(usize, usize), f64> =
                 (0..n).map(|i| ((i, i), 1.0)).collect();
             if use_p {
-                for t in &prob.p_lower {
+                for t in prob
+                    .p_lower
+                    .iter()
+                    .filter(|t| !held_b[t.row] && !held_b[t.col])
+                {
                     let key = if t.row >= t.col {
                         (t.row, t.col)
                     } else {
@@ -2565,16 +2657,47 @@ where
         // `(I + P/δ)w + Cᵀμ = w_prev, Cw = ρμ`, twice, as in
         // `constrained_recession_rescue`.
         let solve = |fact: &mut pounce_linsol::Factorization| -> Option<Vec<f64>> {
-            let mut w = u.clone();
+            let mut w = start.clone();
+            let mut on_rows = false;
             for _ in 0..2 {
                 let mut rhs = vec![0.0; dim];
                 rhs[..n].copy_from_slice(&w);
-                if fact.solve_one(&mut rhs).is_err() || rhs[..n].iter().any(|v| !v.is_finite()) {
+                if fact.solve_one(&mut rhs).is_err() || rhs.iter().any(|v| !v.is_finite()) {
                     return None;
                 }
-                w = rhs[..n].to_vec();
+                let (next, mu) = rhs.split_at(n);
+                // Is the last `next` the projection of the first `w`? Each pass
+                // must be stationary, which bounds how far it is from a
+                // projection, since `(I + P/δ)⁻¹` restricted to `null(C)` does
+                // not expand; and the last one must sit on the rows.
+                let mut stat: Vec<f64> = next.iter().zip(&w).map(|(a, b)| a - b).collect();
+                if use_p {
+                    let pw = crate::ipm::p_mul_add_compensated(prob, next, vec![0.0; n]);
+                    for (s, v) in stat.iter_mut().zip(&pw) {
+                        *s += v / delta;
+                    }
+                }
+                let (mut cw, mut terms) = (vec![0.0; m], vec![0.0_f64; m]);
+                for t in &c_rows {
+                    stat[t.col] += t.val * mu[t.row];
+                    cw[t.row] += t.val * next[t.col];
+                    terms[t.row] += (t.val * next[t.col]).abs();
+                }
+                let off = stat
+                    .iter()
+                    .zip(held_b)
+                    .filter(|&(_, &h)| !h)
+                    .fold(0.0_f64, |a, (s, _)| a.max(s.abs()));
+                if off.is_nan() || off > CLEAN_PROJ_TOL {
+                    return None;
+                }
+                on_rows = cw
+                    .iter()
+                    .zip(&terms)
+                    .all(|(v, t)| v.abs() <= CLEAN_ROW_TOL * (1.0 + t));
+                w = next.to_vec();
             }
-            Some(w)
+            on_rows.then_some(w)
         };
         [1e-32, 1e-24, 1e-16, 1e-12]
             .into_iter()
@@ -2655,6 +2778,18 @@ where
 /// `1e-7`; a direction that only looked like a ray within the slack is
 /// projected to (near) `0` and moves by about `1`.
 const CLEAN_MOVE_TOL: f64 = 1e-4;
+
+/// Largest stationarity residual of a cleaning projection, on a unit ray, that
+/// still counts as having computed it ([`ray_survives_cleaning`]). Well below
+/// [`CLEAN_MOVE_TOL`], which is what the projection is read against, and above
+/// the round-off of the `P/δ` block (`~1e-6`). A factorization that went
+/// through on a round-off pivot misses by `~1`.
+const CLEAN_PROJ_TOL: f64 = 1e-5;
+
+/// How closely a cleaned ray must sit on the (unit-scaled) rows it holds: the
+/// rounding of evaluating them, not a tolerance on leaving them. At a `ρ` too
+/// large for the rows, a wedge of slope `ε` is missed by about `ε`.
+const CLEAN_ROW_TOL: f64 = 1e-14;
 
 /// Most projections [`ray_survives_cleaning`] makes before giving up on a ray
 /// whose projection keeps leaving another constraint.

@@ -41,8 +41,8 @@ use pounce_convex::{
     ActiveSetOverrides, Certificate, CertificateOutcome, CertificateSource, ConeSpec,
     HessianInertia, NEG_INF, POS_INF, QpOptions, QpProblem, QpSolution, QpStatus, Triplet,
     certificate_or_resolve, certificate_scale, certify_psd_lower_triangle_in_band,
-    qp_status_to_ars, reported_kkt_residuals, solve_qp_active_set_inertia, solve_qp_ipm,
-    solve_socp_ipm,
+    qp_status_to_ars, reported_kkt_residuals, resolve_presolved_failure,
+    solve_qp_active_set_inertia, solve_qp_ipm, solve_socp_ipm,
 };
 use pounce_feral::FeralSolverInterface;
 use pounce_linsol::SparseSymLinearSolverInterface;
@@ -918,6 +918,9 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
         let ov = ActiveSetOverrides::default();
         if presolve_on {
             let (sol, _, lift) = solve_presolved_with_ray(&prob, &o, |p, po| {
+                solve_qp_active_set_inertia(p, po, &ov, inertia, &mut backend)
+            });
+            let sol = resolve_presolved_failure(&prob, &o, inertia, sol, t0.elapsed(), |p, po| {
                 solve_qp_active_set_inertia(p, po, &ov, inertia, &mut backend)
             });
             (sol, "qp-active-set", lift)

@@ -489,3 +489,33 @@ fn report_carries_the_checked_certificate() {
     assert!(v["solution"].get("certificate_contradicted_by").is_none());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// gh#1034: `min ½(5x₀ − 6x₁ + 9x₂)² + 5x₀ − 4x₁ − 5x₂`, `−9x₀ − 7x₁ = 26`,
+/// `x₀ ≤ 3`, `x₂ ≥ 5`, unbounded along `(−63, 81, 89)`. Presolve's rounding
+/// hides the ray from the active set, which then settles it on the original
+/// problem; the reported certificate must be that solve's.
+#[test]
+fn active_set_with_presolve_certifies_a_ray_presolve_rounded_away() {
+    let v = [5.0, -6.0, 9.0];
+    let p: Vec<_> = (0..3)
+        .flat_map(|i| (0..=i).map(move |j| (i as Index, j as Index, v[i] * v[j])))
+        .collect();
+    let qp = Qp::new(3, 1, 0, 0);
+    assert_eq!(qp.objective(&p, &[5.0, -4.0, -5.0]), TRUE);
+    assert_eq!(qp.equalities(&[(0, 0, -9.0), (0, 1, -7.0)], &[26.0]), TRUE);
+    let (lo, hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    assert_eq!(qp.bounds(Some(&[lo, lo, 5.0]), Some(&[3.0, hi, hi])), TRUE);
+    assert_eq!(qp.str_opt("method", "active-set"), TRUE);
+    assert_eq!(qp.str_opt("qp_presolve", "yes"), TRUE);
+    assert_eq!(qp.solve(), POUNCE_QP_STATUS_DUAL_INFEASIBLE);
+    let c = qp.certificate();
+    assert_eq!(c.kind, POUNCE_QP_CERT_DUAL_INFEASIBLE);
+    assert_eq!((c.verified, c.source), (1, SOLVE));
+    let n = null_mut();
+    let mut d = [f64::NAN; 3];
+    let ok = unsafe { PounceQpGetCertificateRay(qp.h, n, n, n, n, d.as_mut_ptr()) };
+    assert_eq!(ok, TRUE);
+    for (got, want) in d.iter().zip([-63.0 / 89.0, 81.0 / 89.0, 1.0]) {
+        assert!((got - want).abs() < 1e-9, "d = {d:?}");
+    }
+}
