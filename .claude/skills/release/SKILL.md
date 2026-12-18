@@ -76,21 +76,31 @@ The body is written for a user deciding whether and how to upgrade. It is
 is the full record (measurements, internals, investigation detail); the
 Release body points to it. v0.14.0 through v0.18.0 were written this way;
 v0.19.0 through v0.21.0 pasted the CHANGELOG section (v0.21.0: 1404 lines,
-82 entries) and drew gh#1383. Model a new body on
-<https://github.com/jkitchin/pounce/releases/tag/v0.18.0>:
+82 entries) and drew gh#1383. Follow the structure of
+<https://github.com/jkitchin/pounce/releases/tag/v0.18.0>, but not its
+references: it writes `gh#NNNN` (27 times), its CHANGELOG anchor is dead
+(tag date, not the heading's date) and its counts do not come out of the
+commands below. The rewritten
+<https://github.com/jkitchin/pounce/releases/tag/v0.21.0> is the first body
+written under this rule and gets all three right:
 
 1. **One line of counts:** `POUNCE X.Y.Z: N commits and M merged pull
    requests since A.B.C.` Commits: `git rev-list --no-merges --count
    vA.B.C..vX.Y.Z`; merged PRs: `git log --merges --oneline vA.B.C..vX.Y.Z |
    grep -c "Merge pull request"`. A cloud session's clone is shallow and
-   undercounts silently (v0.20.0..v0.21.0 read 307 commits against 372):
-   `git fetch --deepen=2000 origin` first, and cross-check the total against
-   `gh api repos/jkitchin/pounce/compare/vA.B.C...vX.Y.Z --jq .total_commits`
-   (which counts merges too).
+   undercounts silently: `git fetch --deepen=2000 origin` first, then check
+   that `git rev-list --count vA.B.C..vX.Y.Z` (merges **included**) equals
+   `gh api repos/jkitchin/pounce/compare/vA.B.C...vX.Y.Z --jq
+   .total_commits`, which also counts merges. Only once they agree, report
+   the `--no-merges` number. (v0.20.0..v0.21.0, merges included, read 307
+   in a shallow clone against 372 from the API; `--no-merges` on the full
+   history is 268.)
 2. **One paragraph** saying what the release is about, in plain language.
 3. **A link to the full entry:** `The full entry for every change is in
    [CHANGELOG.md](https://github.com/jkitchin/pounce/blob/vX.Y.Z/CHANGELOG.md#xyz---yyyy-mm-dd).
-   This is a guide to it.`
+   This is a guide to it.` The anchor's date is the one in the CHANGELOG
+   heading (`## [X.Y.Z] - YYYY-MM-DD`), which can differ from the tag date:
+   v0.18.0's heading says 2026-11-22, and its Release linked `-2026-11-21`.
 4. **`## If you upgrade only for one thing`**: the one or two changes most
    users should know about.
 5. **Sections by theme** (an engine, a frontend, solve quality, extending
