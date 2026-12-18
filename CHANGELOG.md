@@ -21,6 +21,13 @@ changes.
   scaled-down system with no solution is still refused. The correction runs on
   accepted steps and on points returned by restoration. electroNP solves in 48
   iterations with the reported settings, where Ipopt 3.14.19 takes 49.
+- **`square_system_recovery` no longer reports a scaled-down system with no
+  solution as `Optimal Solution Found` (gh#1385).** This last rescue for a
+  failed square solve accepted a point on `tol` and `constr_viol_tol` alone. If
+  an equation's numbers are smaller than `tol`, every point near zero passes,
+  so `x + y = -2e-9` with `x, y >= 0` was reported solved. The rescue now also
+  requires each equation to hold relative to its own right-hand side, as the
+  main solver does, and keeps iterating until it does.
 - **The active-set QP engine reports a deadline that passes during a
   rank-deficient Schur reset as `TimeLimit`.** It used to return
   `LinearSolverFailure("KKT matrix is singular …")`. Once the deadline had

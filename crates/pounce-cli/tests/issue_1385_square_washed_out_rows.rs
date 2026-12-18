@@ -23,7 +23,9 @@
 //! around gh#390.
 //!
 //! The rescues that follow a failed solve are off, so each verdict is the
-//! first trajectory's own.
+//! first trajectory's own, except in the last test. That one turns them on:
+//! the final rescue, `square_system_lm`, used to accept on the absolute
+//! tolerances alone and reported the infeasible model solved.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -38,7 +40,7 @@ fn solve(fixture: &str, extra: &[&str]) -> String {
         .arg(path)
         .arg("--sol-output")
         .arg(&sol)
-        .args(["bound_relax_factor=0", "second_opinion=off"])
+        .arg("bound_relax_factor=0")
         .args(extra)
         .env("RUST_LOG", "pounce::algorithm=debug")
         .output()
@@ -51,7 +53,10 @@ fn solve(fixture: &str, extra: &[&str]) -> String {
     )
 }
 
-const LEGS: [&[&str]; 2] = [&[], &["hessian_approximation=limited-memory"]];
+const LEGS: [&[&str]; 2] = [
+    &["second_opinion=off"],
+    &["second_opinion=off", "hessian_approximation=limited-memory"],
+];
 const OPTIMAL: &str = "EXIT: Optimal Solution Found.";
 
 /// The regular phase stalls on the row; the correction solves it.
@@ -71,7 +76,7 @@ fn washed_out_row_is_corrected_and_certified() {
 /// start; with the correction only on accepted steps this one fails.)
 #[test]
 fn washed_out_row_is_corrected_on_return_from_restoration() {
-    let log = solve("square_washed_out_row_resto.nl", &[]);
+    let log = solve("square_washed_out_row_resto.nl", &["second_opinion=off"]);
     assert!(log.contains(OPTIMAL), "{log}");
     assert!(log.contains("kept=true"), "{log}");
     assert!(
@@ -90,6 +95,20 @@ fn infeasible_washed_out_row_is_still_refused() {
         assert!(
             log.contains("row correction attempted"),
             "{leg:?}: the fixture must reach the correction:\n{log}"
+        );
+    }
+}
+
+/// With every rescue on, the infeasible model is still refused, by the
+/// square-system stage too.
+#[test]
+fn infeasible_washed_out_row_is_refused_by_the_rescues() {
+    for leg in [&[][..], &["hessian_approximation=limited-memory"][..]] {
+        let log = solve("square_washed_out_row_infeasible.nl", leg);
+        assert!(!log.contains(OPTIMAL), "{leg:?}:\n{log}");
+        assert!(
+            log.contains("square_system_lm did not recover"),
+            "{leg:?}: the fixture must reach the last rescue:\n{log}"
         );
     }
 }

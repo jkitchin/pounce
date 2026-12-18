@@ -117,7 +117,16 @@
 //! application inserts *inside* `optimize_tnlp` that moves the start; that
 //! can change `s_i`, but the unscaled half of the test is independent of
 //! `s_i`, so no choice of `s_i` admits a point with
-//! `max|c_i| > constr_viol_tol`. On top of that
+//! `max|c_i| > constr_viol_tol`.
+//!
+//! Like the IPM's, the test also asks for the scale-relative violation
+//! `max_i |c_i|/|b_i|` at or below `max(100·constr_viol_tol, 1e-2)`, over
+//! the rows whose declared right-hand side `b_i` is above the row's noise
+//! floor (`IpoptCq::relative_c_infeasibility_max`). Without it an infeasible
+//! system whose rows are smaller than `tol` passed (gh#1385): the IPM
+//! refused it and this stage then reported it solved. A point that passes
+//! only the absolute half does not stop the method; it keeps iterating, so
+//! a solvable small row still gets solved. On top of that
 //! the box is satisfied **exactly** (projection; no `bound_relax_factor`
 //! widening is borrowed), and `∇f(x̂)` must be exactly zero at the returned
 //! point. If any check fails the stage reports failure and the caller keeps
@@ -229,6 +238,9 @@ pub struct FeasibilityTest {
     pub tol: Number,
     /// `constr_viol_tol`, against `max_i |c_i|`.
     pub constr_viol_tol: Number,
+    /// Declared right-hand side `b_i` of each row, for the scale-relative
+    /// half. A row past the end of it is not judged relatively.
+    pub rhs: Vec<Number>,
 }
 
 impl FeasibilityTest {
@@ -248,9 +260,62 @@ impl FeasibilityTest {
         (scaled, unscaled)
     }
 
-    pub fn passes(&self, c: &[Number]) -> bool {
+    /// The absolute half of the test.
+    pub fn passes_absolute(&self, c: &[Number]) -> bool {
         let (s, u) = self.violations(c);
         s <= self.tol && u <= self.constr_viol_tol
+    }
+
+    /// The scale-relative half: every row with a declared magnitude above
+    /// `noise(i)` holds to the IPM's relative threshold.
+    fn passes_relative(&self, c: &[Number], noise: impl Fn(usize) -> Number) -> bool {
+        let threshold = crate::conv_check::opt_error::relative_viol_threshold(self.constr_viol_tol);
+        c.iter().zip(&self.rhs).enumerate().all(|(i, (ci, bi))| {
+            let mag = bi.abs();
+            mag <= noise(i) || !mag.is_finite() || ci.abs() / mag <= threshold
+        })
+    }
+
+    /// Both halves at `x`. The Jacobian is needed only for the noise floor,
+    /// so it is evaluated only when the relative half fails without one;
+    /// `jac_evals` counts it. `vals` is scratch, one entry per triplet.
+    fn passes(
+        &self,
+        model: &mut dyn ResidualSystem,
+        prob: &LmProblem,
+        x: &[Number],
+        c: &[Number],
+        vals: &mut [Number],
+        jac_evals: &mut usize,
+    ) -> bool {
+        if !self.passes_absolute(c) {
+            return false;
+        }
+        if self.passes_relative(c, |_| 0.0) {
+            return true;
+        }
+        *jac_evals += 1;
+        if !model.eval_jac(x, vals) {
+            return false;
+        }
+        let mut row_max = vec![0.0 as Number; prob.m];
+        for (&i, &v) in prob.jac_rows.iter().zip(vals.iter()) {
+            if !v.is_finite() {
+                return false;
+            }
+            row_max[i] = row_max[i].max(v.abs());
+        }
+        let x_max = x.iter().fold(0.0 as Number, |a, v| a.max(v.abs()));
+        // `IpoptCq::row_noise_floor`, whose row scaling cancels here.
+        self.passes_relative(c, |i| {
+            if x_max <= 0.0 {
+                0.0
+            } else if row_max[i] > 0.0 {
+                crate::ipopt_cq::ROW_NOISE_KAPPA * Number::EPSILON * row_max[i] * x_max
+            } else {
+                Number::INFINITY
+            }
+        })
     }
 }
 
@@ -616,7 +681,8 @@ pub fn bounded_levenberg_marquardt(
         out.status = LmStatus::UserRequestedStop;
         return out;
     }
-    if test.passes(&c) {
+    let mut raw = vec![0.0; prob.jac_rows.len()];
+    if test.passes(model, prob, &x, &c, &mut raw, &mut out.jacobian_evals) {
         out.status = LmStatus::Converged;
         return out;
     }
@@ -643,7 +709,6 @@ pub fn bounded_levenberg_marquardt(
         factorizations: 0,
     };
 
-    let mut raw = vec![0.0; prob.jac_rows.len()];
     let mut jac = vec![0.0; n_uniq];
     let mut d = vec![0.0; n];
     // Evaluate J at `x`, merge duplicates, raise the column norms, and
@@ -757,7 +822,7 @@ pub fn bounded_levenberg_marquardt(
         if !hooks.fire(&here) {
             break LmStatus::UserRequestedStop;
         }
-        if accepted && test.passes(&c) {
+        if accepted && test.passes(model, prob, &x, &c, &mut raw, &mut out.jacobian_evals) {
             break LmStatus::Converged;
         }
         if let Some(st) = hooks.time_exceeded() {
@@ -1309,6 +1374,7 @@ pub fn run(
         row_scale: scaling.row_scale.clone(),
         tol: opt_num(options, "tol", 1e-8),
         constr_viol_tol: opt_num(options, "constr_viol_tol", 1e-4),
+        rhs: plan.g_rhs.clone(),
     };
 
     // The per-iterate observer: the user's `intermediate_callback` and the
@@ -1378,7 +1444,7 @@ pub fn run(
         }
         true
     };
-    let lm = bounded_levenberg_marquardt(
+    let mut lm = bounded_levenberg_marquardt(
         &mut model,
         &prob,
         &x0,
@@ -1421,7 +1487,15 @@ pub fn run(
     for i in 0..plan.m {
         c[i] = g[i] - plan.g_rhs[i];
     }
-    if !test.passes(&c) {
+    let mut vals = vec![0.0; prob.jac_rows.len()];
+    if !test.passes(
+        &mut model,
+        &prob,
+        &lm.x,
+        &c,
+        &mut vals,
+        &mut lm.jacobian_evals,
+    ) {
         return fail(
             lm,
             "the returned point does not pass the feasibility test".into(),
@@ -1564,6 +1638,7 @@ mod tests {
             row_scale: vec![1.0, 1.0],
             tol: 1e-10,
             constr_viol_tol: 1e-10,
+            rhs: Vec::new(),
         }
     }
 
@@ -2039,13 +2114,67 @@ mod tests {
             row_scale: vec![1e-3, 1.0],
             tol: 1e-8,
             constr_viol_tol: 1e-4,
+            rhs: Vec::new(),
         };
-        assert!(t.passes(&[5e-6, 1e-9]), "5e-6 · 1e-3 = 5e-9 ≤ tol");
+        assert!(t.passes_absolute(&[5e-6, 1e-9]), "5e-6 · 1e-3 = 5e-9 ≤ tol");
         assert!(
-            !t.passes(&[5e-4, 0.0]),
+            !t.passes_absolute(&[5e-4, 0.0]),
             "scaled passes but unscaled 5e-4 > constr_viol_tol"
         );
-        assert!(!t.passes(&[0.0, 2e-8]), "unscaled row over tol");
-        assert!(!t.passes(&[Number::NAN, 0.0]));
+        assert!(!t.passes_absolute(&[0.0, 2e-8]), "unscaled row over tol");
+        assert!(!t.passes_absolute(&[Number::NAN, 0.0]));
+    }
+
+    /// gh#1385: rows below `tol` are judged against their own right-hand
+    /// side. `x0 = 1`, `x0 - x1 = b` on `x >= 0`, started at `(1, 1)` where
+    /// only the second row is off, by 100% of itself.
+    fn small_row_run(b: Number, ub1: Number) -> LmResult {
+        let mut sys = Sys {
+            f: move |x: &[Number], c: &mut [Number]| {
+                c[0] = x[0] - 1.0;
+                c[1] = x[0] - x[1] - b;
+            },
+            j: |_: &[Number], v: &mut [Number]| v.copy_from_slice(&[1.0, 0.0, 1.0, -1.0]),
+        };
+        let test = FeasibilityTest {
+            row_scale: vec![1.0, 1.0],
+            tol: 1e-8,
+            constr_viol_tol: 1e-4,
+            rhs: vec![1.0, b],
+        };
+        bounded_levenberg_marquardt(
+            &mut sys,
+            &dense2([1.0, 0.0], [2.0, ub1]),
+            &[1.0, 1.0],
+            &test,
+            LM_ITERATION_CAP,
+            backend(),
+            LmHooks::default(),
+        )
+    }
+
+    /// Solvable: the method goes on past the absolute test and solves it.
+    #[test]
+    fn a_small_row_is_solved_rather_than_waved_through() {
+        let r = small_row_run(-2e-9, 2.0);
+        assert_eq!(r.status, LmStatus::Converged);
+        assert!(r.iterations > 0);
+        assert!(r.c[1].abs() <= 1e-2 * 2e-9, "c = {:?}", r.c);
+    }
+
+    /// Not solvable in the box (`x1 <= 1`): not reported as converged.
+    #[test]
+    fn an_unsolvable_small_row_is_not_converged() {
+        let r = small_row_run(-2e-9, 1.0);
+        assert_ne!(r.status, LmStatus::Converged);
+    }
+
+    /// A right-hand side that is rounding residue has no magnitude to be
+    /// relative to; the absolute test alone decides.
+    #[test]
+    fn a_noise_level_right_hand_side_is_not_judged_relatively() {
+        let r = small_row_run(-1.1e-16, 1.0);
+        assert_eq!(r.status, LmStatus::Converged);
+        assert_eq!(r.iterations, 0);
     }
 }
