@@ -2784,8 +2784,6 @@ where
 /// projected to (near) `0` and moves by about `1`.
 const CLEAN_MOVE_TOL: f64 = 1e-4;
 
-
-
 /// Stationarity residual at which [`ray_survives_cleaning`] stops looking for a
 /// better-conditioned projection: a tenth of [`CLEAN_MOVE_TOL`], so the error
 /// left in the move that is judged cannot decide it.
