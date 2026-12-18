@@ -10,6 +10,24 @@ changes.
 ## [Unreleased]
 
 ### Fixed
+- **Square systems with equations smaller than `tol` no longer end in `Error
+  in step computation` at a point that solves them (gh#1385).** Success
+  requires each equation to hold to 1% of its own right-hand side as well as
+  to `constr_viol_tol`. On WaterTAP's electroNP, 13 equations have a
+  right-hand side of `-2e-9`. Restoration stopped with a worst residual of
+  `4.9e-9`, some of those rows 70% off, and no later step could improve them.
+  POUNCE now solves such rows with a correction that stays inside the variable
+  bounds, and keeps the result only if the unchanged test then passes. A
+  scaled-down system with no solution is still refused. The correction runs on
+  accepted steps and on points returned by restoration. electroNP solves in 48
+  iterations with the reported settings, where Ipopt 3.14.19 takes 49.
+- **`square_system_recovery` no longer reports a scaled-down system with no
+  solution as `Optimal Solution Found` (gh#1385).** This last rescue for a
+  failed square solve accepted a point on `tol` and `constr_viol_tol` alone. If
+  an equation's numbers are smaller than `tol`, every point near zero passes,
+  so `x + y = -2e-9` with `x, y >= 0` was reported solved. The rescue now also
+  requires each equation to hold relative to its own right-hand side, as the
+  main solver does, and keeps iterating until it does.
 - **The active-set QP engine reports a deadline that passes during a
   rank-deficient Schur reset as `TimeLimit`.** It used to return
   `LinearSolverFailure("KKT matrix is singular …")`. Once the deadline had
