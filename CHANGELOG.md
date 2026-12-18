@@ -19,6 +19,18 @@ changes.
   prune that drops nothing past it is reported as a cut-off. Only solves
   given `time_limit` are affected, and only when the deadline lands in such
   a reset (seen on x86).
+- **The negative-curvature check after convergence stops at
+  `max_wall_time` / `max_cpu_time` (gh#1381).** The gh#797 escape runs
+  after the convergence test passes. Its factorization ladder checked the
+  deadline. Its up to twenty back-solves and its trial-point evaluations did
+  not. On the 107k-variable relaxation of `watercontamination0303`, solved
+  from Python, the probe ran 1.4–2.6 s past an 8 s cap (`Total seconds in
+  POUNCE` 9.4–10.6 s) and the solve then returned Optimal. The back-solves,
+  the escape's Hessian evaluation and each trial step now check the deadline
+  first. Once it has passed, the escape declines and the converged point is
+  returned with its first-order certificate (`Solve_Succeeded`), as it would
+  be with `neg_curv_escapes=0`. Solves that finish within their time limit
+  take the same steps as before.
 - **A time-limited active-set solve cut off inside a Schur reset reports the
   work it did.** The reset's `DeadlineExpired` left the pass as an error,
   and the entry point turned it into a `TimeLimit` with zero working-set

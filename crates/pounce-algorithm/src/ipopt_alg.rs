@@ -1995,6 +1995,17 @@ impl IpoptAlgorithm {
         // `hessian_at_current` asks the question the probe actually has:
         // can you give me `W` here? Quasi-Newton updaters still answer `None`
         // and still take the stale path, for the reason above.
+        //
+        // The escape is post-convergence work: the point already carries a
+        // first-order certificate, so once `max_wall_time` / `max_cpu_time`
+        // has passed the certificate is returned as it stands rather than
+        // spending a Hessian evaluation, a factorization ladder and twenty
+        // back-solves past the cap (gh#1381: ~2 s on a 107k-variable model,
+        // longer than the solve it followed). The same check guards the
+        // probe's result and every trial evaluation below.
+        if self.deadline_status().is_some() {
+            return false;
+        }
         let w_at_curr = self.bundle.hess.hessian_at_current(&self.data, &self.cq);
 
         let probe = {
@@ -2007,6 +2018,9 @@ impl IpoptAlgorithm {
         let Some(probe) = probe else {
             return false;
         };
+        if self.deadline_status().is_some() {
+            return false;
+        }
 
         let Some(floor) = self.snapshot_current(iter_count) else {
             // Nothing to fall back to, and a bet with no floor is exactly what
@@ -2048,6 +2062,10 @@ impl IpoptAlgorithm {
             for _ in 0..NEG_CURV_BACKTRACKS {
                 if !(alpha > 0.0) || !alpha.is_finite() {
                     break;
+                }
+                // Each trial costs an objective and a constraint evaluation.
+                if self.deadline_status().is_some() {
+                    return false;
                 }
                 let mut trial = curr.deep_copy();
                 trial.x.axpy(alpha, &*dir.x);
