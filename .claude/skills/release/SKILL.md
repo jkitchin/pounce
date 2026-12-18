@@ -104,13 +104,33 @@ written under this rule and gets all three right:
 4. **`## If you upgrade only for one thing`**: the one or two changes most
    users should know about.
 5. **Sections by theme** (an engine, a frontend, solve quality, extending
-   and embedding, benchmarks), not by Keep-a-Changelog type. Fold related
+   and embedding), not by Keep-a-Changelog type. Fold related
    CHANGELOG entries into one bullet; drop internal-only ones (test
    harnesses, refactors, CI) unless a user would notice.
-6. **`## Known issues`**: regressions and limitations, and **breaking
+6. **`## Benchmarks`**, in every body, including a release with no
+   sweep. A user comparing POUNCE with other solvers looks for it here
+   (gh#1383). v0.19.0 through v0.21.0 shipped without one until it was
+   added by hand. Give:
+   - the host, the time limit and the commit swept;
+   - strict-Optimal counts for POUNCE and Ipopt-MA57, with the previous
+     release's for comparison;
+   - every model whose status or objective moved;
+   - MacMPEC.
+
+   End with `Full report:
+   [benchmarks/BENCHMARK_REPORT.md](https://github.com/jkitchin/pounce/blob/<ref>/benchmarks/BENCHMARK_REPORT.md).`
+
+   `<ref>` is `vX.Y.Z` only if the report was committed before the tag.
+   Check: `git log -1 --format='%h %s' vX.Y.Z --
+   benchmarks/BENCHMARK_REPORT.md` must name this release's sweep. The
+   0.21.0 sweep merged after its tag (#1379), so `blob/v0.21.0/` shows
+   0.18.0's report; that Release links the merge commit's full SHA instead.
+   If no sweep was run, say so and link the most recent report, as v0.19.0
+   and v0.20.0 do.
+7. **`## Known issues`**: regressions and limitations, and **breaking
    changes** (Rust API struct fields and enum variants, changed defaults,
    removed options) gathered in one place.
-7. **`## Install`**: the pip / cargo / docker block with the version.
+8. **`## Install`**: the pip / cargo / docker block with the version.
 
 Size and style:
 
