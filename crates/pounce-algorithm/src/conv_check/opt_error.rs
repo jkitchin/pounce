@@ -996,6 +996,10 @@ impl OptErrorConvCheck {
 }
 
 impl ConvCheck for OptErrorConvCheck {
+    fn relative_viol_threshold_or_default(&self) -> Number {
+        self.relative_viol_threshold()
+    }
+
     /// The regular-phase check: its `Converged` is the user's KKT verdict.
     fn certifies_user_kkt(&self) -> bool {
         true
