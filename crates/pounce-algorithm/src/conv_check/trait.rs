@@ -198,6 +198,14 @@ pub trait ConvCheck {
         1e-4
     }
 
+    /// Largest violation a row may carry, relative to its own declared
+    /// magnitude, in a point this policy certifies. Read by the square-system
+    /// row correction (gh#1385). Default `INFINITY`: a policy with no such
+    /// band has nothing to correct for.
+    fn relative_viol_threshold_or_default(&self) -> Number {
+        Number::INFINITY
+    }
+
     /// Acceptable-level primal-feasibility band `acceptable_constr_viol_tol`, in
     /// the unscaled max-norm space `curr_unscaled_primal_infeasibility_max`
     /// reports. Read by the best-acceptable fallback's feasibility-aware ranking

@@ -231,6 +231,14 @@ const ACCEPTABLE_PROGRESS_WINDOW_MAX: usize = 256;
 /// `infeas_max_streak = 0`), not a floor small enough to never bind.
 const MIN_INFEAS_VIOL_FLOOR: Number = 1e-2;
 
+/// The scale-relative violation above which a point is not feasible:
+/// `max(100 · constr_viol_tol, 1e-2)`. See
+/// [`OptErrorConvCheck::relative_viol_threshold`] for why. Shared with the
+/// square-system recovery stage, so the two cannot drift apart.
+pub(crate) fn relative_viol_threshold(constr_viol_tol: Number) -> Number {
+    (100.0 * constr_viol_tol).max(MIN_INFEAS_VIOL_FLOOR)
+}
+
 /// Is a passing strict certificate *masked* by an extreme objective scale
 /// (gh #200)?
 ///
@@ -887,7 +895,7 @@ impl OptErrorConvCheck {
     /// not) is the conservative direction: too-loose withholds a verdict,
     /// too-tight fabricates one.
     fn relative_viol_threshold(&self) -> Number {
-        (100.0 * self.constr_viol_tol).max(MIN_INFEAS_VIOL_FLOOR)
+        relative_viol_threshold(self.constr_viol_tol)
     }
 
     /// Absolute violation floor for rapid infeasibility detection:
@@ -996,6 +1004,10 @@ impl OptErrorConvCheck {
 }
 
 impl ConvCheck for OptErrorConvCheck {
+    fn relative_viol_threshold_or_default(&self) -> Number {
+        self.relative_viol_threshold()
+    }
+
     /// The regular-phase check: its `Converged` is the user's KKT verdict.
     fn certifies_user_kkt(&self) -> bool {
         true
