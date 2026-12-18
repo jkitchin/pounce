@@ -461,7 +461,7 @@ impl PdFullSpaceSolver {
             // inverse iteration below (gh#1381).
             if deadline_exceeded(data) {
                 tracing::debug!(target: "pounce::kkt",
-                    "negative-curvature probe: the wall-clock deadline passed while \
+                    "negative-curvature probe: the deadline passed while \
                      bracketing the shift; declining (gh#1381)");
                 self.invalidate_aug_cache();
                 return None;
@@ -546,7 +546,7 @@ impl PdFullSpaceSolver {
             // `honour_neg_curv_floor`, after more evaluations past the cap.
             if deadline_exceeded(data) {
                 tracing::debug!(target: "pounce::kkt",
-                    "negative-curvature probe: the wall-clock deadline passed after \
+                    "negative-curvature probe: the deadline passed after \
                      {} inverse iterations; declining (gh#1381)", step + 1);
                 self.invalidate_aug_cache();
                 return None;
