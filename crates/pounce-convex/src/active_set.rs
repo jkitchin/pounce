@@ -2507,7 +2507,7 @@ where
     // `(0, 1)` are independent only at `σ² ≈ ε²`, and a `ρ` above that
     // projects onto the wrong space. Rows that are exactly dependent (a bound
     // and a row that say the same thing) make the matrix singular at `ρ → 0`,
-    // so the smallest `ρ` that factors is used.
+    // so the smallest `ρ` whose solve measures as a projection is used.
     let project = |held_g: &[bool], held_b: &[bool], make_backend: &mut F| -> Option<Vec<f64>> {
         let mut c_rows: Vec<Triplet> = Vec::new();
         let mut m = 0usize;
@@ -2563,22 +2563,72 @@ where
             pounce_linsol::Factorization::new(dim as Index, airn, ajcn, vals, make_backend()).ok()
         };
         // `(I + P/δ)w + Cᵀμ = w_prev, Cw = ρμ`, twice, as in
-        // `constrained_recession_rescue`.
-        let solve = |fact: &mut pounce_linsol::Factorization| -> Option<Vec<f64>> {
+        // `constrained_recession_rescue`. Each answer is checked before it is
+        // used (gh#1386): a factorization that succeeds is not a projection.
+        // With dependent rows in `C` the last pivot is `−ρ` plus round-off, so
+        // at a `ρ` below round-off it is noise, and the solve returned `w ~ 0`
+        // or a `w` off by `1e-3` for a ray that was exact to `1e-11`. What
+        // makes `w` the projection of `w_prev` is `Cw = 0` and
+        // `w_prev − (I + P/δ)w ∈ range(Cᵀ)`, and both are measured here.
+        //
+        // `Cw = 0` is required, to round-off: it is what a wedge fails, whose
+        // rows are separated from dependent ones only by their `ε`. The
+        // stationarity residual `r` is returned instead. The projection is
+        // nonexpansive, so `w` is within `‖r‖` of it and a small `r` settles
+        // which `ρ` to believe, but a larger one does not condemn `w`: `P/δ`
+        // reaches `1e10`, and its round-off alone puts `r` at `1e-5` on a
+        // dense 250-variable QP whose `w` is good.
+        let solve = |fact: &mut pounce_linsol::Factorization| -> Option<(Vec<f64>, f64)> {
             let mut w = u.clone();
+            let mut worst = 0.0_f64;
             for _ in 0..2 {
                 let mut rhs = vec![0.0; dim];
                 rhs[..n].copy_from_slice(&w);
-                if fact.solve_one(&mut rhs).is_err() || rhs[..n].iter().any(|v| !v.is_finite()) {
+                if fact.solve_one(&mut rhs).is_err() || rhs.iter().any(|v| !v.is_finite()) {
                     return None;
                 }
-                w = rhs[..n].to_vec();
+                let (next, mu) = rhs.split_at(n);
+                let mut stat: Vec<f64> = next.iter().zip(&w).map(|(a, b)| a - b).collect();
+                if use_p {
+                    let mut pw = vec![0.0; n];
+                    prob.p_mul(next, &mut pw);
+                    for (r, v) in stat.iter_mut().zip(&pw) {
+                        *r += v / delta;
+                    }
+                }
+                let mut cw = vec![0.0; m];
+                let mut cw_terms = vec![0.0; m];
+                for t in &c_rows {
+                    stat[t.col] += t.val * mu[t.row];
+                    cw[t.row] += t.val * next[t.col];
+                    cw_terms[t.row] += (t.val * next[t.col]).abs();
+                }
+                if cw
+                    .iter()
+                    .zip(&cw_terms)
+                    .any(|(v, t)| v.abs() > PROJECTION_ROW_TOL * t.max(1.0))
+                {
+                    return None;
+                }
+                worst = worst.max(inf_norm(&stat));
+                w = next.to_vec();
             }
-            Some(w)
+            Some((w, worst))
         };
-        [1e-32, 1e-24, 1e-16, 1e-12]
-            .into_iter()
-            .find_map(|rho| factor(rho, make_backend).and_then(|mut f| solve(&mut f)))
+        // The first `ρ` whose residual is small, else the one with the least.
+        let mut best: Option<(Vec<f64>, f64)> = None;
+        for rho in [1e-32, 1e-24, 1e-16, 1e-12] {
+            let Some((w, stat)) = factor(rho, make_backend).and_then(|mut f| solve(&mut f)) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(_, least)| stat < *least) {
+                best = Some((w, stat));
+            }
+            if stat <= PROJECTION_STAT_TOL {
+                break;
+            }
+        }
+        best.map(|(w, _)| w)
     };
 
     // Hold what `u` leaves, project, and repeat with whatever the projection
@@ -2655,6 +2705,15 @@ where
 /// `1e-7`; a direction that only looked like a ray within the slack is
 /// projected to (near) `0` and moves by about `1`.
 const CLEAN_MOVE_TOL: f64 = 1e-4;
+
+/// Stationarity residual at which [`ray_survives_cleaning`] stops looking for a
+/// better-conditioned projection: a tenth of [`CLEAN_MOVE_TOL`], so the error
+/// left in the move that is judged cannot decide it.
+const PROJECTION_STAT_TOL: f64 = 1e-5;
+
+/// Round-off allowed in a held row of the projected direction, relative to the
+/// larger of its terms and the unit ray.
+const PROJECTION_ROW_TOL: f64 = 1e-15;
 
 /// Most projections [`ray_survives_cleaning`] makes before giving up on a ray
 /// whose projection keeps leaving another constraint.

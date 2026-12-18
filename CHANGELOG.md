@@ -10,6 +10,17 @@ changes.
 ## [Unreleased]
 
 ### Fixed
+- **`qp-ipm` reports an unbounded LP as unbounded when an equality row is a
+  combination of others (gh#1386).** It returned `numerical_failure` (CLI
+  `ErrorInStepComputation`, 502) instead of `dual_infeasible`
+  (`DivergingIterates`, 300). The solve had found the ray; the last check on
+  it projects the ray onto the null space of the rows, and with dependent
+  rows that projection was read off a pivot that was pure round-off, so a
+  correct ray was rejected. Each projection is now verified before it is
+  used. Over 3000 random unbounded LPs per class, default options, wrong
+  statuses went from 69 to 0 with a repeated row, 70 to 0 with a combined row
+  and 4 to 0 with neither; 9000 bounded and 9000 infeasible LPs kept their
+  verdicts.
 - **Square systems with equations smaller than `tol` no longer end in `Error
   in step computation` at a point that solves them (gh#1385).** Success
   requires each equation to hold to 1% of its own right-hand side as well as
