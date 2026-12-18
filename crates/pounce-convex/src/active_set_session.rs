@@ -87,7 +87,7 @@ use pounce_qp::{
 
 use crate::active_set::{
     ActiveSetQp, NativeSolve, back_translate_verified, empty_solution, engine_options,
-    is_conclusive, is_solved, solve_qp_active_set_attempt,
+    is_conclusive, is_solved, resolve_presolved_failure, solve_qp_active_set_attempt,
 };
 use crate::ipm::QpOptions;
 use crate::presolve::{ImpliedBounds, PresolveOutcome, PresolveStats, presolve_until_with};
@@ -375,7 +375,17 @@ impl ActiveSetSession {
                 // (gh #689: `obj_constant` normalizes the convergence test, and
                 // an offset left out of it normalizes by the wrong magnitude).
                 let red = self.solve_engine(&ps.reduced, ps.obj_offset(), allow_reuse);
-                ps.postsolve(&red)
+                let sol = ps.postsolve(&red);
+                let opts = self.opts;
+                // The enclosing deadline scope already charges the time spent.
+                resolve_presolved_failure(
+                    prob,
+                    &opts,
+                    HessianInertia::Psd,
+                    sol,
+                    std::time::Duration::ZERO,
+                    |p, _| self.solve_engine(p, 0.0, false),
+                )
             }
             PresolveOutcome::Infeasible(trigger) => {
                 self.last_presolve = PresolveNote::Infeasible {

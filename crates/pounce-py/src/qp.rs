@@ -21,7 +21,9 @@ use pounce_convex::pipeline::{
     EngineSwitches, PipelineError, PresolveReport, check_ipm_inertia, demote_unverified_optimal,
     solve_presolved_with_ray,
 };
-use pounce_convex::{ActiveSetOverrides, HessianInertia, solve_qp_active_set_inertia};
+use pounce_convex::{
+    ActiveSetOverrides, HessianInertia, resolve_presolved_failure, solve_qp_active_set_inertia,
+};
 use pounce_convex::{
     ConeSpec, QpFactorization, QpOptions, QpProblem, QpSensitivity, QpSolution, QpStatus,
     QpWarmStart, SensError, Triplet, solve_qp_batch_parallel, solve_qp_batch_parallel_warm,
@@ -834,10 +836,19 @@ pub fn solve_qp<'py>(
             }
             let ov = ActiveSetOverrides::default();
             let (sol, pre, cert) = py.allow_threads(|| {
+                let t0 = std::time::Instant::now();
                 let (sol, pre, lift) = if presolve_on {
                     let (sol, pre, lift) = solve_presolved_with_ray(&prob.inner, &o, |p, po| {
                         solve_qp_active_set_inertia(p, po, &ov, inertia, &mut backend)
                     });
+                    let sol = resolve_presolved_failure(
+                        &prob.inner,
+                        &o,
+                        inertia,
+                        sol,
+                        t0.elapsed(),
+                        |p, po| solve_qp_active_set_inertia(p, po, &ov, inertia, &mut backend),
+                    );
                     (sol, Some(pre), lift)
                 } else {
                     let sol =

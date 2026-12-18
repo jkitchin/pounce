@@ -10,6 +10,28 @@ changes.
 ## [Unreleased]
 
 ### Fixed
+- **The active-set QP engine reports more unbounded problems as unbounded, and
+  stops reporting some bounded ones that way (gh#1034).** It ended
+  `NumericalFailure` (CLI `Error_In_Step_Computation`) where a recession ray
+  exists, in two situations:
+  - An equality row that is a multiple or combination of others made the
+    projection that checks a ray singular, and a round-off pivot then withdrew
+    a true ray. The gh#1386 fix below, which checks that projection before it
+    is believed, covers the active-set engine too, and a test now pins its
+    other branch: `min -x0` over `1e-10*x0 + x1 <= 1` beside a duplicated row
+    is bounded at `x0 = 1e10` and must not be reported unbounded. A problem
+    with a redundant row can still need the rescue below: the recession-ray
+    rescue now climbs its regularization until a direction certifies, where a
+    single fixed value failed to factor on a duplicated row.
+  - Presolve's substitution can round an exactly singular `P`, which leaves no
+    flat direction to certify. When the active-set solve of a presolved convex
+    problem breaks down, the original problem is now solved with the remaining
+    iteration and time budget. The CLI says so on a `Presolve:` line.
+
+  A certified ray also now replaces an earlier attempt's `OptimalInaccurate`.
+  Not covered: a `P` that is singular only before rounding (say, an integer
+  matrix scaled by `0.01`) has real curvature near `1e-18` as stored, and can
+  still end `NumericalFailure`.
 - **`qp-ipm` reports an unbounded LP as unbounded when an equality row is a
   combination of others (gh#1386).** It returned `numerical_failure` (CLI
   `ErrorInStepComputation`, 502) instead of `dual_infeasible`

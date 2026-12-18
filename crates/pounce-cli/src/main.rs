@@ -4332,6 +4332,9 @@ fn run_convex_qp(
     // Never set on a gh #1183 replay, which solves nothing, so the retry
     // cannot fire there either.
     let mut reduced_was_optimal = false;
+    // Did the active set solve a presolved problem in this call? Read by the
+    // gh#1034 retry below; a replay leaves it unset for the same reason.
+    let mut active_set_reduced = false;
     // Whether the primary IPM solve's `OptimalInaccurate` is the `σ`
     // cascade's (gh #880), read right after that solve: the gh #1180 retry
     // below replaces its answer only with a clean `Optimal`, so the bit
@@ -4465,6 +4468,7 @@ fn run_convex_qp(
                         red
                     }
                 };
+                active_set_reduced = use_active_set;
                 reduced_was_optimal = !use_active_set && red.status == QpStatus::Optimal;
                 // The postsolve lift is presolve's other half, so it is
                 // charged to the same row.
@@ -4506,6 +4510,31 @@ fn run_convex_qp(
         let _ = pounce_convex::take_last_sigma_demotion();
         let sol = ipm_solve(&qp, &solve_opts());
         sigma_demoted = pounce_convex::take_last_sigma_demotion();
+        sol
+    };
+    // gh#1034: presolve's rounding can hide a recession ray from the active
+    // set's exact certificate, so a reduced solve that broke down is asked
+    // again of the extracted model.
+    let sol = if use_active_set && active_set_reduced {
+        let _t = timing.solve.guard();
+        let failed = sol.status;
+        let mut mk = active_set_backend;
+        let sol = pounce_convex::resolve_presolved_failure(
+            &qp,
+            &qp_opts,
+            inertia,
+            sol,
+            t0.elapsed(),
+            |p, o| solve_qp_active_set_inertia(p, o, &engine_overrides, inertia, &mut mk),
+        );
+        if sol.status != failed {
+            presolve_log.push(format!(
+                "Presolve: the active-set solve of the reduced problem ended {failed:?}; \
+                 re-solved without presolve"
+            ));
+        }
+        sol
+    } else {
         sol
     };
     // gh#984 review: the `Optimal` -> `OptimalInaccurate` rule
