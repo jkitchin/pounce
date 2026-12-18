@@ -487,6 +487,14 @@ pub struct IpoptAlgorithm {
     /// rolls back to it has not left it either. Replaced at every recovery.
     last_resto_unreleased_x: Option<Box<dyn Vector>>,
     last_resto_unreleased_s: Option<Box<dyn Vector>>,
+    /// Scale-relative violation at the last square-system row correction
+    /// that was not kept (gh#1385), or `None` if there was none since the
+    /// last kept one or the last return from restoration. A refused model
+    /// stalls at the same violation, and its corrections failed again on
+    /// almost every iteration: about 1.5x the solve's time at 20,000
+    /// variables. So [`Self::try_polish_square_rows`] does not try again
+    /// until the violation has halved.
+    square_polish_failed_rel_viol: Option<Number>,
     /// Unscaled max-norm violation of the original NLP at
     /// [`Self::last_resto_unreleased_x`] — what the gh#1042 exit judges its
     /// verdict on (gh#1076). The model's rows and box against their declared
@@ -796,6 +804,7 @@ impl IpoptAlgorithm {
             last_resto_recovery_x: None,
             last_resto_unreleased_x: None,
             last_resto_unreleased_s: None,
+            square_polish_failed_rel_viol: None,
             last_resto_unreleased_theta_unscaled: 0.0,
             unreleased_shot_pending: false,
             unreleased_shot_strikes: 0,
@@ -4868,6 +4877,9 @@ impl IpoptAlgorithm {
                 // 5.6e-9 where one more step reaches 2e-12, and its solve
                 // moves the trajectory of infeasible models even when the
                 // iterate is put back.
+                // Restoration moved the point, so an earlier failed correction
+                // says nothing about this one.
+                self.square_polish_failed_rel_viol = None;
                 if self.is_square_problem() && self.only_washed_out_rows_remain() {
                     self.compute_feasibility_multipliers();
                 }
@@ -5390,6 +5402,11 @@ impl IpoptAlgorithm {
     /// the corrected point only if it earns a strict certificate (gh#1385).
     /// Returns whether it was kept; on `false` the caller restores `curr`.
     ///
+    /// After an attempt that is not kept, the next one waits until the
+    /// relative violation has halved ([`Self::square_polish_failed_rel_viol`]).
+    /// A failed attempt puts `curr` back, so skipping one that would fail
+    /// again changes only the time spent.
+    ///
     /// A row whose declared right-hand side is smaller than `tol` is
     /// invisible to everything that steers the iterate: restoration stops,
     /// and the filter is satisfied, on the absolute residual. The success
@@ -5416,6 +5433,31 @@ impl IpoptAlgorithm {
     /// Only strict `Converged` is accepted, for the reason given on
     /// [`Self::try_reanchor_slacks`].
     fn try_polish_square_rows(&mut self, iter_count: Index) -> bool {
+        let before = self.cq.borrow().relative_c_infeasibility_max();
+        if let Some(prev) = self
+            .square_polish_failed_rel_viol
+            .filter(|&prev| before.is_nan() || before > 0.5 * prev)
+        {
+            tracing::debug!(
+                target: "pounce::algorithm",
+                "gh#1385: square-system row correction skipped at iter {}: relative \
+                 violation {:.3e} has not halved since the last correction failed at {:.3e}",
+                iter_count, before, prev,
+            );
+            return false;
+        }
+        let attempted = !before.is_nan()
+            && self.bundle.conv_check.certifies_user_kkt()
+            && before > self.bundle.conv_check.relative_viol_threshold_or_default();
+        let kept = self.try_polish_square_rows_once(iter_count);
+        if attempted {
+            self.square_polish_failed_rel_viol = if kept { None } else { Some(before) };
+        }
+        kept
+    }
+
+    /// One attempt of [`Self::try_polish_square_rows`], ungated.
+    fn try_polish_square_rows_once(&mut self, iter_count: Index) -> bool {
         const MAX_CORRECTIONS: usize = 3;
         if !self.bundle.conv_check.certifies_user_kkt() {
             return false;
