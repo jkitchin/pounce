@@ -2577,32 +2577,22 @@ where
         grew
     };
 
-    // `[[I + P/δ, Cᵀ], [C, −ρI]]`, `C` the equality rows and the held rows,
-    // each scaled to unit infinity norm: the projection in the metric
-    // `I + P/δ`, which damps `range(P)` by `δ/(λ + δ)` per solve and keeps
-    // `null(P)`. A held bound fixes its component at `0`, so its column is
-    // taken out of the system rather than given a row: the wedge's row
-    // `(ε, 1)` beside a held `x₁` is then the row `(ε)`, scaled to `(1)`,
-    // instead of one that is independent of `(0, 1)` only at `σ² ≈ ε²`.
-    //
-    // `ρ` has to sit below the squared singular values of `C` that carry the
-    // answer, and a `ρ` above them projects onto the wrong space. Rows that
-    // are exactly dependent (one equality row a multiple of another) make the
-    // matrix singular at `ρ → 0`, and then the factorization fails, or
-    // "succeeds" on a round-off pivot and returns garbage. So `ρ` is climbed
-    // from the smallest, and a rung's answer is used only when it solves the
-    // projection it was asked for ([`CLEAN_PROJ_TOL`], [`CLEAN_ROW_TOL`]).
-    // Unchecked, the ladder was wrong both ways on a problem with a
-    // duplicated equality row (gh#1034): garbage `w ≈ 0` at `ρ = 1e-32`
-    // withdrew a true ray, and `ρ = 1e-12` kept a bounded wedge's false one.
+    // `[[I + P/δ, Cᵀ], [C, −ρI]]`, `C` the equality rows and the held rows
+    // and bounds, each scaled to unit infinity norm: the projection in the
+    // metric `I + P/δ`, which damps `range(P)` by `δ/(λ + δ)` per solve and
+    // keeps `null(P)`. `ρ` has to sit below the squared singular values of
+    // `C` that carry the answer: the wedge's held row `(ε, 1)` and bound
+    // `(0, 1)` are independent only at `σ² ≈ ε²`, and a `ρ` above that
+    // projects onto the wrong space. Rows that are exactly dependent (a bound
+    // and a row that say the same thing) make the matrix singular at `ρ → 0`,
+    // so the smallest `ρ` whose solve measures as a projection is used.
     let project = |held_g: &[bool], held_b: &[bool], make_backend: &mut F| -> Option<Vec<f64>> {
         let mut c_rows: Vec<Triplet> = Vec::new();
         let mut m = 0usize;
         let mut push_row = |row: &[(usize, f64)]| {
-            let free = || row.iter().filter(|&&(j, _)| !held_b[j]);
-            let nrm = free().fold(0.0_f64, |a, &(_, v)| a.max(v.abs()));
+            let nrm = row.iter().fold(0.0_f64, |a, &(_, v)| a.max(v.abs()));
             if nrm > 0.0 {
-                c_rows.extend(free().map(|&(j, v)| Triplet::new(m, j, v / nrm)));
+                c_rows.extend(row.iter().map(|&(j, v)| Triplet::new(m, j, v / nrm)));
                 m += 1;
             }
         };
@@ -2614,24 +2604,20 @@ where
                 push_row(row);
             }
         }
-        let start: Vec<f64> = u
-            .iter()
-            .zip(held_b)
-            .map(|(&v, &h)| if h { 0.0 } else { v })
-            .collect();
+        for (j, &h) in held_b.iter().enumerate() {
+            if h {
+                push_row(&[(j, 1.0)]);
+            }
+        }
         if m == 0 && !use_p {
-            return Some(start);
+            return Some(u.clone());
         }
         let dim = n + m;
         let factor = |rho: f64, make_backend: &mut F| {
             let mut entries: std::collections::BTreeMap<(usize, usize), f64> =
                 (0..n).map(|i| ((i, i), 1.0)).collect();
             if use_p {
-                for t in prob
-                    .p_lower
-                    .iter()
-                    .filter(|t| !held_b[t.row] && !held_b[t.col])
-                {
+                for t in &prob.p_lower {
                     let key = if t.row >= t.col {
                         (t.row, t.col)
                     } else {
@@ -2655,10 +2641,24 @@ where
             pounce_linsol::Factorization::new(dim as Index, airn, ajcn, vals, make_backend()).ok()
         };
         // `(I + P/δ)w + Cᵀμ = w_prev, Cw = ρμ`, twice, as in
-        // `constrained_recession_rescue`.
-        let solve = |fact: &mut pounce_linsol::Factorization| -> Option<Vec<f64>> {
-            let mut w = start.clone();
-            let mut on_rows = false;
+        // `constrained_recession_rescue`. Each answer is checked before it is
+        // used (gh#1386): a factorization that succeeds is not a projection.
+        // With dependent rows in `C` the last pivot is `−ρ` plus round-off, so
+        // at a `ρ` below round-off it is noise, and the solve returned `w ~ 0`
+        // or a `w` off by `1e-3` for a ray that was exact to `1e-11`. What
+        // makes `w` the projection of `w_prev` is `Cw = 0` and
+        // `w_prev − (I + P/δ)w ∈ range(Cᵀ)`, and both are measured here.
+        //
+        // `Cw = 0` is required, to round-off: it is what a wedge fails, whose
+        // rows are separated from dependent ones only by their `ε`. The
+        // stationarity residual `r` is returned instead. The projection is
+        // nonexpansive, so `w` is within `‖r‖` of it and a small `r` settles
+        // which `ρ` to believe, but a larger one does not condemn `w`: `P/δ`
+        // reaches `1e10`, and its round-off alone puts `r` at `1e-5` on a
+        // dense 250-variable QP whose `w` is good.
+        let solve = |fact: &mut pounce_linsol::Factorization| -> Option<(Vec<f64>, f64)> {
+            let mut w = u.clone();
+            let mut worst = 0.0_f64;
             for _ in 0..2 {
                 let mut rhs = vec![0.0; dim];
                 rhs[..n].copy_from_slice(&w);
@@ -2666,42 +2666,47 @@ where
                     return None;
                 }
                 let (next, mu) = rhs.split_at(n);
-                // Is the last `next` the projection of the first `w`? Each pass
-                // must be stationary, which bounds how far it is from a
-                // projection, since `(I + P/δ)⁻¹` restricted to `null(C)` does
-                // not expand; and the last one must sit on the rows.
                 let mut stat: Vec<f64> = next.iter().zip(&w).map(|(a, b)| a - b).collect();
                 if use_p {
-                    let pw = crate::ipm::p_mul_add_compensated(prob, next, vec![0.0; n]);
-                    for (s, v) in stat.iter_mut().zip(&pw) {
-                        *s += v / delta;
+                    let mut pw = vec![0.0; n];
+                    prob.p_mul(next, &mut pw);
+                    for (r, v) in stat.iter_mut().zip(&pw) {
+                        *r += v / delta;
                     }
                 }
-                let (mut cw, mut terms) = (vec![0.0; m], vec![0.0_f64; m]);
+                let mut cw = vec![0.0; m];
+                let mut cw_terms = vec![0.0; m];
                 for t in &c_rows {
                     stat[t.col] += t.val * mu[t.row];
                     cw[t.row] += t.val * next[t.col];
-                    terms[t.row] += (t.val * next[t.col]).abs();
+                    cw_terms[t.row] += (t.val * next[t.col]).abs();
                 }
-                let off = stat
+                if cw
                     .iter()
-                    .zip(held_b)
-                    .filter(|&(_, &h)| !h)
-                    .fold(0.0_f64, |a, (s, _)| a.max(s.abs()));
-                if off.is_nan() || off > CLEAN_PROJ_TOL {
+                    .zip(&cw_terms)
+                    .any(|(v, t)| v.abs() > PROJECTION_ROW_TOL * t.max(1.0))
+                {
                     return None;
                 }
-                on_rows = cw
-                    .iter()
-                    .zip(&terms)
-                    .all(|(v, t)| v.abs() <= CLEAN_ROW_TOL * (1.0 + t));
+                worst = worst.max(inf_norm(&stat));
                 w = next.to_vec();
             }
-            on_rows.then_some(w)
+            Some((w, worst))
         };
-        [1e-32, 1e-24, 1e-16, 1e-12]
-            .into_iter()
-            .find_map(|rho| factor(rho, make_backend).and_then(|mut f| solve(&mut f)))
+        // The first `ρ` whose residual is small, else the one with the least.
+        let mut best: Option<(Vec<f64>, f64)> = None;
+        for rho in [1e-32, 1e-24, 1e-16, 1e-12] {
+            let Some((w, stat)) = factor(rho, make_backend).and_then(|mut f| solve(&mut f)) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(_, least)| stat < *least) {
+                best = Some((w, stat));
+            }
+            if stat <= PROJECTION_STAT_TOL {
+                break;
+            }
+        }
+        best.map(|(w, _)| w)
     };
 
     // Hold what `u` leaves, project, and repeat with whatever the projection
@@ -2779,17 +2784,16 @@ where
 /// projected to (near) `0` and moves by about `1`.
 const CLEAN_MOVE_TOL: f64 = 1e-4;
 
-/// Largest stationarity residual of a cleaning projection, on a unit ray, that
-/// still counts as having computed it ([`ray_survives_cleaning`]). Well below
-/// [`CLEAN_MOVE_TOL`], which is what the projection is read against, and above
-/// the round-off of the `P/δ` block (`~1e-6`). A factorization that went
-/// through on a round-off pivot misses by `~1`.
-const CLEAN_PROJ_TOL: f64 = 1e-5;
 
-/// How closely a cleaned ray must sit on the (unit-scaled) rows it holds: the
-/// rounding of evaluating them, not a tolerance on leaving them. At a `ρ` too
-/// large for the rows, a wedge of slope `ε` is missed by about `ε`.
-const CLEAN_ROW_TOL: f64 = 1e-14;
+
+/// Stationarity residual at which [`ray_survives_cleaning`] stops looking for a
+/// better-conditioned projection: a tenth of [`CLEAN_MOVE_TOL`], so the error
+/// left in the move that is judged cannot decide it.
+const PROJECTION_STAT_TOL: f64 = 1e-5;
+
+/// Round-off allowed in a held row of the projected direction, relative to the
+/// larger of its terms and the unit ray.
+const PROJECTION_ROW_TOL: f64 = 1e-15;
 
 /// Most projections [`ray_survives_cleaning`] makes before giving up on a ray
 /// whose projection keeps leaving another constraint.

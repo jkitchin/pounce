@@ -16,19 +16,33 @@ changes.
   exists, in two situations:
   - An equality row that is a multiple or combination of others made the
     projection that checks a ray singular, and a round-off pivot then withdrew
-    a true ray. The projection is now checked before it is believed. The same
-    defect could pass a false ray: `min -x0` over `1e-10*x0 + x1 <= 1` beside a
-    duplicated row is bounded at `x0 = 1e10` and was reported unbounded.
+    a true ray. The gh#1386 fix below, which checks that projection before it
+    is believed, covers the active-set engine too, and a test now pins its
+    other branch: `min -x0` over `1e-10*x0 + x1 <= 1` beside a duplicated row
+    is bounded at `x0 = 1e10` and must not be reported unbounded. A problem
+    with a redundant row can still need the rescue below: the recession-ray
+    rescue now climbs its regularization until a direction certifies, where a
+    single fixed value failed to factor on a duplicated row.
   - Presolve's substitution can round an exactly singular `P`, which leaves no
     flat direction to certify. When the active-set solve of a presolved convex
     problem breaks down, the original problem is now solved with the remaining
     iteration and time budget. The CLI says so on a `Presolve:` line.
 
   A certified ray also now replaces an earlier attempt's `OptimalInaccurate`.
-  The interior-point engine shares the ray check and gains the same verdicts.
   Not covered: a `P` that is singular only before rounding (say, an integer
   matrix scaled by `0.01`) has real curvature near `1e-18` as stored, and can
   still end `NumericalFailure`.
+- **`qp-ipm` reports an unbounded LP as unbounded when an equality row is a
+  combination of others (gh#1386).** It returned `numerical_failure` (CLI
+  `ErrorInStepComputation`, 502) instead of `dual_infeasible`
+  (`DivergingIterates`, 300). The solve had found the ray; the last check on
+  it projects the ray onto the null space of the rows, and with dependent
+  rows that projection was read off a pivot that was pure round-off, so a
+  correct ray was rejected. Each projection is now verified before it is
+  used. Over 3000 random unbounded LPs per class, default options, wrong
+  statuses went from 69 to 0 with a repeated row, 70 to 0 with a combined row
+  and 4 to 0 with neither; 9000 bounded and 9000 infeasible LPs kept their
+  verdicts.
 - **Square systems with equations smaller than `tol` no longer end in `Error
   in step computation` at a point that solves them (gh#1385).** Success
   requires each equation to hold to 1% of its own right-hand side as well as
