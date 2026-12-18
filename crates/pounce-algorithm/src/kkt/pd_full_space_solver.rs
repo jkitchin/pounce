@@ -456,6 +456,16 @@ impl PdFullSpaceSolver {
                     _ => break,
                 }
             }
+            // A deadline that passed during the bisection declines here
+            // rather than paying for the landing factorization and the
+            // inverse iteration below (gh#1381).
+            if deadline_exceeded(data) {
+                tracing::debug!(target: "pounce::kkt",
+                    "negative-curvature probe: the wall-clock deadline passed while \
+                     bracketing the shift; declining (gh#1381)");
+                self.invalidate_aug_cache();
+                return None;
+            }
             // Land on the tightest shift known to factor, so the cached factor
             // the inverse iteration re-solves against is that one and `sol`
             // holds its first iterate.
@@ -526,6 +536,20 @@ impl PdFullSpaceSolver {
             }
             if step + 1 == NEG_CURV_INVERSE_ITERS {
                 break;
+            }
+            // Each back-solve against the factor costs about what a whole
+            // interior-point iteration's solve does, and the twenty of them
+            // ran unguarded: on gh#1381's 217k-row KKT system they were 2 s of
+            // post-convergence work past a `max_wall_time` that had already
+            // expired. Decline rather than return the best candidate so far:
+            // an escape taken after the deadline would only be undone by
+            // `honour_neg_curv_floor`, after more evaluations past the cap.
+            if deadline_exceeded(data) {
+                tracing::debug!(target: "pounce::kkt",
+                    "negative-curvature probe: the wall-clock deadline passed after \
+                     {} inverse iterations; declining (gh#1381)", step + 1);
+                self.invalidate_aug_cache();
+                return None;
             }
             seed.x.copy(&*sol.x);
             seed.s.copy(&*sol.s);

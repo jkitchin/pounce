@@ -19,6 +19,18 @@ changes.
   prune that drops nothing past it is reported as a cut-off. Only solves
   given `time_limit` are affected, and only when the deadline lands in such
   a reset (seen on x86).
+- **The negative-curvature check after convergence stops at
+  `max_wall_time` / `max_cpu_time` (gh#1381).** The gh#797 escape runs
+  after the convergence test passes. Its factorization ladder checked the
+  deadline. Its up to twenty back-solves and its trial-point evaluations did
+  not. On the 107k-variable relaxation of `watercontamination0303`, solved
+  from Python, those back-solves ran about 2 s past an expired 8 s cap. The
+  solve then returned Optimal. The back-solves, the escape's Hessian
+  evaluation and each trial step now check the deadline first. Once it has
+  passed, the escape declines and the converged point is returned with its
+  first-order certificate (`Solve_Succeeded`), as it would be with
+  `neg_curv_escapes=0`. Solves that finish within their time limit take the
+  same steps as before.
 
 ## [0.21.0] - 2026-12-17
 
