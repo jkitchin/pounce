@@ -182,6 +182,13 @@ fn node_c_is_certified_infeasible() {
 
 /// The engine, cold and unseeded — the route the driver used to fall into —
 /// stopped by its deadline still reports the iterations it ran.
+///
+/// Five limits, not one: where the deadline lands moves with the runner's
+/// speed. A deadline that passed inside a Schur reset (rank scan or inertia
+/// ladder) used to escape the pass as an error, and the entry point turned it
+/// into a cut-off reporting zero work. Measured on main at c2a05f8c, sweeping
+/// the limit from 0.1 to 2.1 s in 40 ms steps: 20 of 50 cut-offs read zero.
+/// One limit caught that on some runs and not others.
 #[test]
 fn a_time_limited_engine_solve_reports_its_iterations() {
     let prob = node_c();
@@ -194,15 +201,17 @@ fn a_time_limited_engine_solve_reports_its_iterations() {
         HessianInertia::Psd,
     );
     qopts.use_homotopy = false;
-    qopts.time_limit = Some(Duration::from_secs(2));
-    let mut solver = ParametricActiveSetSolver::new(backend());
-    let sol = solver
-        .solve(&native.problem(), None, &qopts)
-        .expect("soft outcome");
-    assert_eq!(sol.status, EngineStatus::TimeLimit);
-    assert!(
-        sol.stats.n_working_set_changes > 0,
-        "TimeLimit after {:?} with zero iterations reported",
-        sol.stats.time
-    );
+    for ms in [1000, 1250, 1500, 1750, 2000] {
+        qopts.time_limit = Some(Duration::from_millis(ms));
+        let mut solver = ParametricActiveSetSolver::new(backend());
+        let sol = solver
+            .solve(&native.problem(), None, &qopts)
+            .expect("soft outcome");
+        assert_eq!(sol.status, EngineStatus::TimeLimit, "limit {ms} ms");
+        assert!(
+            sol.stats.n_working_set_changes > 0,
+            "TimeLimit at a {ms} ms limit, after {:?}, with zero iterations reported",
+            sol.stats.time
+        );
+    }
 }

@@ -31,6 +31,14 @@ changes.
   first-order certificate (`Solve_Succeeded`), as it would be with
   `neg_curv_escapes=0`. Solves that finish within their time limit take the
   same steps as before.
+- **A time-limited active-set solve cut off inside a Schur reset reports the
+  work it did.** The reset's `DeadlineExpired` left the pass as an error,
+  and the entry point turned it into a `TimeLimit` with zero working-set
+  changes and zero refactorizations, at the caller's hint rather than the
+  pass's current point. The pass now returns the cut-off itself, as its own
+  per-iteration deadline check does. Sweeping the limit on the gh#1031
+  node LP from 0.1 to 2.1 s, 20 of 50 cut-offs read zero work before and
+  none do now. Solves without `time_limit` are unchanged.
 
 ## [0.21.0] - 2026-12-17
 
