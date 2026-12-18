@@ -66,9 +66,56 @@ has, and it fails loudly on a bad upload.
 ## GitHub Release
 
 Created **by hand** (`gh release create vX.Y.Z --notes-file <file>`); no workflow
-makes it. Body has historically been the matching `## [X.Y.Z]` section of
-CHANGELOG.md. A git tag alone does NOT create a Release, and creating a Release
+makes it. A git tag alone does NOT create a Release, and creating a Release
 does NOT trigger any workflow (nothing has an `on: release` trigger).
+
+### The Release body is a guide to the CHANGELOG, not a copy of it
+
+The body is written for a user deciding whether and how to upgrade. It is
+**never** the `## [X.Y.Z]` section of CHANGELOG.md pasted in. CHANGELOG.md
+is the full record (measurements, internals, investigation detail); the
+Release body points to it. v0.14.0 through v0.18.0 were written this way;
+v0.19.0 through v0.21.0 pasted the CHANGELOG section (v0.21.0: 1404 lines,
+82 entries) and drew gh#1383. Model a new body on
+<https://github.com/jkitchin/pounce/releases/tag/v0.18.0>:
+
+1. **One line of counts:** `POUNCE X.Y.Z: N commits and M merged pull
+   requests since A.B.C.` Commits: `git rev-list --no-merges --count
+   vA.B.C..vX.Y.Z`; merged PRs: `git log --merges --oneline vA.B.C..vX.Y.Z |
+   grep -c "Merge pull request"`. A cloud session's clone is shallow and
+   undercounts silently (v0.20.0..v0.21.0 read 307 commits against 372):
+   `git fetch --deepen=2000 origin` first, and cross-check the total against
+   `gh api repos/jkitchin/pounce/compare/vA.B.C...vX.Y.Z --jq .total_commits`
+   (which counts merges too).
+2. **One paragraph** saying what the release is about, in plain language.
+3. **A link to the full entry:** `The full entry for every change is in
+   [CHANGELOG.md](https://github.com/jkitchin/pounce/blob/vX.Y.Z/CHANGELOG.md#xyz---yyyy-mm-dd).
+   This is a guide to it.`
+4. **`## If you upgrade only for one thing`**: the one or two changes most
+   users should know about.
+5. **Sections by theme** (an engine, a frontend, solve quality, extending
+   and embedding, benchmarks), not by Keep-a-Changelog type. Fold related
+   CHANGELOG entries into one bullet; drop internal-only ones (test
+   harnesses, refactors, CI) unless a user would notice.
+6. **`## Known issues`**: regressions and limitations, and **breaking
+   changes** (Rust API struct fields and enum variants, changed defaults,
+   removed options) gathered in one place.
+7. **`## Install`**: the pip / cargo / docker block with the version.
+
+Size and style:
+
+- Each bullet one to three sentences: what changed for the user, and a
+  number when it is the point. The mechanism and the investigation stay in
+  CHANGELOG.md.
+- Aim for roughly 100 to 150 lines and under about 15k characters. A
+  release with more changes gets more aggressive folding, not a longer
+  body. If the draft is past 200 lines, cut.
+- Write issue and PR references as `#1234` (or `owner/repo#1234` for
+  another repository) so GitHub links them. `gh#1234` is the CHANGELOG's
+  convention and renders as dead text on a Release page.
+- Check the body against the CHANGELOG section before publishing: every
+  user-visible change is either in it or deliberately left to the link, and
+  every number in it matches the CHANGELOG.
 
 Attach the Claude Desktop extension: `make mcpb` writes
 `dist/pounce-studio-<v>.mcpb`, stamped with `python/pyproject.toml`'s version

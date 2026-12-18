@@ -194,8 +194,10 @@ was first swept 27 commits behind its tag, and 0.12.0 ran from a
    https://crates.io/me) — only needed for a local publish; CI uses the
    `CARGO_REGISTRY_TOKEN` secret (see Automation below).
 2. Move the CHANGELOG's `## [Unreleased]` entries under a new
-   `## [X.Y.Z] - YYYY-MM-DD` heading. That section becomes the GitHub
-   Release body.
+   `## [X.Y.Z] - YYYY-MM-DD` heading. The GitHub Release body is a
+   curated guide to that section, **not** the section itself: see "The
+   Release body is a guide to the CHANGELOG" in
+   `.claude/skills/release/SKILL.md` (gh#1383).
 3. Bump the workspace version in `Cargo.toml` (root `[workspace.package]` and
    every entry in `[workspace.dependencies]` that points at one of our crates
    — they must all match the new version) **and** the two PyPI projects
