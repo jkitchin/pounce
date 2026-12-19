@@ -889,16 +889,19 @@ across kappa from 8 to 1024 on the measured set.
 
 Three things bound what this can do:
 
-* **Only the strict test reads it.** `constr_viol` is still checked
-  against `constr_viol_tol` (default `1e-4`) on the full, unfloored
-  residual, so nothing the floor forgives can exceed the feasibility
-  tolerance you set — however large your data grows.
+* **The strict test and the infeasibility verdict read it, all rows or
+  none.** A `constr_viol` above `constr_viol_tol` is forgiven only when
+  *every* row sits at or below its own floor.
 * **The acceptable-level band keeps the raw error.** It sits two decades
   above `tol`, clear of any realistic quantum.
-* **It cannot rescue an infeasible model.** On a model with no feasible
-  point the filter and restoration phase reach a verdict on their own
-  criteria; the floor only ever participates at a point the rest of the
-  algorithm already believes is converged.
+* **A diverging iterate cannot raise it.** The placement floor is
+  proportional to `‖x‖∞`, but only as far as the model's own data
+  accounts for that size: its variable bounds, and each row's right-hand
+  side (less any constant inside the constraint) over its gradient. Past
+  that it forgives at most `1e-4`, or `constr_viol_tol` if you set that
+  smaller. Contradictory constraints whose iterates run off to `1e15`
+  are therefore still reported as violated. Very wide placeholder bounds
+  (`±1e15`) do count as data; leave such variables unbounded instead.
 
 Set `primal_noise_floor_kappa = 0` to switch the floor off and restore
 upstream Ipopt's bare-absolute primal term exactly.

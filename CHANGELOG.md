@@ -38,6 +38,18 @@ changes.
   (`acceptable_iter`, 15 by default) at a true noise floor. On macOS/arm64 the
   10-variable dense quadratic of gh#1016 with L-BFGS ended
   `Solved_To_Acceptable_Level` and now ends `Solve_Succeeded`.
+- **Contradictory constraints are no longer certified optimal when the iterate
+  diverges** (gh#1394). The strict convergence test forgives a constraint
+  residual below the row's floating-point noise floor, and that floor grew with
+  `‖x‖` without limit: on a small QP requiring both `a'x <= 5` and `a'x >= 7`,
+  the iterate ran off to `2e15` and the solve returned `Solve_Succeeded` at a
+  point violated by 2. The floor now follows `‖x‖` only as far as the model's
+  own variable bounds and right-hand sides account for, and forgives at most
+  `1e-4` past that, or `constr_viol_tol` if that is smaller. Models whose
+  constraints are written at a large scale (gh#528, gh#590) keep their
+  certificates. Some models where only the objective is large can lose theirs
+  and end at `Maximum_Iterations_Exceeded` instead: 96 of 1000 random ones now
+  fail, against 88 before (see `dev-notes/known-limitations.md`).
 - **Feasible models with very large right-hand sides are no longer reported
   `Infeasible_Problem_Detected`.** Restoration minimizes the violation plus a
   proximity term that pulls toward its starting point. With the nearest
