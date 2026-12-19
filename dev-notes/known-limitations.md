@@ -1680,6 +1680,71 @@ in the benchmark data root (`macmpec/`).
 
 ---
 
+## NLP: some models where only the objective is large lose their certificate (gh#1394)
+
+### What is worse
+
+The strict convergence test forgives a constraint residual below the row's
+floating-point noise floor, which grows with `‖x‖∞`. Since gh#1394 the floor
+follows `‖x‖∞` only as far as the variable bounds and the rows' constant terms
+account for that size, and past it forgives at most
+`min(1e-4, constr_viol_tol)`. On a homogeneous row `g'x <= 0` with an objective
+written at `1e6` to `1e12`, nothing in the constraints explains the size of
+`x`, so honest rounding above `1e-4` now counts as a violation.
+
+### How big
+
+1000 random QPs: 2 to 4 free variables, integer data, the linear objective
+term scaled by `1e6` to `1e12`, one row `g'x <= 0`, from `x = 0`, through
+`pounce.minimize`:
+
+- Failures go from 88 to 96. The 8 new ones (seeds 339, 512, 618, 710, 759,
+  831, 836, 893) go from `Solve_Succeeded` to `Maximum_Iterations_Exceeded`.
+- All 8 have `‖x‖∞` between `2.5e11` and `7.3e12` and return the same point as
+  before, to about 15 digits. Only the status and the iteration count change.
+- Five of the 8 already took 3000 iterations. The other three took about 70
+  and now run to the limit.
+
+In the same test 203 wrong certificates on 2000 contradictory models became 0,
+which is why the cost is accepted. Models whose right-hand sides are large too
+are unchanged: 1000 of 1000 results identical.
+
+### What was tried
+
+Forgiving nothing past the size the data accounts for lost 4% of such solves.
+The `1e-4` allowance is what brings that down to 0.8%. A larger allowance wins
+more back, but a contradictory model whose gap is below it can then be
+certified. Very wide placeholder bounds (`±1e15`) are read as data and still
+raise the floor (`primal_noise_floor_kappa` in `docs/src/options.md`).
+
+A candidate not tried is to let the size of the objective's data justify `x`,
+as the bounds and rows do. It has to tell these models from the gh#1394 ones,
+which also have an objective gradient and diverge along it.
+
+### How to tell whether a fix works
+
+The 8 seeds should certify again while both contradictory kinds stay at 0. The
+tests are `issue_1394_noise_floor_diverging_iterate.rs`, and
+`the_placement_floor_only_follows_an_x_the_data_accounts_for` with its
+neighbours in `ipopt_cq.rs`. `scripts/sweep-fixtures.sh` diffs empty across
+this change, so it is no evidence about either side.
+
+To regenerate the models, for `seed` in `0..1000`:
+
+```python
+r = np.random.default_rng(seed)
+n = int(r.integers(2, 5)); k = int(r.integers(1, n + 1))
+B = r.integers(-2, 3, (k, n)).astype(float)
+c = r.integers(-9, 10, n).astype(float)
+g = r.integers(-9, 10, n).astype(float)
+if not g.any(): g[0] = 1
+r.integers(-9, 10); r.integers(1, 4)   # drawn, unused here
+P = B.T @ B + np.eye(n); c = c * 10.0 ** r.integers(6, 13)
+# min 0.5 x'Px + c'x  s.t.  -g'x >= 0, from zeros, jac given
+```
+
+---
+
 ## NLP: qcqp1500-1c hits the CPU limit at the default
 
 *Not tracked. This entry is what remains of gh#1098, which was closed on

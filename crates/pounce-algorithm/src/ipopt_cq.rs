@@ -62,7 +62,9 @@ pub const ROW_NOISE_KAPPA: Number = 64.0;
 const X_NOISE_REFERENCE_MIN: Number = 1e4;
 
 /// Most residual the placement floor forgives on the part of `‖x‖_∞` the data
-/// does **not** account for (gh#1394): the default `constr_viol_tol`.
+/// does **not** account for (gh#1394): the default `constr_viol_tol`. A
+/// smaller `constr_viol_tol` lowers it, because naming a tolerance asks for
+/// that standard (gh#983); a larger one does not raise it.
 ///
 /// A large `x` with nothing in the constraints to explain it is not always a
 /// divergence. With a homogeneous row `g'x <= 0` and an objective written at
@@ -163,6 +165,9 @@ pub struct IpoptCalculatedQuantities {
     /// Largest `‖x‖_∞` the primal noise floor may be built from (gh#1394).
     /// `None` — no cap — until [`Self::anchor_primal_noise_reference`] runs.
     x_noise_reference: Option<Number>,
+    /// Most residual the placement floor forgives past that size:
+    /// `min(UNJUSTIFIED_RESIDUAL_MAX, constr_viol_tol)`, set with it.
+    unjustified_residual_max: Number,
 }
 
 /// Helper: convert `Box<dyn Vector>` to `Rc<dyn Vector>`. Cheap; the
@@ -359,6 +364,7 @@ impl IpoptCalculatedQuantities {
             curr_grad_lag_x_cache: RefCell::new(Cache::new(1)),
             curr_grad_lag_s_cache: RefCell::new(Cache::new(1)),
             x_noise_reference: None,
+            unjustified_residual_max: UNJUSTIFIED_RESIDUAL_MAX,
         }
     }
 
@@ -1677,11 +1683,14 @@ impl IpoptCalculatedQuantities {
     /// Read at the **start** because a nonlinear row's gradient can vanish as
     /// `x` diverges, which would hand the divergence its own justification.
     ///
+    /// `constr_viol_tol` is the solve's feasibility tolerance. Where it is
+    /// tighter than [`UNJUSTIFIED_RESIDUAL_MAX`] it takes that limit's place.
+    ///
     /// Set once per instance. The relative measures keep the raw
     /// [`Self::row_noise_floor`]: there a floor makes a row *abstain*, and
     /// whether a declared magnitude is resolvable at the current iterate is
     /// exactly the question they ask.
-    pub fn anchor_primal_noise_reference(&mut self) {
+    pub fn anchor_primal_noise_reference(&mut self, constr_viol_tol: Number) {
         if self.x_noise_reference.is_some() || self.data.borrow().curr.is_none() {
             return;
         }
@@ -1742,6 +1751,7 @@ impl IpoptCalculatedQuantities {
             }
         }
         self.x_noise_reference = Some(reference);
+        self.unjustified_residual_max = UNJUSTIFIED_RESIDUAL_MAX.min(constr_viol_tol);
     }
 
     /// Per-row floor for [`Self::curr_primal_infeasibility_above_noise`]:
@@ -1761,7 +1771,7 @@ impl IpoptCalculatedQuantities {
         // for the relative measures that share that helper.
         let rescale = kappa / ROW_NOISE_KAPPA;
         // The part of `‖x‖_∞` the model's data accounts for. Past it the floor
-        // stops at `UNJUSTIFIED_RESIDUAL_MAX` (gh#1394).
+        // stops at `unjustified_residual_max` (gh#1394).
         let x_amax = self.curr_iv().x.amax();
         let justified = match self.x_noise_reference {
             Some(reference) if x_amax > reference => reference / x_amax,
@@ -1778,7 +1788,7 @@ impl IpoptCalculatedQuantities {
                     .unwrap_or(0.0);
                 let uncapped = from_placement * rescale;
                 let from_placement =
-                    (uncapped * justified).max(uncapped.min(UNJUSTIFIED_RESIDUAL_MAX));
+                    (uncapped * justified).max(uncapped.min(self.unjustified_residual_max));
                 let from_formation = magnitude
                     .and_then(|m| m.get(i))
                     .map_or(0.0, |&m| kappa * Number::EPSILON * m);
@@ -2820,10 +2830,15 @@ impl IpoptCalculatedQuantities {
     /// term can take already exceeds the default `tol = 1e-8`. Judging that
     /// term absolutely there asks for a residual no iterate can represent.
     ///
-    /// Read only by the **strict** convergence gate, which pairs it with the
-    /// unscaled `constr_viol_tol` test on the full, unfloored residual — so
-    /// what this admits is bounded by the user's own feasibility tolerance,
-    /// never by the noise floor alone.
+    /// Read by the **strict** convergence gate and by the final statistic
+    /// reported beside it. `constr_viol_tol` does **not** bound what it
+    /// admits: the gate also tests the full, unfloored unscaled violation
+    /// against that tolerance, but when every row sits at or below its own
+    /// floor the violation passes whatever its size (gh#590). What bounds it
+    /// there is the floor, and the cap on the floor's `‖x‖_∞`
+    /// ([`Self::anchor_primal_noise_reference`], gh#1394). The infeasibility
+    /// verdict reads the same per-row floor through
+    /// [`Self::curr_primal_infeasibility_above_noise`].
     ///
     /// `kappa` is the safety factor on the per-row floor —
     /// [`ROW_NOISE_KAPPA`] by default, from the `primal_noise_floor_kappa`
@@ -4524,6 +4539,7 @@ mod tests {
         let diverged_by = |anchored: &IpoptCalculatedQuantities, residual: Number| {
             let mut cq = fixture_with_x(MockNlp::new().with_c(residual), &[4.0, 1e15]);
             cq.x_noise_reference = anchored.x_noise_reference;
+            cq.unjustified_residual_max = anchored.unjustified_residual_max;
             cq.curr_primal_infeasibility_above_noise(ROW_NOISE_KAPPA)
         };
 
@@ -4533,7 +4549,7 @@ mod tests {
         let mut cq = start(MockNlp::new().with_c(2.0));
         assert_eq!(diverged(&cq), 0.0);
         // `O(1)` data: the residual counts, in full.
-        cq.anchor_primal_noise_reference();
+        cq.anchor_primal_noise_reference(1e-4);
         assert_eq!(cq.x_noise_reference, Some(X_NOISE_REFERENCE_MIN));
         assert_eq!(diverged(&cq), 2.0);
         // Unexplained size still buys a residual no larger than a feasibility
@@ -4543,9 +4559,30 @@ mod tests {
 
         // The row is written at that size, so the floor may follow `x` there.
         let mut cq = start(MockNlp::new().with_c(1e15));
-        cq.anchor_primal_noise_reference();
+        cq.anchor_primal_noise_reference(1e-4);
         assert!(cq.x_noise_reference.unwrap() >= 1e15);
         assert_eq!(diverged(&cq), 0.0);
+    }
+
+    /// gh#1394: a tightened `constr_viol_tol` is the standard that was asked
+    /// for, so a residual between it and `1e-4` is not forgiven on an `x` the
+    /// data does not account for. Loosening it buys nothing past `1e-4`, and a
+    /// size the data does account for is arithmetic at any tolerance.
+    #[test]
+    fn a_tightened_constr_viol_tol_lowers_what_unexplained_size_forgives() {
+        let above = |start_c: Number, tol: Number, residual: Number| {
+            let mut start = fixture_with_x(MockNlp::new().with_c(start_c), &[4.0, 1.0]);
+            start.anchor_primal_noise_reference(tol);
+            let mut cq = fixture_with_x(MockNlp::new().with_c(residual), &[4.0, 1e15]);
+            cq.x_noise_reference = start.x_noise_reference;
+            cq.unjustified_residual_max = start.unjustified_residual_max;
+            cq.curr_primal_infeasibility_above_noise(ROW_NOISE_KAPPA)
+        };
+        assert_eq!(above(2.0, 1e-4, 1e-6), 0.0);
+        assert_eq!(above(2.0, 1e-8, 1e-6), 1e-6);
+        assert_eq!(above(2.0, 1e-8, 0.9e-8), 0.0);
+        assert_eq!(above(2.0, 1e-2, 1e-3), 1e-3);
+        assert_eq!(above(1e15, 1e-8, 1e-6), 0.0);
     }
 
     /// The start is not a source of scale: `d = x0` is affine with `d >= 1`,
@@ -4553,7 +4590,7 @@ mod tests {
     #[test]
     fn a_diverged_starting_point_does_not_justify_itself() {
         let mut cq = fixture_with_x(MockNlp::new().with_c(1e15 + 4.0), &[1e15, 4.0]);
-        cq.anchor_primal_noise_reference();
+        cq.anchor_primal_noise_reference(1e-4);
         assert_eq!(cq.x_noise_reference, Some(X_NOISE_REFERENCE_MIN));
     }
 

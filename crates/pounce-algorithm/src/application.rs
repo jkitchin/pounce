@@ -7896,9 +7896,9 @@ impl IpoptApplication {
                 // in floating point — so on a model whose constraint values run
                 // to `~1e8` the summary can report an error above `tol` beside
                 // `EXIT: Optimal Solution Found`. The gap is exactly the part
-                // of the residual that is quantisation noise, and it is bounded
-                // by `constr_viol_tol`, which is still tested here on the full
-                // unfloored residual. Reporting is deliberately left on the raw
+                // of the residual that is quantisation noise. `constr_viol_tol`
+                // does not bound it when every row is at its own floor
+                // (gh#590); the cap on that floor does (gh#1394). Reporting is deliberately left on the raw
                 // value: it is the honest measurement, and at these magnitudes
                 // the default `bound_relax_factor = 1e-8` has already moved
                 // every bound by orders of magnitude more than the floor

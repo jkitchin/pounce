@@ -898,9 +898,10 @@ Three things bound what this can do:
   proportional to `‖x‖∞`, but only as far as the model's own data
   accounts for that size: its variable bounds, and each row's right-hand
   side (less any constant inside the constraint) over its gradient. Past
-  that it forgives at most `1e-4`. Contradictory constraints whose
-  iterates run off to `1e15` are therefore still reported as violated. Very wide placeholder bounds (`±1e15`) do count as
-  data; leave such variables unbounded instead.
+  that it forgives at most `1e-4`, or `constr_viol_tol` if you set that
+  smaller. Contradictory constraints whose iterates run off to `1e15`
+  are therefore still reported as violated. Very wide placeholder bounds
+  (`±1e15`) do count as data; leave such variables unbounded instead.
 
 Set `primal_noise_floor_kappa = 0` to switch the floor off and restore
 upstream Ipopt's bare-absolute primal term exactly.

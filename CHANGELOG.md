@@ -18,8 +18,11 @@ changes.
   the iterate ran off to `2e15` and the solve returned `Solve_Succeeded` at a
   point violated by 2. The floor now follows `‖x‖` only as far as the model's
   own variable bounds and right-hand sides account for, and forgives at most
-  `1e-4` past that. Models written at a
-  large scale (gh#528, gh#590) keep their certificates.
+  `1e-4` past that, or `constr_viol_tol` if that is smaller. Models whose
+  constraints are written at a large scale (gh#528, gh#590) keep their
+  certificates. Some models where only the objective is large can lose theirs
+  and end at `Maximum_Iterations_Exceeded` instead: 96 of 1000 random ones now
+  fail, against 88 before (see `dev-notes/known-limitations.md`).
 
 ## [0.22.0] - 2026-12-18
 
