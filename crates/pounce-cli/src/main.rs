@@ -4125,9 +4125,7 @@ fn run_convex_qp(
     let t0 = std::time::Instant::now();
     use pounce_convex::HessianInertia;
     use pounce_convex::active_set::solve_qp_active_set_inertia;
-    use pounce_convex::presolve::{
-        FixpointExit, ImpliedBounds, PresolveOutcome, presolve_until_with,
-    };
+    use pounce_convex::presolve::{FixpointExit, ImpliedBounds, PresolveOutcome, presolve_for};
     use pounce_convex::{QpOptions, QpStatus, solve_qp_ipm, solve_qp_ipm_debug};
 
     // What the classifier found out about `P`, handed to the engine rather than
@@ -4368,10 +4366,13 @@ fn run_convex_qp(
             } else {
                 ImpliedBounds::Drop
             };
-            presolve_until_with(
+            // gh#1395: `qp_opts` says whether crossover follows, in which case
+            // presolve does not fold the LP.
+            presolve_for(
                 &qp,
                 convex_opts.time_limit.and_then(|l| t0.checked_add(l)),
                 implied,
+                &qp_opts,
             )
         };
         match outcome {

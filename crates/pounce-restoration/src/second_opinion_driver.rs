@@ -40,7 +40,7 @@ use pounce_algorithm::application::{
 };
 use pounce_algorithm::infeasibility_saddle::SADDLE_ESCAPE_RUNG_LABEL;
 use pounce_algorithm::second_opinion::{
-    PRESOLVE_RUNG_LABEL, SecondOpinionAvailability, SecondOpinionTrigger,
+    PRESOLVE_RUNG_LABEL, SecondOpinionAvailability, SecondOpinionTrigger, adaptive_restart_rung,
     resolve_scaling_retry_outcome, scaling_retry_promoted, second_opinion_budget_factor,
     second_opinion_rungs,
 };
@@ -217,8 +217,12 @@ impl SecondOpinionOutcome {
     }
 }
 
-/// Re-solve a failed solve along up to four different trajectories, and
-/// promote one only if it converges.
+/// Re-solve a failed solve along several different trajectories, one at a
+/// time, and promote one only if it converges.
+///
+/// The rungs are known before the first runs, with one exception: a
+/// `mu_strategy=adaptive` rung that ends `Restoration_Failed` can add
+/// [`adaptive_restart_rung`] to the end.
 ///
 /// On a square, equality-only, constant-objective model a fifth stage
 /// follows the option rungs when all of them fail:
@@ -239,7 +243,7 @@ impl SecondOpinionOutcome {
 /// silently.
 ///
 /// **Not for multi-start drivers.** A failed start is routine in a multi-start
-/// search, and paying up to four extra solves per failed start multiplies
+/// search, and paying several extra solves per failed start multiplies
 /// cost for no benefit — `solve_nlp_batch` and the CLI's `minima` search
 /// deliberately do not call this.
 pub fn run_second_opinion_ladder(
@@ -291,10 +295,9 @@ pub fn run_second_opinion_ladder(
         None
     };
     avail.baseline_saddle_escape_found = saddle_escape.is_some();
-    // Read before `avail` moves into the rung list: the presolve probe below
-    // is gated on rung 6's own switch.
+    // The presolve probe below is gated on rung 6's own switch.
     let presolve_probe_enabled = avail.presolve_retry_enabled;
-    let rungs = second_opinion_rungs(avail);
+    let mut rungs = second_opinion_rungs(avail);
     // The last stage, for a square constant-objective model only: solve
     // `c(x) = 0` directly once every option rung has failed. Probed before
     // anything runs, because a budget exit with no option rung reaches the
@@ -424,7 +427,11 @@ pub fn run_second_opinion_ladder(
     // identical copies of it. Cleared unconditionally after the loop — there
     // is one exit path, the promoting rung `break`s to it.
     app.set_in_retry_sequence(true);
-    for rung in &rungs {
+    // By index, because a rung's result can add one to the end
+    // (`adaptive_restart_rung`).
+    let mut next = 0;
+    while let Some(rung) = rungs.get(next).cloned() {
+        next += 1;
         // Undo the previous rung before applying this one. The ladder tests
         // one difference from the *baseline* at a time (gh #524), and the
         // baseline includes which knobs the caller left **unset** — writing
@@ -568,6 +575,7 @@ pub fn run_second_opinion_ladder(
             "pounce: {} re-solve did not recover ({retry_status:?}).",
             rung.label
         ));
+        rungs.extend(adaptive_restart_rung(&avail, &rung, retry_status));
     }
     app.set_in_retry_sequence(false);
     gate.borrow().set_start_override(None);

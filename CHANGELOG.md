@@ -9,8 +9,35 @@ changes.
 
 ## [Unreleased]
 
-### Fixed
+### Added
+- `pounce_convex::presolve::presolve_for`: `presolve_until_with` for a solve
+  under given `QpOptions`. It skips the LP fold when `crossover` is set.
 
+### Fixed
+- `qp_crossover=yes` returns a vertex again on an LP with interchangeable
+  columns (gh#1395). Since 0.21 (gh#1246) presolve folded such an LP first,
+  crossover ran on the folded problem, and the point that came back was the
+  average over each class: ten identical columns with `Σx ≥ 1` gave `x = 0.1`
+  everywhere, under a `Crossover: ... vertex accepted` line. Presolve no longer
+  folds when crossover is on, in the CLI, `solve_qp`, the C interface and
+  `ConvexPresolveSession`. The objective was right throughout. Solves without
+  crossover still fold.
+- The second-opinion ladder no longer drops a lead its adaptive rung found.
+  When a local-infeasibility verdict is re-solved with `mu_strategy=adaptive`
+  and that re-solve ends `Restoration_Failed`, the ladder now adds a last
+  re-solve with `mu_strategy=adaptive` and `start_point_perturbation=1e-2`
+  together, as a run that set `adaptive` itself already got. `cresc4` with
+  `hessian_approximation=limited-memory mu_strategy=monotone` was reported
+  infeasible on macOS/arm64 and now solves (0.8718975). A failing solve whose
+  adaptive rung ends that way can cost one more re-solve; others are unchanged.
+- A solve that finds its objective limited by round-off late no longer stops
+  almost at once at the acceptable level. The rule that ends such a solve after
+  a window without a new lowest error (gh#1373) also counted iterations from
+  before the noise-limited mode turned on, so the mode got too little time to
+  finish. Only iterations in the mode count now, which can add up to one window
+  (`acceptable_iter`, 15 by default) at a true noise floor. On macOS/arm64 the
+  10-variable dense quadratic of gh#1016 with L-BFGS ended
+  `Solved_To_Acceptable_Level` and now ends `Solve_Succeeded`.
 - **Contradictory constraints are no longer certified optimal when the iterate
   diverges** (gh#1394). The strict convergence test forgives a constraint
   residual below the row's floating-point noise floor, and that floor grew with
