@@ -462,11 +462,13 @@ impl OptErrorConvCheck {
     /// aggregate has already granted. That is exactly what happened here.
     ///
     /// The relaxation is confined to the all-noise case — one resolvable row
-    /// anywhere and the raw comparison stands — and it cannot fabricate a
-    /// success on a genuinely infeasible model: such a model's violation is
-    /// pinned at its infeasibility gap, orders above `eps ·` the row's own
-    /// magnitude, so the accessor returns a positive value and nothing here
-    /// engages. The scale-relative veto below is untouched and still sees the
+    /// anywhere and the raw comparison stands. On a genuinely infeasible model
+    /// the violation is pinned at its infeasibility gap while the iterate may
+    /// diverge, so what keeps the gap above the floor is the cap on `‖x‖` in
+    /// [`IpoptCalculatedQuantities::anchor_primal_noise_reference`]; without
+    /// it contradictory rows were certified optimal (gh#1394), and the
+    /// scale-relative veto did not catch them, its own floor having risen past
+    /// the declared magnitude too. That veto below is untouched and still sees the
     /// raw `rel_viol`. `primal_noise_floor_kappa = 0` opts out, as it does for
     /// the aggregate.
     fn primal_component_passes(&self, constr_viol: Number, primal_resolvable: bool) -> bool {

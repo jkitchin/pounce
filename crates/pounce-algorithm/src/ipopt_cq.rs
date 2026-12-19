@@ -52,6 +52,30 @@ use std::rc::Rc;
 /// inside the band from either edge.
 pub const ROW_NOISE_KAPPA: Number = 64.0;
 
+/// `‖x‖_∞` every model is allowed before the placement floor asks its data to
+/// justify more (gh#1394); see
+/// [`IpoptCalculatedQuantities::anchor_primal_noise_reference`].
+///
+/// At a row gradient of `1` it puts the placement floor at `1.4e-10`, below
+/// every default tolerance, so on such a row the allowance alone can forgive
+/// nothing. A row of gradient `1e8` (gh#590's) still gets `1.4e-2`.
+const X_NOISE_REFERENCE_MIN: Number = 1e4;
+
+/// Most residual the placement floor forgives on the part of `‖x‖_∞` the data
+/// does **not** account for (gh#1394): the default `constr_viol_tol`.
+///
+/// A large `x` with nothing in the constraints to explain it is not always a
+/// divergence. With a homogeneous row `g'x <= 0` and an objective written at
+/// `1e8`, the optimum is out there and the residual is honest rounding,
+/// `eps · ‖x‖`; withholding the floor altogether lost 4% of such solves. What
+/// separates the two is the size of what is being forgiven.
+const UNJUSTIFIED_RESIDUAL_MAX: Number = 1e-4;
+
+/// Headroom on the size of `x` a row asks for, `|b_i| / max_j |∂g_i/∂x_j|`: the
+/// least `‖x‖_∞` that can carry the row alone, where a solution splits it over
+/// terms that partly cancel.
+const X_NOISE_REFERENCE_ROW_HEADROOM: Number = 100.0;
+
 /// Headroom on the representability floor `calculate_safe_slack` puts under a
 /// slack so that `Σ = z/s` stays inside the double range (gh#655).
 ///
@@ -135,6 +159,10 @@ pub struct IpoptCalculatedQuantities {
     // key unchanged.
     curr_grad_lag_x_cache: RefCell<Cache<Rc<dyn Vector>>>,
     curr_grad_lag_s_cache: RefCell<Cache<Rc<dyn Vector>>>,
+
+    /// Largest `‖x‖_∞` the primal noise floor may be built from (gh#1394).
+    /// `None` — no cap — until [`Self::anchor_primal_noise_reference`] runs.
+    x_noise_reference: Option<Number>,
 }
 
 /// Helper: convert `Box<dyn Vector>` to `Rc<dyn Vector>`. Cheap; the
@@ -330,6 +358,7 @@ impl IpoptCalculatedQuantities {
             curr_sigma_s_cache: RefCell::new(Cache::new(1)),
             curr_grad_lag_x_cache: RefCell::new(Cache::new(1)),
             curr_grad_lag_s_cache: RefCell::new(Cache::new(1)),
+            x_noise_reference: None,
         }
     }
 
@@ -1545,7 +1574,9 @@ impl IpoptCalculatedQuantities {
     /// and the linear solve's conditioning):
     ///
     /// * **Placing `x`** — [`Self::row_noise_floor`], `eps · ‖x‖_∞` passed
-    ///   through the row at `max_j |∂g_i/∂x_j|`. A row whose Jacobian is
+    ///   through the row at `max_j |∂g_i/∂x_j|`, with `‖x‖_∞` capped at what
+    ///   the model's data accounts for, so a diverging iterate cannot raise
+    ///   its own floor ([`Self::anchor_primal_noise_reference`]). A row whose Jacobian is
     ///   empty gets `INFINITY` there, meaning "abstain", which is the safe
     ///   direction for the *relative* measures that floor was written for and
     ///   the unsafe one here — silencing a constant row `0 = b` would forgive
@@ -1617,6 +1648,102 @@ impl IpoptCalculatedQuantities {
         c_above.max(d_above)
     }
 
+    /// Record, at the starting point, how large an `x` this model's own data
+    /// accounts for. The primal noise floor is built from no more than that
+    /// (gh#1394).
+    ///
+    /// The placement floor is `eps · ‖x‖_∞` through the row, and it is right
+    /// about the arithmetic at *any* `x`. What it cannot tell is why `x` is
+    /// that large. On a model written at `1e10` the solution lives there and
+    /// the residual is the quantum of the problem. On a model with data
+    /// `O(1)` whose rows contradict each other the iterate diverges, the floor
+    /// rises with it, and once it passes the infeasibility gap the violation
+    /// is "noise": `a'x <= 5, a'x >= 7` was certified optimal at
+    /// `‖x‖ = 2e15`, violated by `2`.
+    ///
+    /// So the size has to be justified by something that does not move with
+    /// the iterate: the largest of [`X_NOISE_REFERENCE_MIN`], the finite
+    /// variable bounds, and, over the rows, [`X_NOISE_REFERENCE_ROW_HEADROOM`]
+    /// times the `‖x‖` row `i` asks for, `|b_i - k_i| / max_j |∂g_i/∂x_j|`,
+    /// where `k_i = g_i(x_0) - ∇g_i(x_0)'x_0` is the row's constant term.
+    ///
+    /// `k_i` is not a refinement. `pounce.minimize` hands over `h - Gx >= 0`,
+    /// whose declared bound is `0` at every data scale; reading the bound
+    /// alone capped feasible models written at `1e6` and up. With it, where
+    /// the constant is written does not matter, and for an affine row neither
+    /// does `x_0` — so a solve restarted from a diverged point does not inherit
+    /// that point's scale. `dc_i` is on both sides, so row scaling cancels.
+    ///
+    /// Read at the **start** because a nonlinear row's gradient can vanish as
+    /// `x` diverges, which would hand the divergence its own justification.
+    ///
+    /// Set once per instance. The relative measures keep the raw
+    /// [`Self::row_noise_floor`]: there a floor makes a row *abstain*, and
+    /// whether a declared magnitude is resolvable at the current iterate is
+    /// exactly the question they ask.
+    pub fn anchor_primal_noise_reference(&mut self) {
+        if self.x_noise_reference.is_some() || self.data.borrow().curr.is_none() {
+            return;
+        }
+        let x = Rc::clone(&self.curr_iv().x);
+        let mut reference = X_NOISE_REFERENCE_MIN;
+        {
+            let nlp = self.nlp.borrow();
+            let x_bound = nlp.x_l().amax().max(nlp.x_u().amax());
+            if x_bound.is_finite() {
+                reference = reference.max(x_bound);
+            }
+        }
+        // `magnitude` is `|b_i - k_i|`, one entry per row of `jac`.
+        let mut fold = |jac: &dyn Matrix, magnitude: &dyn Vector| {
+            let mut rows = magnitude.make_new();
+            jac.compute_row_amax(&mut *rows, true);
+            let (Some(rows), Some(mag)) = (
+                rows.as_any().downcast_ref::<DenseVector>(),
+                magnitude.as_any().downcast_ref::<DenseVector>(),
+            ) else {
+                return;
+            };
+            if !rows.is_initialized() || !mag.is_initialized() {
+                return;
+            }
+            for (a, b) in rows.expanded_values().iter().zip(mag.expanded_values()) {
+                let implied = X_NOISE_REFERENCE_ROW_HEADROOM * b.abs() / a;
+                if *a > 0.0 && implied.is_finite() {
+                    reference = reference.max(implied);
+                }
+            }
+        };
+        // `c` is already the residual, right-hand side subtracted.
+        let c = self.curr_c();
+        if c.dim() > 0 {
+            let jac = self.curr_jac_c();
+            let mut k = c.make_new();
+            k.copy(&*c);
+            jac.mult_vector(-1.0, &*x, 1.0, &mut *k);
+            fold(&*jac, &*k);
+        }
+        let d = self.curr_d();
+        if d.dim() > 0 {
+            let jac = self.curr_jac_d();
+            let mut k = d.make_new();
+            k.copy(&*d);
+            jac.mult_vector(-1.0, &*x, 1.0, &mut *k);
+            let nlp = self.nlp.borrow();
+            // Each side on its own: a row is free to have only one.
+            for (p, bound) in [(nlp.pd_l(), nlp.d_l()), (nlp.pd_u(), nlp.d_u())] {
+                let mut gap = bound.make_new();
+                gap.copy(bound);
+                p.trans_mult_vector(-1.0, &*k, 1.0, &mut *gap);
+                let mut mag = d.make_new();
+                mag.set(0.0);
+                p.mult_vector(1.0, &*gap, 0.0, &mut *mag);
+                fold(&*jac, &*mag);
+            }
+        }
+        self.x_noise_reference = Some(reference);
+    }
+
     /// Per-row floor for [`Self::curr_primal_infeasibility_above_noise`]:
     /// `max(placement floor, ROW_NOISE_KAPPA · eps · magnitude_i)`, with a
     /// finite value on every row (`0` where nothing can be said, so that row
@@ -1633,6 +1760,13 @@ impl IpoptCalculatedQuantities {
         // contributions carry the caller's `kappa` and nothing else changes
         // for the relative measures that share that helper.
         let rescale = kappa / ROW_NOISE_KAPPA;
+        // The part of `‖x‖_∞` the model's data accounts for. Past it the floor
+        // stops at `UNJUSTIFIED_RESIDUAL_MAX` (gh#1394).
+        let x_amax = self.curr_iv().x.amax();
+        let justified = match self.x_noise_reference {
+            Some(reference) if x_amax > reference => reference / x_amax,
+            _ => 1.0,
+        };
         let placement = self.row_noise_floor(jac, residual);
         let finite_or_zero = |v: Number| if v.is_finite() && v > 0.0 { v } else { 0.0 };
         (0..dim)
@@ -1642,7 +1776,9 @@ impl IpoptCalculatedQuantities {
                     .and_then(|p| p.get(i))
                     .copied()
                     .unwrap_or(0.0);
-                let from_placement = from_placement * rescale;
+                let uncapped = from_placement * rescale;
+                let from_placement =
+                    (uncapped * justified).max(uncapped.min(UNJUSTIFIED_RESIDUAL_MAX));
                 let from_formation = magnitude
                     .and_then(|m| m.get(i))
                     .map_or(0.0, |&m| kappa * Number::EPSILON * m);
@@ -4373,6 +4509,52 @@ mod tests {
             cq.curr_nlp_error_above_primal_noise(0.0),
             cq.curr_nlp_error()
         );
+    }
+
+    /// gh#1394: once anchored, the placement floor stops following `‖x‖`
+    /// where the model's data does. `c` carries a residual of `2`; the start
+    /// is `O(1)` and the iterate is then moved to `1e15`, whose own floor is
+    /// `~14`. The mock's bounds are `O(1)`, so `c`'s constant term (its value
+    /// at the start less `J x_0`) decides whether that size is accounted for.
+    #[test]
+    fn the_placement_floor_only_follows_an_x_the_data_accounts_for() {
+        let start = |nlp: MockNlp| fixture_with_x(nlp, &[4.0, 1.0]);
+        // The same model with the iterate at `1e15`, carrying `start`'s anchor.
+        // `d = x0 = 4 = s` keeps the inequality block silent.
+        let diverged_by = |anchored: &IpoptCalculatedQuantities, residual: Number| {
+            let mut cq = fixture_with_x(MockNlp::new().with_c(residual), &[4.0, 1e15]);
+            cq.x_noise_reference = anchored.x_noise_reference;
+            cq.curr_primal_infeasibility_above_noise(ROW_NOISE_KAPPA)
+        };
+
+        let diverged = |anchored: &IpoptCalculatedQuantities| diverged_by(anchored, 2.0);
+
+        // Not anchored: the raw floor, which is the defect.
+        let mut cq = start(MockNlp::new().with_c(2.0));
+        assert_eq!(diverged(&cq), 0.0);
+        // `O(1)` data: the residual counts, in full.
+        cq.anchor_primal_noise_reference();
+        assert_eq!(cq.x_noise_reference, Some(X_NOISE_REFERENCE_MIN));
+        assert_eq!(diverged(&cq), 2.0);
+        // Unexplained size still buys a residual no larger than a feasibility
+        // tolerance, and nothing above it.
+        assert_eq!(diverged_by(&cq, 0.9e-4), 0.0);
+        assert_eq!(diverged_by(&cq, 1.1e-4), 1.1e-4);
+
+        // The row is written at that size, so the floor may follow `x` there.
+        let mut cq = start(MockNlp::new().with_c(1e15));
+        cq.anchor_primal_noise_reference();
+        assert!(cq.x_noise_reference.unwrap() >= 1e15);
+        assert_eq!(diverged(&cq), 0.0);
+    }
+
+    /// The start is not a source of scale: `d = x0` is affine with `d >= 1`,
+    /// so its constant term is `0` wherever the solve begins.
+    #[test]
+    fn a_diverged_starting_point_does_not_justify_itself() {
+        let mut cq = fixture_with_x(MockNlp::new().with_c(1e15 + 4.0), &[1e15, 4.0]);
+        cq.anchor_primal_noise_reference();
+        assert_eq!(cq.x_noise_reference, Some(X_NOISE_REFERENCE_MIN));
     }
 
     /// The equality floor rides the row scaling, because both sides of the

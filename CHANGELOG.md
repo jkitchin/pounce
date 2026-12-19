@@ -9,6 +9,18 @@ changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Contradictory constraints are no longer certified optimal when the iterate
+  diverges** (gh#1394). The strict convergence test forgives a constraint
+  residual below the row's floating-point noise floor, and that floor grew with
+  `‖x‖` without limit: on a small QP requiring both `a'x <= 5` and `a'x >= 7`,
+  the iterate ran off to `2e15` and the solve returned `Solve_Succeeded` at a
+  point violated by 2. The floor now follows `‖x‖` only as far as the model's
+  own variable bounds and right-hand sides account for, and forgives at most
+  `1e-4` past that. Models written at a
+  large scale (gh#528, gh#590) keep their certificates.
+
 ## [0.22.0] - 2026-12-18
 
 ### Changed

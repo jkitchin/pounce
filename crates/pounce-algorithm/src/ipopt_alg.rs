@@ -5945,6 +5945,10 @@ impl IpoptAlgorithm {
             }
         }
 
+        // 0b'. Fix the scale the primal noise floor may be built from while
+        //      the iterate is still the starting point (gh#1394).
+        self.cq.borrow_mut().anchor_primal_noise_reference();
+
         // 0c. Seed `IpoptData::w` with the initial-iterate Hessian.
         //     Redundant with the iter-body `update_hessian` call (which
         //     now runs BEFORE `update_barrier_parameter`) but kept to
