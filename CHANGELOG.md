@@ -30,6 +30,14 @@ changes.
   `hessian_approximation=limited-memory mu_strategy=monotone` was reported
   infeasible on macOS/arm64 and now solves (0.8718975). A failing solve whose
   adaptive rung ends that way can cost one more re-solve; others are unchanged.
+- A solve that finds its objective limited by round-off late no longer stops
+  almost at once at the acceptable level. The rule that ends such a solve after
+  a window without a new lowest error (gh#1373) also counted iterations from
+  before the noise-limited mode turned on, so the mode got too little time to
+  finish. Only iterations in the mode count now, which can add up to one window
+  (`acceptable_iter`, 15 by default) at a true noise floor. On macOS/arm64 the
+  10-variable dense quadratic of gh#1016 with L-BFGS ended
+  `Solved_To_Acceptable_Level` and now ends `Solve_Succeeded`.
 
 ## [0.22.0] - 2026-12-18
 

@@ -81,9 +81,9 @@ pub struct OptErrorConvCheck {
     /// without it.
     pub acceptable_progress_refusals: Index,
     /// Lowest NLP error seen in the current acceptable-level streak, and how
-    /// many qualifying iterates have passed since it was last lowered
-    /// (gh#1373). Reset whenever the streak breaks. Read only on a solve
-    /// whose objective is noise-limited: see [`Self::note_acceptable`].
+    /// many qualifying iterates have passed in gh#1016's noise-limited mode
+    /// since it was last lowered (gh#1373). Reset whenever the streak breaks.
+    /// See [`Self::note_acceptable`].
     pub acceptable_streak_best_err: Number,
     /// See [`Self::acceptable_streak_best_err`].
     pub acceptable_streak_best_age: usize,
@@ -665,8 +665,9 @@ impl OptErrorConvCheck {
     ///
     /// `noise_limited` (gh#1373) says the line search has entered gh#1016's
     /// noise-limited mode on this solve. The progress test then stands aside
-    /// once a whole window has passed without a new lowest error, and the
-    /// streak terminates as upstream's does: see the comment at the test.
+    /// once a whole window has passed in that mode without a new lowest error,
+    /// and the streak terminates as upstream's does: see the comment at the
+    /// test.
     fn note_acceptable(
         &mut self,
         acceptable_now: bool,
@@ -687,7 +688,10 @@ impl OptErrorConvCheck {
         if nlp_err < self.acceptable_streak_best_err {
             self.acceptable_streak_best_err = nlp_err;
             self.acceptable_streak_best_age = 0;
-        } else {
+        } else if noise_limited {
+            // Only iterates taken in the mode count. Those before it were
+            // judged by the objective's value alone, and a stall there is what
+            // turns the mode on, not evidence that the mode cannot end it.
             self.acceptable_streak_best_age += 1;
         }
         if self.acceptable_count < self.acceptable_iter {
@@ -720,8 +724,8 @@ impl OptErrorConvCheck {
         // the error keeps falling to a strict certificate: there the bet
         // gh #533 makes is still right. What tells the two apart is whether
         // the error still sets new lows. A whole window (the streak's own
-        // length) without one is the noise floor, and the count decides, as
-        // in upstream Ipopt.
+        // length) in the mode without one is the noise floor, and the count
+        // decides, as in upstream Ipopt.
         let flattened = self.streak_has_flattened();
         let noise_settled =
             noise_limited && self.acceptable_streak_best_age >= self.progress_window_len();
@@ -2014,6 +2018,33 @@ mod tests {
             }
         }
         assert!(c.acceptable_progress_refusals > 0);
+    }
+
+    /// The window is counted from when the mode turns on. On macOS/arm64 the
+    /// `n = 10` case of `tests/issue_1016_lbfgs_dense_quadratic.rs` stalled for
+    /// 13 iterates, which is what turned the mode on, and was then stopped two
+    /// iterates later, before the slope test could finish the solve.
+    #[test]
+    fn iterates_before_the_noise_limited_mode_do_not_count_towards_the_window() {
+        let mut c = OptErrorConvCheck {
+            acceptable_iter: 4,
+            ..Default::default()
+        };
+        // A low, then a stall longer than the window, all before the mode.
+        let cycle = [5.03e-07, 5.29e-07, 3.60e-07];
+        assert!(!c.note_acceptable(true, false, false, 1.22e-07, 1.0));
+        for &err in cycle.iter().cycle().take(6) {
+            assert!(!c.note_acceptable(true, false, false, err, 1.0));
+        }
+        // The mode turns on: a whole window in it is needed, and is enough.
+        let mut terminated_at = None;
+        for (k, &err) in cycle.iter().cycle().take(20).enumerate() {
+            if c.note_acceptable(true, false, true, err, 1.0) {
+                terminated_at = Some(k);
+                break;
+            }
+        }
+        assert_eq!(terminated_at, Some(3));
     }
 
     /// The other reported signal: `NARX_CFy`'s objective was still descending
