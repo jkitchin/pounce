@@ -23,6 +23,13 @@ changes.
   certificates. Some models where only the objective is large can lose theirs
   and end at `Maximum_Iterations_Exceeded` instead: 96 of 1000 random ones now
   fail, against 88 before (see `dev-notes/known-limitations.md`).
+- **Feasible models with very large right-hand sides are no longer reported
+  `Infeasible_Problem_Detected`.** Restoration minimizes the violation plus a
+  proximity term that pulls toward its starting point. With the nearest
+  feasible point around `1e10` away, that pull could balance the violation's
+  whole gradient, and the point where they balanced was certified as a local
+  infeasibility. When the proximity term is what holds the point, restoration
+  is now repeated with its weight reduced, and that answer stands.
 
 ## [0.22.0] - 2026-12-18
 

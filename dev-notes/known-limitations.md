@@ -1192,6 +1192,70 @@ and have no direct Ipopt comparison. Not traced.
 
 ---
 
+## NLP: large-data models still reported infeasible when their rows have tiny coefficients
+
+Found while fixing false `Infeasible_Problem_Detected` verdicts on feasible
+models with right-hand sides of `1e6` to `1e12` (`proximity_pull` in
+`crates/pounce-restoration/src/resto_inner_solver.rs`).
+
+### What is wrong
+
+Restoration minimizes the violation plus a proximity term toward its entry
+point. When the nearest feasible point is very far away, the pull of that term
+can balance the violation's gradient part of the way there, and that point is
+certified locally infeasible. The fix repeats restoration with the weight cut
+by `1e-8` when the pull exceeds `1e-2 · rho · max(1, ‖J‖max)`. The floor of 1
+means that a row whose coefficients are far below 1 is not re-tested: its
+violation gradient is tiny, and so is the pull that balances it.
+
+### How big
+
+200 random feasible QPs: 2 to 4 free variables, integer data, objective and
+right-hand sides scaled by `s` drawn from `1e6` to `1e12`, two rows
+`lo·s <= g'x <= hi·s` written as `h - Gx >= 0`, from `x = 0`, through
+`pounce.minimize`. Both rows are then multiplied by `t`. False
+`Infeasible_Problem_Detected`, before the fix and after:
+
+- `t = 1`: 33, then 0
+- `t = 1e-2`: 67, then 0
+- `t = 1e-4`: 92, then 92
+- `t = 1e-6`: 1, then 1
+
+On 1000 such models at `t = 1` the fix takes 186 false verdicts to 0, and
+leaves two smaller things:
+
+- Two of the 186 still do not solve: one ends at
+  `Maximum_Iterations_Exceeded` (seed 264) and one at
+  `Search_Direction_Becomes_Too_Small` (seed 632). Both end feasible to
+  round-off.
+- Of 1000 contradictory models with the same data (`hi < lo`), one (seed 669,
+  `s = 1e12`) moved from `Infeasible_Problem_Detected` to
+  `Diverging_Iterates`. The other 999 keep the verdict, and the mean
+  iteration count goes from 31 to 38.
+
+### What was tried
+
+- Comparing the pull with each variable's own Jacobian column. This re-tested
+  ordinary models: 11 of the 324 fixture-sweep lines moved.
+- Comparing it with the largest Jacobian entry, without the floor. The
+  Jacobian vanishes at a genuine infeasible stationary point of a curved row
+  (`x = 0` for `x² <= -1`) and is tiny for a row written in tiny units, so
+  sound certificates were re-tested and the gh#693 and gh#818 tests failed.
+- A weight of exactly zero on the second attempt. Some of the large-data
+  models then fail again, because the term is also what makes the step unique
+  on a rank-deficient violation.
+
+### How to tell whether a fix works
+
+The `t = 1e-4` count above should drop to about 0 with `t = 1` and
+`t = 1e-2` still at 0, and the contradictory models must keep their verdict.
+The fixtures in `crates/pounce-restoration/tests/large_data_false_infeasible.rs`
+and the gh#693 and gh#818 tests must pass, and `scripts/sweep-fixtures.sh` must
+diff empty. No sweep fixture has data this large, so the sweep shows only that
+nothing else moved.
+
+---
+
 ## Active-set SQP: what the gh#1173 filter costs where an uphill step used to pay off (gh#1173)
 
 *Measured on `claude/pounce-issue-1173-s5pdm9` at `cb8d7c7` against `main`

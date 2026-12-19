@@ -294,20 +294,127 @@ pub fn make_resto_inner_solver_capped(
                 }
                 _ => &inner_alg_builder,
             };
-            run_inner_resto(
-                outer_data,
-                outer_cq,
-                outer_nlp,
-                &resto_builder,
-                builder,
-                backend_factory_factory(),
-                orig_progress_cb,
-                print_iter_output,
-                debug_hook,
-                intermediate_tnlp,
-            )
+            let cb = orig_progress_cb.map(Rc::new);
+            let mut attempt = |rb: &RestoAlgorithmBuilder, first_iter: Option<Index>| {
+                let cb = cb.clone().map(|cb| {
+                    Box::new(move |x: &dyn Vector, s: &dyn Vector| cb(x, s))
+                        as pounce_algorithm::restoration::OrigProgressCheck
+                });
+                run_inner_resto_attempt(
+                    outer_data,
+                    outer_cq,
+                    outer_nlp,
+                    rb,
+                    builder,
+                    backend_factory_factory(),
+                    cb,
+                    print_iter_output,
+                    debug_hook.clone(),
+                    intermediate_tnlp.clone(),
+                    first_iter,
+                )
+            };
+            let (saved_mu, saved_tau) = {
+                let d = outer_data.borrow();
+                (d.curr_mu, d.curr_tau)
+            };
+            let (first, proximity_pull) = attempt(&resto_builder, None);
+            if proximity_pull <= PROXIMITY_PULL_THRESHOLD {
+                return first;
+            }
+            // The certificate rests on the proximity term, not on the
+            // constraints: ask again with that term out of the way, from the
+            // same entry point, and let the second answer stand. The counter
+            // carries on from the first attempt, so `max_iter` still bounds
+            // both together and both are reported.
+            tracing::debug!(target: "pounce::restoration",
+                "[PN_RESTO_PROXIMITY] infeasibility verdict rests on the proximity term \
+                 (pull={:.3e} of the violation gradient); re-solving with the weight reduced",
+                proximity_pull,
+            );
+            {
+                let mut d = outer_data.borrow_mut();
+                d.curr_mu = saved_mu;
+                d.curr_tau = saved_tau;
+            }
+            let mut relaxed = resto_builder.clone();
+            relaxed.eta_factor *= PROXIMITY_RELAXATION;
+            attempt(&relaxed, Some(first.inner_iter_count)).0
         },
     )
+}
+
+/// How hard the proximity term may pull at a point about to be certified
+/// locally infeasible, as a fraction of the violation's own gradient, before
+/// the certificate is questioned.
+///
+/// Restoration minimizes `rho*||violation||_1 + eta(mu)/2*||D_R(x - x_ref)||^2`,
+/// so its stationary points are stationary for the violation only up to the
+/// gradient of the second term. That is negligible when the data is of
+/// ordinary size, `eta` being `O(sqrt(mu))`. It is not when the nearest
+/// feasible point is `1e10` away from an `x_ref` near zero: the pull then
+/// matches the violation's whole gradient, restoration converges part of the
+/// way to a feasible point, and the model was reported infeasible.
+const PROXIMITY_PULL_THRESHOLD: f64 = 1e-2;
+
+/// Factor on `resto_proximity_weight` for the second attempt. Small enough to
+/// release the models measured (right-hand sides up to `1e12`), and kept
+/// above zero because the term is also what makes the step unique on a
+/// rank-deficient violation: at a weight of exactly zero some of the same
+/// models fail again.
+const PROXIMITY_RELAXATION: f64 = 1e-8;
+
+/// The largest pull of the proximity term on any variable at `x`, relative to
+/// the gradient the violation can exert there: `rho` times the largest entry
+/// of the whole constraint Jacobian, in the solver's row scaling, and no less
+/// than one. Variables that enter no constraint are skipped, since where they sit does not bear
+/// on feasibility.
+///
+/// Neither the variable's own column nor the bare largest entry will do: both
+/// vanish at a genuine infeasible stationary point of a curved row (`x = 0`
+/// for `x^2 <= -1`), and both are tiny for a row written in tiny units
+/// (gh#693). Any pull at all then looks strong, and sound certificates are
+/// questioned. With the floor the ratio is large only when the pull itself
+/// is, which takes the distance from `x_ref` this check is about. The cost is
+/// that a far-away feasible point behind tiny coefficients is still missed.
+fn proximity_pull(
+    x: &dyn Vector,
+    x_ref: &[f64],
+    eta: f64,
+    rho: f64,
+    orig_rc: &Rc<RefCell<dyn IpoptNlp>>,
+) -> f64 {
+    let Some(xv) = x.as_any().downcast_ref::<DenseVector>() else {
+        return 0.0;
+    };
+    let xv = xv.expanded_values();
+    if xv.len() != x_ref.len() {
+        return 0.0;
+    }
+    let mut cols = DenseVectorSpace::new(x.dim()).make_new_dense();
+    cols.set(0.0);
+    {
+        let mut orig = orig_rc.borrow_mut();
+        if orig.m_eq() > 0 {
+            orig.eval_jac_c(x).compute_col_amax(&mut cols, false);
+        }
+        if orig.m_ineq() > 0 {
+            orig.eval_jac_d(x).compute_col_amax(&mut cols, false);
+        }
+    }
+    let mut dr_x = vec![0.0; x_ref.len()];
+    crate::resto_nlp::build_dr_x(x_ref, &mut dr_x);
+    let mut pull = vec![0.0; x_ref.len()];
+    crate::resto_nlp::restoration_grad_x(eta, &xv, x_ref, &dr_x, &mut pull);
+    let cols = cols.expanded_values();
+    let largest = cols.iter().copied().fold(1.0, f64::max);
+    let pull = pull
+        .iter()
+        .zip(&cols)
+        .filter(|(_, col)| **col > 0.0)
+        .fold(0.0, |m: f64, (p, _)| m.max(p.abs()));
+    let ratio = pull / (rho * largest);
+    if ratio.is_finite() { ratio } else { 0.0 }
 }
 
 /// Build a `Box<dyn RestorationPhase>` that wraps a
@@ -435,8 +542,43 @@ pub fn run_inner_resto(
     debug_hook: Option<Rc<RefCell<dyn pounce_algorithm::debug::DebugHook>>>,
     intermediate_tnlp: Option<Rc<RefCell<dyn pounce_nlp::tnlp::TNLP>>>,
 ) -> crate::min_c_1nrm::RestoInnerReturn {
+    run_inner_resto_attempt(
+        outer_data,
+        outer_cq,
+        outer_nlp,
+        resto_builder,
+        inner_alg_builder,
+        backend_factory,
+        orig_progress_cb,
+        print_iter_output,
+        debug_hook,
+        intermediate_tnlp,
+        None,
+    )
+    .0
+}
+
+/// [`run_inner_resto`], with the iteration number to start counting from when
+/// this is not the first attempt of its restoration entry. Also returns the
+/// [`proximity_pull`] at the final point when that point was certified
+/// locally infeasible, and zero otherwise.
+#[allow(clippy::too_many_arguments)]
+fn run_inner_resto_attempt(
+    outer_data: &IpoptDataHandle,
+    outer_cq: &IpoptCqHandle,
+    outer_nlp: &Rc<RefCell<dyn IpoptNlp>>,
+    resto_builder: &RestoAlgorithmBuilder,
+    inner_alg_builder: &AlgorithmBuilder,
+    backend_factory: LinearBackendFactory,
+    orig_progress_cb: Option<pounce_algorithm::restoration::OrigProgressCheck>,
+    print_iter_output: bool,
+    debug_hook: Option<Rc<RefCell<dyn pounce_algorithm::debug::DebugHook>>>,
+    intermediate_tnlp: Option<Rc<RefCell<dyn pounce_nlp::tnlp::TNLP>>>,
+    first_iter: Option<Index>,
+) -> (crate::min_c_1nrm::RestoInnerReturn, f64) {
     let mut spent: Index = 0;
     let mut last_point = None;
+    let mut pull = 0.0;
     let result = run_inner_resto_impl(
         outer_data,
         outer_cq,
@@ -448,14 +590,17 @@ pub fn run_inner_resto(
         print_iter_output,
         debug_hook,
         intermediate_tnlp,
+        first_iter,
         &mut spent,
         &mut last_point,
+        &mut pull,
     );
-    crate::min_c_1nrm::RestoInnerReturn {
+    let ret = crate::min_c_1nrm::RestoInnerReturn {
         inner_iter_count: spent,
         failed_point: if result.is_none() { last_point } else { None },
         result,
-    }
+    };
+    (ret, pull)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,6 +615,8 @@ fn run_inner_resto_impl(
     print_iter_output: bool,
     debug_hook: Option<Rc<RefCell<dyn pounce_algorithm::debug::DebugHook>>>,
     intermediate_tnlp: Option<Rc<RefCell<dyn pounce_nlp::tnlp::TNLP>>>,
+    // Where the iteration counter starts; `None` continues the outer one.
+    first_iter: Option<Index>,
     // Out-param: the nested IPM's terminating `iter_count`, written as soon
     // as it is known so every `?` below can bail without losing it.
     spent: &mut Index,
@@ -477,6 +624,8 @@ fn run_inner_resto_impl(
     // extracted, for the same reason — a failed exit returns `None` and the
     // caller still hands this point back (gh#1084).
     last_point: &mut Option<(Rc<dyn Vector>, Rc<dyn Vector>)>,
+    // Out-param: see [`run_inner_resto_attempt`].
+    pull: &mut f64,
 ) -> Option<RestoSolveResult> {
     // ---- 1. Snapshot outer iterate. ---------------------------------
     let snap = build_outer_snapshot(outer_data, outer_cq)?;
@@ -845,7 +994,7 @@ fn run_inner_resto_impl(
             )
         };
         let mut inner = inner_data.borrow_mut();
-        inner.iter_count = outer_iter + 1;
+        inner.iter_count = first_iter.unwrap_or(outer_iter + 1);
         inner_entry_iter = inner.iter_count;
         inner.info_regu_x = outer_regu_x;
         inner.info_alpha_primal = outer_alpha_primal;
@@ -1427,6 +1576,11 @@ fn run_inner_resto_impl(
         )
         && inner_stationarity_converged
         && reaches_tolerance(orig_inf_pr_at_final, violation_scale, outer_constr_viol_tol);
+
+    if locally_infeasible || square_certificate_suppressed {
+        let eta = resto_builder.eta_factor * alg.data.borrow().curr_mu.sqrt();
+        *pull = proximity_pull(&*trial_x, &x_ref_vals, eta, resto_builder.rho, outer_nlp);
+    }
 
     if std::env::var_os("POUNCE_DBG_RESTO_LOCINF").is_some() {
         tracing::debug!(target: "pounce::restoration",
