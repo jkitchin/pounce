@@ -121,15 +121,18 @@ fn quiet_app(limits: &[(&str, Number)]) -> IpoptApplication {
     app
 }
 
-/// Base solve, then `pause`, then the ladder. Returns the outcome, the
-/// ladder's console lines and the wall time from the base solve's start.
+/// Base solve, then `pause`, then the ladder. Returns the outcome and the
+/// ladder's console lines. `limit` is the caller's `max_wall_time`, set once
+/// the base solve has returned, so a stall of the machine during that solve
+/// cannot end it on the limit instead of in the failure the ladder needs.
 fn run(
     app: &mut IpoptApplication,
-    delay: Duration,
+    limit: Option<Number>,
     pause: Duration,
-) -> (SecondOpinionOutcome, Vec<String>, f64) {
-    let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Infeasible { delay }));
-    let t0 = Instant::now();
+) -> (SecondOpinionOutcome, Vec<String>) {
+    let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Infeasible {
+        delay: Duration::ZERO,
+    }));
     let status = app.optimize_tnlp(Rc::clone(&tnlp));
     assert!(
         matches!(
@@ -140,11 +143,16 @@ fn run(
         "the fixture no longer fails the way that opens the ladder: {status:?}"
     );
     let stats = app.statistics();
+    if let Some(limit) = limit {
+        app.options_mut()
+            .set_numeric_value("max_wall_time", limit, true, false)
+            .unwrap();
+    }
     std::thread::sleep(pause);
     let mut lines = Vec::new();
     let outcome =
         run_second_opinion_ladder(app, tnlp, status, stats, &mut |l| lines.push(l.to_string()));
-    (outcome, lines, t0.elapsed().as_secs_f64())
+    (outcome, lines)
 }
 
 fn caller_set(app: &IpoptApplication, name: &str) -> Option<Number> {
@@ -157,7 +165,7 @@ fn caller_set(app: &IpoptApplication, name: &str) -> Option<Number> {
 #[test]
 fn with_no_limit_set_every_rung_runs_and_the_limits_stay_unset() {
     let mut app = quiet_app(&[]);
-    let (outcome, _, _) = run(&mut app, Duration::ZERO, Duration::ZERO);
+    let (outcome, _) = run(&mut app, None, Duration::ZERO);
     assert!(outcome.ran());
     assert!(
         outcome.skipped_for_time.is_empty(),
@@ -174,9 +182,9 @@ fn with_no_limit_set_every_rung_runs_and_the_limits_stay_unset() {
 
 #[test]
 fn a_spent_limit_runs_no_rung_and_says_so() {
-    // The base solve takes milliseconds; the pause spends the rest.
-    let mut app = quiet_app(&[("max_wall_time", 0.3)]);
-    let (outcome, lines, _) = run(&mut app, Duration::ZERO, Duration::from_millis(400));
+    // The pause alone spends the limit, however long the base solve took.
+    let mut app = quiet_app(&[]);
+    let (outcome, lines) = run(&mut app, Some(0.3), Duration::from_millis(400));
     assert!(outcome.tried.is_empty(), "ran {:?}", outcome.tried);
     assert!(!outcome.skipped_for_time.is_empty());
     assert_eq!(
@@ -214,9 +222,12 @@ fn rungs_spend_what_is_left_of_the_run_not_a_fresh_allowance() {
         t0.elapsed().as_secs_f64()
     };
     let mut delay = Duration::from_millis(2);
+    // The base solve below must take over `4 * LEFT` = 1.2 s. Timings of the
+    // same solve vary, so a probe has to clear that with room to spare: a probe
+    // just above 1.2 s was left as it was, and the base solve then took 1.17 s.
     let probe = measure(delay);
-    if probe < 1.2 {
-        delay = delay.mul_f64((1.5 / probe.max(0.05)).min(20.0));
+    if probe < 2.0 {
+        delay = delay.mul_f64((2.5 / probe.max(0.05)).min(20.0));
     }
 
     let mut app = quiet_app(&[]);
