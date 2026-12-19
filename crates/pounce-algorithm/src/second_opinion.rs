@@ -34,7 +34,8 @@ use pounce_nlp::return_codes::ApplicationReturnStatus;
 pub struct SecondOpinionRung {
     pub label: &'static str,
     /// The knob this rung varies, and *only* that knob — one
-    /// `read_from_str` line per assignment.
+    /// `read_from_str` line per assignment. [`adaptive_restart_rung`] is the
+    /// one rung that varies two.
     ///
     /// A rung does not carry lines undoing the earlier rungs. It used to,
     /// and that was a defect: the undo was written as the baseline's
@@ -62,6 +63,55 @@ pub struct SecondOpinionRung {
 /// `finalize_solution`, which presolve's postsolve has already lifted back to
 /// the original problem.
 pub const PRESOLVE_RUNG_LABEL: &str = "presolve=yes";
+
+/// Label of the barrier-schedule rung.
+pub const ADAPTIVE_RUNG_LABEL: &str = "mu_strategy=adaptive";
+
+/// Label of [`adaptive_restart_rung`].
+pub const ADAPTIVE_RESTART_RUNG_LABEL: &str = "mu_strategy=adaptive start_point_perturbation=1e-2";
+
+/// The rung the ladder adds to its own end when its `mu_strategy=adaptive`
+/// rung ends `Restoration_Failed`: the same schedule from a displaced start.
+///
+/// `Restoration_Failed` is a report about the path, and the remedy pounce has
+/// for it is the displaced start ([`SecondOpinionTrigger::for_status`]). A
+/// caller who sets `mu_strategy=adaptive` gets that remedy. Without this rung
+/// a caller who sets `monotone` did not: the adaptive rung's failure was
+/// dropped, and the displaced start was tried only under the schedule that
+/// had already gone wrong. Measured on `cresc4` (L-BFGS, `monotone`,
+/// macOS/arm64): the base solve ends at a local minimizer of the violation
+/// (the crescent collapsed to nothing, violation 0.75), adaptive alone ends
+/// `Restoration_Failed` at 996 iterations, the displaced start alone runs to
+/// the 3000-iteration limit, and the two together solve it in 111 (and in
+/// 65-140 at displacements from `1e-4` to `1e-1`).
+///
+/// This is the one rung that varies two knobs. It is gated on a measurement,
+/// like the quality and saddle rungs, so it costs nothing where the adaptive
+/// rung ended any other way; an `Infeasible_Problem_Detected` there agrees
+/// with the base verdict and gives no reason to look again. It runs last, so
+/// a ladder that another rung settles is unchanged.
+///
+/// `None` unless the ladder was opened by local infeasibility, `finished` is
+/// the adaptive rung, and the displacement is enabled and not already part of
+/// the baseline.
+pub fn adaptive_restart_rung(
+    avail: &SecondOpinionAvailability,
+    finished: &SecondOpinionRung,
+    finished_status: ApplicationReturnStatus,
+) -> Option<SecondOpinionRung> {
+    (avail.trigger == SecondOpinionTrigger::LocalInfeasibility
+        && finished.label == ADAPTIVE_RUNG_LABEL
+        && finished_status == ApplicationReturnStatus::RestorationFailed
+        && avail.perturbed_start_retry_enabled
+        && !avail.already_perturbed)
+        .then(|| SecondOpinionRung {
+            label: ADAPTIVE_RESTART_RUNG_LABEL,
+            assignments: vec![
+                "mu_strategy adaptive\n".to_string(),
+                "start_point_perturbation 1e-2\n".to_string(),
+            ],
+        })
+}
 
 /// Which failure opened the ladder. Not every rung is evidence about every
 /// failure: an `Invalid_Number_Detected` is a statement about the *callbacks*
@@ -207,7 +257,8 @@ pub struct SecondOpinionAvailability {
 
 /// Build the ladder of second-opinion re-solves for a failing verdict, in the
 /// order they should be tried. Each rung varies exactly one knob from the
-/// baseline options.
+/// baseline options; the one rung that varies two, [`adaptive_restart_rung`],
+/// is not built here, because its gate is how the adaptive rung ended.
 ///
 /// 1. **`feral_scaling=mc64` — numerical diversity**
 ///    (`feral_infeasibility_scaling_retry`, on by default). Some KKT
@@ -344,6 +395,9 @@ pub struct SecondOpinionAvailability {
 ///    It is **appended**, for the reason rung 5 is: an earlier rung that
 ///    settles a ladder still settles it first.
 ///
+/// One more rung is not in this list because its gate is another rung's
+/// result: see [`adaptive_restart_rung`].
+///
 /// Rungs are **not** cumulative: the driver restores the baseline before each
 /// rung, so rung 2 runs without rung 1's scaling and rung 3 without either
 /// earlier knob. That reset is load-bearing, not tidiness: on gh #524's
@@ -375,7 +429,7 @@ pub fn second_opinion_rungs(avail: SecondOpinionAvailability) -> Vec<SecondOpini
         && !avail.already_adaptive
     {
         rungs.push(SecondOpinionRung {
-            label: "mu_strategy=adaptive",
+            label: ADAPTIVE_RUNG_LABEL,
             assignments: vec!["mu_strategy adaptive\n".to_string()],
         });
     }
@@ -835,7 +889,8 @@ impl SecondOpinionAvailability {
 #[cfg(test)]
 mod scaling_retry_tests {
     use super::{
-        SecondOpinionAvailability, SecondOpinionTrigger, narration_is_wanted,
+        ADAPTIVE_RESTART_RUNG_LABEL, ADAPTIVE_RUNG_LABEL, SecondOpinionAvailability,
+        SecondOpinionTrigger, adaptive_restart_rung, narration_is_wanted,
         resolve_scaling_retry_outcome, scaling_retry_promoted, second_opinion_rungs,
     };
     use pounce_common::options_list::OptionsList;
@@ -912,6 +967,55 @@ mod scaling_retry_tests {
                 .expect("barrier rung present");
             let assigned: Vec<_> = barrier.assignments.iter().map(|a| a.trim()).collect();
             assert_eq!(assigned, ["mu_strategy adaptive"]);
+        }
+    }
+
+    #[test]
+    fn the_adaptive_restart_follows_only_an_adaptive_restoration_failure() {
+        use ApplicationReturnStatus::*;
+        let base = avail();
+        let rungs = second_opinion_rungs(base);
+        let adaptive = rungs
+            .iter()
+            .find(|r| r.label == ADAPTIVE_RUNG_LABEL)
+            .expect("the default ladder has the adaptive rung");
+
+        let rung = adaptive_restart_rung(&base, adaptive, RestorationFailed)
+            .expect("a restoration failure of the adaptive rung adds the restart");
+        assert_eq!(rung.label, ADAPTIVE_RESTART_RUNG_LABEL);
+        assert_eq!(
+            rung.assignments,
+            ["mu_strategy adaptive\n", "start_point_perturbation 1e-2\n"]
+        );
+
+        // Any other end of the adaptive rung adds nothing.
+        for status in [
+            SolveSucceeded,
+            InfeasibleProblemDetected,
+            MaximumIterationsExceeded,
+            ErrorInStepComputation,
+        ] {
+            assert_eq!(adaptive_restart_rung(&base, adaptive, status), None);
+        }
+        // Nor does another rung's restoration failure.
+        for other in rungs.iter().filter(|r| r.label != ADAPTIVE_RUNG_LABEL) {
+            assert_eq!(
+                adaptive_restart_rung(&base, other, RestorationFailed),
+                None,
+                "{}",
+                other.label
+            );
+        }
+        // Nor when the displacement is switched off, already in the baseline,
+        // or the ladder was opened by something else.
+        let mut off = base;
+        off.perturbed_start_retry_enabled = false;
+        let mut already = base;
+        already.already_perturbed = true;
+        let mut handback = base;
+        handback.trigger = SecondOpinionTrigger::UnreleasedHandback;
+        for a in [off, already, handback] {
+            assert_eq!(adaptive_restart_rung(&a, adaptive, RestorationFailed), None);
         }
     }
 

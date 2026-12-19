@@ -421,7 +421,7 @@ Two things to get right:
 
 ### `pounce_rs::restoration`
 
-`run_second_opinion_ladder` re-solves a failing verdict along up to four
+`run_second_opinion_ladder` re-solves a failing verdict along several
 deliberately different trajectories — different scaling, a different barrier
 strategy, a displaced start — and promotes one only if it converges. A
 converged solve pays nothing: the ladder reads the status and returns.

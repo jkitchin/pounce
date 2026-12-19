@@ -1127,6 +1127,12 @@ architectures): rounding-chaotic, so a single run is not a measurement.**
     spread above, not a separate defect, but it is the arm64 cost a user
     sees. A fix to the underlying sensitivity would show as this line, and
     the x86 one, holding a first-attempt solve under both `1 ± ε` nudges.
+    With `mu_strategy=monotone` set, the same machine ends the first attempt
+    `InfeasibleProblemDetected` (98 iterations; 257 with `gondzio_mcc=yes`) and
+    every single-option rung failed, so the run shipped a false infeasibility.
+    The ladder's follow-up to a restoration-failed adaptive rung
+    (`second_opinion::adaptive_restart_rung`) now solves it, after all the
+    others. That fixes the verdict, not the sensitivity.
     The other arm64 moves in that sweep are `exact dallass` 28/`q=0` →
     27/`q=5` and `lbfgs dallass` `ErrorInStepComputation`/279 →
     `SolveSucceeded`/162.

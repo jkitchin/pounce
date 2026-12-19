@@ -339,7 +339,7 @@ The recipe in plain English:
 ### The second-opinion ladder (what those extra solves in your log are)
 
 Before shipping a local-infeasibility verdict POUNCE re-solves the
-problem along up to four *different* trajectories and only keeps the
+problem along several *different* trajectories and only keeps the
 verdict if they agree. This is not a CLI feature — see
 [The ladder is not a CLI feature](#the-ladder-is-not-a-cli-feature)
 below — but the CLI is where you see it narrated:
@@ -413,7 +413,7 @@ compare against `solution.status_upstream`, which carries that spelling;
 `solution.status` is the Rust enum-variant name (`Solve_Succeeded` vs
 `SolveSucceeded`) and does not match IPOPT's tables.
 
-The four rungs probe different things, and the distinction matters when
+The rungs probe different things, and the distinction matters when
 you are reading a log:
 
 | rung | option | varies |
@@ -441,7 +441,7 @@ other trace, not in the status, the objective, the iteration count or the
 engine.
 
 The presolve rung ([pounce#1176](https://github.com/jkitchin/pounce/issues/1176))
-runs last, on local infeasibility only, and only when the failing solve ran
+runs last of these, on local infeasibility only, and only when the failing solve ran
 without presolve. It re-solves the model through presolve, whose bound
 tightening derives finite bounds the model implies but does not declare; those
 keep the first interior-point steps physical. On #1176's catalytic-distillation
@@ -455,6 +455,20 @@ If you already suspect that kind of model, run with `presolve=yes` from the
 start. Turn the rung off with `infeasibility_presolve_retry=no`; that also
 turns off the proof check described next, which is this rung's presolve, so
 the option keeps presolve off the run entirely.
+
+One more rung is added to the end of the ladder only when the
+`mu_strategy=adaptive` rung itself ends `Restoration_Failed` on a
+local-infeasibility verdict: `mu_strategy=adaptive` and
+`start_point_perturbation=1e-2` together. A restoration failure is a report
+about the path, and the displaced start is the remedy for it, so a run that set
+`mu_strategy=adaptive` already gets this re-solve; the added rung gives it to a
+run that set `monotone`. It is the only rung that changes two options. `cresc4`
+with L-BFGS and `mu_strategy=monotone` on Apple Silicon needs it: each change
+alone fails, and the two together solve it in 111 iterations. If the adaptive
+rung ends any other way, nothing is added. Either
+`infeasibility_mu_strategy_retry=no` or `infeasibility_perturbed_start_retry=no`
+turns it off. The line that announces the ladder does not list it, because it is
+not known yet whether it will run.
 
 Before any rung runs, the ladder asks presolve whether it can *prove* the model
 infeasible ([pounce#1277](https://github.com/jkitchin/pounce/issues/1277)). It
@@ -626,7 +640,8 @@ Things worth knowing:
   `Solved_To_Acceptable_Level`, so an overturned verdict always comes
   with a point that passed the ordinary convergence check.
 - Rungs are applied to your baseline options, not stacked on each
-  other, and a rung that would change nothing (you already set
+  other (the one exception is the follow-up to the adaptive rung, described
+  above), and a rung that would change nothing (you already set
   `mu_strategy=adaptive`) is skipped.
 - The extra solves are spent only on runs that would otherwise report
   failure. Nothing changes on a successful solve.

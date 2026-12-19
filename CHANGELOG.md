@@ -22,6 +22,14 @@ changes.
   folds when crossover is on, in the CLI, `solve_qp`, the C interface and
   `ConvexPresolveSession`. The objective was right throughout. Solves without
   crossover still fold.
+- The second-opinion ladder no longer drops a lead its adaptive rung found.
+  When a local-infeasibility verdict is re-solved with `mu_strategy=adaptive`
+  and that re-solve ends `Restoration_Failed`, the ladder now adds a last
+  re-solve with `mu_strategy=adaptive` and `start_point_perturbation=1e-2`
+  together, as a run that set `adaptive` itself already got. `cresc4` with
+  `hessian_approximation=limited-memory mu_strategy=monotone` was reported
+  infeasible on macOS/arm64 and now solves (0.8718975). A failing solve whose
+  adaptive rung ends that way can cost one more re-solve; others are unchanged.
 
 ## [0.22.0] - 2026-12-18
 
