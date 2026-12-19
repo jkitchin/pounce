@@ -49,9 +49,10 @@
 //! original one under the lift. It runs only on the interior-point route
 //! ([`crate::presolve::ImpliedBounds::Drop`]): the lifted point is a class
 //! average, not a vertex, which a simplex or active-set engine would have to
-//! undo. And it runs last, once, on the problem the rest of presolve leaves:
-//! a fold that removed rows nothing else could see is not followed by
-//! another fixpoint.
+//! undo. For the same reason it does not run when the interior-point solve
+//! ends in crossover ([`crate::presolve::presolve_for`], gh#1395). And it runs
+//! last, once, on the problem the rest of presolve leaves: a fold that removed
+//! rows nothing else could see is not followed by another fixpoint.
 
 use crate::qp::{BOUND_INF, NEG_INF, POS_INF, QpProblem, QpSolution, Triplet};
 use std::collections::HashMap;

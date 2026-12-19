@@ -28,7 +28,8 @@
 //! Each solve fingerprints every number in the problem data
 //! ([`convex_presolve_fingerprint`]): an exact match reuses the retained
 //! `Presolve` and skips the recompute; any mismatch runs presolve fresh and
-//! maps the seed through the new transform. This is intentionally stricter
+//! maps the seed through the new transform. Switching `QpOptions::crossover`
+//! is also a mismatch, since presolve folds an LP only without it. This is intentionally stricter
 //! than `TnlpPresolveSession`'s objective-only policy: convex presolve owns the
 //! reduced objective and the original numeric problem used for postsolve,
 //! rather than delegating those evaluations to a live TNLP.
@@ -38,8 +39,8 @@ use pounce_linsol::SparseSymLinearSolverInterface;
 use crate::active_set::empty_solution;
 use crate::ipm::{QpOptions, QpWarmStart, solve_qp_ipm, solve_qp_ipm_warm};
 use crate::presolve::{
-    ConvexPresolveFingerprint, ConvexWarmReport, Presolve, PresolveOutcome,
-    convex_presolve_fingerprint, presolve,
+    ConvexPresolveFingerprint, ConvexWarmReport, ImpliedBounds, Presolve, PresolveOutcome,
+    convex_presolve_fingerprint, presolve_for,
 };
 use crate::qp::{QpProblem, QpSolution, QpStatus};
 
@@ -56,6 +57,9 @@ pub struct ConvexPresolveSession {
     presolve: bool,
     retained: Option<Presolve>,
     retained_fp: Option<ConvexPresolveFingerprint>,
+    /// `QpOptions::crossover` of the solve the transform was built for: it
+    /// decides whether presolve folds an LP (gh#1395).
+    retained_crossover: bool,
     last_reused: bool,
     last_report: ConvexWarmReport,
     solves: usize,
@@ -68,6 +72,7 @@ impl ConvexPresolveSession {
             presolve: true,
             retained: None,
             retained_fp: None,
+            retained_crossover: false,
             last_reused: false,
             last_report: ConvexWarmReport::default(),
             solves: 0,
@@ -105,7 +110,8 @@ impl ConvexPresolveSession {
     }
 
     /// Whether the last solve reused an exact-numeric-match transform.
-    /// Equal sparsity with changed coefficients is a rebuild, not reuse.
+    /// Equal sparsity with changed coefficients is a rebuild, not reuse, and
+    /// so is a changed `QpOptions::crossover`.
     pub fn last_reused_transform(&self) -> bool {
         self.last_reused
     }
@@ -139,14 +145,18 @@ impl ConvexPresolveSession {
             };
         }
         let fp = convex_presolve_fingerprint(prob);
-        if self.retained_fp.as_ref() == Some(&fp) && self.retained.is_some() {
+        if self.retained_fp.as_ref() == Some(&fp)
+            && self.retained_crossover == opts.crossover
+            && self.retained.is_some()
+        {
             self.last_reused = true;
         } else {
             self.last_reused = false;
-            match presolve(prob) {
+            match presolve_for(prob, None, ImpliedBounds::Drop, opts) {
                 PresolveOutcome::Reduced(ps) => {
                     self.retained = Some(ps);
                     self.retained_fp = Some(fp);
+                    self.retained_crossover = opts.crossover;
                 }
                 PresolveOutcome::Infeasible(_) => {
                     self.retained = None;
@@ -217,6 +227,7 @@ impl Default for ConvexPresolveSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presolve::presolve;
     use crate::qp::Triplet;
     use pounce_feral::FeralSolverInterface;
 

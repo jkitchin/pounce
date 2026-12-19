@@ -227,6 +227,7 @@
 //! reason says which case a given solve was in.
 
 use crate::cones::ConeSpec;
+use crate::ipm::QpOptions;
 use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus, Triplet};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -1768,12 +1769,50 @@ pub enum ImpliedBounds {
 }
 
 /// [`presolve_until`] with the implied-bound pass chosen by the caller.
+///
+/// A caller whose solve honours [`QpOptions::crossover`] wants
+/// [`presolve_for`] instead: this one folds an LP whatever the solve does next.
 pub fn presolve_until_with(
     prob: &QpProblem,
     deadline: Option<std::time::Instant>,
     implied: ImpliedBounds,
 ) -> PresolveOutcome {
-    match presolve_fixpoint(prob, Catalog::Full, DedupMemo::Enabled, deadline, implied) {
+    presolve_rederiving(prob, deadline, implied, true)
+}
+
+/// [`presolve_until_with`] for a solve of the reduced problem under `opts`.
+///
+/// It differs in one pass: with [`QpOptions::crossover`] set the LP is not
+/// folded (gh#1395). Crossover runs on the reduced problem and promises a
+/// vertex, and the fold's lift gives every member of a class the class value,
+/// so a vertex of the folded LP comes back as a class average. The other
+/// reductions fix a column at a bound, substitute one affinely, or drop a row
+/// or bound the rest imply, and a vertex survives each of them.
+pub fn presolve_for(
+    prob: &QpProblem,
+    deadline: Option<std::time::Instant>,
+    implied: ImpliedBounds,
+    opts: &QpOptions,
+) -> PresolveOutcome {
+    presolve_rederiving(prob, deadline, implied, !opts.crossover)
+}
+
+/// The fixpoint, run again without the speculative fixings when it claims
+/// infeasibility. `fold` allows the LP fold.
+fn presolve_rederiving(
+    prob: &QpProblem,
+    deadline: Option<std::time::Instant>,
+    implied: ImpliedBounds,
+    fold: bool,
+) -> PresolveOutcome {
+    match presolve_fixpoint(
+        prob,
+        Catalog::Full,
+        DedupMemo::Enabled,
+        deadline,
+        implied,
+        fold,
+    ) {
         PresolveOutcome::Infeasible(trigger) => {
             match presolve_fixpoint(
                 prob,
@@ -1781,6 +1820,7 @@ pub fn presolve_until_with(
                 DedupMemo::Enabled,
                 deadline,
                 implied,
+                fold,
             ) {
                 // Confirmed without the speculative fixings: the problem
                 // really is infeasible, and this is the trigger that shows it.
@@ -1868,9 +1908,10 @@ fn presolve_fixpoint(
     memo: DedupMemo,
     deadline: Option<std::time::Instant>,
     implied: ImpliedBounds,
+    fold: bool,
 ) -> PresolveOutcome {
     let budget = chain_memory_budget(prob);
-    presolve_fixpoint_within(prob, catalog, memo, deadline, implied, budget)
+    presolve_fixpoint_within(prob, catalog, memo, deadline, implied, fold, budget)
 }
 
 /// [`presolve_fixpoint`] with the chain's memory budget given, so a test can
@@ -1881,6 +1922,7 @@ fn presolve_fixpoint_within(
     memo: DedupMemo,
     deadline: Option<std::time::Instant>,
     implied: ImpliedBounds,
+    fold: bool,
     budget: usize,
 ) -> PresolveOutcome {
     // Cap layers defensively. A round can contribute two (the catalog pass
@@ -2096,8 +2138,10 @@ fn presolve_fixpoint_within(
     // LP folding (gh#1246, finding 3), once, on what the rest of presolve
     // leaves: a fold merges interchangeable columns and rows, and the fewer
     // of them there are the cheaper its refinement, so it goes last. Only on
-    // the interior-point route (see `crate::fold`), and not past the deadline.
-    if implied == ImpliedBounds::Drop
+    // the interior-point route (see `crate::fold`), not for a solve that ends
+    // in crossover (gh#1395, see `presolve_for`), and not past the deadline.
+    if fold
+        && implied == ImpliedBounds::Drop
         && !deadline.is_some_and(|d| std::time::Instant::now() >= d)
         && let Some(mut folded) = fold_once(&current, deadline)
     {
@@ -5787,6 +5831,10 @@ fn polish_bound_multipliers(orig: &QpProblem, sol: &mut QpSolution) {
 /// postsolve — returning a solution in the *original* problem space. On a
 /// presolve-detected infeasibility / unboundedness, returns the matching
 /// status without invoking the solver.
+///
+/// The closure's options are not visible here, so an LP is folded even if the
+/// closure runs crossover, and the point that comes back is then not a vertex.
+/// Use [`presolve_for`] for that solve.
 pub fn solve_with_presolve<S>(prob: &QpProblem, solve: S) -> QpSolution
 where
     S: FnOnce(&QpProblem) -> QpSolution,
@@ -6064,7 +6112,7 @@ mod dedup_memo_tests {
     }
 
     fn reduce(prob: &QpProblem, memo: DedupMemo) -> Option<(String, PresolveStats)> {
-        match presolve_fixpoint(prob, Catalog::Full, memo, None, ImpliedBounds::Drop) {
+        match presolve_fixpoint(prob, Catalog::Full, memo, None, ImpliedBounds::Drop, true) {
             PresolveOutcome::Reduced(ps) => Some((fingerprint(&ps.reduced), ps.stats())),
             _ => None,
         }
@@ -6224,6 +6272,7 @@ mod dedup_memo_tests {
             DedupMemo::Enabled,
             None,
             ImpliedBounds::Drop,
+            true,
         ) else {
             panic!("feasible bounded problem");
         };
@@ -6273,6 +6322,7 @@ mod dedup_memo_tests {
             DedupMemo::Enabled,
             None,
             ImpliedBounds::Drop,
+            true,
         ) else {
             panic!("feasible bounded problem");
         };
@@ -6331,6 +6381,7 @@ mod chain_memory_tests {
             DedupMemo::Enabled,
             None,
             ImpliedBounds::Drop,
+            true,
             budget,
         ) {
             PresolveOutcome::Reduced(ps) => ps,
@@ -6673,6 +6724,7 @@ mod aggregation_skip_tests {
             DedupMemo::Enabled,
             None,
             ImpliedBounds::Drop,
+            true,
         ) {
             PresolveOutcome::Reduced(ps) => Some((
                 format!("{:?}", ps.reduced),

@@ -9,6 +9,20 @@ changes.
 
 ## [Unreleased]
 
+### Added
+- `pounce_convex::presolve::presolve_for`: `presolve_until_with` for a solve
+  under given `QpOptions`. It skips the LP fold when `crossover` is set.
+
+### Fixed
+- `qp_crossover=yes` returns a vertex again on an LP with interchangeable
+  columns (gh#1395). Since 0.21 (gh#1246) presolve folded such an LP first,
+  crossover ran on the folded problem, and the point that came back was the
+  average over each class: ten identical columns with `Σx ≥ 1` gave `x = 0.1`
+  everywhere, under a `Crossover: ... vertex accepted` line. Presolve no longer
+  folds when crossover is on, in the CLI, `solve_qp`, the C interface and
+  `ConvexPresolveSession`. The objective was right throughout. Solves without
+  crossover still fold.
+
 ## [0.22.0] - 2026-12-18
 
 ### Changed
