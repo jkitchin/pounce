@@ -38,6 +38,13 @@ changes.
   (`acceptable_iter`, 15 by default) at a true noise floor. On macOS/arm64 the
   10-variable dense quadratic of gh#1016 with L-BFGS ended
   `Solved_To_Acceptable_Level` and now ends `Solve_Succeeded`.
+- **Feasible models with very large right-hand sides are no longer reported
+  `Infeasible_Problem_Detected`.** Restoration minimizes the violation plus a
+  proximity term that pulls toward its starting point. With the nearest
+  feasible point around `1e10` away, that pull could balance the violation's
+  whole gradient, and the point where they balanced was certified as a local
+  infeasibility. When the proximity term is what holds the point, restoration
+  is now repeated with its weight reduced, and that answer stands.
 
 ## [0.22.0] - 2026-12-18
 
