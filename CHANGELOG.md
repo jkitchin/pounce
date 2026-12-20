@@ -28,6 +28,19 @@ changes.
   4 threads (43.5 s). Set it with `feral_num_threads`.
 
 ### Fixed
+- The `neg_curv_escapes` probe no longer spends seconds at a converged point
+  it cannot escape (gh#1400). When the first `δ_x = 1e-8` shift already fixed
+  the inertia, the reduced Hessian is singular rather than indefinite, and the
+  probe still ran twenty refined back-solves before declining. On a
+  107k-variable, mostly linear model that took 2.3–4 s after a 24-iteration
+  solve. The probe now declines there after two factorizations, when the
+  Hessian is at least unit-sized: it scales one of two probe vectors by at
+  least 1 (a lower bound on its largest absolute row sum). A Hessian in
+  smaller units, such as `units_qp_k1e5`, is still searched as before. The
+  inverse
+  iteration also stops once its curvature estimate is non-negative and
+  either the estimate or the direction has stopped changing, instead of
+  always running twenty steps.
 - `qp_crossover=yes` returns a vertex again on an LP with interchangeable
   columns (gh#1395). Since 0.21 (gh#1246) presolve folded such an LP first,
   crossover ran on the folded problem, and the point that came back was the

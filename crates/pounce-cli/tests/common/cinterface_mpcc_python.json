@@ -1,5 +1,5 @@
 {
- "generated_by": "pounce 0.20.0",
+ "generated_by": "pounce 0.22.0",
  "rows": {
   "qpec_small": {
    "fixture": "qpec_small",
@@ -411,50 +411,50 @@
    "fixture": "design_cent_3",
    "options": [],
    "status": "SolveSucceeded",
-   "objective": -3.7233690686801357,
+   "objective": -3.7233690684074032,
    "x": [
-    2.3258603363599466,
-    -0.3080749716493133,
-    -0.18127831033748187,
-    0.5335799726380743,
-    2.3173784956178918,
-    -0.4364670256037613,
-    -0.023932255725181595,
-    3.6188021531550643,
-    3.357265589433257,
-    -0.15470053850774054,
-    -0.15470053851111687,
-    -0.9999999997936132,
-    1.214244802958725,
-    0.30356120073846876,
-    0.28176648709492597
+    2.3453477650076535,
+    0.06229248115407819,
+    -0.26309698104001716,
+    0.4983466579820029,
+    2.317378495605359,
+    -0.4364670256231003,
+    -0.02393225565450706,
+    3.6188021532143178,
+    3.3572655892505163,
+    -0.15470053856677646,
+    -0.1547005385481653,
+    -0.9999999997729746,
+    1.2142448029276147,
+    0.3035612007385874,
+    0.2817664870749372
    ],
-   "iteration_count": 1,
+   "iteration_count": 10,
    "complementarity": {
     "strategy": "both",
-    "accepted_by": "exact product",
+    "accepted_by": "Scholtes continuation",
     "reported": "answer",
-    "summary": "pounce: complementarity: answered by the exact product formulation (6 lowered solves, 69 iterations in all, violation = 8.1e-16); 3 pairs, 0 biactive; stationarity: S (strongly stationary).",
+    "summary": "pounce: complementarity: answered by the Scholtes continuation formulation (6 lowered solves, 69 iterations in all, violation = 1.3e-15); 3 pairs, 0 biactive; stationarity: S (strongly stationary).",
     "solves": [
      {
       "stage": "Scholtes continuation",
       "tau": 1.0,
       "status": "Solve_Succeeded",
-      "iterations": 20,
-      "max_abs_product": 0.9999999997072083
+      "iterations": 17,
+      "max_abs_product": 0.9999999991930125
      },
      {
       "stage": "Scholtes continuation",
       "tau": 1e-8,
       "status": "Solve_Succeeded",
       "iterations": 11,
-      "max_abs_product": 9.490318960350155e-9
+      "max_abs_product": 9.490318897785424e-9
      },
      {
       "stage": "Scholtes continuation",
       "status": "Solve_Succeeded",
-      "iterations": 7,
-      "max_abs_product": 5.392328215189164e-16
+      "iterations": 10,
+      "max_abs_product": 1.3480825377416736e-15
      },
      {
       "stage": "exact product",
@@ -478,22 +478,22 @@
      }
     ],
     "total_iterations": 69,
-    "max_abs_product": 8.088495226657277e-16,
+    "max_abs_product": 1.3480825377416736e-15,
     "certificate": {
      "class": "S",
      "n_pairs": 3,
      "n_biactive": 0,
      "n_neither": 0,
      "multipliers_unique": true,
-     "residual": 2.327249504219253e-12,
-     "resid_tol": 0.001163182710734872,
+     "residual": 3.9494558470868814e-11,
+     "resid_tol": 0.0011631827107856797,
      "tight": true,
-     "primal_violation": 9.992007221626409e-16,
+     "primal_violation": 1.3322676295501878e-15,
      "feasible": true
     },
     "escapes": 0,
     "lifted": 3,
-    "natural_residual": 9.992007221626409e-16,
+    "natural_residual": 1.1102230246251565e-15,
     "polish_threshold": 1e-7
    }
   },
