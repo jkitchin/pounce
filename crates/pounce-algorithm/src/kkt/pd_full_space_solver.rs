@@ -416,15 +416,13 @@ impl PdFullSpaceSolver {
         // factorizations.
         //
         // `NEG_CURV_DELTA_MIN` is a shift in `W`'s units, so the verdict is
-        // gated on `‖W‖ ≥ 1`, where `1e-8` is at most a relative `1e-8` —
-        // the same "only downwards" rule as the QP arm's ladder floor
+        // gated on `‖W‖ ≥ 1` (estimated below), where `1e-8` is at most a
+        // relative `1e-8` — the same "only downwards" rule as the QP arm's ladder floor
         // (gh#872, `pounce-qp/src/negcurv.rs`). On a model written in small
         // units the whole Hessian can sit below the first rung while being
         // strongly indefinite: `units_qp_k1e5.nl` has `‖W‖ ≈ 5e-10` and
         // `|λ_min|/λ_max = 2/3`, and its probe finds a direction at this
-        // rung. That falls through to the inverse iteration as before. A `W`
-        // with no entries at all carries no curvature that `Σ ⪰ 0` could
-        // fail to dominate, so it declines too.
+        // rung. That falls through to the inverse iteration as before.
         //
         // Known gap: `‖W‖` is the largest entry of the whole Hessian, not of
         // the subspace the curvature lives in. A model mixing scales — one
@@ -437,11 +435,26 @@ impl PdFullSpaceSolver {
         // `a_saddle_below_the_first_rung_keeps_searching` test of gh#1400),
         // but a per-block scale would be the more precise gate.
         if delta_x <= NEG_CURV_DELTA_MIN {
-            let mut row_amax = seed.x.make_new();
-            row_amax.set(0.0);
-            b.w.compute_row_amax(&mut *row_amax, true);
-            let w_scale = row_amax.amax();
-            if w_scale == 0.0 || w_scale >= 1.0 {
+            // `‖W‖` from two products rather than `compute_row_amax`, which
+            // the limited-memory `LowRankUpdateSymMatrix` and the scaled and
+            // sum wrappers leave unimplemented (they panic, as upstream
+            // throws) — the stale `W` an L-BFGS solve hands this probe is
+            // one. `‖W v‖∞ / ‖v‖∞` never exceeds `W`'s largest row sum, and
+            // probes with the all-ones vector and the probe's own seed (both
+            // unit infinity norm here) recover a diagonal-dominated `W`'s scale
+            // exactly. Cancellation can only make it read LOW, which skips
+            // this decline and keeps searching: the safe side, and the
+            // stagnation stop below still bounds that path.
+            let mut probe_v = seed.x.make_new();
+            let mut w_v = seed.x.make_new();
+            probe_v.set(1.0);
+            w_v.set(0.0);
+            b.w.mult_vector(1.0, &*probe_v, 0.0, &mut *w_v);
+            let mut w_scale = w_v.amax();
+            w_v.set(0.0);
+            b.w.mult_vector(1.0, &*seed.x, 0.0, &mut *w_v);
+            w_scale = w_scale.max(w_v.amax() / seed.x.amax().max(Number::MIN_POSITIVE));
+            if w_scale >= 1.0 {
                 // Matched by `issue_1400_neg_curv_probe_cost.rs`
                 // (`FIRST_RUNG_DECLINE`): keep "(the ladder's first rung)
                 // fixed the inertia" in the wording.
