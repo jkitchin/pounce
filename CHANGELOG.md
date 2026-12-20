@@ -13,6 +13,15 @@ changes.
 - `pounce_convex::presolve::presolve_for`: `presolve_until_with` for a solve
   under given `QpOptions`. It skips the LP fold when `crossover` is set.
 
+### Changed
+- Large solves are faster at high thread counts (gh#965). FERAL moves
+  to 0.26.1, whose parallel factorization and solve no longer take a global
+  lock for every supernode. One run each at 14 threads on an Apple M4 Pro: a
+  power-flow model with 251,232 variables went from 83.2 s to 45.6 s, and one
+  with 239,544 from 11.7 s to 5.6 s. Iterations and objectives are unchanged.
+  The best count still depends on the model: the first was slightly faster at
+  4 threads (43.5 s). Set it with `RAYON_NUM_THREADS`.
+
 ### Fixed
 - `qp_crossover=yes` returns a vertex again on an LP with interchangeable
   columns (gh#1395). Since 0.21 (gh#1246) presolve folded such an LP first,
