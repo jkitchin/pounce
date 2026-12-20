@@ -711,7 +711,8 @@ If the ladder's first rung (`δ_x = 1e-8`) already fixes the inertia and
 resolution rather than indefinite, and the probe declines there after two
 factorizations (on a Hessian written in smaller units it still searches); the
 inverse iteration also stops early once its curvature estimate is
-non-negative and no longer moving (gh#1400).
+non-negative and either the estimate or the direction has stopped moving
+(gh#1400).
 The solve steps along it (capped by the fraction-to-the-boundary rule,
 backtracked against the second-order decrease model, refused outright if it
 raises the constraint violation past `constr_viol_tol`) and continues.

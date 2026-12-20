@@ -31,8 +31,9 @@ changes.
   solve. The probe now declines there after two factorizations, when the
   Hessian's largest entry is at least 1. A Hessian in smaller units, such as
   `units_qp_k1e5`, is still searched as before. The inverse
-  iteration also stops once its curvature estimate is non-negative and no
-  longer changing, instead of always running twenty steps.
+  iteration also stops once its curvature estimate is non-negative and
+  either the estimate or the direction has stopped changing, instead of
+  always running twenty steps.
 - `qp_crossover=yes` returns a vertex again on an LP with interchangeable
   columns (gh#1395). Since 0.21 (gh#1246) presolve folded such an LP first,
   crossover ran on the folded problem, and the point that came back was the

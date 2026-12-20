@@ -2114,6 +2114,8 @@ impl IpoptAlgorithm {
             return false;
         };
 
+        // Matched by `issue_1400_neg_curv_probe_cost.rs` (`ESCAPE_TAKEN`):
+        // keep "escaping along it" in the wording.
         tracing::debug!(target: "pounce::algorithm",
             "[POUNCE] iter {}: certified point has negative reduced curvature \
              (dᵀ(W+Σ)d = {:.3e}); escaping along it with α = {:.3e} \

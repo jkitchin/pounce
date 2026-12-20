@@ -425,12 +425,26 @@ impl PdFullSpaceSolver {
         // rung. That falls through to the inverse iteration as before. A `W`
         // with no entries at all carries no curvature that `Σ ⪰ 0` could
         // fail to dominate, so it declines too.
+        //
+        // Known gap: `‖W‖` is the largest entry of the whole Hessian, not of
+        // the subspace the curvature lives in. A model mixing scales — one
+        // block with entries near `1e3`, another near `1e-9` and strongly
+        // indefinite — passes the gate on the large block and declines a
+        // direction in the small one. No fixture mixes the two; each is
+        // all-small or all-large. The escape such a direction could buy is
+        // bounded by its own `|λ| ≤ 1e-8`, and on an all-small model the
+        // inverse iteration cannot find one at this shift anyway (the
+        // `a_saddle_below_the_first_rung_keeps_searching` test of gh#1400),
+        // but a per-block scale would be the more precise gate.
         if delta_x <= NEG_CURV_DELTA_MIN {
             let mut row_amax = seed.x.make_new();
             row_amax.set(0.0);
             b.w.compute_row_amax(&mut *row_amax, true);
             let w_scale = row_amax.amax();
             if w_scale == 0.0 || w_scale >= 1.0 {
+                // Matched by `issue_1400_neg_curv_probe_cost.rs`
+                // (`FIRST_RUNG_DECLINE`): keep "(the ladder's first rung)
+                // fixed the inertia" in the wording.
                 tracing::debug!(target: "pounce::kkt",
                     "negative-curvature probe: a shift of {:.3e} (the ladder's \
                      first rung) fixed the inertia at ‖W‖ = {:.3e}, so the reduced \
@@ -582,18 +596,43 @@ impl PdFullSpaceSolver {
                 break;
             }
             // Stop on stagnation (gh#1400). Inverse iteration whose Rayleigh
-            // quotient is non-negative and no longer moving has converged to
-            // an eigenvector of non-negative curvature; the remaining
-            // back-solves reproduce it and each costs about a whole
-            // interior-point iteration's solve. A quotient still falling — the
-            // slow approach on a barely separated spectrum that the twenty-step
-            // budget exists for — moves by far more than this tolerance and
-            // keeps iterating.
+            // quotient is non-negative and that has stopped moving has
+            // converged to an eigenvector of non-negative curvature; the
+            // remaining back-solves reproduce it and each costs about a whole
+            // interior-point iteration's solve.
+            //
+            // "Stopped moving" is either signal, for two consecutive steps:
+            //
+            // * the quotient is unchanged to `NEG_CURV_STAGNATION_RTOL`. This
+            //   is gh#1400's own case, where it is exactly `0.0` every step;
+            // * the iterate itself is unchanged to that tolerance in the
+            //   infinity norm (both are scaled to unit infinity norm, and
+            //   `seed` still holds the previous one). The quotient alone
+            //   misses the commonest singular shape: with `λ_min = 0` and
+            //   `λ₂ > 0` it decays geometrically to zero, by a large relative
+            //   amount every step, while the direction converged several
+            //   steps earlier.
+            //
+            // A quotient still falling toward a negative value — the slow
+            // approach on a barely separated spectrum that the twenty-step
+            // budget exists for — keeps moving the iterate by far more than
+            // this per step, and a negative quotient never counts. What this
+            // can cut short is a negative eigenvector whose share of the
+            // iterate is still below the tolerance: the same seed-orthogonal
+            // shape the probe cannot answer for at twenty steps either.
+            seed.x.axpy(-1.0, &*sol.x);
+            seed.s.axpy(-1.0, &*sol.s);
+            let direction_change = seed.x.amax().max(seed.s.amax());
             if quotient >= 0.0 {
-                let moved = prev_quotient.is_none_or(|p| {
+                let quotient_moved = prev_quotient.is_none_or(|p| {
                     (quotient - p).abs() > NEG_CURV_STAGNATION_RTOL * quotient.abs().max(p.abs())
                 });
-                stagnant_steps = if moved { 0 } else { stagnant_steps + 1 };
+                let direction_moved = !(direction_change <= NEG_CURV_STAGNATION_RTOL);
+                stagnant_steps = if quotient_moved && direction_moved {
+                    0
+                } else {
+                    stagnant_steps + 1
+                };
                 if stagnant_steps >= NEG_CURV_STAGNATION_STEPS {
                     break;
                 }
@@ -645,6 +684,8 @@ impl PdFullSpaceSolver {
             // witness. The caller cannot tell those apart, and until gh#797's
             // follow-up this declined without a word, so a solve that
             // certified a saddle left no trace of having tried.
+            // Matched by `issue_1400_neg_curv_probe_cost.rs`
+            // (`INVERSE_ITERATION_DECLINE`, and the step count before it).
             tracing::debug!(target: "pounce::kkt",
                 "negative-curvature probe: a shift of {:.3e} was needed, so the \
                  reduced Hessian is NOT positive definite here, but {} inverse \
@@ -2155,9 +2196,9 @@ const NEG_CURV_MAX_FACTORIZATIONS: usize = 30;
 /// search, and the cost is one back-solve per step against a factor that has
 /// already been computed.
 const NEG_CURV_INVERSE_ITERS: usize = 20;
-/// Relative change in the Rayleigh quotient below which an inverse-iteration
-/// step counts as having moved nothing (gh#1400). Only consulted while the
-/// quotient is non-negative.
+/// Relative change in the Rayleigh quotient, or infinity-norm change in the
+/// unit-scaled iterate, below which an inverse-iteration step counts as having
+/// moved nothing (gh#1400). Only consulted while the quotient is non-negative.
 const NEG_CURV_STAGNATION_RTOL: Number = 1e-6;
 /// Consecutive non-moving, non-negative steps after which the inverse
 /// iteration stops instead of spending the rest of
