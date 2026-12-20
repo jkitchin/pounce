@@ -154,6 +154,21 @@ pub struct OptErrorConvCheck {
     /// Strict certificates the gap gate has refused so far this solve,
     /// bounded by [`GAP_MAX_EXTRA_ITERS`].
     pub gap_extra_iters: Index,
+    /// Scale of the strict progress gate (`strict_progress_kappa`); `0`
+    /// disables it. The gate's bar is this times `sqrt(tol)`. See
+    /// [`Self::progress_gate_refuses`].
+    pub strict_progress_kappa: Number,
+    /// Strict certificates the progress gate has refused so far this solve,
+    /// bounded by [`STRICT_PROGRESS_MAX_REFUSALS`].
+    pub strict_progress_refusals: Index,
+    /// Whether the progress gate ever refused a strict certificate. Sticky;
+    /// read through [`ConvCheck::certificate_vetoed`], so the refused iterate
+    /// is snapshotted and restored exactly as the masked-scale veto's is when
+    /// the continued run does no better.
+    pub progress_veto_fired: bool,
+    /// The (scaled) objective at the previous convergence check, the progress
+    /// gate's measure of how far the last step moved `f`. `NAN` until set.
+    pub prev_f: Number,
 }
 
 /// How many iterations the veto may spend before its bet is called off.
@@ -172,6 +187,19 @@ const VETO_MAX_EXTRA_ITERS: Index = 60;
 /// steps (toguru: 4 extra iterations from 3.1e-6 to below 1e-8) — so a gate
 /// still refusing after this many is not going to be satisfied.
 const GAP_MAX_EXTRA_ITERS: Index = 30;
+
+/// How many strict certificates the progress gate may refuse before it stands
+/// aside. On the model it exists for (a `1e3` block beside a `1e-6`
+/// indefinite one) it refuses on 4 iterations and then certifies on its own;
+/// a gate still refusing after this many is following a solve that keeps
+/// moving without settling, and the refused point is restored if the run
+/// does no better.
+const STRICT_PROGRESS_MAX_REFUSALS: Index = 30;
+
+/// The lowest μ floor the progress gate will request. Its request scales with
+/// `|f|`, which can be arbitrarily small; below this the barrier products are
+/// past what a double-precision complementarity can resolve.
+const MIN_PROGRESS_MU_FLOOR: Number = 1e-20;
 
 /// How many acceptable-level terminations the gh #533 progress test may refuse
 /// before it stands aside for the rest of the solve.
@@ -330,6 +358,10 @@ impl Default for OptErrorConvCheck {
             prev_rel_viol: Number::NAN,
             relative_gap_tol: 0.0,
             gap_extra_iters: 0,
+            strict_progress_kappa: 1.0,
+            strict_progress_refusals: 0,
+            progress_veto_fired: false,
+            prev_f: Number::NAN,
         }
     }
 }
@@ -391,6 +423,113 @@ impl OptErrorConvCheck {
                 "refusing a success certificate: the relative duality gap (sum of the \
                  complementarity products) is above relative_gap_tol; continuing with a \
                  lower barrier floor (bounded)"
+            );
+        }
+        true
+    }
+
+    /// The strict progress gate on a certificate the other tests have already
+    /// granted. Returns `true` (refuse, keep iterating) when the step that
+    /// reached this iterate was cut short of its Newton target by a margin
+    /// that is large against the variables *and* still lowered the objective
+    /// by a large fraction of the objective's own magnitude.
+    ///
+    /// Why it is needed: every component of the strict test is absolute, on
+    /// one objective scale. When the objective mixes blocks of very different
+    /// curvature — a `1e3` block beside a `1e-6` one — gradient-based scaling
+    /// sizes the problem on the large block, and the small block's gradients
+    /// are under `tol` while its variables are still far from their optimum.
+    /// Measured on `1e3·(x0-1)² + 0.5e-6·(x1² - 1.05·x2²)` over `[-2, 2]³`
+    /// (optimum `-2.1e-6` at `x1 = 0`, `x2 = ±2`): the solve escapes the saddle
+    /// and certifies at iteration 19 with `x1 = 0.045`, `x2 = -1.954` and
+    /// `f = -2.003e-6`, 5% off, on a step that had just lowered `f` by 5% and
+    /// was cut to `alpha = 0.45`. Ipopt stops at the saddle (`f = +1.3e-8`).
+    ///
+    /// Both signals are scale-free where it matters. The objective test is
+    /// relative to `|f|` itself, not `max(1, |f|)`, because the small block's
+    /// whole contribution is far below 1; the displacement test is relative
+    /// to `max(1, ‖x‖∞)`. The bar is `strict_progress_kappa · sqrt(tol)`, so
+    /// a user who loosens `tol` loosens the gate with it.
+    ///
+    /// Why the *unfinished* part of the step, `(1 - alpha)·‖Δx‖∞`, and not
+    /// the step itself: a full Newton step (`alpha = 1`) that lands on the
+    /// answer is the normal last step of a fast solve, and refusing it would
+    /// cost every such solve an iteration. A step that was cut short says the
+    /// iterate stopped before the point its own Newton model aimed at.
+    /// Requiring the objective to have moved as well keeps the gate off
+    /// solves that slide along a flat valley, where moving changes nothing.
+    ///
+    /// On a refusal it also lowers the μ floor when the complementarity
+    /// products sum to more than the same fraction of `|f|`: on the model
+    /// above the barrier at that floor holds `x2` about 0.01 off its bound.
+    /// Only the monotone μ strategy honours the floor.
+    ///
+    /// It is a bet, tested rather than predicted: the refused iterate is
+    /// snapshotted, and a continued run that does no better restores it with
+    /// its original status (`IpoptAlgorithm::honour_refused_certificate`).
+    fn progress_gate_refuses(
+        &mut self,
+        data: &IpoptDataHandle,
+        cq: &IpoptCqHandle,
+        prev_f: Number,
+        curr_f: Number,
+    ) -> bool {
+        if !(self.strict_progress_kappa > 0.0)
+            || self.strict_progress_refusals >= STRICT_PROGRESS_MAX_REFUSALS
+            || !prev_f.is_finite()
+            || !curr_f.is_finite()
+        {
+            return false;
+        }
+        let bar = self.strict_progress_kappa * self.tol.sqrt();
+        let decrease = prev_f - curr_f;
+        if !(decrease > bar * curr_f.abs()) {
+            return false;
+        }
+        let (alpha, unfinished, x_scale) = {
+            let d = data.borrow();
+            let (Some(delta), Some(curr)) = (d.delta.as_ref(), d.curr.as_ref()) else {
+                return false;
+            };
+            let alpha = d.info_alpha_primal;
+            if !(alpha > 0.0 && alpha < 1.0) {
+                return false;
+            }
+            (
+                alpha,
+                (1.0 - alpha) * delta.x.amax(),
+                curr.x.amax().max(1.0),
+            )
+        };
+        if !(unfinished > bar * x_scale) {
+            return false;
+        }
+        self.strict_progress_refusals += 1;
+        self.progress_veto_fired = true;
+        let (sum_scaled, n) = cq.borrow().curr_complementarity_sum();
+        let mut mu_floor = None;
+        if n > 0 && sum_scaled.is_finite() && sum_scaled > bar * curr_f.abs() {
+            let want = (0.5 * bar * curr_f.abs() / n as Number).max(MIN_PROGRESS_MU_FLOOR);
+            let mut d = data.borrow_mut();
+            let floor = match d.gap_mu_floor {
+                Some(prev) => prev.min(want),
+                None => want,
+            };
+            d.gap_mu_floor = Some(floor);
+            mu_floor = Some(floor);
+        }
+        if self.strict_progress_refusals == 1 {
+            tracing::info!(
+                obj = curr_f,
+                relative_decrease = decrease / curr_f.abs(),
+                alpha,
+                unfinished_step = unfinished,
+                bar,
+                mu_floor = mu_floor.unwrap_or(Number::NAN),
+                "refusing a success certificate: the last step was cut short of its \
+                 target and still lowered the objective by a large fraction of its own \
+                 magnitude, so the solve has not settled on the objective's scale; \
+                 continuing (bounded; strict_progress_kappa=0 disables)"
             );
         }
         true
@@ -1041,7 +1180,7 @@ impl ConvCheck for OptErrorConvCheck {
     }
 
     fn certificate_vetoed(&self) -> bool {
-        self.veto_fired
+        self.veto_fired || self.progress_veto_fired
     }
 
     fn acceptable_certificate_vetoed(&self) -> bool {
@@ -1105,6 +1244,8 @@ impl ConvCheck for OptErrorConvCheck {
         let compl_inf = cq_ref.curr_unscaled_complementarity_target_max();
         let rel_viol = cq_ref.curr_relative_primal_infeasibility_max();
         let curr_f = cq_ref.curr_f();
+        // The progress gate's view of the last step: what `f` was one check ago.
+        let prev_f = std::mem::replace(&mut self.prev_f, curr_f);
         // `curr_unscaled_nlp_error()` is exactly this max of the three
         // values just computed; calling it would recompute all three
         // uncached (gh#1238).
@@ -1193,6 +1334,7 @@ impl ConvCheck for OptErrorConvCheck {
             && self.rel_infeas_extra_iters < VETO_MAX_EXTRA_ITERS;
         let mut rel_veto_blocked = false;
         let mut gap_blocked = false;
+        let mut progress_blocked = false;
 
         // gh #200: refuse a certificate the objective scaling has masked, and
         // keep iterating. A constant objective scale cancels out of the Newton
@@ -1286,6 +1428,11 @@ impl ConvCheck for OptErrorConvCheck {
                 // on a point the strict test had already passed — not "as it
                 // would have without the gate" once the budget is spent.
                 gap_blocked = true;
+            } else if self.progress_gate_refuses(data, cq, prev_f, curr_f) {
+                // Strict progress gate: refused because the solve is still
+                // moving on its objective's own scale. Blocks the acceptable
+                // exit below for the reason the gap gate does.
+                progress_blocked = true;
             } else {
                 // The certificate is going out with a dual infeasibility above
                 // `dual_inf_tol`, which the end-of-run summary will print
@@ -1320,7 +1467,7 @@ impl ConvCheck for OptErrorConvCheck {
             acceptable_now = false;
             rel_veto_blocked = true;
         }
-        if gap_blocked {
+        if gap_blocked || progress_blocked {
             acceptable_now = false;
         }
         if rel_veto_blocked {
