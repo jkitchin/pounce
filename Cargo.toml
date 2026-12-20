@@ -390,13 +390,23 @@ pounce-cinterface = { path = "crates/pounce-cinterface", version = "0.22.0" }
 # objective each time, and one run each at 14 threads went 83.2 -> 45.6 s and
 # 11.7 -> 5.6 s.
 #
-# 0.26.1 is the current pin. If you ever need to develop against an unreleased
+# 0.27.0 (feral#262) makes overflow inside a factorization or solve an
+# error, `FeralError::NumericalOverflow`, where release builds could report
+# `Success` with `inf`, `NaN` or a wrong answer from finite input; a refused
+# factorization stores nothing. It also stops reusing cached MC64 scaling
+# factors that overflow on the new matrix. pounce's matches on `FeralError`
+# all end in a catch-all, so the new variant maps to `FatalError` in both
+# `factorize` and `backsolve`, as every other feral error does. Measured
+# against 0.26.1 on arm64: the sweep moves 0 of 324 lines, both legs; no
+# fixture overflows, so that says nothing about the new path itself.
+#
+# 0.27.0 is the current pin. If you ever need to develop against an unreleased
 # feral again, add an UNCOMMITTED `[patch.crates-io]` redirecting feral to the
 # git rev — e.g.
 #   [patch.crates-io]
 #   feral = { git = "https://github.com/jkitchin/feral.git", rev = "<sha>" }
 # Do NOT commit that patch (it re-introduces the publish blocker).
-feral = { version = "0.26.1" }
+feral = { version = "0.27.0" }
 # Dense linear algebra for the debugger's numerical rank diagnosis
 # (SVD of the active-constraint Jacobian). Pure-Rust, MIT; we pull only
 # the dense `std` core — no rayon/sparse/rand/npy.
