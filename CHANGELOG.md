@@ -21,6 +21,16 @@ changes.
   under given `QpOptions`. It skips the LP fold when `crossover` is set.
 
 ### Changed
+- **Breaking (Rust API):** three public structs gain public fields, so code
+  that builds them by listing every field must add them; code that uses
+  `..Default::default()` is unaffected. `pounce_feral::FeralConfig` gains
+  `num_threads: Option<usize>` (`None` keeps today's behaviour).
+  `pounce_algorithm::alg_builder::ConvCheckOptions` gains
+  `strict_progress_kappa: Number` (default `1.0`), and
+  `pounce_algorithm::conv_check::opt_error::OptErrorConvCheck` gains
+  `strict_progress_kappa`, `strict_progress_refusals`, `progress_veto_fired`
+  and `prev_f` (set them to `1.0`, `0`, `false` and `NAN`). The C interface,
+  Python and the CLI are unchanged.
 - Large solves are faster at high thread counts (gh#965). FERAL moves
   to 0.26.1, whose parallel factorization and solve no longer take a global
   lock for every supernode. One run each at 14 threads on an Apple M4 Pro: a
