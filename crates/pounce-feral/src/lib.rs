@@ -2046,6 +2046,14 @@ impl FeralSolverInterface {
         // `Vec` every entry point used to return — and the allocation
         // behind it — is gone. `x_scratch` is grown once and reused;
         // `resize` is a no-op after the first call at a given shape.
+        // A non-finite right-hand side has no finite solution. feral 0.27
+        // refuses it with `InvalidInput`; pounce's callers expect what they
+        // got before, a non-finite answer they detect themselves (see
+        // [`non_finite_solution`]).
+        if rhs_vals.iter().any(|v| !v.is_finite()) {
+            return non_finite_solution(rhs_vals);
+        }
+
         self.x_scratch.resize(n * nrhs, 0.0);
         let x_out = &mut self.x_scratch[..n * nrhs];
 
@@ -2069,6 +2077,7 @@ impl FeralSolverInterface {
                 self.solver.solve_many_into(rhs_vals, nrhs, x_out)
             };
             match first {
+                Err(FeralError::NumericalOverflow(_)) => return non_finite_solution(rhs_vals),
                 Err(_) => return ESymSolverStatus::FatalError,
                 Ok(()) => {
                     self.resid_scratch.resize(n, 0.0);
@@ -2113,9 +2122,32 @@ impl FeralSolverInterface {
                 rhs_vals.copy_from_slice(x_out);
                 ESymSolverStatus::Success
             }
+            Err(FeralError::NumericalOverflow(_)) => non_finite_solution(rhs_vals),
             Err(_) => ESymSolverStatus::FatalError,
         }
     }
+}
+
+/// The back-solve's answer when the solution leaves the double range: every
+/// entry `NaN`, reported as `Success`.
+///
+/// feral 0.27 (feral#262) refuses such a solve with `NumericalOverflow`
+/// instead of returning `inf` or `NaN` as `Success`. Mapping that to
+/// `FatalError` turned a recoverable event into a hard failure for every
+/// caller: the active-set QP's proximal steps on a QP whose reduced Hessian is
+/// negative definite grow geometrically until they overflow, and its guard
+/// (`step_inf_norm`, gh#1295) reports that as `NumericalError`. With
+/// `FatalError` the whole QP solve ended in `LinearSolverFailure` before the
+/// guard could see the step. The IPM's non-finite step checks are in the same
+/// position. So the overflow is handed back the way those guards read it, as a
+/// solution that is visibly not finite. That is not the wrong *finite* answer
+/// feral#262 is about: `NaN` cannot be mistaken for a result.
+///
+/// Only the solve is treated this way. A factorization that overflows still
+/// fails: feral stores no factor, and there is nothing to solve against.
+fn non_finite_solution(rhs_vals: &mut [Number]) -> ESymSolverStatus {
+    rhs_vals.fill(Number::NAN);
+    ESymSolverStatus::Success
 }
 
 /// Relative residual `‖b − A·x‖₂ / ‖b‖₂` of a single solve, for the
@@ -3798,6 +3830,52 @@ mod tests {
             assert!((rhs[0] - 1.0).abs() < 1e-10, "x0 for perm {perm:?}");
             assert!((rhs[1] - 1.0).abs() < 1e-10, "x1 for perm {perm:?}");
         }
+    }
+
+    /// feral 0.27 refuses a solve whose answer leaves the double range
+    /// (feral#262). The back-solve hands that back as `Success` with every
+    /// entry `NaN`, which the callers' non-finite guards read (gh#1295's
+    /// `step_inf_norm` in pounce-qp), never as a hard `FatalError`.
+    #[test]
+    fn an_overflowing_solve_returns_a_non_finite_answer() {
+        let mut s = FeralSolverInterface::new();
+        let irn: [Index; 2] = [1, 2];
+        let jcn: [Index; 2] = [1, 2];
+        assert_eq!(
+            s.initialize_structure(2, 2, &irn, &jcn),
+            ESymSolverStatus::Success
+        );
+        s.values_array_mut().copy_from_slice(&[1e-10, 1.0]);
+        let mut rhs = [1e307, 1.0];
+        let st = s.multi_solve(true, &irn, &jcn, 1, &mut rhs, false, 0);
+        assert_eq!(st, ESymSolverStatus::Success);
+        assert!(rhs.iter().all(|v| v.is_nan()), "rhs = {rhs:?}");
+        // The factor is intact: an ordinary right-hand side still solves.
+        let mut rhs = [1e-10, 1.0];
+        let st = s.multi_solve(false, &irn, &jcn, 1, &mut rhs, false, 0);
+        assert_eq!(st, ESymSolverStatus::Success);
+        assert!(
+            (rhs[0] - 1.0).abs() < 1e-10 && (rhs[1] - 1.0).abs() < 1e-10,
+            "{rhs:?}"
+        );
+    }
+
+    /// A non-finite right-hand side, which feral 0.27 rejects with
+    /// `InvalidInput`, likewise comes back non-finite rather than fatal.
+    #[test]
+    fn a_non_finite_right_hand_side_returns_a_non_finite_answer() {
+        let mut s = FeralSolverInterface::new();
+        let irn: [Index; 2] = [1, 2];
+        let jcn: [Index; 2] = [1, 2];
+        assert_eq!(
+            s.initialize_structure(2, 2, &irn, &jcn),
+            ESymSolverStatus::Success
+        );
+        s.values_array_mut().copy_from_slice(&[2.0, 3.0]);
+        let mut rhs = [f64::INFINITY, 1.0];
+        let st = s.multi_solve(true, &irn, &jcn, 1, &mut rhs, false, 0);
+        assert_eq!(st, ESymSolverStatus::Success);
+        assert!(rhs.iter().all(|v| v.is_nan()), "rhs = {rhs:?}");
     }
 
     /// A wrong-length / non-bijection `External` permutation is rejected
