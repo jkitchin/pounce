@@ -15,8 +15,8 @@ identifiers:
   - type: doi
     value: "10.5281/zenodo.20387011"
     description: "Concept DOI — always resolves to the latest POUNCE release"
-version: 0.22.0
-date-released: 2026-12-18
+version: 0.23.0
+date-released: 2026-12-20
 authors:
   - family-names: Kitchin
     given-names: John R.

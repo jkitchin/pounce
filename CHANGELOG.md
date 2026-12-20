@@ -9,6 +9,8 @@ changes.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-20
+
 ### Added
 - `feral_num_threads`: how many threads the FERAL linear solver uses for one
   solve (gh#965). It wins over `RAYON_NUM_THREADS`, so solves in one process can
@@ -28997,7 +28999,8 @@ release.
 - Zenodo metadata (`.zenodo.json`) and `CITATION.cff` for
   archival on every GitHub Release.
 
-[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/jkitchin/pounce/releases/tag/v0.23.0
 [0.22.0]: https://github.com/jkitchin/pounce/releases/tag/v0.22.0
 [0.21.0]: https://github.com/jkitchin/pounce/releases/tag/v0.21.0
 [0.20.0]: https://github.com/jkitchin/pounce/releases/tag/v0.20.0
