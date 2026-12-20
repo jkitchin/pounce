@@ -1,0 +1,16 @@
+case                         main                                     v0.22.0                                  ipopt
+n= 5 cond=1e6 off=  0e+00  Optimal Solution Found.        it=82    Optimal Solution Found.        it=82    Maximum Number of Iterations E it=3000
+n= 5 cond=1e6 off=  1e+06  Optimal Solution Found.        it=454   Optimal Solution Found.        it=454   Optimal Solution Found. it=801
+n= 5 cond=1e6 off=  1e+10  Optimal Solution Found.        it=37    Optimal Solution Found.        it=37    Maximum Number of Iterations E it=3000
+n=10 cond=1e6 off=  0e+00  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=10 cond=1e6 off=  1e+06  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=10 cond=1e6 off=  1e+10  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=20 cond=1e6 off=  0e+00  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=20 cond=1e6 off=  1e+06  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=20 cond=1e6 off=  1e+10  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=40 cond=1e6 off=  0e+00  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=40 cond=1e6 off=  1e+06  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=40 cond=1e6 off=  1e+10  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=60 cond=1e6 off=  0e+00  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=60 cond=1e6 off=  1e+06  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000
+n=60 cond=1e6 off=  1e+10  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000  Maximum Number of Iterations E it=3000

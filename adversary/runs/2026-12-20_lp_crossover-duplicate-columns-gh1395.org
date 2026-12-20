@@ -1,0 +1,24 @@
+#+TITLE: Adversary Run: qp_crossover returns a vertex on LPs with interchangeable columns (PR #1398, gh#1395)
+#+DATE: <2026-12-20>
+
+* Problem
+:PROPERTIES:
+:FAMILY: lp
+:CLASS: degenerate LP with identical and scaled-duplicate columns, qp_crossover=yes
+:SOURCE: constructed; the issue's k identical columns with sum x >= 1, plus 14 random standard-form LPs with duplicated/scaled columns
+:KNOWN_OPTIMAL: HiGHS (dual simplex) optimum; basic feasible solution
+:SELECTED_BY: topic-guidance (release pre-check, PRs since v0.22.0)
+:COVERAGE_TARGET: -
+:END:
+
+Script: [[file:2026-12-20_lp_crossover-duplicate-columns-gh1395.py]]; output: [[file:2026-12-20_lp_crossover-duplicate-columns-gh1395.out]]
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+18/18 optimal, vertex (|support| = rank), rel obj <= 5e-16. Timing: ~1 ms. Oracle: scipy linprog highs-ds + structural vertex check.
+
+* Verdict
+PASS -- Vertex property checked structurally (columns at the support linearly independent), not by objective. Every crossover answer is a vertex; control solves without crossover still match the objective.

@@ -1,0 +1,22 @@
+case                       status     ok   vertex |supp| rank  rel_obj   feas     t_pounce t_highs
+identical k=2              optimal    ok   True       1    1  0.0e+00  0.0e+00  0.0025  0.0013
+identical k=5              optimal    ok   True       1    1  0.0e+00  0.0e+00  0.0014  0.0006
+identical k=10             optimal    ok   True       1    1  0.0e+00  0.0e+00  0.0012  0.0005
+identical k=25             optimal    ok   True       1    1  0.0e+00  0.0e+00  0.0014  0.0007
+rand0 m=2 n=4              optimal    ok   True       1    1  0.0e+00  0.0e+00  0.0013  0.0005
+rand1 m=2 n=11             optimal    ok   True       2    2  0.0e+00  1.6e-16  0.0015  0.0007
+rand2 m=3 n=5              optimal    ok   True       3    3  0.0e+00  0.0e+00  0.0010  0.0005
+rand3 m=2 n=5              optimal    ok   True       2    2  0.0e+00  2.9e-17  0.0009  0.0005
+rand4 m=3 n=12             optimal    ok   True       3    3  1.2e-16  1.4e-16  0.0010  0.0006
+rand5 m=4 n=15             optimal    ok   True       4    4  4.9e-16  8.9e-17  0.0013  0.0006
+rand6 m=2 n=11             optimal    ok   True       2    2  0.0e+00  5.8e-17  0.0011  0.0007
+rand7 m=5 n=9              optimal    ok   True       5    5  2.4e-16  1.5e-16  0.0011  0.0006
+rand8 m=5 n=12             optimal    ok   True       5    5  1.7e-16  1.5e-16  0.0010  0.0005
+rand9 m=5 n=11             optimal    ok   True       5    5  1.6e-16  5.0e-17  0.0011  0.0006
+rand10 m=5 n=12            optimal    ok   True       5    5  3.3e-16  1.8e-17  0.0011  0.0006
+rand11 m=2 n=6             optimal    ok   True       2    2  0.0e+00  0.0e+00  0.0009  0.0004
+rand12 m=3 n=11            optimal    ok   True       3    3  1.6e-16  1.3e-16  0.0009  0.0004
+rand13 m=2 n=10            optimal    ok   True       2    2  2.0e-16  0.0e+00  0.0012  0.0006
+control (no crossover): [('identical k=2', 'optimal', '1.0e-09'), ('identical k=5', 'optimal', '2.2e-09'), ('identical k=10', 'optimal', '1.1e-09'), ('identical k=25', 'optimal', '1.6e-10')]
+cases=18 fails=0
+VERDICT: PASS

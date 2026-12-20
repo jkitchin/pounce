@@ -1,0 +1,24 @@
+#+TITLE: Adversary Run: feral_num_threads bit-identity (PRs #1399, #1401, gh#965)
+#+DATE: <2026-12-20>
+
+* Problem
+:PROPERTIES:
+:FAMILY: option-space
+:CLASS: thread-count invariance (feral_num_threads 0/1/2/4/8)
+:SOURCE: the CHANGELOG contract 'results are identical at every count'
+:KNOWN_OPTIMAL: bit-identical status/engine/iterations/objective/x across counts
+:SELECTED_BY: topic-guidance (release pre-check, PRs since v0.22.0)
+:COVERAGE_TARGET: -
+:END:
+
+Script: [[file:2026-12-20_option-space_feral-num-threads-determinism.py]]; output: [[file:2026-12-20_option-space_feral-num-threads-determinism.out]]
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+21/21 bit-identical, incl. 40k-variable grid QP and 20k-variable grid NLP; convex, NLP-forced and L-BFGS legs. Timing: 0.03-22 s. Oracle: internal contradiction (no oracle needed).
+
+* Verdict
+PASS -- Five largest CLI fixtures plus two generated large sparse models, each on the default, L-BFGS and solver_selection=nlp legs. Wall time differs with the count on the large grids (0.70 s at 1 thread vs 0.56 s at 8 on grid_qp), so the parallel path did run; every result field is bit-identical.

@@ -10,8 +10,8 @@ Counts update as runs land. The agent picks the LEAST-tested family each run.
 
 | Family          | Tested | Last run   | Open findings |
 |-----------------+--------+------------+---------------|
-| nlp             |     16 | 2026-10-27 |  #1084 OPEN 2026-10-27 (tol=1e-10 on square_flowsheet_resto -> Restoration_Failed 500, a 3e-10-feasible point discarded; Ipopt succeeds); #1086 OPEN 2026-10-27 (console-script shim ~175 ms package import, Pyomo solves ~30x Ipopt); #348 (sqp_hessian=exact Internal_Error); #349 (SQP filter no-SOC Maratos/HS6); #495 (Phase 6 reports no bound multiplier for an eliminated column whose bound is active — pre-existing, off-by-default option); #496 FIXED 2026-08-06 (LP IPM false primal-infeasible on rank-deficient equalities inconsistent by 1 ULP; the row-constant-fold probe's baseline-skip count goes 1 -> 0 at seed 987654321); #508 FIXED 2026-08-06 (infeasible models returned solve_result_num=500 because the ipopt_alg.rs cycle-exit threshold was built from tol, not constr_viol_tol; probe re-run on the fix: 20 failing cells -> 0) |
-| lp              |     14 | 2026-08-11 | —             |
+| nlp             |     20 | 2026-12-20 |  #1084 OPEN 2026-10-27 (tol=1e-10 on square_flowsheet_resto -> Restoration_Failed 500, a 3e-10-feasible point discarded; Ipopt succeeds); #1086 OPEN 2026-10-27 (console-script shim ~175 ms package import, Pyomo solves ~30x Ipopt); #348 (sqp_hessian=exact Internal_Error); #349 (SQP filter no-SOC Maratos/HS6); #495 (Phase 6 reports no bound multiplier for an eliminated column whose bound is active — pre-existing, off-by-default option); #496 FIXED 2026-08-06 (LP IPM false primal-infeasible on rank-deficient equalities inconsistent by 1 ULP; the row-constant-fold probe's baseline-skip count goes 1 -> 0 at seed 987654321); #508 FIXED 2026-08-06 (infeasible models returned solve_result_num=500 because the ipopt_alg.rs cycle-exit threshold was built from tol, not constr_viol_tol; probe re-run on the fix: 20 failing cells -> 0) |
+| lp              |     15 | 2026-12-20 | —             |
 | qp              |     14 | 2026-08-11 | —             |
 | qp-active-set   |     15 | 2026-10-27 | both probes now CLEAN. Fixed this run: false-Infeasible (14 -> 0), `Optimal` at violating points, rank-deficiency hard errors, unvalidated working-set status codes, and IpoptGet/SetWorkingSet reporting the SQP's internal row order instead of the caller's. Nothing open. |
 | socp            |     14 | 2026-08-11 | —             |
@@ -5981,3 +5981,100 @@ the documented design). No defect -- positive confirmation of #328's fix.
 :REPORT: [[file:runs/2026-10-27_nlp_hs100.org]]
 :COVERAGE_TARGET: -
 :END:
+
+** [2026-12-20] Primal noise-floor cap on diverging iterates (PR #1396, gh#1394) (nlp/contradictory / large-data linear constraints, option sweep (constr_viol_tol)) - PASS
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: constructed; infeasibility exact by construction, feasible answers constructed (x*=s(1,2,3)) or cvxpy at s=1 scaled
+:KNOWN_OPTIMAL: contradictory -> not certified; feasible -> certified at x*
+:POUNCE_OBJECTIVE: 80 cases
+:POUNCE_STATUS: contra: 50 Infeasible/Diverging, 0 certified; near-contra (gap 1e-7..5e-5, cvt=1e-8): 8 Diverging; feasible eq/ineq s<=1e12: 14/14 Solve_Succeeded at x*; objective-only-large: 6/6 Solve_Succeeded at x*
+:POUNCE_TIME: max 0.26 s/case
+:ORACLE: construction + cvxpy (Clarabel)
+:ORACLE_OBJECTIVE: -
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-20_nlp_noise-floor-cap-gh1394.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-20] Restoration proximity re-test on far-away feasible regions (PR #1397) (nlp/restoration: feasible region ~1e6-1e12 from the start; infeasible at scale; curved infeasible row) - PASS
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: constructed; closed-form projections, the PR's strip family randomized (x*(s)=s x*(1), cvxpy), x^2<=-1
+:KNOWN_OPTIMAL: feasible -> solved at x*; contradictory -> not certified
+:POUNCE_OBJECTIVE: 61 + 300 cases
+:POUNCE_STATUS: PR family: 239/240 feasible solved at x*, 0 false-infeasible, 1 Maximum_Iterations_Exceeded at the right point (relx 1.5e-9); 0/60 contradictory certified; closed-form projections 32/32; contra-scale 20/20 not certified; x^2<=-1 8/8 Infeasible_Problem_Detected
+:POUNCE_TIME: max 0.60 s/case
+:ORACLE: construction + cvxpy (Clarabel)
+:ORACLE_OBJECTIVE: -
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-20_nlp_restoration-far-feasible-pr1397.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-20] qp_crossover returns a vertex on LPs with interchangeable columns (PR #1398, gh#1395) (lp/degenerate LP with identical and scaled-duplicate columns, qp_crossover=yes) - PASS
+:PROPERTIES:
+:FAMILY: lp
+:SOURCE: constructed; the issue's k identical columns with sum x >= 1, plus 14 random standard-form LPs with duplicated/scaled columns
+:KNOWN_OPTIMAL: HiGHS (dual simplex) optimum; basic feasible solution
+:POUNCE_OBJECTIVE: 18 cases
+:POUNCE_STATUS: 18/18 optimal, vertex (|support| = rank), rel obj <= 5e-16
+:POUNCE_TIME: ~1 ms
+:ORACLE: scipy linprog highs-ds + structural vertex check
+:ORACLE_OBJECTIVE: -
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-20_lp_crossover-duplicate-columns-gh1395.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-20] Noise-limited stop window (PR #1398, gh#1373 / gh#1016) (nlp/unconstrained dense quadratic, L-BFGS, objective offsets 0/1e6/1e10, cond 1e1-1e6) - PASS
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: constructed; closed form x* = -A^{-1}b
+:KNOWN_OPTIMAL: x*, f* closed form
+:POUNCE_OBJECTIVE: 45 cases
+:POUNCE_STATUS: 0 false certificates; 33 Solve_Succeeded; 12 Maximum_Iterations_Exceeded (all cond=1e6, n>=10)
+:POUNCE_TIME: max 1.08 s/case
+:ORACLE: closed form; discriminator: v0.22.0 CLI and Ipopt 3.14 L-BFGS on the same .nl
+:ORACLE_OBJECTIVE: -
+:ORACLE_TIME: -
+:VERDICT: PASS (+ standing L-BFGS limitation, not new)
+:REPORT: [[file:runs/2026-12-20_nlp_noise-limited-stop-window-gh1373.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-20] feral_num_threads bit-identity (PRs #1399, #1401, gh#965) (option-space/thread-count invariance (feral_num_threads 0/1/2/4/8)) - PASS
+:PROPERTIES:
+:FAMILY: option-space
+:SOURCE: the CHANGELOG contract 'results are identical at every count'
+:KNOWN_OPTIMAL: bit-identical status/engine/iterations/objective/x across counts
+:POUNCE_OBJECTIVE: 21 model-legs x 5 counts
+:POUNCE_STATUS: 21/21 bit-identical, incl. 40k-variable grid QP and 20k-variable grid NLP; convex, NLP-forced and L-BFGS legs
+:POUNCE_TIME: 0.03-22 s
+:ORACLE: internal contradiction (no oracle needed)
+:ORACLE_OBJECTIVE: -
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-20_option-space_feral-num-threads-determinism.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-20] Negative-curvature probe at singular points and in small / mixed units (PR #1402, gh#1400) (nlp/saddle escape, singular reduced Hessian, small and mixed units) - PASS
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: constructed; closed-form box minima
+:KNOWN_OPTIMAL: saddle: -2.1 s at x1=+-2; singular: x0=1
+:POUNCE_OBJECTIVE: 32 cases
+:POUNCE_STATUS: saddle escaped on the exact leg for s = 1e2..1e-6 (PR claims >= 1e-2); singular 8/8 certified at x0=1; mixed s=1: escaped
+:POUNCE_TIME: max 0.15 s/case
+:ORACLE: closed form
+:ORACLE_OBJECTIVE: -
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-20_nlp_neg-curv-probe-scales-gh1400.org]]
+:COVERAGE_TARGET: -
+:END:
+

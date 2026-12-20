@@ -1,0 +1,38 @@
+ INFO pounce_algorithm::conv_check::opt_error: refusing an acceptable-level termination: the error has been inside the acceptable band for the whole streak but is still moving across it, so the streak has not flattened; continuing (acceptable_progress_kappa=0 disables) nlp_err=1.010719177436768e-8 obj=5.107766278145851e-19 acceptable_tol=1e-6 window=15 kappa=0.1
+ INFO pounce_algorithm::conv_check::opt_error: refusing an acceptable-level termination: the error has been inside the acceptable band for the whole streak but is still moving across it, so the streak has not flattened; continuing (acceptable_progress_kappa=0 disables) nlp_err=1.035392895900411e-8 obj=5.360192195676179e-16 acceptable_tol=1e-6 window=15 kappa=0.1
+ INFO pounce_algorithm::conv_check::opt_error: refusing an acceptable-level termination: the error has been inside the acceptable band for the whole streak but is still moving across it, so the streak has not flattened; continuing (acceptable_progress_kappa=0 disables) nlp_err=1.572680502441881e-8 obj=1.2366545433594209e-12 acceptable_tol=1e-6 window=15 kappa=0.1
+ INFO pounce_algorithm::conv_check::opt_error: refusing an acceptable-level termination: the error has been inside the acceptable band for the whole streak but is still moving across it, so the streak has not flattened; continuing (acceptable_progress_kappa=0 disables) nlp_err=1.1676298980524377e-8 obj=1.3633613905790687e-15 acceptable_tol=1e-6 window=15 kappa=0.1
+saddle    s=100     exact  ok   judged  0.151  Solve_Succeeded | escaped
+saddle    s=100     lbfgs  ok   record  0.001  Solve_Succeeded | stuck f=5.7e-43
+saddle    s=1       exact  ok   judged  0.008  Solve_Succeeded | escaped
+saddle    s=1       lbfgs  ok   record  0.001  Solve_Succeeded | stuck f=8.39e-34
+saddle    s=0.1     exact  ok   judged  0.008  Solve_Succeeded | escaped
+saddle    s=0.1     lbfgs  ok   record  0.001  Solve_Succeeded | stuck f=4.54e-26
+saddle    s=0.01    exact  ok   judged  0.007  Solve_Succeeded | escaped
+saddle    s=0.01    lbfgs  ok   record  0.002  Solve_Succeeded | stuck f=2.44e-46
+saddle    s=0.0001  exact  ok   record  0.006  Solve_Succeeded | escaped
+saddle    s=0.0001  lbfgs  ok   record  0.002  Solve_Succeeded | stuck f=9.73e-47
+saddle    s=1e-06   exact  ok   record  0.004  Solve_Succeeded | escaped
+saddle    s=1e-06   lbfgs  ok   record  0.002  Solve_Succeeded | stuck f=8.07e-49
+saddle    s=1e-09   exact  ok   record  0.007  Solve_Succeeded | stuck f=9.27e-11
+saddle    s=1e-09   lbfgs  ok   record  0.002  Solve_Succeeded | stuck f=1.89e-45
+saddle    s=1e-10   exact  ok   record  0.007  Solve_Succeeded | stuck f=9.29e-12
+saddle    s=1e-10   lbfgs  ok   record  0.002  Solve_Succeeded | stuck f=4.08e-44
+singular  s=1000    exact  ok   judged  0.001  Solve_Succeeded | x=[1.       0.645622]
+singular  s=1000    lbfgs  ok   judged  0.001  Solve_Succeeded | x=[1.       0.699641]
+singular  s=1       exact  ok   judged  0.001  Solve_Succeeded | x=[1.       0.525641]
+singular  s=1       lbfgs  ok   judged  0.001  Solve_Succeeded | x=[1.       0.689889]
+singular  s=0.001   exact  ok   judged  0.002  Solve_Succeeded | x=[1.       0.405352]
+singular  s=0.001   lbfgs  ok   judged  0.002  Solve_Succeeded | x=[1.       0.607874]
+singular  s=1e-09   exact  ok   judged  0.002  Solve_Succeeded | x=[1.      0.45825]
+singular  s=1e-09   lbfgs  ok   judged  0.002  Solve_Succeeded | x=[1.       0.609478]
+mixed     s=1       exact  ok   judged  0.008  Solve_Succeeded | escaped
+mixed     s=1       lbfgs  ok   record  0.002  Solve_Succeeded | stuck f=2.36e-19 x3=0
+mixed     s=0.01    exact  ok   record  0.006  Solve_Succeeded | escaped
+mixed     s=0.01    lbfgs  ok   record  0.002  Solve_Succeeded | stuck f=1.68e-18 x3=0
+mixed     s=1e-06   exact  ok   record  0.003  Solve_Succeeded | stuck f=-2e-06 x3=-2
+mixed     s=1e-06   lbfgs  ok   record  0.003  Solve_Succeeded | stuck f=3.51e-20 x3=0
+mixed     s=1e-09   exact  ok   record  0.001  Solve_Succeeded | stuck f=1.02e-10 x3=0
+mixed     s=1e-09   lbfgs  ok   record  0.001  Solve_Succeeded | stuck f=1.24e-10 x3=0
+cases=32 fails=0 max_t=0.151s
+VERDICT: PASS

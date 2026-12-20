@@ -1,0 +1,64 @@
+pr-family feasible: solved=239 false_infeasible=0 other_noncert=1 false_cert=0; contradictory: certified=0 of 60
+far-feasible  t0 n=6 k=4 |b|max=6.1e+11                  exact  ok    0.009  Solve_Succeeded | relx=1e-08
+far-feasible  t0 n=6 k=4 |b|max=6.1e+11                  lbfgs  ok    0.011  Solve_Succeeded | relx=1e-08
+far-feasible  t1 n=5 k=2 |b|max=8.1e+11                  exact  ok    0.009  Solve_Succeeded | relx=1e-08
+far-feasible  t1 n=5 k=2 |b|max=8.1e+11                  lbfgs  ok    0.015  Solve_Succeeded | relx=1e-08
+far-feasible  t2 n=6 k=2 |b|max=1.1e+07                  exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t2 n=6 k=2 |b|max=1.1e+07                  lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t3 n=3 k=1 |b|max=1.9e+09                  exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t3 n=3 k=1 |b|max=1.9e+09                  lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t4 n=3 k=3 |b|max=1.6e+10                  exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t4 n=3 k=3 |b|max=1.6e+10                  lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t5 n=5 k=1 |b|max=5.1e+10                  exact  ok    0.004  Solve_Succeeded | relx=1e-08
+far-feasible  t5 n=5 k=1 |b|max=5.1e+10                  lbfgs  ok    0.003  Solve_Succeeded | relx=1e-08
+far-feasible  t6 n=6 k=5 |b|max=4.9e+11                  exact  ok    0.006  Solve_Succeeded | relx=1e-08
+far-feasible  t6 n=6 k=5 |b|max=4.9e+11                  lbfgs  ok    0.013  Solve_Succeeded | relx=1e-08
+far-feasible  t7 n=3 k=2 |b|max=8.6e+08                  exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t7 n=3 k=2 |b|max=8.6e+08                  lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t8 n=3 k=3 |b|max=4.5e+11                  exact  ok    0.011  Solve_Succeeded | relx=1e-08
+far-feasible  t8 n=3 k=3 |b|max=4.5e+11                  lbfgs  ok    0.012  Solve_Succeeded | relx=1e-08
+far-feasible  t9 n=4 k=4 |b|max=1.9e+10                  exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t9 n=4 k=4 |b|max=1.9e+10                  lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t10 n=3 k=3 |b|max=1.4e+10                 exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t10 n=3 k=3 |b|max=1.4e+10                 lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t11 n=3 k=1 |b|max=3.5e+06                 exact  ok    0.001  Solve_Succeeded | relx=1e-08
+far-feasible  t11 n=3 k=1 |b|max=3.5e+06                 lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t12 n=3 k=1 |b|max=1.0e+07                 exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t12 n=3 k=1 |b|max=1.0e+07                 lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t13 n=6 k=3 |b|max=6.1e+10                 exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t13 n=6 k=3 |b|max=6.1e+10                 lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t14 n=4 k=1 |b|max=1.7e+08                 exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t14 n=4 k=1 |b|max=1.7e+08                 lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t15 n=6 k=4 |b|max=4.6e+10                 exact  ok    0.002  Solve_Succeeded | relx=1e-08
+far-feasible  t15 n=6 k=4 |b|max=4.6e+10                 lbfgs  ok    0.002  Solve_Succeeded | relx=1e-08
+contra-scale  t0 B=1.1e+11 gap=1.9e+08                   exact  ok    0.018  Infeasible_Problem_Detected | 
+contra-scale  t0 B=1.1e+11 gap=1.9e+08                   lbfgs  ok    0.001  Diverging_Iterates | 
+contra-scale  t1 B=1.0e+09 gap=3.4e+06                   exact  ok    0.019  Infeasible_Problem_Detected | 
+contra-scale  t1 B=1.0e+09 gap=3.4e+06                   lbfgs  ok    0.014  Infeasible_Problem_Detected | 
+contra-scale  t2 B=4.2e+10 gap=2.2e+07                   exact  ok    0.017  Infeasible_Problem_Detected | 
+contra-scale  t2 B=4.2e+10 gap=2.2e+07                   lbfgs  ok    0.016  Infeasible_Problem_Detected | 
+contra-scale  t3 B=1.5e+09 gap=3.0e+04                   exact  ok    0.018  Infeasible_Problem_Detected | 
+contra-scale  t3 B=1.5e+09 gap=3.0e+04                   lbfgs  ok    0.015  Infeasible_Problem_Detected | 
+contra-scale  t4 B=7.3e+11 gap=6.1e+09                   exact  ok    0.022  Infeasible_Problem_Detected | 
+contra-scale  t4 B=7.3e+11 gap=6.1e+09                   lbfgs  ok    0.002  Diverging_Iterates | 
+contra-scale  t5 B=9.8e+09 gap=4.1e+04                   exact  ok    0.017  Infeasible_Problem_Detected | 
+contra-scale  t5 B=9.8e+09 gap=4.1e+04                   lbfgs  ok    0.015  Infeasible_Problem_Detected | 
+contra-scale  t6 B=5.9e+07 gap=7.3e+04                   exact  ok    0.013  Infeasible_Problem_Detected | 
+contra-scale  t6 B=5.9e+07 gap=7.3e+04                   lbfgs  ok    0.010  Infeasible_Problem_Detected | 
+contra-scale  t7 B=4.5e+08 gap=1.6e+03                   exact  ok    0.014  Infeasible_Problem_Detected | 
+contra-scale  t7 B=4.5e+08 gap=1.6e+03                   lbfgs  ok    0.014  Infeasible_Problem_Detected | 
+contra-scale  t8 B=1.5e+11 gap=7.7e+06                   exact  ok    0.003  Diverging_Iterates | 
+contra-scale  t8 B=1.5e+11 gap=7.7e+06                   lbfgs  ok    0.020  Infeasible_Problem_Detected | 
+contra-scale  t9 B=1.5e+06 gap=3.7e+01                   exact  ok    0.012  Infeasible_Problem_Detected | 
+contra-scale  t9 B=1.5e+06 gap=3.7e+01                   lbfgs  ok    0.012  Infeasible_Problem_Detected | 
+x^2<=-1       x0=0.0                                     exact  ok    0.020  Infeasible_Problem_Detected | x=8.05e-11
+x^2<=-1       x0=0.0                                     lbfgs  ok    0.020  Infeasible_Problem_Detected | x=8.05e-11
+x^2<=-1       x0=0.3                                     exact  ok    0.025  Infeasible_Problem_Detected | x=2.84e-11
+x^2<=-1       x0=0.3                                     lbfgs  ok    0.025  Infeasible_Problem_Detected | x=2.84e-11
+x^2<=-1       x0=2.0                                     exact  ok    0.021  Infeasible_Problem_Detected | x=1.89e-11
+x^2<=-1       x0=2.0                                     lbfgs  ok    0.021  Infeasible_Problem_Detected | x=1.89e-11
+x^2<=-1       x0=-5.0                                    exact  ok    0.023  Infeasible_Problem_Detected | x=2.5e-11
+x^2<=-1       x0=-5.0                                    lbfgs  ok    0.024  Infeasible_Problem_Detected | x=2.5e-11
+pr-family     t26 s=2.2e+11 bounds                       exact  ok    0.603  Maximum_Iterations_Exceeded | limitation relx=1.5e-09
+cases=61 fails=0 max_t=0.603s
+VERDICT: PASS

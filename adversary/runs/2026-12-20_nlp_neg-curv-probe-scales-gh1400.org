@@ -1,0 +1,24 @@
+#+TITLE: Adversary Run: Negative-curvature probe at singular points and in small / mixed units (PR #1402, gh#1400)
+#+DATE: <2026-12-20>
+
+* Problem
+:PROPERTIES:
+:FAMILY: nlp
+:CLASS: saddle escape, singular reduced Hessian, small and mixed units
+:SOURCE: constructed; closed-form box minima
+:KNOWN_OPTIMAL: saddle: -2.1 s at x1=+-2; singular: x0=1
+:SELECTED_BY: topic-guidance (release pre-check, PRs since v0.22.0)
+:COVERAGE_TARGET: -
+:END:
+
+Script: [[file:2026-12-20_nlp_neg-curv-probe-scales-gh1400.py]]; output: [[file:2026-12-20_nlp_neg-curv-probe-scales-gh1400.out]]
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+saddle escaped on the exact leg for s = 1e2..1e-6 (PR claims >= 1e-2); singular 8/8 certified at x0=1; mixed s=1: escaped. Timing: max 0.15 s/case. Oracle: closed form.
+
+* Verdict
+PASS -- Escapes are kept below the scale the PR promises (down to s=1e-6). s=1e-9/1e-10 stay at the saddle, the pre-existing absolute-ladder gap the PR documents. Observation, not a finding: mixed scale s=1e-6 escapes along x3 but leaves x2~0.45 (gradient 4.5e-7 under a 1e3 block's objective scaling), a scaling effect rather than the probe. L-BFGS never escapes (no exact W), as expected.

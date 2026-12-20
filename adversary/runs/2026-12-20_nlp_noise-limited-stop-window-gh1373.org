@@ -1,0 +1,24 @@
+#+TITLE: Adversary Run: Noise-limited stop window (PR #1398, gh#1373 / gh#1016)
+#+DATE: <2026-12-20>
+
+* Problem
+:PROPERTIES:
+:FAMILY: nlp
+:CLASS: unconstrained dense quadratic, L-BFGS, objective offsets 0/1e6/1e10, cond 1e1-1e6
+:SOURCE: constructed; closed form x* = -A^{-1}b
+:KNOWN_OPTIMAL: x*, f* closed form
+:SELECTED_BY: topic-guidance (release pre-check, PRs since v0.22.0)
+:COVERAGE_TARGET: -
+:END:
+
+Script: [[file:2026-12-20_nlp_noise-limited-stop-window-gh1373.py]]; output: [[file:2026-12-20_nlp_noise-limited-stop-window-gh1373.out]]
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+0 false certificates; 33 Solve_Succeeded; 12 Maximum_Iterations_Exceeded (all cond=1e6, n>=10). Timing: max 1.08 s/case. Oracle: closed form; discriminator: v0.22.0 CLI and Ipopt 3.14 L-BFGS on the same .nl.
+
+* Verdict
+PASS (+ standing L-BFGS limitation, not new) -- No certified point is non-stationary. The 12 cond=1e6 iteration-limit exits are identical (status and iteration count) on main and v0.22.0, and Ipopt L-BFGS also hits the limit on 14 of 15 of them, so they predate this release and are not a finding (see 2026-12-20_nlp_noise-limited-stop-window-baseline.out).

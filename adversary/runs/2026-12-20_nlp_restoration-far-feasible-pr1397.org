@@ -1,0 +1,24 @@
+#+TITLE: Adversary Run: Restoration proximity re-test on far-away feasible regions (PR #1397)
+#+DATE: <2026-12-20>
+
+* Problem
+:PROPERTIES:
+:FAMILY: nlp
+:CLASS: restoration: feasible region ~1e6-1e12 from the start; infeasible at scale; curved infeasible row
+:SOURCE: constructed; closed-form projections, the PR's strip family randomized (x*(s)=s x*(1), cvxpy), x^2<=-1
+:KNOWN_OPTIMAL: feasible -> solved at x*; contradictory -> not certified
+:SELECTED_BY: topic-guidance (release pre-check, PRs since v0.22.0)
+:COVERAGE_TARGET: -
+:END:
+
+Script: [[file:2026-12-20_nlp_restoration-far-feasible-pr1397.py]]; output: [[file:2026-12-20_nlp_restoration-far-feasible-pr1397.out]]
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+PR family: 239/240 feasible solved at x*, 0 false-infeasible, 1 Maximum_Iterations_Exceeded at the right point (relx 1.5e-9); 0/60 contradictory certified; closed-form projections 32/32; contra-scale 20/20 not certified; x^2<=-1 8/8 Infeasible_Problem_Detected. Timing: max 0.60 s/case. Oracle: construction + cvxpy (Clarabel).
+
+* Verdict
+PASS -- The first block (projection of 0 onto far halfspaces) solved in ~2 ms and almost certainly never entered restoration, so it says nothing about the re-test (branch rule). The PR's own strip family, randomized over 150 models at s=1e6..1e12 in two forms (constants in the bounds, exact Hessian; constants inside the rows h-Gx>=0, L-BFGS), does reach it: 239/240 feasible solves certified at the exact answer, none reported infeasible, and 0 of 60 contradictory models certified. The one non-certified feasible case is an iteration-limit exit at the correct point, a limitation the PR itself reports.

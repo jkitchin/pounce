@@ -1,0 +1,24 @@
+#+TITLE: Adversary Run: Primal noise-floor cap on diverging iterates (PR #1396, gh#1394)
+#+DATE: <2026-12-20>
+
+* Problem
+:PROPERTIES:
+:FAMILY: nlp
+:CLASS: contradictory / large-data linear constraints, option sweep (constr_viol_tol)
+:SOURCE: constructed; infeasibility exact by construction, feasible answers constructed (x*=s(1,2,3)) or cvxpy at s=1 scaled
+:KNOWN_OPTIMAL: contradictory -> not certified; feasible -> certified at x*
+:SELECTED_BY: topic-guidance (release pre-check, PRs since v0.22.0)
+:COVERAGE_TARGET: -
+:END:
+
+Script: [[file:2026-12-20_nlp_noise-floor-cap-gh1394.py]]; output: [[file:2026-12-20_nlp_noise-floor-cap-gh1394.out]]
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+contra: 50 Infeasible/Diverging, 0 certified; near-contra (gap 1e-7..5e-5, cvt=1e-8): 8 Diverging; feasible eq/ineq s<=1e12: 14/14 Solve_Succeeded at x*; objective-only-large: 6/6 Solve_Succeeded at x*. Timing: max 0.26 s/case. Oracle: construction + cvxpy (Clarabel).
+
+* Verdict
+PASS -- Issue model and 12 random O(1) contradictory pairs (incl. homogeneous rows), both Hessian legs, default and constr_viol_tol=1e-8: none certified. Near-contradictory gaps 1e-7..5e-5 under constr_viol_tol=1e-8: none certified (Diverging_Iterates). Feasible models at s=1e6..1e12, equality and inequality form: all certified at the known point (relx <= 1e-6). Objective-only-large with a homogeneous row g'x<=0 at s=1e6..1e12: all certified correctly (the PR's documented 88->96 cost did not appear on these 6).

@@ -1,0 +1,80 @@
+contra         issue a'x<=5,>=7       lbfgs  default   ok    0.013  Infeasible_Problem_Detected | viol=1.95 |x|=4.7
+contra         issue a'x<=5,>=7       lbfgs  cvt=1e-8  ok    0.011  Infeasible_Problem_Detected | viol=1.95 |x|=4.7
+contra         rand0 gap=1            exact  default   ok    0.011  Infeasible_Problem_Detected | viol=0.987 |x|=0.38
+contra         rand0 gap=1            exact  cvt=1e-8  ok    0.010  Infeasible_Problem_Detected | viol=0.987 |x|=0.38
+contra         rand0 gap=1            lbfgs  default   ok    0.012  Infeasible_Problem_Detected | viol=0.983 |x|=2
+contra         rand0 gap=1            lbfgs  cvt=1e-8  ok    0.011  Infeasible_Problem_Detected | viol=0.983 |x|=2
+contra         rand1 gap=2            exact  default   ok    0.003  Diverging_Iterates | viol=1 |x|=3.7e+11
+contra         rand1 gap=2            exact  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=1 |x|=3.7e+11
+contra         rand1 gap=2            lbfgs  default   ok    0.010  Infeasible_Problem_Detected | viol=1.93 |x|=0.079
+contra         rand1 gap=2            lbfgs  cvt=1e-8  ok    0.010  Infeasible_Problem_Detected | viol=1.93 |x|=0.079
+contra         rand2 gap=2            exact  default   ok    0.003  Diverging_Iterates | viol=1 |x|=5.9e+11
+contra         rand2 gap=2            exact  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=1 |x|=5.9e+11
+contra         rand2 gap=2            lbfgs  default   ok    0.010  Infeasible_Problem_Detected | viol=1.93 |x|=0.042
+contra         rand2 gap=2            lbfgs  cvt=1e-8  ok    0.010  Infeasible_Problem_Detected | viol=1.93 |x|=0.042
+contra         rand3 gap=2            exact  default   ok    0.009  Infeasible_Problem_Detected | viol=1.96 |x|=0.021
+contra         rand3 gap=2            exact  cvt=1e-8  ok    0.009  Infeasible_Problem_Detected | viol=1.96 |x|=0.021
+contra         rand3 gap=2            lbfgs  default   ok    0.010  Infeasible_Problem_Detected | viol=1.92 |x|=0.12
+contra         rand3 gap=2            lbfgs  cvt=1e-8  ok    0.011  Infeasible_Problem_Detected | viol=1.92 |x|=0.12
+contra         rand4 gap=3            exact  default   ok    0.261  Infeasible_Problem_Detected | viol=2.99 |x|=1.7e+04
+contra         rand4 gap=3            exact  cvt=1e-8  ok    0.258  Infeasible_Problem_Detected | viol=2.99 |x|=1.7e+04
+contra         rand4 gap=3            lbfgs  default   ok    0.008  Infeasible_Problem_Detected | viol=1.5 |x|=9.7
+contra         rand4 gap=3            lbfgs  cvt=1e-8  ok    0.008  Infeasible_Problem_Detected | viol=1.5 |x|=9.7
+contra         rand5 gap=2            exact  default   ok    0.002  Diverging_Iterates | viol=1 |x|=4.6e+11
+contra         rand5 gap=2            exact  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=1 |x|=4.6e+11
+contra         rand5 gap=2            lbfgs  default   ok    0.010  Infeasible_Problem_Detected | viol=1.92 |x|=0.095
+contra         rand5 gap=2            lbfgs  cvt=1e-8  ok    0.010  Infeasible_Problem_Detected | viol=1.92 |x|=0.095
+contra         rand6 gap=2            exact  default   ok    0.010  Infeasible_Problem_Detected | viol=1.96 |x|=0.02
+contra         rand6 gap=2            exact  cvt=1e-8  ok    0.010  Infeasible_Problem_Detected | viol=1.96 |x|=0.02
+contra         rand6 gap=2            lbfgs  default   ok    0.011  Infeasible_Problem_Detected | viol=1.92 |x|=0.029
+contra         rand6 gap=2            lbfgs  cvt=1e-8  ok    0.011  Infeasible_Problem_Detected | viol=1.92 |x|=0.029
+contra         rand7 gap=1            exact  default   ok    0.003  Diverging_Iterates | viol=0.5 |x|=5.4e+11
+contra         rand7 gap=1            exact  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=0.5 |x|=5.4e+11
+contra         rand7 gap=1            lbfgs  default   ok    0.008  Infeasible_Problem_Detected | viol=0.5 |x|=31
+contra         rand7 gap=1            lbfgs  cvt=1e-8  ok    0.008  Infeasible_Problem_Detected | viol=0.5 |x|=31
+contra         rand8 gap=1            exact  default   ok    0.003  Diverging_Iterates | viol=0.5 |x|=6e+11
+contra         rand8 gap=1            exact  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=0.5 |x|=6e+11
+contra         rand8 gap=1            lbfgs  default   ok    0.010  Infeasible_Problem_Detected | viol=0.985 |x|=3.5
+contra         rand8 gap=1            lbfgs  cvt=1e-8  ok    0.011  Infeasible_Problem_Detected | viol=0.985 |x|=3.5
+contra         rand9 gap=2            exact  default   ok    0.017  Infeasible_Problem_Detected | viol=1 |x|=37
+contra         rand9 gap=2            exact  cvt=1e-8  ok    0.016  Infeasible_Problem_Detected | viol=1 |x|=37
+contra         rand9 gap=2            lbfgs  default   ok    0.011  Infeasible_Problem_Detected | viol=1.97 |x|=0.051
+contra         rand9 gap=2            lbfgs  cvt=1e-8  ok    0.011  Infeasible_Problem_Detected | viol=1.97 |x|=0.051
+contra         rand10 gap=2           exact  default   ok    0.003  Diverging_Iterates | viol=1 |x|=5.6e+11
+contra         rand10 gap=2           exact  cvt=1e-8  ok    0.002  Diverging_Iterates | viol=1 |x|=5.6e+11
+contra         rand10 gap=2           lbfgs  default   ok    0.010  Infeasible_Problem_Detected | viol=1.93 |x|=0.043
+contra         rand10 gap=2           lbfgs  cvt=1e-8  ok    0.011  Infeasible_Problem_Detected | viol=1.93 |x|=0.043
+contra         rand11 gap=1           exact  default   ok    0.003  Diverging_Iterates | viol=0.5 |x|=6.2e+11
+contra         rand11 gap=1           exact  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=0.5 |x|=6.2e+11
+contra         rand11 gap=1           lbfgs  default   ok    0.009  Infeasible_Problem_Detected | viol=0.986 |x|=3.4
+contra         rand11 gap=1           lbfgs  cvt=1e-8  ok    0.009  Infeasible_Problem_Detected | viol=0.986 |x|=3.4
+near-contra    gap=5e-05              exact  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=5e-05
+near-contra    gap=5e-05              lbfgs  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=0.25
+near-contra    gap=1e-05              exact  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=0.000987
+near-contra    gap=1e-05              lbfgs  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=1
+near-contra    gap=1e-06              exact  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=0.000122
+near-contra    gap=1e-06              lbfgs  cvt=1e-8  ok    0.003  Diverging_Iterates | viol=0.25
+near-contra    gap=1e-07              exact  cvt=1e-8  ok    0.002  Diverging_Iterates | viol=0.000122
+near-contra    gap=1e-07              lbfgs  cvt=1e-8  ok    0.002  Diverging_Iterates | viol=1e-07
+feasible-eq    s=1e+06                exact  default   ok    0.003  Solve_Succeeded | relx=0
+feasible-eq    s=1e+06                lbfgs  default   ok    0.001  Solve_Succeeded | relx=0
+feasible-eq    s=1e+08                exact  default   ok    0.001  Solve_Succeeded | relx=0
+feasible-eq    s=1e+08                lbfgs  default   ok    0.001  Solve_Succeeded | relx=0
+feasible-eq    s=1e+10                exact  default   ok    0.001  Solve_Succeeded | relx=2.2e-16
+feasible-eq    s=1e+10                lbfgs  default   ok    0.001  Solve_Succeeded | relx=2.2e-16
+feasible-eq    s=1e+12                exact  default   ok    0.001  Solve_Succeeded | relx=2.2e-16
+feasible-eq    s=1e+12                lbfgs  default   ok    0.001  Solve_Succeeded | relx=2.2e-16
+feasible-ineq  s=1e+06                exact  default   ok    0.002  Solve_Succeeded | relx=3.1e-09
+feasible-ineq  s=1e+06                lbfgs  default   ok    0.003  Solve_Succeeded | relx=3.1e-09
+feasible-ineq  s=1e+08                exact  default   ok    0.002  Solve_Succeeded | relx=3.1e-09
+feasible-ineq  s=1e+08                lbfgs  default   ok    0.002  Solve_Succeeded | relx=3.1e-09
+feasible-ineq  s=1e+10                exact  default   ok    0.002  Solve_Succeeded | relx=3.1e-09
+feasible-ineq  s=1e+10                lbfgs  default   ok    0.002  Solve_Succeeded | relx=3.1e-09
+obj-large      s=1e+06                exact  default   ok    0.002  Solve_Succeeded | relx=1.4e-09
+obj-large      s=1e+06                lbfgs  default   ok    0.002  Solve_Succeeded | relx=1.4e-09
+obj-large      s=1e+09                exact  default   ok    0.002  Solve_Succeeded | relx=1.4e-09
+obj-large      s=1e+09                lbfgs  default   ok    0.002  Solve_Succeeded | relx=1.4e-09
+obj-large      s=1e+12                exact  default   ok    0.002  Solve_Succeeded | relx=1.4e-09
+obj-large      s=1e+12                lbfgs  default   ok    0.002  Solve_Succeeded | relx=1.4e-09
+cases=80 fails=0 max_t=0.261s
+VERDICT: PASS
