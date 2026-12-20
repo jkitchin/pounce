@@ -993,6 +993,57 @@ restore upstream Ipopt's bare consecutive-count criterion. Widening
 `acceptable_tol` widens the flat bar with it, so asking for a looser band
 still gets you the early exit.
 
+## A certificate while the solve is still moving (`strict_progress_kappa`)
+
+Every component of the strict convergence test is absolute and judged on
+one objective scale. When the objective mixes blocks of very different
+curvature, gradient-based scaling sizes the problem on the large block, and
+the small block's gradients drop under `tol` while its variables are still
+far from their optimum. On
+
+```text
+min  1e3·(x₀ − 1)² + ½·s·(x₁² − 1.05·x₂²)    over [−2, 2]³, from (0, 0.5, 0)
+```
+
+the optimum is `−2.1·s` at `x = (1, 0, ±2)`. At `s = 1e-6` POUNCE used to
+certify at `f = −2.003e-6`, 5% off, with `x₁ = 0.045` and `x₂ = −1.954`.
+Ipopt does worse here and stops at the saddle (`f = +1.3e-8`).
+
+That certificate came on a step that had been cut to `α = 0.45` and had
+just lowered `f` by 5%: the iterate was visibly still moving. So a strict
+certificate is also refused when **both**
+
+* the step that reached the iterate was cut short of its Newton target,
+  and its unfinished part `(1 − α)·‖Δx‖∞` exceeds
+  `bar · max(1, ‖x‖∞)`; and
+* that step lowered `f` by more than `bar · |f|`,
+
+with `bar = strict_progress_kappa · √tol` (`1e-4` at the defaults). The
+objective test is relative to `|f|` itself, not `max(1, |f|)`, because the
+small block's whole contribution is far below 1. When the gate refuses and
+the complementarity products sum to more than `bar · |f|`, it also lowers
+the barrier floor, which otherwise holds a variable like `x₂` about `0.01`
+off its bound (monotone μ strategy only). On the model above the result is
+`f = −2.0992e-6`, `x₁ = 4e-4`, `x₂ = −1.9996`, one iteration later.
+
+What bounds it:
+
+* **A full step is never refused.** A step with `α = 1` that lands on the
+  answer is the normal last step of a fast solve.
+* **A solve sliding along a flat valley is not refused**, because its
+  objective is not changing.
+* **It cannot lose a verdict.** As with `acceptable_progress_kappa`, the
+  refused certificate is recorded, and a run that does no better ends at
+  exactly that point under `Solve_Succeeded`. A fixed number of refusals
+  per solve bounds the cost.
+* **It cannot see a block that never moves.** At `s = 1e-8` the small
+  block's gradients are under `tol` from the first iteration, so nothing is
+  moving when the solve certifies, and the answer is the saddle, as in
+  Ipopt. Writing the small block in units where its curvature is not ten
+  orders below the large block's is the remedy there.
+
+Set `strict_progress_kappa = 0` to switch the gate off.
+
 ## A settled point with a runaway multiplier (`dual_divergence_retry`)
 
 Some models have a solution at which a constraint's gradient **vanishes**.

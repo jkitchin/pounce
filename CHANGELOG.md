@@ -36,6 +36,20 @@ changes.
   results change.
 
 ### Fixed
+- A model mixing objective scales is no longer certified while it is still
+  moving (`strict_progress_kappa`). On `1e3·(x₀−1)² + ½·1e-6·(x₁² −
+  1.05·x₂²)` over `[−2, 2]³` the solve escaped the saddle and then certified
+  5% off the optimum (`x₁ = 0.045`, `x₂ = −1.954`), on a step cut to `α =
+  0.45` that had just lowered `f` by 5%: the small block's gradients were
+  under `tol` on the scale the large block set. Ipopt stops at the saddle.
+  A strict certificate is now refused when the last step was cut short with
+  an unfinished part above `√tol·max(1, ‖x‖∞)` and lowered `f` by more than
+  `√tol·|f|`; the barrier floor is lowered too when the complementarity
+  products are large against `|f|`. That model now ends 3.7e-4 from the
+  optimum, one iteration later. A refused certificate is restored when the
+  continued run does no better. The gate fired on none of the 79 sweep
+  fixtures (both legs; 0 of 324 lines moved) and none of 837 Vanderbei and
+  GLOBALLib models. `strict_progress_kappa = 0` turns it off.
 - The `neg_curv_escapes` probe no longer spends seconds at a converged point
   it cannot escape (gh#1400). When the first `δ_x = 1e-8` shift already fixed
   the inertia, the reduced Hessian is singular rather than indefinite, and the

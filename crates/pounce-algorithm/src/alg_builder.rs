@@ -176,6 +176,10 @@ pub struct ConvCheckOptions {
     /// counts as settled (gh #533). `0` disables the progress test, leaving
     /// acceptable-level termination the bare consecutive-count criterion.
     pub acceptable_progress_kappa: Number,
+    /// Scale of the strict progress gate (`strict_progress_kappa`): a strict
+    /// certificate is refused while the last step was cut short and still
+    /// moved `f` by more than `kappa·sqrt(tol)` of `|f|`. `0` disables it.
+    pub strict_progress_kappa: Number,
     /// Safety factor on the scale-relative floor under `dual_inf_tol` the
     /// **strict** gate judges the dual infeasibility against (gh #532). `0`
     /// disables the floor, restoring upstream Ipopt's bare-absolute bound.
@@ -205,6 +209,7 @@ impl Default for ConvCheckOptions {
             relative_gap_tol: 0.0,
             primal_noise_floor_kappa: 64.0,
             acceptable_progress_kappa: 1e-1,
+            strict_progress_kappa: 1.0,
             dual_inf_scale_kappa: 1.0,
         }
     }
@@ -1930,6 +1935,10 @@ impl AlgorithmBuilder {
                 prev_rel_viol: f64::NAN,
                 relative_gap_tol: self.conv_check.relative_gap_tol,
                 gap_extra_iters: 0,
+                strict_progress_kappa: self.conv_check.strict_progress_kappa,
+                strict_progress_refusals: 0,
+                progress_veto_fired: false,
+                prev_f: Number::NAN,
             });
 
         let init: Box<dyn crate::init::r#trait::IterateInitializer> = if self.warm_start_init_point
