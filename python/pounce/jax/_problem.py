@@ -107,15 +107,27 @@ from .._ad_common import ACTIVE_TOL as _ACTIVE_TOL  # single source of truth (Di
 # not a bound anyone chose -- it is ``capacity * ncores``, and on a
 # 64-core host it is over 8000 threads from a single problem.
 #
+# ``feral_num_threads`` (gh#965) sizes that pool directly. Without it,
 # ``RAYON_NUM_THREADS`` is the override FERAL itself consults
 # (``pool_num_threads()``); when it is unset or unparseable FERAL
 # falls back to ``available_parallelism()``.
-def _held_factor_threads() -> int:
+def _positive_int(value) -> int | None:
+    """``value`` as a positive int, or ``None`` if it is not one."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def _held_factor_threads(options: dict | None = None) -> int:
     """OS threads a single retained :class:`pounce.Solver` pins.
 
-    Mirrors FERAL's own ``pool_num_threads()``: ``RAYON_NUM_THREADS``
-    when set and parseable to a positive int, else the machine's
-    parallelism, else 1.
+    ``feral_num_threads`` from ``options``, or from
+    ``POUNCE_FERAL_NUM_THREADS`` when the option is not set, wins when
+    positive. Otherwise mirrors FERAL's own ``pool_num_threads()``:
+    ``RAYON_NUM_THREADS`` when set and parseable to a positive int, else
+    the machine's parallelism, else 1.
 
     An estimate, in two directions, which is why it feeds a budget and
     not an assertion. FERAL builds the pool lazily, so a factor whose
@@ -127,13 +139,14 @@ def _held_factor_threads() -> int:
     high here. Over-estimating is the safe direction — it shrinks the
     steady-state target.
     """
-    raw = os.environ.get("RAYON_NUM_THREADS")
-    if raw is not None:
-        try:
-            n = int(raw.strip())
-        except ValueError:
-            n = 0
-        if n > 0:
+    # An option of 0 is explicit: it overrides the variable back to the
+    # derived count, so only an absent option falls through to it.
+    requested = (options or {}).get("feral_num_threads")
+    if requested is None:
+        requested = os.environ.get("POUNCE_FERAL_NUM_THREADS")
+    for value in (requested, os.environ.get("RAYON_NUM_THREADS")):
+        n = _positive_int(value)
+        if n is not None:
             return n
     probe = getattr(os, "process_cpu_count", None)
     if probe is not None:
@@ -1653,7 +1666,8 @@ class JaxProblem:
             2,
             min(
                 self._solver_registry_capacity,
-                _HELD_FACTOR_THREAD_BUDGET // _held_factor_threads(),
+                _HELD_FACTOR_THREAD_BUDGET
+                // _held_factor_threads(self._options),
             ),
         )
         # JIT closures + per-process runtime state (lock / TLS / executor

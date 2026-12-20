@@ -619,6 +619,7 @@ const SOLVE_AFFECTING_ENV_VARS: &[&str] = &[
     "POUNCE_FERAL_FMA",
     "POUNCE_FERAL_SINGULAR_PIVOT_FLOOR",
     "POUNCE_FERAL_MIN_PAR_FLOPS",
+    "POUNCE_FERAL_NUM_THREADS",
     // Legacy aliases without the `POUNCE_` prefix (still honored by the
     // FERAL backend): the deprecated pivot-threshold spelling and the
     // process-wide internal-parallelism switch.

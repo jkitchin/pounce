@@ -822,6 +822,15 @@ pub struct FeralConfig {
     /// `feral_min_par_flops` OptionsList option or the
     /// `POUNCE_FERAL_MIN_PAR_FLOPS` env var.
     pub min_par_flops: Option<u64>,
+    /// Worker threads in this backend's own FERAL pool
+    /// ([`feral::Solver::with_num_threads`], gh#965). `None` and `Some(0)`
+    /// derive the count: `RAYON_NUM_THREADS` if set, else one per core. A
+    /// non-zero count wins over both, so two backends in one process can use
+    /// different counts. It changes scheduling only; factors and solutions
+    /// are bit-identical at every count. Unused when the factor is serial
+    /// ([`Self::parallel`]). Overridable via the `feral_num_threads`
+    /// OptionsList option or the `POUNCE_FERAL_NUM_THREADS` env var.
+    pub num_threads: Option<usize>,
     /// FERAL static-pivoting toggle (tri-state), i.e.
     /// `NumericParams::allow_delayed_pivots = false` via
     /// [`feral::Solver::with_static_pivoting`]. `None` (default) inherits
@@ -901,6 +910,7 @@ impl Default for FeralConfig {
             scaling: ScalingStrategy::Auto,
             parallel: None,
             min_par_flops: None,
+            num_threads: None,
             static_pivoting: None,
             report_symbolic: false,
             max_factor_bytes: None,
@@ -941,7 +951,7 @@ impl FeralConfig {
     /// `POUNCE_FERAL_FMA`, `POUNCE_FERAL_REFINE`,
     /// `POUNCE_FERAL_SINGULAR_PIVOT_FLOOR`, `POUNCE_FERAL_PIVTOL`,
     /// `POUNCE_FERAL_ORDERING`, `POUNCE_FERAL_SCALING`,
-    /// `POUNCE_FERAL_MIN_PAR_FLOPS` environment
+    /// `POUNCE_FERAL_MIN_PAR_FLOPS`, `POUNCE_FERAL_NUM_THREADS` environment
     /// variables. Used as a fallback when the IPM has no `OptionsList` to
     /// consult (tests, legacy callers). The pivot threshold also accepts the
     /// deprecated bare `FERAL_PIVTOL` as a legacy alias (see
@@ -1032,6 +1042,7 @@ impl FeralConfig {
             // than dropped (it means "switch this off"), and anything
             // refused warned about once instead of vanishing.
             min_par_flops: feral::env::u64_var("POUNCE_FERAL_MIN_PAR_FLOPS"),
+            num_threads: feral::env::usize_var("POUNCE_FERAL_NUM_THREADS"),
             // Tri-state, mirroring `cascade_break`: an unset or
             // unrecognized value leaves `None` (inherit feral's
             // delayed-pivot default); only an explicit on/off token forces
@@ -1277,6 +1288,9 @@ pub(crate) fn configure_solver(cfg: &FeralConfig) -> Solver {
             }
         }
     }
+    if let Some(n) = cfg.num_threads {
+        solver = solver.with_num_threads(n);
+    }
     if cfg.fma {
         solver = solver.with_fma(true);
     }
@@ -1413,6 +1427,17 @@ impl FeralSolverInterface {
         let explicit = static_pivoting.or(cfg.static_pivoting);
         cfg.static_pivoting = convex_ipm_static_pivoting(explicit, tol, free_fraction);
         Self::with_config(cfg)
+    }
+
+    /// Set this backend's thread count (the `feral_num_threads` option),
+    /// winning over `POUNCE_FERAL_NUM_THREADS`. `None` changes nothing; for
+    /// `Some`, see [`FeralConfig::num_threads`]. For callers that construct
+    /// from the environment and so never see the OptionsList.
+    pub fn with_num_threads(mut self, num_threads: Option<usize>) -> Self {
+        if let Some(n) = num_threads {
+            self.solver.set_num_threads(n);
+        }
+        self
     }
 
     /// Construct with explicit configuration. Cascade-break
@@ -2416,6 +2441,14 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
         assert_eq!(ia.len(), nonzeros as usize);
         assert_eq!(ja.len(), nonzeros as usize);
 
+        // The count is invisible in the answer (results are bit-identical),
+        // so this is how to tell which one a solve was given; 0 is derived.
+        tracing::debug!(
+            target: "pounce::linsol",
+            dim, num_threads = self.solver.num_threads(),
+            "FERAL thread count requested (0 = automatic)"
+        );
+
         self.dim = dim;
         self.nonzeros = nonzeros;
         self.values = vec![0.0; nonzeros as usize];
@@ -3358,6 +3391,25 @@ mod tests {
             par, ser,
             "serial and parallel factors must agree bit-for-bit"
         );
+    }
+
+    /// gh#965: the count reaches feral's `Solver` from the config, and
+    /// `with_num_threads` overrides it only when given one.
+    #[test]
+    fn num_threads_reaches_the_solver() {
+        let build = |num_threads| {
+            FeralSolverInterface::with_config(FeralConfig {
+                num_threads,
+                ..FeralConfig::default()
+            })
+        };
+        assert_eq!(build(None).solver.num_threads(), 0);
+        assert_eq!(build(Some(3)).solver.num_threads(), 3);
+        let count = |s: FeralSolverInterface, n| s.with_num_threads(n).solver.num_threads();
+        assert_eq!(count(build(Some(3)), None), 3);
+        assert_eq!(count(build(Some(3)), Some(2)), 2);
+        // An explicit 0 goes back to deriving the count.
+        assert_eq!(count(build(Some(3)), Some(0)), 0);
     }
 
     /// Pounce emits some symmetric entries as upper-triangle

@@ -168,6 +168,43 @@ def test_thread_budget_bounds_the_default_target():
         assert held <= max(_HELD_FACTOR_THREAD_BUDGET, 2 * per_factor)
 
 
+@pytest.mark.parametrize(
+    "option, env, rayon, expected",
+    [
+        (3, None, "5", 3),  # the option beats RAYON_NUM_THREADS
+        (3, "7", "5", 3),  # ... and its own variable
+        (None, "7", "5", 7),  # the variable beats RAYON_NUM_THREADS
+        (0, "7", "5", 5),  # an explicit 0 derives the count again
+        (None, None, "5", 5),
+        (None, "junk", "5", 5),
+    ],
+)
+def test_held_threads_follow_feral_num_threads(
+    monkeypatch, option, env, rayon, expected
+):
+    """gh#965: ``feral_num_threads`` sizes the pool a held factor pins."""
+    monkeypatch.setenv("RAYON_NUM_THREADS", rayon)
+    if env is None:
+        monkeypatch.delenv("POUNCE_FERAL_NUM_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("POUNCE_FERAL_NUM_THREADS", env)
+    options = {} if option is None else {"feral_num_threads": option}
+    assert _held_factor_threads(options) == expected
+
+
+def test_feral_num_threads_sets_the_registry_target():
+    """The count reaches the budget, not just the helper."""
+    with JaxProblem(
+        f=_f, g=_g, n=N_VARS, m=M_CONS, p_example=jnp.zeros(N_VARS),
+        lb=jnp.zeros(N_VARS), cl=jnp.zeros(M_CONS), cu=jnp.zeros(M_CONS),
+        options={"print_level": 0, "sb": "yes", "feral_num_threads": 64},
+    ) as jp:
+        assert jp._solver_registry_target == _HELD_FACTOR_THREAD_BUDGET // 64
+        # The solve itself accepts the option.
+        x = jp.batched_solve(_p_batch(0), _x0())
+        assert np.all(np.isfinite(np.asarray(x)))
+
+
 def test_training_loop_registry_reaches_steady_state():
     """A ``jit(value_and_grad)`` loop stops accumulating held factors.
 
