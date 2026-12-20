@@ -694,7 +694,10 @@ fn real_main() -> ExitCode {
                     // Classify now, while we still own `prob` (it's about to
                     // be moved into `NlTnlp`). Saves a second full parse in the
                     // LP/QP dispatch block below.
-                    nl_class = Some(pounce_cli::dispatch::classify_problem(&prob));
+                    nl_class = Some(pounce_cli::dispatch::classify_problem_with_threads(
+                        &prob,
+                        pounce_algorithm::application::feral_num_threads_option(app.options()),
+                    ));
                     if !prob.complementarity.is_empty() {
                         nl_pairs = prob
                             .complementarity
@@ -3785,6 +3788,8 @@ struct ConvexConsole {
     /// Unset, the `POUNCE_FERAL_STATIC_PIVOTING` environment variable and
     /// then the convex rule decide, as before.
     static_pivoting: Option<bool>,
+    /// `feral_num_threads`, when set explicitly (gh#965).
+    num_threads: Option<usize>,
 }
 
 /// What `qp_certificate` asks for on an infeasible or unbounded verdict.
@@ -3837,6 +3842,7 @@ fn convex_console(app: &IpoptApplication, json_dbg: bool) -> ConvexConsole {
             .get_bool_value("feral_static_pivoting", "")
             .ok()
             .and_then(|(v, found)| found.then_some(v)),
+        num_threads: pounce_algorithm::application::feral_num_threads_option(opt),
     }
 }
 
@@ -4220,14 +4226,14 @@ fn run_convex_qp(
     // only by the NLP path, so `feral_static_pivoting=no` changed nothing
     // here).
     let static_pivoting = console.static_pivoting;
+    let num_threads = console.num_threads;
     let ipm_backend = |p: &pounce_convex::QpProblem, tol: f64| {
         let free = p.free_column_fraction();
         move || -> Box<dyn SparseSymLinearSolverInterface> {
-            Box::new(pounce_feral::FeralSolverInterface::for_convex_ipm_with(
-                static_pivoting,
-                tol,
-                free,
-            ))
+            Box::new(
+                pounce_feral::FeralSolverInterface::for_convex_ipm_with(static_pivoting, tol, free)
+                    .with_num_threads(num_threads),
+            )
         }
     };
     // The active-set QP takes an indefinite `P` and reads inertia off the
@@ -4235,7 +4241,7 @@ fn run_convex_qp(
     // quasi-definite argument behind `for_convex_ipm` is the IPM's alone. The
     // Farkas polish below uses it too.
     let active_set_backend = || -> Box<dyn SparseSymLinearSolverInterface> {
-        Box::new(pounce_feral::FeralSolverInterface::new())
+        Box::new(pounce_feral::FeralSolverInterface::new().with_num_threads(num_threads))
     };
     // With presolve on, reduce the problem (logging what was removed),
     // solve the reduced problem, then postsolve back to the extracted-QP
@@ -5262,8 +5268,9 @@ fn run_convex_socp(
     let obj_const = prob.obj_constant + obj_nl_const;
     let sign = if prob.minimize { 1.0 } else { -1.0 };
 
-    let backend = || -> Box<dyn SparseSymLinearSolverInterface> {
-        Box::new(pounce_feral::FeralSolverInterface::new())
+    let num_threads = console.num_threads;
+    let backend = move || -> Box<dyn SparseSymLinearSolverInterface> {
+        Box::new(pounce_feral::FeralSolverInterface::new().with_num_threads(num_threads))
     };
     let want_trace = matches!(&json_cfg, Some((_, ReportDetail::Full, _)));
     let qp_opts = QpOptions {

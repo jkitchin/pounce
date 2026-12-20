@@ -2531,7 +2531,24 @@ environment variable when left unset on the OptionsList (see
 | `feral_singular_pivot_floor` | `1e-20` | Pounce's analog of MA57's `CNTL(2)`. After a successful factor, the smallest accepted `D`-block pivot magnitude (scaled space) is compared against this absolute floor; if it falls below, the factor is reported `Singular` so the IPM bumps `δ_w`. `0` disables. |
 | `feral_inertia_pivot_floor`  | unset (`n · eps`) | Pivot magnitude below which a *mismatching* inertia count is treated as noise rather than as evidence (#540). Consulted only once the negative-eigenvalue count already disagrees with what the IPM asked for: if the smallest accepted pivot (scaled space) is under this floor, the factor is reported `Singular` instead of `WrongInertia`, so `δ_c` — the perturbation that repairs a rank-deficient constraint block — is applied before the `δ_w` ladder starts multiplying by 8 per retry. A sub-floor pivot is necessary but not sufficient ([#1003](https://github.com/jkitchin/pounce/issues/1003)): the reroute also needs a count that is too *low* (which `δ_c` raises), a factor feral flagged (floored or threshold-failed pivots), or sub-floor pivots isolated from the spectrum (none in `[floor, 100·floor)`). A *surplus* negative on a clean factor whose small pivots grade into the spectrum stays `WrongInertia`, since `δ_c` cannot remove a negative eigenvalue. Because it only ever fires on a factor the caller was already going to reject, it cannot turn a usable factorization into a failure. Necessarily larger than `feral_singular_pivot_floor`, which governs factors that are unusable outright. **Unset, the floor is the dimension-aware `n · eps`** (`n` = order of the factored KKT; ~5e-14 on a few-hundred-order KKT, since [#592](https://github.com/jkitchin/pounce/issues/592)) — not a fixed `1e-12`. Setting the option pins an absolute floor at every dimension. `0` disables. |
 | `feral_min_par_flops`        | `1e8`   | Flop threshold above which a supernode subtree is dispatched to a parallel worker (feral#19). Lower → dispatch more aggressively (`0` fires on every multi-child tree at/above `N_PAR_MIN` supernodes); a very large value rejects all tree-level parallelism. Only matters when feral's internal parallelism is active; no effect on a serial factor. |
+| `feral_num_threads`          | `0`     | Worker threads FERAL uses for this solve's factorization and back-solves (gh#965). `0` derives the count: `RAYON_NUM_THREADS` if set, else one per core. A non-zero value wins over `RAYON_NUM_THREADS` and applies to this solve only. See [below](#choosing-a-thread-count). |
 | `feral_static_pivoting`      | (unset) | Tri-state. Factor with static pivoting (SSIDS-style delayed pivots disabled). Unset → inherit feral's delayed-pivot default. `yes` runs every supernode as the root does — a failing pivot is force-accepted in place with iterative refinement recovering the residual — breaking the delayed-pivot cascade that can turn one factorization into tens of seconds (feral#8; the emfl050 case in #254). feral's analog of MA57's `cntl[4]`. `no` keeps delayed pivoting on. Deliberately **not** coupled to `max_wall_time` — the accuracy/speed trade is the caller's to set per solve. |
+
+### Choosing a thread count
+
+`feral_num_threads` changes scheduling only: iterates, iteration counts and
+results are bit-identical at every count, so the only thing to compare is
+time. The fastest count depends on the model and can be below the number of
+cores, so on large models it is worth timing a few, for example 2, 4 and 8.
+
+It sizes FERAL's threads and nothing else. POUNCE's other parallelism (batched
+solves, derivative evaluation) still follows `RAYON_NUM_THREADS`, and batched
+solves factor serially, so the option does nothing there.
+
+The option applies to every solve the command line runs, and to the nonlinear
+solver from every interface. The `solve_qp` family in Python, the convex C
+interface and the Rust linear-solver API take no `feral_*` options; set
+`POUNCE_FERAL_NUM_THREADS` for those.
 
 ### `feral_ordering` variants
 
@@ -2851,6 +2868,7 @@ embeddings).
 | `POUNCE_FERAL_SINGULAR_PIVOT_FLOOR` | `feral_singular_pivot_floor` |
 | `POUNCE_FERAL_INERTIA_PIVOT_FLOOR`  | `feral_inertia_pivot_floor`  |
 | `POUNCE_FERAL_MIN_PAR_FLOPS`        | `feral_min_par_flops`        |
+| `POUNCE_FERAL_NUM_THREADS`          | `feral_num_threads`          |
 | `POUNCE_FERAL_STATIC_PIVOTING`      | `feral_static_pivoting`      |
 
 These variables are parsed by `feral::env` (feral#176), which accepts the

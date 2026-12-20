@@ -10,6 +10,11 @@ changes.
 ## [Unreleased]
 
 ### Added
+- `feral_num_threads`: how many threads the FERAL linear solver uses for one
+  solve (gh#965). It wins over `RAYON_NUM_THREADS`, so solves in one process can
+  use different counts. `0`, the default, keeps today's behaviour. Results are
+  identical at every count. `POUNCE_FERAL_NUM_THREADS` sets it where no options
+  are taken, such as Python's `solve_qp`.
 - `pounce_convex::presolve::presolve_for`: `presolve_until_with` for a solve
   under given `QpOptions`. It skips the LP fold when `crossover` is set.
 
@@ -20,7 +25,7 @@ changes.
   power-flow model with 251,232 variables went from 83.2 s to 45.6 s, and one
   with 239,544 from 11.7 s to 5.6 s. Iterations and objectives are unchanged.
   The best count still depends on the model: the first was slightly faster at
-  4 threads (43.5 s). Set it with `RAYON_NUM_THREADS`.
+  4 threads (43.5 s). Set it with `feral_num_threads`.
 
 ### Fixed
 - `qp_crossover=yes` returns a vertex again on an LP with interchangeable

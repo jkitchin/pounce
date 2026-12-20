@@ -1483,8 +1483,9 @@ jp.clear_solver_cache()
 A retained factor is not only memory. The FERAL backend behind a held
 `pounce.Solver` lazily builds its **own** rayon thread pool on the
 first parallel factorization and keeps those workers parked for that
-solver's whole lifetime — `RAYON_NUM_THREADS` of them, or one per core
-when that is unset. So the registry holds *(entries × cores)* OS
+solver's whole lifetime — `feral_num_threads` of them if you set that
+option, otherwise `RAYON_NUM_THREADS`, or one per core when neither is
+set. So the registry holds *(entries × cores)* OS
 threads, not just factors (gh#942).
 
 Two bounds follow from that:

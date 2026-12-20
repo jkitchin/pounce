@@ -357,12 +357,24 @@ pub fn classify_problem(prob: &NlProblem) -> ProblemClass {
     classify_problem_explained(prob).0
 }
 
+/// [`classify_problem`] with the caller's `feral_num_threads` (gh#965): a
+/// coupled quadratic costs one FERAL factorization here, before any solve.
+/// `None` leaves `POUNCE_FERAL_NUM_THREADS` or the derived count. The class
+/// never depends on it.
+pub fn classify_problem_with_threads(prob: &NlProblem, num_threads: Option<usize>) -> ProblemClass {
+    classify_and_log(prob, num_threads).0
+}
+
 /// [`classify_problem`], plus the finding that produced the class.
 ///
 /// Also the single place the `POUNCE_DBG_CLASSIFY=1` routing log is
 /// emitted, so every caller — including the tests — sees the same line.
 pub fn classify_problem_explained(prob: &NlProblem) -> (ProblemClass, ClassReason) {
-    let verdict = classify_inner(prob);
+    classify_and_log(prob, None)
+}
+
+fn classify_and_log(prob: &NlProblem, num_threads: Option<usize>) -> (ProblemClass, ClassReason) {
+    let verdict = classify_inner(prob, num_threads);
     if std::env::var_os("POUNCE_DBG_CLASSIFY").is_some() {
         eprintln!(
             "pounce: problem class {} — {} [{}]",
@@ -411,7 +423,7 @@ fn header_census(prob: &NlProblem) -> String {
     )
 }
 
-fn classify_inner(prob: &NlProblem) -> (ProblemClass, ClassReason) {
+fn classify_inner(prob: &NlProblem, num_threads: Option<usize>) -> (ProblemClass, ClassReason) {
     // Fast path: no nonlinear parts anywhere ⇒ LP.
     //
     // This deliberately stays a walk over the parsed rows rather than the
@@ -495,7 +507,7 @@ fn classify_inner(prob: &NlProblem) -> (ProblemClass, ClassReason) {
         } else {
             obj_quad.iter().map(|(k, v)| (*k, -v)).collect()
         };
-        if !hessian_is_psd(&effective, prob.n) {
+        if !hessian_is_psd_with(&effective, prob.n, num_threads) {
             // A nonconvex objective over *quadratic* rows is a nonconvex QCQP,
             // not a nonconvex QP, and the distinction is a correctness one now
             // that `ProblemClass::NonconvexQp` has a consumer: the QP extractor
@@ -570,7 +582,7 @@ fn classify_inner(prob: &NlProblem) -> (ProblemClass, ClassReason) {
                             ClassReason::ConstraintSenseNonconvex { row },
                         );
                     }
-                    if !hessian_is_psd(&q, prob.n) {
+                    if !hessian_is_psd_with(&q, prob.n, num_threads) {
                         return (
                             ProblemClass::Nlp,
                             ClassReason::ConstraintHessianIndefinite { row },
@@ -834,7 +846,7 @@ fn socp_reform_flops(h: &QuadHessian) -> u128 {
 /// PSD matrices the shift can still fall below floating-point resolution, in
 /// which case FERAL reports a zero pivot and this dispatch takes the slower
 /// NLP path.
-fn hessian_is_psd(h: &QuadHessian, n: usize) -> bool {
+fn hessian_is_psd_with(h: &QuadHessian, n: usize, num_threads: Option<usize>) -> bool {
     if h.is_empty() {
         return true;
     }
@@ -851,7 +863,12 @@ fn hessian_is_psd(h: &QuadHessian, n: usize) -> bool {
         .collect();
     certify_psd_lower_triangle(n, &lower, tol, || {
         Box::new(pounce_feral::FeralSolverInterface::with_config(
-            pounce_feral::FeralConfig::default(),
+            // The stock config, so no other knob can move the verdict; the
+            // thread count cannot.
+            pounce_feral::FeralConfig {
+                num_threads: num_threads.or(pounce_feral::FeralConfig::from_env().num_threads),
+                ..pounce_feral::FeralConfig::default()
+            },
         ))
     })
     .unwrap_or(false)
@@ -860,6 +877,10 @@ fn hessian_is_psd(h: &QuadHessian, n: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hessian_is_psd(h: &QuadHessian, n: usize) -> bool {
+        hessian_is_psd_with(h, n, None)
+    }
     use crate::nl_reader::NlBody;
     use crate::nl_reader::{BinOp, Expr, UnaryOp, parse_nl_text};
 

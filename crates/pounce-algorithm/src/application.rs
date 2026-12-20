@@ -9663,6 +9663,17 @@ pub fn feral_config_from_options(
     feral_config_from_options_scoped(options, RefineCarveOut::InteriorPoint)
 }
 
+/// `feral_num_threads` when the caller set it explicitly (gh#965), for the
+/// convex drivers, which build FERAL without [`feral_config_from_options`].
+pub fn feral_num_threads_option(
+    options: &pounce_common::options_list::OptionsList,
+) -> Option<usize> {
+    match options.get_integer_value("feral_num_threads", "") {
+        Ok((v, true)) => Some(v.max(0) as usize),
+        _ => None,
+    }
+}
+
 /// Whether [`feral_config_from_options_scoped`] applies the interior-point
 /// arm's limited-memory `feral_refine` carve-out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9885,6 +9896,11 @@ pub fn feral_config_from_options_scoped(
     // large finite value to u64::MAX (reject all tree-level parallelism).
     if let Ok((v, true)) = options.get_numeric_value("feral_min_par_flops", "") {
         cfg.min_par_flops = Some(v as u64);
+    }
+    // Registered with lower bound 0. An explicit 0 is passed on, so it
+    // overrides `POUNCE_FERAL_NUM_THREADS` back to the derived count.
+    if let Some(n) = feral_num_threads_option(options) {
+        cfg.num_threads = Some(n);
     }
     if let Ok((v, true)) = options.get_numeric_value("feral_pivtol", "") {
         cfg.pivtol = v;
@@ -11555,6 +11571,25 @@ mod tests {
         assert_eq!(
             feral_config_from_options(app.options()).min_par_flops,
             Some(500_000_000)
+        );
+    }
+
+    #[test]
+    fn feral_num_threads_option_reaches_config() {
+        let mut app = IpoptApplication::new();
+        app.initialize().unwrap();
+        let count = |app: &IpoptApplication| feral_config_from_options(app.options()).num_threads;
+        assert_eq!(count(&app), None, "unset must not force a count");
+        app.initialize_with_options_str("feral_num_threads 4\n")
+            .unwrap();
+        assert_eq!(count(&app), Some(4));
+        // Explicit 0 is not the same as unset: it overrides the env var.
+        app.initialize_with_options_str("feral_num_threads 0\n")
+            .unwrap();
+        assert_eq!(count(&app), Some(0));
+        assert!(
+            app.initialize_with_options_str("feral_num_threads -1\n")
+                .is_err()
         );
     }
 
