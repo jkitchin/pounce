@@ -29,8 +29,10 @@ changes.
   probe still ran twenty refined back-solves before declining. On a
   107k-variable, mostly linear model that took 2.3–4 s after a 24-iteration
   solve. The probe now declines there after two factorizations, when the
-  Hessian's largest entry is at least 1. A Hessian in smaller units, such as
-  `units_qp_k1e5`, is still searched as before. The inverse
+  Hessian is at least unit-sized: it scales one of two probe vectors by at
+  least 1 (a lower bound on its largest absolute row sum). A Hessian in
+  smaller units, such as `units_qp_k1e5`, is still searched as before. The
+  inverse
   iteration also stops once its curvature estimate is non-negative and
   either the estimate or the direction has stopped changing, instead of
   always running twenty steps.

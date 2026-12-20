@@ -405,7 +405,7 @@ impl PdFullSpaceSolver {
 
         // Step 2a: the first rung already fixed the inertia, so `|λ_min|` of
         // the reduced Hessian is at most `NEG_CURV_DELTA_MIN`. Where that is
-        // small against `W`'s own entries it is inside the noise of a
+        // small against `W`'s own scale it is inside the noise of a
         // regularized KKT factorization: it reads as a singular or
         // near-singular reduced Hessian (a mostly linear model whose
         // directions carry zero curvature, or a near-degenerate row), not as
@@ -416,16 +416,21 @@ impl PdFullSpaceSolver {
         // factorizations.
         //
         // `NEG_CURV_DELTA_MIN` is a shift in `W`'s units, so the verdict is
-        // gated on `‖W‖ ≥ 1` (estimated below), where `1e-8` is at most a
-        // relative `1e-8` — the same "only downwards" rule as the QP arm's ladder floor
+        // gated on `W`'s scale: on `W` amplifying one of two probe vectors by
+        // at least 1 in the infinity norm (computed below). That quantity,
+        // `w_scale`, is a lower bound on `‖W‖∞`, the largest absolute row
+        // sum — NOT on the largest entry, which it can exceed: a dense row of
+        // many same-sign entries each below 1 can pass. Where it passes,
+        // `1e-8` is at most a relative `1e-8` of a scale `W` actually has —
+        // the same "only downwards" rule as the QP arm's ladder floor
         // (gh#872, `pounce-qp/src/negcurv.rs`). On a model written in small
         // units the whole Hessian can sit below the first rung while being
-        // strongly indefinite: `units_qp_k1e5.nl` has `‖W‖ ≈ 5e-10` and
+        // strongly indefinite: `units_qp_k1e5.nl` has `‖W‖∞ ≈ 6e-10` and
         // `|λ_min|/λ_max = 2/3`, and its probe finds a direction at this
         // rung. That falls through to the inverse iteration as before.
         //
-        // Known gap: `‖W‖` is the largest entry of the whole Hessian, not of
-        // the subspace the curvature lives in. A model mixing scales — one
+        // Known gap: `w_scale` measures the whole Hessian, not the subspace
+        // the curvature lives in. A model mixing scales — one
         // block with entries near `1e3`, another near `1e-9` and strongly
         // indefinite — passes the gate on the large block and declines a
         // direction in the small one. No fixture mixes the two; each is
@@ -435,16 +440,17 @@ impl PdFullSpaceSolver {
         // `a_saddle_below_the_first_rung_keeps_searching` test of gh#1400),
         // but a per-block scale would be the more precise gate.
         if delta_x <= NEG_CURV_DELTA_MIN {
-            // `‖W‖` from two products rather than `compute_row_amax`, which
+            // `w_scale` from two products rather than `compute_row_amax`, which
             // the limited-memory `LowRankUpdateSymMatrix` and the scaled and
             // sum wrappers leave unimplemented (they panic, as upstream
             // throws) — the stale `W` an L-BFGS solve hands this probe is
-            // one. `‖W v‖∞ / ‖v‖∞` never exceeds `W`'s largest row sum, and
-            // probes with the all-ones vector and the probe's own seed (both
-            // unit infinity norm here) recover a diagonal-dominated `W`'s scale
-            // exactly. Cancellation can only make it read LOW, which skips
-            // this decline and keeps searching: the safe side, and the
-            // stagnation stop below still bounds that path.
+            // one. `‖W v‖∞ / ‖v‖∞` never exceeds `‖W‖∞`, the largest absolute
+            // row sum, and the two probes (the all-ones vector and the
+            // probe's own seed, both unit infinity norm here) recover a
+            // diagonal `W`'s largest entry exactly. Against `‖W‖∞`,
+            // cancellation can only make it read low, which skips this
+            // decline and keeps searching: the safe side, and the stagnation
+            // stop below still bounds that path.
             let mut probe_v = seed.x.make_new();
             let mut w_v = seed.x.make_new();
             probe_v.set(1.0);
@@ -460,7 +466,7 @@ impl PdFullSpaceSolver {
                 // fixed the inertia" in the wording.
                 tracing::debug!(target: "pounce::kkt",
                     "negative-curvature probe: a shift of {:.3e} (the ladder's \
-                     first rung) fixed the inertia at ‖W‖ = {:.3e}, so the reduced \
+                     first rung) fixed the inertia at ‖W‖∞ ≥ {:.3e}, so the reduced \
                      Hessian is singular rather than indefinite to the \
                      factorization's resolution; declining the escape and \
                      reporting the stationary point uncertified (gh#1400)",

@@ -707,7 +707,8 @@ that fails gets `δ_x` escalated until the inertia is right, and a few
 inverse-iteration back-solves against that factor recover the
 most-negative-curvature direction — which is then *measured*, not trusted.
 If the ladder's first rung (`δ_x = 1e-8`) already fixes the inertia and
-`‖W‖ ≥ 1`, the reduced Hessian is singular to the factorization's
+`W` is at least unit-sized (it scales one of two probe vectors by at least
+1 in the infinity norm, a lower bound on `‖W‖∞`), the reduced Hessian is singular to the factorization's
 resolution rather than indefinite, and the probe declines there after two
 factorizations (on a Hessian written in smaller units it still searches); the
 inverse iteration also stops early once its curvature estimate is
