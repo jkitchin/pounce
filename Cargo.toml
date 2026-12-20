@@ -379,13 +379,24 @@ pounce-cinterface = { path = "crates/pounce-cinterface", version = "0.22.0" }
 # `max_wall_time=1` spends 1.008 s in POUNCE, against 6.12 s on 0.25.0, all
 # of it one first factorization; the stop is logged as `numeric_front`.
 #
-# 0.26.0 is the current pin. If you ever need to develop against an unreleased
+# 0.26.1 (feral#260, #261) takes the global locks out of the parallel
+# factorization and solve (pounce#965), where 16 threads could be slower than
+# 4, removes undefined behaviour reachable in the parallel solve, and adds
+# `Solver::with_num_threads`, which pounce does not set yet. feral states that
+# factors and solutions are bit-identical to 0.26.0. Measured against 0.26.0 on
+# arm64 (14 cores): the sweep moves 0 of 324 lines. No fixture is large enough
+# to say much about the parallel path, so two power-flow models (about 240 000
+# variables) were also solved at 1, 4 and 14 threads: same iterations and
+# objective each time, and one run each at 14 threads went 83.2 -> 45.6 s and
+# 11.7 -> 5.6 s.
+#
+# 0.26.1 is the current pin. If you ever need to develop against an unreleased
 # feral again, add an UNCOMMITTED `[patch.crates-io]` redirecting feral to the
 # git rev — e.g.
 #   [patch.crates-io]
 #   feral = { git = "https://github.com/jkitchin/feral.git", rev = "<sha>" }
 # Do NOT commit that patch (it re-introduces the publish blocker).
-feral = { version = "0.26.0" }
+feral = { version = "0.26.1" }
 # Dense linear algebra for the debugger's numerical rank diagnosis
 # (SVD of the active-constraint Jacobian). Pure-Rust, MIT; we pull only
 # the dense `std` core — no rayon/sparse/rand/npy.
