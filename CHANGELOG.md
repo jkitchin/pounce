@@ -26,12 +26,14 @@ changes.
   with 239,544 from 11.7 s to 5.6 s. Iterations and objectives are unchanged.
   The best count still depends on the model: the first was slightly faster at
   4 threads (43.5 s). Set it with `feral_num_threads`.
-- FERAL moves to 0.27.0. Overflow inside a factorization or solve is now
-  reported as a failed factorization or solve. Before, FERAL could report
-  success with an infinite, `NaN` or wrong answer from finite input, and
-  pounce only noticed later, if at all. It also no longer reuses cached MC64
-  scaling factors that overflow on a new matrix. No fixture in the sweep
-  overflows, and none of their results change.
+- FERAL moves to 0.27.0. A factorization whose arithmetic overflows now
+  fails instead of reporting success with an infinite, `NaN` or wrong factor,
+  and FERAL no longer reuses cached MC64 scaling factors that overflow on a new
+  matrix. A solve whose answer overflows still comes back as non-finite, so
+  pounce's existing checks report it as before (for example `NumericalError`
+  from the active-set QP solver), rather than ending the solve with a linear
+  solver failure. No fixture in the sweep overflows, and none of their
+  results change.
 
 ### Fixed
 - `qp_crossover=yes` returns a vertex again on an LP with interchangeable

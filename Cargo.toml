@@ -394,11 +394,17 @@ pounce-cinterface = { path = "crates/pounce-cinterface", version = "0.22.0" }
 # error, `FeralError::NumericalOverflow`, where release builds could report
 # `Success` with `inf`, `NaN` or a wrong answer from finite input; a refused
 # factorization stores nothing. It also stops reusing cached MC64 scaling
-# factors that overflow on the new matrix. pounce's matches on `FeralError`
-# all end in a catch-all, so the new variant maps to `FatalError` in both
-# `factorize` and `backsolve`, as every other feral error does. Measured
-# against 0.26.1 on arm64: the sweep moves 0 of 324 lines, both legs; no
-# fixture overflows, so that says nothing about the new path itself.
+# factors that overflow on the new matrix, and rejects a non-finite
+# right-hand side with `InvalidInput`. pounce-feral maps a refused
+# FACTORIZATION to `FatalError`, but a refused SOLVE (overflowing answer, or
+# non-finite right-hand side) to `Success` with an all-`NaN` answer: that is
+# the form every caller's non-finite guard reads, and as `FatalError` it ended
+# gh#1295's overflowing proximal QP in `LinearSolverFailure` before the guard
+# could report `NumericalError` (`non_finite_solution` in pounce-feral).
+# Measured against 0.26.1 on arm64: the sweep moves 0 of 324 lines, both
+# legs; no fixture overflows, so that says nothing about the new path itself,
+# which `pounce-qp/tests/issue1295_unbounded_past_drift_cap.rs` and
+# pounce-feral's unit tests reach.
 #
 # 0.27.0 is the current pin. If you ever need to develop against an unreleased
 # feral again, add an UNCOMMITTED `[patch.crates-io]` redirecting feral to the
