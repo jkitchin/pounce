@@ -4,13 +4,17 @@
 //! The LP fold (gh#1246) lifts a class value to every member, so crossover on
 //! the folded problem came back as a class average. Presolve now folds only
 //! when no crossover follows, so both sides of that branch are tested here,
-//! through each library route that presolves: `solve_presolved` and
-//! `ConvexPresolveSession`. The last test holds the other reductions to the
-//! claim `presolve_for` makes for them, that a vertex survives.
+//! through each library route that presolves: `solve_presolved`,
+//! `ConvexPresolveSession` and `solve_with_presolve`.
+//! `a_vertex_survives_the_other_reductions` holds the other reductions to the
+//! claim `presolve_for` makes for them.
 
-use pounce_convex::presolve::{ImpliedBounds, PresolveOutcome, PresolveStats, presolve_for};
+use pounce_convex::presolve::{
+    ImpliedBounds, PresolveOutcome, PresolveStats, presolve_for, solve_with_presolve,
+};
 use pounce_convex::{
-    ConvexPresolveSession, QpOptions, QpProblem, QpStatus, Triplet, solve_presolved, solve_qp_ipm,
+    ActiveSetOverrides, ConvexPresolveSession, QpOptions, QpProblem, QpStatus, Triplet,
+    solve_presolved, solve_qp_active_set, solve_qp_ipm,
 };
 use pounce_feral::FeralSolverInterface;
 use pounce_linsol::SparseSymLinearSolverInterface;
@@ -206,4 +210,38 @@ fn a_vertex_survives_the_other_reductions() {
     // The sample must reach both what is claimed and what was broken.
     assert!(reduced >= 100, "only {reduced} cases lost a column");
     assert!(would_fold >= 5, "only {would_fold} cases would fold");
+}
+
+/// `solve_with_presolve` cannot see the closure's options, so it must not
+/// fold for any of them.
+#[test]
+fn the_closure_wrapper_returns_a_vertex_under_crossover() {
+    let p = identical_columns(10);
+    let mut reduced_n = 0;
+    let sol = solve_with_presolve(&p, |q| {
+        reduced_n = q.n;
+        solve_qp_ipm(q, &opts(true), backend)
+    });
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_eq!(reduced_n, p.n, "the LP was folded");
+    assert!((sol.obj - 1.0).abs() < 1e-9, "obj {}", sol.obj);
+    assert_eq!(active_rank(&p, &sol.x), p.n, "not a vertex: {:?}", sol.x);
+}
+
+/// The same wrapper around the active-set engine, whose answer is also a
+/// vertex that a fold would average.
+#[test]
+fn the_closure_wrapper_returns_a_vertex_from_the_active_set_engine() {
+    let p = identical_columns(10);
+    let mut factory = backend;
+    let sol = solve_with_presolve(&p, |q| {
+        solve_qp_active_set(
+            q,
+            &opts(false),
+            &ActiveSetOverrides::default(),
+            &mut factory,
+        )
+    });
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert_eq!(active_rank(&p, &sol.x), p.n, "not a vertex: {:?}", sol.x);
 }

@@ -9,6 +9,15 @@ changes.
 
 ## [Unreleased]
 
+### Fixed
+- `pounce_convex::presolve::solve_with_presolve` no longer folds an LP with
+  interchangeable columns (gh#1395). It cannot see the options its closure
+  solves with, so a closure that ran crossover, or the active-set engine, got
+  a class average back instead of a vertex. 0.23.0 fixed the other entry points
+  and left this one. An interior-point solve without crossover through this
+  function loses the fold's size reduction; `solve_presolved` takes the
+  options and still folds there.
+
 ## [0.23.0] - 2026-12-20
 
 ### Added
