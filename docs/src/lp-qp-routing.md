@@ -334,6 +334,7 @@ Beyond the shared `tol` and `max_iter`, the convex engine takes these:
 | `qp_equilibrate` | `yes` | Ruiz-equilibrate the data first. Only when `qp_hsde=no`; HSDE conditions internally. |
 | `qp_crossover` | `no` | Pure LPs only: purify the interior iterate to an exact vertex. Presolve then leaves interchangeable columns unmerged, since merging them returns their average (gh#1395). Opt-in; slow on large degenerate LPs (#133). |
 | `qp_kkt_row_elim` | `yes` | Fold every single-column orthant row (each finite variable bound) onto its column's `(x, x)` diagonal instead of factoring it as a row. Exact; shrinks the factored KKT by one row per bound (gh#1243). `no` factors the full system. |
+| `qp_kkt_col_elim` | `auto` | Factor the KKT on the rows alone (normal equations) instead of on rows and columns. `auto` does so on models with many more columns than rows, `yes` whenever a column can be eliminated, `no` never. HSDE only, without second-order or PSD cones (gh#1407). |
 | `qp_gondzio_corr` | `3` | Maximum Gondzio multiple centrality correctors per iteration, on nonnegative-orthant blocks only. Each is one extra back-solve through the factorization already in hand, kept only if it lengthens the step. `0` disables. Both drivers honour it. |
 
 `qp_gondzio_corr` is worth a sentence on where it does and does not

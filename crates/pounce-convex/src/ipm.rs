@@ -310,6 +310,29 @@ pub struct QpOptions {
     /// [`QpFactorization`] ignores this and always factors the full system;
     /// see its docs for why.
     pub kkt_row_elim: bool,
+    /// Eliminate the columns of `x` as well, and factor the normal equations
+    /// `A H⁻¹ Aᵀ` on the rows (gh#1407). See [`KktColElim`]. Read by the
+    /// symmetric HSDE only.
+    pub kkt_col_elim: KktColElim,
+}
+
+/// Whether the HSDE factors its KKT system on the rows alone
+/// ([`QpOptions::kkt_col_elim`]).
+///
+/// The step and the inertia test are the augmented system's in every mode,
+/// and a solve on which the smaller system breaks down goes back to the
+/// augmented one for the rest of its iterations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KktColElim {
+    /// When the model has many more columns than rows and the smaller
+    /// matrix is estimated to be cheaper.
+    #[default]
+    Auto,
+    /// Whenever some column can be eliminated, short of the work cap. For
+    /// testing.
+    Yes,
+    /// Never: factor the augmented system.
+    No,
 }
 
 impl Default for QpOptions {
@@ -338,6 +361,7 @@ impl Default for QpOptions {
             crossover: false,
             gondzio_max_corr: crate::correctors::MAX_CORR,
             kkt_row_elim: true,
+            kkt_col_elim: KktColElim::Auto,
         }
     }
 }
@@ -4745,12 +4769,23 @@ pub(crate) fn build_factorization<F>(
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
+    let (kkt, vals) = seed_kkt(prob, cone, opts);
+    let fact = kkt.factorization(vals, make_backend()).map_err(|_| ())?;
+    Ok((kkt, fact))
+}
+
+/// The KKT pattern for `prob` and the full-layout values that seed its
+/// factorization.
+pub(crate) fn seed_kkt(
+    prob: &QpProblem,
+    cone: &CompositeCone,
+    opts: &QpOptions,
+) -> (KktStructure, Vec<Number>) {
     // Seed the scaling at the cone identity (s = z = e ⇒ block = I).
     let mut e = vec![0.0; prob.m_ineq()];
     cone.identity(&mut e);
 
     let kkt = KktStructure::build(prob, cone, opts.reg, opts.kkt_row_elim);
-    let dim = kkt.fact_dim; // factored rows + per-SOC auxiliary variables
     let mut kkt_vals = kkt.values.clone();
     kkt.update_blocks(cone, &e, &e, opts.reg, &mut kkt_vals);
     // gh#986 item 3: the seed factorization is numeric as well as symbolic,
@@ -4766,17 +4801,7 @@ where
         kkt.update_primal_reg(SEED_REG_FLOOR, &mut kkt_vals);
         kkt.update_eq_reg(SEED_REG_FLOOR, &mut kkt_vals);
     }
-    // Borrowed, not cloned: a clone moved into `new` lived through the first
-    // numeric factorization, the solve's memory peak (gh#1243).
-    let fact = Factorization::with_pattern(
-        dim as Index,
-        &kkt.airn,
-        &kkt.ajcn,
-        kkt.factor_values(kkt_vals),
-        make_backend(),
-    )
-    .map_err(|_| ())?;
-    Ok((kkt, fact))
+    (kkt, kkt_vals)
 }
 
 /// The **scale-relative** convergence arm of the direct driver: the primal and
@@ -6557,6 +6582,39 @@ impl KktStructure {
         }
     }
 
+    /// Analyze and factor the augmented matrix with full-layout values
+    /// `vals`.
+    pub(crate) fn factorization(
+        &self,
+        vals: Vec<Number>,
+        backend: Box<dyn SparseSymLinearSolverInterface>,
+    ) -> Result<Factorization, pounce_linsol::FactorizationError> {
+        // Borrowed, not cloned: a clone moved into `new` lived through the
+        // first numeric factorization, the solve's memory peak (gh#1243).
+        Factorization::with_pattern(
+            self.fact_dim as Index, // factored rows + per-SOC auxiliaries
+            &self.airn,
+            &self.ajcn,
+            self.factor_values(vals),
+            backend,
+        )
+    }
+
+    /// Columns of `x`: the leading coordinates of every layout.
+    pub(crate) fn n_cols(&self) -> usize {
+        self.n
+    }
+
+    /// Per column, whether its folded `(x, x)` diagonal holds more than the
+    /// regularization: a positive `P` entry or a folded bound row.
+    pub(crate) fn cols_with_own_diagonal(&self) -> Vec<bool> {
+        let mut own: Vec<bool> = self.x_diag_base.iter().map(|&p| p > 0.0).collect();
+        for (&c, &a) in self.elim.col.iter().zip(&self.elim.coef) {
+            own[c] |= a != 0.0;
+        }
+        own
+    }
+
     /// Rows taken out of the factored matrix. Each one removes exactly one
     /// negative eigenvalue from it (see [`RowElim`]), so an inertia test
     /// against the full KKT's count subtracts this.
@@ -6624,6 +6682,16 @@ impl KktStructure {
         fact: &mut Factorization,
         vals: &mut [Number],
     ) -> Result<(), pounce_linsol::FactorizationError> {
+        self.refactor_with(vals, |v| fact.refactor(v))
+    }
+
+    /// [`Self::refactor`] with the factorization of the folded values left
+    /// to `refactor`.
+    pub(crate) fn refactor_with(
+        &self,
+        vals: &mut [Number],
+        refactor: impl FnOnce(&[Number]) -> Result<(), pounce_linsol::FactorizationError>,
+    ) -> Result<(), pounce_linsol::FactorizationError> {
         let e = &self.elim;
         let faithful = (0..e.zrow.len()).all(|k| {
             let v = vals[e.vpos + k];
@@ -6632,7 +6700,7 @@ impl KktStructure {
         if !faithful {
             return Err(pounce_linsol::FactorizationError::Singular);
         }
-        self.with_folded(vals, |v| fact.refactor(v))
+        self.with_folded(vals, refactor)
     }
 
     /// Solve the **full** KKT system `K u = rhs` in place, through the
@@ -6652,8 +6720,18 @@ impl KktStructure {
         vals: &[Number],
         rhs: &mut [Number],
     ) -> Result<(), pounce_linsol::FactorizationError> {
+        self.solve_with(vals, rhs, |v| fact.solve_one(v))
+    }
+
+    /// [`Self::solve`] with the solve of the factored system left to `solve`.
+    pub(crate) fn solve_with(
+        &self,
+        vals: &[Number],
+        rhs: &mut [Number],
+        solve: impl FnOnce(&mut [Number]) -> Result<(), pounce_linsol::FactorizationError>,
+    ) -> Result<(), pounce_linsol::FactorizationError> {
         if self.elim.zrow.is_empty() {
-            return fact.solve_one(rhs);
+            return solve(rhs);
         }
         let e = &self.elim;
         let head = self.n + self.m_eq;
@@ -6663,7 +6741,7 @@ impl KktStructure {
             let v = vals[e.vpos + k];
             red[e.col[k]] -= e.coef[k] * rhs[head + e.zrow[k]] / v;
         }
-        fact.solve_one(&mut red)?;
+        solve(&mut red)?;
         for k in 0..e.zrow.len() {
             let v = vals[e.vpos + k];
             let i = head + e.zrow[k];
