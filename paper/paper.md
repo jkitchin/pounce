@@ -8,7 +8,6 @@ tags:
   - mathematical programs with complementarity constraints
   - AI-assisted software engineering
 authors:
-  # TODO(co-authors): confirm consent, name spelling, ORCID and affiliation.
   # Kitchin first (organized the project); the rest in increasing order of
   # commits over the whole project history (GitHub, 15 December 2026):
   # Dürholt 4, Pattison 5, Bernal Neira 43, Heim 75, Geth 103, Griffith 251.
@@ -124,7 +123,7 @@ Around the debugger, POUNCE ships the tools an agent needs to use a solver well:
 
 # Research impact statement
 
-POUNCE has been public since May 2026 and has had 19 releases. `pounce-solver` has been downloaded about 68,000 times from PyPI since its first release on 25 May 2026, excluding mirrors (about 85,500 including them). `pyomo-pounce` has been downloaded about 12,700 times excluding mirrors (about 21,000 including them). Hans Mittelmann's public benchmark of AMPL NLP solvers includes POUNCE [@MittelmannNLP].
+POUNCE has been public since May 2026 and has had 22 releases. `pounce-solver` has been downloaded about 68,000 times from PyPI since its first release on 25 May 2026, excluding mirrors (about 85,500 including them). `pyomo-pounce` has been downloaded about 12,700 times excluding mirrors (about 21,000 including them). Hans Mittelmann's public benchmark of AMPL NLP solvers includes POUNCE [@MittelmannNLP].
 
 POUNCE is used in research software:
 
