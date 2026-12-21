@@ -1975,6 +1975,9 @@ fn presolve_fixpoint_within(
         // nothing since that could change that but narrowed boxes. Each stage
         // starts from a problem convex dominance rewrote, so it starts unknown.
         let mut aggregation_idle = false;
+        // Whether the last substitution attempt found no entry that could be a
+        // pivot whatever the box, with nothing since but narrowed boxes.
+        let mut substitution_idle = false;
         loop {
             let mut ps =
                 match presolve_once(&*current, &[], catalog, &refinements, structure_stable) {
@@ -2060,11 +2063,30 @@ fn presolve_fixpoint_within(
             // starves it: on PDS-06 bound tightening keeps finding work until
             // the layer cap, and the substitution ran twice (993 columns)
             // where running it each round removes 4 365.
-            let mut substituted = false;
-            if implied == ImpliedBounds::Drop
-                && substitution_layers < MAX_SUBSTITUTION_LAYERS
-                && let Some(mut ps) = implied_free_once(&*current)
+            //
+            // Skipped, exactly, while no entry can be a pivot: the tests that
+            // say so read only the coefficients, `b` and `P`, which a round
+            // that only narrowed boxes leaves alone. On a 200 x 250 000 LP
+            // whose rows are thousands long, 30 such rounds each regrouped
+            // every row and column to find that out again (gh#1407).
+            let attempt = if implied != ImpliedBounds::Drop
+                || substitution_layers >= MAX_SUBSTITUTION_LAYERS
             {
+                ImpliedFree::NoneInThisBox
+            } else if substitution_idle
+                && bounds_only
+                && !aggregated
+                && !substitution_skip_disabled()
+            {
+                note_substitution_skipped();
+                ImpliedFree::NoPivot
+            } else {
+                implied_free_once(&*current)
+            };
+            substitution_idle = matches!(attempt, ImpliedFree::NoPivot);
+            let mut substituted = false;
+            if let ImpliedFree::Layer(ps) = attempt {
+                let mut ps = *ps;
                 refinements.remap(&ps.kept_cols);
                 declared.remap(&ps.kept_cols, None);
                 let next = ps.take_reduced();
@@ -2224,6 +2246,29 @@ fn collapses_a_box(prob: &QpProblem, cols: impl Iterator<Item = usize>, pin_tol:
 
 #[cfg(test)]
 thread_local! {
+    /// The same hooks for the implied-free substitution's skip (gh#1407).
+    static SUB_SKIP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SUB_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn substitution_skip_disabled() -> bool {
+    #[cfg(test)]
+    {
+        SUB_SKIP_OFF.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn note_substitution_skipped() {
+    #[cfg(test)]
+    SUB_SKIPPED.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
     /// Test hooks for the aggregation skip: switch it off, and count how
     /// often it fired, so a test can check it is exact on a model where it
     /// does fire.
@@ -2313,8 +2358,20 @@ const IMPLIED_FREE_MAX_MARKOWITZ: usize = 12;
 /// row by it does not amplify the row's rounding error (gh#1246).
 const IMPLIED_FREE_PIVOT_RATIO: f64 = 1e-2;
 
+/// What one [`implied_free_once`] pass found.
+enum ImpliedFree {
+    /// The layer that substitutes the columns out.
+    Layer(Box<Presolve>),
+    /// Entries that could be pivots, none of them implied free in this box. A
+    /// narrower box can change that.
+    NoneInThisBox,
+    /// No entry could be a pivot in any box: the rows, `b` or `P` have to
+    /// change first.
+    NoPivot,
+}
+
 /// Substitute out every column an equality row makes free in effect
-/// (gh#1246, finding 3), returning the layer that does so, or `None`.
+/// (gh#1246, finding 3), returning the layer that does so.
 ///
 /// # The rule
 ///
@@ -2357,12 +2414,12 @@ const IMPLIED_FREE_PIVOT_RATIO: f64 = 1e-2;
 /// The implied interval may exceed the box by [`BOUND_FEAS_TOL`] relative,
 /// the slack the rest of presolve allows a box; postsolve puts `x_j` back in
 /// its box.
-fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
+fn implied_free_once(prob: &QpProblem) -> ImpliedFree {
     let n = prob.n;
     let m_eq = prob.m_eq();
     let m_ineq = prob.m_ineq();
     if m_eq == 0 || n == 0 {
-        return None;
+        return ImpliedFree::NoPivot;
     }
     let norm = |v: f64| {
         if v <= -BOUND_INF {
@@ -2411,6 +2468,7 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
 
     // Candidates (Markowitz count, row, column, coefficient).
     let mut cand: Vec<(usize, usize, usize, f64)> = Vec::new();
+    let mut any_pivot = false;
     for (r, row) in eq_rows.iter().enumerate() {
         if row.len() < 3 || !prob.b[r].is_finite() {
             continue;
@@ -2446,6 +2504,7 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
             if markowitz > IMPLIED_FREE_MAX_MARKOWITZ {
                 continue;
             }
+            any_pivot = true;
             // Activity of the rest of the row.
             let (lo_j, hi_j) = contrib(j, a);
             let rest_min = if min_i > usize::from(!lo_j.is_finite()) {
@@ -2474,7 +2533,11 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
         }
     }
     if cand.is_empty() {
-        return None;
+        return if any_pivot {
+            ImpliedFree::NoneInThisBox
+        } else {
+            ImpliedFree::NoPivot
+        };
     }
     cand.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
 
@@ -2636,7 +2699,7 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
         lb: pick(&prob.lb),
         ub: pick(&prob.ub),
     };
-    Some(Presolve {
+    ImpliedFree::Layer(Box::new(Presolve {
         reduced,
         layer_obj_offset: offset,
         orig_n: n,
@@ -2655,7 +2718,7 @@ fn implied_free_once(prob: &QpProblem) -> Option<Presolve> {
         discarded_infeasibility: None,
         exit: FixpointExit::Fixpoint,
         ray: false,
-    })
+    }))
 }
 
 /// How many [`implied_free_once`] layers one fixpoint may take (gh#1246).
@@ -6916,5 +6979,224 @@ mod aggregation_skip_tests {
         }
         assert!(collapses_a_box(&prob, [1, 3, 4].into_iter(), tol));
         assert!(!collapses_a_box(&prob, std::iter::empty(), tol));
+    }
+}
+
+#[cfg(test)]
+mod substitution_skip_tests {
+    //! gh#1407: the fixpoint skips the implied-free substitution on a round
+    //! that only narrowed boxes, after an attempt that found no entry able to
+    //! be a pivot in any box. Checked as the aggregation's skip is
+    //! (`aggregation_skip_tests`): run both ways and compare.
+    //!
+    //! Each condition was broken in turn. Dropping `bounds_only` fails
+    //! `a_column_removal_after_an_idle_attempt_reopens_the_substitution`;
+    //! reading "none in this box" as "no pivot" fails
+    //! `a_narrower_box_that_frees_a_pivot_is_not_skipped` and the random
+    //! corpus. Dropping `!aggregated` fails nothing: an aggregation after a
+    //! bounds-only round takes a collapsed box, which the next round removes
+    //! as a column. It is kept as a guard.
+
+    use super::*;
+
+    /// The reduced problem exactly, how many columns were substituted out,
+    /// and how often the skip fired.
+    fn reduce(prob: &QpProblem, skip: bool) -> Option<(String, usize, usize)> {
+        SUB_SKIP_OFF.with(|c| c.set(!skip));
+        SUB_SKIPPED.with(|c| c.set(0));
+        let out = match presolve_fixpoint(
+            prob,
+            Catalog::Full,
+            DedupMemo::Enabled,
+            None,
+            ImpliedBounds::Drop,
+            true,
+        ) {
+            PresolveOutcome::Reduced(ps) => Some((
+                format!("{:?}", ps.reduced),
+                ps.stats().implied_free_cols,
+                SUB_SKIPPED.with(|c| c.get()),
+            )),
+            _ => None,
+        };
+        SUB_SKIP_OFF.with(|c| c.set(false));
+        out
+    }
+
+    /// Both ways agree on `prob`; returns the columns substituted out and how
+    /// often the skip fired.
+    fn assert_same(label: &str, prob: &QpProblem) -> (usize, usize) {
+        match (reduce(prob, true), reduce(prob, false)) {
+            (Some((on, sub_on, skipped)), Some((off, sub_off, never))) => {
+                assert_eq!(never, 0, "{label}: the switch did not turn the skip off");
+                assert_eq!(on, off, "{label}: reduced problems differ");
+                assert_eq!(sub_on, sub_off, "{label}: substitution counts differ");
+                (sub_on, skipped)
+            }
+            (None, None) => (0, 0),
+            (a, b) => panic!(
+                "{label}: outcomes differ ({:?})",
+                (a.is_some(), b.is_some())
+            ),
+        }
+    }
+
+    /// `x₀ − 0.999·x₁ ≤ 1` and its mirror, one refinement a round, beside two
+    /// dense rows over the same 14 columns: every entry's Markowitz count is
+    /// 13, over the limit, so nothing can be a pivot.
+    #[test]
+    fn a_cascade_beside_rows_without_a_pivot_skips_and_changes_nothing() {
+        let k = IMPLIED_FREE_MAX_MARKOWITZ + 2;
+        let mut a = Vec::new();
+        for j in 0..k {
+            a.push(Triplet::new(0, 2 + j, 1.0));
+            a.push(Triplet::new(1, 2 + j, 1.0 + (j % 3) as f64));
+        }
+        let mut ub = vec![1e6, 1e6];
+        ub.resize(2 + k, 10.0);
+        let prob = QpProblem {
+            n: 2 + k,
+            p_lower: vec![],
+            c: (0..2 + k).map(|j| [0.0, 1.0, -1.0, 2.0][j % 4]).collect(),
+            a,
+            b: vec![20.0, 38.0],
+            g: vec![
+                Triplet::new(0, 0, 1.0),
+                Triplet::new(0, 1, -0.999),
+                Triplet::new(1, 1, 1.0),
+                Triplet::new(1, 0, -0.999),
+            ],
+            h: vec![1.0, 1.0],
+            lb: vec![0.0; 2 + k],
+            ub,
+        };
+        let (_, skipped) = assert_same("cascade", &prob);
+        assert!(skipped > 0, "the skip never fired, so this checked nothing");
+    }
+
+    /// The other answer: entries that could be pivots but are not implied free
+    /// yet. `x₀ + x₁ + x₂ = 3` implies `x₂ ≥ 0` only once a chain of rounds
+    /// has brought `x₀ ≤ 1` down from `z₂`. Treating "none in this box" as "no
+    /// pivot" would skip the round that finds it.
+    #[test]
+    fn a_narrower_box_that_frees_a_pivot_is_not_skipped() {
+        let k = 3;
+        let mut g = Vec::new();
+        let mut prev = 0;
+        for i in 0..k {
+            g.push(Triplet::new(i, prev, 1.0));
+            g.push(Triplet::new(i, 3 + i, -1.0));
+            prev = 3 + i;
+        }
+        let mut ub = vec![10.0, 1.0, 10.0, 10.0, 10.0, 1.0];
+        ub.truncate(3 + k);
+        let prob = QpProblem {
+            n: 3 + k,
+            p_lower: vec![],
+            c: vec![-1.0, -2.0, 1.0, 1.0, 1.0, 1.0],
+            a: (0..3).map(|j| Triplet::new(0, j, 1.0)).collect(),
+            b: vec![3.0],
+            g,
+            h: vec![0.0; k],
+            lb: vec![0.0; 3 + k],
+            ub,
+        };
+        let (substituted, _) = assert_same("chain", &prob);
+        assert!(substituted > 0, "nothing was ever implied free");
+    }
+
+    /// The `bounds_only` conjunct. Nothing in the 14-column row can be a pivot
+    /// until a chain of rounds lifts `w`'s lower bound to 0 and makes
+    /// `x₀ + w ≤ 0` forcing. That round removes `x₀`, which leaves 13 columns:
+    /// a Markowitz count at the limit, and a free column to take as the pivot.
+    #[test]
+    fn a_column_removal_after_an_idle_attempt_reopens_the_substitution() {
+        let k = IMPLIED_FREE_MAX_MARKOWITZ + 2;
+        let chain = 3;
+        let n = k + 1 + chain;
+        let w = k;
+        let a = (0..k).map(|j| Triplet::new(0, j, 1.0)).collect();
+        // Row 0 is dense and loose, so that every column is in two rows.
+        let mut g: Vec<Triplet> = (0..k)
+            .map(|j| Triplet::new(0, j, 1.0 + (j % 3) as f64))
+            .collect();
+        g.push(Triplet::new(1, 0, 1.0));
+        g.push(Triplet::new(1, w, 1.0));
+        let mut h = vec![1e4, 0.0];
+        let mut prev = w;
+        for i in 0..chain {
+            let z = w + 1 + i;
+            g.push(Triplet::new(2 + i, z, 1.0));
+            g.push(Triplet::new(2 + i, prev, -1.0));
+            h.push(0.0);
+            prev = z;
+        }
+        let mut lb = vec![0.0; n];
+        let mut ub = vec![10.0; n];
+        lb[1] = f64::NEG_INFINITY;
+        ub[1] = f64::INFINITY;
+        for l in &mut lb[w..n - 1] {
+            *l = -5.0;
+        }
+        let prob = QpProblem {
+            n,
+            p_lower: vec![],
+            c: (0..n).map(|j| [1.0, 2.0, -1.0, 1.5][j % 4]).collect(),
+            a,
+            b: vec![20.0],
+            g,
+            h,
+            lb,
+            ub,
+        };
+        let (substituted, skipped) = assert_same("forcing row", &prob);
+        assert!(skipped > 0, "the skip never fired, so this checked nothing");
+        assert!(substituted > 0, "the free column was never substituted");
+    }
+
+    /// Random small LPs, a third of them with a Hessian entry on every column
+    /// so that no pivot exists; the skip never changes a reduction.
+    #[test]
+    fn random_lps_reduce_identically_with_the_skip() {
+        const COEF: [f64; 6] = [1.0, -1.0, 2.0, -2.0, 0.5, 3.0];
+        let mut s = 11u64;
+        let mut next = |k: usize| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((s >> 33) as usize) % k
+        };
+        let (mut fired, mut substituted) = (0, 0);
+        for case in 0..300 {
+            let n = 4 + next(8);
+            let (m_eq, m_ineq) = (1 + next(4), 2 + next(5));
+            let mut rows = |m: usize, len: usize| {
+                let mut t = Vec::new();
+                for r in 0..m {
+                    for _ in 0..2 + next(len) {
+                        t.push(Triplet::new(r, next(n), COEF[next(6)]));
+                    }
+                }
+                t
+            };
+            let (a, g) = (rows(m_eq, 4), rows(m_ineq, 2));
+            let p_lower = match case % 3 {
+                0 => (0..n).map(|j| Triplet::new(j, j, 1.0)).collect(),
+                _ => vec![],
+            };
+            let prob = QpProblem {
+                n,
+                p_lower,
+                c: (0..n).map(|_| COEF[next(6)]).collect(),
+                a,
+                b: (0..m_eq).map(|_| next(5) as f64).collect(),
+                g,
+                h: (0..m_ineq).map(|_| 1.0 + next(20) as f64).collect(),
+                lb: vec![0.0; n],
+                ub: vec![1e5; n],
+            };
+            let (sub, skipped) = assert_same(&format!("case {case}"), &prob);
+            fired += skipped;
+            substituted += sub;
+        }
+        assert!(fired > 0 && substituted > 0, "{fired} {substituted}");
     }
 }

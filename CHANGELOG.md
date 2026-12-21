@@ -25,14 +25,20 @@ changes.
   at least 2000 such columns, four per remaining row, and the smaller matrix is
   estimated to be cheaper. Free and dense columns stay in the matrix. A solve
   on which the smaller matrix breaks down returns to the full one.
-  * gh#1407's four set-partitioning LPs run 1.4 to 2.8 times as fast, with the
-    same iterations. Two of them now match or beat HiGHS IPX; 200 × 250 000 is
-    still 1.8 times slower, mostly in presolve.
+  * With the presolve change below, gh#1407's four set-partitioning LPs run 2.6
+    to 3.9 times as fast, with the same iterations. Three beat HiGHS IPX
+    (without crossover) and 200 × 250 000 ties it.
   * Maros-Meszaros: `BOYD1` 75.9 → 13.7 s; `HUESTIS` and `HUES-MOD` about 15
     times as fast. No status changes on the 162 QP and LP benchmark models.
   * Models with second-order or PSD cones, the direct driver (`qp_hsde=no`)
     and the reusable `QpFactorization` are unchanged.
   * Details and measurements: `dev-notes/kkt-column-elimination.md`.
+- **Presolve is faster on models with long rows (gh#1407).** The
+  linear-equality planner, which the convex and NLP presolves share, took time
+  quadratic in a row's length and is now linear. The convex presolve also stops
+  repeating the implied-free substitution on rounds that cannot give it
+  anything new. The reductions are unchanged. On the 200 × 250 000 LP this
+  takes the whole solve from 6.4 to 3.5 s.
 
 ## [0.23.0] - 2026-12-20
 

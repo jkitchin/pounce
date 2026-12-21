@@ -96,22 +96,43 @@ and every escalation biases the step.
     except `POWELL20` (27 → 39) and `STADAT1` (35 → 27). That is why `auto`
     asks for a wide model.
 
-gh#1407's models:
+gh#1407's models, `main` at `1d0a07c4` against this change and the presolve
+change below:
 
 Three runs each through the CLI on a 14-core Apple laptop, best time shown;
-the spread was under 6%. HiGHS 1.16.0 is IPX without crossover. Both pounce
-builds take the same iterations and agree on the objective to `1e-13` or
-better.
+the spread was under 6%. HiGHS 1.16.0 is IPX without crossover, run alternately
+with the final build. The `main` times are from an earlier session on the same
+machine. Every pounce build takes the same iterations and agrees on the
+objective to `1e-13` or better.
 
-- 800 × 20 000: 1.02 → 0.42 s, HiGHS 0.44 s.
-- 800 × 100 000: 5.17 → 2.17 s, HiGHS 1.88 s.
-- 200 × 250 000: 9.07 → 6.36 s, HiGHS 3.53 s.
-- 800 × 250 000: 14.09 → 5.04 s, HiGHS 6.66 s.
+- 800 × 20 000: 1.02 → 0.37 s, HiGHS 0.44 s.
+- 800 × 100 000: 5.17 → 1.72 s, HiGHS 1.81 s.
+- 200 × 250 000: 9.07 → 3.49 s, HiGHS 3.45 s.
+- 800 × 250 000: 14.09 → 3.62 s, HiGHS 6.59 s.
+
+## Presolve
+
+The column elimination alone left 200 × 250 000 at 6.36 s, against 2.2 s with
+`qp_presolve=no`. Its rows are thousands of entries long, the fixpoint runs
+about 30 rounds that only narrow boxes, and two passes did work in every round
+that such a round cannot make worthwhile. Both fixes leave the reduction
+unchanged: the reduced solves return bit-identical solutions on all four models.
+
+- **`linear_eq_plan::build_plan`** merged each row's terms by searching the
+  terms so far, which is quadratic in the row length. `add_term` now remembers
+  where each variable was put. The NLP presolve uses the same planner.
+- **`implied_free_once`** regrouped every row and column to learn that no entry
+  could be a pivot. The tests that decide this (row length, pivot size,
+  Markowitz count, absence from `P`) do not read the box, so after such an
+  answer the pass is skipped until something other than a box changes. An
+  answer of "possible pivots, none implied free yet" is not skipped, because a
+  narrower box can change it.
+
+`linear_eq_plan::tests::add_term_matches_a_linear_search` and
+`presolve::substitution_skip_tests` compare each with the old behaviour.
 
 ## What is left
 
-Presolve is now the largest cost on the widest model. With `qp_presolve=no`,
-200 × 250 000 takes 2.2 s instead of 6.4 s and 800 × 100 000 takes 1.5 s
-instead of 2.2 s. A profile of the first puts most of the busy time in
-`linear_eq_plan::build_plan` and the presolve fixpoint, which ran 31 layers on
-the second to remove 301 of 100 000 columns.
+On 200 × 250 000 presolve still takes about a third of the solve, with no
+single dominant cost: the rounds themselves (`presolve_once`), then the
+matrix-vector products of iterative refinement.
