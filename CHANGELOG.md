@@ -26,7 +26,11 @@ changes.
   `manne`. It acts under `nlp_scaling_method=gradient-based` on a model
   that supplies an exact Hessian, and works at any degree. With
   `hessian_approximation=limited-memory` it acts only when POUNCE derives
-  the Hessian itself, as for an `.nl` model.
+  the Hessian itself, as for an `.nl` model, and applies the per-variable
+  factors only when some diagonal entry is negative; otherwise it applies
+  the objective factor alone. With the factors, `gasoil_3200` under
+  `limited-memory` went from 70 iterations and 3.3 s to 77 and 14 s; with
+  the objective factor alone it takes 40 and 3.0 s.
   `curvature-based` takes only the objective factor from it. Active-set SQP
   checks the span during the solve and restarts with the factors, so it no
   longer reports the saddle either. The run reports it as a

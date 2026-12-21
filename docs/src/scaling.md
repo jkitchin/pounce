@@ -162,7 +162,12 @@ When it does **not** act:
   to read. Under `hessian_approximation=limited-memory` a Hessian you wrote
   as a callback is never called, so this does nothing there. An `.nl`
   model's Hessian is derived by POUNCE, and is still read once or twice
-  before the solve; the solve itself stays quasi-Newton.
+  before the solve; the solve itself stays quasi-Newton. There the
+  per-variable factors serve only the escape from a saddle, so they are
+  applied only when some diagonal entry is negative. Otherwise the solve
+  takes the objective factor alone, and the warning says so. On
+  `gasoil_3200`, whose small curvatures are all positive, the factors had
+  made the quasi-Newton solve 4× slower.
 * **`user-scaling`** is the caller's choice and is not overridden.
 
 Two other paths use the same measurement differently:

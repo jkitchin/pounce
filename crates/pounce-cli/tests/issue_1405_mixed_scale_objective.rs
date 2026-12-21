@@ -147,3 +147,81 @@ fn limited_memory_continues_after_escaping_a_saddle_reached_by_tiny_steps() {
         );
     }
 }
+
+/// The `hessian_diagonal_scaling` warning of a run, or a panic naming the
+/// run if it has none.
+fn scaling_warning<'a>(r: &'a SolveReport, tag: &str) -> &'a str {
+    r.statistics
+        .warnings
+        .iter()
+        .find(|w| w.starts_with("hessian_diagonal_scaling:"))
+        .unwrap_or_else(|| panic!("{tag}: no scaling warning in {:?}", r.statistics.warnings))
+}
+
+/// `mixed_scale_convex.nl` is `min 1e3·(x₀−1)² + 5e-11·((x₁−1)² + (x₂−2)²)`
+/// over `[−3, 3]³` from the origin: the same span as `mixed_scale_saddle.nl`,
+/// with every diagonal entry positive. Its minimum is `(1, 1, 2)`.
+fn assert_convex_minimum(r: &SolveReport, tag: &str) {
+    assert_eq!(
+        r.solution.status,
+        ApplicationReturnStatus::SolveSucceeded,
+        "{tag}"
+    );
+    for (i, want) in [1.0, 1.0, 2.0].into_iter().enumerate() {
+        assert!(
+            (r.solution.x[i] - want).abs() < 1e-3,
+            "{tag}: x = {:?}",
+            r.solution.x
+        );
+    }
+}
+
+/// Under `limited-memory` the per-variable factors are kept only when the
+/// diagonal shows negative curvature: the saddle is what they are for, and
+/// the escape that leaves it reads the model's Hessian in their units.
+#[test]
+fn limited_memory_keeps_the_factors_when_the_diagonal_is_indefinite() {
+    let r = run(
+        &fixture(),
+        "lbfgs-indefinite",
+        &[
+            "solver_selection=nlp",
+            "hessian_approximation=limited-memory",
+        ],
+    );
+    assert_minimum(&r, "lbfgs-indefinite");
+    let w = scaling_warning(&r, "lbfgs-indefinite");
+    assert!(!w.contains("not applied"), "{w}");
+}
+
+/// With no negative diagonal entry, a limited-memory solve takes the
+/// objective factor alone. The factors cost `gasoil_3200` 70 -> 77
+/// iterations and 3.3 -> 14 s under `limited-memory`; this is the branch
+/// that keeps them off, and the small block still reaches its minimum.
+#[test]
+fn limited_memory_takes_only_the_objective_factor_on_a_positive_diagonal() {
+    let model = fixture().with_file_name("mixed_scale_convex.nl");
+    let r = run(
+        &model,
+        "lbfgs-positive",
+        &[
+            "solver_selection=nlp",
+            "hessian_approximation=limited-memory",
+        ],
+    );
+    assert_convex_minimum(&r, "lbfgs-positive");
+    let w = scaling_warning(&r, "lbfgs-positive");
+    assert!(w.contains("not applied"), "{w}");
+}
+
+/// The rule is limited-memory's alone: with the exact Hessian the same
+/// model keeps its per-variable factors (on `gasoil_3200` they take 14 -> 8
+/// iterations there).
+#[test]
+fn the_exact_hessian_keeps_the_factors_on_a_positive_diagonal() {
+    let model = fixture().with_file_name("mixed_scale_convex.nl");
+    let r = run(&model, "exact-positive", &["solver_selection=nlp"]);
+    assert_convex_minimum(&r, "exact-positive");
+    let w = scaling_warning(&r, "exact-positive");
+    assert!(!w.contains("not applied"), "{w}");
+}
