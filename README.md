@@ -491,7 +491,7 @@ Devin Griffith has been creating a series of interactive optimization examples t
 - https://cstr-sensitivity.griffith-pse.com/
 - https://circle-packing.griffith-pse.com/
 
-@GermanHeim is integrating pounce into oximo a Rust algebraic modeling library for mathematical optimization (https://github.com/oximo-rs/oximo/tree/main/crates/oximo-pounce)
+[@GermanHeim](https://github.com/GermanHeim) is integrating pounce into oximo a Rust algebraic modeling library for mathematical optimization (https://github.com/oximo-rs/oximo/tree/main/crates/oximo-pounce)
 
 [tellegen](https://tellegen.dev/) is using [pounce](
 https://eigenergy.github.io/tellegen/architecture.html?highlight=pounce#the-engine) to run their live interactive power flow analysis!
