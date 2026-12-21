@@ -38,13 +38,14 @@ use crate::cones::{CompositeCone, Cone};
 use crate::correctors;
 use crate::debug::{ConvexDebugState, fire};
 use crate::ipm::{
-    KktStructure, QpOptions, build_factorization, build_rhs, detect_infeasibility_cone, dot,
-    inf_norm, split_step,
+    KktStructure, QpOptions, build_rhs, detect_infeasibility_cone, dot, inf_norm, seed_kkt,
+    split_step,
 };
+use crate::kkt_reduce::{KktFactor, Reduced};
 use crate::qp::{QpIterate, QpProblem, QpSolution, QpStatus};
 use pounce_common::debug::{Checkpoint, DebugAction, DebugHook};
 use pounce_common::types::Index;
-use pounce_linsol::{Factorization, FactorizationError, SparseSymLinearSolverInterface};
+use pounce_linsol::{FactorizationError, SparseSymLinearSolverInterface};
 
 /// Strictly-positive floor for the adaptive static regularization δ (see the
 /// `update_blocks` call in [`solve_conic_hsde`]). δ must stay above this so the
@@ -462,10 +463,11 @@ fn ray_step(v: f64, dv: f64, tau: f64) -> f64 {
 /// `kkt` carries out the solve and the residual product: when it eliminated
 /// rows from the factored matrix ([`KktStructure::n_eliminated`]), `fact` is
 /// the reduced factor, every vector here is still full-length, and the
-/// residual is still `rhs − K u` for the **full** `K` (gh#1243).
+/// residual is still `rhs − K u` for the **full** `K` (gh#1243). The same
+/// holds when `fact` is the column-eliminated reduction (gh#1407).
 #[allow(clippy::too_many_arguments)]
 fn solve_refined(
-    fact: &mut Factorization,
+    fact: &mut KktFactor,
     kkt: &KktStructure,
     vals: &[f64],
     rhs: &mut [f64],
@@ -474,7 +476,7 @@ fn solve_refined(
     d: &mut [f64],
 ) -> Result<f64, FactorizationError> {
     b.copy_from_slice(rhs);
-    kkt.solve(fact, vals, rhs)?;
+    fact.solve(kkt, vals, rhs)?;
     let bnorm = 1.0 + inf_norm(b);
     let mut res = f64::INFINITY;
     for _ in 0..IR_MAX_PASSES {
@@ -493,7 +495,7 @@ fn solve_refined(
         }
         res = new_res;
         d.copy_from_slice(r);
-        kkt.solve(fact, vals, d)?;
+        fact.solve(kkt, vals, d)?;
         for k in 0..rhs.len() {
             rhs[k] += d[k];
         }
@@ -526,9 +528,22 @@ where
     let m_ineq = prob.m_ineq();
     let degree = cone.degree();
 
-    let (kkt, mut fact) = match build_factorization(prob, cone, opts, &mut make_backend) {
-        Ok(pair) => pair,
-        Err(()) => return failed(prob),
+    let (kkt, seed) = seed_kkt(prob, cone, opts);
+    let reduced = Reduced::new(&kkt, cone, opts.kkt_col_elim, &seed, &mut make_backend);
+    // The augmented matrix's seed values, held only while a switch back to it
+    // is possible.
+    let mut augmented_seed = None;
+    let mut fact = match reduced {
+        Some(r) => {
+            augmented_seed = Some(seed);
+            #[cfg(test)]
+            crate::kkt_reduce::USED.with(|u| u.set((u.get().0 + 1, u.get().1)));
+            KktFactor::Reduced(Box::new(r))
+        }
+        None => match kkt.factorization(seed, make_backend()) {
+            Ok(f) => KktFactor::Augmented(f),
+            Err(_) => return failed(prob),
+        },
     };
     if crate::deadline::expired() {
         return timed_out(prob);
@@ -1172,6 +1187,11 @@ where
         let mut tries = 0usize;
         let mut factored = false;
         let mut out_of_time = false;
+        // Set when the column-eliminated factor could not carry this
+        // iteration: switch to the augmented system before escalating
+        // anything, since the defect may be the reduction's own (it squares
+        // the conditioning of `A`) and every escalation biases the step.
+        let mut abandon_reduction = false;
         loop {
             // Each retry below is a full refactorization, and the loop is not
             // otherwise interruptible: on ns1116954 one iteration ran four
@@ -1179,9 +1199,21 @@ where
             // The iterate has not moved yet, so stopping here returns exactly
             // the point the top-of-loop deadline check would have returned
             // one iteration later.
-            if tries > 0 && crate::deadline::expired() {
+            if (tries > 0 || abandon_reduction) && crate::deadline::expired() {
                 out_of_time = true;
                 break;
+            }
+            if std::mem::take(&mut abandon_reduction) {
+                #[cfg(test)]
+                crate::kkt_reduce::USED.with(|u| u.set((u.get().0, u.get().1 + 1)));
+                // Seeded and then refactored, exactly as a solve that never
+                // reduced: a singular matrix at these values then reaches the
+                // ladder below instead of failing the analysis.
+                let seed = augmented_seed.take().unwrap_or_default();
+                match kkt.factorization(seed, make_backend()) {
+                    Ok(f) => fact = KktFactor::Augmented(f),
+                    Err(_) => break, // factored stays false → breakdown below
+                }
             }
             kkt.update_blocks(cone, &s, &z, reg_eff, &mut kkt_vals);
             kkt.update_eq_reg(delta_c, &mut kkt_vals);
@@ -1193,7 +1225,11 @@ where
             let budget = tries < INERTIA_MAX_TRIES
                 && (delta_c < DELTA_C_MAX || reg_eff < DYN_REG_MAX || delta_w < DELTA_W_MAX);
 
-            match kkt.refactor(&mut fact, &mut kkt_vals) {
+            match fact.refactor(&kkt, &mut kkt_vals) {
+                Err(_) if fact.is_reduced() => {
+                    abandon_reduction = true;
+                    continue;
+                }
                 Err(_) => {
                     // Singular factorization: rank-deficient KKT. Escalate.
                     if budget {
@@ -1223,6 +1259,10 @@ where
                     // saddle direction. Escalate δ_c until the inertia is right.
                     let wrong_inertia =
                         matches!(fact.number_of_neg_evals(), Some(n) if n < expected_neg);
+                    if wrong_inertia && fact.is_reduced() {
+                        abandon_reduction = true;
+                        continue;
+                    }
                     if wrong_inertia && budget {
                         // Staged ladder: δ_w answers wrong inertia (Ipopt
                         // Algorithm IC). Only once δ_w has saturated without
@@ -1250,8 +1290,13 @@ where
                 &mut fact, &kkt, &kkt_vals, &mut rhs, &mut ir_b, &mut ir_r, &mut ir_d,
             ) {
                 Ok(res) => res,
+                Err(_) if fact.is_reduced() => f64::INFINITY,
                 Err(_) => break, // factored stays false → breakdown below
             };
+            if fact.is_reduced() && !(res_p <= DYN_REG_RES_TOL) {
+                abandon_reduction = true;
+                continue;
+            }
             // An un-refinable solve means the *scaling* has gone ill-conditioned,
             // so bump the `(z,z)` dynamic regularization — and deliberately NOT
             // `δ_c`. `δ_c` regularizes the equality block; escalating it here

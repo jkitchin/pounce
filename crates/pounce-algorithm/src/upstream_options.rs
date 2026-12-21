@@ -573,6 +573,26 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
          Default yes.",
     )?;
     r.add_string_option(
+        "qp_kkt_col_elim",
+        "Factor the convex IPM's KKT on the rows alone (normal equations).",
+        "auto",
+        &[
+            (
+                "auto",
+                "When the model has many more columns than rows and the smaller matrix is estimated to be cheaper (default).",
+            ),
+            ("yes", "Whenever a column can be eliminated, unless forming the smaller matrix would take far too much work."),
+            ("no", "Always factor the augmented system."),
+        ],
+        "Convex LP/QP interior point, HSDE only (`qp_hsde=yes`), models \
+         without second-order or PSD cones, gh#1407. Eliminates every column \
+         with a diagonal Hessian and a bound of its own, which on a wide LP \
+         leaves a matrix with one row per constraint. Free and dense columns \
+         stay in it. The step and the inertia test are the full system's, and \
+         a solve on which the smaller matrix breaks down returns to the \
+         augmented one. Default auto.",
+    )?;
+    r.add_string_option(
         "qp_crossover",
         "Run LP crossover to purify the IPM iterate to an exact vertex.",
         "no",

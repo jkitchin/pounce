@@ -54,6 +54,7 @@ pub mod hsde;
 pub mod hsde_nonsym;
 pub mod hsde_scalars;
 pub mod ipm;
+mod kkt_reduce;
 pub(crate) mod nonsym_polish;
 mod options;
 pub mod pipeline;
@@ -83,8 +84,8 @@ pub use certificate::{
 pub use cones::ConeSpec;
 pub use convex_presolve_session::ConvexPresolveSession;
 pub use ipm::{
-    QpFactorization, QpOptions, QpWarmStart, solve_qp_ipm, solve_qp_ipm_debug, solve_qp_ipm_warm,
-    solve_socp_ipm, solve_socp_ipm_debug, solve_socp_ipm_warm,
+    KktColElim, QpFactorization, QpOptions, QpWarmStart, solve_qp_ipm, solve_qp_ipm_debug,
+    solve_qp_ipm_warm, solve_socp_ipm, solve_socp_ipm_debug, solve_socp_ipm_warm,
 };
 pub use options::ConvexPresolveOptions;
 pub use pipeline::{

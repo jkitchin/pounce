@@ -3418,6 +3418,7 @@ impl IpoptApplication {
             "qp_equilibrate",
             "qp_crossover",
             "qp_kkt_row_elim",
+            "qp_kkt_col_elim",
             "qp_certificate",
         ];
         let name = CONVEX_ONLY.iter().find(|name| {
