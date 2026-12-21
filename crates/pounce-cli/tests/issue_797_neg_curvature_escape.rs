@@ -38,6 +38,10 @@ fn solve(tag: &str, opts: &[&str]) -> SolveReport {
 }
 
 fn solve_named(fixture: &str, tag: &str, opts: &[&str]) -> SolveReport {
+    solve_env(fixture, tag, opts, &[])
+}
+
+fn solve_env(fixture: &str, tag: &str, opts: &[&str], env: &[(&str, &str)]) -> SolveReport {
     let json = std::env::temp_dir().join(format!("pounce_issue_797_{tag}.json"));
     let _ = std::fs::remove_file(&json);
     let out = Command::new(pounce_exe())
@@ -46,6 +50,7 @@ fn solve_named(fixture: &str, tag: &str, opts: &[&str]) -> SolveReport {
         .arg("--json-output")
         .arg(&json)
         .args(opts)
+        .envs(env.iter().copied())
         .output()
         .expect("spawn pounce");
     let combined = format!(
@@ -130,29 +135,41 @@ fn a_lost_bet_hands_back_the_certified_stationary_point() {
     );
 }
 
-/// The escape reads curvature off `W`, and under
-/// `hessian_approximation=limited-memory` there is no `W` to read — BFGS
-/// maintains its `B` positive definite by construction, so the probe's inertia
-/// test passes at `δ_x = 0` and the escape correctly declines. This documents
-/// that limit rather than asserting it away: the L-BFGS leg of
-/// `scripts/sweep-fixtures.sh` still reports `obj = 1` on this fixture, and a
-/// change that makes it report `0` is a change worth noticing, not a silent
-/// improvement.
+/// Under `hessian_approximation=limited-memory` the quasi-Newton `B` is
+/// positive definite by construction and cannot show negative curvature. An
+/// `.nl` model's Hessian comes from its own algebra, so the escape evaluates it
+/// once at the converged point and leaves the maximum (gh#1405; the arm used to
+/// report `1` here). Two runs still decline: the option at `0`, and a model
+/// with no Hessian to read.
 #[test]
-fn the_limited_memory_arm_declines_for_want_of_curvature() {
-    let report = solve(
-        "lbfgs",
-        &[
-            "solver_selection=nlp",
-            "hessian_approximation=limited-memory",
-        ],
-    );
+fn the_limited_memory_arm_reads_the_models_own_hessian() {
+    let lbfgs = [
+        "solver_selection=nlp",
+        "hessian_approximation=limited-memory",
+    ];
+    let report = solve("lbfgs", &lbfgs);
     assert_eq!(report.solution.solve_result_num, 0);
     assert!(
-        (report.solution.objective - 1.0).abs() < 1e-6,
-        "the quasi-Newton arm has no negative curvature to find; got {}",
+        report.solution.objective.abs() < 1e-6,
+        "expected the constrained minimum 0, not the maximum 1; got {}",
         report.solution.objective
     );
+
+    let off = solve("lbfgs-off", &[lbfgs[0], lbfgs[1], "neg_curv_escapes=0"]);
+    let hidden = solve_env(
+        "nonconvex_qp.nl",
+        "lbfgs-hidden",
+        &lbfgs,
+        &[("POUNCE_DROP_HESSIAN", "1")],
+    );
+    for (what, r) in [("neg_curv_escapes=0", off), ("no Hessian", hidden)] {
+        assert_eq!(r.solution.solve_result_num, 0, "{what}");
+        assert!(
+            (r.solution.objective - 1.0).abs() < 1e-6,
+            "{what}: nothing should leave the maximum; got {}",
+            r.solution.objective
+        );
+    }
 }
 
 /// The equality row is not what makes this happen, and the `s` block is not

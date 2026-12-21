@@ -340,6 +340,10 @@ impl TNLP for WarmInjector {
         self.inner.borrow_mut().derivative_proofs()
     }
 
+    fn hessian_from_algebra(&self) -> bool {
+        self.inner.borrow().hessian_from_algebra()
+    }
+
     fn wants_intermediate_callback(&self) -> bool {
         self.inner.borrow().wants_intermediate_callback()
     }

@@ -249,6 +249,342 @@ pub fn wrap_with_scaling(
             x_scaling.len()
         ));
     }
+    let g_scaling = if use_g && g_scaling.len() == m {
+        Some(g_scaling)
+    } else {
+        None
+    };
+    build_wrapper(
+        inner,
+        &info,
+        x_scaling,
+        obj_scaling,
+        g_scaling,
+        g_scaling_given,
+        lo_inf,
+        up_inf,
+    )
+}
+
+/// Wrap `inner` in a [`ScalingTnlp`] applying the factors `d`, chosen by
+/// the caller rather than read off the inner TNLP's
+/// `get_scaling_parameters` (gh#1405: the automatic Hessian-diagonal
+/// scaling computes them from the model itself).
+///
+/// The objective and constraint factors the wrapper forwards upward are
+/// left at "none supplied": the caller is responsible for the objective
+/// factor, which the core applies under every `nlp_scaling_method`.
+/// Validation is [`wrap_with_scaling`]'s: a non-finite, non-positive or
+/// sub-`1e-12` factor, or one that would push a present bound past its
+/// infinity threshold, is an `Err`. All-ones factors return `Ok(None)`.
+pub fn wrap_with_factors(
+    inner: Rc<RefCell<dyn TNLP>>,
+    d: Vec<Number>,
+    lo_inf: Number,
+    up_inf: Number,
+) -> Result<Option<Rc<RefCell<dyn TNLP>>>, String> {
+    let info = inner
+        .borrow_mut()
+        .get_nlp_info()
+        .ok_or_else(|| "scaling: get_nlp_info failed on the inner problem".to_string())?;
+    let n = info.n as usize;
+    let m = info.m as usize;
+    if d.len() != n {
+        return Err(format!(
+            "scaling: {} factors supplied for {n} variables",
+            d.len()
+        ));
+    }
+    build_wrapper(inner, &info, d, 1.0, None, vec![true; m], lo_inf, up_inf)
+}
+
+/// Objective factor numerator for the Hessian-diagonal scaling: the
+/// objective is multiplied by `HESSIAN_DIAG_OBJ_TARGET / H_min`.
+///
+/// Measured (gh#1405) on `1e3·(x₀−1)² + ½·s·(x₁² − 1.05·x₂²)` over
+/// `s ∈ {1e-6, 1e-8, 1e-10, 1e-12}`: every value in `[1e-3, 1e-1]` solved
+/// all four to the global minimum, `1` stayed at the saddle from
+/// `s = 1e-10` on, and `1e-4` began trading accuracy (`relerr ≈ 6e-6`)
+/// for the barrier floor. `1e-2` sits in the middle of that window.
+pub const HESSIAN_DIAG_OBJ_TARGET: Number = 1e-2;
+
+/// What [`hessian_diagonal_scaling`] decided.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HessianDiagScaling {
+    /// Per-variable factors `d_i = sqrt(σ·u·|H_ii|)`, `1` where `H_ii = 0`
+    /// or the variable is fixed.
+    pub d: Vec<Number>,
+    /// The objective factor `σ = max(1, HESSIAN_DIAG_OBJ_TARGET / (u·H_min))`,
+    /// applied on top of the user's own.
+    pub obj_factor: Number,
+    /// `H_max / H_min` over the free variables' nonzero diagonals.
+    pub span: Number,
+}
+
+/// Decide whether a model's objective curvature is mixed-scale enough to
+/// need per-variable scaling, and if so, the factors (gh#1405).
+///
+/// Reads `|∇²f(x0)_ii|` over the free variables (objective only: the
+/// constraint multipliers are zero) and fires when the nonzero entries
+/// span more than `threshold`. The scaling then puts the *smallest*
+/// curvature at `HESSIAN_DIAG_OBJ_TARGET` by an objective factor
+/// `σ = HESSIAN_DIAG_OBJ_TARGET / H_min`, and every diagonal at one in
+/// the substituted variables by `d_i = sqrt(σ·|H_ii|)` (the Hessian
+/// transforms as `σ·H_ii / d_i²`).
+///
+/// Why the objective factor is the essential half. A block whose
+/// curvature is `s ≪ tol` can lower the objective by only `O(s)`, and no
+/// change of variables changes that: what the variable substitution
+/// alters is the step geometry, not the attainable decrease. The barrier
+/// parameter stops falling at about `tol/10`, so unless `σ·s ≫ tol/10`
+/// the block is below the solver's resolution from the start and the
+/// iterate stays where it began (gh#1405 measured a saddle returned as
+/// optimal). Variable scaling alone fixes nothing; objective scaling alone
+/// lifts the small block but leaves the large one at `σ·H_max`.
+///
+/// Both conditions must hold: the span exceeds `threshold`, *and* the
+/// smallest curvature is at most `small` (the caller passes a small
+/// multiple of `tol`). The span alone is not the defect. Measured on the
+/// Vanderbei and GLOBALLib corpora (837 models), a span-only trigger fired
+/// on 22. On the ones whose smallest curvature was `1e-6` or more, today's
+/// path already solved the small block, and scaling cost accuracy:
+/// `steenbre` 28515 -> 29114, `qrtquad` -3648088 -> -3647530.
+///
+/// The objective factor is never below one. Shrinking the objective
+/// loosens the stopping test by the same factor. Under a span-only
+/// trigger, `dqrtic` (σ = 2e-2) stopped at `2.5e-2` instead of `7e-7`, and
+/// `flosp2th` (σ = 7e-6) at 20.16 instead of 10.
+///
+/// `user_obj_factor` is the `obj_scaling_factor` the solve will apply as
+/// well. The solver sees `u·f`, with `u = max(1, |user_obj_factor|)`, so
+/// every curvature above is `u·|H_ii|`: a user factor that already lifts the
+/// small block over `small` leaves the ordinary path alone, and one that
+/// does not is topped up rather than multiplied by the full `σ`. Reading the
+/// unscaled Hessian instead stacked the two factors, and
+/// `obj_scaling_factor=1e8` -- which solves the gh#1405 model by itself at
+/// `s = 1e-8` -- ended at the saddle. A factor below one is not undone: it
+/// is the user's request, and `u` is then one.
+///
+/// A diagonal below `f64::EPSILON` times the largest one is read as zero: it
+/// does not set `h_min`, and its variable is not substituted. Beside a
+/// curvature of 2, a term `1e-30·x²` is lost to rounding in every sum it
+/// enters, and lifting it to `HESSIAN_DIAG_OBJ_TARGET` took an objective
+/// factor of `5e27` that turned a 5-iteration solve into a restoration
+/// failure. The gh#1405 model at `s = 1e-12` sits above the cut (`5e-16`).
+///
+/// `constant` says the Hessian is constant: proved by the model, or
+/// declared (`hessian_constant=yes`) where there is no proof. It is then
+/// read once: the probe point could not tell it anything.
+///
+/// Returns `None` -- the ordinary path -- when the TNLP supplies no
+/// Hessian (an L-BFGS-only model), when any diagonal is non-finite, when
+/// fewer than two free variables have nonzero curvature, when the span
+/// is within `threshold`, or when no curvature is below `small`.
+pub fn hessian_diagonal_scaling(
+    inner: &Rc<RefCell<dyn TNLP>>,
+    threshold: Number,
+    small: Number,
+    user_obj_factor: Number,
+    constant: bool,
+) -> Option<HessianDiagScaling> {
+    // `max` also maps a NaN factor to one.
+    let u = user_obj_factor.abs().max(1.0);
+    let mut t = inner.borrow_mut();
+    let info = t.get_nlp_info()?;
+    let n = info.n as usize;
+    let m = info.m as usize;
+    let nnz = info.nnz_h_lag as usize;
+    if n < 2 || nnz == 0 {
+        return None;
+    }
+    let off = match info.index_style {
+        IndexStyle::C => 0usize,
+        IndexStyle::Fortran => 1usize,
+    };
+    let (mut x_l, mut x_u) = (vec![0.0; n], vec![0.0; n]);
+    let (mut g_l, mut g_u) = (vec![0.0; m], vec![0.0; m]);
+    if !t.get_bounds_info(BoundsInfo {
+        x_l: &mut x_l,
+        x_u: &mut x_u,
+        g_l: &mut g_l,
+        g_u: &mut g_u,
+    }) {
+        return None;
+    }
+    let mut x0 = vec![0.0; n];
+    let (mut zl, mut zu, mut lam) = (vec![0.0; n], vec![0.0; n], vec![0.0; m]);
+    if !t.get_starting_point(StartingPoint {
+        init_x: true,
+        x: &mut x0,
+        init_z: false,
+        z_l: &mut zl,
+        z_u: &mut zu,
+        init_lambda: false,
+        lambda: &mut lam,
+    }) {
+        return None;
+    }
+    // A fixed variable is evaluated at its value, as the algorithm will.
+    for i in 0..n {
+        if x_l[i] == x_u[i] {
+            x0[i] = x_l[i];
+        }
+    }
+    let (mut irow, mut jcol) = (vec![0 as Index; nnz], vec![0 as Index; nnz]);
+    if !t.eval_h(
+        None,
+        false,
+        1.0,
+        None,
+        false,
+        SparsityRequest::Structure {
+            irow: &mut irow,
+            jcol: &mut jcol,
+        },
+    ) {
+        return None;
+    }
+    let zeros = vec![0.0; m];
+    let mut diag_at = |x: &[Number]| -> Option<Vec<Number>> {
+        let mut vals = vec![0.0; nnz];
+        if !t.eval_h(
+            Some(x),
+            true,
+            1.0,
+            Some(&zeros),
+            true,
+            SparsityRequest::Values { values: &mut vals },
+        ) {
+            return None;
+        }
+        let mut diag = vec![0.0; n];
+        for k in 0..nnz {
+            let (r, c) = (irow[k] as usize, jcol[k] as usize);
+            if r != c || r < off || r - off >= n {
+                continue;
+            }
+            // Duplicate entries are summed, as every Hessian consumer does.
+            diag[r - off] += vals[k];
+        }
+        Some(diag)
+    };
+    let at_start = diag_at(&x0)?;
+    // A second reading a step away from the start. The defect is a block
+    // whose curvature is small *everywhere* (a small coefficient), not one
+    // whose curvature happens to vanish at the starting point: `dallass`
+    // starts a flow at `1.4e-14`, where its curvature is `3.5e-15`, and
+    // reading that as a block below `tol` applied an objective factor of
+    // `2.9e12` and cost 27 -> 132 iterations. Per variable the larger of
+    // the two readings is kept -- the curvature it has nearby -- so only a
+    // small value seen at both points counts as small.
+    let x_probe: Vec<Number> = (0..n)
+        .map(|i| {
+            if x_l[i] == x_u[i] {
+                return x0[i];
+            }
+            let step = 0.1 * x0[i].abs().max(1.0);
+            let up = x0[i] + step;
+            let down = x0[i] - step;
+            // Toward the interior: up unless that leaves the box.
+            if up <= x_u[i] {
+                up
+            } else if down >= x_l[i] {
+                down
+            } else {
+                0.5 * (x_l[i] + x_u[i])
+            }
+        })
+        .collect();
+    let at_probe = if constant {
+        at_start.clone()
+    } else {
+        diag_at(&x_probe)?
+    };
+    drop(t);
+    // A non-finite reading at either point is no basis for a decision:
+    // the comparison below would quietly prefer the finite one.
+    if at_start.iter().chain(&at_probe).any(|h| !h.is_finite()) {
+        return None;
+    }
+    let diag: Vec<Number> = at_start
+        .iter()
+        .zip(&at_probe)
+        .map(|(&a, &b)| u * a.abs().max(b.abs()))
+        .collect();
+    let free: Vec<bool> = (0..n).map(|i| x_l[i] != x_u[i]).collect();
+    plan_from_hessian_diagonal(&diag, &free, threshold, small)
+}
+
+/// The decision half of [`hessian_diagonal_scaling`]: given the magnitudes
+/// of the objective Hessian diagonal as the solver will see them (`u`
+/// included), return the scaling, or `None` when the ordinary path stands.
+///
+/// Separate because the active-set SQP may not evaluate a Hessian before
+/// its first `intermediate_callback` (gh#1015). It reads the diagonal from
+/// inside its loop and brings it here, so both arms decide by one rule.
+/// Entries of `diag` where `free` is false are ignored and get a factor of 1.
+pub fn plan_from_hessian_diagonal(
+    diag: &[Number],
+    free: &[bool],
+    threshold: Number,
+    small: Number,
+) -> Option<HessianDiagScaling> {
+    // `diag` holds magnitudes, so no `abs` is needed below.
+    let mut h_max: Number = 0.0;
+    for (i, &h) in diag.iter().enumerate() {
+        if !free[i] {
+            continue;
+        }
+        if !h.is_finite() {
+            return None;
+        }
+        h_max = h_max.max(h);
+    }
+    let negligible = Number::EPSILON * h_max;
+    let mut h_min = Number::INFINITY;
+    let mut count = 0usize;
+    for (i, &h) in diag.iter().enumerate() {
+        if free[i] && h > negligible {
+            count += 1;
+            h_min = h_min.min(h);
+        }
+    }
+    if count < 2 || h_max <= threshold * h_min || h_min > small {
+        return None;
+    }
+    let sigma = (HESSIAN_DIAG_OBJ_TARGET / h_min).max(1.0);
+    let d = diag
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| {
+            if free[i] && h > negligible {
+                (sigma * h).sqrt()
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    Some(HessianDiagScaling {
+        d,
+        obj_factor: sigma,
+        span: h_max / h_min,
+    })
+}
+
+/// The validation and construction both constructors share.
+#[allow(clippy::too_many_arguments)]
+fn build_wrapper(
+    inner: Rc<RefCell<dyn TNLP>>,
+    info: &NlpInfo,
+    x_scaling: Vec<Number>,
+    obj_scaling: Number,
+    g_scaling: Option<Vec<Number>>,
+    g_scaling_given: Vec<bool>,
+    lo_inf: Number,
+    up_inf: Number,
+) -> Result<Option<Rc<RefCell<dyn TNLP>>>, String> {
+    let n = info.n as usize;
+    let m = info.m as usize;
     if x_scaling.iter().all(|&s| s == 1.0) {
         return Ok(None);
     }
@@ -316,11 +652,7 @@ pub fn wrap_with_scaling(
         inner,
         d: x_scaling,
         obj_scaling,
-        g_scaling: if use_g && g_scaling.len() == m {
-            Some(g_scaling)
-        } else {
-            None
-        },
+        g_scaling,
         g_scaling_given,
         jac_cols: Vec::new(),
         hess_rc: Vec::new(),
@@ -708,6 +1040,10 @@ impl TNLP for ScalingTnlp {
         self.inner
             .borrow_mut()
             .get_list_of_nonlinear_variables(pos_nonlin_vars)
+    }
+
+    fn hessian_from_algebra(&self) -> bool {
+        self.inner.borrow().hessian_from_algebra()
     }
 
     fn wants_intermediate_callback(&self) -> bool {

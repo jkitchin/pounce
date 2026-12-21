@@ -2816,3 +2816,60 @@ x86_64 (`gen_cinterface_mpcc_python.py`) and compare solve 11 of that row:
 a fix brings it back under its cap without moving solves 0 and 2 back.
 A budget for the free-`τ` solve, as the coupled continuation already has,
 is the likely lever; it belongs to #1136, not to the re-anchor.
+
+---
+
+## Mixed-scale objectives: saddles still reported as optimal (gh#1405)
+
+gh#1405 made the solver leave the saddle of
+
+    min 1e3·(x0 − 1)² + ½·s·(x1² − 1.05·x2²)   over [−2, 2]³
+
+on every path tried except the first three below. The fourth is a different
+model that the same L-BFGS change now escapes and then loses.
+
+### What is wrong, and how big
+
+- **`curvature-based`, a large `obj_scaling_factor`, and a `scaling_factor`
+  suffix on every variable.** At `s = 1`, factor `1e8` and unit suffixes:
+  objective `8.2e-30` instead of `−2.1`, ending
+  `Search_Direction_Becomes_Too_Small` after 102 iterations. The suffixes
+  replace the computed factors, so nothing absorbs the `1e8`. Workaround:
+  drop the suffixes or lower the factor.
+- **L-BFGS with `obj_scaling_factor=1e8` at `s = 1e-10`.** The escape starts
+  at iteration 21, gets to `−6.3e-11` of `−2.1e-10`, and runs out of its 30
+  iterations with `inf_du` moving between `6e-4` and `9e-2`. The saddle is
+  restored and reported `Solve_Succeeded` after 52 iterations. The exact
+  Hessian solves it in 41. Without the factor, or with `1e4` or `1e6`,
+  L-BFGS is right too.
+- **L-BFGS on a model given by callbacks**, at any `s`. The answer is the
+  saddle, `0` for `−2.1·s`, with `Solve_Succeeded`. This is by design: a
+  caller who sets `limited-memory` must never have their `eval_h` called
+  (gh#698), and without it nothing shows the negative curvature. An `.nl`
+  model has no such callback and is solved (`TNLP::hessian_from_algebra`).
+  Workaround: `hessian_approximation=exact`, or another starting point.
+- **`nonconvex_qp_ineq.nl` on L-BFGS** (`min x·y`, `x + y ≥ 2`, `[0, 4]²`).
+  The escape reaches `−2.5e-8`, the right answer, but cannot certify it.
+  `bound_relax_factor` puts `y` at `−1e-8`, so `inf_du = |y| = 1.00e-8` sits
+  just above `tol` along a whole edge of minimizers, and L-BFGS takes `1e-8`
+  steps until the budget ends. The saddle (`f = 1`) is reported, as before
+  gh#1405, in 28 iterations instead of 6.
+
+### What was tried
+
+- For `nonconvex_qp_ineq`: `limited_memory_update_type=sr1` solves it
+  (`−2.1e-8`, 11 iterations). `limited_memory_initialization=scalar2` and a
+  history of 1 do not.
+- Not changed: the escape floor ranks a certified point above a better
+  uncertified one. That is what guarantees an escape never returns a worse
+  answer (gh#797, gh#805).
+
+### How to tell whether a fix works
+
+Run each case above and expect `−2.1·s`, or about `−2e-8` for
+`nonconvex_qp_ineq`. The first two use
+`crates/pounce-cli/tests/fixtures/mixed_scale_saddle.nl` (`s = 1e-10`). For
+the first, set its two small coefficients to `s = 1` and add
+`S4 3 scaling_factor` with three ones. The callback case is pinned, as it
+stands, by `limited_memory_never_calls_a_callback_hessian`. Then sweep both
+legs: only `nonconvex_qp_ineq` on L-BFGS should move.

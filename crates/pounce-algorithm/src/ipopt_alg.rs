@@ -1988,22 +1988,20 @@ impl IpoptAlgorithm {
         // `data.w` describing a different iterate than it did before, which the
         // post-optimal sensitivity hook reads.
         //
-        // With a quasi-Newton `B` there is nothing to re-evaluate and the stale
-        // one is used. That is not a gap being papered over: BFGS maintains `B`
-        // positive definite by construction, so under
-        // `hessian_approximation=limited-memory` the probe's inertia test
-        // passes at δ_x = 0 and the escape declines — correctly, since the only
-        // curvature information the solve has says the point is a minimum.
+        // A quasi-Newton `B` cannot answer the question at all: BFGS keeps it
+        // positive definite by construction, so it finds no curvature at a
+        // saddle either. Where the problem has a Hessian that the solve chose
+        // not to use, one evaluation here asks it instead (gh#1405), as the
+        // active-set SQP does at its own converged point. A wrong Hessian
+        // costs iterations, never an answer: a trial must lower the true
+        // barrier objective, and the certified point is kept as the floor.
+        // With no Hessian to ask, `B` is used and the probe declines.
         //
-        // That argument is about BFGS's definiteness, NOT about "not exact",
-        // and gating on `provides_exact_hessian` conflated the two. A
-        // finite-difference `W` is not exact but does carry genuine negative
-        // curvature, so judging the current iterate by the previous one's
-        // matrix let a stationary maximum be reported as optimal where the
-        // exact path escapes it (gh#823 review, finding 1, @srikanth-gm).
-        // `hessian_at_current` asks the question the probe actually has:
-        // can you give me `W` here? Quasi-Newton updaters still answer `None`
-        // and still take the stale path, for the reason above.
+        // `hessian_at_current` comes first because a finite-difference `W` is
+        // not exact but does carry genuine negative curvature, so judging the
+        // current iterate by the previous one's matrix let a stationary
+        // maximum be reported as optimal (gh#823 review, finding 1,
+        // @srikanth-gm).
         //
         // The escape is post-convergence work: the point already carries a
         // first-order certificate, so once `max_wall_time` / `max_cpu_time`
@@ -2015,7 +2013,11 @@ impl IpoptAlgorithm {
         if self.deadline_status().is_some() {
             return false;
         }
-        let w_at_curr = self.bundle.hess.hessian_at_current(&self.data, &self.cq);
+        let w_at_curr = self
+            .bundle
+            .hess
+            .hessian_at_current(&self.data, &self.cq)
+            .or_else(|| self.cq.borrow().try_curr_exact_hessian());
 
         let probe = {
             let (Some(nlp), Some(sd)) = (self.nlp.as_ref(), self.search_dir.as_mut()) else {
@@ -2168,7 +2170,16 @@ impl IpoptAlgorithm {
             // table that the jump between two iterates was an escape and not a
             // line-search step.
             d.append_info_string("n");
+            // The steps that led into the certified point may have been tiny
+            // ones, and the flag they left says "the previous step went
+            // nowhere". The escape *is* the previous step now. Left standing,
+            // the flag ends the run at the next μ update (μ cannot fall any
+            // further at a converged point), so the bet was lost one iteration
+            // after it was placed and the saddle reported (gh#1405).
+            d.tiny_step_flag = false;
         }
+        self.tiny_step_last_iteration = false;
+        self.tiny_stall.not_tiny();
         // The filter's entries were computed at, and around, a point the
         // algorithm has just left discontinuously — the same situation a
         // successful restoration leaves behind, and handled the same way.

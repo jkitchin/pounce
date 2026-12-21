@@ -95,6 +95,24 @@ pub fn zeroed_sym_t(space: Rc<SymTMatrixSpace>) -> SymTMatrix {
 }
 
 pub trait IpoptNlp: Nlp {
+    /// `∇²L` at `(x, y)` if this problem can really supply one, else `None`.
+    ///
+    /// For a solve that does not otherwise use the Hessian
+    /// (`hessian_approximation=limited-memory`), where [`Nlp::eval_h`] may
+    /// have nothing behind it and a user's callback must not be called. Only a
+    /// model whose [`crate::tnlp::TNLP::hessian_from_algebra`] is `true` is
+    /// asked; no declared sparsity, a failed or non-finite evaluation and an
+    /// all-zero answer also give `None`.
+    fn try_eval_h(
+        &mut self,
+        _x: &dyn Vector,
+        _obj_factor: Number,
+        _y_c: &dyn Vector,
+        _y_d: &dyn Vector,
+    ) -> Option<Rc<dyn SymMatrix>> {
+        None
+    }
+
     /// Drop every cached constraint value (`c`, `d`) so the next read
     /// evaluates again, keeping the cached derivatives. For a model whose
     /// constraint values moved at a fixed point while its derivatives did

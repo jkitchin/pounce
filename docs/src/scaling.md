@@ -27,6 +27,8 @@ You can configure them independently. Defaults match upstream Ipopt:
 | `nlp_scaling_constr_target_gradient` | `0.0` | Same as above, per constraint row. |
 | `nlp_scaling_untagged_constr` | `none` | Under `user-scaling`, `gradient-based` gives each row with no user factor the gradient-based row factor. See [Rows the user did not scale](#rows-the-user-did-not-scale). |
 | `obj_scaling_factor` | `1.0` | Constant multiplier on the objective, applied after the automatic factor. |
+| `hessian_diagonal_scaling` | `auto` | `auto` / `no`. Per-variable and objective scaling for a mixed-scale objective. See [Mixed-scale objectives](#mixed-scale-objectives-hessian_diagonal_scaling). |
+| `hessian_diagonal_scaling_span` | `1e8` | How wide a span of the objective Hessian diagonal `auto` needs before it acts. |
 
 ### `gradient-based` (default)
 
@@ -87,6 +89,108 @@ key.
 `dev-notes/quadratic-structure-exploitation.md` §8 for the derivation
 and the measurements.
 
+### Mixed-scale objectives (`hessian_diagonal_scaling`)
+
+Gradient-based scaling sizes the objective by its largest gradient entry,
+so a block of the objective that is small next to the rest can sit below
+`tol` from the first iteration. Take
+
+```text
+min 1e3·(x0 − 1)² + ½·s·(x1² − 1.05·x2²)    over [−2, 2]³, from (0, 0.5, 0)
+```
+
+whose minimum is `−2.1·s` at `(1, 0, ±2)`. For `s ≤ 1e-8` every term in
+`x1` and `x2` is below the convergence tolerance at the start, the solver
+converges `x0` and stops at the saddle `x2 = 0`, and the result reads
+`Optimal Solution Found`. Nothing in the run is wrong by its own measure;
+the small block was never seen.
+
+Under the default `gradient-based` scaling, when the model supplies an
+exact Hessian, POUNCE reads the diagonal of the objective Hessian before the solve. It acts
+when two things hold:
+
+* its nonzero entries span more than `hessian_diagonal_scaling_span`
+  (default `1e8`), and
+* the smallest of them is at most `10·tol`, a curvature the solver
+  cannot resolve.
+
+It then substitutes `x̃_i = d_i·x_i` and scales the objective by `σ`,
+with
+
+```text
+σ   = max(1, 1e-2 / min |H_ii|)
+d_i = sqrt(σ·|H_ii|)
+```
+
+so every diagonal entry of the scaled Hessian, `σ·H_ii / d_i²`, is one,
+and the smallest block's curvature is no longer below `tol`. `σ` is never
+below one. Shrinking the objective loosens the stopping test by the same
+factor, and `dqrtic` stopped at `2.5e-2` instead of `7e-7` when it was
+allowed. The variable
+and objective factors are chosen together: picking one without the other
+leaves the two to overshoot each other (see below). Bounds, the returned
+point, multipliers and the bound relaxation are all reported in the
+model's own units. The run says it acted:
+
+```text
+WARNING: hessian_diagonal_scaling: the objective Hessian diagonal spans 2.00e11 near the starting point (threshold hessian_diagonal_scaling_span = 1e8); solving with the objective scaled by 1.00e6 and per-variable factors.
+```
+
+The same line is in the JSON report's `warnings`.
+
+On the model above at `s = 1e-8` this reaches `f = −2.1·s`, at
+`x2 = −2` exactly, in 13 iterations; without it the solve stops at the
+saddle in 5. The same holds at `s = 1e-10` and `1e-12`. It works on objectives of any degree, since it reads the Hessian
+rather than the model's coefficients.
+
+When it does **not** act:
+
+* **Ordinary models.** A diagonal spanning `1e8` or less leaves the solve
+  exactly as it was: same iterations, same point.
+* **A wide span with no curvature below `10·tol`.** Today's path already
+  resolves such a block: the model above at `s = 1e-6` reaches
+  `−2.0992e-6` unaided. On the Vanderbei and GLOBALLib corpora, a trigger
+  on the span alone fired on 22 of 837 models. Most of them were of this
+  kind, and scaling cost accuracy on several: `steenbre` went 28515 →
+  29114.
+* **A curvature that vanishes only at the start.** The diagonal is read at
+  the starting point and at a nearby probe point, and each variable keeps
+  the larger reading. A quartic term at a start of `1e-7` has curvature
+  `1e-14` there and order one a step away, so it does not count as small.
+* **Fixed variables**, and entries that are exactly zero, are left out.
+* **No exact Hessian.** If the model supplies none, there is no diagonal
+  to read. Under `hessian_approximation=limited-memory` a Hessian you wrote
+  as a callback is never called, so this does nothing there. An `.nl`
+  model's Hessian is derived by POUNCE, and is still read once or twice
+  before the solve; the solve itself stays quasi-Newton.
+* **`user-scaling`** is the caller's choice and is not overridden.
+
+Two other paths use the same measurement differently:
+
+* **Active-set SQP** (`algorithm=active-set-sqp`) looks at the span during
+  the solve, not before it, and restarts from the starting point with the
+  factors above when the span is too wide. The size test does not apply
+  there. A Hessian that is not constant has to show the wide span at two
+  successive iterates first.
+* **`curvature-based`** computes its own per-variable factors and takes
+  only `σ` from here, when both conditions hold (see below).
+
+Set `hessian_diagonal_scaling=no` to turn it off, or raise
+`hessian_diagonal_scaling_span` to make it act only on wider spans.
+
+An `obj_scaling_factor` you set yourself is part of what is measured, not
+stacked on top. With `obj_scaling_factor=1e8` the model above at
+`s = 1e-8` has no curvature below `10·tol` left, so nothing more is done;
+a factor that falls short is topped up. A factor below one in magnitude is
+applied but does not count, so it cannot set the trigger off.
+
+`curvature-based` accounts for the factor in the same way: it equilibrates
+the objective *after* `obj_scaling_factor` and the model's own objective
+`scaling_factor` suffix. If the model also carries a `scaling_factor`
+suffix on every variable, those override the computed factors, and a large
+objective factor on top of them can still stop at a saddle. Drop the
+suffixes or lower the factor.
+
 ### `curvature-based`
 
 Derives the scaling from the model's **quadratic coefficients** instead of
@@ -100,9 +204,13 @@ modeller happened to start. Two stages, both from
    `Q_i` against its own column scaling;
 2. a per-row `e_i = 1 / max(‖D Q_i D‖_∞, ‖D a_i‖_∞, |b_i|)`.
 
-The objective is deliberately left unscaled: the Ruiz pass already anchors
-the Hessian block against the constraint blocks, and shrinking it below the
-constraint scale costs strong convexity.
+As a rule no objective factor is added to yours: the Ruiz pass already
+anchors the Hessian block against the constraint blocks, and shrinking it
+below the constraint scale costs strong convexity. The exception is a
+[mixed-scale objective](#mixed-scale-objectives-hessian_diagonal_scaling),
+where a whole block would stay below `tol`. There the objective is
+multiplied by `σ ≥ 1`, which only raises it. `hessian_diagonal_scaling=no`
+turns that off.
 
 ```sh
 pounce model.nl model.sol nlp_scaling_method=curvature-based

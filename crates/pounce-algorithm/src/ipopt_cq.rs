@@ -780,6 +780,15 @@ impl IpoptCalculatedQuantities {
             .eval_h(&*iv.x, 1.0, &*iv.y_c, &*iv.y_d)
     }
 
+    /// [`Self::curr_exact_hessian`] for a solve that does not run on the exact
+    /// Hessian, where the problem may have none: see `IpoptNlp::try_eval_h`.
+    pub fn try_curr_exact_hessian(&self) -> Option<Rc<dyn SymMatrix>> {
+        let iv = self.curr_iv();
+        self.nlp
+            .borrow_mut()
+            .try_eval_h(&*iv.x, 1.0, &*iv.y_c, &*iv.y_d)
+    }
+
     /// `curr_d - s` — port of `IpIpoptCalculatedQuantities.cpp:1185-1206`.
     pub fn curr_d_minus_s(&self) -> Rc<dyn Vector> {
         let iv = self.curr_iv();

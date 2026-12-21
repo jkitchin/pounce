@@ -22,8 +22,7 @@
 //! verdict feeding [`check_ipm_inertia`]: Python decides it in numpy
 //! (`python/pounce/qp.py::_psd_verdict`); this entry asks
 //! [`pounce_convex::certify_psd_lower_triangle_in_band`], the CLI dispatch's
-//! certificate at the CLI's band ([`pounce_convex::psd_band`], one
-//! definition). See [`psd_inertia`]. The residual block and the report's
+//! certificate (one definition). See [`psd_inertia`]. The residual block and the report's
 //! status mapping are `pounce_convex::report`'s, and the certificate is
 //! [`pounce_convex::certificate_or_resolve`]'s (gh#1318): the definitions
 //! Python and the CLI call.
@@ -377,9 +376,9 @@ thread_local! {
 /// The inertia of `P` the pipeline is handed.
 ///
 /// With the default `hessian_inertia = "auto"`, an empty `P` is `Psd`; any
-/// other `P` is asked of [`certify_psd_lower_triangle_in_band`] at the CLI's
-/// band ([`pounce_convex::psd_band`]: `1e-9 · min(‖P‖∞, 1)` with `‖P‖∞` the
-/// largest summed entry): certified is `Psd`, not certified is `Indefinite`.
+/// other `P` is asked of [`certify_psd_lower_triangle_in_band`], the CLI's
+/// screen (each variable's curvature judged on its own scale, gh#1405):
+/// certified is `Psd`, not certified is `Indefinite`.
 /// The verdict is cached on the handle until `P` or `hessian_inertia`
 /// changes. "Not certified" includes a
 /// factorization that could not decide — the CLI routes such a model to the

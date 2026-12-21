@@ -209,13 +209,13 @@ fn a_disproved_caching_hint_is_refused_with_a_warning() {
 
 /// The other half of the flip, and the half a string match cannot reach:
 /// a model whose `∇²L` and Jacobian POUNCE *proves* constant is evaluated
-/// **once**, with no option set at all.
+/// **once** by the solve, with no option set at all.
 ///
 /// `nonconvex_qp.nl` is a quadratic objective over linear rows forced
 /// down the NLP path (the convex-QP route would not exercise this), so
 /// `∇²L = σ∇²f` and every row's gradient is a constant vector. The
-/// assertion is `num_hess_evals == 1` against an iteration count well
-/// above 1 — before Q6 both counters tracked the iterations.
+/// assertion is a fixed `num_hess_evals` against an iteration count well
+/// above it — before Q6 both counters tracked the iterations.
 #[test]
 fn a_proved_constant_hessian_is_evaluated_once() {
     let dir = std::env::temp_dir().join("pounce_unimplopt_constderiv");
@@ -259,10 +259,15 @@ fn a_proved_constant_hessian_is_evaluated_once() {
     let hess = field(&text, "num_hess_evals");
     let jac = field(&text, "num_constr_jac_evals");
     assert!(iters > 1, "expected a multi-iteration solve, got {iters}");
+    // Two calls, neither per iteration: `hessian_diagonal_scaling` reads the
+    // objective Hessian once before the solve (once, not twice, because it is
+    // proved constant; gh#1405), and the solve evaluates `∇²L` once and
+    // reuses it. `hessian_diagonal_scaling=no` reads 1.
     assert_eq!(
-        hess, 1,
+        hess, 2,
         "`∇²L` is provably constant on this model; it must be evaluated \
-         once and reused for all {iters} iterations"
+         once by the solve and once by the scaling (got {hess} over {iters} \
+         iterations)"
     );
     // Two calls, neither per iteration: gradient-based scaling evaluates the
     // Jacobian once at the start, and the solve evaluates it once and reuses
