@@ -960,23 +960,152 @@ where
         if crate::deadline::expired() {
             return mark_timed_out(sol);
         }
-        let twin = QpProblem {
-            p_lower: Vec::new(),
-            c: vec![0.0; prob.n],
-            ..prob.clone()
-        };
+        let twin = crate::presolve::objective_free_twin(prob);
         let pre_twin = crate::hsde_scalars::peek();
-        let twin_status = solve_qp_ipm_unscaled(&twin, opts, &mut make_backend, None).status;
-        // The twin only decides the label; the returned point is `sol`'s.
-        crate::hsde_scalars::set(pre_twin);
-        if twin_status == QpStatus::PrimalInfeasible {
-            let mut infeasible = sol;
-            infeasible.status = QpStatus::PrimalInfeasible;
-            return infeasible;
+        let twin = solve_qp_ipm_unscaled(&twin, opts, &mut make_backend, None);
+        if twin.status == QpStatus::PrimalInfeasible {
+            // The verdict is the twin's, so the ray is too (gh#1411). `sol`
+            // stopped on a recession direction and its multipliers prove
+            // nothing about feasibility; the twin has the same rows and
+            // bounds, so its `(y, z)` is a Farkas ray of `prob`. The slot
+            // keeps the twin's `tau`/`kappa`, which describe that ray. `x`,
+            // `obj` and the iteration record stay `sol`'s: no point is
+            // feasible, and the trajectory reported is the one that ran.
+            let sol = QpSolution {
+                status: QpStatus::PrimalInfeasible,
+                y: twin.y,
+                z: twin.z,
+                z_lb: twin.z_lb,
+                z_ub: twin.z_ub,
+                ..sol
+            };
+            return repair_farkas_ray(prob, opts, sol, &mut make_backend);
         }
+        crate::hsde_scalars::set(pre_twin);
         return sol;
     }
-    sol
+    repair_farkas_ray(prob, opts, sol, &mut make_backend)
+}
+
+/// Replace the ray of a `PrimalInfeasible` answer that does not pass
+/// [`crate::certificate::farkas_certificate`] by one that does (gh#1411).
+///
+/// The HSDE carries the variable box as rows and accepts a ray on the margin
+/// it has *there*. The certificate re-derives the box multipliers from
+/// `(y, z)`, so what the box rows absorbed on a column without that bound
+/// becomes residual, and a ray stopped a few iterations early can miss the
+/// certificate's margin on a model that is plainly infeasible. On
+/// `min −x − y  s.t.  2x + 2y ≤ −3, −y ≤ −3, x ≥ 0` (`y` free) the margin was
+/// `352` against the required `1e4`.
+///
+/// The Farkas system itself is then solved as a QP ([`farkas_system`]): a
+/// feasible, strictly convex problem whose solution tolerance *is* the ray's
+/// residual. Its ray is taken only if it verifies on `prob`; the verdict, the
+/// point and the iteration record never change here, so a failed attempt
+/// costs time only.
+fn repair_farkas_ray<F>(
+    prob: &QpProblem,
+    opts: &QpOptions,
+    sol: QpSolution,
+    make_backend: &mut F,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    let verifies = |y: &[f64], z: &[f64]| {
+        crate::certificate::farkas_certificate(prob, &[], y, z).is_some_and(|c| c.verified)
+    };
+    if !opts.use_hsde
+        || sol.status != QpStatus::PrimalInfeasible
+        || crate::debug_stop::requested()
+        || crate::deadline::expired()
+        || verifies(&sol.y, &sol.z)
+    {
+        return sol;
+    }
+    let before = crate::hsde_scalars::peek();
+    let ray_opts = QpOptions {
+        obj_constant: 0.0,
+        crossover: false,
+        ..*opts
+    };
+    let system = farkas_system(prob);
+    let sol_of_system = solve_qp_ipm_unscaled(&system, &ray_opts, make_backend, None);
+    let (m_eq, m_ineq) = (prob.m_eq(), prob.m_ineq());
+    let y = sol_of_system.x[..m_eq].to_vec();
+    let z: Vec<f64> = sol_of_system.x[m_eq..m_eq + m_ineq]
+        .iter()
+        .map(|v| v.max(0.0))
+        .collect();
+    if !verifies(&y, &z) {
+        crate::hsde_scalars::set(before);
+        return sol;
+    }
+    // `tau`/`kappa` describe the returned ray (gh#990). This one is the primal
+    // point of another problem, so there is no pair to report.
+    crate::hsde_scalars::clear();
+    let (z_lb, z_ub) = crate::certificate::farkas_bound_multipliers(prob, &y, &z);
+    QpSolution {
+        y,
+        z,
+        z_lb,
+        z_ub,
+        ..sol
+    }
+}
+
+/// The least-norm Farkas ray of `prob` as a QP over `(y, z, z_lb, z_ub)`:
+///
+/// ```text
+/// min ½‖(y, z, z_lb, z_ub)‖²
+/// s.t. Aᵀy + Gᵀz − z_lb + z_ub = 0
+///      bᵀy + hᵀz − lbᵀz_lb + ubᵀz_ub = −1,   z, z_lb, z_ub ≥ 0
+/// ```
+///
+/// with one bound multiplier per *finite* bound. It is feasible exactly when
+/// the rows and box of `prob` admit no point.
+fn farkas_system(prob: &QpProblem) -> QpProblem {
+    use crate::qp::{BOUND_INF, Triplet};
+    let (n, m_eq, m_ineq) = (prob.n, prob.m_eq(), prob.m_ineq());
+    let mut a = Vec::with_capacity(prob.a.len() + prob.g.len() + m_eq + m_ineq);
+    a.extend(prob.a.iter().map(|t| Triplet::new(t.col, t.row, t.val)));
+    a.extend(
+        prob.g
+            .iter()
+            .map(|t| Triplet::new(t.col, m_eq + t.row, t.val)),
+    );
+    let rhs = prob.b.iter().chain(&prob.h).enumerate();
+    a.extend(
+        rhs.filter(|(_, v)| **v != 0.0)
+            .map(|(k, v)| Triplet::new(n, k, *v)),
+    );
+    let mut nv = m_eq + m_ineq;
+    for j in 0..n {
+        for (sign, bound) in [(-1.0, prob.lb_of(j)), (1.0, prob.ub_of(j))] {
+            if bound.abs() < BOUND_INF {
+                a.push(Triplet::new(j, nv, sign));
+                if bound != 0.0 {
+                    a.push(Triplet::new(n, nv, sign * bound));
+                }
+                nv += 1;
+            }
+        }
+    }
+    let mut b = vec![0.0; n + 1];
+    b[n] = -1.0;
+    let mut lb = vec![0.0; nv];
+    lb[..m_eq].fill(f64::NEG_INFINITY);
+    QpProblem {
+        n: nv,
+        p_lower: (0..nv).map(|k| Triplet::new(k, k, 1.0)).collect(),
+        c: vec![0.0; nv],
+        a,
+        b,
+        g: Vec::new(),
+        h: Vec::new(),
+        lb,
+        ub: vec![f64::INFINITY; nv],
+    }
 }
 
 /// Iteration budget for the gh #293 equilibrated retry — `max_iter` in

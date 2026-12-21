@@ -40,6 +40,9 @@ changes.
 - **Breaking (Rust API):** `pounce_convex::QpOptions` gains the public field
   `kkt_col_elim: KktColElim`, so code that builds it by listing every field
   must add it; code that uses `..Default::default()` is unaffected.
+- **Breaking (Rust API):** the closure passed to
+  `pounce_convex::presolve::solve_with_presolve` must now be `FnMut`, not just
+  `FnOnce`, because settling an unbounded verdict can call it a second time.
 - **LPs and separable convex QPs with many more columns than rows factor a
   matrix with one row per constraint (gh#1407).** The convex interior point
   (HSDE) used to factor rows and columns together. It now eliminates every
@@ -63,6 +66,27 @@ changes.
   takes the whole solve from 6.4 to 3.5 s.
 
 ### Fixed
+- An infeasible LP, QP or conic model is no longer reported as unbounded
+  because it has a free improving column (gh#1410). Presolve stops at such a
+  column, but the column proves unboundedness only if some point satisfies the
+  rows: `min -w` over `x + y >= 2`, `x + y <= 1` ended 300 instead of 200.
+  Every frontend now settles feasibility first, by presolving and if need be
+  solving the same model without its objective. A model that is unbounded pays
+  for that one extra solve, unless it has no rows.
+- `solve_qp`'s `primal_infeasible` now comes with a Farkas certificate that
+  verifies on the models of gh#1411. When a model is infeasible and also has
+  an improving direction, the solver discarded the ray that proved
+  infeasibility; when its own ray was too inexact, it reported that one. It
+  now keeps the first, and re-solves for the second, taking the new ray only
+  if it verifies.
+- Presolve no longer turns some infeasible LPs and QPs into optimal ones. When
+  equality rows fix a variable outside its bounds, presolve allows for rounding
+  and moves it onto the bound; if the variable had no bound on the other side,
+  that allowance was about `1e11`, so the row it violated was dropped. The LP
+  and QP routes were affected by default, and the NLP route with
+  `presolve_linear_eq_reduction=yes`. A variable declared with its lower bound
+  above its upper one is also reported infeasible now, where presolve could
+  remove it and report the rest of the model as optimal or unbounded.
 - An indefinite QP whose negative curvature is small next to the rest of the
   objective was taken for a convex QP, and the convex solver returned a
   saddle as optimal: the model above at `s = 1e-10` gave `0` instead of

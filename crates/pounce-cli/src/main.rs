@@ -4096,6 +4096,23 @@ fn nlp_unboundedness_certified(
     )
 }
 
+/// The `Presolve:` line for a model with a free improving column (gh#1410).
+/// The verdict can arrive with no iteration behind it, so this line is the
+/// record of *why* (gh #523, gh #892).
+fn unbounded_check_line(check: &pounce_convex::presolve::UnboundedCheck) -> String {
+    match (&check.infeasible, check.sol.status) {
+        (Some(why), _) => format!("Presolve: proved primal infeasible — {why}"),
+        (None, pounce_convex::QpStatus::TimeLimit) => {
+            "Presolve: found a free column with a nonzero objective coefficient, but \
+             max_wall_time ran out before the rows were shown feasible"
+                .to_string()
+        }
+        (None, _) => "Presolve: proved unbounded below — a free column with a \
+                      nonzero objective coefficient"
+            .to_string(),
+    }
+}
+
 /// Solve a classified LP / convex-QP `.nl` problem through the
 /// specialized `pounce-convex` interior-point method, write a `.sol`,
 /// and return the process exit code. This is the LP/QP dispatch target
@@ -4159,7 +4176,10 @@ fn run_convex_qp(
     let t0 = std::time::Instant::now();
     use pounce_convex::HessianInertia;
     use pounce_convex::active_set::solve_qp_active_set_inertia;
-    use pounce_convex::presolve::{FixpointExit, ImpliedBounds, PresolveOutcome, presolve_for};
+    use pounce_convex::pipeline::feasibility_options;
+    use pounce_convex::presolve::{
+        FixpointExit, ImpliedBounds, PresolveOutcome, confirm_unbounded, presolve_for,
+    };
     use pounce_convex::{QpOptions, QpStatus, solve_qp_ipm, solve_qp_ipm_debug};
 
     // What the classifier found out about `P`, handed to the engine rather than
@@ -4387,28 +4407,29 @@ fn run_convex_qp(
         // (pounce#186). Mirrors the NLP path's MaximumIterationsExceeded.
         trivial(QpStatus::IterationLimit)
     } else if presolve_on {
-        let outcome = {
+        // gh#1182: the fixpoint stops between layers once the budget is
+        // spent, rather than running every layer before the solver's own
+        // deadline scope even opens.
+        // gh#1246: a model the caller widened with `bound_relax_factor`,
+        // or one going to the active-set engine, keeps every bound side
+        // and its rows as written; see `ImpliedBounds::Keep`.
+        // gh#1395: `qp_opts` says whether crossover follows, in which case
+        // presolve does not fold the LP.
+        let run_presolve = |p: &pounce_convex::QpProblem| {
             let _t = timing.presolve.guard();
-            // gh#1182: the fixpoint stops between layers once the budget is
-            // spent, rather than running every layer before the solver's own
-            // deadline scope even opens.
-            // gh#1246: a model the caller widened with `bound_relax_factor`,
-            // or one going to the active-set engine, keeps every bound side
-            // and its rows as written; see `ImpliedBounds::Keep`.
             let implied = if bound_relax.active() || use_active_set {
                 ImpliedBounds::Keep
             } else {
                 ImpliedBounds::Drop
             };
-            // gh#1395: `qp_opts` says whether crossover follows, in which case
-            // presolve does not fold the LP.
             presolve_for(
-                &qp,
+                p,
                 convex_opts.time_limit.and_then(|l| t0.checked_add(l)),
                 implied,
                 &qp_opts,
             )
         };
+        let outcome = run_presolve(&qp);
         match outcome {
             PresolveOutcome::Reduced(ps) => {
                 // A screen claimed infeasibility and the re-derivation without
@@ -4521,19 +4542,29 @@ fn run_convex_qp(
                 trivial(QpStatus::PrimalInfeasible)
             }
             PresolveOutcome::Unbounded => {
-                // The sibling of the line above, and it exists for the same
-                // reason (gh #523, gh #892 re-review): a presolve verdict
-                // arrives with no iteration behind it, so this line is the
-                // whole record of *why*. `Unbounded` carries no trigger
-                // payload because it has exactly one cause — a free column
-                // with a nonzero objective coefficient — so the cause is
-                // named here instead.
-                presolve_log.push(
-                    "Presolve: proved unbounded below — a free column with a \
-                     nonzero objective coefficient"
-                        .to_string(),
-                );
-                trivial(QpStatus::DualInfeasible)
+                // A free improving column makes the model unbounded only if it
+                // has a feasible point, so ask that before saying so
+                // (gh#1410). The debugger is not attached: it would stop in a
+                // solve of a model the user did not write.
+                let check = confirm_unbounded(&qp, run_presolve, |p, _| {
+                    let _t = timing.solve.guard();
+                    let o = solve_opts();
+                    let o = feasibility_options(&o, o.time_limit);
+                    if use_active_set {
+                        let mut mk = active_set_backend;
+                        solve_qp_active_set_inertia(
+                            p,
+                            &o,
+                            &engine_overrides,
+                            pounce_convex::HessianInertia::Psd,
+                            &mut mk,
+                        )
+                    } else {
+                        solve_qp_ipm(p, &o, ipm_backend(p, o.tol))
+                    }
+                });
+                presolve_log.push(unbounded_check_line(&check));
+                check.sol
             }
         }
     } else if use_active_set {
@@ -5267,7 +5298,8 @@ fn run_convex_socp(
     console: ConvexConsole,
 ) -> Option<ExitCode> {
     let t0 = std::time::Instant::now();
-    use pounce_convex::presolve::{PresolveOutcome, presolve_conic};
+    use pounce_convex::pipeline::feasibility_options;
+    use pounce_convex::presolve::{PresolveOutcome, confirm_unbounded, presolve_conic};
     use pounce_convex::{QpOptions, solve_socp_ipm, solve_socp_ipm_debug};
 
     // Per-phase wall clock; see the same block in `run_convex_qp` (gh #767).
@@ -5414,12 +5446,22 @@ fn run_convex_socp(
             }
             PresolveOutcome::Unbounded => {
                 // See the twin in `run_convex_qp`.
-                presolve_log.push(
-                    "Presolve: proved unbounded below — a free column with a \
-                     nonzero objective coefficient"
-                        .to_string(),
+                let check = confirm_unbounded(
+                    &qp,
+                    |twin| {
+                        let _t = timing.presolve.guard();
+                        presolve_conic(twin, &cones)
+                    },
+                    |p, ps| {
+                        let _t = timing.solve.guard();
+                        let o = solve_opts();
+                        let o = feasibility_options(&o, o.time_limit);
+                        let reduced_cones = ps.map(|ps| ps.reduced_cones(&cones));
+                        solve_socp_ipm(p, reduced_cones.as_deref().unwrap_or(&cones), &o, backend)
+                    },
                 );
-                trivial(pounce_convex::QpStatus::DualInfeasible)
+                presolve_log.push(unbounded_check_line(&check));
+                check.sol
             }
         }
     } else {

@@ -38,9 +38,10 @@ use pounce_linsol::SparseSymLinearSolverInterface;
 
 use crate::active_set::empty_solution;
 use crate::ipm::{QpOptions, QpWarmStart, solve_qp_ipm, solve_qp_ipm_warm};
+use crate::pipeline::feasibility_options;
 use crate::presolve::{
     ConvexPresolveFingerprint, ConvexWarmReport, ImpliedBounds, Presolve, PresolveOutcome,
-    convex_presolve_fingerprint, presolve_for,
+    confirm_unbounded, convex_presolve_fingerprint, presolve_for,
 };
 use crate::qp::{QpProblem, QpSolution, QpStatus};
 
@@ -173,12 +174,15 @@ impl ConvexPresolveSession {
                     self.retained = None;
                     self.retained_fp = None;
                     self.last_report = ConvexWarmReport::default();
-                    return empty_solution(
-                        prob.n,
-                        prob.m_eq(),
-                        prob.m_ineq(),
-                        QpStatus::DualInfeasible,
-                    );
+                    return confirm_unbounded(
+                        prob,
+                        |twin| presolve_for(twin, None, ImpliedBounds::Drop, opts),
+                        |p, _| {
+                            let o = feasibility_options(opts, opts.time_limit);
+                            solve_qp_ipm(p, &o, &mut make_backend)
+                        },
+                    )
+                    .sol;
                 }
             }
         }
