@@ -1130,11 +1130,36 @@ impl OrigIpoptNlp {
         }
         let relax = bound_relax_factor.abs();
         let cap = constr_viol_tol;
-        let apply = |v: &mut DenseVector, sign: Number| {
+        // Under per-variable scaling (`ScalingTnlp`, x̃ = d⊙x) the box this
+        // sees is already in scaled units, `b̃ = d·b`. The widening is a
+        // tolerance on the *user's* variable, so it is computed in original
+        // units and carried over: `d · min(relax·max(|b|, 1), cap)` =
+        // `min(relax·max(|b̃|, d), cap·d)`. Applied in scaled units instead,
+        // a variable scaled by `d = 1e-4` was handed a box `1/d` wider than
+        // the user's tolerance allows, and came back `9.8e-5` past its bound
+        // while the scaled violation read `1e-8` (gh#1405). `factor(i)` is
+        // 1 without variable scaling, which is the upstream formula.
+        let cls = self.adapter.borrow().classification_rc();
+        let var_d = self.variable_scaling.clone();
+        let factor_of = |var_idx: Index| -> Number {
+            match var_d.as_ref() {
+                Some(d) => {
+                    let full = cls.x_not_fixed_map[var_idx as usize] as usize;
+                    d.get(full)
+                        .copied()
+                        .filter(|f| f.is_finite() && *f > 0.0)
+                        .unwrap_or(1.0)
+                }
+                None => 1.0,
+            }
+        };
+        let xl_factor: Vec<Number> = cls.x_l_map.iter().map(|&v| factor_of(v)).collect();
+        let xu_factor: Vec<Number> = cls.x_u_map.iter().map(|&v| factor_of(v)).collect();
+        let delta_scaled = |b: Number, f: Number| (relax * b.abs().max(f)).min(cap * f);
+        let apply = |v: &mut DenseVector, sign: Number, factors: &[Number]| {
             let xs = v.values_mut();
-            for x in xs.iter_mut() {
-                let delta = (relax * x.abs().max(1.0)).min(cap);
-                *x += sign * delta;
+            for (x, &f) in xs.iter_mut().zip(factors.iter()) {
+                *x += sign * delta_scaled(*x, f);
             }
         };
         // Inequality-row bounds use a *scale-relative* delta (#385, Step 6):
@@ -1172,10 +1197,12 @@ impl OrigIpoptNlp {
             apply(
                 Rc::get_mut(&mut self.x_l).expect("relax_bounds: x_l is uniquely owned"),
                 -1.0,
+                &xl_factor,
             );
             apply(
                 Rc::get_mut(&mut self.x_u).expect("relax_bounds: x_u is uniquely owned"),
                 1.0,
+                &xu_factor,
             );
         } else {
             // Keeping the box still widens a variable whose declared box is
@@ -1187,7 +1214,6 @@ impl OrigIpoptNlp {
             // adjustment instead. Measured on a fixed `z = 0.5` beside three
             // bound-active controls: un-widened, `z` came back `3.1e-13`
             // below its value; the base attempt, widened, `1.2e-11`.
-            let cls = self.adapter.borrow().classification_rc();
             let n_var = cls.x_not_fixed_map.len();
             let mut lower = vec![Number::NEG_INFINITY; n_var];
             let mut upper = vec![Number::INFINITY; n_var];
@@ -1198,13 +1224,12 @@ impl OrigIpoptNlp {
                 upper[v as usize] = b;
             }
             let point = |v: Index| lower[v as usize] == upper[v as usize];
-            let delta = |b: Number| (relax * b.abs().max(1.0)).min(cap);
             {
                 let xl = Rc::get_mut(&mut self.x_l).expect("relax_bounds: x_l is uniquely owned");
                 let vals = xl.values_mut();
                 for (i, &v) in cls.x_l_map.iter().enumerate() {
                     if point(v) {
-                        vals[i] -= delta(vals[i]);
+                        vals[i] -= delta_scaled(vals[i], xl_factor[i]);
                     }
                 }
             }
@@ -1213,7 +1238,7 @@ impl OrigIpoptNlp {
                 let vals = xu.values_mut();
                 for (i, &v) in cls.x_u_map.iter().enumerate() {
                     if point(v) {
-                        vals[i] += delta(vals[i]);
+                        vals[i] += delta_scaled(vals[i], xu_factor[i]);
                     }
                 }
             }
@@ -2727,11 +2752,22 @@ impl IpoptNlp for OrigIpoptNlp {
         }
         let full = self.lift_x_to_full(x);
         let cls = self.adapter.borrow().classification_rc();
+        // Reported in the user's units: under per-variable scaling the box
+        // and the iterate are both `d`-scaled, so the raw difference is
+        // `d·viol` — a variable scaled by `1e-4` read `1e-8` while sitting
+        // `1e-4` past its declared bound (gh#1405).
+        let unscale = |full_idx: usize| -> Number {
+            self.variable_scaling
+                .as_ref()
+                .and_then(|d| d.get(full_idx).copied())
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .unwrap_or(1.0)
+        };
         let mut worst = 0.0_f64;
         if let Some(x_l) = x_l.as_ref() {
             for (i, &var_idx) in cls.x_l_map.iter().enumerate() {
                 let full_idx = cls.x_not_fixed_map[var_idx as usize] as usize;
-                let viol = x_l[i] - full[full_idx];
+                let viol = (x_l[i] - full[full_idx]) / unscale(full_idx);
                 if viol.is_finite() && viol > worst {
                     worst = viol;
                 }
@@ -2740,7 +2776,7 @@ impl IpoptNlp for OrigIpoptNlp {
         if let Some(x_u) = x_u.as_ref() {
             for (i, &var_idx) in cls.x_u_map.iter().enumerate() {
                 let full_idx = cls.x_not_fixed_map[var_idx as usize] as usize;
-                let viol = full[full_idx] - x_u[i];
+                let viol = (full[full_idx] - x_u[i]) / unscale(full_idx);
                 if viol.is_finite() && viol > worst {
                     worst = viol;
                 }
@@ -2750,10 +2786,13 @@ impl IpoptNlp for OrigIpoptNlp {
     }
 
     fn declared_x_bounds(&self) -> Option<(Vec<Number>, Vec<Number>)> {
-        // No scaling to reapply, unlike `declared_d_bounds`: pounce models
-        // objective and constraint scaling only, so nothing has touched the
-        // variable box between the snapshot and now except the relaxation
-        // this accessor exists to undo.
+        // No scaling to reapply, unlike `declared_d_bounds`: nothing has
+        // touched the variable box between the snapshot and now except the
+        // relaxation this accessor exists to undo. Under per-variable
+        // scaling (`ScalingTnlp`) the snapshot is the `d`-scaled box, which
+        // is the space the iterate lives in, so an activity test against
+        // it compares like with like; a distance in the user's units has to
+        // divide by `d`, as `declared_box_violation` does.
         let xl = self.declared_x_l.borrow().clone()?;
         let xu = self.declared_x_u.borrow().clone()?;
         Some((xl, xu))
@@ -4552,6 +4591,72 @@ mod tests {
         // which is the defect the declared snapshot exists to prevent.
         let v = nlp.declared_box_violation(&at(2.02)).unwrap();
         assert!((v - 0.02).abs() < 1e-12, "expected 0.02, got {v}");
+    }
+
+    /// `BoxedVar` (box `[-1, 2]`) under per-variable scaling `d`, so the
+    /// algorithm sees the box `[-d, 2d]`.
+    fn boxed_var_nlp_scaled(d: Number) -> OrigIpoptNlp {
+        let inner: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(BoxedVar));
+        // `d = 1` does not wrap (`Ok(None)`): the plain model is the
+        // unscaled branch.
+        let tnlp = crate::scaling_tnlp::wrap_with_factors(
+            Rc::clone(&inner),
+            vec![d],
+            crate::tnlp_adapter::DEFAULT_NLP_LOWER_BOUND_INF,
+            crate::tnlp_adapter::DEFAULT_NLP_UPPER_BOUND_INF,
+        )
+        .unwrap()
+        .unwrap_or(inner);
+        let adapter = Rc::new(RefCell::new(TNLPAdapter::new(tnlp).unwrap()));
+        OrigIpoptNlp::new(adapter, Rc::new(NoScaling)).unwrap()
+    }
+
+    /// gh#1405: `bound_relax_factor` is a tolerance on the *user's*
+    /// variable, so under variable scaling the box is widened by the
+    /// original-unit amount carried into scaled units (`d·δ`), not by `δ`
+    /// applied to the scaled bound. Applied in scaled units, `d = 1e-4`
+    /// widened the box `1/d` times too far, and a solve returned a point
+    /// `9.8e-5` past its bound.
+    ///
+    /// The `d = 1` leg is the unscaled branch of the same rule: there the
+    /// two formulas coincide, and it pins that the factor lookup does not
+    /// perturb the upstream widening.
+    #[test]
+    fn relaxing_a_scaled_box_widens_it_in_original_units() {
+        for d in [1e-4, 1.0] {
+            let mut nlp = boxed_var_nlp_scaled(d);
+            nlp.relax_bounds(1e-8, 1e-4);
+            // Original-unit widening: 1e-8·max(|b|, 1), so 1e-8 below and
+            // 2e-8 above; in scaled units that is d times as much.
+            let lo = nlp.x_l.values()[0];
+            let hi = nlp.x_u.values()[0];
+            let want_lo = d * (-1.0 - 1e-8);
+            let want_hi = d * (2.0 + 2e-8);
+            assert!(
+                (lo - want_lo).abs() <= 1e-15 * d.max(1e-300) * 4.0,
+                "d={d}: lower bound {lo:e}, want {want_lo:e}"
+            );
+            assert!(
+                (hi - want_hi).abs() <= 1e-15 * d.max(1e-300) * 4.0,
+                "d={d}: upper bound {hi:e}, want {want_hi:e}"
+            );
+        }
+    }
+
+    /// The box violation is reported in the user's units under variable
+    /// scaling. In scaled units a point `1e-3` past `x ≤ 2` reads `d·1e-3`
+    /// — `1e-7` at `d = 1e-4`, well under any tolerance — which is how the
+    /// gh#1405 point `x₂ ≈ 2.0001` went unreported.
+    #[test]
+    fn the_box_violation_is_reported_in_original_units_under_scaling() {
+        let d = 1e-4;
+        let mut nlp = boxed_var_nlp_scaled(d);
+        nlp.snapshot_declared_bounds();
+        assert_eq!(nlp.declared_box_violation(&at(d * 2.0)), Some(0.0));
+        let over = nlp.declared_box_violation(&at(d * 2.001)).unwrap();
+        assert!((over - 1e-3).abs() < 1e-12, "expected 1e-3, got {over:e}");
+        let under = nlp.declared_box_violation(&at(d * -1.5)).unwrap();
+        assert!((under - 0.5).abs() < 1e-12, "expected 0.5, got {under:e}");
     }
 
     #[test]

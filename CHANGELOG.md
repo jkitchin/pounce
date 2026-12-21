@@ -9,6 +9,33 @@ changes.
 
 ## [Unreleased]
 
+### Added
+- `hessian_diagonal_scaling` (default `auto`) and
+  `hessian_diagonal_scaling_span` (default `1e8`): automatic per-variable
+  and objective scaling for an objective whose Hessian diagonal spans more
+  than `hessian_diagonal_scaling_span` near the starting point and has a
+  curvature at most `10·tol` (gh#1405).
+  Such a model can have a block whose every term is below `tol` from the
+  first iteration, and it was solved to a saddle reported as optimal: on
+  `1e3·(x0−1)² + ½·s·(x1² − 1.05·x2²)` at `s = 1e-8`, `x2` stayed at 0. It
+  now reaches `−2.1·s`. At `s = 1e-10` that needs `solver_selection=nlp`:
+  default routing still takes the model for a convex QP. Variable and
+  objective factors are chosen together (`σ = max(1, 1e-2 / min|H_ii|)`,
+  `d_i = sqrt(σ|H_ii|)`), so every scaled diagonal entry is one. On the
+  Vanderbei and GLOBALLib corpora (837 models) it fires on 2, `launch` and
+  `manne`. It acts only under `nlp_scaling_method=gradient-based` with an
+  exact Hessian, and works at any degree. The run reports it as a
+  `hessian_diagonal_scaling:` warning, on the console and in the JSON
+  report. See [Scaling](docs/src/scaling.md).
+
+### Fixed
+- Under per-variable scaling (`user-scaling` with variable factors, or
+  `hessian_diagonal_scaling`), `bound_relax_factor` widened the box in
+  scaled units, so a variable with factor `d` could finish up to `1/d`
+  times the intended relaxation past its declared bound: `x2 = −2.0000976`
+  against a bound of `−2` (gh#1405). The relaxation and the reported box
+  violation are now in the model's own units.
+
 ## [0.23.0] - 2026-12-20
 
 ### Added

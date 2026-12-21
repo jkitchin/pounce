@@ -80,7 +80,8 @@ For the full upstream option catalogue, see the
 POUNCE reuses those names.
 
 For scaling-specific options (`nlp_scaling_method`, target-gradient
-overrides, `linear_system_scaling`), see the [Scaling](scaling.md)
+overrides, `linear_system_scaling`, and `hessian_diagonal_scaling` for
+objectives whose terms differ by many orders), see the [Scaling](scaling.md)
 reference page. For nonlinear bound tightening (`presolve_fbbt`,
 `fbbt_tol`, `fbbt_max_iter`, `fbbt_max_constraints`), see the
 [FBBT](fbbt.md) reference page.

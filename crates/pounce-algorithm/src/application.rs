@@ -450,6 +450,15 @@ fn quality_warnings(
 /// not re-measured for this).
 const UNSCALED_DUAL_WARN: Number = 1e-3;
 
+/// The automatic Hessian-diagonal scaling's curvature gate, as a multiple
+/// of `tol` (gh#1405): it fires only when some curvature is at most this
+/// times `tol`, a block the solver cannot resolve. The issue's model has
+/// `H_min = s` and fails on today's path from `s = 1e-8`, inside the gate.
+/// At `s = 1e-6` today's path solves it, and a span-only trigger on the
+/// Vanderbei and GLOBALLib corpora fired on models of that kind
+/// (`H_min ≥ 1e-6`) and lost accuracy on several.
+const HESSIAN_DIAG_SMALL_TOL_MULTIPLE: Number = 10.0;
+
 /// gh#1000 (II.22): how many ulps of its own terms an unscaled stationarity
 /// residual may read and still be roundoff rather than a measured miss.
 ///
@@ -1013,6 +1022,14 @@ pub struct IpoptApplication {
     /// the JSON report — can undo the substitution. `None` when no
     /// variable scaling was applied.
     variable_scaling: RefCell<Option<Vec<Number>>>,
+    /// The objective factor `hessian_diagonal_scaling` chose for the
+    /// current solve (gh#1405), multiplied into `obj_scaling_factor` where
+    /// the NLP is built. `None` when that scaling did not fire.
+    hessian_diag_obj_factor: std::cell::Cell<Option<Number>>,
+    /// The line announcing that `hessian_diagonal_scaling` fired, held
+    /// until the attempt's warning list exists: the decision is made in
+    /// `install_variable_scaling`, before that list is reset.
+    hessian_diag_note: RefCell<Option<String>>,
     /// Whether the most recent `optimize_constrained` ran with per-row
     /// constraint scaling active (`c_scale_vec`/`d_scale_vec` present).
     ///
@@ -1444,6 +1461,8 @@ impl IpoptApplication {
             options: OptionsList::with_registered(Rc::clone(&reg)),
             least_square_init_report: None,
             variable_scaling: RefCell::new(None),
+            hessian_diag_obj_factor: std::cell::Cell::new(None),
+            hessian_diag_note: RefCell::new(None),
             row_scaling_active: std::cell::Cell::new(None),
             presolve_already_applied: false,
             reg_options: reg,
@@ -2197,6 +2216,8 @@ impl IpoptApplication {
         // would have a later unscaled solve reporting the previous
         // solve's factors.
         *self.variable_scaling.borrow_mut() = None;
+        self.hessian_diag_obj_factor.set(None);
+        *self.hessian_diag_note.borrow_mut() = None;
         let method = self
             .options
             .get_string_value("nlp_scaling_method", "")
@@ -2206,6 +2227,9 @@ impl IpoptApplication {
         // `curvature-based` (gh #703) delivers its factors through the
         // same `get_scaling_parameters` callback, so the per-variable half
         // needs the same substitution wrapper user factors get.
+        if method == "gradient-based" {
+            return Ok(self.install_hessian_diagonal_scaling(tnlp));
+        }
         if method != "user-scaling" && method != "curvature-based" {
             return Ok(tnlp);
         }
@@ -2229,6 +2253,107 @@ impl IpoptApplication {
                  factors, or drop nlp_scaling_method={method}.\n"
             )),
         }
+    }
+
+    /// `hessian_diagonal_scaling=auto` (gh#1405): substitute variables and
+    /// scale the objective when the objective Hessian diagonal at the start
+    /// spans more than `hessian_diagonal_scaling_span`. Returns `tnlp`
+    /// unchanged -- today's path -- whenever it does not fire, including
+    /// when the factors it would choose cannot be applied (a bound pushed
+    /// past its infinity threshold): the model is then no worse off than
+    /// before, so that is a note in the log rather than a refusal.
+    fn install_hessian_diagonal_scaling(
+        &self,
+        tnlp: Rc<RefCell<dyn TNLP>>,
+    ) -> Rc<RefCell<dyn TNLP>> {
+        let mode = self
+            .options
+            .get_string_value("hessian_diagonal_scaling", "")
+            .map(|(v, _)| v)
+            .unwrap_or_else(|_| "auto".to_string());
+        if mode != "auto" {
+            return tnlp;
+        }
+        // The decision reads the exact Hessian, which a limited-memory solve
+        // has declined (and which an embedder that selected it because it
+        // has none cannot supply). Measured on the fixture sweep: under
+        // L-BFGS the objective factor this applies broke `dallass` and
+        // `scale_audit_retry_meyer3` (both `SolveSucceeded` ->
+        // `MaximumIterationsExceeded`), and the stall gh#1405 reports on
+        // the L-BFGS leg is a different defect, out of its scope.
+        let limited_memory = self
+            .options
+            .get_string_value("hessian_approximation", "")
+            .map(|(v, _)| v == "limited-memory")
+            .unwrap_or(false);
+        if limited_memory {
+            return tnlp;
+        }
+        let threshold = self
+            .options
+            .get_numeric_value("hessian_diagonal_scaling_span", "")
+            .map(|(v, _)| v)
+            .unwrap_or(1e8);
+        // A block is below the solver's resolution when its curvature is
+        // within an order of `tol`; a span with every curvature above that
+        // is a model today's path already solves (see
+        // `hessian_diagonal_scaling` for the corpus measurements).
+        let tol = self.user_tol();
+        let constant = self
+            .options
+            .get_string_value("hessian_constant", "")
+            .map(|(v, _)| v == "yes")
+            .unwrap_or(false);
+        let Some(plan) = pounce_nlp::scaling_tnlp::hessian_diagonal_scaling(
+            &tnlp,
+            threshold,
+            HESSIAN_DIAG_SMALL_TOL_MULTIPLE * tol,
+            constant,
+        ) else {
+            return tnlp;
+        };
+        match pounce_nlp::scaling_tnlp::wrap_with_factors(
+            Rc::clone(&tnlp),
+            plan.d,
+            self.nlp_lower_bound_inf(),
+            self.nlp_upper_bound_inf(),
+        ) {
+            Ok(Some(wrapped)) => {
+                *self.variable_scaling.borrow_mut() =
+                    pounce_nlp::scaling_tnlp::factors_of(&wrapped);
+                self.hessian_diag_obj_factor.set(Some(plan.obj_factor));
+                *self.hessian_diag_note.borrow_mut() = Some(format!(
+                    "hessian_diagonal_scaling: the objective Hessian diagonal spans \
+                     {:.2e} near the starting point (threshold \
+                     hessian_diagonal_scaling_span = {:.0e}); solving with the \
+                     objective scaled by {:.2e} and per-variable factors.",
+                    plan.span, threshold, plan.obj_factor
+                ));
+                wrapped
+            }
+            Ok(None) => tnlp,
+            Err(why) => {
+                *self.hessian_diag_note.borrow_mut() = Some(format!(
+                    "hessian_diagonal_scaling: the objective Hessian diagonal spans \
+                     {:.2e}, but the factors cannot be applied ({why}); solving \
+                     unscaled.",
+                    plan.span
+                ));
+                tnlp
+            }
+        }
+    }
+
+    /// The objective factor `hessian_diagonal_scaling` chose for this
+    /// solve, or `1` when it did not fire. Also records the decision as a
+    /// structured warning: every solve path reads the factor here, after
+    /// the attempt's warning list is reset, so the note survives into the
+    /// console and the JSON report of the run whose point is returned.
+    fn hessian_diag_obj_factor(&self) -> Number {
+        if let Some(note) = self.hessian_diag_note.borrow().clone() {
+            push_warning_once(&mut self.statistics.borrow_mut().warnings, note);
+        }
+        self.hessian_diag_obj_factor.get().unwrap_or(1.0)
     }
 
     /// The per-variable scaling factors applied to the last solve, if
@@ -3891,7 +4016,8 @@ impl IpoptApplication {
             .get_numeric_value("obj_scaling_factor", "")
             .ok()
             .and_then(|(v, f)| f.then_some(v))
-            .unwrap_or(1.0);
+            .unwrap_or(1.0)
+            * self.hessian_diag_obj_factor();
         let mut orig_nlp = match OrigIpoptNlp::new(
             Rc::clone(&adapter),
             Rc::new(ConstObjScaling(obj_scaling_factor)),
@@ -7114,7 +7240,8 @@ impl IpoptApplication {
             .get_numeric_value("obj_scaling_factor", "")
             .ok()
             .and_then(|(v, f)| f.then_some(v))
-            .unwrap_or(1.0);
+            .unwrap_or(1.0)
+            * self.hessian_diag_obj_factor();
         let mut orig_nlp = match OrigIpoptNlp::new(
             Rc::clone(&adapter),
             Rc::new(ConstObjScaling(obj_scaling_factor)),

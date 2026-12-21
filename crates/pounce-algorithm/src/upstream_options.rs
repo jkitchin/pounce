@@ -1370,6 +1370,29 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
     r.add_string_option("nlp_scaling_untagged_constr", "What user-scaling does with a constraint row the user gave no scaling factor.", "none", &[("none", "the row keeps factor 1, as upstream Ipopt does"), ("gradient-based", "DEVIATION FROM UPSTREAM: the row gets the factor gradient-based scaling would give it")], "DELIBERATE DEVIATION FROM UPSTREAM IPOPT: a pounce addition with no upstream counterpart, read only when nlp_scaling_method is user-scaling. Under none, a constraint row with no user factor (an .nl row with no scaling_factor suffix entry, or a model with no scaling_factor suffix at all) is unscaled, which is upstream's behavior. Under gradient-based, each such row gets max(nlp_scaling_min_value, nlp_scaling_max_gradient / m_i) when m_i > nlp_scaling_max_gradient and 1 otherwise, m_i being the row's largest Jacobian entry in absolute value at the starting point after the user's variable scaling is applied; a positive nlp_scaling_constr_target_gradient overrides that as it does for gradient-based scaling. Each row is decided on its own, with no per-block gate. Rows with a user factor keep it, and the objective keeps its user factor or 1. This is the scaling WaterTAP's ipopt-watertap wrapper computes in Python before calling Ipopt, so a WaterTAP model solved with plain SolverFactory('pounce') and this option gets the same row factors without the wrapper.")?;
     r.add_lower_bounded_number_option("nlp_scaling_min_value", "Minimum value of gradient-based scaling values.", 0.0, false, 1e-8, "This is the lower bound for the scaling factors computed by gradient-based scaling method. If some derivatives of some functions are huge, the scaling factors will otherwise become very small, and the (unscaled) final constraint violation, for example, might then be significant. Note: This option is only used if \"nlp_scaling_method\" is chosen as \"gradient-based\".")?;
 
+    // gh#1405: pounce-only. An objective whose curvature spans many orders
+    // across variables leaves its small block below the barrier floor from
+    // the first iterate; gradient-based scaling samples first derivatives
+    // and cannot see it.
+    r.add_string_option(
+        "hessian_diagonal_scaling",
+        "Rescale a model whose objective curvature spans many orders of magnitude.",
+        "auto",
+        &[
+            ("auto", "apply it when the objective Hessian diagonal at the starting point spans more than hessian_diagonal_scaling_span"),
+            ("no", "never apply it"),
+        ],
+        "DEVIATION FROM UPSTREAM IPOPT (pounce#1405); no upstream counterpart. Only under nlp_scaling_method=gradient-based (the default). At the starting point pounce reads |d2f/dx_i2| over the free variables. When the nonzero entries span more than hessian_diagonal_scaling_span, it multiplies the objective by sigma = 0.01/H_min and substitutes each variable x_i = x~_i/d_i with d_i = sqrt(sigma*|H_ii|), so every scaled diagonal is the same. Variables with zero curvature keep d_i = 1. The objective factor is the essential half. A block whose curvature is s can lower the objective by only O(s), and once that is below the barrier floor (about tol/10) the iterate stays where it started, even at a saddle. Gradient-based scaling still runs on top in the substituted variables, and it still scales the constraint rows. A model with no Hessian (limited-memory without eval_h) or with a span within the threshold runs exactly as before. The factors are reported as the solve's variable scaling.",
+    )?;
+    r.add_lower_bounded_number_option(
+        "hessian_diagonal_scaling_span",
+        "Hessian-diagonal span above which hessian_diagonal_scaling applies.",
+        1.0,
+        false,
+        1e8,
+        "Ratio H_max/H_min of the nonzero objective Hessian diagonal entries, at the starting point and over the free variables, above which hessian_diagonal_scaling=auto rescales the model (pounce#1405).",
+    )?;
+
     // ===== IpoptAlgorithm::RegisterOptions (Algorithm/IpIpoptAlg.cpp) =====
     r.set_registering_category("");
     r.set_registering_category("Line Search");
