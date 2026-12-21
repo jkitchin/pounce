@@ -371,7 +371,15 @@ pub fn build_plan(input: &PlanInput<'_>, cfg: &PlanConfig) -> EliminationPlan {
         if !lo.is_finite() || !hi.is_finite() {
             continue;
         }
-        if hi - lo <= cfg.eq_tol * lo.abs().max(hi.abs()).max(1.0) {
+        let scale = lo.abs().max(hi.abs()).max(1.0);
+        // A box reversed by more than noise holds no point at all. The width
+        // test below is one-sided, so it would read `[5, 1]` as pinned and
+        // fold the column in at 3, a value outside both of its bounds.
+        if lo - hi > cfg.feas_tol * scale {
+            report.infeasible = true;
+            return abandoned(identity(), report);
+        }
+        if hi - lo <= cfg.eq_tol * scale {
             subs.root_const[j] = Some(0.5 * (lo + hi));
             report.n_constant_vars += 1;
         }
@@ -566,23 +574,21 @@ fn abandoned(mut plan: EliminationPlan, report: LinearEqElimReport) -> Eliminati
 /// binary float noise around a bound is not an empty feasible set, and
 /// treating it as one flips a model POUNCE solves cleanly into a
 /// contradiction verdict.
+///
+/// "Sub-tolerance" is relative to `value` and to the bound it crosses, and to
+/// nothing else. The *other* side of the box says nothing about how far
+/// outside this one the value sits, and an absent side is held as `±∞`: when
+/// it was folded into the scale (as `1e19`), every column with a one-sided
+/// box accepted an excursion of up to `1e11` and was moved onto its bound,
+/// consuming the row that contradicted it.
 fn clamp_into_box(value: Number, lo: Number, hi: Number, tol: Number) -> Option<Number> {
-    let scale = value
-        .abs()
-        .max(lo.abs().min(1e19))
-        .max(hi.abs().min(1e19))
-        .max(1.0);
+    let within =
+        |excess: Number, bound: Number| excess <= tol * value.abs().max(bound.abs()).max(1.0);
     if lo.is_finite() && value < lo {
-        if lo - value > tol * scale {
-            return None;
-        }
-        return Some(lo);
+        return within(lo - value, lo).then_some(lo);
     }
     if hi.is_finite() && value > hi {
-        if value - hi > tol * scale {
-            return None;
-        }
-        return Some(hi);
+        return within(value - hi, hi).then_some(hi);
     }
     Some(value)
 }
@@ -1138,6 +1144,62 @@ mod tests {
         let p = f.plan();
         assert!(p.report.infeasible);
         assert!(p.is_identity());
+    }
+
+    /// The excursion is judged against the bound it crosses. An absent or
+    /// distant bound on the other side used to set the scale, which accepted
+    /// all four of these and moved the variable onto its bound.
+    #[test]
+    fn the_other_side_of_the_box_does_not_excuse_an_excursion() {
+        for (value, lo, hi) in [
+            (-5.0, 0.0, 1e19), // below, no upper bound
+            (5.0, -1e19, 0.0), // above, no lower bound
+            (-5.0, 0.0, 1e12), // below, upper bound far away
+            (5.0, -1e12, 0.0), // above, lower bound far away
+        ] {
+            let f = Fixture::new(2).eq(&[(0, 1.0)], value).bounds(0, lo, hi);
+            let p = f.plan();
+            assert!(p.report.infeasible, "{value} in [{lo}, {hi}]");
+            assert!(p.is_identity(), "{value} in [{lo}, {hi}]");
+        }
+    }
+
+    /// The pin comes from two aggregated rows rather than a singleton:
+    /// `3x − 3z = 1`, `−x + 2z = −5` force `z = −14/3` against `z ≥ 0`.
+    #[test]
+    fn a_pin_reached_through_aggregation_is_checked_too() {
+        let f = Fixture::new(3)
+            .eq(&[(0, 3.0), (2, -3.0)], 1.0)
+            .eq(&[(0, -1.0), (2, 2.0)], -5.0)
+            .bounds(2, 0.0, 1e19);
+        let p = f.plan();
+        assert!(p.report.infeasible);
+        assert!(p.is_identity());
+    }
+
+    #[test]
+    fn noise_past_a_one_sided_bound_still_clamps() {
+        for (value, lo, hi, pinned) in [(-1e-12, 0.0, 1e19, 0.0), (0.1 + 0.2, -1e19, 0.3, 0.3)] {
+            let f = Fixture::new(2).eq(&[(0, 1.0)], value).bounds(0, lo, hi);
+            let p = f.plan();
+            assert!(!p.report.infeasible, "{value} in [{lo}, {hi}]");
+            assert_eq!(p.recovery[0], VarRecovery::Constant(pinned));
+        }
+    }
+
+    /// `[5, 1]` holds no point, so it does not pin the column at 3.
+    #[test]
+    fn a_reversed_box_abandons_the_plan() {
+        let row = [(0, 1.0), (1, 1.0), (2, 1.0)];
+        let f = Fixture::new(4).eq(&row, 5.0).bounds(2, 5.0, 1.0);
+        let p = f.plan();
+        assert!(p.report.infeasible);
+        assert!(p.is_identity());
+        // Reversed by noise only: still a pinned column.
+        let f = Fixture::new(4).eq(&row, 5.0).bounds(2, 1.0 + 1e-13, 1.0);
+        let p = f.plan();
+        assert!(!p.report.infeasible);
+        assert!(matches!(p.recovery[2], VarRecovery::Constant(_)));
     }
 
     #[test]

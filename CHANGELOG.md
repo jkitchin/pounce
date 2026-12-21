@@ -23,6 +23,14 @@ changes.
   infeasibility; when its own ray was too inexact, it reported that one. It
   now keeps the first, and re-solves for the second, taking the new ray only
   if it verifies.
+- Presolve no longer turns some infeasible LPs and QPs into optimal ones. When
+  equality rows fix a variable outside its bounds, presolve allows for rounding
+  and moves it onto the bound; if the variable had no bound on the other side,
+  that allowance was about `1e11`, so the row it violated was dropped. The LP
+  and QP routes were affected by default, and the NLP route with
+  `presolve_linear_eq_reduction=yes`. A variable declared with its lower bound
+  above its upper one is also reported infeasible now, where presolve could
+  remove it and report the rest of the model as optimal or unbounded.
 
 ## [0.23.0] - 2026-12-20
 

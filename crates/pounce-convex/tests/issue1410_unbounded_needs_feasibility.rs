@@ -6,8 +6,8 @@
 //!
 //! * [`screened`]: presolve proves the objective-free twin infeasible;
 //! * [`engine_needed`]: only the engine can;
-//! * [`presolve_misses`]: presolve reduces the infeasible twin to an *empty*
-//!   problem, so its word for "feasible" is wrong and the point must be checked;
+//! * a reduction that lost a row, so its word for "feasible" is wrong and the
+//!   point must be checked ([`a_lifted_point_is_checked_against_the_rows`]);
 //! * [`feasible`]: rows remain and admit a point, so unbounded stands;
 //! * [`no_rows`]: nothing to decide, no engine call.
 //!
@@ -90,18 +90,6 @@ fn engine_needed() -> QpProblem {
     )
 }
 
-/// `3y + 3v = 4`, `3y ≤ 0`, `x + v ≤ −2`, `x, y ≥ 0`: `y = 0`, `v = 4/3`,
-/// so `x ≤ −10/3`.
-fn presolve_misses() -> QpProblem {
-    model(
-        &[&[0.0, -3.0, -3.0]],
-        &[-4.0],
-        &[&[0.0, 3.0, 0.0], &[1.0, 0.0, 1.0]],
-        &[0.0, -2.0],
-        &[0.0, 0.0, -INF],
-    )
-}
-
 /// `engine_needed` with the total relaxed to `≥ 1`.
 fn feasible() -> QpProblem {
     let mut p = engine_needed();
@@ -113,12 +101,8 @@ fn no_rows() -> QpProblem {
     model(&[], &[], &[], &[], &[0.0])
 }
 
-fn infeasible_models() -> [(&'static str, QpProblem); 3] {
-    [
-        ("screened", screened()),
-        ("engine_needed", engine_needed()),
-        ("presolve_misses", presolve_misses()),
-    ]
+fn infeasible_models() -> [(&'static str, QpProblem); 2] {
+    [("screened", screened()), ("engine_needed", engine_needed())]
 }
 
 /// Which branch each fixture takes: `(calls, calls without a reduction)`.
@@ -130,12 +114,6 @@ fn each_fixture_reaches_its_own_branch() {
             "engine_needed",
             engine_needed(),
             (1, 0),
-            QpStatus::PrimalInfeasible,
-        ),
-        (
-            "presolve_misses",
-            presolve_misses(),
-            (1, 1),
             QpStatus::PrimalInfeasible,
         ),
         ("feasible", feasible(), (1, 0), QpStatus::DualInfeasible),
@@ -159,6 +137,35 @@ fn each_fixture_reaches_its_own_branch() {
             "{name}"
         );
     }
+}
+
+/// A presolve that loses a contradiction hands back a feasible reduction of an
+/// infeasible model. It did so on real models until the equality planner
+/// stopped accepting pins outside the box, so the loss is made here on
+/// purpose: `x + y ≤ 1` is presolved as `x + y ≤ 3`. Every point that admits
+/// has `x + y ≥ 2`, so the lifted one fails the real row and the model is
+/// solved again unreduced.
+#[test]
+fn a_lifted_point_is_checked_against_the_rows() {
+    let prob = screened();
+    let (all, unreduced) = (Cell::new(0), Cell::new(0));
+    let check = confirm_unbounded(
+        &prob,
+        |twin| {
+            let mut loose = twin.clone();
+            loose.h[1] = 3.0;
+            presolve(&loose)
+        },
+        |p, ps| {
+            all.set(all.get() + 1);
+            unreduced.set(unreduced.get() + usize::from(ps.is_none()));
+            solve_qp_ipm(p, &QpOptions::default(), backend)
+        },
+    );
+    assert_eq!(unreduced.get(), 1);
+    assert_eq!(all.get(), 1, "the reduction has no rows left to solve");
+    assert_eq!(check.sol.status, QpStatus::PrimalInfeasible);
+    assert!(check.infeasible.is_some());
 }
 
 /// Out of time before feasibility was settled: neither verdict is proved.
@@ -218,7 +225,6 @@ fn active_set_session_reports_infeasible() {
     for (name, prob, reuse) in [
         ("screened", screened(), Reuse::NoSolve),
         ("engine_needed", engine_needed(), Reuse::Cold),
-        ("presolve_misses", presolve_misses(), Reuse::Cold),
     ] {
         let mut s = ActiveSetSession::new(backend);
         assert_eq!(s.solve(&prob).status, QpStatus::PrimalInfeasible, "{name}");

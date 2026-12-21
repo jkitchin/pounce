@@ -229,7 +229,7 @@
 
 use crate::cones::ConeSpec;
 use crate::ipm::QpOptions;
-use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus, Triplet};
+use crate::qp::{BOUND_INF, CROSSED_BOX_TOL, QpProblem, QpSolution, QpStatus, Triplet};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -282,6 +282,26 @@ impl std::fmt::Display for InfeasibleTrigger {
 /// Build a [`PresolveOutcome::Infeasible`] with its trigger recorded.
 fn infeasible(screen: &'static str, detail: String) -> PresolveOutcome {
     PresolveOutcome::Infeasible(InfeasibleTrigger { screen, detail })
+}
+
+/// The declared box of a problem presolve was handed, judged as the engines
+/// judge it ([`crate::screen_variable_box`]): `lb > ub` by more than
+/// `CROSSED_BOX_TOL` admits no point.
+///
+/// Asked once, of the input. Presolve can remove the column (an unused one is
+/// fixed at a bound, a pivot is substituted out), and the engine's own screen
+/// then sees a reduced problem with nothing wrong. Not asked again between
+/// passes, where a crossing may be the rounding of a derived bound.
+fn reversed_box(prob: &QpProblem) -> Option<PresolveOutcome> {
+    let k = (0..prob.n).find(|&k| prob.lb_of(k) > prob.ub_of(k) + CROSSED_BOX_TOL)?;
+    Some(infeasible(
+        "reversed variable box",
+        format!(
+            "column {k} has lb={:e}, ub={:e}",
+            prob.lb_of(k),
+            prob.ub_of(k)
+        ),
+    ))
 }
 
 /// Why the fixpoint iteration stopped (gh #527).
@@ -1809,6 +1829,9 @@ fn presolve_rederiving(
     implied: ImpliedBounds,
     fold: bool,
 ) -> PresolveOutcome {
+    if let Some(verdict) = reversed_box(prob) {
+        return verdict;
+    }
     match presolve_fixpoint(
         prob,
         Catalog::Full,
@@ -3332,6 +3355,9 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
 /// caller, satisfies it by construction (`extract_socp_with_map` emits the
 /// nonnegative block and one cone per quadratic row, covering `G` exactly).
 pub fn presolve_conic(prob: &QpProblem, cones: &[ConeSpec]) -> PresolveOutcome {
+    if let Some(verdict) = reversed_box(prob) {
+        return verdict;
+    }
     debug_assert_eq!(
         cones.iter().map(ConeSpec::dim).sum::<usize>(),
         prob.m_ineq(),
