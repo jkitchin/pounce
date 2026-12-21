@@ -466,7 +466,7 @@ suites, the NETLIB/Meszaros LPs, the Maros-Meszaros QPs (each also through
 the convex arm), an L-BFGS leg and a curated subset of Mittelmann's `lpopt` LPs, and checks
 complementarity solves against MacMPEC's best-known objectives. Every suite
 feeds one report, [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md),
-with provenance (versions, git SHA, linear solvers, threads). At 0.23.0
+with provenance (versions, git SHA, linear solvers, threads). At 0.24.0
 POUNCE reaches strict Optimal on 1309 of 1345 problems, against 1260 for
 Ipopt-MA57.
 
