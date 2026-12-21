@@ -64,7 +64,6 @@ changes.
   times the intended relaxation past its declared bound: `x2 = −2.0000976`
   against a bound of `−2` (gh#1405). The relaxation and the reported box
   violation are now in the model's own units.
-### Fixed
 - `pounce_convex::presolve::solve_with_presolve` no longer folds an LP with
   interchangeable columns (gh#1395). It cannot see the options its closure
   solves with, so a closure that ran crossover, or the active-set engine, got
