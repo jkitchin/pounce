@@ -9,6 +9,8 @@ changes.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-21
+
 ### Added
 - `hessian_diagonal_scaling` (default `auto`) and
   `hessian_diagonal_scaling_span` (default `1e8`): automatic per-variable
@@ -29129,7 +29131,8 @@ release.
 - Zenodo metadata (`.zenodo.json`) and `CITATION.cff` for
   archival on every GitHub Release.
 
-[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/jkitchin/pounce/releases/tag/v0.24.0
 [0.23.0]: https://github.com/jkitchin/pounce/releases/tag/v0.23.0
 [0.22.0]: https://github.com/jkitchin/pounce/releases/tag/v0.22.0
 [0.21.0]: https://github.com/jkitchin/pounce/releases/tag/v0.21.0
