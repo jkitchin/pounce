@@ -251,6 +251,61 @@ from `benchmarks/`).
 
 ---
 
+## MPCC: the bounded negative-curvature probe ends MacMPEC `ex9.1.7` at the acceptable level (gh#1400)
+
+### What is wrong
+
+gh#1400 made the `neg_curv_escapes` probe decline at a converged point
+whose reduced Hessian is singular rather than indefinite (the first
+`δ_x = 1e-8` shift already fixes the inertia), when the Hessian is at
+least unit-sized. On `ex9.1.7` the second lowered Scholtes solve converges
+at such a point. Before gh#1400 the probe escaped there anyway, along a
+flat direction: the solve went on from 22 to 37 iterations and ended at
+the same objective (`-26.0000000027` against `-26.0000000122`). The next
+continuation stage, started from that point, solved in 29 iterations. Now
+the probe declines, as designed, and the next stage starts from the
+unescaped point, runs 100 iterations and ends `Solved_To_Acceptable_Level`
+(scaled error 1.1e-6, unscaled dual infeasibility 5.6e4, the multipliers
+growing as the relaxation tightens). One more lowered solve follows.
+
+The answer does not change: `-26`, class S, at the best-known objective.
+Only the status and the work do.
+
+### How big
+
+Found by the 0.23.0 benchmark run (178 MacMPEC models, 300 s limit) and
+bisected to `b8a39eaf` (#1402); `f2694da9`, the commit before, matches
+0.21.0. It is the only MacMPEC model whose status moved. `mpcc-compare`'s
+relu_nn pounce-mpcc arm, rerun with both binaries, matches to the
+iteration (22042 each); its other three suites were not rerun against
+0.21.0.
+
+| model | before | after |
+| --- | --- | --- |
+| MacMPEC `ex9.1.7` | 6 lowered solves, 218 it, `Optimal` | 7 lowered solves, 290 it, `Solved_To_Acceptable_Level` |
+
+`neg_curv_escapes=0` on 0.21.0 reproduces the 0.23.0 run exactly (7
+solves, 290 it, acceptable), which is what identifies the escape as the
+difference.
+
+### What was tried
+
+Nothing beyond the measurement. The old escape was not a descent: it
+moved along a null direction of a singular reduced Hessian, which is the
+case gh#1400 stops paying for, and it helped here only because the next
+stage happened to start better from where it landed. Restoring it for
+singular points would bring back gh#1400's seconds-long probes on large,
+mostly linear models.
+
+### How to tell whether a fix works
+
+`ex9.1.7` returns `Optimal` again (`pounce ex9.1.7.nl` on the MacMPEC
+`.nl`), and `crates/pounce-algorithm/tests/issue_1400_neg_curv_probe_cost.rs`
+still passes, with the probe on its singular fixture declining after two
+factorizations.
+
+---
+
 ## Convex presolve: dropping implied bounds makes `neos-3555904-turama` 2–2.7× slower (gh#1246)
 
 ### What is wrong

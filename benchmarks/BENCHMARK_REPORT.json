@@ -624,7 +624,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 0.0004104186795686771,
+    "pounce_obj": 0.0004104188949619191,
     "ipopt_obj": 0.00041043060354924616,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -674,7 +674,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Maximum_Iterations_Exceeded",
-    "pounce_obj": -0.18871941054769356,
+    "pounce_obj": -1.5941287138662047e-07,
     "ipopt_obj": 2.434433235736598,
     "pounce_solved": true,
     "ipopt_solved": false
@@ -5524,7 +5524,7 @@
     "suite": "Vanderbei",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 4.52355838148264e-20,
+    "pounce_obj": 4.524607631658204e-20,
     "ipopt_obj": 4.524607631658204e-20,
     "pounce_solved": true,
     "ipopt_solved": true
@@ -7864,7 +7864,7 @@
     "suite": "Mittelmann",
     "pounce_status": "Optimal",
     "ipopt_status": "Optimal",
-    "pounce_obj": 1.2319037641282715,
+    "pounce_obj": 1.2319037641282722,
     "ipopt_obj": 1.2218235931043862,
     "pounce_solved": true,
     "ipopt_solved": true

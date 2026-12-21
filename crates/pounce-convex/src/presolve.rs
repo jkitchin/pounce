@@ -5832,9 +5832,10 @@ fn polish_bound_multipliers(orig: &QpProblem, sol: &mut QpSolution) {
 /// presolve-detected infeasibility / unboundedness, returns the matching
 /// status without invoking the solver.
 ///
-/// The closure's options are not visible here, so an LP is folded even if the
-/// closure runs crossover, and the point that comes back is then not a vertex.
-/// Use [`presolve_for`] for that solve.
+/// The closure's options are not visible here, so an LP is never folded: the
+/// closure may return a vertex (crossover, or an active-set engine), and the
+/// fold's lift would average it away (gh#1395). [`crate::solve_presolved`]
+/// takes the options, and folds when they do not ask for crossover.
 pub fn solve_with_presolve<S>(prob: &QpProblem, solve: S) -> QpSolution
 where
     S: FnOnce(&QpProblem) -> QpSolution,
@@ -5850,7 +5851,7 @@ where
         iters: 0,
         iterates: Vec::new(),
     };
-    match presolve(prob) {
+    match presolve_rederiving(prob, None, ImpliedBounds::Drop, false) {
         PresolveOutcome::Infeasible(_) => trivial(QpStatus::PrimalInfeasible),
         PresolveOutcome::Unbounded => trivial(QpStatus::DualInfeasible),
         PresolveOutcome::Reduced(ps) => {
