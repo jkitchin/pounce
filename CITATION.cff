@@ -28,6 +28,35 @@ keywords:
   - ipopt
   - rust
   - numerical optimization
+preferred-citation:
+  type: article
+  title: "POUNCE: a pure-Rust solver for nonlinear, linear, quadratic and complementarity-constrained optimization"
+  authors:
+    - family-names: Kitchin
+      given-names: John R.
+      orcid: "https://orcid.org/0000-0003-2625-9232"
+    - family-names: "Dürholt"
+      given-names: Johannes P.
+      orcid: "https://orcid.org/0000-0002-3494-1621"
+    - family-names: Pattison
+      given-names: Richard
+      orcid: "https://orcid.org/0009-0005-9908-1334"
+    - family-names: Bernal Neira
+      given-names: David E.
+      orcid: "https://orcid.org/0000-0002-8308-5016"
+    - family-names: Heim
+      given-names: "Germán"
+      orcid: "https://orcid.org/0009-0007-9834-7924"
+    - family-names: Geth
+      given-names: Frederik
+      orcid: "https://orcid.org/0000-0002-9345-2959"
+    - family-names: Griffith
+      given-names: Devin
+      orcid: "https://orcid.org/0009-0008-8619-0971"
+  journal: "arXiv"
+  year: 2026
+  doi: "10.48550/arXiv.2612.31070"
+  url: "https://arxiv.org/abs/2612.31070"
 references:
   - type: article
     title: "On the implementation of an interior-point filter line-search algorithm for large-scale nonlinear programming"
