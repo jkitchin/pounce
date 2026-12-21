@@ -33,3 +33,46 @@ per-run logs and JSON results are regenerated locally and not tracked in
 the repository. See
 [`benchmarks/README.md`](https://github.com/jkitchin/pounce/blob/main/benchmarks/README.md)
 for the full list and per-suite details.
+
+## Release history
+
+Each release's report is committed, so its numbers can be compared with
+earlier releases. The table gives POUNCE's total time in seconds per
+suite, summed over the problems that both POUNCE and Ipopt-MA57 solve, on
+the same arm64 Mac mini with a 300 s limit per problem. From 0.15.0 on,
+the Ipopt totals in these reports are identical (apart from a small change
+in the LP set), so each column covers the same problems.
+
+| Suite (total s) | [0.15][r015] | [0.16][r016] | [0.17][r017] | [0.18][r018] | [0.21][r021] | [0.23][r023] |
+|---|---|---|---|---|---|---|
+| Vanderbei | 276 | 284 | 287 | 295 | 253 | **252** |
+| Mittelmann | 1063 | 1065 | 1081 | 1106 | 952 | **866** |
+| large-scale | 257 | 261 | 240 | 232 | 221 | **211** |
+| grid | 49 | 51 | 50 | 48 | 44 | **29** |
+| QP | 94 | 103 | 97 | 105 | 59 | **54** |
+| LP | 316 | 316 | 320 | 145 | 90 | **86** |
+| CHO | 3.1 | 3.1 | 3.1 | 3.0 | 2.8 | **2.0** |
+| Strict Optimal (of 1345) | 1309 | 1309 | 1310 | 1307 | 1309 | 1309 |
+
+Water, gas and electrolyte each take under a second and have not changed
+noticeably. 0.19 and 0.20 shipped without a sweep. Before 0.15 the suites
+held different problems (large-scale took about 10 s, and Mittelmann ran
+under a different Ipopt time limit), so those totals do not line up.
+
+Read the table for its direction, not its exact percentages:
+
+- each release is one run, so a few percent on any one suite is within
+  noise;
+- releases before 0.23 did not record their thread settings; 0.23 ran
+  with `RAYON_NUM_THREADS` set to the machine's 14 cores, which should
+  match the earlier default but cannot be checked for them;
+- a report's provenance row can name the previous version, because the
+  sweep ran before the version bump; the columns here are labelled by the
+  release each report was made for.
+
+[r015]: https://github.com/jkitchin/pounce/blob/6a44b87e21892980e8e6ae6cc20f1cc0b51eeb39/benchmarks/BENCHMARK_REPORT.md
+[r016]: https://github.com/jkitchin/pounce/blob/0f4625683021f5c9e7eb1ecd20042e2bd3f657f0/benchmarks/BENCHMARK_REPORT.md
+[r017]: https://github.com/jkitchin/pounce/blob/fe794022740051cc5deeabe649c52e17a85320db/benchmarks/BENCHMARK_REPORT.md
+[r018]: https://github.com/jkitchin/pounce/blob/2d35a6cbac444617c5f80d03fc84d866876a250c/benchmarks/BENCHMARK_REPORT.md
+[r021]: https://github.com/jkitchin/pounce/blob/bb43ee06fbc2dacb1bcf1e2f6c7f2e9ee0be37bf/benchmarks/BENCHMARK_REPORT.md
+[r023]: https://github.com/jkitchin/pounce/blob/6e17d711ee0d9d04c67e5216f4901bfc086ba9e8/benchmarks/BENCHMARK_REPORT.md
