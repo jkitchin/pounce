@@ -6021,9 +6021,10 @@ fn satisfies_rows_and_box(prob: &QpProblem, x: &[f64]) -> bool {
 /// invoking the solver. On a presolve-detected unboundedness `solve` runs at
 /// most once, on the feasibility question ([`confirm_unbounded`]).
 ///
-/// The closure's options are not visible here, so an LP is folded even if the
-/// closure runs crossover, and the point that comes back is then not a vertex.
-/// Use [`presolve_for`] for that solve.
+/// The closure's options are not visible here, so an LP is never folded: the
+/// closure may return a vertex (crossover, or an active-set engine), and the
+/// fold's lift would average it away (gh#1395). [`crate::solve_presolved`]
+/// takes the options, and folds when they do not ask for crossover.
 pub fn solve_with_presolve<S>(prob: &QpProblem, mut solve: S) -> QpSolution
 where
     S: FnMut(&QpProblem) -> QpSolution,
@@ -6039,7 +6040,7 @@ where
         iters: 0,
         iterates: Vec::new(),
     };
-    match presolve(prob) {
+    match presolve_rederiving(prob, None, ImpliedBounds::Drop, false) {
         PresolveOutcome::Infeasible(_) => trivial(QpStatus::PrimalInfeasible),
         PresolveOutcome::Unbounded => confirm_unbounded(prob, presolve, |p, _| solve(p)).sol,
         PresolveOutcome::Reduced(ps) => {

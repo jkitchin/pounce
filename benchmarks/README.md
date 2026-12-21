@@ -227,9 +227,16 @@ solver(s) to run: a release run invokes it in `pounce` mode (`pounce
 it in `ipopt` mode (`ipopt <file.nl> -AMPL` → `<suite>/ipopt_ma57.json`).
 Both write the same `{solver,name,n,m,status,objective,iterations,
 solve_time}` schema, which `benchmark_report.py` merges per suite. The
-`ipopt` binary is the locally-built MA57 install at
-`ref/Ipopt/install-ma57/bin/ipopt` (`make -C benchmarks build-ipopt-ma57`),
-so POUNCE-MA57 is compared against the same linear-solver family.
+`ipopt` binary is an Ipopt with CoinHSL MA57 and the AMPL interface, so
+POUNCE is compared against the same linear-solver family. No build recipe
+is tracked (`make -C benchmarks build-ipopt-ma57` only says so). `make`
+uses the first that runs of `ref/Ipopt/install-ma57/bin/ipopt` and an
+`ipopt-ma57` on your `PATH`; `IPOPT_MA57_BIN=<path>` overrides both. Ipopt
+3.14 can also load MA57 at run time from a CoinHSL library:
+`ipopt model.nl linear_solver=ma57 hsllib=<path>/libcoinhsl.dylib`. The
+committed `ipopt_ma57.json` references were made with Ipopt 3.14.20 (see
+`ipopt_ma57.provenance.json`), so a different build is a different
+reference.
 
 (The earlier compiled CUTEst and large_scale Rust harnesses, which linked
 `libipopt` via `pkg-config` FFI, have been retired in favour of the `.nl`

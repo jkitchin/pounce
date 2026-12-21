@@ -9,6 +9,11 @@ changes.
 
 ## [Unreleased]
 
+### Changed
+- **Breaking (Rust API):** the closure passed to
+  `pounce_convex::presolve::solve_with_presolve` must now be `FnMut`, not just
+  `FnOnce`, because settling an unbounded verdict can call it a second time.
+
 ### Fixed
 - An infeasible LP, QP or conic model is no longer reported as unbounded
   because it has a free improving column (gh#1410). Presolve stops at such a
@@ -31,6 +36,13 @@ changes.
   `presolve_linear_eq_reduction=yes`. A variable declared with its lower bound
   above its upper one is also reported infeasible now, where presolve could
   remove it and report the rest of the model as optimal or unbounded.
+- `pounce_convex::presolve::solve_with_presolve` no longer folds an LP with
+  interchangeable columns (gh#1395). It cannot see the options its closure
+  solves with, so a closure that ran crossover, or the active-set engine, got
+  a class average back instead of a vertex. 0.23.0 fixed the other entry points
+  and left this one. An interior-point solve without crossover through this
+  function loses the fold's size reduction; `solve_presolved` takes the
+  options and still folds there.
 
 ## [0.23.0] - 2026-12-20
 
