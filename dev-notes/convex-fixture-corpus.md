@@ -173,6 +173,22 @@ convex arm's relax factor back to zero and two of its three tests go red at
 Full record of the measurement it exists for:
 `dev-notes/qp-bound-relax-iteration-cost.md`.
 
+## gh#1407: no convex fixture was wide
+
+The convex arm factors a different matrix on models with many more columns
+than rows (`dev-notes/kkt-column-elimination.md`). No fixture
+reached that path by default: the two with 2000 or more columns,
+`convex_qp_qpilotno` (2172 × 975) and `convex_qp_powell20_n2000`
+(2000 × 2000), are not wide. So the sweep diffed empty over a change to the
+factorization itself.
+
+`lp_wide_set_partitioning` (60 rows, 3000 columns) reaches it. It is
+generated, not taken from a library: `min cᵀx, A x = 1, 0 ≤ x ≤ 1`, each
+column holding 2 to 8 ones, the first few columns forming a partition so that
+the model is feasible, and integer costs from 1 to 10. HiGHS gives 8.2230528275.
+`crates/pounce-cli/tests/issue_1407_wide_lp_column_elimination.rs` holds all
+three settings of `qp_kkt_col_elim` to it.
+
 ## What this does not fix
 
 The models gh#535 was actually filed on — NETLIB/Mészáros `gen`/`gen1`, where

@@ -9,6 +9,31 @@ changes.
 
 ## [Unreleased]
 
+### Added
+- `qp_kkt_col_elim` (`auto`/`yes`/`no`, default `auto`) and
+  `pounce_convex::KktColElim`: whether the convex interior point factors its
+  KKT on the rows alone (gh#1407). `no` factors the matrix 0.23.0 did.
+
+### Changed
+- **Breaking (Rust API):** `pounce_convex::QpOptions` gains the public field
+  `kkt_col_elim: KktColElim`, so code that builds it by listing every field
+  must add it; code that uses `..Default::default()` is unaffected.
+- **LPs and separable convex QPs with many more columns than rows factor a
+  matrix with one row per constraint (gh#1407).** The convex interior point
+  (HSDE) used to factor rows and columns together. It now eliminates every
+  column that has a diagonal Hessian and a bound of its own when the model has
+  at least 2000 such columns, four per remaining row, and the smaller matrix is
+  estimated to be cheaper. Free and dense columns stay in the matrix. A solve
+  on which the smaller matrix breaks down returns to the full one.
+  * gh#1407's four set-partitioning LPs run 1.4 to 2.8 times as fast, with the
+    same iterations. Two of them now match or beat HiGHS IPX; 200 × 250 000 is
+    still 1.8 times slower, mostly in presolve.
+  * Maros-Meszaros: `BOYD1` 75.9 → 13.7 s; `HUESTIS` and `HUES-MOD` about 15
+    times as fast. No status changes on the 162 QP and LP benchmark models.
+  * Models with second-order or PSD cones, the direct driver (`qp_hsde=no`)
+    and the reusable `QpFactorization` are unchanged.
+  * Details and measurements: `dev-notes/kkt-column-elimination.md`.
+
 ## [0.23.0] - 2026-12-20
 
 ### Added

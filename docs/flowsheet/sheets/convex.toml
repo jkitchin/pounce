@@ -70,7 +70,7 @@ kind = "engine"
 desc = """A Mehrotra predictor-corrector interior point on the homogeneous self-dual embedding: it needs no feasible start and produces infeasibility and unboundedness certificates natively. qp_hsde=no switches to the infeasible-start primal-dual method instead. Step length, regularization and Gondzio correctors are tunable with the qp_* options."""
 code = ["crates/pounce-convex/src/ipm.rs::solve_qp_ipm", "crates/pounce-convex/src/hsde.rs::solve_conic_hsde", "crates/pounce-convex/src/ipm.rs::QpOptions"]
 docs = ["lp-qp-routing.md#tuning-the-convex-ipm", "convex-solver.md#quadratic-programs"]
-options = ["qp_hsde", "qp_tau", "qp_tau_max", "qp_reg", "qp_gondzio_corr", "qp_kkt_row_elim"]
+options = ["qp_hsde", "qp_tau", "qp_tau_max", "qp_reg", "qp_gondzio_corr", "qp_kkt_row_elim", "qp_kkt_col_elim"]
 trace = ["solution.engine == 'cvx-qp'"]
 rank = 5
 
