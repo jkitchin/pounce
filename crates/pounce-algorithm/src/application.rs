@@ -2266,6 +2266,7 @@ impl IpoptApplication {
         &self,
         tnlp: Rc<RefCell<dyn TNLP>>,
     ) -> Rc<RefCell<dyn TNLP>> {
+        use pounce_nlp::constant_derivatives::DerivativeProof;
         let mode = self
             .options
             .get_string_value("hessian_diagonal_scaling", "")
@@ -2299,11 +2300,19 @@ impl IpoptApplication {
         // is a model today's path already solves (see
         // `hessian_diagonal_scaling` for the corpus measurements).
         let tol = self.user_tol();
-        let constant = self
-            .options
-            .get_string_value("hessian_constant", "")
-            .map(|(v, _)| v == "yes")
-            .unwrap_or(false);
+        // A constant Hessian is read once. Same rule as the solve's own
+        // reuse (`reconcile`): the model's proof decides, and the
+        // `hessian_constant` option only where there is no proof.
+        let constant = match tnlp.borrow_mut().derivative_proofs().hessian {
+            DerivativeProof::Constant => true,
+            DerivativeProof::Varying => false,
+            DerivativeProof::Unknown => {
+                matches!(
+                    self.options.get_bool_value("hessian_constant", ""),
+                    Ok((true, true))
+                )
+            }
+        };
         let Some(plan) = pounce_nlp::scaling_tnlp::hessian_diagonal_scaling(
             &tnlp,
             threshold,

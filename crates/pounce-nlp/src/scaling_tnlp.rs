@@ -354,9 +354,9 @@ pub struct HessianDiagScaling {
 /// trigger, `dqrtic` (σ = 2e-2) stopped at `2.5e-2` instead of `7e-7`, and
 /// `flosp2th` (σ = 7e-6) at 20.16 instead of 10.
 ///
-/// `constant` says the Hessian is declared constant
-/// (`hessian_constant=yes`). It is then read once: the probe point could
-/// not tell it anything, and the user asked for one evaluation.
+/// `constant` says the Hessian is constant: proved by the model, or
+/// declared (`hessian_constant=yes`) where there is no proof. It is then
+/// read once: the probe point could not tell it anything.
 ///
 /// Returns `None` -- the ordinary path -- when the TNLP supplies no
 /// Hessian (an L-BFGS-only model), when any diagonal is non-finite, when
