@@ -35,17 +35,17 @@ libraries; do not rebuild a loaded library in a running Julia process.
 `Pounce.library_path()` identifies the loaded file;
 `Pounce.GetIpoptVersion()` reports the POUNCE version compiled into it.
 The C entry-point names retain the Ipopt spelling used in `pounce.h`.
-Pounce.jl 0.1 accepts native POUNCE 0.15.x through 0.23.x and verifies all required C symbols
+Pounce.jl 0.1 accepts native POUNCE 0.15.x through 0.24.x and verifies all required C symbols
 before exposing the library. A new native minor version requires a wrapper ABI
 review; an arbitrary Ipopt library is not compatible with POUNCE's callback ABI.
 
-Native 0.17 through 0.23 compatibility covers the existing NLP bindings and diagnostics.
+Native 0.17 through 0.24 compatibility covers the existing NLP bindings and diagnostics.
 0.18's variable/constraint metadata calls (`SetPounce*MetaData`, unchanged in 0.19
-through 0.23) are bound but optional: `Pounce.supports_metadata()` detects them.
+through 0.24) are bound but optional: `Pounce.supports_metadata()` detects them.
 Native complementarity is supported when the optional finalized C API is available;
 `Pounce.supports_complementarity()` detects it. 0.17's matrix-form convex QP /
 conic handle (`PounceQp*`, unchanged through 0.20; 0.21 adds `PounceQpGetCertificateRay`
-and appends fields to `PounceQpCertificate`; unchanged in 0.22 and 0.23) is bound at the C level and
+and appends fields to `PounceQpCertificate`; unchanged in 0.22 through 0.24) is bound at the C level and
 optional: `Pounce.supports_qp()` detects it (see *Convex QP and conic problems*), and
 `Pounce.ConicOptimizer` builds an MOI optimizer on it (see *Conic and QP models*).
 Older supported libraries still load normally.
