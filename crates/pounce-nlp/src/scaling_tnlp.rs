@@ -319,6 +319,15 @@ pub struct HessianDiagScaling {
     pub obj_factor: Number,
     /// `H_max / H_min` over the free variables' nonzero diagonals.
     pub span: Number,
+    /// Some free variable's diagonal entry read negative, at the starting
+    /// point or at the probe point. Only [`hessian_diagonal_scaling`] reads
+    /// signs; [`plan_from_hessian_diagonal`] is given magnitudes and leaves
+    /// this `false`.
+    ///
+    /// A limited-memory solve uses it to decide whether the per-variable
+    /// factors are worth their cost there: see
+    /// `IpoptApplication::install_hessian_diagonal_scaling`.
+    pub negative_curvature: bool,
 }
 
 /// Decide whether a model's objective curvature is mixed-scale enough to
@@ -512,7 +521,11 @@ pub fn hessian_diagonal_scaling(
         .map(|(&a, &b)| u * a.abs().max(b.abs()))
         .collect();
     let free: Vec<bool> = (0..n).map(|i| x_l[i] != x_u[i]).collect();
-    plan_from_hessian_diagonal(&diag, &free, threshold, small)
+    let negative_curvature = (0..n).any(|i| free[i] && (at_start[i] < 0.0 || at_probe[i] < 0.0));
+    plan_from_hessian_diagonal(&diag, &free, threshold, small).map(|plan| HessianDiagScaling {
+        negative_curvature,
+        ..plan
+    })
 }
 
 /// The decision half of [`hessian_diagonal_scaling`]: given the magnitudes
@@ -568,6 +581,7 @@ pub fn plan_from_hessian_diagonal(
         d,
         obj_factor: sigma,
         span: h_max / h_min,
+        negative_curvature: false,
     })
 }
 

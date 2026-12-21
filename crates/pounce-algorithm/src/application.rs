@@ -2304,6 +2304,31 @@ impl IpoptApplication {
         ) else {
             return tnlp;
         };
+        // Under limited-memory the step comes from the quasi-Newton matrix,
+        // not from this Hessian, so the per-variable factors earn their
+        // place only through the negative-curvature probe, which reads the
+        // model's own Hessian at a certified point. With no negative
+        // diagonal entry there is nothing on the diagonal for it to find,
+        // and the factors can cost a great deal: on `gasoil_3200` (192 of
+        // 32001 variables scaled, by up to 4e6) they took 70 -> 77
+        // iterations and 3.3 -> 14 s, with 12 linear-solver quality
+        // escalations, where the objective factor alone takes 37 iterations
+        // and 3.3 s. The objective factor is kept: it is what lifts a block
+        // below `tol` over the stopping test, and on `manne` it alone turns
+        // 3000 iterations without convergence into 18.
+        if limited_memory && !plan.negative_curvature {
+            self.hessian_diag_obj_factor.set(Some(plan.obj_factor));
+            *self.hessian_diag_note.borrow_mut() = Some(format!(
+                "hessian_diagonal_scaling: the objective Hessian diagonal spans \
+                 {:.2e} near the starting point (threshold \
+                 hessian_diagonal_scaling_span = {:.0e}); solving with the \
+                 objective scaled by {:.2e}. No diagonal entry is negative, so \
+                 under hessian_approximation=limited-memory the per-variable \
+                 factors are not applied.",
+                plan.span, threshold, plan.obj_factor
+            ));
+            return tnlp;
+        }
         self.apply_hessian_diag_plan(tnlp, plan, threshold)
     }
 
