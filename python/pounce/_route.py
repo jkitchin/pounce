@@ -515,6 +515,15 @@ def _fit_objective(fun, grad, hess, probes, rtol, allow_indefinite: bool = False
     if P is not None:
         eig = np.linalg.eigvalsh(P)
         psd = float(eig.min()) >= -1e-8 * max(1.0, abs(float(eig.max())))
+        if psd and hess is not None:
+            # A block far below the largest eigenvalue is invisible to the
+            # test above, and the convex engine would return its saddle as
+            # optimal (gh #1405). Only for the caller's own Hessian: in a
+            # finite-differenced one, entries that small are stencil noise.
+            from .qp import _lower_triangle_coo, _psd_verdict_coo
+
+            verdict = _psd_verdict_coo(*_lower_triangle_coo(P, P.shape[0]), P.shape[0])
+            psd = verdict is not None and verdict[0]
         if not psd and not allow_indefinite:
             raise _NotConvex("indefinite Hessian — nonconvex QP")
     return P, c, d, psd

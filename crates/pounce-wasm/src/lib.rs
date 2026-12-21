@@ -712,6 +712,10 @@ impl TNLP for IterateCallbackTnlp {
         self.inner.borrow().presolve_infeasibility_proof()
     }
 
+    fn hessian_from_algebra(&self) -> bool {
+        self.inner.borrow().hessian_from_algebra()
+    }
+
     fn wants_intermediate_callback(&self) -> bool {
         true
     }

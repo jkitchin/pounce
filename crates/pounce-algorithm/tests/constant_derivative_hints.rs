@@ -170,7 +170,12 @@ fn an_unprovable_hint_is_honoured_on_trust() {
         ("jac_d_constant", "yes"),
     ]);
     assert_eq!(status, base_status);
-    assert_eq!(h, 1, "`hessian_constant=yes` must stop the re-evaluation");
+    // Two, for the same reason as the Jacobian below: the automatic
+    // Hessian-diagonal scaling (`hessian_diagonal_scaling=auto`, gh#1405)
+    // reads `∇²f` at the starting point from the user TNLP before the
+    // algorithm exists. Under `hessian_constant=yes` it reads once, not at
+    // its usual two points; the algorithm then evaluates once and reuses it.
+    assert_eq!(h, 2, "`hessian_constant=yes` must stop the re-evaluation");
     // Two, not one: gradient-based scaling (the default
     // `nlp_scaling_method`) asks the user TNLP for `∇g` at the starting
     // point directly, before the NLP object and its caches exist. That

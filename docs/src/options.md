@@ -80,7 +80,8 @@ For the full upstream option catalogue, see the
 POUNCE reuses those names.
 
 For scaling-specific options (`nlp_scaling_method`, target-gradient
-overrides, `linear_system_scaling`), see the [Scaling](scaling.md)
+overrides, `linear_system_scaling`, and `hessian_diagonal_scaling` for
+objectives whose terms differ by many orders), see the [Scaling](scaling.md)
 reference page. For nonlinear bound tightening (`presolve_fbbt`,
 `fbbt_tol`, `fbbt_max_iter`, `fbbt_max_constraints`), see the
 [FBBT](fbbt.md) reference page.
@@ -740,11 +741,16 @@ Two limits are worth knowing:
   second-order suspect and leaves it; it does not certify global
   optimality, and a stationary point whose reduced Hessian is positive
   definite is never touched.
-* **Under `hessian_approximation=limited-memory` it does nothing.** The
-  curvature it reads is `B`, and BFGS maintains `B` positive definite by
-  construction, so the inertia test passes at `δ_x = 0` and the escape
-  declines. The L-BFGS leg of the fixture sweep still reports `obj = 1` on
-  both nonconvex-QP fixtures.
+* **Under `hessian_approximation=limited-memory` it needs the model's
+  Hessian.** BFGS keeps its own matrix `B` positive definite, so `B` can
+  never show negative curvature. For an `.nl` model POUNCE derives the
+  exact Hessian itself, so it is evaluated once at the converged point and
+  tested instead; the steps stay quasi-Newton. A model given by callbacks
+  (Python, C, Rust) is not escaped: POUNCE never calls your Hessian under
+  `limited-memory`. Nor is a model that imports external functions. The
+  continuation can also run out of its 30 iterations, and then the first
+  point is reported: `nonconvex_qp_ineq.nl` still ends at `obj = 1` on
+  this path, where `nonconvex_qp.nl` reaches 0.
 
 ## Bound relaxation and `honor_original_bounds`
 

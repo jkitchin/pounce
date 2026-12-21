@@ -59,6 +59,19 @@ struct SqpStepRecord {
     ws_changes: u32,
 }
 
+/// Diagonal of a one-based lower-triangle triplet, duplicates summed.
+fn triplet_diagonal(h: &Triplet, n: usize) -> Vec<Number> {
+    let mut diag = vec![0.0; n];
+    for k in 0..h.irow.len() {
+        if h.irow[k] == h.jcol[k]
+            && let Some(d) = diag.get_mut((h.irow[k] - 1) as usize)
+        {
+            *d += h.vals[k];
+        }
+    }
+    diag
+}
+
 /// One row of the `sqp_print_level >= 1` table.
 ///
 /// Row `k` reports the residuals **at** `x_k`; the step columns describe the
@@ -97,6 +110,23 @@ fn format_sqp_row(
     }
 }
 
+/// What a [`SqpCurvatureProbe`] decided from one reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqpProbeVerdict {
+    /// Nothing to do; the probe is not called again.
+    Done,
+    /// Undecided: read again at the next iterate.
+    Again,
+    /// Stop: the caller will restart the solve on a rescaled model.
+    Rescale,
+}
+
+/// Reads the diagonal of the objective Hessian (multipliers zero, in the
+/// algorithm's own scaling) at the first iterates of an exact-Hessian solve
+/// (gh#1405). The second argument is true when there will be no further
+/// reading, because the iterate just passed the convergence test.
+pub type SqpCurvatureProbe = Box<dyn FnMut(&[Number], bool) -> SqpProbeVerdict>;
+
 /// What the per-iteration hook sees: the iterate `x_k` and the residuals
 /// measured **at** it (the same numbers the `sqp_print_level >= 1` row
 /// prints), plus the step that arrived there.
@@ -126,6 +156,7 @@ pub type SqpIterationHook = Box<dyn FnMut(&SqpIterationInfo<'_>) -> bool>;
 
 /// SQP-side algorithm driver.
 pub struct SqpAlgorithm {
+    curvature_probe: Option<SqpCurvatureProbe>,
     iteration_hook: Option<SqpIterationHook>,
     qp_solver: ParametricActiveSetSolver,
     qp_opts: QpOptions,
@@ -177,6 +208,16 @@ impl IpmSeed {
 }
 
 impl SqpAlgorithm {
+    /// Settle a curvature probe left open by a first reading (gh#1405):
+    /// `true` when that reading, taken as the last one, asks the caller to
+    /// restart on another scaling. `false` with no reading pending.
+    fn last_reading_says_rescale(&mut self, pending: Option<Vec<Number>>) -> bool {
+        match (pending, self.curvature_probe.as_mut()) {
+            (Some(diag), Some(probe)) => probe(&diag, true) == SqpProbeVerdict::Rescale,
+            _ => false,
+        }
+    }
+
     /// Start this run's step QPs from `plan`, the doubleton presolve plan of
     /// a QP solved before it (crossover's step 3, gh#1345 P5); the first
     /// step QP replays it if it still holds.
@@ -205,6 +246,7 @@ impl SqpAlgorithm {
             iterates: None,
             filter: SqpFilter::new(),
             iteration_hook: None,
+            curvature_probe: None,
             ipm_cold_start: false,
             ipm_seed: IpmSeed::default(),
         }
@@ -216,6 +258,17 @@ impl SqpAlgorithm {
     /// solve with [`SqpStatus::UserRequestedStop`].
     pub fn set_iteration_hook(&mut self, hook: SqpIterationHook) {
         self.iteration_hook = Some(hook);
+    }
+
+    /// Install (or, with `None`, remove) the curvature probe. A solve it
+    /// stops returns [`SqpStatus::UserRequestedStop`]; the installer knows
+    /// from its own state that the stop was its probe and not the hook.
+    ///
+    /// It runs inside the loop, after the hook and at the hook's iterate,
+    /// because a TNLP may build `eval_h` from the iterate its callback last
+    /// saw (gh#1015): no Hessian can be read ahead of the solve on this arm.
+    pub fn set_curvature_probe(&mut self, probe: Option<SqpCurvatureProbe>) {
+        self.curvature_probe = probe;
     }
 
     /// Override the per-call QP-solver options. Defaults are
@@ -518,6 +571,12 @@ impl SqpAlgorithm {
         // neighbourhood cannot spin: each one costs a fresh descent, and a
         // handful is far more than any of the measured models needs (one).
         const MAX_SECOND_ORDER_ESCAPES: u32 = 8;
+        // The crawl test (gh#1405): this many consecutive full steps, each
+        // leaving more than `CRAWL_RATIO` of the stationarity residual.
+        const CRAWL_PATIENCE: u32 = 10;
+        const CRAWL_RATIO: Number = 0.9;
+        let mut crawl = 0u32;
+        let mut prev_stationarity = Number::INFINITY;
         let mut escapes: u32 = 0;
 
         // `sqp_proximal` (gh#1206): the previous step QP's Hessian (without
@@ -635,6 +694,41 @@ impl SqpAlgorithm {
                     unreachable!("resolved at the top of the solve")
                 }
             };
+
+            // gh#1405: is a block of the objective below the resolution of
+            // this scaling? The Hessian just evaluated answers when the
+            // multipliers are zero; otherwise one more evaluation at the same
+            // iterate does.
+            let mut probe_pending: Option<Vec<Number>> = None;
+            if matches!(self.hessian, SqpHessianSource::Exact)
+                && let Some(probe) = self.curvature_probe.as_mut()
+            {
+                let diag = if iter.lambda_g.iter().all(|&l| l == 0.0) {
+                    triplet_diagonal(&hess_lag, n)
+                } else {
+                    triplet_diagonal(&nlp.eval_hess_lag(&iter.x, &vec![0.0; m]), n)
+                };
+                match probe(&diag, false) {
+                    SqpProbeVerdict::Done => self.curvature_probe = None,
+                    SqpProbeVerdict::Again => probe_pending = Some(diag),
+                    SqpProbeVerdict::Rescale => {
+                        self.iterates = Some(iter.clone());
+                        return Ok(SqpResult {
+                            x: iter.x,
+                            lambda_g: iter.lambda_g,
+                            lambda_x: iter.lambda_x,
+                            obj: f_curr,
+                            status: SqpStatus::UserRequestedStop,
+                            n_iter: outer,
+                            n_qp_solves,
+                            n_qp_working_set_changes,
+                            final_stationarity,
+                            final_constr_viol,
+                            working_set: iter.working,
+                        });
+                    }
+                }
+            }
 
             // `sqp_proximal`: measure the previous model along the step just
             // taken, before `prev_point` moves on to this iterate.
@@ -775,6 +869,25 @@ impl SqpAlgorithm {
                 && kkt.constr_viol <= self.opts.constr_viol_tol
                 && kkt.complementarity / s_d <= self.opts.tol
             {
+                // Converged with the curvature question still open: the point
+                // may be stationary only because a block is below `tol`, which
+                // is what the probe is there to catch (gh#1405).
+                if self.last_reading_says_rescale(probe_pending.take()) {
+                    self.iterates = Some(iter.clone());
+                    return Ok(SqpResult {
+                        x: iter.x,
+                        lambda_g: iter.lambda_g,
+                        lambda_x: iter.lambda_x,
+                        obj: f_curr,
+                        status: SqpStatus::UserRequestedStop,
+                        n_iter: outer,
+                        n_qp_solves,
+                        n_qp_working_set_changes,
+                        final_stationarity,
+                        final_constr_viol,
+                        working_set: iter.working,
+                    });
+                }
                 // First-order KKT is necessary and not sufficient. Before
                 // reporting success on an indefinite Lagrangian, look for a
                 // feasible direction of negative curvature *at the converged
@@ -818,32 +931,21 @@ impl SqpAlgorithm {
                 } else {
                     Some(nlp.eval_hess_lag(&iter.x, &iter.lambda_g))
                 };
-                if escapes < MAX_SECOND_ORDER_ESCAPES
-                    && let Some(d) = negative_curvature_at_kkt_point(
-                        n,
-                        m,
+                let better = if escapes < MAX_SECOND_ORDER_ESCAPES {
+                    second_order_refutation(
+                        nlp,
                         &iter.x,
+                        f_curr,
                         exact_hess.as_ref().unwrap_or(&hess_lag),
                         &jac_c,
                         &c_vals,
-                        &bl_c,
-                        &bu_c,
-                        &xl,
-                        &xu,
+                        (&bl_c, &bu_c, &xl, &xu),
                         self.opts.constr_viol_tol,
                     )
-                    && let Some(next) = exhibit_better_point(
-                        nlp,
-                        &iter.x,
-                        &d,
-                        f_curr,
-                        &xl,
-                        &xu,
-                        &bl_c,
-                        &bu_c,
-                        self.opts.constr_viol_tol,
-                    )
-                {
+                } else {
+                    None
+                };
+                if let Some(next) = better {
                     tracing::debug!(target: "pounce::sqp",
                         "first-order KKT point refuted at second order; stepping \
                          along negative curvature to a strictly better feasible \
@@ -870,6 +972,49 @@ impl SqpAlgorithm {
                     final_constr_viol,
                     working_set: iter.working,
                 });
+            }
+
+            // Crawling into a saddle (gh#1405). The step QP's inertia ladder
+            // climbs by 100x a rung, so near a saddle whose curvature is
+            // `-λ` its shift `δ` can be `100λ`, and every full step then
+            // covers about 1% of the distance: `min 1000(x₀-1)² + ½x₁² -
+            // 1.05x₂²` spent 877 iterations converging to its saddle before
+            // the check above could refute it, and hit the default limit of
+            // 200 on the way. A run of full steps that barely move the
+            // residual asks the same question early. The answer needs no KKT
+            // point: it is a strictly better feasible point or nothing.
+            let crawling = kkt.constr_viol <= self.opts.constr_viol_tol
+                && prev_step.as_ref().is_some_and(|s| s.alpha == 1.0)
+                && kkt.stationarity > CRAWL_RATIO * prev_stationarity;
+            crawl = if crawling { crawl + 1 } else { 0 };
+            prev_stationarity = kkt.stationarity;
+            if crawl >= CRAWL_PATIENCE
+                && escapes < MAX_SECOND_ORDER_ESCAPES
+                && matches!(self.hessian, SqpHessianSource::Exact)
+            {
+                crawl = 0;
+                if let Some(next) = second_order_refutation(
+                    nlp,
+                    &iter.x,
+                    f_curr,
+                    &hess_lag,
+                    &jac_c,
+                    &c_vals,
+                    (&bl_c, &bu_c, &xl, &xu),
+                    self.opts.constr_viol_tol,
+                ) {
+                    tracing::debug!(target: "pounce::sqp",
+                        "{CRAWL_PATIENCE} full steps barely moved the residual and the \
+                         iterate has negative curvature; stepping along it to a \
+                         strictly better feasible point (gh#1405)");
+                    escapes += 1;
+                    iter.x = next;
+                    iter.working = None;
+                    f_cached = None;
+                    c_cached = None;
+                    prev_point = None;
+                    continue;
+                }
             }
 
             // Time budget (gh#1054). Tested after the convergence check, so
@@ -1472,7 +1617,17 @@ impl SqpAlgorithm {
                     // (gh#1054), and is reported as that. A limit the caller
                     // put on the subproblem directly rides with `MaxIter`: a
                     // budget ran out, no claim about the problem.
+                    //
+                    // A step QP that broke down while the curvature question
+                    // was still open gets it answered first (gh#1405): a block
+                    // of the objective below the QP's resolution is one of the
+                    // things that breaks it, and the caller can restart from
+                    // here on a scaling that shows the block. Not on a spent
+                    // clock, which leaves nothing to restart with.
+                    let rescale = sol.status != QpStatus::TimeLimit
+                        && self.last_reading_says_rescale(probe_pending.take());
                     let status = match sol.status {
+                        _ if rescale => SqpStatus::UserRequestedStop,
                         QpStatus::TimeLimit => match qp_budget {
                             Some((left, budget))
                                 if self.qp_opts.time_limit.is_none_or(|own| left <= own) =>
@@ -2359,6 +2514,42 @@ fn compute_grad_lag(
     }
     out
 }
+/// Look for a feasible direction of negative curvature at `x` and walk it to a
+/// strictly better feasible point (gh #856). The curvature is judged as posed
+/// first and at each variable's own scale second (gh#1405); a direction from
+/// either counts only when [`exhibit_better_point`] finds the point.
+#[allow(clippy::too_many_arguments)]
+fn second_order_refutation<N: SqpProblemSpec>(
+    nlp: &mut N,
+    x: &[Number],
+    f_curr: Number,
+    hess: &Triplet,
+    jac_c: &Triplet,
+    c_vals: &[Number],
+    (bl_c, bu_c, xl, xu): (&[Number], &[Number], &[Number], &[Number]),
+    constr_viol_tol: Number,
+) -> Option<Vec<Number>> {
+    [CurvatureUnits::AsPosed, CurvatureUnits::PerVariable]
+        .into_iter()
+        .find_map(|units| {
+            let d = negative_curvature_at_kkt_point(
+                x.len(),
+                c_vals.len(),
+                x,
+                hess,
+                jac_c,
+                c_vals,
+                bl_c,
+                bu_c,
+                xl,
+                xu,
+                constr_viol_tol,
+                units,
+            )?;
+            exhibit_better_point(nlp, x, &d, f_curr, xl, xu, bl_c, bu_c, constr_viol_tol)
+        })
+}
+
 /// Walk `d` from `x` and return a strictly better feasible point, or `None`.
 ///
 /// This is what turns a curvature *direction* into a refutation. gh #848
@@ -2537,6 +2728,25 @@ fn active_tol(tol: Number, scale: &[Number]) -> Number {
     tol * s.min(1.0)
 }
 
+/// The units [`negative_curvature_at_kkt_point`] measures curvature in.
+///
+/// `AsPosed` compares the reduced Hessian with the largest entry of the whole
+/// Hessian, so an indefinite block below `1e-8` of that entry passes for
+/// rounding: `1e3·(x₀−1)² + ½·1e-8·(x₁² − 1.05·x₂²)` had its saddle reported
+/// as optimal (gh#1405). `PerVariable` rescales each variable by the square
+/// root of its largest Hessian entry first, so every block is compared with
+/// itself. Any direction `AsPosed` finds has negative curvature here too, but
+/// not the same direction comes back, so `AsPosed` is asked first and an
+/// existing refutation keeps its path.
+///
+/// Neither changes an answer by itself: `exhibit_better_point` still has to
+/// find a strictly better feasible point.
+#[derive(Clone, Copy)]
+enum CurvatureUnits {
+    AsPosed,
+    PerVariable,
+}
+
 /// A feasible direction of negative curvature at a *converged* first-order
 /// point, or `None` when the point survives the second-order test (gh #856).
 ///
@@ -2584,6 +2794,7 @@ fn negative_curvature_at_kkt_point(
     xl: &[Number],
     xu: &[Number],
     tol: Number,
+    units: CurvatureUnits,
 ) -> Option<Vec<Number>> {
     // Dense and `O(n³)`, so it is bounded rather than let loose on a large
     // model. It runs once, at convergence, on the way to reporting success —
@@ -2594,6 +2805,30 @@ fn negative_curvature_at_kkt_point(
     if n == 0 || n > MAX_N {
         return None;
     }
+
+    // `x = e ∘ y`: the test runs on `E H E` and `B E`, and the direction is
+    // mapped back at the end.
+    let e = match units {
+        CurvatureUnits::AsPosed => vec![1.0; n],
+        CurvatureUnits::PerVariable => {
+            let mut h = vec![0.0_f64; n];
+            for k in 0..hess_lag.vals.len() {
+                let a = hess_lag.vals[k].abs();
+                for i in [hess_lag.irow[k], hess_lag.jcol[k]] {
+                    let i = i as usize - 1;
+                    h[i] = h[i].max(a);
+                }
+            }
+            let h_max = h.iter().fold(0.0_f64, |a, &v| a.max(v));
+            if !(h_max > 0.0) || !h_max.is_finite() {
+                return None;
+            }
+            h.iter()
+                // Below `EPSILON · h_max` an entry is rounding, not curvature.
+                .map(|&v| 1.0 / v.max(Number::EPSILON * h_max).sqrt())
+                .collect::<Vec<_>>()
+        }
+    };
 
     // The active set. A bound or row counts as active when the iterate sits
     // on it to within the same tolerance the convergence test just used, so
@@ -2608,7 +2843,15 @@ fn negative_curvature_at_kkt_point(
             // `pounce_linalg` triplets are **1-based** (see `triplet.rs`).
             for k in 0..jac_c.vals.len() {
                 if jac_c.irow[k] as usize == j + 1 {
-                    r[jac_c.jcol[k] as usize - 1] += jac_c.vals[k];
+                    let i = jac_c.jcol[k] as usize - 1;
+                    r[i] += jac_c.vals[k] * e[i];
+                }
+            }
+            // `E` spreads the row norms, and the rank cut below compares them.
+            if matches!(units, CurvatureUnits::PerVariable) {
+                let norm = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if norm > 0.0 {
+                    r.iter_mut().for_each(|v| *v /= norm);
                 }
             }
             rows.push(r);
@@ -2682,16 +2925,17 @@ fn negative_curvature_at_kkt_point(
 
     // `H Z`, then `Zᵀ (H Z)`.
     let mut hz = vec![0.0; n * n_dof];
-    for k in 0..n_dof {
-        let (zc, out) = (&z[k * n..(k + 1) * n], &mut hz[k * n..(k + 1) * n]);
+    for q in 0..n_dof {
+        let (zc, out) = (&z[q * n..(q + 1) * n], &mut hz[q * n..(q + 1) * n]);
         // Stored as one triangle, so an off-diagonal entry contributes to
         // both of its rows.
-        for e in 0..hess_lag.vals.len() {
+        for k in 0..hess_lag.vals.len() {
             let (r, c, v) = (
-                hess_lag.irow[e] as usize - 1,
-                hess_lag.jcol[e] as usize - 1,
-                hess_lag.vals[e],
+                hess_lag.irow[k] as usize - 1,
+                hess_lag.jcol[k] as usize - 1,
+                hess_lag.vals[k],
             );
+            let v = v * e[r] * e[c];
             out[r] += v * zc[c];
             if r != c {
                 out[c] += v * zc[r];
@@ -2716,7 +2960,12 @@ fn negative_curvature_at_kkt_point(
     // scale, and `min k·x₀x₁ s.t. x₀ + x₁ = 2` then returned the constrained
     // *maximum* `f = k` for every `k` from `1e-8` down -- a family whose
     // reduced Hessian is `−k`, i.e. as indefinite at `k = 1e-30` as at `k = 1`.
-    let h_scale = hess_lag.vals.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+    //
+    // Per variable the scaled entries are at most one, and that is the scale.
+    let h_scale = match units {
+        CurvatureUnits::AsPosed => hess_lag.vals.iter().fold(0.0_f64, |a, v| a.max(v.abs())),
+        CurvatureUnits::PerVariable => 1.0,
+    };
     if ev[0] >= -1e-8 * h_scale {
         return None;
     }
@@ -2725,7 +2974,7 @@ fn negative_curvature_at_kkt_point(
     // in ascending order.
     let mut d = vec![0.0; n];
     for (i, di) in d.iter_mut().enumerate() {
-        *di = (0..n_dof).map(|k| z[k * n + i] * evec[k]).sum();
+        *di = e[i] * (0..n_dof).map(|k| z[k * n + i] * evec[k]).sum::<Number>();
     }
     Some(d)
 }

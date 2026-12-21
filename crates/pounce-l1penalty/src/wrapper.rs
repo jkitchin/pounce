@@ -592,6 +592,10 @@ impl TNLP for L1PenaltyBarrierTnlp {
     // `solve_mpcc`'s penalty stage runs here, and on a large model it ran
     // for minutes past a caller's deadline with no callback at all.
 
+    fn hessian_from_algebra(&self) -> bool {
+        self.inner.borrow().hessian_from_algebra()
+    }
+
     fn wants_intermediate_callback(&self) -> bool {
         self.inner.borrow().wants_intermediate_callback()
     }

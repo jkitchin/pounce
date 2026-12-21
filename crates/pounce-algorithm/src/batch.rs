@@ -176,6 +176,10 @@ impl<T: TNLP> TNLP for CaptureTnlp<T> {
     ) -> bool {
         self.inner.get_list_of_nonlinear_variables(pos_nonlin_vars)
     }
+    fn hessian_from_algebra(&self) -> bool {
+        self.inner.hessian_from_algebra()
+    }
+
     fn wants_intermediate_callback(&self) -> bool {
         self.inner.wants_intermediate_callback()
     }
@@ -604,6 +608,10 @@ impl<T: TNLP> TNLP for WarmStartTnlp<T> {
     ) -> bool {
         self.inner.get_list_of_nonlinear_variables(pos_nonlin_vars)
     }
+    fn hessian_from_algebra(&self) -> bool {
+        self.inner.hessian_from_algebra()
+    }
+
     fn wants_intermediate_callback(&self) -> bool {
         self.inner.wants_intermediate_callback()
     }

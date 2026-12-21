@@ -37,11 +37,9 @@
 
 use crate::nl_reader::NlProblem;
 use pounce_common::types::{lower_bound_present, upper_bound_present};
-// `PSD_TOL` and `psd_band` live in `pounce_convex` (moved there, gh#1147 PR
-// review) so the C API's `PounceQp*` handle screens at the same band.
-#[cfg(test)]
-use pounce_convex::PSD_TOL;
-use pounce_convex::{Triplet, certify_psd_lower_triangle, psd_band};
+// The convexity screen lives in `pounce_convex` (gh#1147 PR review) so the C
+// API's `PounceQp*` handle and this dispatch give one verdict.
+use pounce_convex::{Triplet, certify_psd_lower_triangle_in_band};
 
 /// Budget on the **structural** cost of putting a convex QCQP into conic form,
 /// above which it is routed to the general NLP solver instead.
@@ -826,42 +824,31 @@ fn socp_reform_flops(h: &QuadHessian) -> u128 {
 
 /// Is the (symmetric, sparse) Hessian positive semidefinite?
 ///
-/// A diagonal Hessian is settled in `O(nnz)` by sign before converting to the
-/// reusable triplet API. A coupled Hessian is certified from the inertia of
-/// `H + tol·I`. An inconclusive certificate conservatively routes to NLP.
+/// [`certify_psd_lower_triangle_in_band`] does the work: a sign scan for a
+/// diagonal Hessian, sparse inertia for a coupled one, and a band around zero
+/// set by each variable's own curvature. An inconclusive certificate
+/// conservatively routes to NLP.
 ///
-/// `tol` is [`pounce_convex::PSD_TOL`] scaled by `‖H‖∞`, but **only
-/// downwards** — see [`pounce_convex::psd_band`]. An eigenvalue is in the
-/// units of `H`, so a fixed `1e-9` is an absolute threshold on a
-/// scale-dependent quantity, and the failure it produced (gh#872) is worse than a widened band: on a `‖H‖∞ ~ 1e-10` model
-/// the shift *dominates* `H`, so the inertia count certifies `1e-9·I` rather
-/// than `H` and the certificate is vacuous. A pure change of variable units —
-/// metres to micrometres — was enough to route a strongly indefinite Hessian
-/// (`|λ_min| / λ_max = 0.667`) to the convex engine, which returned the saddle
-/// at the start point as `Optimal Solution Found` with zero iterations.
+/// The band's scale has been a wrong-answer bug twice, both times returning
+/// the saddle at the start point as `Optimal Solution Found`. A fixed `1e-9`
+/// certified a uniformly small indefinite Hessian (gh#872). A band relative
+/// to `‖H‖∞` still certified a small indefinite block beside a large one
+/// (gh#1405).
 ///
-/// The relative form keeps a constant ~7 orders of margin over the
-/// factorization's own roundoff (`ε·‖H‖∞`) at every scale, where the absolute
-/// one had that margin only near `‖H‖∞ ≈ 1`. On badly scaled, rank-deficient
-/// PSD matrices the shift can still fall below floating-point resolution, in
-/// which case FERAL reports a zero pivot and this dispatch takes the slower
-/// NLP path.
+/// `h` arrives already summed, so a coefficient the recognizer's additions
+/// cancelled to a stray negative residue reads as real curvature. That sends
+/// a convex model to the NLP path, which solves it: slower, not wrong.
 fn hessian_is_psd_with(h: &QuadHessian, n: usize, num_threads: Option<usize>) -> bool {
     if h.is_empty() {
         return true;
     }
-    let tol = psd_band(h.values().copied());
-    if h.keys().all(|(i, j)| i == j) {
-        return h.values().all(|value| *value >= -tol);
-    }
-
     let lower: Vec<_> = h
         .iter()
         // QuadHessian is upper-triangular (i <= j). The certificate wants the
         // lower triangle, so (i, j) is emitted at (row = j, col = i).
         .map(|(&(i, j), &val)| Triplet::new(j, i, val))
         .collect();
-    certify_psd_lower_triangle(n, &lower, tol, || {
+    certify_psd_lower_triangle_in_band(n, &lower, || {
         Box::new(pounce_feral::FeralSolverInterface::with_config(
             // The stock config, so no other knob can move the verdict; the
             // thread count cannot.
@@ -1158,33 +1145,40 @@ mod tests {
         );
     }
 
-    /// Pin the band at `±PSD_TOL` (1e-9) for a Hessian whose own scale is at
-    /// or above 1 — where [`psd_band`]'s `.min(1.0)` leaves it untouched.
-    ///
-    /// Within the band a tiny negative eigenvalue rounds to PSD **by design**:
-    /// a genuinely semidefinite Hessian whose smallest eigenvalue computes as
-    /// a tiny negative (roundoff) must not be misread as nonconvex. At this
-    /// scale the band is far below the error of solving a convex QP with that
-    /// much curvature, so it is the sound tradeoff — see the A1 Finding in
-    /// `dev-notes/pr70-hardening.md`. (Diagonal Hessians take the exact sign
-    /// path, so this is deterministic.)
+    /// A negative diagonal entry is nonconvex however small it is beside the
+    /// rest of the Hessian (gh#1405). This test used to pin the opposite at
+    /// `−1e-10` against `‖H‖ = 1`, on the reasoning that the band is far below
+    /// the error of a convex solve. It is, but the *variables* are not: with
+    /// `x₂` in `[−2, 2]` the convex engine returned the saddle and the whole
+    /// value of that block was lost. See the A1 Finding in
+    /// `dev-notes/pr70-hardening.md`.
     #[test]
-    fn psd_threshold_is_psd_tol_at_unit_scale() {
-        let mut just_inside = QuadHessian::new();
-        just_inside.insert((0, 0), 1.0);
-        just_inside.insert((1, 1), -1e-10); // |λ| < PSD_TOL ⇒ treated as zero
-        assert!(
-            hessian_is_psd(&just_inside, 2),
-            "−1e-10 against ‖H‖ = 1 is within tolerance and must round to PSD"
-        );
+    fn psd_rejects_a_small_negative_direction_beside_a_large_one() {
+        for (big, neg) in [(1.0, -1e-10), (1.0, -1e-7), (2e3, -1.05e-12)] {
+            let mut h = QuadHessian::new();
+            h.insert((0, 0), big);
+            h.insert((1, 1), neg);
+            assert!(!hessian_is_psd(&h, 2), "diag({big:e}, {neg:e})");
+            // The same block with the sign of a minimum keeps its fast path.
+            h.insert((1, 1), -neg);
+            assert!(hessian_is_psd(&h, 2), "diag({big:e}, {:e})", -neg);
+        }
+    }
 
-        let mut just_outside = QuadHessian::new();
-        just_outside.insert((0, 0), 1.0);
-        just_outside.insert((1, 1), -1e-7); // |λ| > PSD_TOL ⇒ genuine negative
-        assert!(
-            !hessian_is_psd(&just_outside, 2),
-            "−1e-7 against ‖H‖ = 1 is beyond tolerance and must read indefinite"
-        );
+    /// The factorization's rounding stays inside the band: a rank-deficient
+    /// Hessian, whose zero eigenvalue may compute slightly negative, is PSD
+    /// with coefficients that are not representable, at any block scale.
+    #[test]
+    fn psd_accepts_a_rank_deficient_block_at_any_scale() {
+        for s in [1.0, 1e-6, 1e-12] {
+            // s·(0.1 x₀ − 0.3 x₁)² beside a unit block.
+            let mut h = QuadHessian::new();
+            h.insert((0, 0), s * 2.0 * 0.1 * 0.1);
+            h.insert((0, 1), s * -2.0 * 0.1 * 0.3);
+            h.insert((1, 1), s * 2.0 * 0.3 * 0.3);
+            h.insert((2, 2), 1.0);
+            assert!(hessian_is_psd(&h, 3), "s = {s:e}");
+        }
     }
 
     /// The band scales with `‖H‖∞`, so the verdict survives a pure change of
@@ -1250,11 +1244,6 @@ mod tests {
         assert!(
             !hessian_is_psd(&h, 2),
             "−1e-7 must stay indefinite however large the rest of H is"
-        );
-        assert_eq!(
-            psd_band(h.values().copied()),
-            PSD_TOL,
-            "the band is clamped at PSD_TOL for ‖H‖∞ ≥ 1"
         );
     }
 

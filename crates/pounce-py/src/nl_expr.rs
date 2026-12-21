@@ -2642,7 +2642,7 @@ mod tests {
             "{cl:?}\n{vl:?}\n{ol:?}\n{list:?}\n{proofs:?}\n{:?}\n{:?}\n{:?}",
             pounce_nl::nl_reader::constraint_jacobian_sparsity(prob),
             pounce_nl::nl_scaling::quad_row_coefs(prob),
-            pounce_nl::nl_scaling::curvature_scaling(prob),
+            pounce_nl::nl_scaling::curvature_scaling(prob, 1.0),
         )
     }
 

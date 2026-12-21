@@ -1558,6 +1558,10 @@ impl TNLP for MpccTnlp {
     // constraint row is translated: the product rows are appended after the
     // inner model's `m_inner` rows.
 
+    fn hessian_from_algebra(&self) -> bool {
+        self.inner.borrow().hessian_from_algebra()
+    }
+
     fn wants_intermediate_callback(&self) -> bool {
         self.inner.borrow().wants_intermediate_callback()
     }
