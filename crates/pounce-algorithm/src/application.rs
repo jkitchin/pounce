@@ -2276,36 +2276,50 @@ impl IpoptApplication {
         &self,
         tnlp: Rc<RefCell<dyn TNLP>>,
     ) -> Rc<RefCell<dyn TNLP>> {
-        use pounce_nlp::constant_derivatives::DerivativeProof;
+        // The active-set SQP promises that no Hessian is evaluated before the
+        // first `intermediate_callback` (gh#1015), which the readings below
+        // would break. It takes its own, from inside its loop
+        // (`sqp_curvature_probe`), and comes back to
+        // `apply_hessian_diag_plan` with the result.
+        if self.is_sqp_algorithm_selected() {
+            return tnlp;
+        }
+        // A limited-memory solve never calls a user's `eval_h` (gh#698).
+        let limited_memory = self
+            .options
+            .get_string_value("hessian_approximation", "")
+            .is_ok_and(|(v, _)| v == "limited-memory");
+        if limited_memory && !tnlp.borrow().hessian_from_algebra() {
+            return tnlp;
+        }
+        let Some((threshold, small, constant)) = self.hessian_diag_settings(&tnlp) else {
+            return tnlp;
+        };
+        let Some(plan) = pounce_nlp::scaling_tnlp::hessian_diagonal_scaling(
+            &tnlp,
+            threshold,
+            small,
+            self.user_obj_scaling_factor(),
+            constant,
+        ) else {
+            return tnlp;
+        };
+        self.apply_hessian_diag_plan(tnlp, plan, threshold)
+    }
+
+    /// `(span threshold, smallest curvature)` for the gh#1405 decision, or
+    /// `None` when `hessian_diagonal_scaling` is off for this solve.
+    ///
+    /// Public for `nlp_scaling_method=curvature-based`: its factors come from
+    /// the `.nl` model, so the CLI applies the same thresholds there.
+    pub fn hessian_diagonal_scaling_limits(&self) -> Option<(Number, Number)> {
         let mode = self
             .options
             .get_string_value("hessian_diagonal_scaling", "")
             .map(|(v, _)| v)
             .unwrap_or_else(|_| "auto".to_string());
         if mode != "auto" {
-            return tnlp;
-        }
-        // The active-set SQP does no gradient-based scaling, so there is
-        // nothing here to extend. It also promises that no Hessian is
-        // evaluated before the first `intermediate_callback` (gh#1015),
-        // which the probe below would break.
-        if self.is_sqp_algorithm_selected() {
-            return tnlp;
-        }
-        // The decision reads the exact Hessian, which a limited-memory solve
-        // has declined (and which an embedder that selected it because it
-        // has none cannot supply). Measured on the fixture sweep: under
-        // L-BFGS the objective factor this applies broke `dallass` and
-        // `scale_audit_retry_meyer3` (both `SolveSucceeded` ->
-        // `MaximumIterationsExceeded`), and the stall gh#1405 reports on
-        // the L-BFGS leg is a different defect, out of its scope.
-        let limited_memory = self
-            .options
-            .get_string_value("hessian_approximation", "")
-            .map(|(v, _)| v == "limited-memory")
-            .unwrap_or(false);
-        if limited_memory {
-            return tnlp;
+            return None;
         }
         let threshold = self
             .options
@@ -2317,6 +2331,17 @@ impl IpoptApplication {
         // is a model today's path already solves (see
         // `hessian_diagonal_scaling` for the corpus measurements).
         let tol = self.user_tol();
+        Some((threshold, HESSIAN_DIAG_SMALL_TOL_MULTIPLE * tol))
+    }
+
+    /// `(span threshold, smallest curvature, Hessian is constant)` for the
+    /// gh#1405 decision, or `None` when it is off for this solve.
+    fn hessian_diag_settings(
+        &self,
+        tnlp: &Rc<RefCell<dyn TNLP>>,
+    ) -> Option<(Number, Number, bool)> {
+        use pounce_nlp::constant_derivatives::DerivativeProof;
+        let (threshold, small) = self.hessian_diagonal_scaling_limits()?;
         // A constant Hessian is read once. Same rule as the solve's own
         // reuse (`reconcile`): the model's proof decides, and the
         // `hessian_constant` option only where there is no proof.
@@ -2330,15 +2355,18 @@ impl IpoptApplication {
                 )
             }
         };
-        let Some(plan) = pounce_nlp::scaling_tnlp::hessian_diagonal_scaling(
-            &tnlp,
-            threshold,
-            HESSIAN_DIAG_SMALL_TOL_MULTIPLE * tol,
-            self.user_obj_scaling_factor(),
-            constant,
-        ) else {
-            return tnlp;
-        };
+        Some((threshold, small, constant))
+    }
+
+    /// Install a `hessian_diagonal_scaling` plan: wrap `tnlp` in its
+    /// per-variable factors and record its objective factor for the solve.
+    /// Returns `tnlp` itself, with a note, when the factors do not apply.
+    fn apply_hessian_diag_plan(
+        &self,
+        tnlp: Rc<RefCell<dyn TNLP>>,
+        plan: pounce_nlp::scaling_tnlp::HessianDiagScaling,
+        threshold: Number,
+    ) -> Rc<RefCell<dyn TNLP>> {
         match pounce_nlp::scaling_tnlp::wrap_with_factors(
             Rc::clone(&tnlp),
             plan.d,
@@ -4000,12 +4028,101 @@ impl IpoptApplication {
     /// hands the final iterate to the user TNLP's
     /// `finalize_solution` callback via `finalize_via_sqp`.
     fn optimize_sqp_tnlp(&mut self, tnlp: Rc<RefCell<dyn TNLP>>) -> ApplicationReturnStatus {
+        self.optimize_sqp_tnlp_from(tnlp, None)
+    }
+
+    /// The gh#1405 probe for one SQP solve, with the slot it leaves its plan
+    /// in. `None` when `hessian_diagonal_scaling` does not apply here.
+    ///
+    /// `x_map` takes the algorithm's columns to the `n_full` of the TNLP and
+    /// `df` is the objective factor already inside the diagonals it is given.
+    ///
+    /// A Hessian that is not constant is read at two iterates and the larger
+    /// value kept per variable, so that a curvature vanishing only at the
+    /// start does not fire it; the interior-point arm does the same with a
+    /// point of its own choosing, which this arm may not evaluate at.
+    #[allow(clippy::type_complexity)]
+    fn sqp_curvature_probe(
+        &self,
+        tnlp: &Rc<RefCell<dyn TNLP>>,
+        x_map: &[Index],
+        n_full: usize,
+        df: Number,
+    ) -> Option<(
+        crate::sqp::SqpCurvatureProbe,
+        Rc<RefCell<Option<pounce_nlp::scaling_tnlp::HessianDiagScaling>>>,
+        Number,
+    )> {
+        use crate::sqp::SqpProbeVerdict;
+        let method = self
+            .options
+            .get_string_value("nlp_scaling_method", "")
+            .map(|(v, _)| v)
+            .unwrap_or_else(|_| "gradient-based".to_string());
+        if method != "gradient-based" || df == 0.0 || !df.is_finite() {
+            return None;
+        }
+        // No size test here, unlike the interior-point arm. The step QP's
+        // tolerances are relative to the largest curvature, so a block that
+        // is far enough below it is invisible however large it is against
+        // `tol`: with `obj_scaling_factor=1e8` the gh#1405 saddle's block has
+        // a curvature of 1e-2, and the unscaled QP still cannot step in it.
+        let (threshold, _, constant) = self.hessian_diag_settings(tnlp)?;
+        let small = Number::INFINITY;
+        // A factor below one is the user's request and is not undone; see
+        // `hessian_diagonal_scaling`.
+        let u = df.abs().max(1.0) / df.abs();
+        let slot = Rc::new(RefCell::new(None));
+        let out = Rc::clone(&slot);
+        let x_map = x_map.to_vec();
+        let free = vec![true; x_map.len()];
+        let mut first: Option<Vec<Number>> = None;
+        let probe = move |diag: &[Number], last: bool| {
+            // Also the exit for a non-finite entry: no basis for a decision.
+            if diag.len() != free.len() || diag.iter().any(|h| !h.is_finite()) {
+                return SqpProbeVerdict::Done;
+            }
+            let mut mag: Vec<Number> = diag.iter().map(|h| u * h.abs()).collect();
+            if let Some(f) = &first {
+                for (m, &f) in mag.iter_mut().zip(f) {
+                    *m = m.max(f);
+                }
+            }
+            let Some(mut plan) =
+                pounce_nlp::scaling_tnlp::plan_from_hessian_diagonal(&mag, &free, threshold, small)
+            else {
+                return SqpProbeVerdict::Done;
+            };
+            if first.is_none() && !constant && !last {
+                first = Some(mag);
+                return SqpProbeVerdict::Again;
+            }
+            let mut d = vec![1.0; n_full];
+            for (&j, &dk) in x_map.iter().zip(&plan.d) {
+                d[j as usize] = dk;
+            }
+            plan.d = d;
+            *out.borrow_mut() = Some(plan);
+            SqpProbeVerdict::Rescale
+        };
+        Some((Box::new(probe), slot, threshold))
+    }
+
+    /// [`Self::optimize_sqp_tnlp`], or its second pass: `restart` is what the
+    /// first carries over when its curvature probe stopped it.
+    fn optimize_sqp_tnlp_from(
+        &mut self,
+        tnlp: Rc<RefCell<dyn TNLP>>,
+        restart: Option<SqpRestart>,
+    ) -> ApplicationReturnStatus {
         use pounce_nlp::ConstObjScaling;
         use pounce_nlp::orig_ipopt_nlp::OrigIpoptNlp;
         use pounce_nlp::tnlp_adapter::TNLPAdapter;
 
         // gh#1291: one trajectory, as for `optimize_constrained`.
-        pounce_nlp::trajectory::begin();
+        if restart.is_none() {
+            pounce_nlp::trajectory::begin();
+        }
 
         // Wall-clock for the whole SQP solve, mirroring the IPM path's
         // `t_start` (see the `total_wallclock_time_secs` assignment in
@@ -4014,7 +4131,9 @@ impl IpoptApplication {
         // reported an instantaneous solve regardless of actual runtime and
         // the engine could not be speed-compared against qp-ipm at all
         // (benchmarks/scripts/compare_qp_four_way.py had to skip the column).
-        let t_start = std::time::Instant::now();
+        let t_start = restart
+            .as_ref()
+            .map_or_else(std::time::Instant::now, |r| r.t_start);
 
         // `new_with_options`, not `new`: the latter hard-codes the same three
         // defaults, so `fixed_variable_treatment`, `nlp_lower_bound_inf` and
@@ -4100,28 +4219,40 @@ impl IpoptApplication {
 
         let mut sqp_adapter = crate::sqp::IpoptNlpAdapter::new(Rc::clone(&nlp_rc));
 
-        let mut builder = self.algorithm_builder_snapshot();
-        builder.algorithm = crate::alg_builder::AlgorithmChoice::ActiveSetSqp;
-        // `max_wall_time` / `max_cpu_time` on this arm (gh#1054). They were
-        // registered, documented as solve-wide, and read only by the
-        // interior-point convergence check, so an active-set solve stuck in
-        // its first QP ran until something outside POUNCE killed it.
-        builder.sqp.deadline = Some(self.solve_deadline());
-        // Prefer a caller-installed factory, exactly as `optimize_constrained`
-        // does, so an embedder that plugs its own backend gets it on both
-        // arms. `take()` matches the IPM's one-shot semantics rather than
-        // introducing a second, different lifetime for the same hook.
-        //
-        // `maybe_crossover` deliberately does NOT do this: it runs after the
-        // IPM solve has already taken the factory, so there is never one left
-        // to find, and its two closures cannot both hold `&mut self` anyway.
-        let factory = self
-            .linear_backend_factory
-            .take()
-            .unwrap_or_else(|| self.make_backend_factory());
-        let mut alg = match builder.build_sqp_with_backend(factory) {
-            Some(a) => a,
-            None => return ApplicationReturnStatus::InternalError,
+        // A restart keeps the driver it has: the backend factory is one-shot,
+        // and the time limits must go on counting from the first pass.
+        let (mut alg, staged_warm, prior) = if let Some(r) = restart {
+            (r.alg, r.warm, Some(r.prior))
+        } else {
+            let alg = {
+                let mut builder = self.algorithm_builder_snapshot();
+                builder.algorithm = crate::alg_builder::AlgorithmChoice::ActiveSetSqp;
+                // `max_wall_time` / `max_cpu_time` on this arm (gh#1054). They were
+                // registered, documented as solve-wide, and read only by the
+                // interior-point convergence check, so an active-set solve stuck in
+                // its first QP ran until something outside POUNCE killed it.
+                builder.sqp.deadline = Some(self.solve_deadline());
+                // Prefer a caller-installed factory, exactly as `optimize_constrained`
+                // does, so an embedder that plugs its own backend gets it on both
+                // arms. `take()` matches the IPM's one-shot semantics rather than
+                // introducing a second, different lifetime for the same hook.
+                //
+                // `maybe_crossover` deliberately does NOT do this: it runs after the
+                // IPM solve has already taken the factory, so there is never one left
+                // to find, and its two closures cannot both hold `&mut self` anyway.
+                let factory = self
+                    .linear_backend_factory
+                    .take()
+                    .unwrap_or_else(|| self.make_backend_factory());
+                match builder.build_sqp_with_backend(factory) {
+                    Some(a) => a,
+                    None => return ApplicationReturnStatus::InternalError,
+                }
+            };
+            // Phase 5c (§6): consume any stashed warm-start iterate.
+            // `optimize_with_warm_start(warm=None)` is equivalent to
+            // `optimize`, so cold callers see no change.
+            (alg, self.sqp_warm_start.take(), None)
         };
 
         // Problem statistics + end-of-run summary are emitted by the engine
@@ -4133,12 +4264,11 @@ impl IpoptApplication {
             Ok((v, true)) => v >= 1,
             _ => true,
         };
-        self.emit_problem_stats(&tnlp, console_output);
+        if prior.is_none() {
+            self.emit_problem_stats(&tnlp, console_output);
+        }
 
-        // Phase 5c (§6): consume any stashed warm-start iterate.
-        // `optimize_with_warm_start(warm=None)` is equivalent to
-        // `optimize`, so cold callers see no change.
-        let mut warm = self.sqp_warm_start.take();
+        let mut warm = staged_warm.clone();
         // gh#986 review item 10: map a warm start given in the caller's full
         // variable space through this problem's fixed-variable elimination.
         // The working set this application publishes is in that space
@@ -4235,6 +4365,20 @@ impl IpoptApplication {
             }
         }
         let warm_working_set_applied = warm.as_ref().is_some_and(|w| w.working.is_some());
+        // gh#1405, first pass only: the second must not rescale again.
+        let curvature = if prior.is_none() {
+            self.sqp_curvature_probe(&tnlp, &x_map, n_full, obj_scaling_factor)
+        } else {
+            None
+        };
+        let (probe, plan_slot) = match curvature {
+            Some((p, slot, threshold)) => (Some(p), Some((slot, threshold))),
+            None => (None, None),
+        };
+        alg.set_curvature_probe(probe);
+        // Iterates of the pass that was stopped, counted once in every total
+        // so the callback's iteration number never repeats.
+        let prior = prior.unwrap_or_default();
         // gh#1015: the user's `intermediate_callback`, once per iteration,
         // with `GetIpoptCurrentIterate` answering from the SQP iterate. The
         // snapshot is built before the callback runs because the callback
@@ -4261,7 +4405,7 @@ impl IpoptApplication {
                 });
                 let stats = pounce_nlp::tnlp::IterStats {
                     mode: pounce_nlp::return_codes::AlgorithmMode::RegularMode,
-                    iter: info.iter as Index,
+                    iter: prior.iters + info.iter as Index,
                     obj_value: info.obj,
                     inf_pr: info.inf_pr,
                     inf_du: info.inf_du,
@@ -4298,6 +4442,30 @@ impl IpoptApplication {
                 return ApplicationReturnStatus::InternalError;
             }
         };
+        // gh#1405: the probe stopped the solve. Start again from the same
+        // point on the substituted model.
+        if let Some((slot, threshold)) = plan_slot
+            && let Some(plan) = slot.borrow_mut().take()
+        {
+            let wrapped = self.apply_hessian_diag_plan(tnlp, plan, threshold);
+            // Undo this pass's record of the elimination, which the second
+            // compares with the solve *before* this one.
+            self.x_elimination = prev_elimination;
+            return self.optimize_sqp_tnlp_from(
+                wrapped,
+                Some(SqpRestart {
+                    alg,
+                    warm: staged_warm,
+                    t_start,
+                    prior: SqpPriorPass {
+                        // The iterate it stopped at was reported too.
+                        iters: res.n_iter as Index + 1,
+                        qp_solves: res.n_qp_solves as Index,
+                        working_set_changes: res.n_qp_working_set_changes as Index,
+                    },
+                }),
+            );
+        }
         // Stash the result's working set so the next solve in a
         // sequence can fetch it via `last_sqp_working_set` -- in the caller's
         // full variable space (gh#986 review item 10).
@@ -4315,21 +4483,30 @@ impl IpoptApplication {
         // honest.
         {
             let mut stats = self.statistics.borrow_mut();
-            stats.iteration_count = res.n_iter as Index;
+            stats.iteration_count = prior.iters + res.n_iter as Index;
             // Subproblem counters. The outer iteration count alone
             // cannot show what a working-set warm start bought — the
             // saved work is inside the QPs — so both are reported.
-            stats.sqp_qp_solves = res.n_qp_solves as Index;
-            stats.sqp_qp_working_set_changes = res.n_qp_working_set_changes as Index;
+            stats.sqp_qp_solves = prior.qp_solves + res.n_qp_solves as Index;
+            stats.sqp_qp_working_set_changes =
+                prior.working_set_changes + res.n_qp_working_set_changes as Index;
             stats.sqp_warm_working_set_applied = warm_working_set_applied;
-            stats.final_objective = res.obj;
-            // `final_scaled_objective` defaults to NaN; the SQP path does not
-            // thread nlp_scaling through the objective (same as the residuals
-            // mirrored below), so the scaled objective equals the unscaled
-            // one. Without this it stayed NaN and the console printed
-            // "Objective ...: nan  <unscaled>" on every active-set solve
-            // (gh #313), even on a clean optimal solve.
+            // The solve ran on `df · f`, so `res.obj` is the scaled
+            // objective. `final_objective` is the user's own and signed; it is
+            // replaced below by the value `finalize_via_sqp` evaluates through
+            // the TNLP, as on the interior-point arm. The division is what
+            // stands if that evaluation fails.
             stats.final_scaled_objective = res.obj;
+            stats.final_objective = if obj_scaling_factor == 0.0 {
+                res.obj
+            } else {
+                res.obj / obj_scaling_factor
+            };
+            // Nothing on this arm computes a gradient-based factor. The total
+            // carries the user's constant and, when `hessian_diagonal_scaling`
+            // fired, its factor.
+            stats.final_obj_scaling_factor = 1.0;
+            stats.final_total_obj_scaling_factor = obj_scaling_factor.abs();
             stats.final_dual_inf = res.final_stationarity;
             stats.final_constr_viol = res.final_constr_viol;
             stats.final_compl = 0.0; // SQP has no barrier — no compl term.
@@ -4338,21 +4515,26 @@ impl IpoptApplication {
             // overall error of exactly 0.0 — indistinguishable from a
             // genuinely perfect solve, and enough on its own to make
             // `pounce.minimize`'s acceptable-KKT fallback upgrade any status
-            // on this path to `success=True`. Same expression as the unscaled
-            // twin below; the two agree because the SQP path does not thread
-            // nlp_scaling through its residuals.
+            // on this path to `success=True`. The unscaled twin
+            // is below; the two agree when the objective factor is ±1.
             stats.final_kkt_error = res.final_stationarity.max(res.final_constr_viol);
-            // Unscaled residuals (pounce#173). The SQP path does not thread
-            // the nlp_scaling factors through to its residuals yet, so these
-            // mirror the SQP-side values: correct when no scaling is active
-            // (the common case) and a conservative proxy otherwise. Populated
-            // here so the info dict's `final_unscaled_*` keys are honest
-            // rather than left at the 0.0 default.
-            stats.final_unscaled_dual_inf = res.final_stationarity;
+            // Unscaled residuals (pounce#173). The only scaling on this arm is
+            // the constant objective factor, which every term of the
+            // Lagrangian gradient carries, so the dual residual unscales by
+            // one division and the constraint violation is already the user's.
+            // The factor is signed (negative means maximize) and the residual
+            // is a norm, hence the magnitude: `curr_unscaled_dual_infeasibility_max`.
+            let df = obj_scaling_factor.abs();
+            let unscaled_dual_inf = if df == 0.0 || df == 1.0 {
+                res.final_stationarity
+            } else {
+                res.final_stationarity / df
+            };
+            stats.final_unscaled_dual_inf = unscaled_dual_inf;
             stats.final_unscaled_constr_viol = res.final_constr_viol;
             stats.final_unscaled_compl = 0.0;
             stats.final_unscaled_compl_to_target = 0.0;
-            stats.final_unscaled_kkt_error = res.final_stationarity.max(res.final_constr_viol);
+            stats.final_unscaled_kkt_error = unscaled_dual_inf.max(res.final_constr_viol);
             // Ipopt's `Variable bound violation` — how far the returned point
             // sits outside the box the caller wrote. Left at its `NaN` default
             // until now, which printed `nan` on this arm's every summary.
@@ -4489,7 +4671,7 @@ impl IpoptApplication {
         // OrigIpoptNlp's lifting hooks. Failure here is silent
         // (we still return the algorithm's status) — the user
         // sees the right ApplicationReturnStatus regardless.
-        let _ = finalize_via_sqp(
+        let finalized = finalize_via_sqp(
             &nlp_rc,
             &res,
             solver_status,
@@ -4497,6 +4679,11 @@ impl IpoptApplication {
             &self.last_finalize,
             self.reports_fixed_var_duals(),
         );
+        if let Ok(f_unscaled) = finalized
+            && f_unscaled.is_finite()
+        {
+            self.statistics.borrow_mut().final_objective = f_unscaled;
+        }
 
         // Honor the opt-in status-fidelity gate on the SQP path too
         // (pounce#173), then emit the end-of-run summary with the final
@@ -11088,6 +11275,23 @@ fn sqp_tnlp_warm_start(nlp_rc: &Rc<RefCell<dyn IpoptNlp>>) -> Option<crate::sqp:
         lambda_x,
         working: None,
     })
+}
+
+/// Work done by an SQP pass its curvature probe stopped (gh#1405).
+#[derive(Clone, Copy, Default)]
+struct SqpPriorPass {
+    iters: Index,
+    qp_solves: Index,
+    working_set_changes: Index,
+}
+
+/// What the second SQP pass takes over from the first.
+struct SqpRestart {
+    alg: crate::sqp::SqpAlgorithm,
+    /// The caller's warm start, still in the caller's space.
+    warm: Option<crate::sqp::SqpIterates>,
+    t_start: std::time::Instant,
+    prior: SqpPriorPass,
 }
 
 /// Map a staged SQP warm start from the caller's space into the algorithm's:

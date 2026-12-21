@@ -128,6 +128,10 @@ impl TNLP for CaptureTnlp {
     // A decorator that forwards `intermediate_callback` must forward these
     // too: the defaults say "fire every iteration" and "no live iterate",
     // whatever the inner model asked for.
+    fn hessian_from_algebra(&self) -> bool {
+        self.inner.borrow().hessian_from_algebra()
+    }
+
     fn wants_intermediate_callback(&self) -> bool {
         self.inner.borrow().wants_intermediate_callback()
     }

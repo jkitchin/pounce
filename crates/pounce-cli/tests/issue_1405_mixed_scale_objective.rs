@@ -97,3 +97,53 @@ fn curvature_scaling_accounts_for_an_objective_suffix() {
     let _ = std::fs::remove_file(&model);
     assert_minimum(&r, "suffix");
 }
+
+const CURVATURE: [&str; 2] = ["solver_selection=nlp", "nlp_scaling_method=curvature-based"];
+
+/// With no factor from the user, `curvature-based` supplies one itself: the
+/// per-variable factors alone leave the whole small block below `tol`. The
+/// objective is still reported in the model's units.
+#[test]
+fn curvature_scaling_supplies_the_objective_factor() {
+    assert_minimum(&run(&fixture(), "lift", &CURVATURE), "lift");
+
+    // `no` turns it off, and the solve stops at the saddle.
+    let off = run(
+        &fixture(),
+        "lift-off",
+        &[&CURVATURE[..], &["hessian_diagonal_scaling=no"]].concat(),
+    );
+    assert!(
+        off.solution.objective > -1e-12,
+        "{:e}",
+        off.solution.objective
+    );
+}
+
+/// Under `limited-memory` the steps into the saddle are tiny. The run used to
+/// carry that into the escape, stop one iteration later as "steps too small",
+/// and hand back the saddle.
+#[test]
+fn limited_memory_continues_after_escaping_a_saddle_reached_by_tiny_steps() {
+    for name in ["saddle_axis_first.nl", "saddle_axis_second.nl"] {
+        let model = fixture().with_file_name(name);
+        let r = run(
+            &model,
+            name,
+            &[
+                "solver_selection=nlp",
+                "hessian_approximation=limited-memory",
+            ],
+        );
+        assert_eq!(
+            r.solution.status,
+            ApplicationReturnStatus::SolveSucceeded,
+            "{name}"
+        );
+        assert!(
+            (r.solution.objective + 2.1).abs() < 1e-6,
+            "{name}: {:e}",
+            r.solution.objective
+        );
+    }
+}

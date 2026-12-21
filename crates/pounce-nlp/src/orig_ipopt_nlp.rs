@@ -2672,6 +2672,24 @@ impl Nlp for OrigIpoptNlp {
 }
 
 impl IpoptNlp for OrigIpoptNlp {
+    fn try_eval_h(
+        &mut self,
+        x: &dyn Vector,
+        obj_factor: Number,
+        y_c: &dyn Vector,
+        y_d: &dyn Vector,
+    ) -> Option<Rc<dyn SymMatrix>> {
+        if self.h_space.as_ref()?.nonzeros() == 0 {
+            return None;
+        }
+        if !self.adapter.borrow().tnlp().borrow().hessian_from_algebra() {
+            return None;
+        }
+        let h = self.eval_h(x, obj_factor, y_c, y_d);
+        let values = h.as_any().downcast_ref::<SymTMatrix>()?.values();
+        (all_finite(values) && values.iter().any(|v| *v != 0.0)).then(|| Rc::clone(&h))
+    }
+
     fn invalidate_constraint_values(&self) -> bool {
         // `c` and `d` slice one `eval_g` result (`full_g_cache`), each with
         // its own scaled cache; the derivative caches stay.

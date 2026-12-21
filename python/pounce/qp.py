@@ -447,6 +447,11 @@ def _lower_triangle_coo(P, n: int):
 # which the default guarantee quietly weakens.
 _PSD_CHECK_DENSE_MAX_N = 1500
 
+# Slack for the eigenvalue solve on the unit-diagonal matrix of
+# :func:`_psd_verdict_per_variable`: above its ``n * eps``, and small beside the
+# ``1e-8`` allowance already added to the diagonal.
+_PSD_UNIT_ROUNDOFF = 1e-10
+
 # Backwards-compatible alias: the ceiling is now dense-vs-sparse rather than
 # check-vs-no-check, but the old name is public enough to be pinned against.
 _PSD_CHECK_AUTO_MAX_N = _PSD_CHECK_DENSE_MAX_N
@@ -618,6 +623,10 @@ def _psd_verdict_coo(pr, pc, pv, n: int):
     :func:`_psd_verdict` turns it into a warning, which is the whole point of
     the distinction.
 
+    A matrix that passes is then judged variable by variable, so that a small
+    indefinite block is not hidden by a large one
+    (:func:`_psd_verdict_per_variable`, gh #1405).
+
     A non-finite entry is rejected here rather than measured, because on such
     a matrix this function returned an *answer* and the answer was not
     trustworthy in either direction (gh #932). Measured on the parent commit,
@@ -651,8 +660,75 @@ def _psd_verdict_coo(pr, pc, pv, n: int):
     tol_abs = -1e-8 * scale
     if n <= _PSD_CHECK_DENSE_MAX_N:
         lam_min = _min_eig_lower_coo(pr, pc, pv, n)
-        return lam_min >= tol_abs, lam_min
-    return _psd_verdict_sparse(pr, pc, pv, n, tol_abs)
+        whole = lam_min >= tol_abs, lam_min
+    else:
+        whole = _psd_verdict_sparse(pr, pc, pv, n, tol_abs)
+    if whole is None or not whole[0]:
+        return whole
+    # One tolerance for the whole matrix cannot see a block far below it, so
+    # each variable is then judged on its own scale (gh #1405).
+    return _psd_verdict_per_variable(pr, pc, pv, n, scale, whole[1])
+
+
+def _psd_verdict_per_variable(pr, pc, pv, n: int, scale: float, lam_whole: float):
+    """Second half of :func:`_psd_verdict_coo`: refuse an indefinite block
+    that is small beside the rest of ``P``.
+
+    ``diag(2e3, 1e-8, -1.05e-8)`` is indefinite, but against a tolerance of
+    ``1e-8 * 2e3`` it reads as PSD and ``solve_qp`` returned its saddle as
+    ``optimal`` (gh #1405). So variable ``i`` gets the allowance
+
+        ``tau_i = max(1e-8 * |P_ii|, 16 * eps * scale)``
+
+    and ``P + diag(tau)``, rescaled to unit diagonal, has to be PSD. The
+    rescaling is a congruence, so the signs of the eigenvalues are ``P``'s
+    own. This is only asked once the whole-matrix test has passed, so it can
+    reject but never accept.
+
+    The second term is the rounding of entries computed beside one as large as
+    ``scale`` (``AᵀA`` leaves ``-1e-17`` where a zero belongs). It is what
+    separates this from the Rust screen
+    (``certify_psd_lower_triangle_in_band``), whose allowance comes from the
+    variable's own terms: that one sees the terms, this one only their sum.
+    """
+    import scipy.sparse as sp
+
+    floor = 16.0 * np.finfo(np.float64).eps * scale
+    a = _sym_csc_lower_coo(pr, pc, pv, n)
+    diag = a.diagonal()
+    lowest = float(diag.min())
+    # ``e_iᵀ P e_i < 0`` is a proof on its own, and for a diagonal ``P`` the
+    # whole test.
+    if lowest < -floor:
+        return False, min(lam_whole, lowest)
+    off = a - sp.diags(diag, format="csc")
+    off.eliminate_zeros()
+    if off.nnz == 0:
+        return True, lam_whole
+    # Positive throughout: ``diag >= -floor`` and ``tau >= floor``. The factor
+    # of two keeps it so when the two are equal.
+    tau = np.maximum(1e-8 * np.abs(diag), 2.0 * floor)
+    r = 1.0 / np.sqrt(diag + tau)
+    unit = sp.diags(r) @ off @ sp.diags(r) + sp.eye(n, format="csc")
+    if n <= _PSD_CHECK_DENSE_MAX_N:
+        ev, vec = np.linalg.eigh(unit.toarray())
+        if ev[0] >= -_PSD_UNIT_ROUNDOFF:
+            return True, lam_whole
+        # The Rayleigh quotient of the refuting direction bounds ``lam_min``
+        # from above, where the eigenvalue solve on ``P`` may have lost it.
+        x = r * vec[:, 0]
+        return False, min(lam_whole, float(x @ (a @ x)) / float(x @ x))
+    below = _count_eigenvalues_below(unit.tocsc(), n, -_PSD_UNIT_ROUNDOFF)
+    if below is None:
+        return None
+    if below == 0:
+        return True, lam_whole
+    # Bisect for the value the message prints, from just under rounding. A
+    # block smaller than that is reported as that bound.
+    refined = _psd_verdict_sparse(pr, pc, pv, n, -floor)
+    if refined is None or refined[0]:
+        return False, -floor
+    return refined
 
 
 def _indefinite_error(lam_min: float) -> ValueError:

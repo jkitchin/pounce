@@ -365,6 +365,13 @@ pub struct HessianDiagScaling {
 /// `s = 1e-8` -- ended at the saddle. A factor below one is not undone: it
 /// is the user's request, and `u` is then one.
 ///
+/// A diagonal below `f64::EPSILON` times the largest one is read as zero: it
+/// does not set `h_min`, and its variable is not substituted. Beside a
+/// curvature of 2, a term `1e-30·x²` is lost to rounding in every sum it
+/// enters, and lifting it to `HESSIAN_DIAG_OBJ_TARGET` took an objective
+/// factor of `5e27` that turned a 5-iteration solve into a restoration
+/// failure. The gh#1405 model at `s = 1e-12` sits above the cut (`5e-16`).
+///
 /// `constant` says the Hessian is constant: proved by the model, or
 /// declared (`hessian_constant=yes`) where there is no proof. It is then
 /// read once: the probe point could not tell it anything.
@@ -504,22 +511,42 @@ pub fn hessian_diagonal_scaling(
         .zip(&at_probe)
         .map(|(&a, &b)| u * a.abs().max(b.abs()))
         .collect();
-    let free = |i: usize| x_l[i] != x_u[i];
-    let mut h_min = Number::INFINITY;
+    let free: Vec<bool> = (0..n).map(|i| x_l[i] != x_u[i]).collect();
+    plan_from_hessian_diagonal(&diag, &free, threshold, small)
+}
+
+/// The decision half of [`hessian_diagonal_scaling`]: given the magnitudes
+/// of the objective Hessian diagonal as the solver will see them (`u`
+/// included), return the scaling, or `None` when the ordinary path stands.
+///
+/// Separate because the active-set SQP may not evaluate a Hessian before
+/// its first `intermediate_callback` (gh#1015). It reads the diagonal from
+/// inside its loop and brings it here, so both arms decide by one rule.
+/// Entries of `diag` where `free` is false are ignored and get a factor of 1.
+pub fn plan_from_hessian_diagonal(
+    diag: &[Number],
+    free: &[bool],
+    threshold: Number,
+    small: Number,
+) -> Option<HessianDiagScaling> {
+    // `diag` holds magnitudes, so no `abs` is needed below.
     let mut h_max: Number = 0.0;
-    let mut count = 0usize;
     for (i, &h) in diag.iter().enumerate() {
-        if !free(i) {
+        if !free[i] {
             continue;
         }
         if !h.is_finite() {
             return None;
         }
-        let a = h.abs();
-        if a > 0.0 {
+        h_max = h_max.max(h);
+    }
+    let negligible = Number::EPSILON * h_max;
+    let mut h_min = Number::INFINITY;
+    let mut count = 0usize;
+    for (i, &h) in diag.iter().enumerate() {
+        if free[i] && h > negligible {
             count += 1;
-            h_min = h_min.min(a);
-            h_max = h_max.max(a);
+            h_min = h_min.min(h);
         }
     }
     if count < 2 || h_max <= threshold * h_min || h_min > small {
@@ -530,8 +557,8 @@ pub fn hessian_diagonal_scaling(
         .iter()
         .enumerate()
         .map(|(i, &h)| {
-            if free(i) && h != 0.0 {
-                (sigma * h.abs()).sqrt()
+            if free[i] && h > negligible {
+                (sigma * h).sqrt()
             } else {
                 1.0
             }
@@ -1013,6 +1040,10 @@ impl TNLP for ScalingTnlp {
         self.inner
             .borrow_mut()
             .get_list_of_nonlinear_variables(pos_nonlin_vars)
+    }
+
+    fn hessian_from_algebra(&self) -> bool {
+        self.inner.borrow().hessian_from_algebra()
     }
 
     fn wants_intermediate_callback(&self) -> bool {

@@ -164,6 +164,17 @@ fn fires_on_a_block_below_tol() {
     }
 }
 
+/// A curvature lost to rounding beside the largest one counts as zero. The
+/// model's ratio `s / 2e3` is `5e-16` at `s = 1e-12`, above `EPSILON`, so that
+/// one still fires; at `s = 1e-13` both small curvatures are below it, one
+/// curvature is left, and there is no span to act on.
+#[test]
+fn a_curvature_below_rounding_counts_as_zero() {
+    assert!(decide(Mix::issue(1e-12), 1e8).is_some());
+    assert_eq!(decide(Mix::issue(1e-13), 1e8), None);
+    assert_eq!(decide(Mix::issue(1e-30), 1e8), None);
+}
+
 /// Does not fire on an ordinary model: at `s = 1` the span is `2e3`.
 #[test]
 fn an_ordinary_model_stays_on_todays_path() {
@@ -194,8 +205,8 @@ fn a_curvature_that_vanishes_only_at_the_start_does_not_fire() {
     };
     assert_eq!(decide(quartic(1.0), 1e8), None);
     // The other branch on the same shape: a quartic small at the probe
-    // too (`12e-14·0.1² ≈ 1.2e-15`) is a block below `tol`, and fires.
-    assert!(decide(quartic(1e-14), 1e8).is_some());
+    // too (`12e-10·0.1² ≈ 1.2e-11`) is a block below `tol`, and fires.
+    assert!(decide(quartic(1e-10), 1e8).is_some());
 }
 
 /// A span alone is not a block below `tol`. At `s = 1e-6` the span is

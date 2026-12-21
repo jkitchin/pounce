@@ -23,8 +23,13 @@ changes.
   objective factors are chosen together (`σ = max(1, 1e-2 / min|H_ii|)`,
   `d_i = sqrt(σ|H_ii|)`), so every scaled diagonal entry is one. On the
   Vanderbei and GLOBALLib corpora (837 models) it fires on 2, `launch` and
-  `manne`. It acts only under `nlp_scaling_method=gradient-based` with an
-  exact Hessian, never under active-set SQP, and works at any degree. The run reports it as a
+  `manne`. It acts under `nlp_scaling_method=gradient-based` on a model
+  that supplies an exact Hessian, and works at any degree. With
+  `hessian_approximation=limited-memory` it acts only when POUNCE derives
+  the Hessian itself, as for an `.nl` model.
+  `curvature-based` takes only the objective factor from it. Active-set SQP
+  checks the span during the solve and restarts with the factors, so it no
+  longer reports the saddle either. The run reports it as a
   `hessian_diagonal_scaling:` warning, on the console and in the JSON
   report. See [Scaling](docs/src/scaling.md).
 
@@ -33,9 +38,22 @@ changes.
   objective was taken for a convex QP, and the convex solver returned a
   saddle as optimal: the model above at `s = 1e-10` gave `0` instead of
   `−2.1·s` (gh#1405). The convexity test now judges each variable at its own
-  scale, in the CLI and in the C API's QP check. A convex model whose
-  rounding error leaves a tiny negative curvature may now go to the NLP
-  solver: slower, same answer.
+  scale, in the CLI, in the C API's QP check, and in Python (`solve_qp`'s
+  `check_psd` and `minimize`'s routing). A convex model whose rounding
+  error leaves a tiny negative curvature may now go to the NLP solver:
+  slower, same answer. `solve_qp` raises on such a matrix, for example a
+  `P` with finite-difference noise below zero on its diagonal; pass
+  `check_psd=False` if you know it is convex.
+- With `hessian_approximation=limited-memory`, an `.nl` model that converged
+  to a saddle or a maximum reported it as optimal. `neg_curv_escapes` now
+  evaluates the model's exact Hessian once at the converged point and leaves
+  a point with negative curvature, as the exact-Hessian solve already did
+  (gh#1405). A model given by callbacks is unchanged: its Hessian is never
+  called under `limited-memory`, so it can still stop at a saddle.
+- An escape from a saddle reached through very small steps ended one
+  iteration later as "steps too small" and reported the saddle (gh#1405).
+- `algorithm=active-set-sqp` with `obj_scaling_factor` reported the scaled
+  objective, `−0.021` for `−2.1e-8` (gh#1405).
 - `nlp_scaling_method=curvature-based` ignored `obj_scaling_factor` (and the
   model's objective `scaling_factor` suffix) when choosing its factors, so
   a large one, such as `1e8` on the same model, ended at the saddle with a

@@ -32,15 +32,16 @@ pub trait HessianUpdater {
     /// questions (gh#823 review, finding 1, reported by @srikanth-gm): "is
     /// this the exact Hessian?" and "can this be re-evaluated at the current
     /// iterate?". The negative-curvature probe only ever needed the second.
-    /// Answering it with the first is safe for the limited-memory updater —
-    /// BFGS keeps `B` positive definite, so the probe declines at `δ_x = 0`
-    /// and declining is correct — but it is *not* safe for a finite-difference
-    /// Hessian, which carries genuine negative curvature and was being judged
-    /// one iterate stale. The measured symptom is a stationary maximum
-    /// reported as optimal, where the exact path escapes it.
+    /// The limited-memory updater answers `None` here: its `B` is positive
+    /// definite and says nothing about the model, so the probe reads the
+    /// model's own Hessian when POUNCE derives it (gh#1405). The first
+    /// question is also the wrong one for a finite-difference Hessian, which
+    /// carries genuine negative curvature and was being judged one iterate
+    /// stale. The measured symptom is a stationary maximum reported as
+    /// optimal, where the exact path escapes it.
     ///
-    /// Returning `None` keeps the previous behaviour: the probe runs against
-    /// whatever `data.w` holds. That is the right answer for a history-carrying
+    /// Returning `None` leaves the probe the model's own Hessian, or failing
+    /// that `data.w`. That is the right answer for a history-carrying
     /// quasi-Newton `B`, where there is nothing to re-evaluate — recomputing
     /// would hand the updater a zero-length curvature pair to skip and count
     /// against `limited_memory_max_skipping`.

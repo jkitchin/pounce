@@ -299,6 +299,22 @@ pub trait TNLP {
         crate::constant_derivatives::DerivativeProofs::default()
     }
 
+    /// Does POUNCE derive [`Self::eval_h`] itself from the model's algebra,
+    /// rather than call something the user wrote?
+    ///
+    /// A caller who sets `hessian_approximation=limited-memory` on a model
+    /// with callbacks has said not to call `eval_h` (gh#698): the callback may
+    /// be expensive, wrong, or a stub. A model that answers `true` here has no
+    /// such callback, and a limited-memory solve may read its Hessian for the
+    /// two things a quasi-Newton matrix cannot show: that a converged point is
+    /// a saddle, and that a block of the objective is below `tol` (gh#1405).
+    ///
+    /// The default is `false`. A decorator whose `eval_h` is built from the
+    /// inner one should forward this.
+    fn hessian_from_algebra(&self) -> bool {
+        false
+    }
+
     /// Does [`Self::intermediate_callback`] do anything with its payload?
     ///
     /// The algorithm assembles an [`IterStats`] for every fire, and on a

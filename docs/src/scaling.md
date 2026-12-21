@@ -105,8 +105,8 @@ converges `x0` and stops at the saddle `x2 = 0`, and the result reads
 `Optimal Solution Found`. Nothing in the run is wrong by its own measure;
 the small block was never seen.
 
-Under the default `gradient-based` scaling with an exact Hessian, POUNCE
-reads the diagonal of the objective Hessian before the solve. It acts
+Under the default `gradient-based` scaling, when the model supplies an
+exact Hessian, POUNCE reads the diagonal of the objective Hessian before the solve. It acts
 when two things hold:
 
 * its nonzero entries span more than `hessian_diagonal_scaling_span`
@@ -158,12 +158,22 @@ When it does **not** act:
   the larger reading. A quartic term at a start of `1e-7` has curvature
   `1e-14` there and order one a step away, so it does not count as small.
 * **Fixed variables**, and entries that are exactly zero, are left out.
-* **No exact Hessian.** Under `hessian_approximation=limited-memory` there
-  is no diagonal to read, and the trigger does nothing.
-* **Active-set SQP.** `algorithm=active-set-sqp` does no gradient-based
-  scaling, and this is part of it.
-* **Any other `nlp_scaling_method`.** `user-scaling` and `curvature-based`
-  are the caller's choice of scaling and are not overridden.
+* **No exact Hessian.** If the model supplies none, there is no diagonal
+  to read. Under `hessian_approximation=limited-memory` a Hessian you wrote
+  as a callback is never called, so this does nothing there. An `.nl`
+  model's Hessian is derived by POUNCE, and is still read once or twice
+  before the solve; the solve itself stays quasi-Newton.
+* **`user-scaling`** is the caller's choice and is not overridden.
+
+Two other paths use the same measurement differently:
+
+* **Active-set SQP** (`algorithm=active-set-sqp`) looks at the span during
+  the solve, not before it, and restarts from the starting point with the
+  factors above when the span is too wide. The size test does not apply
+  there. A Hessian that is not constant has to show the wide span at two
+  successive iterates first.
+* **`curvature-based`** computes its own per-variable factors and takes
+  only `σ` from here, when both conditions hold (see below).
 
 Set `hessian_diagonal_scaling=no` to turn it off, or raise
 `hessian_diagonal_scaling_span` to make it act only on wider spans.
@@ -178,7 +188,8 @@ applied but does not count, so it cannot set the trigger off.
 the objective *after* `obj_scaling_factor` and the model's own objective
 `scaling_factor` suffix. If the model also carries a `scaling_factor`
 suffix on every variable, those override the computed factors, and a large
-objective factor on top of them can still stop at a saddle.
+objective factor on top of them can still stop at a saddle. Drop the
+suffixes or lower the factor.
 
 ### `curvature-based`
 
@@ -193,9 +204,13 @@ modeller happened to start. Two stages, both from
    `Q_i` against its own column scaling;
 2. a per-row `e_i = 1 / max(‖D Q_i D‖_∞, ‖D a_i‖_∞, |b_i|)`.
 
-No objective factor is added to yours: the Ruiz pass already anchors
-the Hessian block against the constraint blocks, and shrinking it below the
-constraint scale costs strong convexity.
+As a rule no objective factor is added to yours: the Ruiz pass already
+anchors the Hessian block against the constraint blocks, and shrinking it
+below the constraint scale costs strong convexity. The exception is a
+[mixed-scale objective](#mixed-scale-objectives-hessian_diagonal_scaling),
+where a whole block would stay below `tol`. There the objective is
+multiplied by `σ ≥ 1`, which only raises it. `hessian_diagonal_scaling=no`
+turns that off.
 
 ```sh
 pounce model.nl model.sol nlp_scaling_method=curvature-based

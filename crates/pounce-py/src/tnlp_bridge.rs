@@ -529,6 +529,14 @@ impl TNLP for PyTnlp {
         }
     }
 
+    // A Python `hessian` method is the user's own code; an `NlProblem` has none.
+    fn hessian_from_algebra(&self) -> bool {
+        self.state
+            .native
+            .as_ref()
+            .is_some_and(|nt| nt.tnlp.hessian_from_algebra())
+    }
+
     // An `NlProblem` fires only an `intermediate` attached to it; without
     // one there is nothing to fire, and the stats build is skipped as the
     // CLI skips it (gh#965).

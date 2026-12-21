@@ -89,6 +89,7 @@ use std::collections::BTreeMap;
 
 use crate::nl_reader::NlProblem;
 use pounce_common::types::{Number, lower_bound_present, upper_bound_present};
+use pounce_nlp::scaling_tnlp::plan_from_hessian_diagonal;
 
 /// Ruiz sweeps over `K̂`. Matches `pounce_convex::equilibrate`'s
 /// `RUIZ_SWEEPS`: Ruiz converges geometrically and a handful of passes
@@ -210,6 +211,10 @@ pub struct CurvatureScaling {
     /// Per-row factors `eᵢ`, multiplying the row exactly as
     /// gradient-based scaling's `c_scale` / `d_scale` do.
     pub g: Vec<Number>,
+    /// Objective factor served beside them, `1` unless
+    /// [`curvature_scaling_lifted`] found a block below the solver's
+    /// resolution (gh#1405).
+    pub obj: Number,
     /// Whether the model this was computed from actually carries a nonzero
     /// second-order coefficient — in the objective's `P` or in some row's
     /// `Qᵢ`.
@@ -247,7 +252,8 @@ struct QuadRow {
 /// the solver multiply afterwards left the whole curvature at `u` instead of
 /// one, and `obj_scaling_factor=1e8` stopped at the saddle of the gh#1405
 /// model. The factor itself stays the user's: it is applied once, by the
-/// solver, and no objective factor is emitted here. `1.0` when there is none;
+/// solver, and no objective factor is emitted here (that is
+/// [`curvature_scaling_lifted`]). `1.0` when there is none;
 /// a zero or non-finite one is read as `1.0`.
 pub fn curvature_scaling(prob: &NlProblem, obj_factor: Number) -> Option<CurvatureScaling> {
     let u = match obj_factor.abs() {
@@ -385,6 +391,7 @@ pub fn curvature_scaling(prob: &NlProblem, obj_factor: Number) -> Option<Curvatu
     Some(CurvatureScaling {
         x: d.iter().map(|v| 1.0 / v).collect(),
         g,
+        obj: 1.0,
         // Nonzero, not merely present: `analyze_quadratic_full` reports the
         // support it found, and a stored explicit zero is not curvature.
         quadratic: obj_hess
@@ -392,6 +399,48 @@ pub fn curvature_scaling(prob: &NlProblem, obj_factor: Number) -> Option<Curvatu
             .chain(rows.iter().flat_map(|r| r.hess.values()))
             .any(|v| *v != 0.0),
     })
+}
+
+/// [`curvature_scaling`], plus an objective factor when the objective needs
+/// one (gh#1405).
+///
+/// Per-variable factors make the KKT matrix well scaled, but the objective
+/// keeps its own size, and the solver stops once the optimality error is
+/// below `tol`. A block whose whole contribution is smaller than that is
+/// never optimized: at `1e-10` beside a block at `1e3` the solve stopped at a
+/// saddle. No choice of `D` changes that; the objective has to be multiplied.
+///
+/// `limits` is `(span, small)`, the two thresholds of
+/// `hessian_diagonal_scaling`, or `None` when that option is off. The factor
+/// comes from [`plan_from_hessian_diagonal`], so this method and
+/// `gradient-based` act on the same models. The per-variable factors are then
+/// computed for the objective as multiplied.
+pub fn curvature_scaling_lifted(
+    prob: &NlProblem,
+    obj_factor: Number,
+    limits: Option<(Number, Number)>,
+) -> Option<CurvatureScaling> {
+    let lift = limits
+        .and_then(|(span, small)| {
+            let (hess, _, _) = prob.obj_nonlinear.analyze_quadratic_full()?;
+            let mut diag = vec![0.0; prob.n];
+            for (&(r, c), v) in &hess {
+                if r == c {
+                    diag[r] = (obj_factor * v).abs();
+                }
+            }
+            let free: Vec<bool> = prob
+                .x_l
+                .iter()
+                .zip(&prob.x_u)
+                .map(|(l, u)| l != u)
+                .collect();
+            plan_from_hessian_diagonal(&diag, &free, span, small)
+        })
+        .map_or(1.0, |plan| plan.obj_factor);
+    let mut sc = curvature_scaling(prob, obj_factor * lift)?;
+    sc.obj = lift;
+    Some(sc)
 }
 
 #[cfg(test)]
@@ -699,5 +748,72 @@ G0 1
         for u in [0.0, f64::NAN, f64::INFINITY] {
             assert_eq!(factors(qp, u), base, "u={u:e}");
         }
+    }
+
+    /// gh#1405: an objective factor is added only when a variable's curvature
+    /// is both far below another's and too small for the solver to resolve.
+    #[test]
+    fn the_objective_factor_needs_a_wide_span_and_a_small_block() {
+        // `min a·x₀² + b·x₁²`
+        let model = |a: f64, b: f64| {
+            let nl = format!(
+                "g3 1 1 0
+ 2 0 1 0 0
+ 0 1
+ 0 0
+ 0 2 0
+ 0 0 0 1
+ 0 0 0 0 0
+ 0 2
+ 0 0
+ 0 0 0 0 0
+O0 0
+o0
+o2
+n{a:e}
+o5
+v0
+n2
+o2
+n{b:e}
+o5
+v1
+n2
+b
+0 -1 1
+0 -1 1
+k1
+0
+G0 2
+0 0
+1 0
+"
+            );
+            parse_nl_text(&nl).expect("parse")
+        };
+        let limits = Some((1e8, 1e-7));
+        let lift = |a, b, u, limits| {
+            curvature_scaling_lifted(&model(a, b), u, limits)
+                .expect("quadratic")
+                .obj
+        };
+        // Wide and small: `1e-2 / (2·1e-10)`.
+        let fired = lift(1e3, 1e-10, 1.0, limits);
+        assert!((fired / 5e7 - 1.0).abs() < 1e-9, "{fired:e}");
+        assert_eq!(lift(1e12, 1.0, 1.0, limits), 1.0, "wide, not small");
+        assert_eq!(lift(1e-3, 1e-10, 1.0, limits), 1.0, "small, not wide");
+        assert_eq!(lift(1e3, 1e-10, 1.0, None), 1.0, "option off");
+        assert_eq!(lift(1e3, 1e-10, 1e8, limits), 1.0, "user factor suffices");
+        // What the user's own factor leaves over is all that is added.
+        let rest = lift(1e3, 1e-10, 1e2, limits);
+        assert!((rest / 5e5 - 1.0).abs() < 1e-9, "{rest:e}");
+
+        // Not fired: the per-variable factors are the plain ones.
+        let m = model(1e-3, 1e-10);
+        let plain = curvature_scaling(&m, 1.0).expect("quadratic").x;
+        let same = curvature_scaling_lifted(&m, 1.0, limits)
+            .expect("quadratic")
+            .x;
+        assert_eq!(plain, same);
     }
 }
