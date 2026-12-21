@@ -16,7 +16,9 @@
 //! plumbing, and are what a caller that already holds a `QpProblem` uses.
 
 use crate::ipm::QpOptions;
-use crate::presolve::{ImpliedBounds, PresolveOutcome, PresolveStats, presolve_for};
+use crate::presolve::{
+    ImpliedBounds, PresolveOutcome, PresolveStats, confirm_unbounded, presolve_for,
+};
 use crate::qp::{QpProblem, QpSolution, QpStatus};
 use pounce_qp::HessianInertia;
 use std::fmt;
@@ -231,10 +233,14 @@ pub struct PresolveReport {
 /// after presolve is what the solve gets.
 ///
 /// A presolve verdict (`infeasible`, `unbounded`) returns a zero point of the
-/// original dimensions with that status and runs no engine.
+/// original dimensions with that status. `infeasible` runs no engine.
+/// `unbounded` holds only if the problem is feasible, so unless presolve
+/// settles that too, `solve` runs once on the rows without the objective
+/// (gh#1410, [`confirm_unbounded`]); a problem it proves empty is reported
+/// `infeasible`, with the ray in the solution's multipliers.
 pub fn solve_presolved<S>(prob: &QpProblem, o: &QpOptions, solve: S) -> (QpSolution, PresolveReport)
 where
-    S: FnOnce(&QpProblem, &QpOptions) -> QpSolution,
+    S: FnMut(&QpProblem, &QpOptions) -> QpSolution,
 {
     let (sol, report, _) = solve_presolved_with_ray(prob, o, solve);
     (sol, report)
@@ -248,10 +254,10 @@ where
 pub fn solve_presolved_with_ray<S>(
     prob: &QpProblem,
     o: &QpOptions,
-    solve: S,
+    mut solve: S,
 ) -> (QpSolution, PresolveReport, Option<(Vec<f64>, Vec<f64>)>)
 where
-    S: FnOnce(&QpProblem, &QpOptions) -> QpSolution,
+    S: FnMut(&QpProblem, &QpOptions) -> QpSolution,
 {
     let t0 = std::time::Instant::now();
     let trivial = |status| QpSolution {
@@ -295,15 +301,40 @@ where
             },
             None,
         ),
-        PresolveOutcome::Unbounded => (
-            trivial(QpStatus::DualInfeasible),
-            PresolveReport {
-                outcome: "unbounded",
+        PresolveOutcome::Unbounded => {
+            let check = confirm_unbounded(
+                prob,
+                |twin| presolve_for(twin, deadline, ImpliedBounds::Drop, o),
+                |p, _| {
+                    let time_limit = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
+                    solve(p, &feasibility_options(o, time_limit))
+                },
+            );
+            let (outcome, reason) = match check.infeasible {
+                Some(why) => ("infeasible", why),
+                None => (
+                    "unbounded",
+                    "a free column with a nonzero objective coefficient".to_string(),
+                ),
+            };
+            let report = PresolveReport {
+                outcome,
                 stats: None,
-                reason: Some("a free column with a nonzero objective coefficient".to_string()),
-            },
-            None,
-        ),
+                reason: Some(reason),
+            };
+            (check.sol, report, None)
+        }
+    }
+}
+
+/// `o` for the objective-free solve of [`confirm_unbounded`]: no objective
+/// constant to normalize by and no vertex to cross over to.
+pub fn feasibility_options(o: &QpOptions, time_limit: Option<std::time::Duration>) -> QpOptions {
+    QpOptions {
+        obj_constant: 0.0,
+        crossover: false,
+        time_limit,
+        ..*o
     }
 }
 

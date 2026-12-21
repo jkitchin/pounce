@@ -9,6 +9,21 @@ changes.
 
 ## [Unreleased]
 
+### Fixed
+- An infeasible LP, QP or conic model is no longer reported as unbounded
+  because it has a free improving column (gh#1410). Presolve stops at such a
+  column, but the column proves unboundedness only if some point satisfies the
+  rows: `min -w` over `x + y >= 2`, `x + y <= 1` ended 300 instead of 200.
+  Every frontend now settles feasibility first, by presolving and if need be
+  solving the same model without its objective. A model that is unbounded pays
+  for that one extra solve, unless it has no rows.
+- `solve_qp`'s `primal_infeasible` now comes with a Farkas certificate that
+  verifies on the models of gh#1411. When a model is infeasible and also has
+  an improving direction, the solver discarded the ray that proved
+  infeasibility; when its own ray was too inexact, it reported that one. It
+  now keeps the first, and re-solves for the second, taking the new ray only
+  if it verifies.
+
 ## [0.23.0] - 2026-12-20
 
 ### Added

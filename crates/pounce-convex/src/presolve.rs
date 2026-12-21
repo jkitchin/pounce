@@ -30,8 +30,9 @@
 //! - **Empty/free-column elimination**: a variable absent from `P`, `A`,
 //!   and `G` is free and unconstrained, so its only objective effect is
 //!   `c_k x_k`. If `c_k = 0` the variable is irrelevant (set to 0, drop);
-//!   if `c_k ≠ 0` the problem is unbounded below (detected as
-//!   [`PresolveOutcome::Unbounded`]).
+//!   if `c_k ≠ 0` the problem is unbounded below **provided it is feasible**
+//!   (detected as [`PresolveOutcome::Unbounded`]; [`confirm_unbounded`]
+//!   settles the proviso).
 //! - **Parallel-row removal** (equality / inequality): rows that are
 //!   **scalar multiples** of one another (after substitution) — exact
 //!   duplicates being the unit-scale case — are redundant or expose
@@ -248,8 +249,11 @@ pub enum PresolveOutcome {
     /// equality rows with different right-hand sides). Carries the screen
     /// that fired and what it tripped on — see [`InfeasibleTrigger`].
     Infeasible(InfeasibleTrigger),
-    /// Presolve proved the problem unbounded below (a free column with a
-    /// nonzero objective coefficient).
+    /// A column in no row and not in `P` can improve the objective without
+    /// limit, so the problem is unbounded below **if it is feasible at all**.
+    /// Presolve stops here without having examined the remaining rows
+    /// (gh#1410): pass this outcome through [`confirm_unbounded`] before
+    /// reporting `DualInfeasible`.
     Unbounded,
 }
 
@@ -5827,17 +5831,176 @@ fn polish_bound_multipliers(orig: &QpProblem, sol: &mut QpSolution) {
     }
 }
 
+/// `prob` without its objective: the same rows and the same box. It is
+/// infeasible exactly when `prob` is, its Farkas rays are `prob`'s, and with
+/// `c = 0`, `P = 0` it can never be unbounded.
+pub fn objective_free_twin(prob: &QpProblem) -> QpProblem {
+    QpProblem {
+        p_lower: Vec::new(),
+        c: vec![0.0; prob.n],
+        ..prob.clone()
+    }
+}
+
+/// What [`confirm_unbounded`] found.
+#[derive(Debug, Clone)]
+pub struct UnboundedCheck {
+    /// The answer to report, in the original space. `DualInfeasible` when the
+    /// unboundedness stands, `PrimalInfeasible` when no point is feasible, or
+    /// `TimeLimit` when the budget ran out before that was settled. The point
+    /// is zero, as for every presolve verdict; an infeasible answer the engine
+    /// proved carries its Farkas ray in `(y, z, z_lb, z_ub)`. `iters` counts
+    /// the feasibility solve, if one ran.
+    pub sol: QpSolution,
+    /// Why the problem is infeasible; `None` unless `sol` says it is.
+    pub infeasible: Option<String>,
+}
+
+/// Settle [`PresolveOutcome::Unbounded`]: is `prob` feasible? (gh#1410)
+///
+/// A free improving column proves unboundedness only over a nonempty feasible
+/// set. On `min −w  s.t.  x + y ≥ 2, x + y ≤ 1` the column `w` improves
+/// forever and there is no point to improve from; the answer is infeasible,
+/// as the engines report it without presolve.
+///
+/// The question is asked of the [`objective_free_twin`]. `presolve` reduces it
+/// and `solve(problem, ps)` runs the caller's engine: on the reduction, with
+/// `ps = Some(_)`, only if presolve left rows to decide. A problem with no
+/// rows over a nonempty box is feasible and costs no solve.
+///
+/// The reduction's word for *feasible* is checked, not taken: the postsolved
+/// point must satisfy the rows and box of `prob`. When it does not, `solve`
+/// runs on the unreduced twin, with `ps = None`. Presolve can discard an
+/// infeasibility trigger its confirming pass does not reproduce
+/// ([`Presolve::discarded_infeasibility`]) and reduce an infeasible problem to
+/// an empty one.
+///
+/// Anything but a proof of infeasibility leaves the verdict unbounded, except
+/// a time limit, which is reported as one.
+pub fn confirm_unbounded<P, S>(prob: &QpProblem, presolve: P, mut solve: S) -> UnboundedCheck
+where
+    P: FnOnce(&QpProblem) -> PresolveOutcome,
+    S: FnMut(&QpProblem, Option<&Presolve>) -> QpSolution,
+{
+    let empty = |p: &QpProblem, status| {
+        crate::active_set::empty_solution(p.n, p.m_eq(), p.m_ineq(), status)
+    };
+    let feasible_so_unbounded = |iters| UnboundedCheck {
+        sol: QpSolution {
+            iters,
+            ..empty(prob, QpStatus::DualInfeasible)
+        },
+        infeasible: None,
+    };
+    // A presolve verdict has no HSDE run behind it; `solve` may record one.
+    crate::hsde_scalars::clear();
+    let twin = objective_free_twin(prob);
+    let ps = match presolve(&twin) {
+        PresolveOutcome::Infeasible(trigger) => {
+            return UnboundedCheck {
+                sol: empty(prob, QpStatus::PrimalInfeasible),
+                infeasible: Some(trigger.to_string()),
+            };
+        }
+        // Not reachable with `c = 0`; nothing was learned about feasibility.
+        PresolveOutcome::Unbounded => return feasible_so_unbounded(0),
+        PresolveOutcome::Reduced(ps) => ps,
+    };
+    let r = &ps.reduced;
+    let no_rows = r.m_eq() == 0 && r.m_ineq() == 0;
+    let red = if no_rows && (0..r.n).all(|j| r.lb_of(j) <= r.ub_of(j)) {
+        QpSolution {
+            x: (0..r.n)
+                .map(|j| 0.0_f64.max(r.lb_of(j)).min(r.ub_of(j)))
+                .collect(),
+            ..empty(r, QpStatus::Optimal)
+        }
+    } else {
+        solve(r, Some(&ps))
+    };
+    let mut iters = red.iters;
+    let mut last = red.status;
+    let mut ray = None;
+    if last == QpStatus::PrimalInfeasible {
+        let (y, z) = ps.postsolve_farkas(&red);
+        ray = Some((y, z, red.iterates));
+    } else if last != QpStatus::TimeLimit && !satisfies_rows_and_box(&twin, &ps.postsolve(&red).x) {
+        let full = solve(&twin, None);
+        iters += full.iters;
+        last = full.status;
+        if last == QpStatus::PrimalInfeasible {
+            ray = Some((full.y, full.z, full.iterates));
+        }
+    }
+    if let Some((y, z, iterates)) = ray {
+        let (z_lb, z_ub) = crate::certificate::farkas_bound_multipliers(prob, &y, &z);
+        return UnboundedCheck {
+            sol: QpSolution {
+                y,
+                z,
+                z_lb,
+                z_ub,
+                iters,
+                iterates,
+                ..empty(prob, QpStatus::PrimalInfeasible)
+            },
+            infeasible: Some("the rows and bounds admit no point, whatever the objective".into()),
+        };
+    }
+    // The feasibility solve's `tau`/`kappa` say nothing about unboundedness.
+    crate::hsde_scalars::clear();
+    if last == QpStatus::TimeLimit {
+        return UnboundedCheck {
+            sol: QpSolution {
+                iters,
+                ..empty(prob, QpStatus::TimeLimit)
+            },
+            infeasible: None,
+        };
+    }
+    feasible_so_unbounded(iters)
+}
+
+/// Whether `x` satisfies the orthant rows and box of `prob` to
+/// `1e-6 · (1 + |rhs| + Σ|aᵢⱼxⱼ|)` per row. Rows of a non-orthant cone are read
+/// as orthant rows, so a cone-feasible point can be refused; the cost is the
+/// unreduced solve in [`confirm_unbounded`], not a verdict.
+fn satisfies_rows_and_box(prob: &QpProblem, x: &[f64]) -> bool {
+    const TOL: f64 = 1e-6;
+    let activity = |entries: &[Triplet], m: usize| {
+        let mut sums = vec![(0.0_f64, 0.0_f64); m];
+        for t in entries {
+            let v = t.val * x[t.col];
+            sums[t.row].0 += v;
+            sums[t.row].1 += v.abs();
+        }
+        sums
+    };
+    x.iter().enumerate().all(|(j, &v)| {
+        let tol = TOL * (1.0 + v.abs());
+        v >= prob.lb_of(j) - tol && v <= prob.ub_of(j) + tol
+    }) && activity(&prob.a, prob.m_eq())
+        .iter()
+        .zip(&prob.b)
+        .all(|(&(s, mag), &b)| (s - b).abs() <= TOL * (1.0 + b.abs() + mag))
+        && activity(&prob.g, prob.m_ineq())
+            .iter()
+            .zip(&prob.h)
+            .all(|(&(s, mag), &h)| s - h <= TOL * (1.0 + h.abs() + mag))
+}
+
 /// Convenience: presolve, solve the reduced problem with `solve`, and
 /// postsolve — returning a solution in the *original* problem space. On a
-/// presolve-detected infeasibility / unboundedness, returns the matching
-/// status without invoking the solver.
+/// presolve-detected infeasibility, returns the matching status without
+/// invoking the solver. On a presolve-detected unboundedness `solve` runs at
+/// most once, on the feasibility question ([`confirm_unbounded`]).
 ///
 /// The closure's options are not visible here, so an LP is folded even if the
 /// closure runs crossover, and the point that comes back is then not a vertex.
 /// Use [`presolve_for`] for that solve.
-pub fn solve_with_presolve<S>(prob: &QpProblem, solve: S) -> QpSolution
+pub fn solve_with_presolve<S>(prob: &QpProblem, mut solve: S) -> QpSolution
 where
-    S: FnOnce(&QpProblem) -> QpSolution,
+    S: FnMut(&QpProblem) -> QpSolution,
 {
     let trivial = |status| QpSolution {
         status,
@@ -5852,7 +6015,7 @@ where
     };
     match presolve(prob) {
         PresolveOutcome::Infeasible(_) => trivial(QpStatus::PrimalInfeasible),
-        PresolveOutcome::Unbounded => trivial(QpStatus::DualInfeasible),
+        PresolveOutcome::Unbounded => confirm_unbounded(prob, presolve, |p, _| solve(p)).sol,
         PresolveOutcome::Reduced(ps) => {
             let red = solve(&ps.reduced);
             ps.postsolve(&red)

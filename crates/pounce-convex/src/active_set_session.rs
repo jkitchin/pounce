@@ -90,7 +90,9 @@ use crate::active_set::{
     is_conclusive, is_solved, resolve_presolved_failure, solve_qp_active_set_attempt,
 };
 use crate::ipm::QpOptions;
-use crate::presolve::{ImpliedBounds, PresolveOutcome, PresolveStats, presolve_until_with};
+use crate::presolve::{
+    ImpliedBounds, PresolveOutcome, PresolveStats, confirm_unbounded, presolve_until_with,
+};
 use crate::qp::{BoxScreen, QpProblem, QpSolution, QpStatus, screen_variable_box};
 
 /// A persistent active-set solve over convex [`QpProblem`]s.
@@ -192,9 +194,13 @@ pub enum PresolveNote {
         /// (gh #523). Names the screen that misfired.
         discarded_infeasibility: Option<String>,
     },
-    /// Presolve proved the problem primal-infeasible; no solve ran.
+    /// Presolve proved the problem primal-infeasible. No solve ran, unless
+    /// presolve first found an improving free column and an objective-free
+    /// solve then proved the rows infeasible (gh#1410).
     Infeasible { trigger: String },
-    /// Presolve proved the problem unbounded below; no solve ran.
+    /// Presolve found a free column that improves the objective without limit,
+    /// and the rows were not proved infeasible. An objective-free solve ran if
+    /// presolve left any rows to check.
     Unbounded,
 }
 
@@ -394,8 +400,20 @@ impl ActiveSetSession {
                 self.conclude_without_solving(prob, QpStatus::PrimalInfeasible)
             }
             PresolveOutcome::Unbounded => {
-                self.last_presolve = PresolveNote::Unbounded;
-                self.conclude_without_solving(prob, QpStatus::DualInfeasible)
+                self.last_reuse = Reuse::NoSolve;
+                let check = confirm_unbounded(
+                    prob,
+                    |twin| presolve_until_with(twin, None, ImpliedBounds::Keep),
+                    |p, _| self.solve_engine(p, 0.0, false),
+                );
+                // The pair of an objective-free solve is no start for the
+                // caller's next problem.
+                self.prev = None;
+                self.last_presolve = match check.infeasible {
+                    Some(trigger) => PresolveNote::Infeasible { trigger },
+                    None => PresolveNote::Unbounded,
+                };
+                check.sol
             }
         }
     }

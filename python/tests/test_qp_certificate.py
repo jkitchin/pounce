@@ -154,3 +154,37 @@ def test_feasible_sliver_has_no_certificate():
         res = solve_qp(np.eye(2), [-1.0, 0.0], G=G, h=h, lb=[0, 0], qp_presolve=presolve)
         assert res.success, res.status
         assert res.certificate is None
+
+
+@pytest.mark.parametrize("presolve", [False, True])
+@pytest.mark.parametrize("method", ["ipm", "active-set"])
+@pytest.mark.parametrize(
+    "c, G, h, lb",
+    [
+        # gh#1410: x0 + x1 >= 2 and <= 1, beside a free improving column.
+        ([0, 0, -1], [[-1, -1, 0], [1, 1, 0]], [-2, 1], [0, 0, 0]),
+        # gh#1411: 2 x1 <= -1 over x1 >= 0; x0 is the improving direction.
+        ([-2, -1], [[0, 2], [0, -2]], [-1, 2], [0, 0]),
+        # Infeasible with no improving direction (x1 free).
+        ([-1, -1], [[2, 2], [0, -1]], [-3, -3], [0, -INF]),
+    ],
+)
+def test_infeasible_lp_with_an_objective_carries_a_farkas_certificate(
+    c, G, h, lb, method, presolve
+):
+    m = {k: np.array(v, dtype=float) for k, v in dict(c=c, G=G, h=h, lb=lb).items()}
+    res = solve_qp(None, m["c"], G=m["G"], h=m["h"], lb=m["lb"], method=method, qp_presolve=presolve)
+    assert res.status == "primal_infeasible"
+    check_farkas(m, res.certificate)
+    # The multipliers of the result itself are that ray, too.
+    z = np.asarray(res.z)
+    if np.any(z):
+        q = m["G"].T @ z / np.max(np.abs(z))
+        assert np.all(q[~np.isfinite(m["lb"])] <= 1e-4)
+        assert np.all(q >= -1e-4)
+
+
+def test_feasible_rows_leave_a_free_improving_column_unbounded():
+    G = np.array([[-1.0, -1.0, 0.0], [1.0, 1.0, 0.0]])
+    res = solve_qp(None, [0.0, 0.0, -1.0], G=G, h=[-1.0, 2.0], lb=[0, 0, 0])
+    assert res.status == "dual_infeasible"

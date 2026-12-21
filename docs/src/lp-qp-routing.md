@@ -179,8 +179,11 @@ POUNCE (LP IPM, pounce-convex): Optimal Solution Found.
 ## Presolve
 
 Before the convex interior-point solve, POUNCE runs a **presolve** pass
-that shrinks the problem and can detect trivial infeasibility or
-unboundedness without solving. It removes empty, duplicate, and
+that shrinks the problem and can detect trivial infeasibility without
+solving. A column that improves the objective without limit makes the model
+unbounded only if some point is feasible, so before reporting unbounded POUNCE
+also checks feasibility, solving the model without its objective when presolve
+cannot settle it. Presolve removes empty, duplicate, and
 activity-redundant rows; fixes and substitutes structural columns
 (singleton-row fixings, free columns, free column singletons); **folds
 away two-variable equality rows** (below); and recovers both the primal
