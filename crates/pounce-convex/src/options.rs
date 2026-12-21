@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use pounce_common::{OptionsList, SolverException, option_invalid};
 
-use crate::QpOptions;
+use crate::{KktColElim, QpOptions};
 
 impl QpOptions {
     /// Build convex-IPM options from a registered [`OptionsList`].
@@ -127,6 +127,17 @@ impl QpOptions {
         if explicitly_set {
             parsed.kkt_row_elim = options.get_bool_value("qp_kkt_row_elim", "")?.0;
         }
+        let (mode, explicitly_set) = options.get_string_value("qp_kkt_col_elim", "")?;
+        if explicitly_set {
+            parsed.kkt_col_elim = match mode.to_ascii_lowercase().as_str() {
+                "auto" => KktColElim::Auto,
+                "yes" => KktColElim::Yes,
+                "no" => KktColElim::No,
+                _ => {
+                    return Err(option_invalid("qp_kkt_col_elim", "must be auto, yes or no"));
+                }
+            };
+        }
 
         Ok(parsed)
     }
@@ -204,6 +215,7 @@ mod tests {
         assert_eq!(parsed.crossover, defaults.crossover);
         assert_eq!(parsed.gondzio_max_corr, defaults.gondzio_max_corr);
         assert_eq!(parsed.kkt_row_elim, defaults.kkt_row_elim);
+        assert_eq!(parsed.kkt_col_elim, defaults.kkt_col_elim);
     }
 
     #[test]
@@ -221,6 +233,7 @@ mod tests {
         set_str(&mut options, "qp_equilibrate", "no");
         set_str(&mut options, "qp_crossover", "yes");
         set_str(&mut options, "qp_kkt_row_elim", "no");
+        set_str(&mut options, "qp_kkt_col_elim", "yes");
 
         let parsed = QpOptions::try_from_options_list(&options).unwrap();
         assert_eq!(parsed.max_iter, 0);
@@ -235,6 +248,7 @@ mod tests {
         assert!(!parsed.equilibrate);
         assert!(parsed.crossover);
         assert!(!parsed.kkt_row_elim);
+        assert_eq!(parsed.kkt_col_elim, KktColElim::Yes);
     }
 
     #[test]

@@ -401,6 +401,7 @@ pub fn build_plan(input: &PlanInput<'_>, cfg: &PlanConfig) -> EliminationPlan {
     }
 
     let mut terms: Vec<(usize, Number)> = Vec::new();
+    let mut slot_of = vec![0usize; n];
     for pass in 0..cfg.max_passes.max(1) {
         let mut changed = false;
         report.passes = pass + 1;
@@ -427,10 +428,7 @@ pub fn build_plan(input: &PlanInput<'_>, cfg: &PlanConfig) -> EliminationPlan {
                     Some(c) => rhs -= a * (ra * c + rb),
                     None => {
                         rhs -= a * rb;
-                        match terms.iter_mut().find(|(v, _)| *v == root) {
-                            Some(slot) => slot.1 += a * ra,
-                            None => terms.push((root, a * ra)),
-                        }
+                        add_term(&mut terms, &mut slot_of, root, a * ra);
                     }
                 }
             }
@@ -745,6 +743,22 @@ fn finish(
     }
 }
 
+/// Add `v` to `var`'s term, appending one if it has none yet.
+///
+/// `slot_of[var]` is where `var` was last put, and holds only while that entry
+/// of `terms` is `var`'s, so clearing `terms` for the next row is enough.
+/// Searching `terms` instead made a row cost its length squared: 1 s a call on
+/// a 200 x 250 000 LP that has nothing to aggregate (gh#1407).
+fn add_term(terms: &mut Vec<(usize, Number)>, slot_of: &mut [usize], var: usize, v: Number) {
+    match terms.get_mut(slot_of[var]) {
+        Some(slot) if slot.0 == var => slot.1 += v,
+        _ => {
+            slot_of[var] = terms.len();
+            terms.push((var, v));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,6 +845,40 @@ mod tests {
                 f.g_l[r]
             );
         }
+    }
+
+    /// Row after row through one `slot_of`, against a plain search: the same
+    /// terms, order and sums, with repeats, exact cancellations and slots left
+    /// over from longer rows.
+    #[test]
+    fn add_term_matches_a_linear_search() {
+        let mut s = 7u64;
+        let mut next = |k: usize| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((s >> 33) as usize) % k
+        };
+        let n = 40;
+        let mut slot_of = vec![0usize; n];
+        let mut terms = Vec::new();
+        let (mut merged, mut cancelled, mut stale) = (0, 0, 0);
+        for _ in 0..500 {
+            terms.clear();
+            let mut want: Vec<(usize, Number)> = Vec::new();
+            for _ in 0..next(60) {
+                let (var, v) = (next(n), [1.0, -1.0, 0.1, 0.3, -2.5][next(5)]);
+                let held = want.iter().any(|t| t.0 == var);
+                merged += usize::from(held);
+                stale += usize::from(!held && slot_of[var] < terms.len());
+                match want.iter_mut().find(|t| t.0 == var) {
+                    Some(t) => t.1 += v,
+                    None => want.push((var, v)),
+                }
+                add_term(&mut terms, &mut slot_of, var, v);
+            }
+            cancelled += want.iter().filter(|t| t.1 == 0.0).count();
+            assert_eq!(terms, want);
+        }
+        assert!(merged > 0 && cancelled > 0 && stale > 0);
     }
 
     #[test]
