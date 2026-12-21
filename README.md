@@ -481,6 +481,8 @@ You can find an external benchmark of pounce at https://plato.asu.edu/ftp/ampl-n
 
 [Opyrability](https://github.com/CODES-group/opyrability#installation) now uses pounce as its default solver.
 
+[BoFire](https://github.com/experimental-design/bofire), a Bayesian optimization framework for real experiments, uses pounce by default to compute model-based designs of experiments, starting with version 0.6.0.
+
 [SiNDAE](https://github.com/llueg/SiNDAE)  — A Simultaneous Approach for Training Neural Differential-Algebraic Equations
 
 Devin Griffith has been creating a series of interactive optimization examples that use pounce:
