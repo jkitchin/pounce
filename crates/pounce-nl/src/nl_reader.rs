@@ -6545,6 +6545,8 @@ impl NlTnlp {
     /// [`crate::nl_scaling::curvature_scaling`] and serve them from
     /// [`TNLP::get_scaling_parameters`], so `nlp_scaling_method` reaches
     /// them through the channel it already has for user factors.
+    /// `obj_factor` is the `obj_scaling_factor` the solve will apply (`1.0`
+    /// for none).
     ///
     /// Returns `false` when the model is not one the scheme is defined for
     /// — some row or the objective is not degree ≤ 2, so no constant `Qᵢ`
@@ -6555,8 +6557,15 @@ impl NlTnlp {
     /// Costs one pass over every stored Hessian entry plus `RUIZ_SWEEPS`
     /// passes over the magnitude surrogates, and nothing at all for a solve
     /// that never calls it.
-    pub fn enable_curvature_scaling(&mut self) -> bool {
-        match crate::nl_scaling::curvature_scaling(&self.prob) {
+    pub fn enable_curvature_scaling(&mut self, obj_factor: Number) -> bool {
+        // An objective `scaling_factor` suffix is served beside these factors
+        // and multiplies the objective as well, so it is part of `u`.
+        let suffix = self.prob.suffixes.obj_real.get("scaling_factor");
+        let suffix = match suffix.and_then(|v| v.first().copied()) {
+            Some(v) if v != 0.0 => v,
+            _ => 1.0,
+        };
+        match crate::nl_scaling::curvature_scaling(&self.prob, obj_factor * suffix) {
             Some(sc) => {
                 self.curvature_scaling = Some(sc);
                 true
@@ -10328,7 +10337,7 @@ S1 2 sens_init_constr
         let baseline = {
             let p = parse_nl_text(WITH_CON_SUFFIX).expect("parse");
             let mut t = NlTnlp::new(p);
-            assert!(t.enable_curvature_scaling(), "an LP is degree ≤ 2");
+            assert!(t.enable_curvature_scaling(1.0), "an LP is degree ≤ 2");
             scaling_of(&mut t).5
         };
         assert!(
@@ -10341,7 +10350,7 @@ S1 2 sens_init_constr
         let nl = WITH_CON_SUFFIX.to_string() + "S5 1 scaling_factor\n0 7.0\n";
         let p = parse_nl_text(&nl).expect("parse");
         let mut t = NlTnlp::new(p);
-        assert!(t.enable_curvature_scaling());
+        assert!(t.enable_curvature_scaling(1.0));
         let (ok, _obj, use_x, _x, use_g, g) = scaling_of(&mut t);
         assert!(ok);
         assert!(use_g && use_x);
@@ -10393,7 +10402,7 @@ S1 2 sens_init_constr
     fn a_curvature_factor_counts_as_given() {
         let nl = WITH_CON_SUFFIX.to_string() + "S5 1 scaling_factor\n0 7.0\n";
         let mut t = NlTnlp::new(parse_nl_text(&nl).expect("parse"));
-        assert!(t.enable_curvature_scaling());
+        assert!(t.enable_curvature_scaling(1.0));
         assert_eq!(given_of(&mut t), [true, true]);
     }
 

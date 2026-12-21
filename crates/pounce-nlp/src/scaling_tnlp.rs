@@ -311,10 +311,11 @@ pub const HESSIAN_DIAG_OBJ_TARGET: Number = 1e-2;
 /// What [`hessian_diagonal_scaling`] decided.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HessianDiagScaling {
-    /// Per-variable factors `d_i = sqrt(σ·|H_ii|)`, `1` where `H_ii = 0`
+    /// Per-variable factors `d_i = sqrt(σ·u·|H_ii|)`, `1` where `H_ii = 0`
     /// or the variable is fixed.
     pub d: Vec<Number>,
-    /// The objective factor `σ = max(1, HESSIAN_DIAG_OBJ_TARGET / H_min)`.
+    /// The objective factor `σ = max(1, HESSIAN_DIAG_OBJ_TARGET / (u·H_min))`,
+    /// applied on top of the user's own.
     pub obj_factor: Number,
     /// `H_max / H_min` over the free variables' nonzero diagonals.
     pub span: Number,
@@ -354,6 +355,16 @@ pub struct HessianDiagScaling {
 /// trigger, `dqrtic` (σ = 2e-2) stopped at `2.5e-2` instead of `7e-7`, and
 /// `flosp2th` (σ = 7e-6) at 20.16 instead of 10.
 ///
+/// `user_obj_factor` is the `obj_scaling_factor` the solve will apply as
+/// well. The solver sees `u·f`, with `u = max(1, |user_obj_factor|)`, so
+/// every curvature above is `u·|H_ii|`: a user factor that already lifts the
+/// small block over `small` leaves the ordinary path alone, and one that
+/// does not is topped up rather than multiplied by the full `σ`. Reading the
+/// unscaled Hessian instead stacked the two factors, and
+/// `obj_scaling_factor=1e8` -- which solves the gh#1405 model by itself at
+/// `s = 1e-8` -- ended at the saddle. A factor below one is not undone: it
+/// is the user's request, and `u` is then one.
+///
 /// `constant` says the Hessian is constant: proved by the model, or
 /// declared (`hessian_constant=yes`) where there is no proof. It is then
 /// read once: the probe point could not tell it anything.
@@ -366,8 +377,11 @@ pub fn hessian_diagonal_scaling(
     inner: &Rc<RefCell<dyn TNLP>>,
     threshold: Number,
     small: Number,
+    user_obj_factor: Number,
     constant: bool,
 ) -> Option<HessianDiagScaling> {
+    // `max` also maps a NaN factor to one.
+    let u = user_obj_factor.abs().max(1.0);
     let mut t = inner.borrow_mut();
     let info = t.get_nlp_info()?;
     let n = info.n as usize;
@@ -488,7 +502,7 @@ pub fn hessian_diagonal_scaling(
     let diag: Vec<Number> = at_start
         .iter()
         .zip(&at_probe)
-        .map(|(&a, &b)| if b.abs() > a.abs() { b } else { a })
+        .map(|(&a, &b)| u * a.abs().max(b.abs()))
         .collect();
     let free = |i: usize| x_l[i] != x_u[i];
     let mut h_min = Number::INFINITY;

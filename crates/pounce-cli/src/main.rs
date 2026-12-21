@@ -97,6 +97,15 @@ fn curvature_scaling_requested(app: &pounce_algorithm::application::IpoptApplica
         .is_some_and(|v| v == "curvature-based")
 }
 
+/// The constant `obj_scaling_factor` the solve will apply, `1` when unset.
+fn obj_scaling_factor(app: &pounce_algorithm::application::IpoptApplication) -> f64 {
+    app.options()
+        .get_numeric_value("obj_scaling_factor", "")
+        .ok()
+        .and_then(|(v, f)| f.then_some(v))
+        .unwrap_or(1.0)
+}
+
 pub fn main() -> ExitCode {
     // gh#986: the `.nl` reader, tape builder and drop glue recurse once per
     // level of expression nesting, and an overflow is an abort. Run on a
@@ -739,7 +748,9 @@ fn real_main() -> ExitCode {
                     // the indices, so the factors reach the engine through
                     // the channel user factors already use.
                     if curvature_scaling_requested(&app)
-                        && !nl_rc.borrow_mut().enable_curvature_scaling()
+                        && !nl_rc
+                            .borrow_mut()
+                            .enable_curvature_scaling(obj_scaling_factor(&app))
                     {
                         eprintln!(
                             "pounce: nlp_scaling_method=curvature-based needs \

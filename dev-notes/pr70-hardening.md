@@ -79,6 +79,10 @@ This file is the **state** for the PR #70 hardening loop. Plan:
   - **Pre-existing coverage confirmed adequate**: indefinite→NonconvexQp,
     maximize-of-convex→nonconvex, maximize-of-concave→convex, pure LP, convex
     QP, convex QCQP, transcendental obj/con→NLP, cubic/transcendental rejection.
+  - **Superseded by gh#1405.** The finding below was wrong that the band is
+    harmless: with `−1.05e-10` beside `2e3` it routed an indefinite QP to the
+    convex solver, which returned the saddle. The band is now per variable,
+    proportional to that variable's own curvature. The original text follows.
   - **Finding (informational, NOT a defect): the ±PSD_TOL band rounds toward
     convex.** The PSD test is `min_eig >= -PSD_TOL` (PSD_TOL=1e-9), so a Hessian
     with smallest eigenvalue in `[-1e-9, 0)` classifies **convex**, not NLP. The

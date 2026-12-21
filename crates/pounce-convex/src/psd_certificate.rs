@@ -115,17 +115,17 @@ where
 
 /// The tolerance in the frontends' convexity screen: an eigenvalue below
 /// `-PSD_TOL` is treated as a genuine negative direction (nonconvex); within
-/// `±PSD_TOL` it is treated as zero. Scaled tolerances would be better once
-/// we have problem scaling in this path; a fixed absolute tolerance is
-/// adequate here and errs toward the safe (more general) class. Used through
-/// [`psd_band`], which scales it down for a small `‖H‖∞`.
+/// `±PSD_TOL` it is treated as zero, unless the variable's own curvature is
+/// smaller than 1: [`certify_psd_lower_triangle_in_band`] scales it down
+/// variable by variable, and [`psd_band`] caps it for a small `‖H‖∞`.
 ///
 /// Moved here from `pounce-cli/src/dispatch.rs` (gh#1147 PR review) so the
 /// CLI's dispatch and the C API's `PounceQp*` handle read one definition.
 pub const PSD_TOL: f64 = 1e-9;
 
-/// The band around zero within which a Hessian eigenvalue counts as zero,
-/// for a Hessian whose (summed) entries are `values`.
+/// The widest band around zero within which a Hessian eigenvalue may count as
+/// zero, for a Hessian whose (summed) entries are `values`. The screen itself,
+/// [`certify_psd_lower_triangle_in_band`], narrows it per variable.
 ///
 /// [`PSD_TOL`] scaled by `‖H‖∞`, and deliberately only in the *lowering*
 /// direction (`.min(1.0)`): tightening the band on a small `H` fixes gh#872,
@@ -140,11 +140,41 @@ pub fn psd_band<I: IntoIterator<Item = f64>>(values: I) -> f64 {
     PSD_TOL * h_scale.min(1.0)
 }
 
-/// [`certify_psd_lower_triangle`] at [`psd_band`] of the matrix itself: the
-/// band is read off the summed entries the certificate builds anyway, so a
-/// caller holding raw triplets (duplicates allowed) does not sum them a
-/// second time just to find `‖H‖∞`. Same errors, except that the tolerance
-/// is always valid.
+/// Rounding allowance per unit of accumulated magnitude, in the variable-wise
+/// test of [`certify_psd_lower_triangle_in_band`].
+const ROUNDOFF: f64 = 16.0 * f64::EPSILON;
+
+/// Certify a Hessian positive semidefinite for the frontends' convexity
+/// screen, judging each variable's curvature on **its own scale**.
+///
+/// A band set by `‖H‖∞` alone ([`psd_band`]) cannot see a block far below it:
+/// `diag(2e3, 1e-10, −1.05e-10)` is indefinite, and the whole-matrix band of
+/// `1e-9` read it as PSD and sent the model to the convex engine, which
+/// returned the saddle as optimal (gh#1405). A separable objective is the
+/// plain case: how large the first block is says nothing about the sign of
+/// the last one. So variable `i` gets
+///
+/// `τᵢ = max(PSD_TOL · min(|Hᵢᵢ|, 1), roundoffᵢ)`, never above [`psd_band`],
+///
+/// and `H + diag(τ)` is tested. This only ever *tightens* the whole-matrix
+/// band, so nothing rejected there is accepted here.
+///
+/// - `roundoffᵢ` is `16 ε` times the row's summed `|triplet|`, taken before
+///   duplicates are added up. Triplets that cancel to a stray `−3e-17`
+///   therefore still count as zero. A caller that has already summed them
+///   loses that information, and the residue reads as real curvature. That is
+///   the safe direction: the model goes to the general solver.
+/// - A diagonal entry below `−roundoffᵢ` is a proof of nonconvexity (`eᵢᵀHeᵢ
+///   < 0`), whatever the rest of the matrix is, so it is refused outright. For
+///   a diagonal matrix that is the whole test: a sign scan in `O(nnz)`.
+/// - A coupled matrix is factored after scaling `H + diag(τ)` to unit
+///   diagonal. That is a congruence, so the inertia is unchanged, and it puts
+///   a small rank-deficient block's pivot at `PSD_TOL` relative to 1 instead
+///   of below the backend's resolution. The verdict is then the same under a
+///   change of variable units, as long as `|Hᵢᵢ| ≤ 1`.
+///
+/// Errors as [`certify_psd_lower_triangle`], except that there is no caller
+/// tolerance to be invalid.
 pub fn certify_psd_lower_triangle_in_band<F>(
     n: usize,
     triplets: &[Triplet],
@@ -153,9 +183,53 @@ pub fn certify_psd_lower_triangle_in_band<F>(
 where
     F: FnOnce() -> Box<dyn SparseSymLinearSolverInterface>,
 {
-    let entries = sum_lower_triangle(n, triplets)?;
-    let tolerance = psd_band(entries.values().copied());
-    certify_summed(entries, tolerance, make_backend)
+    let mut entries = sum_lower_triangle(n, triplets)?;
+    let band = psd_band(entries.values().copied());
+
+    // Summed |triplet| over each variable's row of the full symmetric matrix.
+    let mut magnitude = HashMap::<usize, f64>::new();
+    for &Triplet { row, col, val } in triplets {
+        *magnitude.entry(row).or_default() += val.abs();
+        if row != col {
+            *magnitude.entry(col).or_default() += val.abs();
+        }
+    }
+    let roundoff = |i: usize| (ROUNDOFF * magnitude[&i]).min(band);
+
+    if entries
+        .iter()
+        .any(|(&(row, col), &value)| row == col && value < -roundoff(row))
+    {
+        return Ok(false);
+    }
+    entries.retain(|_, value| *value != 0.0);
+    if entries.keys().all(|(row, col)| row == col) {
+        return Ok(true);
+    }
+
+    // Only the variables a nonzero entry touches: every one of them has a
+    // positive magnitude, so a zero diagonal is lifted off zero below.
+    let mut scale = HashMap::<usize, f64>::new();
+    for &(row, col) in entries.keys() {
+        for i in [row, col] {
+            let h = entries.get(&(i, i)).copied().unwrap_or(0.0);
+            let tau = (PSD_TOL * h.abs().min(1.0)).max(roundoff(i)).min(band);
+            scale.insert(i, h + tau);
+        }
+    }
+    if scale.values().any(|d| *d <= 0.0) {
+        return Ok(false);
+    }
+    entries.retain(|(row, col), _| row != col);
+    for ((row, col), value) in entries.iter_mut() {
+        *value = *value / scale[row].sqrt() / scale[col].sqrt();
+        // Beyond representing: some 2×2 minor is hugely negative.
+        if !value.is_finite() {
+            return Ok(false);
+        }
+    }
+    entries.extend(scale.keys().map(|&i| ((i, i), 1.0)));
+    certify_summed(entries, 0.0, make_backend)
 }
 
 /// Validate `triplets` (lower triangle of an `n × n` matrix, finite) and sum
@@ -287,35 +361,105 @@ mod tests {
         assert_eq!(psd_band(std::iter::empty()), 0.0);
     }
 
-    /// `certify_psd_lower_triangle_in_band` is `certify_psd_lower_triangle`
-    /// at `psd_band` of the *summed* entries, on each branch: diagonal and
-    /// coupled, inside and outside the band, with a duplicate whose sum sets
-    /// the scale (`0.25 + 0.25`, so a per-triplet max would read half of it).
+    /// `certify_psd_lower_triangle_in_band` on each branch: the diagonal sign
+    /// scan, a negative diagonal in a coupled matrix, the coupled factor, and
+    /// the rounding allowance. The fourth column is what the whole-matrix
+    /// band says, so the rows where the two differ (gh#1405) are visible: they
+    /// are all `true` there and `false` here, never the reverse.
     #[test]
-    fn the_in_band_certificate_is_the_certificate_at_the_band_of_the_sum() {
+    fn the_in_band_certificate_judges_each_variable_on_its_own_scale() {
         let t = |r, c, v| Triplet::new(r, c, v);
-        let cases: Vec<(Vec<Triplet>, bool)> = vec![
-            // Diagonal, a negative eigenvalue inside / outside the band.
-            (vec![t(0, 0, 0.25), t(0, 0, 0.25), t(1, 1, -1e-10)], true),
-            (vec![t(0, 0, 0.25), t(0, 0, 0.25), t(1, 1, -1e-9)], false),
-            // Coupled PSD and indefinite.
-            (vec![t(0, 0, 2.0), t(1, 0, 1.0), t(1, 1, 2.0)], true),
-            (vec![t(0, 0, 1.0), t(1, 0, 2.0), t(1, 1, 1.0)], false),
+        let s = 1e-10;
+        let cases: Vec<(&str, Vec<Triplet>, bool, bool)> = vec![
+            ("diagonal PSD", vec![t(0, 0, 2e3), t(1, 1, s)], true, true),
+            (
+                "small negative diagonal",
+                vec![t(0, 0, 0.5), t(1, 1, -s)],
+                false,
+                true,
+            ),
+            (
+                "the gh#1405 block at 1e-12",
+                vec![t(0, 0, 2e3), t(1, 1, 1e-12), t(2, 2, -1.05e-12)],
+                false,
+                true,
+            ),
+            (
+                "negative diagonal, coupled elsewhere",
+                vec![t(0, 0, 2.0), t(1, 0, 1.0), t(1, 1, 2.0), t(2, 2, -s)],
+                false,
+                true,
+            ),
+            (
+                "small coupled block, indefinite with positive diagonal",
+                vec![t(0, 0, 2e3), t(1, 1, s), t(2, 1, 2.0 * s), t(2, 2, s)],
+                false,
+                true,
+            ),
+            (
+                "small coupled block, rank deficient",
+                vec![t(0, 0, 2e3), t(1, 1, s), t(2, 1, s), t(2, 2, s)],
+                true,
+                true,
+            ),
+            (
+                "rank one across scales",
+                vec![t(0, 0, 1.0), t(1, 0, 1e-6), t(1, 1, 1e-12)],
+                true,
+                true,
+            ),
+            (
+                "zero diagonal with real coupling",
+                vec![t(0, 0, 1.0), t(1, 0, 1e-4)],
+                false,
+                false,
+            ),
+            (
+                "zero diagonal, coupling is a cancellation residue",
+                vec![t(0, 0, 1.0), t(1, 0, 0.1), t(1, 0, 0.2), t(1, 0, -0.3)],
+                true,
+                true,
+            ),
+            (
+                "diagonal cancellation residue",
+                vec![t(0, 0, 1.0), t(1, 1, -0.1), t(1, 1, -0.2), t(1, 1, 0.3)],
+                true,
+                true,
+            ),
+            (
+                "coupled PSD",
+                vec![t(0, 0, 2.0), t(1, 0, 1.0), t(1, 1, 2.0)],
+                true,
+                true,
+            ),
+            (
+                "coupled indefinite",
+                vec![t(0, 0, 1.0), t(1, 0, 2.0), t(1, 1, 1.0)],
+                false,
+                false,
+            ),
         ];
-        for (trip, want) in cases {
-            let summed = sum_lower_triangle(2, &trip).unwrap();
+        for (name, trip, want, whole) in cases {
+            let summed = sum_lower_triangle(3, &trip).unwrap();
             let tol = psd_band(summed.values().copied());
             assert_eq!(
-                certify_psd_lower_triangle_in_band(2, &trip, feral_backend),
+                certify_psd_lower_triangle_in_band(3, &trip, feral_backend),
                 Ok(want),
-                "{trip:?}"
+                "{name}"
             );
             assert_eq!(
-                certify_psd_lower_triangle(2, &trip, tol, feral_backend),
-                Ok(want),
-                "{trip:?}"
+                certify_psd_lower_triangle(3, &trip, tol, feral_backend),
+                Ok(whole),
+                "{name}, whole-matrix band"
             );
+            assert!(whole || !want, "{name}: the per-variable band widened");
         }
+    }
+
+    /// The summing and the refusals the two certificates share.
+    #[test]
+    fn the_in_band_certificate_shares_the_input_checks() {
+        let t = |r, c, v| Triplet::new(r, c, v);
         assert_eq!(
             sum_lower_triangle(1, &[t(0, 0, 0.25), t(0, 0, 0.25)]).unwrap()[&(0, 0)],
             0.5

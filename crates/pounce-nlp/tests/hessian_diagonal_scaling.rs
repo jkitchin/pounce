@@ -136,7 +136,7 @@ fn decide_with(
     constant: bool,
 ) -> Option<pounce_nlp::scaling_tnlp::HessianDiagScaling> {
     let t: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(m));
-    hessian_diagonal_scaling(&t, threshold, small, constant)
+    hessian_diagonal_scaling(&t, threshold, small, 1.0, constant)
 }
 
 fn close(a: Number, b: Number) -> bool {
@@ -284,4 +284,53 @@ fn wrap_with_factors_validates_and_scales_the_box() {
     }));
     assert_eq!(xl, vec![-20.0, -0.2, -2.0]);
     assert_eq!(xu, vec![20.0, 0.2, 2.0]);
+}
+
+fn decide_under(
+    m: Mix,
+    user_obj_factor: Number,
+) -> Option<pounce_nlp::scaling_tnlp::HessianDiagScaling> {
+    let t: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(m));
+    hessian_diagonal_scaling(&t, 1e8, SMALL, user_obj_factor, false)
+}
+
+/// A user `obj_scaling_factor` that already lifts the small block over the
+/// gate leaves the solve alone. Stacking the automatic factor on top of it
+/// put `obj_scaling_factor=1e8` at the saddle (gh#1405).
+#[test]
+fn a_user_factor_that_lifts_the_block_does_not_fire() {
+    assert!(decide_under(Mix::issue(1e-8), 1.0).is_some(), "fires alone");
+    for u in [1e8, -1e8] {
+        assert!(decide_under(Mix::issue(1e-8), u).is_none(), "u={u:e}");
+    }
+}
+
+/// One that lifts it only part of the way is topped up: the small block ends
+/// at the same scaled curvature as with no user factor.
+#[test]
+fn a_user_factor_that_falls_short_is_topped_up() {
+    let alone = decide_under(Mix::issue(1e-12), 1.0).expect("fires");
+    for u in [1e3, -1e3] {
+        let p = decide_under(Mix::issue(1e-12), u).expect("fires");
+        let total = u.abs() * p.obj_factor;
+        assert!(
+            (total / alone.obj_factor - 1.0).abs() < 1e-12,
+            "u={u:e}: {total:e} vs {:e}",
+            alone.obj_factor
+        );
+        for (a, b) in p.d.iter().zip(&alone.d) {
+            assert!((a / b - 1.0).abs() < 1e-12, "{:?} vs {:?}", p.d, alone.d);
+        }
+    }
+}
+
+/// A factor below one, zero or NaN is not undone: the decision is the one
+/// made without it.
+#[test]
+fn a_user_factor_below_one_changes_nothing() {
+    let alone = decide_under(Mix::issue(1e-8), 1.0);
+    assert!(alone.is_some());
+    for u in [1e-3, -1e-3, 0.0, Number::NAN] {
+        assert_eq!(decide_under(Mix::issue(1e-8), u), alone, "u={u:e}");
+    }
 }

@@ -249,3 +249,67 @@ fn limited_memory_stays_on_todays_path() {
     };
     assert_eq!(run("auto"), run("no"));
 }
+
+/// Solve the `s` model with `opts` applied on top of the defaults.
+fn solve_with(s: Number, opts: impl Fn(&mut IpoptApplication)) -> Outcome {
+    let mut app = IpoptApplication::new();
+    app.initialize().unwrap();
+    app.options_mut()
+        .set_integer_value("print_level", 0, true, true)
+        .unwrap();
+    opts(&mut app);
+    let t = Rc::new(RefCell::new(Mix {
+        s,
+        q: 0.0,
+        e: 0.0,
+        x2_start: 0.0,
+        iters: 0,
+        x: vec![],
+        f: Number::NAN,
+    }));
+    let tnlp: Rc<RefCell<dyn TNLP>> = Rc::clone(&t) as _;
+    let status = app.optimize_tnlp(tnlp);
+    let m = t.borrow();
+    Outcome {
+        status,
+        iters: m.iters,
+        x: m.x.clone(),
+        f: m.f,
+    }
+}
+
+/// A user `obj_scaling_factor` is part of the scaling the trigger measures.
+/// Stacked on it instead, `1e8` stopped at the saddle at `s ≤ 1e-8`, where
+/// the factor alone solves the model.
+#[test]
+fn a_user_objective_factor_is_not_stacked() {
+    for s in [1e-8, 1e-10, 1e-12] {
+        let o = solve_with(s, |app| {
+            app.options_mut()
+                .set_numeric_value("obj_scaling_factor", 1e8, true, true)
+                .unwrap();
+        });
+        assert_reaches_the_optimum(&o, &format!("s={s:e} obj_scaling_factor=1e8"));
+        let rel = (o.f + 2.1 * s).abs() / (2.1 * s);
+        assert!(rel < 1e-3, "s={s:e}: f = {:e}", o.f);
+    }
+}
+
+/// Does not fire under the active-set SQP, which does no gradient-based
+/// scaling and promises no Hessian evaluation before the first callback
+/// (gh#1015). Firing there also returned the *scaled* objective, `-0.021`
+/// for `-2.1e-8`.
+#[test]
+fn active_set_sqp_stays_on_todays_path() {
+    let run = |mode: &str| {
+        let o = solve_with(1e-8, |app| {
+            let opt = app.options_mut();
+            opt.set_string_value("algorithm", "active-set-sqp", true, true)
+                .unwrap();
+            opt.set_string_value("hessian_diagonal_scaling", mode, true, true)
+                .unwrap();
+        });
+        (format!("{:?}", o.status), o.iters, o.x, o.f.to_bits())
+    };
+    assert_eq!(run("auto"), run("no"));
+}

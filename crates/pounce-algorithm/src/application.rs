@@ -2255,6 +2255,16 @@ impl IpoptApplication {
         }
     }
 
+    /// The user's constant `obj_scaling_factor` (negative = maximize), `1`
+    /// when unset.
+    fn user_obj_scaling_factor(&self) -> Number {
+        self.options
+            .get_numeric_value("obj_scaling_factor", "")
+            .ok()
+            .and_then(|(v, f)| f.then_some(v))
+            .unwrap_or(1.0)
+    }
+
     /// `hessian_diagonal_scaling=auto` (gh#1405): substitute variables and
     /// scale the objective when the objective Hessian diagonal at the start
     /// spans more than `hessian_diagonal_scaling_span`. Returns `tnlp`
@@ -2273,6 +2283,13 @@ impl IpoptApplication {
             .map(|(v, _)| v)
             .unwrap_or_else(|_| "auto".to_string());
         if mode != "auto" {
+            return tnlp;
+        }
+        // The active-set SQP does no gradient-based scaling, so there is
+        // nothing here to extend. It also promises that no Hessian is
+        // evaluated before the first `intermediate_callback` (gh#1015),
+        // which the probe below would break.
+        if self.is_sqp_algorithm_selected() {
             return tnlp;
         }
         // The decision reads the exact Hessian, which a limited-memory solve
@@ -2317,6 +2334,7 @@ impl IpoptApplication {
             &tnlp,
             threshold,
             HESSIAN_DIAG_SMALL_TOL_MULTIPLE * tol,
+            self.user_obj_scaling_factor(),
             constant,
         ) else {
             return tnlp;
@@ -4020,13 +4038,7 @@ impl IpoptApplication {
         // The SQP path never runs gradient-based scaling, but the
         // constant `obj_scaling_factor` (negative ⇒ maximize) still
         // applies via the OrigIpoptNlp constructor.
-        let obj_scaling_factor = self
-            .options
-            .get_numeric_value("obj_scaling_factor", "")
-            .ok()
-            .and_then(|(v, f)| f.then_some(v))
-            .unwrap_or(1.0)
-            * self.hessian_diag_obj_factor();
+        let obj_scaling_factor = self.user_obj_scaling_factor() * self.hessian_diag_obj_factor();
         let mut orig_nlp = match OrigIpoptNlp::new(
             Rc::clone(&adapter),
             Rc::new(ConstObjScaling(obj_scaling_factor)),
@@ -7244,13 +7256,7 @@ impl IpoptApplication {
         // follow-up this option was registered but never read, so it
         // was silently a no-op — maximization diverged because the
         // algorithm minimized the unscaled objective.
-        let obj_scaling_factor = self
-            .options
-            .get_numeric_value("obj_scaling_factor", "")
-            .ok()
-            .and_then(|(v, f)| f.then_some(v))
-            .unwrap_or(1.0)
-            * self.hessian_diag_obj_factor();
+        let obj_scaling_factor = self.user_obj_scaling_factor() * self.hessian_diag_obj_factor();
         let mut orig_nlp = match OrigIpoptNlp::new(
             Rc::clone(&adapter),
             Rc::new(ConstObjScaling(obj_scaling_factor)),

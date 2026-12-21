@@ -416,24 +416,20 @@ const X_U: [Number; N] = [2e19, 1.0, 2e19, 1.0];
 const G_L: [Number; M] = [-2e19, 0.0, -2e19];
 const G_U: [Number; M] = [3.5, 0.0, 10.0];
 
-/// The bounds the algorithm iterates against under `solve_relaxed`, from the
-/// declared ones by `bound_relax_factor`'s rule, independently of the
-/// solver: the widening `min(1e-3·max(1, |b̃|), constr_viol_tol = 1e-4)` is
-/// applied in the coordinates the algorithm sees, `b̃ = d·b` (user scaling's
-/// `x̃ = d ⊙ x`; `d = 1` under gradient-based scaling, which scales no
-/// variable), and taken back, `b ∓ δ/d`. The fixed `x3` is not in the
-/// algorithm: its bound stays its value.
-fn relaxed_bounds(cfg: Cfg) -> ([Number; N], [Number; N]) {
-    let d = match cfg {
-        Cfg::UserX => [2.0, 0.5, 4.0, 3.0],
-        Cfg::GradientBased => [1.0; N],
-    };
+/// The bounds the algorithm iterates against under `solve_relaxed`, in the
+/// model's own units, from the declared ones by `bound_relax_factor`'s rule,
+/// independently of the solver: `b ∓ min(1e-3·max(1, |b|), constr_viol_tol =
+/// 1e-4)`. The widening is a tolerance on the user's variable, so it does not
+/// depend on the variable scaling (gh#1405: computed in scaled units it came
+/// back `1/d` wider). The fixed `x3` is not in the algorithm: its bound stays
+/// its value.
+fn relaxed_bounds() -> ([Number; N], [Number; N]) {
     let (mut l, mut u) = (X_L, X_U);
     for j in 0..N {
         if X_L[j] == X_U[j] {
             continue;
         }
-        let delta = |b: Number| (1e-3 * (d[j] * b).abs().max(1.0)).min(1e-4) / d[j];
+        let delta = |b: Number| (1e-3 * b.abs().max(1.0)).min(1e-4);
         if X_L[j] > -1e19 {
             l[j] -= delta(X_L[j]);
         }
@@ -449,17 +445,9 @@ fn relaxed_bounds(cfg: Cfg) -> ([Number; N], [Number; N]) {
 /// solver: the model's own gradient and Jacobian, its declared bounds for
 /// the violations, and for `compl_x_*` the relaxed bounds the algorithm's
 /// slack is measured to ([`relaxed_bounds`]; upstream's
-/// `curr_compl_x_L / obj` at `d = 1` — under user scaling `relaxed_bounds`
-/// is pounce's scaled-frame rule, which Ipopt's unscaled-frame relaxation
-/// does not share).
-fn recompute(
-    cfg: Cfg,
-    x: &[Number; N],
-    z_l: &[Number; N],
-    z_u: &[Number; N],
-    lambda: &[Number; M],
-) -> Viol {
-    let (rl, ru) = relaxed_bounds(cfg);
+/// `curr_compl_x_L / obj`).
+fn recompute(x: &[Number; N], z_l: &[Number; N], z_u: &[Number; N], lambda: &[Number; M]) -> Viol {
+    let (rl, ru) = relaxed_bounds();
     let kk = k();
     let c = [3.0, 3.0, 1.0, 4.0];
     let g = [x[0] + x[1] + x[3], x[0] - x[2], x[1] + x[3]];
@@ -550,7 +538,7 @@ fn check_violations(algorithm: &str, cfg: Cfg) {
         let v = f.viol.as_ref().unwrap_or_else(|| {
             panic!("{algorithm} {cfg:?}: GetIpoptCurrentViolations refused at fire {k}")
         });
-        let want = recompute(cfg, &f.x, &f.z_l, &f.z_u, &f.lambda);
+        let want = recompute(&f.x, &f.z_l, &f.z_u, &f.lambda);
         close_viol(&format!("{algorithm} {cfg:?} fire {k}"), v, &want);
         moved |= want.grad_lag_x.iter().any(|g| g.abs() > 1e-2 * self::k())
             && want.g.iter().any(|g| g.abs() > 1e-3);
@@ -561,7 +549,7 @@ fn check_violations(algorithm: &str, cfg: Cfg) {
     );
     // The last fire, against the final x, λ, z IpoptSolve wrote back.
     let last = fires.last().unwrap().viol.clone().unwrap();
-    let want = recompute(cfg, &out.x, &out.z_l, &out.z_u, &out.lambda);
+    let want = recompute(&out.x, &out.z_l, &out.z_u, &out.lambda);
     close_viol(
         &format!("{algorithm} {cfg:?} last fire vs IpoptSolve"),
         &last,

@@ -1379,10 +1379,10 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
         "Rescale a model whose objective curvature spans many orders of magnitude.",
         "auto",
         &[
-            ("auto", "apply it when the objective Hessian diagonal at the starting point spans more than hessian_diagonal_scaling_span"),
+            ("auto", "apply it when the objective Hessian diagonal spans more than hessian_diagonal_scaling_span and has an entry at most 10*tol"),
             ("no", "never apply it"),
         ],
-        "DEVIATION FROM UPSTREAM IPOPT (pounce#1405); no upstream counterpart. Only under nlp_scaling_method=gradient-based (the default). At the starting point pounce reads |d2f/dx_i2| over the free variables. When the nonzero entries span more than hessian_diagonal_scaling_span, it multiplies the objective by sigma = 0.01/H_min and substitutes each variable x_i = x~_i/d_i with d_i = sqrt(sigma*|H_ii|), so every scaled diagonal is the same. Variables with zero curvature keep d_i = 1. The objective factor is the essential half. A block whose curvature is s can lower the objective by only O(s), and once that is below the barrier floor (about tol/10) the iterate stays where it started, even at a saddle. Gradient-based scaling still runs on top in the substituted variables, and it still scales the constraint rows. A model with no Hessian (limited-memory without eval_h) or with a span within the threshold runs exactly as before. The factors are reported as the solve's variable scaling.",
+        "DEVIATION FROM UPSTREAM IPOPT (pounce#1405); no upstream counterpart. Only under nlp_scaling_method=gradient-based (the default) with an exact Hessian, and not under algorithm=active-set-sqp. pounce reads |d2f/dx_i2| over the free variables, at the starting point and at one nearby point, and keeps the larger reading. A user obj_scaling_factor above 1 in magnitude counts as part of the reading. It acts when the nonzero entries span more than hessian_diagonal_scaling_span and the smallest is at most 10*tol. It then multiplies the objective by sigma = max(1, 0.01/H_min) and substitutes x_i = x~_i/d_i with d_i = sqrt(sigma*|H_ii|), so every scaled diagonal entry is one. Variables with zero curvature keep d_i = 1. Without it, a block whose curvature is below tol can stay where it started, even at a saddle, while the solve reports success. Gradient-based scaling still runs on top in the substituted variables. The solution, multipliers and bounds are reported in the model's own units, and the run prints a warning saying it acted. Costs up to two Hessian evaluations before the solve.",
     )?;
     r.add_lower_bounded_number_option(
         "hessian_diagonal_scaling_span",
@@ -1390,7 +1390,7 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
         1.0,
         false,
         1e8,
-        "Ratio H_max/H_min of the nonzero objective Hessian diagonal entries, at the starting point and over the free variables, above which hessian_diagonal_scaling=auto rescales the model (pounce#1405).",
+        "Ratio H_max/H_min of the nonzero objective Hessian diagonal entries, near the starting point and over the free variables, above which hessian_diagonal_scaling=auto may rescale the model (pounce#1405). The smallest entry must also be at most 10*tol.",
     )?;
 
     // ===== IpoptAlgorithm::RegisterOptions (Algorithm/IpIpoptAlg.cpp) =====

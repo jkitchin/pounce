@@ -140,10 +140,7 @@ The same line is in the JSON report's `warnings`.
 
 On the model above at `s = 1e-8` this reaches `f = −2.1·s`, at
 `x2 = −2` exactly, in 13 iterations; without it the solve stops at the
-saddle in 5. The same holds at `s = 1e-10` and `1e-12` on the NLP solver
-(`solver_selection=nlp`). Under the default routing those two are
-currently classified as convex QPs and never reach it, a separate
-defect. It works on objectives of any degree, since it reads the Hessian
+saddle in 5. The same holds at `s = 1e-10` and `1e-12`. It works on objectives of any degree, since it reads the Hessian
 rather than the model's coefficients.
 
 When it does **not** act:
@@ -163,18 +160,25 @@ When it does **not** act:
 * **Fixed variables**, and entries that are exactly zero, are left out.
 * **No exact Hessian.** Under `hessian_approximation=limited-memory` there
   is no diagonal to read, and the trigger does nothing.
+* **Active-set SQP.** `algorithm=active-set-sqp` does no gradient-based
+  scaling, and this is part of it.
 * **Any other `nlp_scaling_method`.** `user-scaling` and `curvature-based`
   are the caller's choice of scaling and are not overridden.
 
 Set `hessian_diagonal_scaling=no` to turn it off, or raise
 `hessian_diagonal_scaling_span` to make it act only on wider spans.
 
-Doing the same by hand is easy to get wrong. `curvature-based` already
-equilibrates the Hessian to order one, so adding a large
-`obj_scaling_factor` on top multiplies every curvature, including the
-negative one, by that factor. On the model above, `curvature-based` with
-`obj_scaling_factor=1e8` stops with a tiny step at the saddle. See
-`dev-notes/known-limitations.md`.
+An `obj_scaling_factor` you set yourself is part of what is measured, not
+stacked on top. With `obj_scaling_factor=1e8` the model above at
+`s = 1e-8` has no curvature below `10·tol` left, so nothing more is done;
+a factor that falls short is topped up. A factor below one in magnitude is
+applied but does not count, so it cannot set the trigger off.
+
+`curvature-based` accounts for the factor in the same way: it equilibrates
+the objective *after* `obj_scaling_factor` and the model's own objective
+`scaling_factor` suffix. If the model also carries a `scaling_factor`
+suffix on every variable, those override the computed factors, and a large
+objective factor on top of them can still stop at a saddle.
 
 ### `curvature-based`
 
@@ -189,7 +193,7 @@ modeller happened to start. Two stages, both from
    `Q_i` against its own column scaling;
 2. a per-row `e_i = 1 / max(‖D Q_i D‖_∞, ‖D a_i‖_∞, |b_i|)`.
 
-The objective is deliberately left unscaled: the Ruiz pass already anchors
+No objective factor is added to yours: the Ruiz pass already anchors
 the Hessian block against the constraint blocks, and shrinking it below the
 constraint scale costs strong convexity.
 
