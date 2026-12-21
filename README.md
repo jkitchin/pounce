@@ -1,9 +1,10 @@
 # POUNCE
 
 [![CI](https://github.com/jkitchin/pounce/actions/workflows/ci.yml/badge.svg)](https://github.com/jkitchin/pounce/actions/workflows/ci.yml)
-[![Docs](https://github.com/jkitchin/pounce/actions/workflows/docs.yml/badge.svg)](https://jkitchin.github.io/pounce/)
+[![Docs](https://github.com/jkitchin/pounce/actions/workflows/docs.yml/badge.svg)](https://kitchingroup.cheme.cmu.edu/pounce/)
 [![Coverage](https://codecov.io/gh/jkitchin/pounce/branch/main/graph/badge.svg)](https://codecov.io/gh/jkitchin/pounce)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.20387011-blue.svg)](https://doi.org/10.5281/zenodo.20387011)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.31070-b31b1b.svg)](https://arxiv.org/abs/2612.31070)
 
 [![PyPI: pounce-solver](https://img.shields.io/pypi/v/pounce-solver.svg?label=pypi%3A%20pounce-solver)](https://pypi.org/project/pounce-solver/)
 [![Downloads: pounce-solver](https://static.pepy.tech/badge/pounce-solver)](https://pepy.tech/project/pounce-solver)
@@ -25,7 +26,7 @@ numerical backbone:
   `min f(x)  s.t.  g_L ≤ g(x) ≤ g_U,  x_L ≤ x ≤ x_U`. Complementarity
   constraints (AMPL `complements`, Pyomo `mpec`) are declared rather than
   hand-lowered: POUNCE picks the formulation and certifies the answer's
-  stationarity ([Complementarity Constraints](https://jkitchin.github.io/pounce/complementarity.html)).
+  stationarity ([Complementarity Constraints](https://kitchingroup.cheme.cmu.edu/pounce/complementarity.html)).
 - **Conic & quadratic** — dedicated interior-point solvers for LP, convex QP,
   second-order (SOCP), positive-semidefinite (SDP), and the non-symmetric
   exponential and power cones — each solved to the global optimum, with
@@ -37,7 +38,7 @@ numerical backbone:
 
 Convex and conic problems are solved to global optimality; nonconvex problems
 are solved locally by default, or — for polynomials — to a certified global
-optimum via the SOS path. See **[Choosing a Solver](https://jkitchin.github.io/pounce/choosing-a-solver.html)**
+optimum via the SOS path. See **[Choosing a Solver](https://kitchingroup.cheme.cmu.edu/pounce/choosing-a-solver.html)**
 for the full map of which solver fits which problem.
 
 The default build is pure Rust — no Fortran, no HSL, no system BLAS required.
@@ -46,15 +47,13 @@ factorization that is also in pure Rust. The HSL MA57 backend is available
 behind the optional `ma57` feature for users who have `libcoinhsl` installed.
 
 Being pure Rust also means the whole solver compiles to WebAssembly:
-**[try it in your browser](https://jkitchin.github.io/pounce/demo/)** — drop
+**[try it in your browser](https://kitchingroup.cheme.cmu.edu/pounce/demo/)** — drop
 an AMPL `.nl` file on the page to see the model's structure and solve it
 client-side, with nothing uploaded anywhere. There is also a
-**[Pyomo playground](https://jkitchin.github.io/pounce/demo/python/)**, where
+**[Pyomo playground](https://kitchingroup.cheme.cmu.edu/pounce/demo/python/)**, where
 Pyodide runs CPython and Pyomo in the tab and POUNCE solves the model you
 write. See
-[POUNCE in the Browser](docs/src/wasm.md) — the docs site serves the same
-page at [`/dev/wasm.html`](https://jkitchin.github.io/pounce/dev/wasm.html)
-until the next release build picks it up at the site root.
+[POUNCE in the Browser](https://kitchingroup.cheme.cmu.edu/pounce/wasm.html).
 
 License: EPL-2.0 (same as upstream Ipopt).
 
@@ -119,8 +118,10 @@ make book       # builds docs/book/ (requires `cargo install mdbook`)
 | [`pounce-presolve`](crates/pounce-presolve)       | NLP preprocessing — auxiliary-equality elimination, FBBT, bound tightening, redundant-row removal.                            |
 | [`pounce-l1penalty`](crates/pounce-l1penalty)     | Thierry-Biegler ℓ₁-exact penalty-barrier wrapper for degenerate / MPCC problems.                                              |
 | [`pounce-sensitivity`](crates/pounce-sensitivity) | Post-optimal sensitivity + reduced-Hessian (port of upstream sIPOPT).                                                         |
+| [`pounce-sens-core`](crates/pounce-sens-core)     | Engine-agnostic sensitivity core — the `SensBacksolver` contract, fix-relax, path following, directional derivatives, Schur-complement reduced Hessian. |
 | [`pounce-qp`](crates/pounce-qp)                   | Sparse parametric active-set QP subproblem solver — drives the SQP path and the sensitivity corrector.                        |
 | [`pounce-convex`](crates/pounce-convex)           | Convex/conic interior-point solver — LP, QP, SOCP, exponential/power cones, small SDP, and SOS polynomial optimization.       |
+| [`pounce-minima`](crates/pounce-minima)           | Multistart search for several local minima (`--minima`, `pounce.find_minima`): multistart, MLSL, basin-hopping, flooding, deflation, tunneling. |
 | [`pounce-solve-report`](crates/pounce-solve-report) | `pounce.solve-report/v1` JSON writer (shared by `pounce-cli --json-output` and `IpoptWriteSolveReport`).                     |
 | [`pounce-observability`](crates/pounce-observability) | `tracing` subscriber install + per-iteration collector layer that feeds the iteration stream into the solve report.       |
 | [`pounce-cinterface`](crates/pounce-cinterface)   | C ABI shim — `CreateIpoptProblem` / `IpoptSolve` / `FreeIpoptProblem` / `IpoptWriteSolveReport`; `PounceQp*` matrix-form QP/conic entry. |
@@ -408,7 +409,8 @@ Four entry points cover the common workflows:
   suffixes and no upfront perturbation values:
 
   ```python
-  from pyomo_pounce import declare_sens_param, sens_jacobian, sens_solution
+  from pyomo_pounce import (declare_sens_param, sens_covariance,
+                          sens_jacobian, sens_solution)
   declare_sens_param(m.p)
   SolverFactory("pounce").solve(m)     # keeps the KKT factorization
   sens_jacobian(m.x, wrt=m.p)          # dx*/dp; constraints give dlambda/dp
@@ -423,8 +425,8 @@ Four entry points cover the common workflows:
   (an optimal-control example where the first-move gradients are the
   NMPC feedback gains).
 
-All three are verified against upstream sIPOPT 3.14.19's
-`parametric_cpp` golden output to 1e-8. Reduced-Hessian eigendecomposition
+The CLI, Rust and Python paths are verified against upstream sIPOPT
+3.14.19's `parametric_cpp` golden output to 1e-8. Reduced-Hessian eigendecomposition
 is available via `--rh-eigendecomp` (AMPL CLI),
 `SensSolve::with_reduced_hessian_eigen` (Rust), and
 `solve_with_sens(rh_eigendecomp=True)` (Python). Bound projection of the
@@ -458,22 +460,29 @@ walkthrough.
 
 ## Benchmarks
 
-`benchmarks/` contains comparison harnesses against upstream Ipopt
-across several suites (CUTEst, Mittelmann ampl-nlp, CHO, electrolyte,
-grid, gas, water, large-scale synthetic NLPs, GAMS nlpbench). All
-suites feed a single composite report at `benchmarks/BENCHMARK_REPORT.md`
-with provenance metadata (versions, git SHA, linear solvers).
+`benchmarks/` compares POUNCE with Ipopt-MA57 across the Vanderbei/CUTE,
+Mittelmann ampl-nlp, CHO, electrolyte, grid, gas, water and large-scale NLP
+suites, the NETLIB/Meszaros LPs, the Maros-Meszaros QPs (each also through
+the convex arm), an L-BFGS leg and a curated subset of Mittelmann's `lpopt` LPs, and checks
+complementarity solves against MacMPEC's best-known objectives. Every suite
+feeds one report, [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md),
+with provenance (versions, git SHA, linear solvers, threads). At 0.23.0
+POUNCE reaches strict Optimal on 1309 of 1345 problems, against 1260 for
+Ipopt-MA57.
 
 ```sh
 make benchmark              # full sweep: every suite + composite report
 make benchmark-report       # regenerate the composite report only
-make benchmark-water        # one suite at a time (water, gas, cutest, …)
+make benchmark-water        # one suite at a time (water, gas, vanderbei, …)
 ```
 
-The Ipopt comparison side runs against a locally-built Ipopt-MA57
-(`ref/Ipopt/install-ma57/`). Build it once with
-`make -C benchmarks build-ipopt-ma57`. See `benchmarks/README.md` for
-the full list and per-suite details.
+The Ipopt-MA57 results are committed (`benchmarks/*/ipopt_ma57.json`), so a
+sweep reruns only POUNCE. Regenerating them, or running `mpcc-compare`,
+needs an Ipopt with MA57 and the AMPL interface, which is not built here:
+`make` looks for `ref/Ipopt/install-ma57/bin/ipopt`, then `ipopt-ma57` on
+your `PATH`, and `IPOPT_MA57_BIN=<path>` overrides both. Ipopt 3.14 can also
+load MA57 at run time from a CoinHSL library (`hsllib=<path>/libcoinhsl.dylib`).
+See `benchmarks/README.md` for per-suite details.
 
 ## pounce in the wild
 
@@ -481,19 +490,34 @@ You can find an external benchmark of pounce at https://plato.asu.edu/ftp/ampl-n
 
 [Opyrability](https://github.com/CODES-group/opyrability#installation) now uses pounce as its default solver.
 
-[SiNDAE](https://github.com/llueg/SiNDAE)  — A Simultaneous Approach for Training Neural Differential-Algebraic Equations
+[BoFire](https://github.com/experimental-design/bofire), a Bayesian optimization framework for real experiments, uses pounce by default to compute model-based designs of experiments, starting with version 0.6.0.
+
+[SiNDAE](https://github.com/llueg/SiNDAE), which trains neural differential-algebraic equations by the simultaneous approach, runs its whole pipeline on pounce.
 
 Devin Griffith has been creating a series of interactive optimization examples that use pounce:
 - https://quadtank.griffith-pse.com/
 - https://cstr-sensitivity.griffith-pse.com/
 - https://circle-packing.griffith-pse.com/
 
-@GermanHeim is integrating pounce into oximo a Rust algebraic modeling library for mathematical optimization (https://github.com/oximo-rs/oximo/tree/main/crates/oximo-pounce)
+[@GermanHeim](https://github.com/GermanHeim) is integrating pounce into [oximo](https://github.com/oximo-rs/oximo/tree/main/crates/oximo-pounce), a Rust algebraic modeling library for mathematical optimization.
 
-[tellegen](https://tellegen.dev/) is using [pounce](
-https://eigenergy.github.io/tellegen/architecture.html?highlight=pounce#the-engine) to run their live interactive power flow analysis!
+[tellegen](https://tellegen.dev/) is using [pounce](https://eigenergy.github.io/tellegen/architecture.html?highlight=pounce#the-engine) to run their live interactive power flow analysis!
 
 Are you using pounce for something and want it listed here? Let me know!
+
+## Citing POUNCE
+
+If you use POUNCE in published work, please cite the paper:
+
+> J. R. Kitchin, J. P. Dürholt, R. Pattison, D. E. Bernal Neira, G. Heim,
+> F. Geth and D. Griffith. "POUNCE: a pure-Rust solver for nonlinear,
+> linear, quadratic and complementarity-constrained optimization."
+> arXiv:2612.31070 (2026). [doi:10.48550/arXiv.2612.31070](https://doi.org/10.48550/arXiv.2612.31070)
+
+To cite the software release you used, use the Zenodo concept DOI
+[10.5281/zenodo.20387011](https://doi.org/10.5281/zenodo.20387011), which
+resolves to the latest release. GitHub's **Cite this repository** button
+gives the paper, from [`CITATION.cff`](CITATION.cff).
 
 ## Acknowledgments
 
