@@ -202,7 +202,7 @@ def find_minima(
         the local curvature (``amp_margin × μ_min``, the well-tempered
         escape height) and raised adaptively (``amp_bump``, up to
         ``amp_bump_cap``) if the solver returns to a flooded basin, with
-        ``amp_fallback`` when there is no Hessian — so no manual energy
+        ``amp_fallback`` when there is no Hessian or no curvature — so no manual energy
         scale is needed (give a scalar to override). Examples:
         ``sigma``/``amplitude`` (flooding), ``eta``/``power``/``length``
         (deflation), ``step``/``temperature`` (basinhopping),

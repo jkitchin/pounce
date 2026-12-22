@@ -88,11 +88,14 @@ from the bounds.
 | `--step`, `--temperature` | `basinhopping` |
 | `--restart-jitter` | all (perturbation scale for restart fallbacks) |
 
-> The repulsion methods (`flooding`, `deflation`, `tunneling`) run each escape
-> solve under `hessian_approximation = limited-memory` — the analytic penalty
-> term is added to the objective and its gradient, and the quasi-Newton update
-> supplies curvature, so the dense augmented Hessian is never assembled. Each
-> accepted point is then **polished** by re-solving the clean objective with
+> The repulsion methods add an analytic penalty term to the objective for each
+> escape solve. `flooding` and `deflation` solve an unconstrained or bound-only
+> model with the exact augmented Hessian. A constrained model is solved with
+> `hessian_approximation = limited-memory` first, and again with the exact
+> augmented Hessian if that fails; the second solve counts against
+> `--max-solves`. The penalty's Hessian is dense, so models with more than 256
+> variables use limited-memory only, as does `tunneling` always. Each accepted
+> point is then **polished** by re-solving the clean objective with
 > the exact Hessian, so the reported minima sit on the true problem.
 
 ## Output

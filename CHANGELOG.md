@@ -9,6 +9,21 @@ changes.
 
 ## [Unreleased]
 
+### Fixed
+- `find_minima` / `--minima flooding`: the automatic bump amplitude was
+  about `1e-12`, so a bump never escaped its basin, whenever the objective
+  had a direction without curvature. Fixed variables (`x_l == x_u`) and
+  flat directions are now left out of the curvature estimate (gh#1421), and
+  a linear objective, as in the epigraph form `min t s.t. f(x) <= t`, takes
+  the curvature from the Lagrangian Hessian at the minimum's multipliers
+  (gh#1422). With no curvature in either, `amp_fallback` is used.
+- `find_minima` / `--minima` `flooding` and `deflation`: on a constrained
+  model, an escape solve that fails under L-BFGS is now retried with the
+  exact Hessian (needs a Hessian and at most 256 variables) (gh#1423). On
+  MINLPLib's `ex8_3_1`, flooding went from 3.0 to 5.7 minima found on
+  average, of 6 asked for, and deflation from 4.2 to 5.7. The retry counts
+  against `max_solves`.
+
 ## [0.24.0] - 2026-12-21
 
 ### Added

@@ -7,11 +7,13 @@
 //!
 //! [`PenaltyTnlp`] can also carry the exact augmented Hessian — the base
 //! problem's plus the kernel's, appended as a dense lower triangle (the
-//! triplet conversion sums the duplicate entries). The search uses it when
-//! the base problem has a Hessian and is small enough for a dense block,
-//! which is what `pounce.find_minima(hess=...)` always did; otherwise the
-//! solve runs under `hessian_approximation = limited-memory` and only the
-//! base sparsity is forwarded. [`TunnelTnlp`] is always quasi-Newton. The
+//! triplet conversion sums the duplicate entries). It needs a base problem
+//! that has a Hessian and is small enough for a dense block. The search then
+//! uses it for every penalty solve of an unconstrained problem, and on a
+//! constrained one to retry a penalty solve that failed under L-BFGS
+//! (gh#1423). Otherwise the solve runs under
+//! `hessian_approximation = limited-memory` and only the base sparsity is
+//! forwarded. [`TunnelTnlp`] is always quasi-Newton. The
 //! clean-objective *polish* solve that follows each accepted minimum keeps
 //! the exact Hessian either way.
 //!
