@@ -1,0 +1,15 @@
+A: pounce status=optimal f=17.0140172941 x=[1.         4.74299964 3.82114999 1.37940829]
+A: |f - 17.0140173| = 5.87e-09
+A d/dp: dx pounce=[-0.       -0.03128   0.017965  0.057788] fd=[ 0.       -0.03128   0.017965  0.057788] rel=3.31e-09
+A d/dp: dobj pounce=0.55229366 fd=0.55229366 rel=5.12e-09
+A d/dp: dlambda_ineq pounce=-0.00300651 ipopt-fd=-0.00300651 (sign-agnostic rel=5.96e-10, same_sign=True)
+A d/dp: dlambda_eq pounce=-0.01094276 ipopt-fd=-0.01094276 (sign-agnostic rel=1.07e-09, same_sign=True)
+A d/dq: dx pounce=[-0.        0.086429  0.037536 -0.038686] fd=[ 0.        0.086429  0.037536 -0.038687] rel=3.90e-09
+A d/dq: dobj pounce=-0.16146857 fd=-0.16146857 rel=4.96e-09
+A d/dq: dlambda_ineq pounce=0.01094276 ipopt-fd=0.01094276 (sign-agnostic rel=5.99e-10, same_sign=True)
+A d/dq: dlambda_eq pounce=0.01053663 ipopt-fd=0.01053663 (sign-agnostic rel=8.42e-10, same_sign=True)
+B pin: p 1.0->2.0 solve=[0.6666667 0.3333333] (exact (0.6666666666666666, 0.3333333333333333)) linear=[1.        0.6666667] fix_relax=[1.  0.5] ipopt=[1.  0.5] exact=[1.  0.5] err=0.00e+00
+B release: p 2.0->1.0 solve=[1.  0.5] (exact (1.0, 0.5)) linear=[1.  0.5] fix_relax=[0.6666667 0.3333333] ipopt=[0.6666667 0.3333333] exact=[0.6666667 0.3333333] err=2.77e-10
+B inactive: p 1.2->1.4 solve=[0.8 0.4] (exact (0.7999999999999999, 0.39999999999999997)) linear=[0.9333333 0.4666667] fix_relax=[0.9333333 0.4666667] ipopt=[0.9333333 0.4666667] exact=[0.9333333 0.4666667] err=3.20e-09
+timing: pounce solve+queries 0.005s ipopt fd 0.042s
+VERDICT: PASS

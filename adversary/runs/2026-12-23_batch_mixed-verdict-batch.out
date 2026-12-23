@@ -1,0 +1,41 @@
+items=797 batch 0.128s, singles 1.557s (speedup 12.1x)
+  batch:inf->inf                                               272
+  batch:opt->opt                                               274
+  batch:unb->unb                                               251
+  reversed-box single=primal_infeasible batch=primal_infeasible (+neighbour optimal vs optimal) 33
+  warm:inf->inf                                                220
+  warm:inf->unb                                                52
+  warm:opt->opt                                                274
+  warm:unb->unb                                                251
+=== findings: 52 ===
+   (26, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (51, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (54, 'lp-random', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (67, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (95, 'lp-random', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (101, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (143, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (157, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (167, 'lp-random', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (176, 'lp-random', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (199, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (228, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (267, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (269, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (270, 'lp-random', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (274, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (287, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (293, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (296, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (332, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (365, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (375, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (381, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (404, 'lp-random', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (406, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (426, 'lp-random', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (462, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (470, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (471, 'lp-random', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+   (481, 'lp-infeasible+ray', 'warm', 'WRONG CLASS oracle=inf pounce=dual_infeasible')
+VERDICT: FAIL (52 findings)

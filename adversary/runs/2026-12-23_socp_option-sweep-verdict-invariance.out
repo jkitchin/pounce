@@ -1,0 +1,19 @@
+70 option cells x 4 models x 2 in 0.20s; FW*=15.883581165955
+  FW        iteration_limit      13
+  FW        opt                  18
+  FW        opt~                 4
+  FW        time_limit           35
+  INF       inf                  21
+  INF       iteration_limit      13
+  INF       opt~                 1
+  INF       time_limit           35
+  NOSLATER  iteration_limit      11
+  NOSLATER  opt                  20
+  NOSLATER  opt~                 4
+  NOSLATER  time_limit           35
+  UNB       iteration_limit      7
+  UNB       time_limit           35
+  UNB       unb                  28
+=== findings: 1 ===
+   ('INF', 0.01, 1, None, 'infeasible model reported optimal_inaccurate')
+VERDICT: FAIL (1)

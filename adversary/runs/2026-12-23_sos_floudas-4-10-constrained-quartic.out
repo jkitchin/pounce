@@ -1,0 +1,8 @@
+oracle: grid f=-5.508011 at x1=2.32952; SLSQP multistart best=-5.508013; published=-5.508013
+order 2: t=0.02s lower_bound=-7.000000000701853 certified=True is_exact=False status=optimal minimizers=[] (Lasserre table: -7.0)
+order 3: t=0.11s lower_bound=-6.666665313651164 certified=True is_exact=False status=optimal minimizers=[] (Lasserre table: -6.6667)
+order 4: t=0.31s lower_bound=-5.5080133799484425 certified=True is_exact=True status=optimal minimizers=[array([2.3295202 , 3.17849308])] (Lasserre table: -5.508)
+   minimizer [2.3295202  3.17849308] f=-5.508013 max_violation=6.5e-09
+order 5: t=1.15s lower_bound=-5.508013289986734 certified=True is_exact=True status=optimal minimizers=[array([2.3295202 , 3.17849307])] (Lasserre table: None)
+   minimizer [2.3295202  3.17849307] f=-5.508013 max_violation=2.8e-09
+VERDICT: PASS

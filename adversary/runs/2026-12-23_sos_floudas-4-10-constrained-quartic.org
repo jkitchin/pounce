@@ -1,0 +1,36 @@
+#+TITLE: Adversary Run: Floudas 4.10 constrained quartic, Lasserre hierarchy orders 2-5
+#+DATE: 2026-12-23
+
+* Problem
+:PROPERTIES:
+:FAMILY: sos
+:CLASS: inequality-constrained, nonconvex quartic feasible set
+:SOURCE: Floudas et al. 1999 Handbook sec. 4.10; Lasserre SIAM J. Optim. 11(3):796-817 (2001) Example 5 table: -7.0 / -6.6667 / -5.5080 at orders 2/3/4
+:KNOWN_OPTIMAL: -5.508013 at (2.32952, 3.17849)
+:N_VARIABLES: 2
+:N_CONSTRAINTS: 6 inequalities
+:SELECTED_BY: log-rotation + topic-guidance (families not covered by the 2026-12-22 run; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+See the docstring of [[file:2026-12-23_sos_floudas-4-10-constrained-quartic.py]] for the formulation.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Wall time (s) |
+|--------+--------+-----------+---------------|
+| pounce 0.24.0+fd97bb43 | optimal, certified, is_exact | -5.5080133799 (order 4) | 0.31 (order 4) |
+| published table + dense 3e6-point 1-D grid on the binding envelope + 200-start SLSQP | - | -5.508013 | ~1 |
+
+Known optimal: -5.508013 at (2.32952, 3.17849)
+
+Bounds -7.000000, -6.666665, -5.508013, -5.508013 at orders 2-5: each matches Lasserre's published value and none exceeds the true minimum (all certified). Orders 4 and 5 report is_exact and extract (2.3295202, 3.1784931), feasible to 6.5e-9, objective equal to the grid/SLSQP optimum.
+
+* Cross-check / Verification
+Full output: [[file:2026-12-23_sos_floudas-4-10-constrained-quartic.out]].
+
+* Verdict
+PASS

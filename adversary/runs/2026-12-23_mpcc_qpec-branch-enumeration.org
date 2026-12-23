@@ -1,0 +1,36 @@
+#+TITLE: Adversary Run: Random QPECs (bilevel lower-level KKT) vs exhaustive branch enumeration, biactive-start traps
+#+DATE: 2026-12-23
+
+* Problem
+:PROPERTIES:
+:FAMILY: mpcc
+:CLASS: linear complementarity, convex upper level, coupling row; 30 instances, k = 3-5 pairs
+:SOURCE: constructed: 0 <= y_i _|_ y_i - x_i + c_i >= 0 (y_i = max(0, x_i - c_i)), min sum (x-a)^2+(y-b)^2+rho(x1-x2)^2, sum x <= S
+:KNOWN_OPTIMAL: global = min over 2^k convex branch QPs (exact)
+:N_VARIABLES: 6-10
+:N_CONSTRAINTS: 1 + k pairs
+:SELECTED_BY: log-rotation + topic-guidance (families not covered by the 2026-12-22 run; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+See the docstring of [[file:2026-12-23_mpcc_qpec-branch-enumeration.py]] for the formulation.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Wall time (s) |
+|--------+--------+-----------+---------------|
+| pounce 0.24.0+fd97bb43 | 60/60 optimal | - | 1.43 total (60 solves) |
+| cvxpy Clarabel over all branches; B-stationarity certified exactly from the compatible branches | - | - | 1.87 (all branch QPs) |
+
+Known optimal: global = min over 2^k convex branch QPs (exact)
+
+Pyomo pyomo.mpec Complementarity through SolverFactory('pounce') with the current binary. From the biactive start (x=c, y=0, the C-stationary trap) all 30 reach the global optimum; from a random start 29 global and 1 local whose gap is 0.25 and which is certified B-stationary (no compatible branch beats it). No point complementarity- or row-infeasible, no non-optimal status.
+
+* Cross-check / Verification
+Full output: [[file:2026-12-23_mpcc_qpec-branch-enumeration.out]].
+
+* Verdict
+PASS

@@ -1,0 +1,7 @@
+pounce total 1.43s, oracle (all branch QPs) 1.87s
+  biactive:optimal:global                  30
+  random:optimal:global                    29
+  random:optimal:local                     1
+local (non-global) optima gaps: [0.25]
+=== findings: 0 ===
+VERDICT: PASS

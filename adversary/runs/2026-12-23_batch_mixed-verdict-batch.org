@@ -1,0 +1,36 @@
+#+TITLE: Adversary Run: solve_qp_batch on a mixed-verdict batch (optimal / infeasible / unbounded), cold and warm
+#+DATE: 2026-12-23
+
+* Problem
+:PROPERTIES:
+:FAMILY: batch
+:CLASS: heterogeneous verdicts in one batch + warm_starts from the batch's own results
+:SOURCE: random generators of 2026-12-22_lp_infeasibility-verdicts-gh1410.py (gh#1410 shapes), seed 20261223
+:KNOWN_OPTIMAL: per item from HiGHS feasibility LP + recession LP / cvxpy
+:N_VARIABLES: 2-5
+:N_CONSTRAINTS: 0-6
+:SELECTED_BY: log-rotation + topic-guidance (families not covered by the 2026-12-22 run; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+See the docstring of [[file:2026-12-23_batch_mixed-verdict-batch.py]] for the formulation.
+
+* Results
+:PROPERTIES:
+:STATUS: FAIL
+:END:
+
+| Solver | Status | Objective | Wall time (s) |
+|--------+--------+-----------+---------------|
+| pounce 0.24.0+fd97bb43 | cold 797/797 correct; warm 52/272 infeasible -> dual_infeasible | - | 0.128 (batch) vs 1.557 (singles) |
+| scipy linprog (HiGHS) + cvxpy Clarabel/ECOS/SCS + independent certificate check + single solve_qp | - | - | - |
+
+Known optimal: per item from HiGHS feasibility LP + recession LP / cvxpy
+
+Cold: 797 items (272 infeasible, 274 optimal, 251 unbounded) all match the oracle, equal single solve_qp status and objective (<=1e-9), every certificate re-verifies from the ray, and two batch runs are bit-identical; 33 reversed-box items behave identically in batch and single. 12x speed-up over a loop of singles. Warm (warm_starts = the cold batch's results): 52 of 272 infeasible items flip to dual_infeasible. The trigger is reproduced on single solve_qp(warm_start=) on the #1410 model itself: any warm x with a large improving free coordinate (100 suffices; the model's own cold x has 3.4e6). The warm fallback (gh#988) re-runs cold only on NumericalFailure/IterationLimit, so the warm leg's DualInfeasible is returned without the feasibility settle the cold path does. One apparent cold miss (item 154) was an ORACLE error: HiGHS reports 'infeasible' on a feasible unbounded LP; the oracle now confirms with a recession LP.
+
+* Cross-check / Verification
+Full output: [[file:2026-12-23_batch_mixed-verdict-batch.out]].
+
+* Verdict
+SOLVER_BUG (#1427, pre-existing in 0.23.0)

@@ -1,0 +1,36 @@
+#+TITLE: Adversary Run: solve_socp option sweep: verdict invariance over tol x max_iter x time_limit x collect_iterates
+#+DATE: 2026-12-23
+
+* Problem
+:PROPERTIES:
+:FAMILY: socp
+:CLASS: option-space sweep on reused PASS model (weighted Fermat-Weber 2026-08-07) + infeasible / unbounded / no-Slater by construction
+:SOURCE: weighted Fermat-Weber (log 2026-08-07); exact constructions in the script
+:KNOWN_OPTIMAL: FW 15.883581165955 (Weiszfeld); INF infeasible; UNB unbounded; NOSLATER 0
+:N_VARIABLES: 2-6
+:N_CONSTRAINTS: 1-4 cones
+:SELECTED_BY: log-rotation + topic-guidance (families not covered by the 2026-12-22 run; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+See the docstring of [[file:2026-12-23_socp_option-sweep-verdict-invariance.py]] for the formulation.
+
+* Results
+:PROPERTIES:
+:STATUS: FAIL
+:END:
+
+| Solver | Status | Objective | Wall time (s) |
+|--------+--------+-----------+---------------|
+| pounce 0.24.0+fd97bb43 | 279/280 cells honest | - | 0.20 (all 560 solves) |
+| construction (no oracle needed: internal verdict invariants) | - | - | - |
+
+Known optimal: FW 15.883581165955 (Weiszfeld); INF infeasible; UNB unbounded; NOSLATER 0
+
+Invariants: feasible never infeasible/unbounded; INF never optimal or unbounded; UNB never optimal or infeasible; an optimal claim within max(100 tol, 1e-7); collect_iterates never changes status or x. One cell breaks: INF at tol=1e-2, max_iter=1 returns optimal_inaccurate (success=True) at x=(-0.884, 0), violating x1>=2 by 2.88, reported kkt_error 2.33. Reduced to a 1-variable LP (x>=2, x<=1) at tol=0.1, max_iter=1: optimal_inaccurate, kkt_error 2.0; qp_hsde=False says primal_infeasible. Cause: hsde.rs:1739 promotes an iteration-limit/breakdown/time-limit exit to OptimalInaccurate when true KKT error < 1e3*tol, uncapped (band 10 at tol 1e-2); ipm.rs:5637 has the same band on the conic path. time_limit=1e-5 cells all return time_limit honestly; collect_iterates is observation-only on every cell.
+
+* Cross-check / Verification
+Full output: [[file:2026-12-23_socp_option-sweep-verdict-invariance.out]].
+
+* Verdict
+SOLVER_BUG (#1428, pre-existing in 0.23.0)
