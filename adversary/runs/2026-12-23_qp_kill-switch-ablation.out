@@ -1,0 +1,13 @@
+1722 solves over 246 option cells x 7 models in 2.6s
+  Q1-box       opt                                      246
+  Q2-deprows   opt                                      246
+  Q3-fixed     opt                                      246
+  Q4-illcond   numerical_failure                        18
+  Q4-illcond   opt                                      210
+  Q4-illcond   opt~                                     18
+  Q5-degenLP   opt                                      234
+  Q5-degenLP   opt~                                     12
+  Q6-inf+ray   inf                                      246
+  Q7-unbLP     unb                                      246
+=== findings: 0 ===
+VERDICT: PASS

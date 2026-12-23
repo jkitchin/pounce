@@ -1,0 +1,36 @@
+#+TITLE: Adversary Run: Lovasz theta of C5, C6, C7, C9, Petersen, K6, empty7
+#+DATE: 2026-12-23
+
+* Problem
+:PROPERTIES:
+:FAMILY: sdp
+:CLASS: dense SDP, edge-zero equalities, svec encoding
+:SOURCE: Lovasz, IEEE Trans. Inf. Theory 25(1):1-7 (1979): theta(C_n odd) = n cos(pi/n)/(1+cos(pi/n)), C_n even n/2, Petersen 4
+:KNOWN_OPTIMAL: sqrt5, 3, 3.31766721, 4.36008958, 4, 1, 7
+:N_VARIABLES: 15-55
+:N_CONSTRAINTS: psd cone n <= 10 + 1 + |E| rows
+:SELECTED_BY: log-rotation + topic-guidance (families not covered by the 2026-12-22 run; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+See the docstring of [[file:2026-12-23_sdp_lovasz-theta.py]] for the formulation.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Wall time (s) |
+|--------+--------+-----------+---------------|
+| pounce 0.24.0+fd97bb43 | 7/7 optimal | theta(Petersen) 4.0000000017 | 0.001-0.005 |
+| closed forms + cvxpy Clarabel | - | 4.0000000107 (cvxpy) | - |
+
+Known optimal: sqrt5, 3, 3.31766721, 4.36008958, 4, 1, 7
+
+All seven within 2.3e-9 rel of the closed form; X recovered from svec is PSD to -7e-10 and satisfies trace and edge zeros to 2e-9. POUNCE is closer to the closed form than Clarabel on 5 of 7.
+
+* Cross-check / Verification
+Full output: [[file:2026-12-23_sdp_lovasz-theta.out]].
+
+* Verdict
+PASS

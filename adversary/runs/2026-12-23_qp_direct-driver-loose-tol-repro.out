@@ -1,0 +1,17 @@
+0.24.0
+tol=0.01 {'qp_hsde': False}                            numerical_failure  iters=1 rel_obj=4.3e-09 |x-x*|=2.9e-07 kkt=9.0e-12
+tol=0.01 {'qp_hsde': False, 'qp_equilibrate': False}   optimal            iters=1 rel_obj=1.6e-08 |x-x*|=1.3e-11 kkt=4.5e-11
+tol=0.01 {}                                            optimal            iters=1 rel_obj=2.1e-10 |x-x*|=1.2e-09 kkt=4.5e-09
+tol=0.0001 {'qp_hsde': False}                            numerical_failure  iters=1 rel_obj=4.3e-09 |x-x*|=2.9e-07 kkt=9.0e-12
+tol=0.0001 {'qp_hsde': False, 'qp_equilibrate': False}   optimal            iters=1 rel_obj=1.6e-08 |x-x*|=1.3e-11 kkt=4.5e-11
+tol=0.0001 {}                                            optimal            iters=1 rel_obj=2.1e-10 |x-x*|=1.2e-09 kkt=4.5e-09
+tol=1e-06 {'qp_hsde': False}                            numerical_failure  iters=1 rel_obj=4.3e-09 |x-x*|=2.9e-07 kkt=9.0e-12
+tol=1e-06 {'qp_hsde': False, 'qp_equilibrate': False}   optimal            iters=1 rel_obj=1.6e-08 |x-x*|=1.3e-11 kkt=4.5e-11
+tol=1e-06 {}                                            optimal            iters=1 rel_obj=2.1e-10 |x-x*|=1.2e-09 kkt=4.5e-09
+tol=1e-07 {'qp_hsde': False}                            optimal            iters=2 rel_obj=9.9e-09 |x-x*|=2.9e-12 kkt=0.0e+00
+tol=1e-07 {'qp_hsde': False, 'qp_equilibrate': False}   optimal            iters=1 rel_obj=1.6e-08 |x-x*|=1.3e-11 kkt=4.5e-11
+tol=1e-07 {}                                            optimal            iters=1 rel_obj=2.1e-10 |x-x*|=1.2e-09 kkt=4.5e-09
+tol=1e-08 {'qp_hsde': False}                            optimal            iters=2 rel_obj=9.9e-09 |x-x*|=2.9e-12 kkt=0.0e+00
+tol=1e-08 {'qp_hsde': False, 'qp_equilibrate': False}   optimal_inaccurate iters=200 rel_obj=1.5e-08 |x-x*|=1.5e-12 kkt=0.0e+00
+tol=1e-08 {}                                            optimal            iters=1 rel_obj=2.1e-10 |x-x*|=1.2e-09 kkt=4.5e-09
+warm from own optimum, tol=1e-6: optimal 1

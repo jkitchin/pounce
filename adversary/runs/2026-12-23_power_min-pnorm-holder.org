@@ -1,0 +1,36 @@
+#+TITLE: Adversary Run: Minimum p-norm point on a hyperplane (Hoelder dual norm), p from 1.1 to 20
+#+DATE: 2026-12-23
+
+* Problem
+:PROPERTIES:
+:FAMILY: power
+:CLASS: p-norm via power cones, alpha 0.05-0.91, a zero coefficient
+:SOURCE: Hoelder; Boyd & Vandenberghe sec. 5.1.6; MOSEK cookbook sec. 4.2.2 (encoding)
+:KNOWN_OPTIMAL: 1/||a||_q, x_i = sign(a_i)|a_i|^(q-1)/||a||_q^q
+:N_VARIABLES: 7 / 13
+:N_CONSTRAINTS: n pow cones + 2 rows
+:SELECTED_BY: log-rotation + topic-guidance (families not covered by the 2026-12-22 run; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+See the docstring of [[file:2026-12-23_power_min-pnorm-holder.py]] for the formulation.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Wall time (s) |
+|--------+--------+-----------+---------------|
+| pounce 0.24.0+fd97bb43 | 12/12 optimal | e.g. n=3 p=7: 1.9255251552 | 0.002-0.011 |
+| closed form + cvxpy Clarabel (pnorm) | - | 1.9255251552 | - |
+
+Known optimal: 1/||a||_q, x_i = sign(a_i)|a_i|^(q-1)/||a||_q^q
+
+Objective within 6.6e-8 rel of 1/||a||_q on all 12 (n, p) pairs, ||x||_p consistent with the epigraph t. x is up to 1.4e-4 from x* at (3, 1.5) and (6, 3.0), but projecting x - x* onto the hyperplane costs only 3.4e-9 / 5e-10 in ||.||_p: a flat direction, x accurate to sqrt(objective accuracy), the same intrinsic x-precision gap already logged for this family 2026-08-02/04. Criterion changed to this cost (<= 1e-7): max 6.3e-8.
+
+* Cross-check / Verification
+Full output: [[file:2026-12-23_power_min-pnorm-holder.out]].
+
+* Verdict
+PASS

@@ -1,0 +1,7 @@
+R1 (convex): auto engine=cvx-qp status=SolveSucceeded obj=149.99999997707073 t=0.007s | nlp engine=nlp status=SolveSucceeded obj=149.99999725489585 t=0.006s | ipopt obj=149.9999972400 t=0.014s | known=150.0
+R2 (convex): auto engine=cvx-qcqp status=SolveSucceeded obj=1.5278640450004204 t=0.006s | nlp engine=nlp status=SolveSucceeded obj=1.527864035147459 t=0.006s | ipopt obj=1.5278640326 t=0.012s | known=1.5278640450004208
+R3 (convex): auto engine=cvx-qp status=SolveSucceeded obj=0.6875 t=0.007s | nlp engine=nlp status=SolveSucceeded obj=0.6875 t=0.005s | ipopt obj=0.6875000000 t=0.011s | known=0.6875
+R4 (nonconvex-as-written): auto engine=nlp status=SolveSucceeded obj=1.9999999925016965 t=0.005s | nlp engine=nlp status=SolveSucceeded obj=1.9999999925016965 t=0.005s | ipopt obj=1.9999999900 t=0.011s | known=2.0
+R5 (nonconvex): auto engine=nlp status=SolveSucceeded obj=0.8099999935070741 t=0.005s | nlp engine=nlp status=SolveSucceeded obj=0.8099999935070741 t=0.005s | ipopt obj=0.8099999910 t=0.010s | known=0.81
+R6 (nonconvex): auto engine=nlp status=SolveSucceeded obj=-5.0000000949891765 t=0.006s | nlp engine=nlp status=SolveSucceeded obj=-5.0000000949891765 t=0.005s | ipopt obj=-5.0000001000 t=0.011s | known=None
+VERDICT: PASS

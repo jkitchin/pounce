@@ -12,14 +12,14 @@ Counts update as runs land. The agent picks the LEAST-tested family each run.
 |-----------------+--------+------------+---------------|
 | nlp             |     23 | 2026-12-22 | #1426 OPEN 2026-12-22 (find_minima saddle check reads the objective Hessian only: bound/constraint-held minima rejected, 0 minima, silent); #1084 OPEN 2026-10-27 (tol=1e-10 on square_flowsheet_resto -> Restoration_Failed 500, a 3e-10-feasible point discarded; Ipopt succeeds); #1086 OPEN 2026-10-27 (console-script shim ~175 ms package import, Pyomo solves ~30x Ipopt); #348 (sqp_hessian=exact Internal_Error); #349 (SQP filter no-SOC Maratos/HS6); #495 (Phase 6 reports no bound multiplier for an eliminated column whose bound is active — pre-existing, off-by-default option); #496 FIXED 2026-08-06 (LP IPM false primal-infeasible on rank-deficient equalities inconsistent by 1 ULP; the row-constant-fold probe's baseline-skip count goes 1 -> 0 at seed 987654321); #508 FIXED 2026-08-06 (infeasible models returned solve_result_num=500 because the ipopt_alg.rs cycle-exit threshold was built from tol, not constr_viol_tol; probe re-run on the fix: 20 failing cells -> 0) |
 | lp              |     18 | 2026-12-22 | —             |
-| qp              |     14 | 2026-08-11 | —             |
+| qp              |     15 | 2026-12-23 | #1429 OPEN 2026-12-23 (qp_hsde=False: numerical_failure at a KKT-exact point when tol >= 1e-6, iteration-cap optimal_inaccurate at kkt 0 with equilibrate off; cond-1e10 equality QP; pre-existing) |
 | qp-active-set   |     15 | 2026-10-27 | #1425 OPEN 2026-12-22 (infeasible 3-var QP with a recession direction reported dual_infeasible; IPM right; pre-existing); both probes now CLEAN. Fixed this run: false-Infeasible (14 -> 0), `Optimal` at violating points, rank-deficiency hard errors, unvalidated working-set status codes, and IpoptGet/SetWorkingSet reporting the SQP's internal row order instead of the caller's. Nothing open. |
 | socp            |     15 | 2026-12-23 | #1428 OPEN 2026-12-23 (HSDE iteration-limit exit promoted to optimal_inaccurate within uncapped 1e3*tol: infeasible LP/SOCP success=True at tol>=1e-2, max_iter 1-2; pre-existing) |
-| exp             |     14 | 2026-10-27 |  #1085 OPEN 2026-10-27 (Poisson GLM: beta accurate to ~1e-4 at status optimal on a cond-18 problem; tightening stalls at 1.5e-5); #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS) |
-| power           |     14 | 2026-10-27 | #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS); constant-coordinate x-precision gap noted 2026-08-02, reconfirmed 2026-08-04 in the opposite (concave) cone orientation (not filed, see reports) |
-| sdp             |     15 | 2026-10-27 | — |
+| exp             |     15 | 2026-12-23 |  #1085 OPEN 2026-10-27 (Poisson GLM: beta accurate to ~1e-4 at status optimal on a cond-18 problem; tightening stalls at 1.5e-5); #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS) |
+| power           |     15 | 2026-12-23 | #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS); constant-coordinate x-precision gap noted 2026-08-02, reconfirmed 2026-08-04 in the opposite (concave) cone orientation (not filed, see reports) |
+| sdp             |     16 | 2026-12-23 | — |
 | sos             |     15 | 2026-12-23 | extraction bug FIXED (regression-confirmed); #124 improved (no NaN/iter-limit at tested orders); certified-bound tol/order sweep (2026-08-09) confirms `certified` contract holds, and independently reproduces the documented uncertified-bound-can-exceed-true-min failure mode on an unconstrained non-SOS polynomial (expected per sos.py docstring, not filed) |
-| autoroute       |     14 | 2026-10-27 | — (nonconvex misrouting-resistance confirmed; routing-transparency reconfirmed on boxed QP, quadratic-objective ball QCQP, transportation LP, bounds-only diagonal QP, an equality+inactive-inequality non-box QP, linear-objective ball SOCP (dual-norm), and the warm_start+auto routing-decision contract) |
+| autoroute       |     15 | 2026-12-23 | — (nonconvex misrouting-resistance confirmed; routing-transparency reconfirmed on boxed QP, quadratic-objective ball QCQP, transportation LP, bounds-only diagonal QP, an equality+inactive-inequality non-box QP, linear-objective ball SOCP (dual-norm), and the warm_start+auto routing-decision contract) |
 | batch           |     15 | 2026-12-23 | #1427 OPEN 2026-12-23 (warm_starts from an infeasible item's own result -> dual_infeasible on 52/272 infeasible items; single solve_qp(warm_start=) too; cold clean; pre-existing) |
 | diff            |     15 | 2026-10-27 |  torch side probed 2026-10-27 (simplex projection, gradcheck + JAX parity) PASS; — (all PASS; near-LICQ degradation expected, not filed; two independent same-day probes: QP layer dx/dc (closed-form+FD 3-way agreement) and SOCP layer dx/dh; torch CPU wheel still untested) |
 | sensitivity     |     14 | 2026-12-23 | — (weakly-active one-sided dx/db intrinsic/known; no barrier inflation confirmed; reduced_hessian() cross-checked clean; envelope-theorem dObj/db=-y* confirmed 2026-08-08; kkt_cond_estimate/ill_conditioned two-clause #328 contract reproduced clean 2026-08-12) |
@@ -6247,5 +6247,80 @@ the documented design). No defect -- positive confirmation of #328's fix.
 :ORACLE_TIME: -
 :VERDICT: SOLVER_BUG (#1428, pre-existing in 0.23.0)
 :REPORT: [[file:runs/2026-12-23_socp_option-sweep-verdict-invariance.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-23] Maximum-entropy distribution with a mean constraint (Gibbs closed form), extreme means (exp/entropy maximization near the exp-cone boundary) - PASS
+:PROPERTIES:
+:FAMILY: exp
+:SOURCE: Jaynes 1957; Boyd & Vandenberghe sec. 7.2. N=8 support, mu in {3.5, 2.3, 0.3, 0.05, 0.01, 6.99, 1e-3}
+:KNOWN_OPTIMAL: H* = log Z(l) - l mu (brentq on the Gibbs multiplier)
+:POUNCE_OBJECTIVE: e.g. mu=2.3: 1.9381651942
+:POUNCE_STATUS: 7/7 optimal
+:POUNCE_TIME: 0.003-0.007 per solve
+:ORACLE: closed form + cvxpy Clarabel (cp.entr)
+:ORACLE_OBJECTIVE: 1.9381651942
+:ORACLE_TIME: 0.001-0.003
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-23_exp_max-entropy-moment.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-23] Minimum p-norm point on a hyperplane (Hoelder dual norm), p from 1.1 to 20 (power/p-norm via power cones) - PASS
+:PROPERTIES:
+:FAMILY: power
+:SOURCE: Hoelder; Boyd & Vandenberghe sec. 5.1.6; MOSEK cookbook sec. 4.2.2 (encoding)
+:KNOWN_OPTIMAL: 1/||a||_q, x_i = sign(a_i)|a_i|^(q-1)/||a||_q^q
+:POUNCE_OBJECTIVE: e.g. n=3 p=7: 1.9255251552
+:POUNCE_STATUS: 12/12 optimal
+:POUNCE_TIME: 0.002-0.011
+:ORACLE: closed form + cvxpy Clarabel (pnorm)
+:ORACLE_OBJECTIVE: 1.9255251552
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-23_power_min-pnorm-holder.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-23] Lovasz theta of C5, C6, C7, C9, Petersen, K6, empty7 (sdp/dense SDP) - PASS
+:PROPERTIES:
+:FAMILY: sdp
+:SOURCE: Lovasz, IEEE Trans. Inf. Theory 25(1):1-7 (1979): theta(C_n odd) = n cos(pi/n)/(1+cos(pi/n)), C_n even n/2, Petersen 4
+:KNOWN_OPTIMAL: sqrt5, 3, 3.31766721, 4.36008958, 4, 1, 7
+:POUNCE_OBJECTIVE: theta(Petersen) 4.0000000017
+:POUNCE_STATUS: 7/7 optimal
+:POUNCE_TIME: 0.001-0.005
+:ORACLE: closed forms + cvxpy Clarabel
+:ORACLE_OBJECTIVE: 4.0000000107 (cvxpy)
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-23_sdp_lovasz-theta.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-23] solve_qp kill-switch ablation: presolve x hsde x equilibrate x crossover x tol + active-set, 7 known-answer models (qp/option-space sweep (246 cells) incl. infeasible+ray and unbounded verdict models) - FAIL
+:PROPERTIES:
+:FAMILY: qp
+:SOURCE: closed-form constructions in the script (box QP, dependent-row projection, fixed columns, cond 1e10 KKT, degenerate LP face, gh#1410-shape infeasible QP, unbounded LP)
+:KNOWN_OPTIMAL: per model (closed form / KKT solve / cvxpy)
+:POUNCE_OBJECTIVE: -
+:POUNCE_STATUS: 1722 solves: no wrong class, no wrong objective
+:POUNCE_TIME: 2.6 total
+:ORACLE: closed form + cvxpy Clarabel (tight)
+:ORACLE_OBJECTIVE: -
+:ORACLE_TIME: -
+:VERDICT: SOLVER_BUG (#1429, pre-existing in 0.23.0) — verdict-honesty on a non-default driver; sweep invariants otherwise clean
+:REPORT: [[file:runs/2026-12-23_qp_kill-switch-ablation.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-23] CLI auto-routing on .nl: convex LP/QP/QCQP vs nonconvex look-alikes, auto vs forced nlp vs Ipopt (autoroute/route transparency + specialised engagement + misrouting resistance (.nl tape path)) - PASS
+:PROPERTIES:
+:FAMILY: autoroute
+:SOURCE: closed forms: transportation LP (150), disk projection ((sqrt5-1)^2), cross-term QP (cvxpy 0.6875), x*y>=1 (2), reverse-convex row (0.81), concave box (-5 corner)
+:KNOWN_OPTIMAL: see source
+:POUNCE_OBJECTIVE: R2 1.5278640450
+:POUNCE_STATUS: 6/6 SolveSucceeded
+:POUNCE_TIME: 0.006-0.009 per CLI solve
+:ORACLE: closed form + HiGHS + cvxpy + Ipopt (same start)
+:ORACLE_OBJECTIVE: R2 1.5278640326 (Ipopt)
+:ORACLE_TIME: 0.011-0.015
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-23_autoroute_nl-route-transparency.org]]
 :COVERAGE_TARGET: -
 :END:

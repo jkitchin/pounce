@@ -1,0 +1,25 @@
+n=3 p=1.1   optimal            obj=3.2489353462 ||x||_p=3.2489353129 f*=3.2489353327 cvxpy=3.2489353343 rel_obj=4.2e-09 rel_norm=6.1e-09 |x-x*|=7.7e-06 a'x-1=-6.5e-09 t=0.006s
+      x-error cost along the hyperplane: 1.4e-09
+n=3 p=1.5   optimal            obj=2.7658036140 ||x||_p=2.7658036126 f*=2.7658036042 cvxpy=2.7658036161 rel_obj=3.5e-09 rel_norm=3.0e-09 |x-x*|=1.4e-04 a'x-1=-2.0e-08 t=0.003s
+      x-error cost along the hyperplane: 6.3e-08
+n=3 p=2.0   optimal            obj=2.4663033176 ||x||_p=2.4663033176 f*=2.4663033176 cvxpy=2.4663033176 rel_obj=0.0e+00 rel_norm=0.0e+00 |x-x*|=2.2e-16 a'x-1=0.0e+00 t=0.003s
+      x-error cost along the hyperplane: 0.0e+00
+n=3 p=3.0   optimal            obj=2.1980426227 ||x||_p=2.1980426227 f*=2.1980426227 cvxpy=2.1980426306 rel_obj=0.0e+00 rel_norm=2.0e-16 |x-x*|=2.2e-16 a'x-1=0.0e+00 t=0.003s
+      x-error cost along the hyperplane: 0.0e+00
+n=3 p=7.0   optimal            obj=1.9255251552 ||x||_p=1.9255251552 f*=1.9255251552 cvxpy=1.9255251574 rel_obj=1.2e-16 rel_norm=0.0e+00 |x-x*|=2.2e-16 a'x-1=2.2e-16 t=0.003s
+      x-error cost along the hyperplane: -2.2e-16
+n=3 p=20.0  optimal            obj=1.8042626119 ||x||_p=1.8042626119 f*=1.8042626119 cvxpy=1.8042626126 rel_obj=0.0e+00 rel_norm=1.2e-16 |x-x*|=4.4e-16 a'x-1=0.0e+00 t=0.003s
+      x-error cost along the hyperplane: 2.2e-16
+n=6 p=1.1   optimal            obj=0.7437264970 ||x||_p=0.7437265273 f*=0.7437265461 cvxpy=0.7437265480 rel_obj=6.6e-08 rel_norm=2.5e-08 |x-x*|=1.9e-05 a'x-1=-4.5e-08 t=0.009s
+      x-error cost along the hyperplane: 1.5e-08
+n=6 p=1.5   optimal            obj=0.6527278116 ||x||_p=0.6527278107 f*=0.6527278114 cvxpy=0.6527278114 rel_obj=3.5e-10 rel_norm=1.1e-09 |x-x*|=1.5e-05 a'x-1=-1.7e-09 t=0.005s
+      x-error cost along the hyperplane: 3.8e-10
+n=6 p=2.0   optimal            obj=0.5562298024 ||x||_p=0.5562298052 f*=0.5562298068 cvxpy=0.5562298068 rel_obj=7.9e-09 rel_norm=3.0e-09 |x-x*|=2.0e-05 a'x-1=-4.8e-09 t=0.006s
+      x-error cost along the hyperplane: 1.0e-09
+n=6 p=3.0   optimal            obj=0.4599596098 ||x||_p=0.4599596035 f*=0.4599595861 cvxpy=0.4599595861 rel_obj=5.2e-08 rel_norm=3.8e-08 |x-x*|=1.1e-04 a'x-1=-2.7e-08 t=0.011s
+      x-error cost along the hyperplane: 3.0e-08
+n=6 p=7.0   optimal            obj=0.3620936327 ||x||_p=0.3620936315 f*=0.3620936324 cvxpy=0.3620936324 rel_obj=8.5e-10 rel_norm=2.7e-09 |x-x*|=1.7e-05 a'x-1=-3.2e-09 t=0.006s
+      x-error cost along the hyperplane: 1.8e-10
+n=6 p=20.0  optimal            obj=0.3203348991 ||x||_p=0.3203348966 f*=0.3203348993 cvxpy=0.3203348993 rel_obj=5.6e-10 rel_norm=8.6e-09 |x-x*|=5.8e-06 a'x-1=-9.2e-09 t=0.006s
+      x-error cost along the hyperplane: 2.1e-10
+VERDICT: PASS

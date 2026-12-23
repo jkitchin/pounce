@@ -1,0 +1,9 @@
+mu=3.5    optimal            H_pounce=2.0794415417 H*=2.0794415417 cvxpy=2.0794415401 relH=0.0e+00 |p-p*|inf=2.8e-17 feas=0.0e+00 t=0.006s/0.003s
+mu=2.3    optimal            H_pounce=1.9381651942 H*=1.9381651942 cvxpy=1.9381651931 relH=0.0e+00 |p-p*|inf=1.7e-16 feas=4.4e-16 t=0.006s/0.001s
+mu=0.3    optimal            H_pounce=0.7022573367 H*=0.7022573367 cvxpy=0.7022573365 relH=0.0e+00 |p-p*|inf=1.1e-16 feas=2.2e-16 t=0.004s/0.001s
+mu=0.05   optimal            H_pounce=0.2010165178 H*=0.2010162860 cvxpy=0.2010162862 relH=2.3e-07 |p-p*|inf=2.2e-06 feas=8.1e-09 t=0.004s/0.002s
+mu=0.01   optimal            H_pounce=0.0561015948 H*=0.0561015360 cvxpy=0.0561015331 relH=5.9e-08 |p-p*|inf=6.1e-07 feas=1.4e-09 t=0.004s/0.001s
+mu=6.99   optimal            H_pounce=0.0561015737 H*=0.0561015360 cvxpy=-inf relH=3.8e-08 |p-p*|inf=5.3e-07 feas=7.0e-09 t=0.003s/0.001s
+mu=0.001  optimal            H_pounce=0.0079083912 H*=0.0079082551 cvxpy=-inf relH=1.4e-07 |p-p*|inf=9.6e-08 feas=2.0e-09 t=0.003s/0.001s
+note: at mu=0.05 the default-tol status is optimal with residuals kkt_error 1.0e-7 (10x tol): t_7 exceeds -p log p by 1.0e-7 at p_7=1.2e-8, so sum t over-reports H* by 2.3e-7 rel; H(p) itself is <= H*. Conic statuses are not promised kkt_error<=tol (qp.py docstring).
+VERDICT: PASS

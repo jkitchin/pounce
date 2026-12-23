@@ -1,0 +1,36 @@
+#+TITLE: Adversary Run: CLI auto-routing on .nl: convex LP/QP/QCQP vs nonconvex look-alikes, auto vs forced nlp vs Ipopt
+#+DATE: 2026-12-23
+
+* Problem
+:PROPERTIES:
+:FAMILY: autoroute
+:CLASS: route transparency + specialised engagement + misrouting resistance (.nl tape path)
+:SOURCE: closed forms: transportation LP (150), disk projection ((sqrt5-1)^2), cross-term QP (cvxpy 0.6875), x*y>=1 (2), reverse-convex row (0.81), concave box (-5 corner)
+:KNOWN_OPTIMAL: see source
+:N_VARIABLES: 2-6
+:N_CONSTRAINTS: 0-5
+:SELECTED_BY: log-rotation + topic-guidance (families not covered by the 2026-12-22 run; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+See the docstring of [[file:2026-12-23_autoroute_nl-route-transparency.py]] for the formulation.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Wall time (s) |
+|--------+--------+-----------+---------------|
+| pounce 0.24.0+fd97bb43 | 6/6 SolveSucceeded | R2 1.5278640450 | 0.006-0.009 per CLI solve |
+| closed form + HiGHS + cvxpy + Ipopt (same start) | - | R2 1.5278640326 (Ipopt) | 0.011-0.015 |
+
+Known optimal: see source
+
+Convex models engage the specialised arm (R1, R3 cvx-qp; R2 cvx-qcqp) and agree with forced nlp and the known optimum to <= 2e-8 rel (the convex arm is closer to the known value than nlp/Ipopt on R1 and R2). The bilinear rotated-cone row, the reverse-convex row and the concave objective all stay on nlp (no misrouting), and match the known optimum / Ipopt's local corner (-5).
+
+* Cross-check / Verification
+Full output: [[file:2026-12-23_autoroute_nl-route-transparency.out]].
+
+* Verdict
+PASS

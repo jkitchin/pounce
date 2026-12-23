@@ -1,0 +1,36 @@
+#+TITLE: Adversary Run: solve_qp kill-switch ablation: presolve x hsde x equilibrate x crossover x tol + active-set, 7 known-answer models
+#+DATE: 2026-12-23
+
+* Problem
+:PROPERTIES:
+:FAMILY: qp
+:CLASS: option-space sweep (246 cells) incl. infeasible+ray and unbounded verdict models
+:SOURCE: closed-form constructions in the script (box QP, dependent-row projection, fixed columns, cond 1e10 KKT, degenerate LP face, gh#1410-shape infeasible QP, unbounded LP)
+:KNOWN_OPTIMAL: per model (closed form / KKT solve / cvxpy)
+:N_VARIABLES: 2-8
+:N_CONSTRAINTS: 0-5
+:SELECTED_BY: log-rotation + topic-guidance (families not covered by the 2026-12-22 run; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+See the docstring of [[file:2026-12-23_qp_kill-switch-ablation.py]] for the formulation.
+
+* Results
+:PROPERTIES:
+:STATUS: FAIL
+:END:
+
+| Solver | Status | Objective | Wall time (s) |
+|--------+--------+-----------+---------------|
+| pounce 0.24.0+fd97bb43 | 1722 solves: no wrong class, no wrong objective | - | 2.6 total |
+| closed form + cvxpy Clarabel (tight) | - | - | - |
+
+Known optimal: per model (closed form / KKT solve / cvxpy)
+
+Infeasible (incl. a free improving column with P on the other block) and unbounded verdicts hold on all 246 cells each; Q1-Q3 optimal on all cells; Q5 degenerate LP optimal_inaccurate on 12 cells (tol 1e-6 with particular presolve/crossover settings), objective still within 1e-4. Q4 (cond(P)=1e10, equality-only): qp_hsde=False returns numerical_failure after 1 iteration at tol >= 1e-6 at a point with kkt_error 9e-12 and rel obj 4e-9, while tol 1e-7/1e-8 returns optimal; with qp_equilibrate=False too it runs to the 200-iteration cap at kkt_error 0.0 and returns optimal_inaccurate. Status contradicts the reported residuals both ways; tolerance monotonicity broken. Default HSDE optimal everywhere; warm start from the optimum at tol 1e-6 optimal (gh#988 fallback covers NumericalFailure).
+
+* Cross-check / Verification
+Full output: [[file:2026-12-23_qp_kill-switch-ablation.out]].
+
+* Verdict
+SOLVER_BUG (#1429, pre-existing in 0.23.0) — verdict-honesty on a non-default driver; sweep invariants otherwise clean
