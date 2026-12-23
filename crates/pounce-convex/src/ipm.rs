@@ -1155,14 +1155,68 @@ where
     // solve actually runs, so it is the one a debugger has to watch, and the
     // blocks it sees are the Ruiz-scaled ones (the returned solution is
     // unscaled below, as always).
-    let mut sol = solve_qp_ipm_unscaled(&scaled, &inner, make_backend, hook);
+    let mut sol = solve_qp_ipm_unscaled(&scaled, &inner, &mut *make_backend, hook);
     scaling.unscale_solution(prob, &mut sol);
     if use_hsde {
-        sol
-    } else {
-        demote_false_equilibrated_optimum(prob, sol, opts.tol)
+        return sol;
+    }
+    let claimed_optimal = sol.status == QpStatus::Optimal;
+    let sol = demote_false_equilibrated_optimum(prob, sol, opts.tol);
+    // gh#1429: the gate is right to refuse the point, but the model may still
+    // be solvable, and two things in the *scaled* solve can stop it short:
+    //
+    // * The static regularization. Ruiz brings the smallest eigenvalue of an
+    //   ill-conditioned `P` below `reg` (`1e-12` against `1e-10`), and a step
+    //   then covers only `λ/(λ + reg)` of the distance along it. The solve
+    //   crawls, and stops on a scaled residual that is no longer small in the
+    //   caller's units. Without `reg` the same model takes one step.
+    // * A loose `tol`, which stops a step before the caller's units need.
+    //
+    // So solve again at `TIGHT_RETRY_TOL`, first without `reg` and then with
+    // it, for a model whose KKT matrix needs it to factor. Each result goes
+    // through the same gate, so nothing is accepted that it would refuse.
+    if !claimed_optimal || sol.status == QpStatus::Optimal {
+        return sol;
+    }
+    let tol = opts.tol.min(TIGHT_RETRY_TOL);
+    let mut spent = sol.iters;
+    // Never repeat a solve that was already refused.
+    let mut tried = vec![(opts.reg, opts.tol)];
+    for reg in [0.0, opts.reg] {
+        if tried.contains(&(reg, tol)) {
+            continue;
+        }
+        tried.push((reg, tol));
+        let left = opts.max_iter.saturating_sub(spent);
+        if left == 0 || crate::deadline::expired() {
+            break;
+        }
+        let tight = QpOptions {
+            tol,
+            reg,
+            max_iter: left,
+            ..inner
+        };
+        let mut retry = solve_qp_ipm_unscaled(&scaled, &tight, &mut *make_backend, None);
+        scaling.unscale_solution(prob, &mut retry);
+        let mut retry = demote_false_equilibrated_optimum(prob, retry, opts.tol);
+        spent += retry.iters;
+        if retry.status == QpStatus::Optimal {
+            // Every run was spent on this answer.
+            retry.iters = spent;
+            return retry;
+        }
+    }
+    QpSolution {
+        iters: spent,
+        ..sol
     }
 }
+
+/// The tolerance [`equilibrated_solve`] finishes at when the point a looser
+/// `tol` stopped on is refused in the caller's units (gh#1429). It is the
+/// default `tol`; a solve at the default or tighter keeps its own.
+const TIGHT_RETRY_TOL: f64 = 1e-8;
 
 /// Re-check a direct-driver `Optimal` **in the caller's own coordinates**, and
 /// demote it when it does not survive the trip back out of the Ruiz metric.
@@ -4836,11 +4890,16 @@ pub(crate) fn seed_kkt(
 /// objective instability gh #689 reports on this fixture pair. Holding `μ`
 /// absolute lands the same solve on the exact optimum.
 ///
-/// Two gates, cheap-first. The outer one uses only quantities already to hand
-/// (`‖c‖, ‖b‖, ‖h‖, ‖s‖` — each a term of `scale_d`/`scale_p`, hence a lower
-/// bound on the natural scale, so it can only ever open *later* than the real
-/// gate), which keeps an ordinarily-scaled solve — every solve where this arm
-/// could not fire anyway — at one comparison and no matvecs.
+/// The outer gate reads only `‖c‖, ‖b‖, ‖h‖, ‖s‖`, and decides which allowance
+/// applies. When one of them is past the crossover, an entry whose own terms
+/// are too is read relative to them, at `tol`. When none is, the primal rows
+/// stay absolute, and a stationarity entry is excused only by its own
+/// round-off floor, `REL_FLOOR_KAPPA·ε` times its terms (gh#1429): `P` can be
+/// large while `c`, `b` and `h` are `O(1)`, and `Px + c + Aᵀy` then cancels
+/// `1e9`-sized terms, so its floor sits above `tol` with nothing in the gate
+/// to say so. That solve ran to `max_iter` on its own answer. The allowance is
+/// the floor and not `tol·scale`, which on the same model would pass a dual
+/// residual of about 10.
 ///
 /// "Their own terms" is per row and per column (gh#988 review), not the
 /// global `∞`-norms it once was: a residual is excused only by the magnitude
@@ -4868,9 +4927,7 @@ fn scale_relative_stop(
         .max(inf_norm(&prob.b))
         .max(inf_norm(&prob.h))
         .max(norm_s);
-    if !crate::hsde::relative_stop_permitted(cheap, tol) {
-        return false;
-    }
+    let data_scaled = crate::hsde::relative_stop_permitted(cheap, tol);
     // gh#988 (review): each residual is excused only by the scale of *its own*
     // terms. The global `pinf / (1 + max(‖Ax‖, ‖b‖, ‖h‖, ‖s‖))` let one large
     // right-hand side loosen every row: rows `x0+x1 = 1` and `x0+x1 = 1.5`
@@ -4879,7 +4936,7 @@ fn scale_relative_stop(
     // test; one above it is read relative to itself, which is the only thing
     // finite precision actually prevents.
     let allowed = |scale: f64, abs: f64| {
-        if crate::hsde::relative_stop_permitted(scale, tol) {
+        if data_scaled && crate::hsde::relative_stop_permitted(scale, tol) {
             tol * (1.0 + scale)
         } else {
             abs
@@ -4918,7 +4975,12 @@ fn scale_relative_stop(
     for t in &prob.g {
         col_mag[t.col] += (t.val * z[t.row]).abs();
     }
-    (0..n).all(|j| r_d[j].abs() < allowed(col_mag[j], tol * unit_d))
+    let floor = if data_scaled {
+        0.0
+    } else {
+        crate::hsde::REL_FLOOR_KAPPA * f64::EPSILON
+    };
+    (0..n).all(|j| r_d[j].abs() < allowed(col_mag[j], (tol * unit_d).max(floor * col_mag[j])))
 }
 
 /// Detects a direct-driver solve that has **stalled short of feasibility**
@@ -10168,5 +10230,77 @@ mod issue1351_inaccurate_runaway_tests {
                 inaccurate_runaway_is_unbounded(&model(0.0), inaccurate(status, 3.12e8), &mut mk);
             assert_eq!(out.status, status);
         }
+    }
+}
+
+/// gh#1429: what [`scale_relative_stop`] excuses when `c`, `b`, `h` and `s`
+/// are all `O(1)`.
+#[cfg(test)]
+mod issue1429_round_off_floor_tests {
+    use super::*;
+    use crate::qp::Triplet;
+
+    const TOL: f64 = 1e-8;
+
+    /// `P = p·I` on two variables, the row `a·x0 = b` with `b` at most `O(1)`
+    /// unless the test says otherwise. At `x = (1, 1)` each stationarity entry
+    /// has terms of size `p`.
+    fn stops(p: f64, a: f64, b: f64, r_p: f64, r_d: f64) -> bool {
+        let prob = QpProblem {
+            n: 2,
+            p_lower: vec![Triplet::new(0, 0, p), Triplet::new(1, 1, p)],
+            c: vec![1.0, 1.0],
+            a: vec![Triplet::new(0, 0, a)],
+            b: vec![b],
+            g: vec![],
+            h: vec![],
+            lb: vec![],
+            ub: vec![],
+        };
+        scale_relative_stop(
+            &prob,
+            &[1.0, 1.0],
+            &[0.0],
+            &[],
+            &[],
+            &[r_p],
+            &[],
+            &[0.0, r_d],
+            0.0,
+            1.0,
+            TOL,
+        )
+    }
+
+    #[test]
+    fn a_dual_residual_at_its_own_round_off_floor_stops() {
+        // 64·ε·1e9 = 1.4e-5.
+        assert!(stops(1e9, 1.0, 1.0, 0.0, 1e-6));
+    }
+
+    #[test]
+    fn a_dual_residual_above_the_floor_does_not() {
+        // `tol·(1 + scale)` would pass both of these.
+        assert!(!stops(1e9, 1.0, 1.0, 0.0, 1e-4));
+        assert!(!stops(1e9, 1.0, 1.0, 0.0, 5.0));
+    }
+
+    #[test]
+    fn ordinary_terms_keep_the_absolute_test() {
+        assert!(!stops(1.0, 1.0, 1.0, 0.0, 2.0 * TOL));
+        assert!(stops(1.0, 1.0, 1.0, 0.0, 0.5 * TOL));
+    }
+
+    #[test]
+    fn a_primal_row_is_not_excused() {
+        // The row's terms are `1e9` too, but feasibility stays absolute.
+        assert!(!stops(1e9, 1e9, 1.0, 1e-6, 0.0));
+    }
+
+    #[test]
+    fn large_data_still_opens_the_relative_test() {
+        // `b = 1e9` is past the crossover: the row and the stationarity entry
+        // are read relative to their own terms, as before.
+        assert!(stops(1e9, 1e9, 1e9, 1.0, 1.0));
     }
 }
