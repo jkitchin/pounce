@@ -956,35 +956,55 @@ where
     // Costs one extra solve, and only on a `DualInfeasible` verdict. The twin
     // cannot re-enter this branch: with `c = 0` no direction has `cᵀd < 0`, so
     // `DualInfeasible` is unreachable for it.
-    if sol.status == QpStatus::DualInfeasible && !crate::debug_stop::requested() {
-        if crate::deadline::expired() {
-            return mark_timed_out(sol);
-        }
-        let twin = crate::presolve::objective_free_twin(prob);
-        let pre_twin = crate::hsde_scalars::peek();
-        let twin = solve_qp_ipm_unscaled(&twin, opts, &mut make_backend, None);
-        if twin.status == QpStatus::PrimalInfeasible {
-            // The verdict is the twin's, so the ray is too (gh#1411). `sol`
-            // stopped on a recession direction and its multipliers prove
-            // nothing about feasibility; the twin has the same rows and
-            // bounds, so its `(y, z)` is a Farkas ray of `prob`. The slot
-            // keeps the twin's `tau`/`kappa`, which describe that ray. `x`,
-            // `obj` and the iteration record stay `sol`'s: no point is
-            // feasible, and the trajectory reported is the one that ran.
-            let sol = QpSolution {
-                status: QpStatus::PrimalInfeasible,
-                y: twin.y,
-                z: twin.z,
-                z_lb: twin.z_lb,
-                z_ub: twin.z_ub,
-                ..sol
-            };
-            return repair_farkas_ray(prob, opts, sol, &mut make_backend);
-        }
-        crate::hsde_scalars::set(pre_twin);
-        return sol;
-    }
+    let (sol, _) = settle_feasibility(prob, sol, |twin| {
+        solve_qp_ipm_unscaled(twin, opts, &mut make_backend, None)
+    });
     repair_farkas_ray(prob, opts, sol, &mut make_backend)
+}
+
+/// Settle whether a `DualInfeasible` answer's problem has a feasible point at
+/// all, by solving its objective-free twin with `solve_twin`. A recession
+/// direction proves unboundedness only if one exists (gh#1410). Any other
+/// status is returned unchanged.
+///
+/// Every interior-point entry ends here: the cold QP path (see the end of
+/// [`solve_qp_ipm_core`] for why this is asked after the solve and not inside
+/// the loop), the warm one, whose direct driver stops on a recession direction
+/// just the same (gh#1427), the conic ones, and [`QpFactorization`]. Also
+/// returns the iterations the twin spent, for the entries that charge them.
+fn settle_feasibility(
+    prob: &QpProblem,
+    sol: QpSolution,
+    solve_twin: impl FnOnce(&QpProblem) -> QpSolution,
+) -> (QpSolution, usize) {
+    if sol.status != QpStatus::DualInfeasible || crate::debug_stop::requested() {
+        return (sol, 0);
+    }
+    if crate::deadline::expired() {
+        return (mark_timed_out(sol), 0);
+    }
+    let pre_twin = crate::hsde_scalars::peek();
+    let twin = solve_twin(&crate::presolve::objective_free_twin(prob));
+    let spent = twin.iters;
+    if twin.status != QpStatus::PrimalInfeasible {
+        crate::hsde_scalars::set(pre_twin);
+        return (sol, spent);
+    }
+    // The verdict is the twin's, so the ray is too (gh#1411). `sol` stopped on
+    // a recession direction and its multipliers prove nothing about
+    // feasibility; the twin has the same rows and bounds, so its `(y, z)` is a
+    // Farkas ray of `prob`. The slot keeps the twin's `tau`/`kappa`, which
+    // describe that ray. `x`, `obj` and the iteration record stay `sol`'s: no
+    // point is feasible, and the trajectory reported is the one that ran.
+    let sol = QpSolution {
+        status: QpStatus::PrimalInfeasible,
+        y: twin.y,
+        z: twin.z,
+        z_lb: twin.z_lb,
+        z_ub: twin.z_ub,
+        ..sol
+    };
+    (sol, spent)
 }
 
 /// Replace the ray of a `PrimalInfeasible` answer that does not pass
@@ -1155,14 +1175,68 @@ where
     // solve actually runs, so it is the one a debugger has to watch, and the
     // blocks it sees are the Ruiz-scaled ones (the returned solution is
     // unscaled below, as always).
-    let mut sol = solve_qp_ipm_unscaled(&scaled, &inner, make_backend, hook);
+    let mut sol = solve_qp_ipm_unscaled(&scaled, &inner, &mut *make_backend, hook);
     scaling.unscale_solution(prob, &mut sol);
     if use_hsde {
-        sol
-    } else {
-        demote_false_equilibrated_optimum(prob, sol, opts.tol)
+        return sol;
+    }
+    let claimed_optimal = sol.status == QpStatus::Optimal;
+    let sol = demote_false_equilibrated_optimum(prob, sol, opts.tol);
+    // gh#1429: the gate is right to refuse the point, but the model may still
+    // be solvable, and two things in the *scaled* solve can stop it short:
+    //
+    // * The static regularization. Ruiz brings the smallest eigenvalue of an
+    //   ill-conditioned `P` below `reg` (`1e-12` against `1e-10`), and a step
+    //   then covers only `λ/(λ + reg)` of the distance along it. The solve
+    //   crawls, and stops on a scaled residual that is no longer small in the
+    //   caller's units. Without `reg` the same model takes one step.
+    // * A loose `tol`, which stops a step before the caller's units need.
+    //
+    // So solve again at `TIGHT_RETRY_TOL`, first without `reg` and then with
+    // it, for a model whose KKT matrix needs it to factor. Each result goes
+    // through the same gate, so nothing is accepted that it would refuse.
+    if !claimed_optimal || sol.status == QpStatus::Optimal {
+        return sol;
+    }
+    let tol = opts.tol.min(TIGHT_RETRY_TOL);
+    let mut spent = sol.iters;
+    // Never repeat a solve that was already refused.
+    let mut tried = vec![(opts.reg, opts.tol)];
+    for reg in [0.0, opts.reg] {
+        if tried.contains(&(reg, tol)) {
+            continue;
+        }
+        tried.push((reg, tol));
+        let left = opts.max_iter.saturating_sub(spent);
+        if left == 0 || crate::deadline::expired() {
+            break;
+        }
+        let tight = QpOptions {
+            tol,
+            reg,
+            max_iter: left,
+            ..inner
+        };
+        let mut retry = solve_qp_ipm_unscaled(&scaled, &tight, &mut *make_backend, None);
+        scaling.unscale_solution(prob, &mut retry);
+        let mut retry = demote_false_equilibrated_optimum(prob, retry, opts.tol);
+        spent += retry.iters;
+        if retry.status == QpStatus::Optimal {
+            // Every run was spent on this answer.
+            retry.iters = spent;
+            return retry;
+        }
+    }
+    QpSolution {
+        iters: spent,
+        ..sol
     }
 }
+
+/// The tolerance [`equilibrated_solve`] finishes at when the point a looser
+/// `tol` stopped on is refused in the caller's units (gh#1429). It is the
+/// default `tol`; a solve at the default or tighter keeps its own.
+const TIGHT_RETRY_TOL: f64 = 1e-8;
 
 /// Re-check a direct-driver `Optimal` **in the caller's own coordinates**, and
 /// demote it when it does not survive the trip back out of the Ruiz metric.
@@ -1653,8 +1727,9 @@ where
     )
 }
 
-/// Does a warm leg's result need the cold leg behind it? Only a clean verdict
-/// (optimal, or a certified infeasibility) is kept as is.
+/// Does a warm leg's result need the cold leg behind it? A clean verdict
+/// (optimal, or a certified infeasibility) does not, though a `DualInfeasible`
+/// still goes through [`settle_feasibility`].
 fn warm_needs_cold(sol: &QpSolution) -> bool {
     !crate::deadline::expired()
         && matches!(
@@ -1707,7 +1782,17 @@ where
         let cold = solve_qp_ipm(prob, opts, &mut *make_backend);
         merge_warm_cold(sol, cold)
     } else {
-        sol
+        // gh#1427: the cold leg settles its own `DualInfeasible`, so only a
+        // kept warm one still needs it.
+        let was_ray = sol.status == QpStatus::DualInfeasible;
+        let (mut sol, spent) = settle_feasibility(prob, sol, |twin| {
+            solve_qp_ipm_unscaled(twin, opts, &mut *make_backend, None)
+        });
+        if was_ray {
+            sol = repair_farkas_ray(prob, opts, sol, make_backend);
+        }
+        let iters = sol.iters + spent;
+        finite_or_failed(prob, QpSolution { iters, ..sol })
     }
 }
 
@@ -1725,7 +1810,9 @@ where
 /// it — each capped at `opts.max_iter`. When `prob` has pinned columns both
 /// legs run on the pin-eliminated problem and the result is lifted; only if a
 /// certificate found there does not verify on the full problem is a cold solve
-/// of the full problem added. `iters` is the **total** number of interior-point
+/// of the full problem added. A warm `DualInfeasible` adds one solve of the
+/// objective-free problem, which settles whether any point is feasible
+/// (gh#1427). `iters` is the **total** number of interior-point
 /// iterations every leg that ran spent, whichever leg's answer is returned.
 pub fn solve_qp_ipm_warm<F>(
     prob: &QpProblem,
@@ -1917,7 +2004,7 @@ fn solve_socp_ipm_scoped<F>(
     prob: &QpProblem,
     cones: &[ConeSpec],
     opts: &QpOptions,
-    make_backend: F,
+    mut make_backend: F,
     hook: Option<&mut dyn DebugHook>,
 ) -> QpSolution
 where
@@ -1926,11 +2013,12 @@ where
     if crate::deadline::expired() {
         return timed_out_solution(prob);
     }
-    // One gate over every exit of the body below — see [`finite_or_failed`].
-    let sol = finite_or_failed(
-        prob,
-        solve_socp_ipm_inner(prob, cones, opts, make_backend, hook),
-    );
+    let sol = solve_socp_ipm_inner(prob, cones, opts, &mut make_backend, hook);
+    let (sol, _) = settle_feasibility(prob, sol, |twin| {
+        solve_socp_ipm_inner(twin, cones, opts, &mut make_backend, None)
+    });
+    // One gate over every exit of the body above — see [`finite_or_failed`].
+    let sol = finite_or_failed(prob, sol);
     if crate::deadline::expired() {
         mark_timed_out(sol)
     } else {
@@ -2513,7 +2601,7 @@ pub fn solve_socp_ipm_warm<F>(
     cones: &[ConeSpec],
     warm: &QpWarmStart,
     opts: &QpOptions,
-    make_backend: F,
+    mut make_backend: F,
 ) -> QpSolution
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
@@ -2527,7 +2615,12 @@ where
             // `solve_socp_ipm_inner` directly rather than `solve_socp_ipm`,
             // so the frame has to be here rather than one layer in.
             let (inner, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
-                solve_socp_ipm_warm_scoped(prob, cones, warm, opts, make_backend)
+                let sol = solve_socp_ipm_warm_scoped(prob, cones, warm, opts, &mut make_backend);
+                let (mut sol, spent) = settle_feasibility(prob, sol, |twin| {
+                    solve_socp_ipm_inner(twin, cones, opts, &mut make_backend, None)
+                });
+                sol.iters += spent;
+                sol
             });
             let sol = finite_or_failed(
                 prob,
@@ -4836,11 +4929,16 @@ pub(crate) fn seed_kkt(
 /// objective instability gh #689 reports on this fixture pair. Holding `μ`
 /// absolute lands the same solve on the exact optimum.
 ///
-/// Two gates, cheap-first. The outer one uses only quantities already to hand
-/// (`‖c‖, ‖b‖, ‖h‖, ‖s‖` — each a term of `scale_d`/`scale_p`, hence a lower
-/// bound on the natural scale, so it can only ever open *later* than the real
-/// gate), which keeps an ordinarily-scaled solve — every solve where this arm
-/// could not fire anyway — at one comparison and no matvecs.
+/// The outer gate reads only `‖c‖, ‖b‖, ‖h‖, ‖s‖`, and decides which allowance
+/// applies. When one of them is past the crossover, an entry whose own terms
+/// are too is read relative to them, at `tol`. When none is, the primal rows
+/// stay absolute, and a stationarity entry is excused only by its own
+/// round-off floor, `REL_FLOOR_KAPPA·ε` times its terms (gh#1429): `P` can be
+/// large while `c`, `b` and `h` are `O(1)`, and `Px + c + Aᵀy` then cancels
+/// `1e9`-sized terms, so its floor sits above `tol` with nothing in the gate
+/// to say so. That solve ran to `max_iter` on its own answer. The allowance is
+/// the floor and not `tol·scale`, which on the same model would pass a dual
+/// residual of about 10.
 ///
 /// "Their own terms" is per row and per column (gh#988 review), not the
 /// global `∞`-norms it once was: a residual is excused only by the magnitude
@@ -4868,9 +4966,7 @@ fn scale_relative_stop(
         .max(inf_norm(&prob.b))
         .max(inf_norm(&prob.h))
         .max(norm_s);
-    if !crate::hsde::relative_stop_permitted(cheap, tol) {
-        return false;
-    }
+    let data_scaled = crate::hsde::relative_stop_permitted(cheap, tol);
     // gh#988 (review): each residual is excused only by the scale of *its own*
     // terms. The global `pinf / (1 + max(‖Ax‖, ‖b‖, ‖h‖, ‖s‖))` let one large
     // right-hand side loosen every row: rows `x0+x1 = 1` and `x0+x1 = 1.5`
@@ -4879,7 +4975,7 @@ fn scale_relative_stop(
     // test; one above it is read relative to itself, which is the only thing
     // finite precision actually prevents.
     let allowed = |scale: f64, abs: f64| {
-        if crate::hsde::relative_stop_permitted(scale, tol) {
+        if data_scaled && crate::hsde::relative_stop_permitted(scale, tol) {
             tol * (1.0 + scale)
         } else {
             abs
@@ -4918,7 +5014,12 @@ fn scale_relative_stop(
     for t in &prob.g {
         col_mag[t.col] += (t.val * z[t.row]).abs();
     }
-    (0..n).all(|j| r_d[j].abs() < allowed(col_mag[j], tol * unit_d))
+    let floor = if data_scaled {
+        0.0
+    } else {
+        crate::hsde::REL_FLOOR_KAPPA * f64::EPSILON
+    };
+    (0..n).all(|j| r_d[j].abs() < allowed(col_mag[j], (tol * unit_d).max(floor * col_mag[j])))
 }
 
 /// Detects a direct-driver solve that has **stalled short of feasibility**
@@ -4942,7 +5043,7 @@ fn scale_relative_stop(
 /// a cold fallback behind it (see [`STALL_EXIT`]). It ends the loop with a
 /// non-verdict ([`QpStatus::NumericalFailure`]), which the final-verdict block
 /// below classifies from the *true* KKT error of the point (`Optimal` under
-/// `tol`, `OptimalInaccurate` under `1e3·tol`, otherwise unchanged), and which
+/// `tol`, `OptimalInaccurate` under `reduced_accuracy_band`, otherwise unchanged), and which
 /// the warm-start entry point answers with its cold HSDE fallback. The only
 /// thing the detector buys is not spending the rest of `max_iter` on a stall:
 /// `μ` under `tol` (complementarity is finished, the iterate sits on its
@@ -5634,7 +5735,9 @@ fn run_ipm(
             .kkt_error();
         status = match true_res {
             e if in_dual_cone && e < opts.tol => QpStatus::Optimal,
-            e if in_dual_cone && e < 1e3 * opts.tol => QpStatus::OptimalInaccurate,
+            e if in_dual_cone && e < crate::qp::reduced_accuracy_band(opts.tol) => {
+                QpStatus::OptimalInaccurate
+            }
             _ => status,
         };
     }
@@ -5837,6 +5940,25 @@ impl QpFactorization {
             warm,
             None,
         );
+        // The twin keeps `P`'s entries at zero, so it has the captured pattern
+        // and runs on the same factor.
+        let (mut sol, spent) = settle_feasibility(&expanded, sol, |twin| {
+            let mut twin = twin.clone();
+            twin.p_lower = expanded.p_lower.clone();
+            twin.p_lower.iter_mut().for_each(|t| t.val = 0.0);
+            let kkt = KktStructure::build(&twin, &self.cone, self.opts.reg, self.opts.kkt_row_elim);
+            debug_assert!(kkt.airn == self.airn && kkt.ajcn == self.ajcn);
+            run_ipm(
+                &twin,
+                &self.cone,
+                &self.opts,
+                &kkt,
+                &mut self.fact,
+                None,
+                None,
+            )
+        });
+        sol.iters += spent;
         split_bound_duals(prob, &bound_rows, sol)
     }
 }
@@ -10168,5 +10290,77 @@ mod issue1351_inaccurate_runaway_tests {
                 inaccurate_runaway_is_unbounded(&model(0.0), inaccurate(status, 3.12e8), &mut mk);
             assert_eq!(out.status, status);
         }
+    }
+}
+
+/// gh#1429: what [`scale_relative_stop`] excuses when `c`, `b`, `h` and `s`
+/// are all `O(1)`.
+#[cfg(test)]
+mod issue1429_round_off_floor_tests {
+    use super::*;
+    use crate::qp::Triplet;
+
+    const TOL: f64 = 1e-8;
+
+    /// `P = p·I` on two variables, the row `a·x0 = b` with `b` at most `O(1)`
+    /// unless the test says otherwise. At `x = (1, 1)` each stationarity entry
+    /// has terms of size `p`.
+    fn stops(p: f64, a: f64, b: f64, r_p: f64, r_d: f64) -> bool {
+        let prob = QpProblem {
+            n: 2,
+            p_lower: vec![Triplet::new(0, 0, p), Triplet::new(1, 1, p)],
+            c: vec![1.0, 1.0],
+            a: vec![Triplet::new(0, 0, a)],
+            b: vec![b],
+            g: vec![],
+            h: vec![],
+            lb: vec![],
+            ub: vec![],
+        };
+        scale_relative_stop(
+            &prob,
+            &[1.0, 1.0],
+            &[0.0],
+            &[],
+            &[],
+            &[r_p],
+            &[],
+            &[0.0, r_d],
+            0.0,
+            1.0,
+            TOL,
+        )
+    }
+
+    #[test]
+    fn a_dual_residual_at_its_own_round_off_floor_stops() {
+        // 64·ε·1e9 = 1.4e-5.
+        assert!(stops(1e9, 1.0, 1.0, 0.0, 1e-6));
+    }
+
+    #[test]
+    fn a_dual_residual_above_the_floor_does_not() {
+        // `tol·(1 + scale)` would pass both of these.
+        assert!(!stops(1e9, 1.0, 1.0, 0.0, 1e-4));
+        assert!(!stops(1e9, 1.0, 1.0, 0.0, 5.0));
+    }
+
+    #[test]
+    fn ordinary_terms_keep_the_absolute_test() {
+        assert!(!stops(1.0, 1.0, 1.0, 0.0, 2.0 * TOL));
+        assert!(stops(1.0, 1.0, 1.0, 0.0, 0.5 * TOL));
+    }
+
+    #[test]
+    fn a_primal_row_is_not_excused() {
+        // The row's terms are `1e9` too, but feasibility stays absolute.
+        assert!(!stops(1e9, 1e9, 1.0, 1e-6, 0.0));
+    }
+
+    #[test]
+    fn large_data_still_opens_the_relative_test() {
+        // `b = 1e9` is past the crossover: the row and the stationarity entry
+        // are read relative to their own terms, as before.
+        assert!(stops(1e9, 1e9, 1e9, 1.0, 1.0));
     }
 }

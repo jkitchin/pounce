@@ -44,6 +44,31 @@ changes.
   MINLPLib's `ex8_3_1`, flooding went from 3.0 to 5.7 minima found on
   average, of 6 asked for, and deflation from 4.2 to 5.7. The retry counts
   against `max_solves`.
+- `find_minima` / `--minima`: a minimum held in place by a bound or a
+  constraint was rejected as a saddle when the objective curves downward
+  there, and the search reported `converged` with nothing found (gh#1426).
+  The saddle check now takes the Lagrangian's Hessian along the directions
+  the active bounds and constraints leave open. The same check now rejects a
+  maximum along a curved constraint that the objective's Hessian let through.
+- QP `method="active-set"`: an infeasible problem with an improving ray was
+  reported `dual_infeasible`; it is now `primal_infeasible` (gh#1425).
+- Warm-started convex solves (`warm_start=`, `warm_starts=`): the same wrong
+  verdict on an infeasible problem (gh#1427). Cold and warm conic solves and
+  reused `QpFactorization` handles had it too.
+- Convex solves at a loose `tol`: a solve stopped early could be reported as
+  `optimal_inaccurate`, or on an exponential or power cone as `optimal`, on
+  an infeasible problem, because the reduced-accuracy band was
+  `1e3 * tol` with no upper limit. The bands are now capped at `sqrt(tol)`
+  (gh#1428). Nothing changes at the default `tol`.
+- Direct QP interior-point driver (`qp_hsde=no`, `solve_qp(..., qp_hsde=False)`):
+  a QP with a large, ill-conditioned Hessian could be solved and still not be
+  reported `optimal` (gh#1429). With equilibration, the solve could stop short
+  and return `numerical_failure`, because of a loose `tol` or, near
+  `cond(P) = 1e12`, because the regularization outweighed the smallest
+  eigenvalue. It now solves again without the regularization, then with it at
+  `1e-8`, before giving up. Without equilibration, the dual residual could not
+  get below its own round-off and the solve ran to the iteration limit; it now
+  stops there.
 
 ## [0.24.0] - 2026-12-21
 

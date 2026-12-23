@@ -213,7 +213,9 @@ def find_minima(
         Defaults to Euclidean distance in the per-dimension scaled space.
     psd_tol
         Smallest Hessian eigenvalue tolerated by the saddle-rejection check
-        (run when ``hess`` is given and ``n <= 256``). Note this is an
+        (run when ``hess`` is given and ``n <= 256``). The Hessian is the
+        Lagrangian's, along the directions the active bounds and constraints
+        leave open; with nothing active, the objective's. Note this is an
         **absolute** tolerance (scale-sensitive), unlike the scale-free dedup
         metric; scale ``psd_tol`` with your objective's curvature if needed.
     kkt_tol
