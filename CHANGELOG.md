@@ -17,7 +17,20 @@ changes.
   and the rest is polished as usual. On the reported p-norm and entropy
   models, `x` was off by `6e-7` to `1e-4` at status `optimal`; it is now
   accurate to about `1e-13` or better. The `optimal` threshold itself is
-  unchanged.
+  unchanged. Three more gaps of the same polish are closed with it:
+  - It no longer depends on the scale of the cost. At a cost of `1e-4`, a
+    p-norm model was `optimal` with `x` off by up to `4e-3`; it is exact now.
+  - Second-order blocks no longer turn it off for the whole product. An
+    entropy model with an SOC ball constraint was `optimal` at `1e-6` to
+    `3e-5`; it is now exact.
+  - Exp/power models whose cost exceeds `1e2` are solved on a normalized
+    cost. 11 of 60 random p-norm models with a cost of `1e3` to `1e4` ended
+    `numerical_failure`; all now solve to `1e-11`.
+- Exp/power cone solves: a model made infeasible through a second-order block
+  now returns `primal_infeasible` with its certificate. It returned
+  `numerical_failure`, because the dual-cone test rejected the face
+  `{0} × ℝ₊²` where the Farkas ray leaves the exp blocks it does not involve.
+  The same test, read as a closure, rejected `z = 0` on second-order blocks.
 - `find_minima` / `--minima flooding`: the automatic bump amplitude was
   about `1e-12`, so a bump never escaped its basin, whenever the objective
   had a direction without curvature. Fixed variables (`x_l == x_u`) and

@@ -242,3 +242,152 @@ fn inactive_block_beside_a_face_block() {
     cones.push(ConeSpec::Power(0.5));
     check("inactive", &prob, &cones, &want, 1e-12);
 }
+
+/// The polish's guess compares slacks with duals, and scaling the cost scales
+/// only the duals. At a cost of `1e-4` every near-face block read as inactive
+/// and the polish stalled (`x` off by `5e-5` to `4e-3` at `Optimal`); at `1e3`
+/// to `1e4` the interior-point loop itself ended `NumericalFailure`, at a
+/// scale-relative KKT error of 30–50, on models it solves exactly at cost `1`.
+/// The answer `x` does not depend on the cost scale.
+#[test]
+fn cost_scale_does_not_matter() {
+    let mut a = A6;
+    a[4] = -0.02;
+    for p in [1.05, 1.3, 2.0, 3.0, 8.0] {
+        for scale in [1e-6, 1e-4, 1e-2, 1e2, 1e3, 1e4, 1e6] {
+            let (mut prob, cones, want) = pnorm(&a, p, false);
+            for v in prob.c.iter_mut() {
+                *v *= scale;
+            }
+            check(
+                &format!("p={p} scale={scale:e}"),
+                &prob,
+                &cones,
+                &want,
+                1e-11,
+            );
+        }
+    }
+    for scale in [1e-4, 1e4] {
+        let (mut prob, cones, want) = entropy(-4.6);
+        for v in prob.c.iter_mut() {
+            *v *= scale;
+        }
+        check(
+            &format!("entropy scale={scale:e}"),
+            &prob,
+            &cones,
+            &want,
+            1e-11,
+        );
+    }
+}
+
+/// Second-order blocks beside exp/power ones used to turn the polish off for
+/// the whole product (`x` off by `1e-6` to `3e-5`). One block of each kind:
+/// inactive (`‖p‖ ≤ 2` around an entropy), active (`‖p − c‖ ≤ ρ` cutting the
+/// unconstrained optimum off) and at its apex (`(u, u, u) ∈ SOC₃` with a cost
+/// on `u`, so `u = 0`).
+#[test]
+fn second_order_blocks_beside_exp_blocks() {
+    let n = 8;
+    let soc_rows = |prob: &mut QpProblem, cones: &mut Vec<ConeSpec>, h0: f64, shift: &[f64]| {
+        let m = prob.h.len();
+        prob.h.push(h0);
+        for i in 0..n {
+            prob.g.push(Triplet::new(m + 1 + i, i, -1.0));
+            prob.h.push(-shift[i]);
+        }
+        cones.push(ConeSpec::SecondOrder(n + 1));
+    };
+
+    // Inactive: the entropy optimum is unchanged.
+    let (mut prob, mut cones, want) = entropy(-1.0);
+    soc_rows(&mut prob, &mut cones, 2.0, &[0.0; 8]);
+    check("inactive SOC", &prob, &cones, &want, 1e-12);
+
+    // Apex: u = 0 beside the entropy.
+    let (mut prob, mut cones, want) = entropy(-1.0);
+    let m = prob.h.len();
+    for q in 0..3 {
+        prob.g.push(Triplet::new(m + q, prob.n, -1.0));
+    }
+    prob.h.extend_from_slice(&[0.0; 3]);
+    prob.c.push(1.0);
+    prob.n += 1;
+    cones.push(ConeSpec::SecondOrder(3));
+    let sol = check("SOC apex", &prob, &cones, &want, 1e-12);
+    assert!(sol.x[2 * n].abs() < 1e-13, "u = {:e}", sol.x[2 * n]);
+
+    // Active: a ball of radius 0.06 around `c = p* + δ`, with `δ` in the
+    // constraints' null space (`Σδ = Σ i·δᵢ = 0`) and `‖δ‖ = 0.122`, so the
+    // ball meets the feasible set and excludes the optimum. No closed form:
+    // the point must sit on the sphere and satisfy the KKT conditions, which
+    // an unpolished point does to only ~1e-6.
+    let (mut prob, mut cones, want) = entropy(-1.0);
+    let rho = 0.06;
+    let mut center = want.clone();
+    for (ci, di) in center.iter_mut().zip([0.05, -0.1, 0.05]) {
+        *ci += di;
+    }
+    soc_rows(&mut prob, &mut cones, rho, &center);
+    let sol = solve(&prob, &cones);
+    assert_eq!(sol.status, QpStatus::Optimal);
+    let p = &sol.x[..n];
+    let dist: f64 = p
+        .iter()
+        .zip(&center)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt();
+    assert!((dist - rho).abs() < 1e-15, "‖p − c‖ = {dist}");
+    // Stationarity of max H(p) on the ball, Σp = 1, Σ i·pᵢ = μ:
+    // −log pᵢ − 1 = y₀ + i·y₁ + κ(pᵢ − cᵢ) for some y and κ. Solve for them
+    // from three rows and check all eight.
+    let r: Vec<f64> = p.iter().map(|v| -v.ln() - 1.0).collect();
+    let d: Vec<f64> = p.iter().zip(&center).map(|(v, c)| v - c).collect();
+    // Solve [1 i dᵢ] (y₀, y₁, κ) = rᵢ from rows 0, 1, 2 and check the rest.
+    let m3 = [[1.0, 0.0, d[0]], [1.0, 1.0, d[1]], [1.0, 2.0, d[2]]];
+    let det = |m: [[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let dm = det(m3);
+    let mut coef = [0.0; 3];
+    for (k, c) in coef.iter_mut().enumerate() {
+        let mut mk = m3;
+        for row in 0..3 {
+            mk[row][k] = r[row];
+        }
+        *c = det(mk) / dm;
+    }
+    for i in 0..n {
+        let fit = coef[0] + coef[1] * i as f64 + coef[2] * d[i];
+        assert!((fit - r[i]).abs() < 1e-10, "row {i}: {fit} vs {}", r[i]);
+    }
+}
+
+/// A Farkas ray leaves every exp block it does not involve on the dual face
+/// `{0} × ℝ₊²`, which the strict-interior dual tests reject for a positive
+/// tolerance as well as a negative one. An exp model made infeasible by a
+/// second-order block (a ball around the uniform distribution that misses the
+/// moment constraint; the nearest feasible point is 0.545 away) ended
+/// `NumericalFailure` with a valid certificate in hand; its orthant twin was
+/// already `PrimalInfeasible`.
+#[test]
+fn exp_model_infeasible_through_a_second_order_block() {
+    let n = 8;
+    for rho in [0.3, 0.5, 0.54] {
+        let (mut prob, mut cones, _) = entropy(-1.0);
+        let m = prob.h.len();
+        prob.h.push(rho);
+        for i in 0..n {
+            prob.g.push(Triplet::new(m + 1 + i, i, -1.0));
+            prob.h.push(-1.0 / n as f64);
+        }
+        cones.push(ConeSpec::SecondOrder(n + 1));
+        let sol = solve(&prob, &cones);
+        assert_eq!(sol.status, QpStatus::PrimalInfeasible, "ρ = {rho}");
+    }
+}
