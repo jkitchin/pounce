@@ -1821,20 +1821,20 @@
    },
    "result": {
     "status": "optimal",
-    "obj": 7.718281823551709,
+    "obj": 7.718281828459045,
     "iters": 10,
     "x": [
-     4.999999994918278,
-     2.7182818286334305
+     5.0,
+     2.718281828459045
     ],
     "y": [],
     "z": [
-     1.000000000001605,
-     -0.5999999999697961,
-     -0.7999999997163719,
-     -2.7182863861547237,
-     4.560940167244498e-06,
-     1.0000000002326472
+     1.0,
+     -0.6,
+     -0.8,
+     -2.7182818284590455,
+     0.0,
+     1.0000000000000002
     ],
     "z_lb": [
      0.0,
@@ -1845,14 +1845,14 @@
      0.0
     ],
     "residuals": {
-     "complementarity": 4.051274871130772e-09,
-     "complementarity_raw": 4.051274871130772e-09,
-     "dual_infeasibility": 2.3264723481020155e-10,
-     "dual_infeasibility_raw": 2.3264723481020155e-10,
-     "kkt_error": 5.0817217100984635e-09,
-     "kkt_error_raw": 5.0817217100984635e-09,
-     "primal_infeasibility": 5.0817217100984635e-09,
-     "primal_infeasibility_raw": 5.0817217100984635e-09
+     "complementarity": 0.0,
+     "complementarity_raw": 0.0,
+     "dual_infeasibility": 2.220446049250313e-16,
+     "dual_infeasibility_raw": 2.220446049250313e-16,
+     "kkt_error": 2.220446049250313e-16,
+     "kkt_error_raw": 2.220446049250313e-16,
+     "primal_infeasibility": 0.0,
+     "primal_infeasibility_raw": 0.0
     },
     "tau": null,
     "kappa": null,
