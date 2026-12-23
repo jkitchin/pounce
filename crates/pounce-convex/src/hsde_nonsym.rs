@@ -624,6 +624,27 @@ impl KktCertificate {
     }
 }
 
+/// Whether the polish proposal `after` replaces the IPM point, whose
+/// certificate is `before` and whose label is `status`.
+///
+/// It must certify tighter on `rel`. Without a certificate for the IPM point
+/// there is nothing to compare against, so it must pass
+/// [`KktCertificate::is_optimal`] on its own. And a point already labelled
+/// `Optimal` keeps that label only if what replaces it can carry it: `rel`
+/// ranks points but no longer decides `Optimal` alone, so a tighter `rel` with
+/// a larger gap would otherwise return an `Optimal` that fails the test.
+fn polish_replaces(
+    before: Option<KktCertificate>,
+    after: KktCertificate,
+    status: QpStatus,
+    tol: f64,
+) -> bool {
+    match before {
+        None => after.is_optimal(tol),
+        Some(b) => after.rel < b.rel && (status != QpStatus::Optimal || after.is_optimal(tol)),
+    }
+}
+
 /// Scale-relative true conic KKT residual of the **un-homogenized** iterate
 /// `(x, y, z)/τ`, or `None` when it is not a valid optimality certificate.
 ///
@@ -1911,11 +1932,9 @@ where
     {
         let before = true_kkt_scale_rel(prob, &cone, &x, &y, &z, 1.0);
         let after = true_kkt_scale_rel(prob, &cone, &px, &py, &pz, 1.0);
-        // Without a certificate for the IPM point (its `ẑ` fell just outside
-        // `K*`) there is nothing to compare against, so the proposal must
-        // clear the promotion gate on its own.
+        // See [`polish_replaces`] for when the proposal is taken.
         if let Some(e) = after
-            && before.map_or(e.is_optimal(opts.tol), |b| e.rel < b.rel)
+            && polish_replaces(before, e, status, opts.tol)
         {
             x = px;
             y = py;
@@ -3137,6 +3156,52 @@ mod tests {
         let e = true_kkt_scale_rel(&prob, &cone, &x, &[-1.0; 400], &[0.0], 1.0).unwrap();
         assert!(e.rel < promotion_gate(1e-8), "{e:?}");
         assert!(!e.is_optimal(1e-8), "{e:?}");
+    }
+
+    /// The polish may replace an `Optimal` point only with one that is
+    /// `Optimal` too; below that label a tighter `rel` is enough.
+    #[test]
+    fn the_polish_keeps_an_optimal_label_only_with_an_optimal_point() {
+        let cert = |rel: f64, gap: f64| KktCertificate {
+            rel,
+            gap,
+            obj: 1e-3,
+        };
+        let ipm = cert(1e-8, 1e-9);
+        let tight_but_gapped = cert(1e-9, 1e-6);
+        let tight = cert(1e-9, 1e-12);
+        assert!(ipm.is_optimal(1e-8) && !tight_but_gapped.is_optimal(1e-8));
+        assert!(!polish_replaces(
+            Some(ipm),
+            tight_but_gapped,
+            QpStatus::Optimal,
+            1e-8
+        ));
+        assert!(polish_replaces(Some(ipm), tight, QpStatus::Optimal, 1e-8));
+        assert!(polish_replaces(
+            Some(ipm),
+            tight_but_gapped,
+            QpStatus::OptimalInaccurate,
+            1e-8
+        ));
+        assert!(!polish_replaces(
+            Some(ipm),
+            cert(1e-7, 0.0),
+            QpStatus::OptimalInaccurate,
+            1e-8
+        ));
+        assert!(!polish_replaces(
+            None,
+            tight_but_gapped,
+            QpStatus::OptimalInaccurate,
+            1e-8
+        ));
+        assert!(polish_replaces(
+            None,
+            tight,
+            QpStatus::OptimalInaccurate,
+            1e-8
+        ));
     }
 
     /// The closure gate accepts a dual *on* the boundary of `K*` (where a true
