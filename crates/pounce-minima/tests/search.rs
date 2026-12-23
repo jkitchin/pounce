@@ -23,7 +23,10 @@
 //! | `failed_solves_exhaust_patience` | a non-converged solve → reject → patience |
 //! | `ipopt_local_solve_puts_the_callers_hook_back` | `IpoptLocalSolve`'s `Drop` |
 //! | `honor_original_bounds_is_honoured` | the answer read from `finalize_solution`, projected |
-//! | `penalty_solves_take_the_exact_hessian_only_when_unconstrained` | the exact-penalty-Hessian gate, all three branches |
+//! | `converged_penalty_solves_are_exact_only_when_unconstrained` | the penalty Hessian of a first solve that converges: unconstrained, constrained, no Hessian |
+//! | `a_failed_constrained_penalty_solve_is_retried_exactly` | gh#1423: the exact retry, and its result used |
+//! | `a_failed_penalty_solve_is_not_retried_without_an_exact_alternative` | no retry: unconstrained, no Hessian, over 256 variables |
+//! | `the_penalty_retry_stays_within_the_solve_budget` | no retry with the budget spent |
 //! | `camel_deflation_finds_all_six_on_every_seed` | the exact penalty Hessian, through the IPM |
 //! | `on_accept_sees_every_minimum_and_can_abort` | `Hooks::on_accept`, both `ControlFlow` arms |
 //! | `a_custom_distance_decides_dedup` | `Hooks::distance` |
@@ -34,6 +37,9 @@
 //! | `mlsl_distinct_infeasible_landings_still_exhaust_patience` | R4c's first-hit clause |
 //! | `mlsl_repeat_feasible_failures_still_exhaust_patience` | R4c's feasibility test: a feasible failure keeps its strike |
 //! | `mlsl_with_nothing_found_counts_every_infeasible_landing` | R4c's empty-archive guard |
+//! | `flooding_auto_amplitude_ignores_a_fixed_variable` | gh#1421: a fixed column left out of the curvature |
+//! | `flooding_auto_amplitude_skips_a_flat_free_variable` | a free zero-curvature direction skipped |
+//! | `flooding_auto_amplitude_reads_constraint_curvature` | gh#1422: linear objective → Lagrangian Hessian, at two scales |
 
 use pounce_algorithm::application::IpoptApplication;
 use pounce_common::types::Number;
@@ -266,8 +272,9 @@ struct Scripted {
 impl LocalSolve for Scripted {
     fn solve(&mut self, problem: Rc<RefCell<dyn TNLP>>, _mode: HessianMode) -> LocalOutcome {
         self.calls += 1;
-        let mut x = vec![0.0; 2];
-        let (mut zl, mut zu, mut lam) = (vec![0.0; 2], vec![0.0; 2], vec![]);
+        let n = problem.borrow_mut().get_nlp_info().unwrap().n as usize;
+        let mut x = vec![0.0; n];
+        let (mut zl, mut zu, mut lam) = (vec![0.0; n], vec![0.0; n], vec![]);
         problem.borrow_mut().get_starting_point(StartingPoint {
             init_x: true,
             x: &mut x,
@@ -727,21 +734,25 @@ fn honor_original_bounds_is_honoured() {
 
 /// Records the Hessian mode of every *penalty* solve — one whose objective
 /// differs from the base problem's at a probe point — and converges at the
-/// start.
+/// start, except for penalty solves in the mode `fails`.
 struct ModeRecorder {
     base: Rc<RefCell<dyn TNLP>>,
     modes: Vec<HessianMode>,
+    fails: Option<HessianMode>,
 }
 
 impl LocalSolve for ModeRecorder {
     fn solve(&mut self, problem: Rc<RefCell<dyn TNLP>>, mode: HessianMode) -> LocalOutcome {
-        let probe = [0.37, -0.21];
+        let n = self.base.borrow_mut().get_nlp_info().unwrap().n as usize;
+        let mut probe = vec![0.0; n];
+        probe[..2].copy_from_slice(&[0.37, -0.21]);
         let f = problem.borrow_mut().eval_f(&probe, true);
-        if f != self.base.borrow_mut().eval_f(&probe, true) {
+        let penalty = f != self.base.borrow_mut().eval_f(&probe, true);
+        if penalty {
             self.modes.push(mode);
         }
         let mut inner = Scripted {
-            converged: true,
+            converged: !(penalty && self.fails == Some(mode)),
             dual_inf: 0.0,
             calls: 0,
         };
@@ -828,37 +839,165 @@ fn bowl_box2() -> Box2 {
     }
 }
 
-/// The modes deflation's penalty solves asked for.
-fn penalty_modes(with_row: bool, hide_hessian: bool) -> Vec<HessianMode> {
-    let base: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Variant {
+/// `n` variables, `Σ x²` under one slack row on `x0`: a constrained problem
+/// with a Hessian, of any size.
+struct WideBowl(usize);
+
+impl TNLP for WideBowl {
+    fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        Some(NlpInfo {
+            n: self.0 as i32,
+            m: 1,
+            nnz_jac_g: 1,
+            nnz_h_lag: self.0 as i32,
+            index_style: IndexStyle::C,
+        })
+    }
+    fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+        b.x_l.fill(-2.0);
+        b.x_u.fill(2.0);
+        b.g_l[0] = -100.0;
+        b.g_u[0] = 100.0;
+        true
+    }
+    fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+        sp.x.fill(0.0);
+        true
+    }
+    fn eval_f(&mut self, x: &[Number], _new_x: bool) -> Option<Number> {
+        Some(x.iter().map(|v| v * v).sum())
+    }
+    fn eval_grad_f(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+        for (g, x) in g.iter_mut().zip(x) {
+            *g = 2.0 * x;
+        }
+        true
+    }
+    fn eval_g(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+        g[0] = x[0];
+        true
+    }
+    fn eval_jac_g(&mut self, _x: Option<&[Number]>, _new_x: bool, m: SparsityRequest<'_>) -> bool {
+        match m {
+            SparsityRequest::Structure { irow, jcol } => {
+                irow[0] = 0;
+                jcol[0] = 0;
+            }
+            SparsityRequest::Values { values } => values[0] = 1.0,
+        }
+        true
+    }
+    fn eval_h(
+        &mut self,
+        _x: Option<&[Number]>,
+        _new_x: bool,
+        of: Number,
+        _l: Option<&[Number]>,
+        _nl: bool,
+        mode: SparsityRequest<'_>,
+    ) -> bool {
+        match mode {
+            SparsityRequest::Structure { irow, jcol } => {
+                for i in 0..self.0 {
+                    irow[i] = i as i32;
+                    jcol[i] = i as i32;
+                }
+            }
+            SparsityRequest::Values { values } => values.fill(2.0 * of),
+        }
+        true
+    }
+    fn finalize_solution(&mut self, _sol: Solution<'_>, _d: &IpoptData, _q: &IpoptCq) {}
+}
+
+fn variant(with_row: bool, hide_hessian: bool) -> Rc<RefCell<dyn TNLP>> {
+    Rc::new(RefCell::new(Variant {
         inner: bowl_box2(),
         with_row,
         hide_hessian,
-    }));
+    }))
+}
+
+/// The modes the penalty solves of `method` asked for, with those in the mode
+/// `fails` not converging, and the number of solves counted.
+fn penalty_modes(
+    base: Rc<RefCell<dyn TNLP>>,
+    method: Method,
+    fails: Option<HessianMode>,
+    max_solves: usize,
+) -> (Vec<HessianMode>, usize) {
     let cfg = MinimaOptions {
         kkt_tol: None,
-        ..opts(Method::Deflation, 3, 5)
+        ..opts(method, 3, max_solves)
     };
     let mut rec = ModeRecorder {
         base: Rc::clone(&base),
         modes: Vec::new(),
+        fails,
     };
-    let _ = find_minima(&base, &mut rec, &cfg).unwrap();
+    let r = find_minima(&base, &mut rec, &cfg).unwrap();
     assert!(!rec.modes.is_empty(), "no penalty solve was reached");
-    rec.modes
+    (rec.modes, r.n_solves)
 }
 
-/// The exact augmented Hessian is used exactly when the problem is
-/// unconstrained (or bound-only) and has a Hessian — one fixture per branch.
+/// A penalty solve that converges the first time is exact when the problem is
+/// unconstrained (or bound-only) and has a Hessian, else quasi-Newton.
 #[test]
-fn penalty_solves_take_the_exact_hessian_only_when_unconstrained() {
-    let all = |modes: Vec<HessianMode>, want| modes.iter().all(|&m| m == want);
-    assert!(all(penalty_modes(false, false), HessianMode::Exact));
-    assert!(all(penalty_modes(true, false), HessianMode::QuasiNewton));
-    assert!(all(penalty_modes(false, true), HessianMode::QuasiNewton));
+fn converged_penalty_solves_are_exact_only_when_unconstrained() {
+    for method in [Method::Flooding, Method::Deflation] {
+        let all = |base, want| {
+            let (modes, _) = penalty_modes(base, method, None, 5);
+            assert!(modes.iter().all(|&m| m == want), "{method:?}: {modes:?}");
+        };
+        all(variant(false, false), HessianMode::Exact);
+        all(variant(true, false), HessianMode::QuasiNewton);
+        all(variant(false, true), HessianMode::QuasiNewton);
+    }
 }
 
-/// The measurement behind that rule, pinned: camel deflation finds all six
+/// gh#1423: on a constrained problem a penalty solve that fails under L-BFGS
+/// is run again with the exact Hessian, and that outcome is the one used: it
+/// converges, so it is polished, and the solve after a retry is never another
+/// retry.
+#[test]
+fn a_failed_constrained_penalty_solve_is_retried_exactly() {
+    use HessianMode::{Exact, QuasiNewton};
+    for method in [Method::Flooding, Method::Deflation] {
+        let fails = Some(QuasiNewton);
+        // Solve 1 is the clean start; 2 and 3 the escape and its retry; 4 the
+        // polish of the retry's point, which only a converged escape gets.
+        let (modes, n) = penalty_modes(variant(true, false), method, fails, 4);
+        assert_eq!((modes, n), (vec![QuasiNewton, Exact], 4), "{method:?}");
+    }
+}
+
+/// No retry where the exact Hessian was already used, does not exist, or is
+/// too large to form densely.
+#[test]
+fn a_failed_penalty_solve_is_not_retried_without_an_exact_alternative() {
+    use HessianMode::{Exact, QuasiNewton};
+    let wide = |n| -> Rc<RefCell<dyn TNLP>> { Rc::new(RefCell::new(WideBowl(n))) };
+    for (base, mode, retried) in [
+        (variant(false, false), Exact, false),
+        (variant(true, true), QuasiNewton, false),
+        (wide(257), QuasiNewton, false),
+        (wide(256), QuasiNewton, true),
+    ] {
+        let (modes, _) = penalty_modes(base, Method::Deflation, Some(mode), 5);
+        assert_eq!(modes.iter().any(|&m| m != mode), retried, "{modes:?}");
+    }
+}
+
+/// The retry is a counted solve: with the budget spent on the first attempt
+/// there is none.
+#[test]
+fn the_penalty_retry_stays_within_the_solve_budget() {
+    let fails = Some(HessianMode::QuasiNewton);
+    let (modes, n) = penalty_modes(variant(true, false), Method::Deflation, fails, 2);
+    assert_eq!((modes, n), (vec![HessianMode::QuasiNewton], 2));
+}
+
+/// The measurement behind the unconstrained choice, pinned: camel deflation finds all six
 /// minima on every seed 0-9 with the exact penalty Hessian (1 of 10 under
 /// L-BFGS).
 #[test]
@@ -1317,4 +1456,168 @@ fn mlsl_with_nothing_found_counts_every_infeasible_landing() {
     assert_eq!(r.stop, Stop::Converged);
     assert!(r.minima.is_empty());
     assert_eq!(r.n_solves, 8);
+}
+
+/// `scale · Σ 4(xᵢ² − 1)² + 0.7xᵢ` over two variables (four minima), plus a
+/// third variable `z` that carries no objective curvature.
+#[derive(Clone, Copy, PartialEq)]
+enum Third {
+    /// `z` fixed at 1 and absent from the objective.
+    Fixed,
+    /// `z` free in [0, 2] with a linear cost steep enough that no bump lifts
+    /// it off its bound (a cheap `z` is an escape route at any amplitude).
+    Linear,
+    /// The epigraph form: `min z  s.t.  f(x) − z <= 0`.
+    Epigraph,
+}
+
+struct Wells {
+    third: Third,
+    scale: Number,
+}
+
+impl Wells {
+    fn wells(&self, x: &[Number]) -> Number {
+        let one = |v: Number| 4.0 * (v * v - 1.0).powi(2) + 0.7 * v;
+        self.scale * (one(x[0]) + one(x[1]))
+    }
+    fn dwells(&self, v: Number) -> Number {
+        self.scale * (16.0 * v * (v * v - 1.0) + 0.7)
+    }
+}
+
+impl TNLP for Wells {
+    fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        let row = self.third == Third::Epigraph;
+        Some(NlpInfo {
+            n: 3,
+            m: row as i32,
+            nnz_jac_g: if row { 3 } else { 0 },
+            nnz_h_lag: 2,
+            index_style: IndexStyle::C,
+        })
+    }
+    fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+        let (lo, hi) = match self.third {
+            Third::Fixed => (1.0, 1.0),
+            Third::Linear => (0.0, 2.0),
+            Third::Epigraph => (-10.0 * self.scale, 600.0 * self.scale),
+        };
+        b.x_l.copy_from_slice(&[-3.0, -3.0, lo]);
+        b.x_u.copy_from_slice(&[3.0, 3.0, hi]);
+        b.g_l.fill(-1e20);
+        b.g_u.fill(0.0);
+        true
+    }
+    fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+        sp.x.copy_from_slice(&[0.95, 0.95, 1.0]);
+        true
+    }
+    fn eval_f(&mut self, x: &[Number], _new_x: bool) -> Option<Number> {
+        Some(match self.third {
+            Third::Fixed => self.wells(x),
+            Third::Linear => self.wells(x) + 1e3 * x[2],
+            Third::Epigraph => x[2],
+        })
+    }
+    fn eval_grad_f(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+        g.copy_from_slice(&match self.third {
+            Third::Fixed => [self.dwells(x[0]), self.dwells(x[1]), 0.0],
+            Third::Linear => [self.dwells(x[0]), self.dwells(x[1]), 1e3],
+            Third::Epigraph => [0.0, 0.0, 1.0],
+        });
+        true
+    }
+    fn eval_g(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+        if self.third == Third::Epigraph {
+            g[0] = self.wells(x) - x[2];
+        }
+        true
+    }
+    fn eval_jac_g(&mut self, x: Option<&[Number]>, _new_x: bool, m: SparsityRequest<'_>) -> bool {
+        if self.third != Third::Epigraph {
+            return true;
+        }
+        match m {
+            SparsityRequest::Structure { irow, jcol } => {
+                irow.copy_from_slice(&[0, 0, 0]);
+                jcol.copy_from_slice(&[0, 1, 2]);
+            }
+            SparsityRequest::Values { values } => {
+                let x = x.unwrap();
+                values.copy_from_slice(&[self.dwells(x[0]), self.dwells(x[1]), -1.0]);
+            }
+        }
+        true
+    }
+    fn eval_h(
+        &mut self,
+        x: Option<&[Number]>,
+        _new_x: bool,
+        obj_factor: Number,
+        lambda: Option<&[Number]>,
+        _new_lambda: bool,
+        mode: SparsityRequest<'_>,
+    ) -> bool {
+        match mode {
+            SparsityRequest::Structure { irow, jcol } => {
+                irow.copy_from_slice(&[0, 1]);
+                jcol.copy_from_slice(&[0, 1]);
+            }
+            SparsityRequest::Values { values } => {
+                let x = x.unwrap();
+                let w = match self.third {
+                    Third::Epigraph => lambda.unwrap()[0],
+                    _ => obj_factor,
+                };
+                for (v, xi) in values.iter_mut().zip(x) {
+                    *v = w * self.scale * (48.0 * xi * xi - 16.0);
+                }
+            }
+        }
+        true
+    }
+    fn finalize_solution(&mut self, _sol: Solution<'_>, _d: &IpoptData, _q: &IpoptCq) {}
+}
+
+/// Minima flooding finds in 16 solves on each of seeds 0-4, automatic
+/// amplitude.
+fn flooded(third: Third, scale: Number) -> Vec<usize> {
+    (0..5)
+        .map(|seed| {
+            let cfg = MinimaOptions {
+                patience: 16,
+                seed,
+                ..opts(Method::Flooding, 4, 16)
+            };
+            let r = run(Rc::new(RefCell::new(Wells { third, scale })), &cfg);
+            r.minima.len()
+        })
+        .collect()
+}
+
+/// gh#1421: the fixed column's zero curvature made the bump ~1e-12, and every
+/// seed found 1 of 4.
+#[test]
+fn flooding_auto_amplitude_ignores_a_fixed_variable() {
+    let found = flooded(Third::Fixed, 1.0);
+    assert!(found.iter().all(|&k| k >= 3), "{found:?}");
+}
+
+/// The same floor through a free variable the objective is linear in.
+#[test]
+fn flooding_auto_amplitude_skips_a_flat_free_variable() {
+    let found = flooded(Third::Linear, 1.0);
+    assert!(found.iter().all(|&k| k >= 3), "{found:?}");
+}
+
+/// gh#1422: all the curvature is in the constraint. At `scale = 100` the
+/// generic `amp_fallback` height is too low (1-3 of 4 found on seeds 0-9), so
+/// that leg passes only if the height comes from the Lagrangian Hessian.
+#[test]
+fn flooding_auto_amplitude_reads_constraint_curvature() {
+    let found = flooded(Third::Epigraph, 1.0);
+    assert!(found.iter().all(|&k| k >= 3), "{found:?}");
+    let found = flooded(Third::Epigraph, 100.0);
+    assert!(found.iter().all(|&k| k == 4), "{found:?}");
 }

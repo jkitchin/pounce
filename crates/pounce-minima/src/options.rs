@@ -108,7 +108,8 @@ pub struct MinimaOptions {
     pub amp_bump: Option<f64>,
     /// Flooding: cap on that growth (1e3).
     pub amp_bump_cap: Option<f64>,
-    /// Flooding: bump height when no Hessian gives a curvature-based one (2).
+    /// Flooding: bump height when no Hessian gives a curvature-based one:
+    /// there is none, or it is zero at the minimum (2).
     pub amp_fallback: Option<f64>,
 }
 

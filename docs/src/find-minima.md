@@ -82,8 +82,10 @@ flooded problem is as solvable as the original.
   (`sigma_frac`, default 0.1) of each variable's bounds range — so variables
   on very different scales are handled automatically. `amplitude` is set
   per minimum from the local curvature (`amp_margin × μ_min`, the
-  well-tempered escape height, where `μ_min` is the smallest generalized
-  eigenvalue of the Hessian against the bump metric) and raised adaptively
+  well-tempered escape height, where `μ_min` is the smallest positive
+  generalized eigenvalue of the objective Hessian against the bump metric;
+  fixed variables and directions without curvature are left out, and a
+  linear objective uses the Lagrangian Hessian instead) and raised adaptively
   if the solver returns to a flooded basin — so **no manual energy scale is
   needed** (a steep PES whose wells are ~150 deep needs no `amplitude=150`).
   Override either with a scalar or a length-`n` vector (`sigma`).
@@ -327,7 +329,10 @@ and before any minimum has been found every infeasible landing counts — so a
 model infeasible from everywhere still stops at `patience`, and `max_solves`
 bounds the search either way.
 
-A solve is many function evaluations; `max_solves` counts *solver calls*. A
+A solve is many function evaluations; `max_solves` counts *solver calls*. On a
+constrained problem with a Hessian and at most 256 variables, a `flooding` or
+`deflation` escape that fails under L-BFGS is retried with the exact Hessian,
+and that retry is a second call. A
 true per-evaluation ceiling belongs inside each solve via
 `options={"max_iter": ...}`.
 

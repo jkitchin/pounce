@@ -270,8 +270,8 @@ impl<'a> Driver<'a> {
             return Err(Stop::BudgetExhausted);
         }
         self.n_solves += 1;
-        // Penalty (repulsion) solves go quasi-Newton; clean / polish solves
-        // keep the exact Hessian.
+        // Clean / polish solves use the exact Hessian, tunneling solves are
+        // quasi-Newton, and `solve_penalty` chooses for the penalty solves.
         let mode = if exact_hessian {
             HessianMode::Exact
         } else {
@@ -438,21 +438,51 @@ impl<'a> Driver<'a> {
         self.run_solve(t, exact)
     }
 
-    /// One flooding / deflation solve on the augmented objective.
+    /// One flooding / deflation escape on the augmented objective.
     ///
-    /// On an unconstrained or bound-only problem with a Hessian, and `n` small
-    /// enough for a dense block ([`PSD_MAX_N`], the saddle check's cap), it
-    /// runs on the exact augmented Hessian; otherwise quasi-Newton. Measured
-    /// over seeds 0–9 (`n_minima` 6, 30 solves, gh#966), runs that found all
-    /// six minima, L-BFGS → exact: camel deflation 1 → 10 (255 → 232 solves
-    /// in total), camel flooding 7 → 9, wavy unchanged at 10/10 both ways.
-    /// With constraints it went the other way: `circle_parabola_t0p5`
-    /// deflation found both its minima in 8/10 seeds under L-BFGS and 3/10
-    /// exact (`haverly_multistart_t3_brf0` unchanged at 10/10), so a
-    /// constrained problem keeps the quasi-Newton solve.
+    /// The exact augmented Hessian is available when the problem has a
+    /// Hessian and `n` is small enough for a dense block ([`PSD_MAX_N`], the
+    /// saddle check's cap). Without it the solve is quasi-Newton. With it:
+    ///
+    /// * **No constraints** (or bounds only): the exact Hessian. Measured over
+    ///   seeds 0–9 (`n_minima` 6, 30 solves, gh#966), runs that found all six
+    ///   minima, L-BFGS → exact: camel deflation 1 → 10 (255 → 232 solves in
+    ///   total), camel flooding 7 → 9, wavy unchanged at 10/10 both ways.
+    /// * **Constraints**: L-BFGS, then the exact Hessian from the same start
+    ///   if that fails (gh#1423). Neither mode is better alone. Mean minima
+    ///   found (`n_minima` 6, 30 solves; seeds 0–5 for `ex8_3_1`, 0–19 for
+    ///   the rest), as L-BFGS / exact / L-BFGS then exact:
+    ///   - `ex8_3_1` flooding 3.0 / 5.8 / 5.7, deflation 4.2 / 6.0 / 5.7;
+    ///   - `ex7_3_4` flooding 2.65 / 1.0 / 2.55, deflation 2.5 / 2.85 / 2.8;
+    ///   - `circle_parabola_t0p5` deflation 1.7 / 1.25 / 1.7;
+    ///   - `haverly_multistart_t3_brf0` flooding 1.35 / 1.0 / 1.35;
+    ///   - `kall_circles_c6a` flooding 3.05 / 4.15 / 3.05.
+    ///
+    ///   Exact first, then L-BFGS, keeps the `ex7_3_4` and `haverly` losses:
+    ///   there the exact solve converges, to a point already found.
+    ///
+    /// The retry counts against the solve budget; with none left the failed
+    /// first outcome stands.
     fn solve_penalty(&mut self, seed_x: &[Number], kernel: Kernel) -> Result<SolveOut, Stop> {
+        let can_exact = self.has_hessian && self.n <= PSD_MAX_N;
+        let constrained = self.m > 0;
+        let first =
+            self.solve_penalty_in_mode(seed_x, kernel.clone(), can_exact && !constrained)?;
+        let retry = constrained && can_exact && self.n_solves < self.max_solves;
+        if first.success || !retry {
+            return Ok(first);
+        }
+        self.solve_penalty_in_mode(seed_x, kernel, true)
+    }
+
+    fn solve_penalty_in_mode(
+        &mut self,
+        seed_x: &[Number],
+        kernel: Kernel,
+        exact: bool,
+    ) -> Result<SolveOut, Stop> {
         let base = Rc::clone(&self.base);
-        let exact = if self.m == 0 && self.has_hessian && self.n <= PSD_MAX_N {
+        let exact = if exact {
             PenaltyTnlp::with_exact_hessian(Rc::clone(&base), kernel.clone())
         } else {
             None
@@ -502,10 +532,15 @@ impl<'a> Driver<'a> {
             .all(|((&xi, &lo), &hi)| coord_in_bounds(xi, lo, hi))
     }
 
-    /// Dense objective Hessian at `x` (row-major n×n), or `None` when no
-    /// exact Hessian is available / the problem is too large.
+    /// Dense objective Hessian at `x`; see [`Self::hessian_dense`].
     fn obj_hessian_dense(&mut self, x: &[Number]) -> Option<Vec<Number>> {
-        if self.n > PSD_MAX_N || !self.has_hessian {
+        self.hessian_dense(x, &vec![0.0; self.m])
+    }
+
+    /// Dense Hessian of `f + lam·g` at `x` (row-major n×n), or `None` when no
+    /// exact Hessian is available / the problem is too large.
+    fn hessian_dense(&mut self, x: &[Number], lam: &[Number]) -> Option<Vec<Number>> {
+        if self.n > PSD_MAX_N || !self.has_hessian || lam.len() != self.m {
             return None;
         }
         let nnz = self.nnz_h;
@@ -527,7 +562,6 @@ impl<'a> Driver<'a> {
                 return None;
             }
         }
-        let lam = vec![0.0; self.m];
         let mut vals = vec![0.0; nnz];
         {
             let mut b = self.base.borrow_mut();
@@ -535,7 +569,7 @@ impl<'a> Driver<'a> {
                 Some(x),
                 true,
                 1.0,
-                Some(&lam),
+                Some(lam),
                 true,
                 SparsityRequest::Values { values: &mut vals },
             ) {
@@ -596,11 +630,29 @@ impl<'a> Driver<'a> {
         resolve_lengths(per_dim, spec, frac, fallback, &self.l_scale, self.has_box)
     }
 
-    /// Curvature-based escape height for a flooding bump at `center`; see
-    /// [`auto_amplitude`]. `None` when no Hessian.
-    fn auto_amplitude(&mut self, center: &[Number], sigma: &[Number], margin: f64) -> Option<f64> {
-        let h = self.obj_hessian_dense(center)?;
-        auto_amplitude(&h, sigma, margin)
+    /// Curvature-based escape height for a flooding bump on the archived
+    /// minimum `k`; see [`auto_amplitude`].
+    ///
+    /// The curvature is the objective's. When that has none in the free
+    /// variables (a linear objective, as in the epigraph form
+    /// `min t s.t. f(x) <= t`, gh#1422) it is the Lagrangian's, at the
+    /// multipliers recovered for the minimum: for the epigraph form that is
+    /// `∇²f`, so both forms get the same height. `None` when there is no
+    /// Hessian, or no curvature in either; the caller then uses
+    /// `amp_fallback`.
+    fn auto_amplitude(&mut self, k: usize, sigma: &[Number], margin: f64) -> Option<f64> {
+        let center = self.archive.xs[k].clone();
+        let free: Vec<usize> = (0..self.n).filter(|&i| self.x_l[i] < self.x_u[i]).collect();
+        let h = self.obj_hessian_dense(&center)?;
+        if let Some(a) = auto_amplitude(&h, sigma, &free, margin) {
+            return Some(a);
+        }
+        if self.m == 0 {
+            return None;
+        }
+        let lam = self.archive.ls[k].clone();
+        let h = self.hessian_dense(&center, &lam)?;
+        auto_amplitude(&h, sigma, &free, margin)
     }
 
     /// Draw a fresh start from the box (Sobol'/uniform) or jitter around x0.
@@ -924,7 +976,7 @@ impl<'a> Driver<'a> {
                 let a = match amp_spec {
                     Some(a) => a,
                     None => self
-                        .auto_amplitude(&centers[k], &sigma, margin)
+                        .auto_amplitude(k, &sigma, margin)
                         .unwrap_or(fallback_amp),
                 };
                 base_amp.push(a);
@@ -1306,26 +1358,45 @@ fn resolve_lengths(
     }
 }
 
+/// Eigenvalues of the scaled Hessian at or below this fraction of the largest
+/// one count as zero curvature in [`auto_amplitude`].
+const FLAT_CURVATURE_RTOL: f64 = 1e-8;
+
 /// Flooding's escape height for a bump of widths `sigma` on a minimum with
-/// dense objective Hessian `h` (row-major `n×n`): `margin · μ_min` of
-/// `S = diag(σ)·H·diag(σ)`, the smallest generalized eigenvalue of
+/// dense Hessian `h` (row-major `n×n`): `margin · μ` with `μ` the
+/// smallest *positive* eigenvalue of `S = diag(σ)·H·diag(σ)` over the `free`
+/// variables, i.e. the smallest generalized eigenvalue of
 /// `H v = μ·diag(1/σ²) v` — the height at which the bump turns the minimum
-/// into a saddle — floored at `1e-12`. `None` if the eigensolve fails.
-fn auto_amplitude(h: &[Number], sigma: &[Number], margin: f64) -> Option<f64> {
+/// into a saddle.
+///
+/// Directions without curvature say nothing about the height of a basin, and
+/// reading one as `μ = 0` gave a bump of ~1e-12 that no retry could grow into
+/// an escape. A fixed variable is always such a direction (gh#1421), so only
+/// `free` columns enter; a free one the objective is flat or linear in is
+/// skipped by the eigenvalue test. With no curvature left (a linear objective,
+/// gh#1422), or if the eigensolve fails, the answer is `None`.
+fn auto_amplitude(h: &[Number], sigma: &[Number], free: &[usize], margin: f64) -> Option<f64> {
     let n = sigma.len();
-    let mut s_mat = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            s_mat[i * n + j] = sigma[i] * sigma[j] * h[i * n + j];
+    let nf = free.len();
+    let mut s_mat = vec![0.0; nf * nf];
+    for (a, &i) in free.iter().enumerate() {
+        for (b, &j) in free.iter().enumerate() {
+            s_mat[a * nf + b] = sigma[i] * sigma[j] * h[i * n + j];
         }
     }
-    let mut w = vec![0.0; n];
-    let mut v = vec![0.0; n * n];
-    if !pounce_linalg::symmetric_eigen(&s_mat, n, &mut w, &mut v) {
+    let mut w = vec![0.0; nf];
+    let mut v = vec![0.0; nf * nf];
+    if !pounce_linalg::symmetric_eigen(&s_mat, nf, &mut w, &mut v) {
         return None;
     }
-    let mu_min = w.iter().cloned().fold(f64::INFINITY, f64::min);
-    Some(margin * mu_min.max(1e-12))
+    let mu_max = w.iter().cloned().fold(0.0, f64::max);
+    let flat = (FLAT_CURVATURE_RTOL * mu_max).max(1e-12);
+    let mu = w
+        .iter()
+        .cloned()
+        .filter(|&mu| mu > flat)
+        .fold(f64::INFINITY, f64::min);
+    mu.is_finite().then_some(margin * mu)
 }
 
 /// The `kkt_tol` acceptance bound (gh#983 review): `kkt_tol · max(1, g0,
@@ -1400,14 +1471,23 @@ mod tests {
     fn auto_amplitude_from_curvature() {
         let h = [1.0, 0.0, 0.0, 100.0];
         // Isotropic σ: the smallest eigenvalue is 1, so amp = margin·1.
-        let a = auto_amplitude(&h, &[1.0, 1.0], 2.0).unwrap();
+        let a = auto_amplitude(&h, &[1.0, 1.0], &[0, 1], 2.0).unwrap();
         assert!((a - 2.0).abs() < 1e-12, "{a}");
         // A narrow σ in the stiff direction rebalances the metric (S = I).
-        let a = auto_amplitude(&h, &[1.0, 0.1], 2.0).unwrap();
+        let a = auto_amplitude(&h, &[1.0, 0.1], &[0, 1], 2.0).unwrap();
         assert!((a - 2.0).abs() < 1e-10, "{a}");
-        // A non-positive curvature floors at 1e-12, not a negative height.
-        let a = auto_amplitude(&[-1.0, 0.0, 0.0, 1.0], &[1.0, 1.0], 2.0).unwrap();
-        assert_eq!(a, 2e-12);
+        // A fixed column is left out even when it has curvature (gh#1421).
+        let a = auto_amplitude(&h, &[1.0, 1.0], &[1], 2.0).unwrap();
+        assert!((a - 200.0).abs() < 1e-10, "{a}");
+        // A free direction with zero, noise-level or negative curvature is
+        // skipped, not read as a zero or negative height.
+        for flat in [0.0, 1e-9, -1.0] {
+            let a = auto_amplitude(&[flat, 0.0, 0.0, 3.0], &[1.0, 1.0], &[0, 1], 2.0).unwrap();
+            assert!((a - 6.0).abs() < 1e-12, "{flat}: {a}");
+        }
+        // No curvature at all (gh#1422), or nothing free: no answer.
+        assert_eq!(auto_amplitude(&[0.0; 4], &[1.0, 1.0], &[0, 1], 2.0), None);
+        assert_eq!(auto_amplitude(&h, &[1.0, 1.0], &[], 2.0), None);
     }
 
     /// The bound is relative to a *gradient* scale, never to the residual: a
