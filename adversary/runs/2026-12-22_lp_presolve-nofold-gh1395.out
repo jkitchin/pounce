@@ -1,0 +1,9 @@
+=== P1 ten identical columns (known obj 1) ===
+ipm            status=Optimal obj=1.0000000000 obj_err=0.0e0 stat=0.0e0 feas=0.0e0 comp=0.0e0 negdual=0.0e0 tie_nonzeros=1 x=[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] y=[] z=[1.0] -> ok
+ipm+crossover  status=Optimal obj=1.0000000000 obj_err=0.0e0 stat=0.0e0 feas=0.0e0 comp=0.0e0 negdual=0.0e0 tie_nonzeros=1 x=[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] y=[] z=[1.0] -> ok
+active-set     status=Optimal obj=1.0000000000 obj_err=0.0e0 stat=0.0e0 feas=0.0e0 comp=0.0e0 negdual=0.0e0 tie_nonzeros=1 x=[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] y=[] z=[1.0] -> ok
+=== P2 dup/scaled-dup + fixed + singleton eq (known obj 4.5) ===
+ipm            status=Optimal obj=4.5000000001 obj_err=1.2e-11 stat=1.1e-10 feas=1.6e-10 comp=3.3e-10 negdual=0.0e0 tie_nonzeros=3 x=[0.480425, 0.480425, 0.269575, 2.0, 1.5, 2.0, 0.0] y=[2.5289015326279696e-10] z=[1.9999999997471098, 0.9999999997471098] -> ok
+ipm+crossover  status=Optimal obj=4.5000000000 obj_err=0.0e0 stat=0.0e0 feas=0.0e0 comp=0.0e0 negdual=0.0e0 tie_nonzeros=1 x=[1.5, 0.0, 0.0, 2.0, 1.5, 2.0, 0.0] y=[-0.0] z=[2.0, 1.0] -> ok
+active-set     status=Optimal obj=4.5000000000 obj_err=0.0e0 stat=0.0e0 feas=0.0e0 comp=0.0e0 negdual=0.0e0 tie_nonzeros=1 x=[0.0, 0.0, 0.75, 2.0, 1.5, 2.0, 0.0] y=[-0.0] z=[2.0, 1.0] -> ok
+VERDICT: PASS

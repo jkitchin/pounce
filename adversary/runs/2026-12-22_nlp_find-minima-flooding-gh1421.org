@@ -1,0 +1,41 @@
+#+TITLE: Adversary Run: find_minima flooding/deflation after PR #1424 (gh#1421/1422/1423)
+#+DATE: 2026-12-22
+
+* Problem
+:PROPERTIES:
+:FAMILY: nlp
+:CLASS: global search: fixed variable, epigraph (linear objective), nonlinear equality manifold
+:SOURCE: constructed; minima enumerated in closed form
+:KNOWN_OPTIMAL: F1 4 minima; F2 4 minima, |lambda| = 1; F3 3 minima f=-1, |lambda| = 3/2
+:N_VARIABLES: 3 / 3 / 2
+:N_CONSTRAINTS: 0 / 1 ineq / 1 eq
+:SELECTED_BY: topic-guidance (post-0.24.0 check of recent PRs; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+Seeds 0-9, `--n-minima 6 --max-solves 30 --patience 8`, mean distinct minima found:
+
+| model | method | 0.24.0 | main (#1424) |
+|---+---+---+---|
+| F1 fixed var | flooding | 3.0/4 | 4.0/4 |
+| F1 | deflation | 4.0 | 4.0 |
+| F2 epigraph | flooding | 1.0/4 | 4.0/4 |
+| F2 | deflation | 4.0 | 4.0 |
+| F3 manifold (psd check off) | flooding | 1.0/3 | 3.0/3 |
+| F3 | deflation | 3.0 | 3.0 |
+
+No reported point is outside the enumerated set; F2's |lambda| = 1 and F3's = 3/2 on every minimum; the fixed variable
+never moves. Python find_minima and the CLI agree on F1 (same seed: 4 minima, 27 solves, identical values).
+
+F3 needed `--psd-tol 100`: with the default check it accepts *nothing* on either version, see the next run (#1426).
+
+* Cross-check / Verification
+Oracle: closed form; 0.24.0 binary as baseline. Raw output: [[file:2026-12-22_nlp_find-minima-flooding-gh1421.out]].
+
+* Verdict
+PASS — #1424 does what it says on all three issue shapes; deflation unchanged.

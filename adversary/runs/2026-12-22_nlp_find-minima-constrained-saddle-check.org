@@ -1,0 +1,36 @@
+#+TITLE: Adversary Run: find_minima rejects minima held by bounds or constraints (saddle check)
+#+DATE: 2026-12-22
+
+* Problem
+:PROPERTIES:
+:FAMILY: nlp
+:CLASS: global search acceptance: bound-active and manifold minima with indefinite objective Hessian
+:SOURCE: constructed; closed form
+:KNOWN_OPTIMAL: B1 minima x=0 (-0.09), x=1 (-0.49); B2 3 minima f = -1
+:N_VARIABLES: 1 / 2
+:N_CONSTRAINTS: box / 1 eq
+:SELECTED_BY: topic-guidance (post-0.24.0 check of recent PRs; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+* Results
+:PROPERTIES:
+:STATUS: FAIL
+:END:
+
+`Driver::is_minimum` (`crates/pounce-minima/src/search.rs:593`) accepts a point only if the OBJECTIVE Hessian's
+smallest eigenvalue is >= -psd_tol, ignoring active bounds, constraints and multipliers. Every minimum held by its
+constraints against negative objective curvature is rejected:
+
+- B1 concave on [0,1]: Python without `hess` finds both minima; WITH `hess` finds 0; CLI (always has a Hessian) 0.
+- B2 cos(3theta) on the circle: CLI multistart/deflation/flooding all 0; with `--psd-tol 100` all 3, f = -1.
+- Same on 0.23.0 (PyPI wheel). Status `converged`, no warning: silent.
+
+Supplying an exact Hessian makes find_minima lose minima it finds without one. Fix direction in #1426: test the
+Lagrangian Hessian (multipliers already in the archive) on the null space of the active constraints.
+
+* Cross-check / Verification
+Oracle: closed form. Raw output: [[file:2026-12-22_nlp_find-minima-constrained-saddle-check.out]].
+
+* Verdict
+SOLVER_BUG (pre-existing) — constrained and bound-held minima are silently rejected as saddles whenever a Hessian is available (#1426).

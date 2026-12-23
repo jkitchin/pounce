@@ -1,0 +1,19 @@
+=== F1: 4 known minima; .nl columns ['x', 'y', 'z']
+  flooding  0.24.0 distinct minima per seed [3, 3, 3, 3, 3, 3, 3, 4, 3, 2] mean 3.00/4
+  flooding  main   distinct minima per seed [4, 4, 4, 4, 4, 4, 4, 4, 4, 4] mean 4.00/4
+  deflation 0.24.0 distinct minima per seed [4, 4, 4, 4, 4, 4, 4, 4, 4, 4] mean 4.00/4
+  deflation main   distinct minima per seed [4, 4, 4, 4, 4, 4, 4, 4, 4, 4] mean 4.00/4
+=== F2: 4 known minima; .nl columns ['x', 'y', 't']
+  flooding  0.24.0 distinct minima per seed [1, 1, 1, 1, 1, 1, 1, 1, 1, 1] mean 1.00/4
+  flooding  main   distinct minima per seed [4, 4, 4, 4, 4, 4, 4, 4, 4, 4] mean 4.00/4
+  deflation 0.24.0 distinct minima per seed [4, 4, 4, 4, 4, 4, 4, 4, 4, 4] mean 4.00/4
+  deflation main   distinct minima per seed [4, 4, 4, 4, 4, 4, 4, 4, 4, 4] mean 4.00/4
+=== F3: 3 known minima; .nl columns ['x', 'y']
+  flooding  0.24.0 distinct minima per seed [1, 1, 1, 1, 1, 1, 1, 1, 1, 1] mean 1.00/3
+  flooding  main   distinct minima per seed [3, 3, 3, 3, 3, 3, 3, 3, 3, 3] mean 3.00/3
+  deflation 0.24.0 distinct minima per seed [3, 3, 3, 3, 3, 3, 3, 3, 3, 3] mean 3.00/3
+  deflation main   distinct minima per seed [3, 3, 3, 3, 3, 3, 3, 3, 3, 3] mean 3.00/3
+=== parity F1 flooding seed 0: python n_minima=4 solves=27 status=converged | cli n_minima=4 solves=27 status=converged
+    python values [np.float64(-0.05305781), np.float64(0.14692655), np.float64(0.34681678), np.float64(0.54680114)]
+    cli    values [np.float64(-0.05305781), np.float64(0.14692655), np.float64(0.34681678), np.float64(0.54680114)]
+VERDICT: PASS

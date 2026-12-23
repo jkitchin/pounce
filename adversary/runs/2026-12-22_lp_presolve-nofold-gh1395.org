@@ -1,0 +1,64 @@
+#+TITLE: Adversary Run: solve_with_presolve no longer folds LPs (PR #1415, gh#1395)
+#+DATE: 2026-12-22
+
+* Problem
+:PROPERTIES:
+:FAMILY: lp
+:CLASS: degenerate LP: identical and scaled-duplicate columns, fixed variable, singleton equality row (Rust API)
+:SOURCE: constructed; hand-derived optimum and duals, confirmed by scipy linprog (HiGHS)
+:KNOWN_OPTIMAL: P1 obj 1 (vertex: one x_j = 1); P2 obj 4.5, z = (2, 1), y = 0
+:N_VARIABLES: 10 / 7
+:N_CONSTRAINTS: 1 ineq / 2 ineq + 1 eq
+:SELECTED_BY: topic-guidance (post-0.24.0 check of recent PRs; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+Rust harness (`2026-12-22_lp_presolve-nofold-gh1395.rs`, Cargo project in `runs/2026-12-22_rust_harness/`) calling
+`pounce_convex::presolve::solve_with_presolve` with three closures: IPM, IPM with `crossover: true`, and
+`solve_qp_active_set`. KKT of the returned (x, y, z, z_lb, z_ub) is checked against the ORIGINAL data.
+
+| case | engine | obj | stationarity | tie nonzeros | vertex promised |
+|---+---+---+---+---+---|
+| P1 | ipm | 1.0 | 0 | 1 | no |
+| P1 | ipm+crossover | 1.0 | 0 | 1 | yes |
+| P1 | active-set | 1.0 | 0 | 1 | yes |
+| P2 | ipm | 4.5000000001 | 1.1e-10 | 3 (interior, expected) | no |
+| P2 | ipm+crossover | 4.5 | 0 | 1 | yes |
+| P2 | active-set | 4.5 | 0 | 1 | yes |
+
+Duals match the hand derivation exactly (z = (2, 1), y = 0; linprog marginals (-2, -1)). The engines that
+promise a vertex return one: the fold's averaging (x = 0.1 everywhere on P1, gh#1395) is gone.
+
+* Cross-check / Verification
+Oracle: linprog HiGHS. Raw output: [[file:2026-12-22_lp_presolve-nofold-gh1395.out]].
+
+* Verdict
+PASS — every engine returns the known optimum with exact duals through `solve_with_presolve`; crossover and active set return vertices.
+
+* Reproduce
+Create =runs/2026-12-22_rust_harness/Cargo.toml= (not published: runs/ subdirectories are scratch) with:
+#+begin_src toml
+[package]
+name = "adv-1415"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "adv-1415"
+path = "../2026-12-22_lp_presolve-nofold-gh1395.rs"
+
+[dependencies]
+pounce-convex = { path = "../../../crates/pounce-convex" }
+pounce-feral = { path = "../../../crates/pounce-feral" }
+pounce-linsol = { path = "../../../crates/pounce-linsol" }
+pounce-qp = { path = "../../../crates/pounce-qp" }
+#+end_src
+then =cargo run --release --manifest-path adversary/runs/2026-12-22_rust_harness/Cargo.toml=.

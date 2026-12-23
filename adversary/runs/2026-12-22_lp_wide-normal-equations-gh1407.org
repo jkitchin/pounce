@@ -1,0 +1,33 @@
+#+TITLE: Adversary Run: Wide LPs through the convex IPM's column elimination (PR #1416, gh#1407)
+#+DATE: 2026-12-22
+
+* Problem
+:PROPERTIES:
+:FAMILY: lp
+:CLASS: wide LP (m << n), degenerate integer costs, dependent rows, covering inequalities
+:SOURCE: constructed set-partitioning / covering LPs (seeded); oracle HiGHS via scipy linprog
+:KNOWN_OPTIMAL: HiGHS: 66.66666667, 66.66666667, 24.98874182
+:N_VARIABLES: 20000 / 20000 / 30000
+:N_CONSTRAINTS: 200 eq / 202 eq (2 dependent) / 300 ineq
+:SELECTED_BY: topic-guidance (post-0.24.0 check of recent PRs; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+CLI on Pyomo-written .nl files with `qp_kkt_col_elim` = auto / yes / no. Objectives agree with HiGHS to <= 2.2e-9 rel;
+primal feasibility <= 1.6e-11. The exact Lagrangian lower bound g(y) = b'y + sum_j min(l_j rc_j, u_j rc_j) from
+POUNCE's own duals (valid for any y on a fully boxed LP) closes to <= 5.5e-8 (3.9e-6 abs on the `no` leg of the
+dependent-row model, still 6e-8 rel), certifying primal and dual together.
+
+Engagement is not reported by the CLI, so wall time stands in: auto/no = 0.56, 0.76, 0.36. auto and yes are identical
+on all three, as the PR's `auto` rule predicts at this width.
+
+* Cross-check / Verification
+Oracle: linprog HiGHS + Lagrangian dual bound. Raw output: [[file:2026-12-22_lp_wide-normal-equations-gh1407.out]].
+
+* Verdict
+PASS — all modes agree with HiGHS and are certified by an independent dual bound, including with dependent rows.

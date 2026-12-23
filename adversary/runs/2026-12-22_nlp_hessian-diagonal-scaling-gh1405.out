@@ -1,0 +1,26 @@
+=== H1  known minimizer(s) [[1.0, 2.0, -1.0]]  | ipopt x=[1.0, 0.000137, -6.9e-05]
+  exact           hds=auto scaled=True  status=SolveSucceeded  it=9    x=[1.0, 2.0, -1.0] dist=5.0e-08 stat_big=4.2e-18 stat_small=2.8e-26 lam=0.000e+00 -> ok
+  exact           hds=no   scaled=False status=SolveSucceeded  it=6    x=[1.0, 0.000137, -6.9e-05] dist=2.0e+00 stat_big=7.4e-14 stat_small=4.7e-20 lam=0.000e+00 -> reference
+  limited-memory  hds=auto scaled=True  status=SolveSucceeded  it=32   x=[1.0, 1.999998, -0.999999] dist=1.5e-06 stat_big=1.3e-16 stat_small=1.2e-20 lam=0.000e+00 -> ok
+  limited-memory  hds=no   scaled=False status=SolveSucceeded  it=7    x=[1.0, 0.0, -0.0] dist=2.0e+00 stat_big=2.1e-12 stat_small=4.0e-10 lam=0.000e+00 -> reference
+=== H2  known minimizer(s) [[1.0, 3.0, 0.0]]  | ipopt x=[1.0, 1.500078, 1.499922]
+  exact           hds=auto scaled=True  status=SolveSucceeded  it=9    x=[1.0, 3.0, 0.0] dist=5.2e-08 stat_big=4.2e-18 stat_small=3.3e-26 lam=2.000e-10 -> ok
+  exact           hds=no   scaled=False status=SolveSucceeded  it=6    x=[1.0, 1.500078, 1.499922] dist=1.5e+00 stat_big=7.4e-14 stat_small=2.1e-19 lam=6.809e-09 -> reference
+  limited-memory  hds=auto scaled=True  status=SolveSucceeded  it=21   x=[1.0, 3.0, 0.0] dist=9.2e-09 stat_big=3.3e-19 stat_small=6.4e-23 lam=2.000e-10 -> ok
+  limited-memory  hds=no   scaled=False status=SolveSucceeded  it=8    x=[1.0, 1.5, 1.5] dist=1.5e+00 stat_big=1.4e-14 stat_small=3.0e-10 lam=2.264e-10 -> reference
+=== H3  known minimizer(s) [[1.0, -1.012273, 0.5], [1.0, 0.987257, 0.5]]  | ipopt x=[1.0, -1e-06, 1.2e-05]
+  exact           hds=auto scaled=True  status=SolveSucceeded  it=9    x=[1.0, -1.012273, 0.5] dist=3.2e-08 stat_big=1.3e-17 stat_small=1.6e-19 lam=0.000e+00 -> ok
+  exact           hds=no   scaled=False status=SolveSucceeded  it=5    x=[1.0, -1e-06, 1.2e-05] dist=9.9e-01 stat_big=3.8e-14 stat_small=8.2e-20 lam=0.000e+00 -> reference
+  limited-memory  hds=auto scaled=True  status=SolveSucceeded  it=17   x=[1.0, -1.012273, 0.5] dist=1.3e-08 stat_big=1.3e-12 stat_small=3.0e-18 lam=0.000e+00 -> ok
+  limited-memory  hds=no   scaled=False status=SolveSucceeded  it=7    x=[1.0, -0.0, 0.0] dist=9.9e-01 stat_big=1.3e-14 stat_small=1.0e-10 lam=0.000e+00 -> reference
+=== H4  known minimizer(s) [[1.0, 5.0, -5.0]]  | ipopt x=[1.0, 7e-06, -7e-06]
+  exact           hds=auto scaled=True  status=SolveSucceeded  it=10   x=[1.0, 5.0, -5.0] dist=5.8e-10 stat_big=4.2e-20 stat_small=2.1e-27 lam=0.000e+00 -> ok
+  exact           hds=no   scaled=False status=SolveSucceeded  it=6    x=[1.0, 7e-06, -7e-06] dist=5.0e+00 stat_big=7.4e-14 stat_small=1.6e-19 lam=0.000e+00 -> reference
+  limited-memory  hds=auto scaled=True  status=SolveSucceeded  it=13   x=[1.0, 5.0, -5.0] dist=6.7e-09 stat_big=4.7e-20 stat_small=6.4e-24 lam=0.000e+00 -> ok
+  limited-memory  hds=no   scaled=False status=SolveSucceeded  it=7    x=[1.0, 0.0, -0.0] dist=5.0e+00 stat_big=8.1e-14 stat_small=2.0e-11 lam=0.000e+00 -> reference
+=== H5  known minimizer(s) [[1.0, -0.3, -0.3], [1.0, 0.870844, 0.870844]]  | ipopt x=[1.0, 6e-06, 6e-06]
+  exact           hds=auto scaled=True  status=SolveSucceeded  it=10   x=[1.0, 0.870844, 0.870844] dist=2.9e-08 stat_big=1.3e-17 stat_small=4.9e-19 lam=-7.417e-11 -> ok
+  exact           hds=no   scaled=False status=SolveSucceeded  it=5    x=[1.0, 6e-06, 6e-06] dist=3.0e-01 stat_big=3.8e-14 stat_small=3.1e-19 lam=5.500e-11 -> reference
+  limited-memory  hds=auto scaled=True  status=SolveSucceeded  it=16   x=[1.0, 0.870844, 0.870844] dist=2.4e-10 stat_big=5.0e-20 stat_small=3.2e-21 lam=-7.417e-11 -> ok
+  limited-memory  hds=no   scaled=False status=SolveSucceeded  it=7    x=[1.0, 0.0, 0.0] dist=3.0e-01 stat_big=1.3e-14 stat_small=4.5e-11 lam=5.500e-11 -> reference
+VERDICT: PASS

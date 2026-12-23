@@ -1,0 +1,17 @@
+=== B1 concave on a box: known minima at x=0 (-0.09) and x=1 (-0.49)
+  python multistart hess=False -> 2 minima [-0.49, -0.09] status=converged solves=10 ok
+  python multistart hess=True  -> 0 minima [] status=converged solves=8 MISSED
+  python deflation  hess=False -> 2 minima [-0.49, -0.09] status=converged solves=19 ok
+  python deflation  hess=True  -> 0 minima [] status=converged solves=8 MISSED
+  cli    multistart default psd_tol  -> 0 minima [] status=converged MISSED
+  cli    multistart --psd-tol 100    -> 2 minima [-0.49, -0.09] status=converged ok
+  cli    deflation  default psd_tol  -> 0 minima [] status=converged MISSED
+  cli    deflation  --psd-tol 100    -> 2 minima [-0.49, -0.09] status=converged ok
+=== B2 cos(3theta) on the unit circle: 3 known minima, f = -1
+  cli    multistart default psd_tol  -> 0 minima [] status=converged MISSED
+  cli    multistart --psd-tol 100    -> 3 minima [-1.0, -1.0, -1.0] status=converged ok
+  cli    deflation  default psd_tol  -> 0 minima [] status=converged MISSED
+  cli    deflation  --psd-tol 100    -> 3 minima [-1.0, -1.0, -1.0] status=converged ok
+  cli    flooding   default psd_tol  -> 0 minima [] status=converged MISSED
+  cli    flooding   --psd-tol 100    -> 3 minima [-1.0, -1.0, -1.0] status=converged ok
+VERDICT: FAIL (constrained minima rejected as saddles)

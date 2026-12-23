@@ -1,0 +1,41 @@
+#+TITLE: Adversary Run: Convex infeasible / unbounded verdicts and certificates (PR #1417, gh#1410 / gh#1411)
+#+DATE: 2026-12-22
+
+* Problem
+:PROPERTIES:
+:FAMILY: lp
+:CLASS: random small LP/QP/SOCP with exact oracles; infeasible+ray, pinned-outside-box, reversed box, unbounded-with-rows
+:SOURCE: constructed random integer models (seed 1417); oracle HiGHS (feasibility settled with a zero objective) + cvxpy Clarabel/ECOS/SCS
+:KNOWN_OPTIMAL: per-instance oracle class
+:N_VARIABLES: 2-5
+:N_CONSTRAINTS: 0-4
+:SELECTED_BY: topic-guidance (post-0.24.0 check of recent PRs; no coverage report on disk)
+:COVERAGE_TARGET: -
+:END:
+
+* Results
+:PROPERTIES:
+:STATUS: FAIL
+:END:
+
+1500 random LPs, 600 random QPs (rank-deficient P), 56 pinned models (x0 >= 0 forced to -gap by equalities, data scale
+1e0..1e6, gap 1e-2..1e-9), 40 infeasible-with-improving-column, 40 unbounded-with-rows, 300 SOCP (150 infeasible, 150
+unbounded). Configurations: IPM, IPM + qp_presolve, active set. Every returned certificate is re-verified here from
+the ray against the original data, with the margin rule (|value| / residual >= 1e4).
+
+Results:
+- LP: no wrong class, no wrong objective, every Farkas ray and recession direction verifies independently.
+- SOCP: 300/300 right class; rays verify.
+- Pinned models with gap <= 1e-7 sit inside HiGHS's own 1e-7 feasibility tolerance; both verdicts occur and both are
+  defensible (tolerance band, not judged). From gap 1e-6 up every configuration is right.
+- 282 reversed-box models: infeasible, no ray needed (none was returned; correct).
+- *One* wrong class: a 3-variable QP, rank-1 P, `method="active-set"` reports `dual_infeasible` on an infeasible model
+  that also has a recession direction (P d = 0, c'd < 0). Reduced and confirmed with a genuine row contradiction
+  (x0+x1+x2 <= -10 and >= 0). IPM (with and without presolve) says `primal_infeasible`. 0.23.0 from PyPI does the same, so
+  it predates #1417: the gh#1410 class on the one engine #1417's feasibility-first rule does not reach. Filed #1425.
+
+* Cross-check / Verification
+Oracle: HiGHS / cvxpy. Raw output: [[file:2026-12-22_lp_infeasibility-verdicts-gh1410.out]].
+
+* Verdict
+SOLVER_BUG (pre-existing) — #1417's fixes hold on LP and SOCP and on the IPM; the active-set engine still certifies unboundedness on an infeasible QP (#1425).

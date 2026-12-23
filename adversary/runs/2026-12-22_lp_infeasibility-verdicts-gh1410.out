@@ -1,0 +1,30 @@
+=== tally (config:oracle->pounce) ===
+  active-set:inf->inf                      880
+  active-set:inf->unb                      1
+  active-set:opt->opt                      722
+  active-set:unb->unb                      612
+  ipm+presolve:inf->inf                    881
+  ipm+presolve:opt->opt                    719
+  ipm+presolve:opt->other:optimal_inaccurate 3
+  ipm+presolve:unb->unb                    612
+  ipm:inf->inf                             881
+  ipm:opt->opt                             722
+  ipm:unb->unb                             612
+  reversed-box (no ray needed)             282
+  socp:inf->inf                            150
+  socp:unb->unb                            150
+  tolerance-band active-set:inf->numerical_failure 10
+  tolerance-band active-set:inf->unb       3
+  tolerance-band active-set:unb->numerical_failure 5
+  tolerance-band active-set:unb->unb       3
+  tolerance-band ipm+presolve:inf->inf     13
+  tolerance-band ipm+presolve:unb->inf     7
+  tolerance-band ipm+presolve:unb->unb     1
+  tolerance-band ipm:inf->inf              5
+  tolerance-band ipm:inf->unb              8
+  tolerance-band ipm:unb->unb              8
+=== findings: 1 ===
+- qp-random [active-set] oracle=inf: WRONG CLASS dual_infeasible
+    c=[-2.0, -1.0, -2.0] A=[] b=[] G=[[0.0, 0.0, -1.0], [0.0, 0.0, 0.0]] h=[-3.0, -3.0] lb=[2.0, -inf, 0.0] ub=[inf, inf, inf] P=[[1.0, 1.0, -2.0], [1.0, 1.0, -2.0], [-2.0, -2.0, 4.0]]
+elapsed 13.1s
+VERDICT: FAIL (1 findings)

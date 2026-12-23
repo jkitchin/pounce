@@ -10,10 +10,10 @@ Counts update as runs land. The agent picks the LEAST-tested family each run.
 
 | Family          | Tested | Last run   | Open findings |
 |-----------------+--------+------------+---------------|
-| nlp             |     20 | 2026-12-20 |  #1084 OPEN 2026-10-27 (tol=1e-10 on square_flowsheet_resto -> Restoration_Failed 500, a 3e-10-feasible point discarded; Ipopt succeeds); #1086 OPEN 2026-10-27 (console-script shim ~175 ms package import, Pyomo solves ~30x Ipopt); #348 (sqp_hessian=exact Internal_Error); #349 (SQP filter no-SOC Maratos/HS6); #495 (Phase 6 reports no bound multiplier for an eliminated column whose bound is active — pre-existing, off-by-default option); #496 FIXED 2026-08-06 (LP IPM false primal-infeasible on rank-deficient equalities inconsistent by 1 ULP; the row-constant-fold probe's baseline-skip count goes 1 -> 0 at seed 987654321); #508 FIXED 2026-08-06 (infeasible models returned solve_result_num=500 because the ipopt_alg.rs cycle-exit threshold was built from tol, not constr_viol_tol; probe re-run on the fix: 20 failing cells -> 0) |
-| lp              |     15 | 2026-12-20 | —             |
+| nlp             |     23 | 2026-12-22 | #1426 OPEN 2026-12-22 (find_minima saddle check reads the objective Hessian only: bound/constraint-held minima rejected, 0 minima, silent); #1084 OPEN 2026-10-27 (tol=1e-10 on square_flowsheet_resto -> Restoration_Failed 500, a 3e-10-feasible point discarded; Ipopt succeeds); #1086 OPEN 2026-10-27 (console-script shim ~175 ms package import, Pyomo solves ~30x Ipopt); #348 (sqp_hessian=exact Internal_Error); #349 (SQP filter no-SOC Maratos/HS6); #495 (Phase 6 reports no bound multiplier for an eliminated column whose bound is active — pre-existing, off-by-default option); #496 FIXED 2026-08-06 (LP IPM false primal-infeasible on rank-deficient equalities inconsistent by 1 ULP; the row-constant-fold probe's baseline-skip count goes 1 -> 0 at seed 987654321); #508 FIXED 2026-08-06 (infeasible models returned solve_result_num=500 because the ipopt_alg.rs cycle-exit threshold was built from tol, not constr_viol_tol; probe re-run on the fix: 20 failing cells -> 0) |
+| lp              |     18 | 2026-12-22 | —             |
 | qp              |     14 | 2026-08-11 | —             |
-| qp-active-set   |     15 | 2026-10-27 | both probes now CLEAN. Fixed this run: false-Infeasible (14 -> 0), `Optimal` at violating points, rank-deficiency hard errors, unvalidated working-set status codes, and IpoptGet/SetWorkingSet reporting the SQP's internal row order instead of the caller's. Nothing open. |
+| qp-active-set   |     15 | 2026-10-27 | #1425 OPEN 2026-12-22 (infeasible 3-var QP with a recession direction reported dual_infeasible; IPM right; pre-existing); both probes now CLEAN. Fixed this run: false-Infeasible (14 -> 0), `Optimal` at violating points, rank-deficiency hard errors, unvalidated working-set status codes, and IpoptGet/SetWorkingSet reporting the SQP's internal row order instead of the caller's. Nothing open. |
 | socp            |     14 | 2026-08-11 | —             |
 | exp             |     14 | 2026-10-27 |  #1085 OPEN 2026-10-27 (Poisson GLM: beta accurate to ~1e-4 at status optimal on a cond-18 problem; tightening stalls at 1.5e-5); #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS) |
 | power           |     14 | 2026-10-27 | #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS); constant-coordinate x-precision gap noted 2026-08-02, reconfirmed 2026-08-04 in the opposite (concave) cone orientation (not filed, see reports) |
@@ -6078,3 +6078,98 @@ the documented design). No defect -- positive confirmation of #328's fix.
 :COVERAGE_TARGET: -
 :END:
 
+** [2026-12-22] solve_with_presolve no longer folds LPs (PR #1415, gh#1395) (lp/degenerate LP: identical and scaled-duplicate columns, fixed variable, singleton equality row (Rust API)) - PASS
+:PROPERTIES:
+:FAMILY: lp
+:SOURCE: constructed; hand-derived optimum and duals, confirmed by scipy linprog (HiGHS)
+:KNOWN_OPTIMAL: P1 obj 1 (vertex: one x_j = 1); P2 obj 4.5, z = (2, 1), y = 0
+:POUNCE_OBJECTIVE: P1 1.0; P2 4.5 (all three engines)
+:POUNCE_STATUS: Optimal x6
+:POUNCE_TIME: <0.01 s
+:ORACLE: linprog HiGHS
+:ORACLE_OBJECTIVE: 1.0 / 4.5, marginals (-2, -1) = -z
+:ORACLE_TIME: <0.01 s
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-22_lp_presolve-nofold-gh1395.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-22] Wide LPs through the convex IPM's column elimination (PR #1416, gh#1407) (lp/wide LP (m << n), degenerate integer costs, dependent rows, covering inequalities) - PASS
+:PROPERTIES:
+:FAMILY: lp
+:SOURCE: constructed set-partitioning / covering LPs (seeded); oracle HiGHS via scipy linprog
+:KNOWN_OPTIMAL: HiGHS: 66.66666667, 66.66666667, 24.98874182
+:POUNCE_OBJECTIVE: 66.66666661 / 66.66666661 / 24.98874176
+:POUNCE_STATUS: SolveSucceeded (cvx-qp) x9
+:POUNCE_TIME: 0.17-0.46 s (auto)
+:ORACLE: linprog HiGHS + Lagrangian dual bound
+:ORACLE_OBJECTIVE: 66.66666667 / 66.66666667 / 24.98874182
+:ORACLE_TIME: 0.18-0.84 s
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-22_lp_wide-normal-equations-gh1407.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-22] Convex infeasible / unbounded verdicts and certificates (PR #1417, gh#1410 / gh#1411) (lp/random small LP/QP/SOCP with exact oracles; infeasible+ray, pinned-outside-box, reversed box, unbounded-with-rows) - FAIL
+:PROPERTIES:
+:FAMILY: lp
+:SOURCE: constructed random integer models (seed 1417); oracle HiGHS (feasibility settled with a zero objective) + cvxpy Clarabel/ECOS/SCS
+:KNOWN_OPTIMAL: per-instance oracle class
+:POUNCE_OBJECTIVE: see tally
+:POUNCE_STATUS: 1 wrong class in ~6,500 verdicts
+:POUNCE_TIME: 13 s total
+:ORACLE: HiGHS / cvxpy
+:ORACLE_OBJECTIVE: -
+:ORACLE_TIME: -
+:VERDICT: SOLVER_BUG (pre-existing, filed #1425)
+:REPORT: [[file:runs/2026-12-22_lp_infeasibility-verdicts-gh1410.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-22] hessian_diagonal_scaling on mixed-scale objectives (PRs #1408, #1418, gh#1405) (nlp/mixed-scale objective (1e3 block + 1e-10..1e-12 block), convex/indefinite, bounds, equalities, exact and limited-memory) - PASS
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: constructed; closed-form minimizers
+:KNOWN_OPTIMAL: H1 (1,2,-1); H2 (1,3,0); H3 x1 = -1.012273 or 0.987257; H4 (1,5,-5); H5 t* = 0.870844
+:POUNCE_OBJECTIVE: known minimizer on all 10 auto legs
+:POUNCE_STATUS: SolveSucceeded
+:POUNCE_TIME: 9-32 it
+:ORACLE: closed form + unscaled per-block KKT; Ipopt reference
+:ORACLE_OBJECTIVE: Ipopt stays at the start (x1 ~ 1e-4) on every model
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-22_nlp_hessian-diagonal-scaling-gh1405.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-22] find_minima flooding/deflation after PR #1424 (gh#1421/1422/1423) (nlp/global search: fixed variable, epigraph (linear objective), nonlinear equality manifold) - PASS
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: constructed; minima enumerated in closed form
+:KNOWN_OPTIMAL: F1 4 minima; F2 4 minima, |lambda| = 1; F3 3 minima f=-1, |lambda| = 3/2
+:POUNCE_OBJECTIVE: every reported minimum is a known one, multipliers exact
+:POUNCE_STATUS: see table
+:POUNCE_TIME: <1 s/run
+:ORACLE: closed form; 0.24.0 binary as baseline
+:ORACLE_OBJECTIVE: -
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-22_nlp_find-minima-flooding-gh1421.org]]
+:COVERAGE_TARGET: -
+:END:
+
+** [2026-12-22] find_minima rejects minima held by bounds or constraints (saddle check) (nlp/global search acceptance: bound-active and manifold minima with indefinite objective Hessian) - FAIL
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: constructed; closed form
+:KNOWN_OPTIMAL: B1 minima x=0 (-0.09), x=1 (-0.49); B2 3 minima f = -1
+:POUNCE_OBJECTIVE: 0 minima (default psd_tol); correct with the check off
+:POUNCE_STATUS: converged, 0 minima, no warning
+:POUNCE_TIME: 8 solves
+:ORACLE: closed form
+:ORACLE_OBJECTIVE: 2 / 3 minima
+:ORACLE_TIME: -
+:VERDICT: SOLVER_BUG (pre-existing, filed #1426)
+:REPORT: [[file:runs/2026-12-22_nlp_find-minima-constrained-saddle-check.org]]
+:COVERAGE_TARGET: -
+:END:
