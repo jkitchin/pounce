@@ -9,6 +9,8 @@ changes.
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-23
+
 ### Fixed
 - Exp/power cone solves: `optimal` now also needs an objective that is
   accurate relative to itself (gh#1434). A solve that stopped short was
@@ -29202,7 +29204,8 @@ release.
 - Zenodo metadata (`.zenodo.json`) and `CITATION.cff` for
   archival on every GitHub Release.
 
-[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/jkitchin/pounce/releases/tag/v0.24.1
 [0.24.0]: https://github.com/jkitchin/pounce/releases/tag/v0.24.0
 [0.23.0]: https://github.com/jkitchin/pounce/releases/tag/v0.23.0
 [0.22.0]: https://github.com/jkitchin/pounce/releases/tag/v0.22.0

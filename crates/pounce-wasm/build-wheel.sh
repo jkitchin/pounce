@@ -192,6 +192,21 @@ rm -rf "$root/python/dist"
 # a glob matches both — exactly the release build this script exists for.
 version=$(python3 -c 'import re,sys; print(re.search(r"^version = \"(.*)\"", open(sys.argv[1]).read(), re.M).group(1))' "$root/python/pyproject.toml")
 built="$root/target/wheels/pounce_solver-${version}-cp39-abi3-emscripten_${EMSCRIPTEN_VERSION//./_}_wasm32.whl"
+# maturin 1.17 writes the emscripten-tagged wheel straight to pyodide-build's
+# `--out` (python/dist), where the repack renames it, so nothing reaches
+# target/wheels (1.16 wrote both). Undo the repack's retag: it changes only
+# the filename, the WHEEL `Tag:` line and RECORD, and the slimming below
+# rewrites RECORD anyway.
+if [[ ! -f "$built" ]]; then
+  repacked="$root/python/dist/pounce_solver-${version}-cp39-abi3-pyemscripten_2025_0_wasm32.whl"
+  if [[ -f "$repacked" ]]; then
+    mkdir -p "$root/target/wheels"
+    cp "$repacked" "$root/target/wheels/"
+    "$venv/bin/python" -m wheel tags --remove \
+      --platform-tag "emscripten_${EMSCRIPTEN_VERSION//./_}_wasm32" \
+      "$root/target/wheels/$(basename "$repacked")" >/dev/null
+  fi
+fi
 if [[ ! -f "$built" ]]; then
   echo "build did not produce $built" >&2
   exit 1
