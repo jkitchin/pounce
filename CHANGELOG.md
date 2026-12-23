@@ -39,6 +39,15 @@ changes.
   an infeasible problem, because the reduced-accuracy band was
   `1e3 * tol` with no upper limit. The bands are now capped at `sqrt(tol)`
   (gh#1428). Nothing changes at the default `tol`.
+- Direct QP interior-point driver (`qp_hsde=no`, `solve_qp(..., qp_hsde=False)`):
+  a QP with a large, ill-conditioned Hessian could be solved and still not be
+  reported `optimal` (gh#1429). With equilibration, the solve could stop short
+  and return `numerical_failure`, because of a loose `tol` or, near
+  `cond(P) = 1e12`, because the regularization outweighed the smallest
+  eigenvalue. It now solves again without the regularization, then with it at
+  `1e-8`, before giving up. Without equilibration, the dual residual could not
+  get below its own round-off and the solve ran to the iteration limit; it now
+  stops there.
 
 ## [0.24.0] - 2026-12-21
 
