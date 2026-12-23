@@ -591,6 +591,60 @@ fn promotion_gate(tol: f64) -> f64 {
 /// dual feasibility is verified far more tightly than the overall KKT budget.
 const DUAL_CLOSURE_SLACK: f64 = 1e-9;
 
+/// What [`true_kkt_scale_rel`] measured at a dual-feasible point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KktCertificate {
+    /// Largest scale-relative KKT residual. Ranks iterates and judges the
+    /// reduced-accuracy salvage.
+    rel: f64,
+    /// Largest term of the duality-gap identity
+    /// `p − d = Σ⟨sᵢ, zᵢ⟩ + x·r_d − y·r_p`, the complementarity one summed over
+    /// blocks in absolute value: how far the objective can be from optimal.
+    gap: f64,
+    /// Objective value `½xᵀPx + cᵀx`.
+    obj: f64,
+}
+
+impl KktCertificate {
+    /// Whether the point may be called `Optimal`: residuals under
+    /// [`promotion_gate`], *and* a gap that is small beside the objective
+    /// itself, `gap ≤ tol + gate·|obj|` (gh#1434).
+    ///
+    /// `rel` alone cannot promise that. It takes the largest single block's
+    /// `⟨sᵢ, zᵢ⟩` and divides by `1 + |obj|`, so CBLIB `LogExpCR-n500-m400`
+    /// (some 400 exp blocks, objective `1.3e-3`) scored `5e-9` on a sum of
+    /// `2.3e-6` and was `Optimal` with the objective wrong by `1.2e-3`. Nor
+    /// can `|p − d|`, which read `6.6e-9` there: `x·r_d` cancels the sum.
+    /// Hence the largest term, not the total. The `tol` in the bound is the
+    /// in-loop test's own absolute gap, so an objective near zero is not held
+    /// to more than a converged solve is.
+    fn is_optimal(&self, tol: f64) -> bool {
+        let gate = promotion_gate(tol);
+        self.rel < gate && self.gap <= tol + gate * self.obj.abs()
+    }
+}
+
+/// Whether the polish proposal `after` replaces the IPM point, whose
+/// certificate is `before` and whose label is `status`.
+///
+/// It must certify tighter on `rel`. Without a certificate for the IPM point
+/// there is nothing to compare against, so it must pass
+/// [`KktCertificate::is_optimal`] on its own. And a point already labelled
+/// `Optimal` keeps that label only if what replaces it can carry it: `rel`
+/// ranks points but no longer decides `Optimal` alone, so a tighter `rel` with
+/// a larger gap would otherwise return an `Optimal` that fails the test.
+fn polish_replaces(
+    before: Option<KktCertificate>,
+    after: KktCertificate,
+    status: QpStatus,
+    tol: f64,
+) -> bool {
+    match before {
+        None => after.is_optimal(tol),
+        Some(b) => after.rel < b.rel && (status != QpStatus::Optimal || after.is_optimal(tol)),
+    }
+}
+
 /// Scale-relative true conic KKT residual of the **un-homogenized** iterate
 /// `(x, y, z)/τ`, or `None` when it is not a valid optimality certificate.
 ///
@@ -609,7 +663,7 @@ fn true_kkt_scale_rel(
     y: &[f64],
     z: &[f64],
     tau: f64,
-) -> Option<f64> {
+) -> Option<KktCertificate> {
     if !(tau > 0.0) {
         return None;
     }
@@ -649,7 +703,8 @@ fn true_kkt_scale_rel(
         iters: 0,
         iterates: Vec::new(),
     };
-    let res = candidate.kkt_residuals_conic(prob, &cone.cone_specs());
+    let specs = cone.cone_specs();
+    let res = candidate.kkt_residuals_conic(prob, &specs);
 
     // Scale normalizers: each residual by the magnitude of the terms that
     // compose it, so a large-data problem is not held to an unreachable
@@ -678,7 +733,30 @@ fn true_kkt_scale_rel(
     let pres_rel = res.primal_infeasibility / (1.0 + scale_p);
     let dres_rel = res.dual_infeasibility / (1.0 + scale_d);
     let gap_rel = res.complementarity / (1.0 + scale_g);
-    Some(pres_rel.max(dres_rel).max(gap_rel))
+
+    // The gap identity's terms (see [`KktCertificate::gap`]). `s_hat` is
+    // `h − Gx` exactly, so the only primal residual left is the equality one;
+    // a cone violation shows up in `⟨s, z⟩`.
+    let mut comp_sum = 0.0;
+    let mut off = 0;
+    for spec in &specs {
+        let end = off + spec.dim();
+        let (sb, zb) = (&s_hat[off..end], &z_hat[off..end]);
+        comp_sum += match spec {
+            ConeSpec::Nonneg(_) => sb.iter().zip(zb).map(|(a, b)| (a * b).abs()).sum(),
+            _ => dot(sb, zb).abs(),
+        };
+        off = end;
+    }
+    let x_rd: f64 = (0..n)
+        .map(|j| x_hat[j] * (px[j] + prob.c[j] + aty[j] + gtz[j]))
+        .sum();
+    let y_rp: f64 = (0..m_eq).map(|i| y_hat[i] * (ax[i] - prob.b[i])).sum();
+    Some(KktCertificate {
+        rel: pres_rel.max(dres_rel).max(gap_rel),
+        gap: comp_sum.max(x_rd.abs()).max(y_rp.abs()),
+        obj,
+    })
 }
 
 /// KKT value-array positions for one cone block.
@@ -1746,7 +1824,8 @@ where
     // the scale-invariant optimality measure for a convex conic program — and
     // promote to `Optimal` only when that certificate is genuinely tight *and*
     // the recovered dual is in `K*`:
-    //   * `ẑ ∈ K*` and scale-relative KKT error < [`promotion_gate`]
+    //   * `ẑ ∈ K*`, scale-relative KKT error < [`promotion_gate`] and a gap
+    //     within `tol + gate·|obj|` ([`KktCertificate::is_optimal`])
     //       → `Optimal`
     //   * best iterate within the reduced-accuracy band (`√tol`)
     //       → `OptimalInaccurate`
@@ -1787,7 +1866,7 @@ where
             .as_ref()
             .and_then(|(bx, by, bz, _bs, bt, _)| true_kkt_scale_rel(prob, &cone, bx, by, bz, *bt));
         let use_best = match (best_rel, final_rel) {
-            (Some(b), Some(f)) => b < f,
+            (Some(b), Some(f)) => b.rel < f.rel,
             (Some(_), None) => true,
             _ => false,
         };
@@ -1815,16 +1894,18 @@ where
         let rel = if restore { best_rel } else { final_rel };
         status = match rel {
             // Genuinely tight scale-relative certificate at a dual-feasible point
-            // (the `ẑ ∈ K*` gate lives in `true_kkt_scale_rel`): a clean
-            // `Optimal`.
-            Some(e) if e < promotion_gate(opts.tol) => QpStatus::Optimal,
+            // (the `ẑ ∈ K*` gate lives in `true_kkt_scale_rel`), with a gap
+            // small beside the objective: a clean `Optimal`. A point that has
+            // the first without the second falls to the next arm, and the
+            // polish below may still certify it.
+            Some(e) if e.is_optimal(opts.tol) => QpStatus::Optimal,
             // Primal- and dual-feasible with a *normalized* gap only moderately
             // above `tol` — the accuracy plateau of a boundary-riding
             // non-symmetric cone under extreme scaling. Usable at reduced
             // accuracy: report `OptimalInaccurate` (matching the symmetric SOC
             // driver) rather than discarding a correct answer as a spurious
             // `NumericalFailure` (gh #336).
-            Some(e) if e < reduced_acc => QpStatus::OptimalInaccurate,
+            Some(e) if e.rel < reduced_acc => QpStatus::OptimalInaccurate,
             // Absolute-residual salvage for the well-scaled near-`tol` stall.
             _ if abs_salvage => QpStatus::OptimalInaccurate,
             _ => status,
@@ -1844,19 +1925,16 @@ where
     // precision. The proposal replaces the IPM point only when it certifies
     // tighter on the same scale-relative conic certificate (which includes
     // `ẑ ∈ K*`) that judges promotion above, and `Optimal` then needs that
-    // certificate under the same [`promotion_gate`].
+    // certificate to pass the same [`KktCertificate::is_optimal`].
     if matches!(status, QpStatus::Optimal | QpStatus::OptimalInaccurate)
         && let Some((px, py, pz)) =
             crate::nonsym_polish::polish_nonsym(prob, specs, &x, &y, &z, &mut make_backend)
     {
         let before = true_kkt_scale_rel(prob, &cone, &x, &y, &z, 1.0);
         let after = true_kkt_scale_rel(prob, &cone, &px, &py, &pz, 1.0);
-        // Without a certificate for the IPM point (its `ẑ` fell just outside
-        // `K*`) there is nothing to compare against, so the proposal must
-        // clear the promotion gate on its own.
-        let gate = promotion_gate(opts.tol);
+        // See [`polish_replaces`] for when the proposal is taken.
         if let Some(e) = after
-            && before.map_or(e < gate, |b| e < b)
+            && polish_replaces(before, e, status, opts.tol)
         {
             x = px;
             y = py;
@@ -1871,7 +1949,7 @@ where
                 *si = hi - *si;
             }
             tau = 1.0;
-            if e < gate {
+            if e.is_optimal(opts.tol) {
                 status = QpStatus::Optimal;
             }
         }
@@ -2995,6 +3073,135 @@ mod tests {
             None,
             "a dual outside K* must yield no certificate"
         );
+    }
+
+    /// `m` scalar pairs `xᵢ ≥ ±1` with alternating sign and unit cost, so the
+    /// optimal value is 0 and any error in the objective is all there is of it.
+    fn alternating(m: usize) -> (QpProblem, Vec<f64>) {
+        let l: Vec<f64> = (0..m)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let prob = QpProblem {
+            n: m,
+            p_lower: vec![],
+            c: vec![1.0; m],
+            a: vec![],
+            b: vec![],
+            g: (0..m).map(|i| Triplet::new(i, i, -1.0)).collect(),
+            h: l.iter().map(|v| -v).collect(),
+            lb: vec![],
+            ub: vec![],
+        };
+        (prob, l)
+    }
+
+    /// gh#1434: `rel` is the largest single row, so 400 rows of `5e-9` pass
+    /// the gate while the objective is off by their sum.
+    #[test]
+    fn many_small_gaps_beside_a_small_objective_are_not_optimal() {
+        let (prob, l) = alternating(400);
+        let cone = NsCone::new(&[NsBlock::Orthant(400)]);
+        let cert = |delta: f64| {
+            let x: Vec<f64> = l.iter().map(|v| v + delta).collect();
+            true_kkt_scale_rel(&prob, &cone, &x, &[], &[1.0; 400], 1.0).unwrap()
+        };
+        let loose = cert(5e-9);
+        assert!(loose.rel < promotion_gate(1e-8), "{loose:?}");
+        assert!((loose.gap - 2e-6).abs() < 1e-9, "{loose:?}");
+        assert!(!loose.is_optimal(1e-8), "{loose:?}");
+        let tight = cert(1e-12);
+        assert!(tight.is_optimal(1e-8), "{tight:?}");
+    }
+
+    /// The same gap beside an objective of 400 is relatively `5e-9`: the bound
+    /// is relative, which the `batch*` models (objective `1e6`) need.
+    #[test]
+    fn the_same_gap_beside_a_large_objective_is_optimal() {
+        let (mut prob, _) = alternating(400);
+        prob.h = vec![-1.0; 400];
+        let cone = NsCone::new(&[NsBlock::Orthant(400)]);
+        let x = vec![1.0 + 5e-9; 400];
+        let e = true_kkt_scale_rel(&prob, &cone, &x, &[], &[1.0; 400], 1.0).unwrap();
+        assert!(e.gap > 1.9e-6 && e.is_optimal(1e-8), "{e:?}");
+    }
+
+    /// Dual residuals that cancel the complementarity sum make `p − d` vanish
+    /// (as on CBLIB `LogExpCR-n500-m400`); the gap must not vanish with it.
+    #[test]
+    fn a_gap_hidden_by_the_dual_residual_is_still_seen() {
+        let (prob, l) = alternating(400);
+        let cone = NsCone::new(&[NsBlock::Orthant(400)]);
+        let x: Vec<f64> = l.iter().map(|v| v + 5e-9).collect();
+        // r_d = 1 − z = −5e-9·l, so x·r_d = −Σ s·z to leading order.
+        let z: Vec<f64> = l.iter().map(|v| 1.0 + 5e-9 * v).collect();
+        let p: f64 = x.iter().sum();
+        let d: f64 = l.iter().zip(&z).map(|(l, z)| l * z).sum();
+        assert!((p - d).abs() < 1e-10, "sanity: {p:e} − {d:e}");
+        let e = true_kkt_scale_rel(&prob, &cone, &x, &[], &z, 1.0).unwrap();
+        assert!(e.rel < promotion_gate(1e-8), "{e:?}");
+        assert!(!e.is_optimal(1e-8), "{e:?}");
+    }
+
+    /// The equality residual's term: `xᵢ = ±1` missed by `5e-9` each, with
+    /// exact stationarity and no cone row in play.
+    #[test]
+    fn a_gap_in_the_equality_rows_is_seen() {
+        let (mut prob, l) = alternating(400);
+        prob.a = (0..400).map(|i| Triplet::new(i, i, 1.0)).collect();
+        prob.b = l.clone();
+        prob.g = vec![];
+        prob.h = vec![1.0];
+        let cone = NsCone::new(&[NsBlock::Orthant(1)]);
+        let x: Vec<f64> = l.iter().map(|v| v - 5e-9).collect();
+        let e = true_kkt_scale_rel(&prob, &cone, &x, &[-1.0; 400], &[0.0], 1.0).unwrap();
+        assert!(e.rel < promotion_gate(1e-8), "{e:?}");
+        assert!(!e.is_optimal(1e-8), "{e:?}");
+    }
+
+    /// The polish may replace an `Optimal` point only with one that is
+    /// `Optimal` too; below that label a tighter `rel` is enough.
+    #[test]
+    fn the_polish_keeps_an_optimal_label_only_with_an_optimal_point() {
+        let cert = |rel: f64, gap: f64| KktCertificate {
+            rel,
+            gap,
+            obj: 1e-3,
+        };
+        let ipm = cert(1e-8, 1e-9);
+        let tight_but_gapped = cert(1e-9, 1e-6);
+        let tight = cert(1e-9, 1e-12);
+        assert!(ipm.is_optimal(1e-8) && !tight_but_gapped.is_optimal(1e-8));
+        assert!(!polish_replaces(
+            Some(ipm),
+            tight_but_gapped,
+            QpStatus::Optimal,
+            1e-8
+        ));
+        assert!(polish_replaces(Some(ipm), tight, QpStatus::Optimal, 1e-8));
+        assert!(polish_replaces(
+            Some(ipm),
+            tight_but_gapped,
+            QpStatus::OptimalInaccurate,
+            1e-8
+        ));
+        assert!(!polish_replaces(
+            Some(ipm),
+            cert(1e-7, 0.0),
+            QpStatus::OptimalInaccurate,
+            1e-8
+        ));
+        assert!(!polish_replaces(
+            None,
+            tight_but_gapped,
+            QpStatus::OptimalInaccurate,
+            1e-8
+        ));
+        assert!(polish_replaces(
+            None,
+            tight,
+            QpStatus::OptimalInaccurate,
+            1e-8
+        ));
     }
 
     /// The closure gate accepts a dual *on* the boundary of `K*` (where a true

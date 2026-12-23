@@ -10,6 +10,16 @@ changes.
 ## [Unreleased]
 
 ### Fixed
+- Exp/power cone solves: `optimal` now also needs an objective that is
+  accurate relative to itself (gh#1434). A solve that stopped short was
+  accepted on the largest single cone block's gap, over `1 + |objective|`, so
+  a model with hundreds of blocks and an objective near `1e-3` could be
+  `optimal` with the objective wrong by `1.2e-3`, relative (CBLIB
+  `LogExpCR-n500-m400`). The gap is now summed over blocks and must be within
+  `tol + min(1e2*tol, sqrt(tol))*|objective|` (`tol + 1e-6*|objective|` at the
+  default `tol`); otherwise the status is `optimal_inaccurate`. The polish
+  that follows may replace an `optimal` point only with one that passes the
+  same test. The returned point and the iteration count are unchanged.
 - Exp/power cone solves: one block on or near a face of its cone (a zero
   coordinate in a p-norm, a tiny probability in an entropy) no longer turns
   off the active-set polish for the whole problem (gh#1430). Such blocks are
