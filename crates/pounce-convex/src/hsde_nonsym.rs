@@ -559,8 +559,15 @@ const SOC_DENSE_MAX_DIM: usize = 3;
 /// point stays `OptimalInaccurate` while a point solved to the exp/power cone's
 /// achievable floor (empirically ~1e-7 scale-relative) is certified `Optimal`.
 /// Because it multiplies `tol`, a caller-tightened tolerance tightens the
-/// promotion gate in lock-step.
+/// promotion gate in lock-step. Use [`promotion_gate`], which caps it.
 const PROMOTE_REL_TOL_FACTOR: f64 = 1e2;
+
+/// The promotion gate, `min(1e2·tol, √tol)`. Uncapped it reached 10 at
+/// `tol = 0.1`, where the first iterate of an infeasible model was promoted to
+/// `Optimal` (gh#1428). The cap leaves every `tol ≤ 1e-4` as it was.
+fn promotion_gate(tol: f64) -> f64 {
+    (PROMOTE_REL_TOL_FACTOR * tol).min(tol.sqrt())
+}
 
 /// Relative slack by which the promotion's dual-feasibility check tolerates the
 /// recovered dual `ẑ` lying *outside* `K*`. At a true conic optimum complementary
@@ -1457,12 +1464,12 @@ where
         // "Acceptable level": near the cone boundary the barrier Hessian blows
         // up (ψ → 0) and the scaling/factorization can break down a hair short
         // of `tol`. If that happens while the KKT residuals are already tiny
-        // (within `~1e3·tol`), the iterate is usable — report it as
+        // (within `reduced_accuracy_band`), the iterate is usable — report it as
         // `OptimalInaccurate` (reduced accuracy) rather than discarding it as a
         // spurious NumericalFailure. It is deliberately *not* a bare `Optimal`:
         // the residual sits above `tol`, so callers can distinguish it from a
         // genuinely converged solve (code review 2026-06 item M20).
-        let near_opt = res < 1e3 * opts.tol;
+        let near_opt = res < crate::qp::reduced_accuracy_band(opts.tol);
         // Infeasibility certificate as τ → 0. Validate the Farkas multiplier
         // and the recession direction against the *actual* (non-symmetric)
         // cone — the orthant-only componentwise test is wrong in both
@@ -1725,7 +1732,7 @@ where
     // the scale-invariant optimality measure for a convex conic program — and
     // promote to `Optimal` only when that certificate is genuinely tight *and*
     // the recovered dual is in `K*`:
-    //   * `ẑ ∈ K*` and scale-relative KKT error < `PROMOTE_REL_TOL_FACTOR·tol`
+    //   * `ẑ ∈ K*` and scale-relative KKT error < [`promotion_gate`]
     //       → `Optimal`
     //   * best iterate within the reduced-accuracy band (`√tol`)
     //       → `OptimalInaccurate`
@@ -1796,7 +1803,7 @@ where
             // Genuinely tight scale-relative certificate at a dual-feasible point
             // (the `ẑ ∈ K*` gate lives in `true_kkt_scale_rel`): a clean
             // `Optimal`.
-            Some(e) if e < PROMOTE_REL_TOL_FACTOR * opts.tol => QpStatus::Optimal,
+            Some(e) if e < promotion_gate(opts.tol) => QpStatus::Optimal,
             // Primal- and dual-feasible with a *normalized* gap only moderately
             // above `tol` — the accuracy plateau of a boundary-riding
             // non-symmetric cone under extreme scaling. Usable at reduced
@@ -1823,7 +1830,7 @@ where
     // precision. The proposal replaces the IPM point only when it certifies
     // tighter on the same scale-relative conic certificate (which includes
     // `ẑ ∈ K*`) that judges promotion above, and `Optimal` then needs that
-    // certificate under the same `PROMOTE_REL_TOL_FACTOR·tol` gate.
+    // certificate under the same [`promotion_gate`].
     if matches!(status, QpStatus::Optimal | QpStatus::OptimalInaccurate)
         && let Some((px, py, pz)) =
             crate::nonsym_polish::polish_nonsym(prob, specs, &x, &y, &z, &mut make_backend)
@@ -1833,7 +1840,7 @@ where
         // Without a certificate for the IPM point (its `ẑ` fell just outside
         // `K*`) there is nothing to compare against, so the proposal must
         // clear the promotion gate on its own.
-        let gate = PROMOTE_REL_TOL_FACTOR * opts.tol;
+        let gate = promotion_gate(opts.tol);
         if let Some(e) = after
             && before.map_or(e < gate, |b| e < b)
         {

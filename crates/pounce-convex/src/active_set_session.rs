@@ -87,7 +87,8 @@ use pounce_qp::{
 
 use crate::active_set::{
     ActiveSetQp, NativeSolve, back_translate_verified, empty_solution, engine_options,
-    is_conclusive, is_solved, resolve_presolved_failure, solve_qp_active_set_attempt,
+    is_conclusive, is_solved, resolve_presolved_failure, settle_feasibility,
+    solve_qp_active_set_attempt,
 };
 use crate::ipm::QpOptions;
 use crate::presolve::{
@@ -520,6 +521,9 @@ impl ActiveSetSession {
         // path runs. A warm start is a hint about *where* the answer is; it
         // earns nothing about whether the point returned is one.
         let sol = back_translate_verified(prob, &qsol, opts);
+        // A ray is not unboundedness until some point is feasible (gh#1425);
+        // the cold path settles that in `solve_qp_active_set_attempt`.
+        let sol = settle_feasibility(prob, opts, &self.engine, sol, &mut self.make_backend);
         if !is_conclusive(sol.status) {
             // The attempt ran and cost a solve; say so rather than reporting
             // this as a cold solve that never tried.

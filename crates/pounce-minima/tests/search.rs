@@ -40,6 +40,11 @@
 //! | `flooding_auto_amplitude_ignores_a_fixed_variable` | gh#1421: a fixed column left out of the curvature |
 //! | `flooding_auto_amplitude_skips_a_flat_free_variable` | a free zero-curvature direction skipped |
 //! | `flooding_auto_amplitude_reads_constraint_curvature` | gh#1422: linear objective → Lagrangian Hessian, at two scales |
+//! | `minima_held_by_a_bound_are_found` | gh#1426: a strongly active bound closes its direction, all six strategies |
+//! | `minima_on_a_curved_equality_are_found` | gh#1426: the Lagrangian Hessian on an equality's tangent |
+//! | `a_minimum_held_by_an_inequality_is_found` | gh#1426: a strongly active inequality row |
+//! | `a_saddle_along_the_constraint_is_rejected` | gh#1426: objective Hessian PSD, Lagrangian indefinite on the tangent |
+//! | `a_weakly_active_bound_does_not_hide_a_saddle` | gh#1426: a bound with no multiplier leaves its direction in the test |
 
 use pounce_algorithm::application::IpoptApplication;
 use pounce_common::types::Number;
@@ -1620,4 +1625,231 @@ fn flooding_auto_amplitude_reads_constraint_curvature() {
     assert!(found.iter().all(|&k| k >= 3), "{found:?}");
     let found = flooded(Third::Epigraph, 100.0);
     assert!(found.iter().all(|&k| k == 4), "{found:?}");
+}
+
+/// [`Box2`] plus one row `g_l <= r(x) <= g_u`.
+struct Row2 {
+    base: Box2,
+    r: fn(&[Number]) -> Number,
+    dr: fn(&[Number]) -> [Number; 2],
+    /// Lower triangle `[h00, h10, h11]` of the row's Hessian.
+    hr: fn(&[Number]) -> [Number; 3],
+    limits: (Number, Number),
+}
+
+impl TNLP for Row2 {
+    fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        Some(NlpInfo {
+            m: 1,
+            nnz_jac_g: 2,
+            ..self.base.get_nlp_info()?
+        })
+    }
+    fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+        b.g_l[0] = self.limits.0;
+        b.g_u[0] = self.limits.1;
+        self.base.get_bounds_info(b)
+    }
+    fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+        self.base.get_starting_point(sp)
+    }
+    fn eval_f(&mut self, x: &[Number], new_x: bool) -> Option<Number> {
+        self.base.eval_f(x, new_x)
+    }
+    fn eval_grad_f(&mut self, x: &[Number], new_x: bool, g: &mut [Number]) -> bool {
+        self.base.eval_grad_f(x, new_x, g)
+    }
+    fn eval_g(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+        g[0] = (self.r)(x);
+        true
+    }
+    fn eval_jac_g(&mut self, x: Option<&[Number]>, _new_x: bool, m: SparsityRequest<'_>) -> bool {
+        match m {
+            SparsityRequest::Structure { irow, jcol } => {
+                irow.copy_from_slice(&[0, 0]);
+                jcol.copy_from_slice(&[0, 1]);
+            }
+            SparsityRequest::Values { values } => {
+                values.copy_from_slice(&(self.dr)(x.unwrap()));
+            }
+        }
+        true
+    }
+    fn eval_h(
+        &mut self,
+        x: Option<&[Number]>,
+        new_x: bool,
+        obj_factor: Number,
+        lambda: Option<&[Number]>,
+        new_lambda: bool,
+        mode: SparsityRequest<'_>,
+    ) -> bool {
+        match mode {
+            SparsityRequest::Values { values } => {
+                let h = (self.base.h)(x.unwrap());
+                let hr = (self.hr)(x.unwrap());
+                let l = lambda.unwrap()[0];
+                for (k, v) in values.iter_mut().enumerate() {
+                    *v = obj_factor * h[k] + l * hr[k];
+                }
+                true
+            }
+            structure => self
+                .base
+                .eval_h(x, new_x, obj_factor, lambda, new_lambda, structure),
+        }
+    }
+    fn finalize_solution(&mut self, _sol: Solution<'_>, _d: &IpoptData, _q: &IpoptCq) {}
+}
+
+fn objectives(r: &pounce_minima::MinimaResult) -> Vec<Number> {
+    r.minima.iter().map(|m| m.objective).collect()
+}
+
+fn assert_near(got: &[Number], want: &[Number], what: &str) {
+    assert!(
+        got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5),
+        "{what}: {got:?}, expected {want:?}"
+    );
+}
+
+/// `-(x - 0.3)² + (y - 0.2)²` on `[0, 1]²`: concave in `x`, so its minima are
+/// at the two bounds, and `x = 0.3` is a saddle.
+fn concave_in_x() -> Box2 {
+    Box2 {
+        f: |z| -(z[0] - 0.3).powi(2) + (z[1] - 0.2).powi(2),
+        g: |z| [-2.0 * (z[0] - 0.3), 2.0 * (z[1] - 0.2)],
+        h: |_| [-2.0, 0.0, 2.0],
+        lo: [0.0, 0.0],
+        hi: [1.0, 1.0],
+        x0: [0.5, 0.5],
+    }
+}
+
+/// gh#1426: these were all rejected as saddles, and the search reported
+/// convergence with nothing found.
+#[test]
+fn minima_held_by_a_bound_are_found() {
+    let r = run(
+        Rc::new(RefCell::new(concave_in_x())),
+        &opts(Method::Multistart, 2, 30),
+    );
+    assert_near(&objectives(&r), &[-0.49, -0.09], "multistart");
+    for method in [
+        Method::Mlsl,
+        Method::Basinhopping,
+        Method::Flooding,
+        Method::Deflation,
+        Method::Tunneling,
+    ] {
+        let r = run(Rc::new(RefCell::new(concave_in_x())), &opts(method, 2, 30));
+        let found = objectives(&r);
+        assert!(!found.is_empty(), "{method:?}: nothing found");
+        for f in found {
+            assert!(
+                (f + 0.49).abs() < 1e-5 || (f + 0.09).abs() < 1e-5,
+                "{method:?}: {f} is not a minimum value"
+            );
+        }
+    }
+}
+
+/// gh#1426: `x³ - 3xy² = cos 3θ` on the unit circle, three minima at `-1`.
+/// The objective's Hessian is indefinite everywhere on it.
+#[test]
+fn minima_on_a_curved_equality_are_found() {
+    let circle = Row2 {
+        base: Box2 {
+            f: |z| z[0].powi(3) - 3.0 * z[0] * z[1] * z[1],
+            g: |z| [3.0 * (z[0] * z[0] - z[1] * z[1]), -6.0 * z[0] * z[1]],
+            h: |z| [6.0 * z[0], -6.0 * z[1], -6.0 * z[0]],
+            lo: [-2.0, -2.0],
+            hi: [2.0, 2.0],
+            x0: [0.5, 0.3],
+        },
+        r: |z| z[0] * z[0] + z[1] * z[1],
+        dr: |z| [2.0 * z[0], 2.0 * z[1]],
+        hr: |_| [2.0, 0.0, 2.0],
+        limits: (1.0, 1.0),
+    };
+    let r = run(
+        Rc::new(RefCell::new(circle)),
+        &opts(Method::Multistart, 3, 40),
+    );
+    assert_near(&objectives(&r), &[-1.0, -1.0, -1.0], "circle");
+}
+
+/// `min y - x²` over `y >= 2x²`: the row holds `y`, and along it the
+/// Lagrangian curves up (`-2 + 4`) where the objective curves down.
+#[test]
+fn a_minimum_held_by_an_inequality_is_found() {
+    let model = Row2 {
+        base: Box2 {
+            f: |z| z[1] - z[0] * z[0],
+            g: |z| [-2.0 * z[0], 1.0],
+            h: |_| [-2.0, 0.0, 0.0],
+            lo: [-2.0, -5.0],
+            hi: [2.0, 5.0],
+            x0: [0.7, 3.0],
+        },
+        r: |z| 2.0 * z[0] * z[0] - z[1],
+        dr: |z| [4.0 * z[0], -1.0],
+        hr: |_| [4.0, 0.0, 0.0],
+        limits: (-1e20, 0.0),
+    };
+    let r = run(
+        Rc::new(RefCell::new(model)),
+        &opts(Method::Multistart, 1, 10),
+    );
+    assert_near(&objectives(&r), &[0.0], "parabola");
+}
+
+/// `min y` over `y = -x²`, started on the axis of symmetry: `(0, 0)` is a
+/// maximum along the row though the objective has no curvature at all, so the
+/// objective's Hessian used to pass it.
+#[test]
+fn a_saddle_along_the_constraint_is_rejected() {
+    let model = Row2 {
+        base: Box2 {
+            f: |z| z[1],
+            g: |_| [0.0, 1.0],
+            h: |_| [0.0, 0.0, 0.0],
+            lo: [-1.0, -5.0],
+            hi: [1.0, 5.0],
+            x0: [0.0, 1.0],
+        },
+        r: |z| z[1] + z[0] * z[0],
+        dr: |z| [2.0 * z[0], 1.0],
+        hr: |_| [2.0, 0.0, 0.0],
+        limits: (0.0, 0.0),
+    };
+    // One solve, so the only candidate is the start's own landing.
+    let r = run(
+        Rc::new(RefCell::new(model)),
+        &opts(Method::Multistart, 2, 1),
+    );
+    assert_eq!(r.n_solves, 1);
+    assert_near(&objectives(&r), &[], "ridge");
+}
+
+/// A point on the bound `x = 0` with a zero multiplier: `f` falls as `x`
+/// leaves the bound, so the bound must not take `x` out of the test. The same
+/// bound with a multiplier does.
+#[test]
+fn a_weakly_active_bound_does_not_hide_a_saddle() {
+    let accepted = |model: Box2| {
+        let base: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
+        let mut solver = Cancelling::new(Some(vec![0.0, 0.2]));
+        find_minima(&base, &mut solver, &opts(Method::Multistart, 1, 1))
+            .expect("search starts")
+            .minima
+            .len()
+    };
+    assert_eq!(accepted(concave_in_x()), 1, "strongly active");
+    let weak = Box2 {
+        f: |z| -z[0] * z[0] + (z[1] - 0.2).powi(2),
+        g: |z| [-2.0 * z[0], 2.0 * (z[1] - 0.2)],
+        ..concave_in_x()
+    };
+    assert_eq!(accepted(weak), 0, "weakly active");
 }
