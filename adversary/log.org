@@ -15,8 +15,8 @@ Counts update as runs land. The agent picks the LEAST-tested family each run.
 | qp              |     15 | 2026-12-23 | #1429 OPEN 2026-12-23 (qp_hsde=False: numerical_failure at a KKT-exact point when tol >= 1e-6, iteration-cap optimal_inaccurate at kkt 0 with equilibrate off; cond-1e10 equality QP; pre-existing) |
 | qp-active-set   |     15 | 2026-10-27 | #1425 OPEN 2026-12-22 (infeasible 3-var QP with a recession direction reported dual_infeasible; IPM right; pre-existing); both probes now CLEAN. Fixed this run: false-Infeasible (14 -> 0), `Optimal` at violating points, rank-deficiency hard errors, unvalidated working-set status codes, and IpoptGet/SetWorkingSet reporting the SQP's internal row order instead of the caller's. Nothing open. |
 | socp            |     15 | 2026-12-23 | #1428 OPEN 2026-12-23 (HSDE iteration-limit exit promoted to optimal_inaccurate within uncapped 1e3*tol: infeasible LP/SOCP success=True at tol>=1e-2, max_iter 1-2; pre-existing) |
-| exp             |     15 | 2026-12-23 |  #1085 OPEN 2026-10-27 (Poisson GLM: beta accurate to ~1e-4 at status optimal on a cond-18 problem; tightening stalls at 1.5e-5); #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS) |
-| power           |     15 | 2026-12-23 | #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS); constant-coordinate x-precision gap noted 2026-08-02, reconfirmed 2026-08-04 in the opposite (concave) cone orientation (not filed, see reports) |
+| exp             |     15 | 2026-12-23 | #1430 OPEN 2026-12-23 (#1090 polish abandoned for the whole problem when one block is on/near a face: accuracy back to ~1e-5 at optimal); #1085 OPEN 2026-10-27 (Poisson GLM: beta accurate to ~1e-4 at status optimal on a cond-18 problem; tightening stalls at 1.5e-5); #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS) |
+| power           |     15 | 2026-12-23 | #1430 OPEN 2026-12-23 (#1090 polish abandoned for the whole problem when one block is on/near a face: accuracy back to ~1e-5 at optimal); #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS); constant-coordinate x-precision gap noted 2026-08-02, reconfirmed 2026-08-04 in the opposite (concave) cone orientation (not filed, see reports) |
 | sdp             |     16 | 2026-12-23 | — |
 | sos             |     15 | 2026-12-23 | extraction bug FIXED (regression-confirmed); #124 improved (no NaN/iter-limit at tested orders); certified-bound tol/order sweep (2026-08-09) confirms `certified` contract holds, and independently reproduces the documented uncertified-bound-can-exceed-true-min failure mode on an unconstrained non-SOS polynomial (expected per sos.py docstring, not filed) |
 | autoroute       |     15 | 2026-12-23 | — (nonconvex misrouting-resistance confirmed; routing-transparency reconfirmed on boxed QP, quadratic-objective ball QCQP, transportation LP, bounds-only diagonal QP, an equality+inactive-inequality non-box QP, linear-objective ball SOCP (dual-norm), and the warm_start+auto routing-decision contract) |
@@ -6249,7 +6249,7 @@ the documented design). No defect -- positive confirmation of #328's fix.
 :REPORT: [[file:runs/2026-12-23_socp_option-sweep-verdict-invariance.org]]
 :COVERAGE_TARGET: -
 :END:
-** [2026-12-23] Maximum-entropy distribution with a mean constraint (Gibbs closed form), extreme means (exp/entropy maximization near the exp-cone boundary) - PASS
+** [2026-12-23] Maximum-entropy distribution with a mean constraint (Gibbs closed form), extreme means (exp/entropy maximization near the exp-cone boundary) - FAIL
 :PROPERTIES:
 :FAMILY: exp
 :SOURCE: Jaynes 1957; Boyd & Vandenberghe sec. 7.2. N=8 support, mu in {3.5, 2.3, 0.3, 0.05, 0.01, 6.99, 1e-3}
@@ -6260,11 +6260,11 @@ the documented design). No defect -- positive confirmation of #328's fix.
 :ORACLE: closed form + cvxpy Clarabel (cp.entr)
 :ORACLE_OBJECTIVE: 1.9381651942
 :ORACLE_TIME: 0.001-0.003
-:VERDICT: PASS
+:VERDICT: SOLVER_LIMITATION (#1430)
 :REPORT: [[file:runs/2026-12-23_exp_max-entropy-moment.org]]
 :COVERAGE_TARGET: -
 :END:
-** [2026-12-23] Minimum p-norm point on a hyperplane (Hoelder dual norm), p from 1.1 to 20 (power/p-norm via power cones) - PASS
+** [2026-12-23] Minimum p-norm point on a hyperplane (Hoelder dual norm), p from 1.1 to 20 (power/p-norm via power cones) - FAIL
 :PROPERTIES:
 :FAMILY: power
 :SOURCE: Hoelder; Boyd & Vandenberghe sec. 5.1.6; MOSEK cookbook sec. 4.2.2 (encoding)
@@ -6275,7 +6275,7 @@ the documented design). No defect -- positive confirmation of #328's fix.
 :ORACLE: closed form + cvxpy Clarabel (pnorm)
 :ORACLE_OBJECTIVE: 1.9255251552
 :ORACLE_TIME: -
-:VERDICT: PASS
+:VERDICT: SOLVER_LIMITATION (#1430)
 :REPORT: [[file:runs/2026-12-23_power_min-pnorm-holder.org]]
 :COVERAGE_TARGET: -
 :END:

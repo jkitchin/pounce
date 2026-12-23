@@ -17,7 +17,7 @@ See the docstring of [[file:2026-12-23_exp_max-entropy-moment.py]] for the formu
 
 * Results
 :PROPERTIES:
-:STATUS: PASS
+:STATUS: FAIL
 :END:
 
 | Solver | Status | Objective | Wall time (s) |
@@ -33,4 +33,4 @@ Entropy matches the closed form to <= 2.3e-7 rel (exact to 1e-16 for interior me
 Full output: [[file:2026-12-23_exp_max-entropy-moment.out]].
 
 * Verdict
-PASS
+SOLVER_LIMITATION (#1430) — reclassified after review: the objective passes, but the accuracy gap is #1090's active-set polish being abandoned for the whole problem when one block is on/near a cone face (see 2026-12-23_power_nonsym-polish-face-abort-repro.out). Initially dismissed as intrinsic sqrt(tol) x-precision / an unpromised conic kkt contract; the all-nonzero control (error 1e-16) shows it is not intrinsic.

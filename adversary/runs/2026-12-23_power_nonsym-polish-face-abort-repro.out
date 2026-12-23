@@ -1,0 +1,14 @@
+a6 = [-0.8906 -0.4547 -0.9916  0.0601  1.3402 -0.4922]
+p=1.5 all-nonzero a        : ('optimal', np.float64(1.3877787807814457e-16), np.float64(3.1091498946011234e-05))
+p=1.5 a0 = 0 (one face)    : ('optimal', np.float64(1.4629238594375538e-05), np.float64(5.846671749325015e-10))
+p=1.5 a0 = 1e-3 (near face): ('optimal', np.float64(6.594663071457507e-06), np.float64(3.3434784319164124e-09))
+p=3.0 all-nonzero a        : ('optimal', np.float64(2.7755575615628914e-17), np.float64(0.0014356498827327422))
+p=3.0 a0 = 0 (one face)    : ('optimal', np.float64(0.0001062110218809087), np.float64(2.7140798021623494e-08))
+p=3.0 a0 = 1e-3 (near face): ('optimal', np.float64(5.551115123125783e-17), np.float64(4.53724307130416e-06))
+exp mu=2.3   optimal    |p-p*|=1.7e-16 min p*=4.6e-02 min p=4.6e-02 kkt=8.9e-16
+exp mu=1.0   optimal    |p-p*|=5.6e-17 min p*=4.4e-03 min p=4.4e-03 kkt=8.9e-16
+exp mu=0.5   optimal    |p-p*|=1.1e-16 min p*=3.1e-04 min p=3.1e-04 kkt=8.9e-16
+exp mu=0.3   optimal    |p-p*|=1.1e-16 min p*=2.7e-05 min p=2.7e-05 kkt=1.8e-15
+exp mu=0.1   optimal    |p-p*|=1.1e-16 min p*=4.7e-08 min p=4.7e-08 kkt=1.8e-15
+exp mu=0.05  optimal    |p-p*|=2.2e-06 min p*=5.3e-10 min p=1.2e-08 kkt=1.0e-07
+exp mu=0.01  optimal    |p-p*|=6.1e-07 min p*=9.2e-15 min p=-5.7e-10 kkt=3.0e-08
