@@ -16,14 +16,16 @@
 //! The local solves go through a [`LocalSolve`]; each start wraps the base
 //! TNLP in a [`SeededTnlp`] (and, for the repulsion strategies, a penalty
 //! wrapper). Acceptance mirrors `_minima.py`: solve succeeded ∧ unscaled
-//! stationarity within `kkt_tol` (gh#983) ∧ finite ∧ in-bounds ∧ (Hessian PSD
-//! within `psd_tol`) ∧ not already in the archive.
+//! stationarity within `kkt_tol` (gh#983) ∧ finite ∧ in-bounds ∧ (Lagrangian
+//! Hessian PSD within `psd_tol` along the directions the active constraints
+//! leave open, gh#1426) ∧ not already in the archive.
 
 use crate::archive::{Archive, Duals, scaled_distance};
 use crate::local_solve::{HessianMode, LocalOutcome, LocalSolve};
 use crate::options::{Method, MinimaOptions};
 use crate::penalty_tnlp::{Kernel, PenaltyTnlp, TunnelTnlp};
 use crate::sampling::{Sampler, clip};
+use crate::second_order::{self, Held};
 use pounce_common::types::{Index, Number};
 use pounce_nlp::seeded_tnlp::SeededTnlp;
 use pounce_nlp::tnlp::{BoundsInfo, IndexStyle, SparsityRequest, StartingPoint, TNLP};
@@ -199,6 +201,7 @@ struct Driver<'a> {
     n: usize,
     m: usize,
     nnz_h: usize,
+    nnz_jac: usize,
     /// The base problem has a real Hessian: a nonzero structure *and* the
     /// solver says it is exact ([`LocalSolve::has_exact_hessian`]). A frontend
     /// with no user Hessian may still declare a structure (for the L-BFGS
@@ -589,8 +592,59 @@ impl<'a> Driver<'a> {
         Some(dense)
     }
 
-    /// Reject saddles/maxima via the clean Hessian's smallest eigenvalue
-    /// (accept when no Hessian is available — matching `find_minima`).
+    /// What holds `x` in place: the multipliers and closed directions of the
+    /// active limits, or `None` when an evaluation failed or no multipliers
+    /// make `x` stationary.
+    fn held(&mut self, x: &[Number]) -> Option<Held> {
+        let (n, m, nnz) = (self.n, self.m, self.nnz_jac);
+        let mut grad = vec![0.0; n];
+        let mut g = vec![0.0; m];
+        let mut jac = vec![0.0; m * n];
+        let mut b = self.base.borrow_mut();
+        if !b.eval_grad_f(x, true, &mut grad) {
+            return None;
+        }
+        if m > 0 {
+            let mut irow = vec![0 as Index; nnz];
+            let mut jcol = vec![0 as Index; nnz];
+            let mut vals = vec![0.0; nnz];
+            let structure = SparsityRequest::Structure {
+                irow: &mut irow,
+                jcol: &mut jcol,
+            };
+            if !b.eval_g(x, false, &mut g)
+                || !b.eval_jac_g(None, false, structure)
+                || !b.eval_jac_g(
+                    Some(x),
+                    false,
+                    SparsityRequest::Values { values: &mut vals },
+                )
+            {
+                return None;
+            }
+            for ((&i, &j), v) in irow.iter().zip(&jcol).zip(vals) {
+                let (i, j) = (i as usize, j as usize);
+                jac[(i - self.index_offset) * n + (j - self.index_offset)] += v;
+            }
+        }
+        second_order::held(&second_order::Point {
+            x,
+            x_l: &self.x_l,
+            x_u: &self.x_u,
+            g: &g,
+            g_l: &self.g_l,
+            g_u: &self.g_u,
+            grad: &grad,
+            jac: &jac,
+            inf: BOUND_INF,
+        })
+    }
+
+    /// Reject saddles/maxima via the smallest eigenvalue of the Lagrangian's
+    /// Hessian along the directions the active limits leave open (accept when
+    /// no Hessian is available — matching `find_minima`). With nothing active
+    /// that is the objective's Hessian, and it is the objective's Hessian
+    /// again when no active set explains the point.
     fn is_minimum(&mut self, x: &[Number]) -> bool {
         if self.n > PSD_MAX_N {
             if !self.psd_skipped_logged {
@@ -603,18 +657,18 @@ impl<'a> Driver<'a> {
             }
             return true;
         }
-        let dense = match self.obj_hessian_dense(x) {
-            Some(d) => d,
-            None => return true,
-        };
-        let n = self.n;
-        let mut w = vec![0.0; n];
-        let mut v = vec![0.0; n * n];
-        if !pounce_linalg::symmetric_eigen(&dense, n, &mut w, &mut v) {
+        if !self.has_hessian {
             return true;
         }
-        let min_eig = w.iter().cloned().fold(f64::INFINITY, f64::min);
-        min_eig >= -self.cfg.psd_tol
+        let held = self.held(x);
+        let lambda = held
+            .as_ref()
+            .map_or_else(|| vec![0.0; self.m], |h| h.lambda.clone());
+        let Some(dense) = self.hessian_dense(x, &lambda) else {
+            return true;
+        };
+        second_order::min_open_curvature(&dense, self.n, held.as_ref())
+            .is_none_or(|e| e >= -self.cfg.psd_tol)
     }
 
     /// Per-dimension width vector from a knob spec; see [`resolve_lengths`].
@@ -1288,6 +1342,7 @@ pub fn find_minima_with<'a>(
         n,
         m,
         nnz_h,
+        nnz_jac: info.nnz_jac_g as usize,
         has_hessian,
         index_offset,
         x0,

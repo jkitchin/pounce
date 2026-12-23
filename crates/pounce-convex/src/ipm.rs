@@ -956,35 +956,55 @@ where
     // Costs one extra solve, and only on a `DualInfeasible` verdict. The twin
     // cannot re-enter this branch: with `c = 0` no direction has `cᵀd < 0`, so
     // `DualInfeasible` is unreachable for it.
-    if sol.status == QpStatus::DualInfeasible && !crate::debug_stop::requested() {
-        if crate::deadline::expired() {
-            return mark_timed_out(sol);
-        }
-        let twin = crate::presolve::objective_free_twin(prob);
-        let pre_twin = crate::hsde_scalars::peek();
-        let twin = solve_qp_ipm_unscaled(&twin, opts, &mut make_backend, None);
-        if twin.status == QpStatus::PrimalInfeasible {
-            // The verdict is the twin's, so the ray is too (gh#1411). `sol`
-            // stopped on a recession direction and its multipliers prove
-            // nothing about feasibility; the twin has the same rows and
-            // bounds, so its `(y, z)` is a Farkas ray of `prob`. The slot
-            // keeps the twin's `tau`/`kappa`, which describe that ray. `x`,
-            // `obj` and the iteration record stay `sol`'s: no point is
-            // feasible, and the trajectory reported is the one that ran.
-            let sol = QpSolution {
-                status: QpStatus::PrimalInfeasible,
-                y: twin.y,
-                z: twin.z,
-                z_lb: twin.z_lb,
-                z_ub: twin.z_ub,
-                ..sol
-            };
-            return repair_farkas_ray(prob, opts, sol, &mut make_backend);
-        }
-        crate::hsde_scalars::set(pre_twin);
-        return sol;
-    }
+    let (sol, _) = settle_feasibility(prob, sol, |twin| {
+        solve_qp_ipm_unscaled(twin, opts, &mut make_backend, None)
+    });
     repair_farkas_ray(prob, opts, sol, &mut make_backend)
+}
+
+/// Settle whether a `DualInfeasible` answer's problem has a feasible point at
+/// all, by solving its objective-free twin with `solve_twin`. A recession
+/// direction proves unboundedness only if one exists (gh#1410). Any other
+/// status is returned unchanged.
+///
+/// Every interior-point entry ends here: the cold QP path (see the end of
+/// [`solve_qp_ipm_core`] for why this is asked after the solve and not inside
+/// the loop), the warm one, whose direct driver stops on a recession direction
+/// just the same (gh#1427), the conic ones, and [`QpFactorization`]. Also
+/// returns the iterations the twin spent, for the entries that charge them.
+fn settle_feasibility(
+    prob: &QpProblem,
+    sol: QpSolution,
+    solve_twin: impl FnOnce(&QpProblem) -> QpSolution,
+) -> (QpSolution, usize) {
+    if sol.status != QpStatus::DualInfeasible || crate::debug_stop::requested() {
+        return (sol, 0);
+    }
+    if crate::deadline::expired() {
+        return (mark_timed_out(sol), 0);
+    }
+    let pre_twin = crate::hsde_scalars::peek();
+    let twin = solve_twin(&crate::presolve::objective_free_twin(prob));
+    let spent = twin.iters;
+    if twin.status != QpStatus::PrimalInfeasible {
+        crate::hsde_scalars::set(pre_twin);
+        return (sol, spent);
+    }
+    // The verdict is the twin's, so the ray is too (gh#1411). `sol` stopped on
+    // a recession direction and its multipliers prove nothing about
+    // feasibility; the twin has the same rows and bounds, so its `(y, z)` is a
+    // Farkas ray of `prob`. The slot keeps the twin's `tau`/`kappa`, which
+    // describe that ray. `x`, `obj` and the iteration record stay `sol`'s: no
+    // point is feasible, and the trajectory reported is the one that ran.
+    let sol = QpSolution {
+        status: QpStatus::PrimalInfeasible,
+        y: twin.y,
+        z: twin.z,
+        z_lb: twin.z_lb,
+        z_ub: twin.z_ub,
+        ..sol
+    };
+    (sol, spent)
 }
 
 /// Replace the ray of a `PrimalInfeasible` answer that does not pass
@@ -1707,8 +1727,9 @@ where
     )
 }
 
-/// Does a warm leg's result need the cold leg behind it? Only a clean verdict
-/// (optimal, or a certified infeasibility) is kept as is.
+/// Does a warm leg's result need the cold leg behind it? A clean verdict
+/// (optimal, or a certified infeasibility) does not, though a `DualInfeasible`
+/// still goes through [`settle_feasibility`].
 fn warm_needs_cold(sol: &QpSolution) -> bool {
     !crate::deadline::expired()
         && matches!(
@@ -1761,7 +1782,17 @@ where
         let cold = solve_qp_ipm(prob, opts, &mut *make_backend);
         merge_warm_cold(sol, cold)
     } else {
-        sol
+        // gh#1427: the cold leg settles its own `DualInfeasible`, so only a
+        // kept warm one still needs it.
+        let was_ray = sol.status == QpStatus::DualInfeasible;
+        let (mut sol, spent) = settle_feasibility(prob, sol, |twin| {
+            solve_qp_ipm_unscaled(twin, opts, &mut *make_backend, None)
+        });
+        if was_ray {
+            sol = repair_farkas_ray(prob, opts, sol, make_backend);
+        }
+        let iters = sol.iters + spent;
+        finite_or_failed(prob, QpSolution { iters, ..sol })
     }
 }
 
@@ -1779,7 +1810,9 @@ where
 /// it — each capped at `opts.max_iter`. When `prob` has pinned columns both
 /// legs run on the pin-eliminated problem and the result is lifted; only if a
 /// certificate found there does not verify on the full problem is a cold solve
-/// of the full problem added. `iters` is the **total** number of interior-point
+/// of the full problem added. A warm `DualInfeasible` adds one solve of the
+/// objective-free problem, which settles whether any point is feasible
+/// (gh#1427). `iters` is the **total** number of interior-point
 /// iterations every leg that ran spent, whichever leg's answer is returned.
 pub fn solve_qp_ipm_warm<F>(
     prob: &QpProblem,
@@ -1971,7 +2004,7 @@ fn solve_socp_ipm_scoped<F>(
     prob: &QpProblem,
     cones: &[ConeSpec],
     opts: &QpOptions,
-    make_backend: F,
+    mut make_backend: F,
     hook: Option<&mut dyn DebugHook>,
 ) -> QpSolution
 where
@@ -1980,11 +2013,12 @@ where
     if crate::deadline::expired() {
         return timed_out_solution(prob);
     }
-    // One gate over every exit of the body below — see [`finite_or_failed`].
-    let sol = finite_or_failed(
-        prob,
-        solve_socp_ipm_inner(prob, cones, opts, make_backend, hook),
-    );
+    let sol = solve_socp_ipm_inner(prob, cones, opts, &mut make_backend, hook);
+    let (sol, _) = settle_feasibility(prob, sol, |twin| {
+        solve_socp_ipm_inner(twin, cones, opts, &mut make_backend, None)
+    });
+    // One gate over every exit of the body above — see [`finite_or_failed`].
+    let sol = finite_or_failed(prob, sol);
     if crate::deadline::expired() {
         mark_timed_out(sol)
     } else {
@@ -2567,7 +2601,7 @@ pub fn solve_socp_ipm_warm<F>(
     cones: &[ConeSpec],
     warm: &QpWarmStart,
     opts: &QpOptions,
-    make_backend: F,
+    mut make_backend: F,
 ) -> QpSolution
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
@@ -2581,7 +2615,12 @@ where
             // `solve_socp_ipm_inner` directly rather than `solve_socp_ipm`,
             // so the frame has to be here rather than one layer in.
             let (inner, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
-                solve_socp_ipm_warm_scoped(prob, cones, warm, opts, make_backend)
+                let sol = solve_socp_ipm_warm_scoped(prob, cones, warm, opts, &mut make_backend);
+                let (mut sol, spent) = settle_feasibility(prob, sol, |twin| {
+                    solve_socp_ipm_inner(twin, cones, opts, &mut make_backend, None)
+                });
+                sol.iters += spent;
+                sol
             });
             let sol = finite_or_failed(
                 prob,
@@ -5004,7 +5043,7 @@ fn scale_relative_stop(
 /// a cold fallback behind it (see [`STALL_EXIT`]). It ends the loop with a
 /// non-verdict ([`QpStatus::NumericalFailure`]), which the final-verdict block
 /// below classifies from the *true* KKT error of the point (`Optimal` under
-/// `tol`, `OptimalInaccurate` under `1e3·tol`, otherwise unchanged), and which
+/// `tol`, `OptimalInaccurate` under `reduced_accuracy_band`, otherwise unchanged), and which
 /// the warm-start entry point answers with its cold HSDE fallback. The only
 /// thing the detector buys is not spending the rest of `max_iter` on a stall:
 /// `μ` under `tol` (complementarity is finished, the iterate sits on its
@@ -5696,7 +5735,9 @@ fn run_ipm(
             .kkt_error();
         status = match true_res {
             e if in_dual_cone && e < opts.tol => QpStatus::Optimal,
-            e if in_dual_cone && e < 1e3 * opts.tol => QpStatus::OptimalInaccurate,
+            e if in_dual_cone && e < crate::qp::reduced_accuracy_band(opts.tol) => {
+                QpStatus::OptimalInaccurate
+            }
             _ => status,
         };
     }
@@ -5899,6 +5940,25 @@ impl QpFactorization {
             warm,
             None,
         );
+        // The twin keeps `P`'s entries at zero, so it has the captured pattern
+        // and runs on the same factor.
+        let (mut sol, spent) = settle_feasibility(&expanded, sol, |twin| {
+            let mut twin = twin.clone();
+            twin.p_lower = expanded.p_lower.clone();
+            twin.p_lower.iter_mut().for_each(|t| t.val = 0.0);
+            let kkt = KktStructure::build(&twin, &self.cone, self.opts.reg, self.opts.kkt_row_elim);
+            debug_assert!(kkt.airn == self.airn && kkt.ajcn == self.ajcn);
+            run_ipm(
+                &twin,
+                &self.cone,
+                &self.opts,
+                &kkt,
+                &mut self.fact,
+                None,
+                None,
+            )
+        });
+        sol.iters += spent;
         split_bound_duals(prob, &bound_rows, sol)
     }
 }

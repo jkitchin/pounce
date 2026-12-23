@@ -71,7 +71,9 @@ pub struct MinimaOptions {
     pub patience: usize,
     /// Two minima within this scaled distance are the same (default 1e-4).
     pub dedup: f64,
-    /// Smallest Hessian eigenvalue tolerated by saddle rejection (1e-6).
+    /// Smallest eigenvalue tolerated by saddle rejection (1e-6), of the
+    /// Lagrangian's Hessian along the directions the active constraints leave
+    /// open.
     pub psd_tol: f64,
     /// Reject a converged solve whose unscaled dual infeasibility exceeds
     /// `kkt_tol · max(1, max|∇f(x0)|, dual_scale)` (gh#983; default 1e-4).

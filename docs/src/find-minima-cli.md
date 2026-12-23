@@ -49,10 +49,12 @@ unchanged to the CLI.
 
 A candidate is **accepted** when its solve converged, its unscaled
 stationarity residual is within `--kkt-tol`, the point is finite and inside the
-bounds, its objective Hessian is positive semidefinite within
-`--psd-tol` (saddle rejection; skipped when no Hessian is available or the
-problem is large), and it is not already within `--dedup` of an archived
-minimum. The `--kkt-tol` check exists because a solver's success verdict
+bounds, its Hessian is positive semidefinite within `--psd-tol` (saddle
+rejection; skipped when no Hessian is available or the problem is large), and it is not already within `--dedup` of an archived
+minimum. The Hessian tested is the Lagrangian's, along the directions the
+active bounds and constraints leave open, so a minimum held in place by a bound
+or a constraint is accepted even where the objective curves downward; with
+nothing active it is the objective's own Hessian. The `--kkt-tol` check exists because a solver's success verdict
 is judged in its *scaled* space (gh#983): the bound is
 `kkt_tol · max(1, g0, scale)`, with `g0 = max |∇f|` at the starting point and
 `scale` the magnitude of the terms the residual is assembled from at the

@@ -1712,9 +1712,9 @@ where
     // point being returned, against this solve's own cones (see
     // [`true_kkt_error`], which is strictly stronger than the surrogate — it
     // also requires `ẑ ∈ K*`). Below `tol` that point satisfies the optimality
-    // conditions and `Optimal` is the honest verdict; within `~1e3·tol` it is
-    // usable at reduced accuracy (`OptimalInaccurate`, deliberately kept
-    // distinguishable from a clean convergence — code review 2026-06 item M20);
+    // conditions and `Optimal` is the honest verdict; within
+    // `reduced_accuracy_band` it is usable (`OptimalInaccurate`, deliberately
+    // kept distinguishable from a clean convergence — code review 2026-06 M20);
     // beyond that the breakdown stands.
     //
     // This deliberately runs *after* the loop rather than as an extra
@@ -1736,7 +1736,9 @@ where
         // the loop stopped, not that the point it stopped on is unusable.
         status = match true_kkt_error(prob, cone, &x, &y, &z, 1.0) {
             Some(e) if e < opts.tol => QpStatus::Optimal,
-            Some(e) if e < 1e3 * opts.tol => QpStatus::OptimalInaccurate,
+            Some(e) if e < crate::qp::reduced_accuracy_band(opts.tol) => {
+                QpStatus::OptimalInaccurate
+            }
             _ => status,
         };
     }

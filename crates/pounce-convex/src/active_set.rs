@@ -85,7 +85,9 @@ use pounce_qp::{
 };
 
 use crate::ipm::{FARKAS_RESID_TOL, QpOptions, dot, finite_or_failed, inf_norm};
-use crate::qp::{BoxScreen, QpProblem, QpSolution, QpStatus, Triplet, screen_variable_box};
+use crate::qp::{
+    BoxScreen, QpProblem, QpSolution, QpStatus, Triplet, reduced_accuracy_band, screen_variable_box,
+};
 
 /// Clamp a convex lower-bound value to pounce-qp's `±1e19` free convention.
 fn to_qp_lower(lb: f64) -> f64 {
@@ -277,6 +279,7 @@ where
         let mut att = solve_qp_active_set_inner(prob, opts, engine, inertia, make_backend);
         // One gate over every exit of the body below — see [`finite_or_failed`].
         att.sol = finite_or_failed(prob, att.sol);
+        att.sol = settle_feasibility(prob, opts, engine, att.sol, make_backend);
         // gh#1318: a `PrimalInfeasible` here is certified on `(y, z)` against
         // the box (`certifies_primal_infeasible`), and the bound multipliers
         // that go with it were never formed: they came back zero (the
@@ -294,6 +297,48 @@ where
         }
         att
     })
+}
+
+/// Settle whether a `DualInfeasible` answer's problem has a feasible point at
+/// all. Any other status is returned unchanged.
+///
+/// A recession direction proves unboundedness only if some point is feasible
+/// (gh#1410). The engine reaches this verdict from an infeasible iterate as
+/// readily as from a feasible one, so an infeasible QP with a ray read as
+/// unbounded (gh#1425). The objective-free twin has the same feasible set and
+/// cannot be unbounded, whatever the inertia of `P`, so the whole ladder is run
+/// on it: its simplex seed's phase 1 is what most often yields the Farkas pair.
+/// The pair is certified against the twin's rows and box, which are `prob`'s.
+/// A twin that proves nothing leaves the verdict standing.
+///
+/// Costs a second solve, only on this verdict; its iterations are added.
+pub(crate) fn settle_feasibility<F>(
+    prob: &QpProblem,
+    opts: &QpOptions,
+    engine: &ActiveSetOverrides,
+    mut sol: QpSolution,
+    make_backend: &mut F,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    if sol.status != QpStatus::DualInfeasible || crate::deadline::expired() {
+        return sol;
+    }
+    let twin = crate::presolve::objective_free_twin(prob);
+    let probe =
+        solve_qp_active_set_inner(&twin, opts, engine, HessianInertia::Psd, make_backend).sol;
+    let probe = finite_or_failed(&twin, probe);
+    sol.iters += probe.iters;
+    if probe.status == QpStatus::PrimalInfeasible {
+        debug_trace(|| "DualInfeasible -> PrimalInfeasible: no feasible point (gh#1425)".into());
+        sol.status = QpStatus::PrimalInfeasible;
+        (sol.z_lb, sol.z_ub) =
+            crate::certificate::farkas_bound_multipliers(prob, &probe.y, &probe.z);
+        sol.y = probe.y;
+        sol.z = probe.z;
+    }
+    sol
 }
 
 /// One trip through the engine: the convex-space answer, and — when the caller
@@ -1590,12 +1635,8 @@ where
     status
 }
 
-/// Multiple of `tol` inside which a solve is downgraded to "acceptable" rather
-/// than rejected — the IPM's `1e3·tol` band.
-const ACCEPTABLE_FACTOR: f64 = 1e3;
-
 /// Band a KKT error into the reported success statuses: within `tol` is a clean
-/// [`QpStatus::Optimal`], within [`ACCEPTABLE_FACTOR`]`·tol` the "solved to
+/// [`QpStatus::Optimal`], within [`reduced_accuracy_band`] the "solved to
 /// acceptable level" tier, anything worse (or non-finite) is not a solve and the
 /// caller decides which failure status to report.
 fn solved_band(err: f64, tol: f64) -> Option<QpStatus> {
@@ -1603,7 +1644,7 @@ fn solved_band(err: f64, tol: f64) -> Option<QpStatus> {
         None
     } else if err <= tol {
         Some(QpStatus::Optimal)
-    } else if err <= ACCEPTABLE_FACTOR * tol {
+    } else if err <= reduced_accuracy_band(tol) {
         Some(QpStatus::OptimalInaccurate)
     } else {
         None
@@ -1867,8 +1908,9 @@ fn adjudicated_kkt_error(prob: &QpProblem, sol: &QpSolution, tol: f64, obj_const
 ///   first-order clean by construction.
 ///
 /// The `Optimal` / `OptimalInaccurate` / fail banding mirrors the IPM's
-/// post-loop verdict (`hsde.rs`): within `tol` is clean, within `1e3·tol` is
-/// the "acceptable level" tier, anything worse is not a solve. What is banded is
+/// post-loop verdict (`hsde.rs`): within `tol` is clean, within
+/// [`reduced_accuracy_band`] is the "acceptable level" tier, anything worse is
+/// not a solve. What is banded is
 /// [`adjudicated_kkt_error`] rather than the raw `kkt_error()` — see there for
 /// why an unnormalized residual cannot be compared to an absolute `tol` on a
 /// large-data QP (gh #641).
@@ -4833,7 +4875,7 @@ mod tests {
         };
         let err = sol.kkt_residuals(&prob).kkt_error();
         assert!(
-            err > opts.tol && err <= ACCEPTABLE_FACTOR * opts.tol,
+            err > opts.tol && err <= reduced_accuracy_band(opts.tol),
             "test setup: {err:.3e} must land in the acceptable band"
         );
         assert_eq!(
@@ -4871,7 +4913,7 @@ mod tests {
         let opts = QpOptions::default();
         let sol = scaled_projection_point(k, [0.5 + f64::EPSILON / 2.0, 0.5]);
         assert!(
-            sol.kkt_residuals(&prob).kkt_error() > ACCEPTABLE_FACTOR * opts.tol,
+            sol.kkt_residuals(&prob).kkt_error() > reduced_accuracy_band(opts.tol),
             "test setup: the absolute residual must be outside every band"
         );
         assert_eq!(
@@ -4901,7 +4943,7 @@ mod tests {
         let sol = scaled_projection_point(k, [1.0, 1.0]);
         assert!(
             adjudicated_kkt_error(&prob, &sol, opts.tol, opts.obj_constant)
-                > ACCEPTABLE_FACTOR * opts.tol,
+                > reduced_accuracy_band(opts.tol),
             "a non-optimal point must not be rescued by the scale-relative arm"
         );
         assert_eq!(
@@ -4969,7 +5011,7 @@ mod tests {
             "test setup: only the primal term may be at fault ({res:?})"
         );
         assert!(
-            res.primal_infeasibility > ACCEPTABLE_FACTOR * opts.tol,
+            res.primal_infeasibility > reduced_accuracy_band(opts.tol),
             "test setup: the violation must be plainly outside every band"
         );
         // The trap: measured relatively, this violation looks converged.

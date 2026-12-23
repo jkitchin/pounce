@@ -380,9 +380,9 @@ pub enum QpStatus {
     Optimal,
     /// Solved to *reduced* accuracy: the KKT factorization or a back-solve
     /// broke down (or the iteration cap / a stalled step was hit) while the
-    /// best KKT residual reached was already small — within `~1e3·tol` for the
-    /// symmetric HSDE driver, `√tol` for the non-symmetric one — but never as
-    /// tight as the clean `tol` convergence test. The returned iterate is
+    /// best KKT residual reached was already small — within
+    /// `min(1e3·tol, √tol)` for the symmetric drivers, `√tol` for the
+    /// non-symmetric one — but never as tight as the clean `tol` convergence test. The returned iterate is
     /// usable but its residual sits above `tol`. This is the analogue of
     /// ECOS/Clarabel's `*_INACC` ("solved to inaccurate") and Ipopt's
     /// "Solved To Acceptable Level": callers that need full accuracy (e.g.
@@ -405,6 +405,23 @@ pub enum QpStatus {
     TimeLimit,
     /// The KKT factorization failed (e.g. structurally singular system).
     NumericalFailure,
+}
+
+/// Largest KKT error, as a multiple of `tol`, that still counts as solved to
+/// reduced accuracy. See [`reduced_accuracy_band`] for the cap on it.
+const REDUCED_ACCURACY_FACTOR: f64 = 1e3;
+
+/// The KKT error below which a stopped solve is usable at reduced accuracy
+/// ([`QpStatus::OptimalInaccurate`]): `min(1e3·tol, √tol)`.
+///
+/// The factor alone is only meaningful at tight tolerances. At `tol = 0.1` it
+/// is a band of `100`, which the first iterate of an infeasible LP meets, and
+/// the solve was reported as a success (gh#1428). `√tol` is the band the
+/// non-symmetric driver already salvages within. The two meet at `tol = 1e-6`,
+/// so nothing at or below that tolerance, the default `1e-8` included, is
+/// affected by the cap. Callers test `error < tol` first.
+pub(crate) fn reduced_accuracy_band(tol: f64) -> f64 {
+    (REDUCED_ACCURACY_FACTOR * tol).min(tol.sqrt())
 }
 
 /// Terminal status for a mid-iteration breakdown (factorization / back-solve
