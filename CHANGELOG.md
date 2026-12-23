@@ -10,6 +10,14 @@ changes.
 ## [Unreleased]
 
 ### Fixed
+- Exp/power cone solves: one block on or near a face of its cone (a zero
+  coordinate in a p-norm, a tiny probability in an entropy) no longer turns
+  off the active-set polish for the whole problem (gh#1430). Such blocks are
+  now held on the face, or solved in a form that stays accurate next to it,
+  and the rest is polished as usual. On the reported p-norm and entropy
+  models, `x` was off by `6e-7` to `1e-4` at status `optimal`; it is now
+  accurate to about `1e-13` or better. The `optimal` threshold itself is
+  unchanged.
 - `find_minima` / `--minima flooding`: the automatic bump amplitude was
   about `1e-12`, so a bump never escaped its basin, whenever the objective
   had a direction without curvature. Fixed variables (`x_l == x_u`) and

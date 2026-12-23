@@ -412,10 +412,16 @@ impl NsCone {
                 // the origin — the exact dual of an inactive block, and what
                 // the active-set polish returns for one (gh#1085). The cones'
                 // own tests evaluate `log(−u/w)` there and read NaN as
-                // "outside".
+                // "outside". For the same reason the exp cone's test rejects
+                // its dual's face `{0} × ℝ₊²`, where the dual of a block with
+                // `s₁ = 0` sits (gh#1430).
                 NsBlock::Nonsym(c) => {
                     let zb = &z[off..off + 3];
-                    (tol < 0.0 && inf_norm(zb) <= -tol) || c.in_dual_cone(zb, tol)
+                    let on_exp_face = matches!(c, NonsymCone::Exp(_))
+                        && zb[0].abs() <= -tol
+                        && zb[1] >= tol
+                        && zb[2] >= tol;
+                    (tol < 0.0 && (inf_norm(zb) <= -tol || on_exp_face)) || c.in_dual_cone(zb, tol)
                 }
             };
             if !ok {
