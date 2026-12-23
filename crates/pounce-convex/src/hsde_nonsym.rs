@@ -404,24 +404,32 @@ impl NsCone {
                 // Reading a negative one as `zᵢ ≥ +|tol|` rejected the exact
                 // zero of every inactive row (gh#1085).
                 NsBlock::Orthant(d) => z[off..off + d].iter().all(|&v| v >= -tol.abs()),
-                // SOC is self-dual ⇒ its `in_dual_cone` is the membership test.
+                // SOC is self-dual ⇒ its `in_dual_cone` is the membership test,
+                // `z₀ ≥ ‖z̄‖ − tol`, permissive in either sign like the orthant:
+                // read literally, a negative `tol` rejected the `z = 0` of
+                // every inactive block and the `z₀ = ‖z̄‖` of every active one,
+                // which the polish returns once it handles second-order blocks
+                // (gh#1430).
                 NsBlock::SecondOrder(m) => {
-                    SecondOrderCone::new(m).in_dual_cone(&z[off..off + m], tol)
+                    SecondOrderCone::new(m).in_dual_cone(&z[off..off + m], tol.abs())
                 }
-                // A negative `tol` asks for the closure `cl(K*)`, which holds
-                // the origin — the exact dual of an inactive block, and what
-                // the active-set polish returns for one (gh#1085). The cones'
-                // own tests evaluate `log(−u/w)` there and read NaN as
-                // "outside". For the same reason the exp cone's test rejects
-                // its dual's face `{0} × ℝ₊²`, where the dual of a block with
-                // `s₁ = 0` sits (gh#1430).
+                // Both cones' duals contain the face `{0} × ℝ₊²` (the origin
+                // included): the exact dual of an inactive block, of an exp
+                // block with `s₁ = 0` and of a power block on a face, which the
+                // active-set polish returns (gh#1085, gh#1430), and of every
+                // block a Farkas ray does not involve. The cones' own tests are
+                // strict-interior ones, `−u > tol` and `v, w > tol` (exp also
+                // evaluates `log(−u/w)`, NaN there), so they reject that face
+                // for a `tol` of either sign. It is accepted here to `|tol|`,
+                // for both the closure test (`tol < 0`) and the Farkas test
+                // (`tol > 0`): rejecting it there turned the infeasibility
+                // proof of an exp model with a second-order block into
+                // `NumericalFailure` (gh#1430 review).
                 NsBlock::Nonsym(c) => {
                     let zb = &z[off..off + 3];
-                    let on_exp_face = matches!(c, NonsymCone::Exp(_))
-                        && zb[0].abs() <= -tol
-                        && zb[1] >= tol
-                        && zb[2] >= tol;
-                    (tol < 0.0 && (inf_norm(zb) <= -tol || on_exp_face)) || c.in_dual_cone(zb, tol)
+                    let t = tol.abs();
+                    let on_face = zb[0].abs() <= t && zb[1] >= -t && zb[2] >= -t;
+                    on_face || c.in_dual_cone(zb, tol)
                 }
             };
             if !ok {
@@ -1918,7 +1926,7 @@ where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
     crate::deadline::with_deadline(opts.time_limit, || {
-        run_nonsym(prob, specs, opts, None, make_backend, None)
+        run_nonsym_normalized(prob, specs, opts, None, make_backend, None)
     })
 }
 
@@ -1938,7 +1946,7 @@ where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
     crate::deadline::with_deadline(opts.time_limit, || {
-        run_nonsym(prob, specs, opts, None, make_backend, Some(hook))
+        run_nonsym_normalized(prob, specs, opts, None, make_backend, Some(hook))
     })
 }
 
@@ -1958,8 +1966,83 @@ where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
     crate::deadline::with_deadline(opts.time_limit, || {
-        run_nonsym(prob, specs, opts, Some(warm_x), make_backend, None)
+        run_nonsym_normalized(prob, specs, opts, Some(warm_x), make_backend, None)
     })
+}
+
+/// Power of two `σ` that brings `max(‖P‖∞, ‖c‖∞)` to at most `1` once it
+/// exceeds [`NONSYM_COST_SCALE_MIN`], else `1` (gh#1430 review).
+///
+/// The loop's stopping test is absolute, so on a model whose cost is
+/// `1e3`–`1e4` it asks the dual residual and the gap for a relative accuracy
+/// of `tol/1e4`. The non-symmetric scaling cannot deliver that near the cone
+/// boundary and breaks down far from the optimum: a p-norm model that is
+/// `Optimal` to `1e-16` at cost `1` ended `NumericalFailure` with a scale-
+/// relative KKT error of `30`–`50` at cost `1e4`, on 11 of 60 random draws.
+/// Solving `(P/σ, c/σ)` changes neither the primal solution nor any
+/// certificate ray, and a power of two makes the round trip exact. A cost
+/// below `1` is left alone: scaling it up would tighten the test instead.
+///
+/// Below [`NONSYM_COST_SCALE_MIN`] it is left alone too. There the absolute
+/// test is within reach, and normalizing only moves the trajectory: on the
+/// CBLIB `LogExpCR` family (`‖c‖∞ = 10`), it took one instance from `9e-8` to
+/// `6e-5` of the reference objective and another from `5e-5` to `2e-7`.
+fn nonsym_cost_scale(prob: &QpProblem) -> f64 {
+    let mag = prob
+        .p_lower
+        .iter()
+        .map(|t| t.val.abs())
+        .chain(prob.c.iter().map(|v| v.abs()))
+        .fold(0.0_f64, f64::max);
+    if !(mag.is_finite() && mag > NONSYM_COST_SCALE_MIN) {
+        return 1.0;
+    }
+    let sigma = 2.0_f64.powf(mag.log2().ceil());
+    if sigma.is_finite() { sigma } else { 1.0 }
+}
+
+/// `max(‖P‖∞, ‖c‖∞)` above which [`nonsym_cost_scale`] normalizes the cost.
+/// Measured: the p-norm models it was added for solve exactly at `1e2` and
+/// fail from `1e3`.
+const NONSYM_COST_SCALE_MIN: f64 = 1e2;
+
+/// [`run_nonsym`] on the cost-normalized problem `(P/σ, c/σ)`
+/// ([`nonsym_cost_scale`]), with `y`, `z` and the objective scaled back.
+/// A debug hook sees the normalized iterates, which are what the loop runs on.
+fn run_nonsym_normalized<F>(
+    prob: &QpProblem,
+    specs: &[NsBlock],
+    opts: &QpOptions,
+    warm_x: Option<&[f64]>,
+    make_backend: F,
+    hook: Option<&mut dyn DebugHook>,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    let sigma = nonsym_cost_scale(prob);
+    if sigma == 1.0 {
+        return run_nonsym(prob, specs, opts, warm_x, make_backend, hook);
+    }
+    let mut scaled = prob.clone();
+    for v in scaled.c.iter_mut() {
+        *v /= sigma;
+    }
+    for t in scaled.p_lower.iter_mut() {
+        t.val /= sigma;
+    }
+    let mut sol = run_nonsym(&scaled, specs, opts, warm_x, make_backend, hook);
+    for v in sol
+        .y
+        .iter_mut()
+        .chain(sol.z.iter_mut())
+        .chain(sol.z_lb.iter_mut())
+        .chain(sol.z_ub.iter_mut())
+    {
+        *v *= sigma;
+    }
+    sol.obj *= sigma;
+    sol
 }
 
 fn failed(prob: &QpProblem) -> QpSolution {
