@@ -459,3 +459,56 @@ def test_one_sided_path_reholds_the_kink_under_user_scaling():
     assert est[m.x] == pytest.approx(0.0, abs=1e-4)
     assert est[m.y] == pytest.approx(1.0, abs=1e-4), (
         f"the repair has to survive a change of variables, got {est[m.y]}")
+
+
+def controller(n=100):
+    """The feedback controller of Pyomo's sensitivity_toolbox example,
+    by backward Euler over `n` elements: min 0.5*H*x(T)^2 + F(T) with
+    dx/dt = a*x + u, dF/dt = 0.25*u^2, x(0) = 5 and -0.2 <= u <= 0. No
+    bound is active at the solution, and the controls near the end sit
+    close enough to u = 0 that the classifier labels them ambiguous."""
+    m = pyo.ConcreteModel()
+    h = 15.0 / n
+    m.a = pyo.Param(initialize=-0.2, mutable=True)
+    m.H = pyo.Param(initialize=0.5)
+    m.x = pyo.Var(range(n + 1), initialize=5.0)
+    m.F = pyo.Var(range(n + 1), initialize=0.0)
+    m.u = pyo.Var(range(1, n + 1), bounds=(-0.2, 0.0), initialize=-0.1)
+    m.x[0].fix(5.0)
+    m.F[0].fix(0.0)
+
+    @m.Constraint(range(1, n + 1))
+    def ode_x(m, k):
+        return m.x[k] == m.x[k - 1] + h * (m.a * m.x[k] + m.u[k])
+
+    @m.Constraint(range(1, n + 1))
+    def ode_f(m, k):
+        return m.F[k] == m.F[k - 1] + h * 0.25 * m.u[k] ** 2
+
+    m.obj = pyo.Objective(expr=0.5 * m.H * m.x[n] ** 2 + m.F[n])
+    declare_sens_param(m.a)
+    pyo.SolverFactory("pounce").solve(m)
+    return m
+
+
+def test_the_jacobian_warning_names_a_weakly_active_bound_as_one():
+    m = kink()
+    with pytest.warns(UserWarning) as rec:
+        sens_jacobian(m.x, wrt=m.p)
+    text = str(rec[0].message)
+    assert "The base point is degenerate. ['x (lower)'] sit on a bound" in text
+    assert "ambiguous" not in text, text
+
+
+def test_the_jacobian_warning_names_ambiguous_bounds_apart():
+    """Every bound the warning names here is inactive, so it must not
+    say they sit on a bound with a multiplier of the order of the
+    slack."""
+    m = controller()
+    assert max(pyo.value(m.u[k]) for k in m.u) < -1e-3, "no bound active"
+    with pytest.warns(UserWarning) as rec:
+        sens_jacobian(m.u, wrt=m.a)
+    text = str(rec[0].message)
+    assert "The base point may be degenerate." in text, text
+    assert "sit on a bound" not in text, text
+    assert "'u[1] (upper)'" in text and "] ambiguous" in text, text

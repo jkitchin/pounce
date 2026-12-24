@@ -9,6 +9,17 @@ changes.
 
 ## [Unreleased]
 
+### Changed
+- The `sens_jacobian()` warning at a degenerate base point now names the
+  weakly active bounds and the ambiguous bounds in separate lists. It
+  said that every bound it named sat on the bound with a multiplier of
+  the same order as the slack, which is false for an ambiguous bound
+  that is inactive with a small slack. On a feedback-control model with
+  100 controls and no active bound, it named 65 of the controls' bounds
+  that way. `Solver.weakly_active_bounds()` in
+  Python now returns `(var_row, lower, ambiguous)` triples, and
+  `WeakBound` in Rust has an `ambiguous` field.
+
 ## [0.24.1] - 2026-12-23
 
 ### Fixed

@@ -26,10 +26,12 @@ from .. import _pounce
 from ._session import user_row_names
 
 def weakly_active(session):
-    """The degenerate bounds at the held solve, cached per session.
+    """The weakly active and ambiguous bounds at the held solve, cached
+    per session.
 
-    `(variable name, "lower" or "upper")` for every bound the
-    classifier could call neither active nor inactive. Empty when the
+    `(variable name, "lower" or "upper", ambiguous)` for every bound the
+    classifier labeled weakly active (`ambiguous` False) or ambiguous
+    (`ambiguous` True). Empty when the
     solve relaxed its bounds, since the classifier cannot read shifted
     slacks. Cached because the factor is fixed per solve and
     `sens_jacobian()` runs in tight loops.
@@ -44,8 +46,9 @@ def weakly_active(session):
                        if row is not None}
             cached = [
                 (session.var_names[full_of[vr]],
-                 "lower" if low else "upper")
-                for vr, low in session.solver.weakly_active_bounds()
+                 "lower" if low else "upper", ambiguous)
+                for vr, low, ambiguous
+                in session.solver.weakly_active_bounds()
                 if vr in full_of
             ]
         session._weakly_active_cache = cached

@@ -1739,13 +1739,7 @@ def sens_jacobian(of=None, *, wrt, max_pdpert=None):
     _refuse_on_pdpert(session, max_pdpert, "sens_jacobian")
     weak = _weakly_active(session)
     if weak:
-        warnings.warn(
-            "sens_jacobian: the base point is degenerate: "
-            f"{[f'{nm} ({side})' for nm, side in weak]} sit on a bound "
-            "with a multiplier of the same order as the slack, so the "
-            "solution has two one-sided derivatives there and this "
-            "value is one side's. sens_solution() computes the directional "
-            "derivative for the perturbation it is given.")
+        warnings.warn(_degeneracy_warning(weak))
     params = list(_iter_data(wrt))
     if of is None:
         targets = [v for v in session.var_data if v is not None]
@@ -1755,6 +1749,32 @@ def sens_jacobian(of=None, *, wrt, max_pdpert=None):
         return Jacobian(session, targets, params)._value(
             targets[0], params[0])
     return Jacobian(session, targets, params)
+
+
+def _degeneracy_warning(weak):
+    """The `sens_jacobian()` warning for the bounds `_weakly_active`
+    returns, naming the weakly active and the ambiguous ones apart."""
+    active = [f"{nm} ({side})" for nm, side, amb in weak if not amb]
+    unsure = [f"{nm} ({side})" for nm, side, amb in weak if amb]
+    parts = []
+    if active:
+        parts.append(
+            f"The base point is degenerate. {active} sit on a bound with "
+            "a multiplier of the same order as the slack.")
+    else:
+        parts.append("The base point may be degenerate.")
+    if unsure:
+        parts.append(
+            f"The activity classifier labeled {unsure} ambiguous, which "
+            "means it could not tell whether they are active, weakly "
+            "active or inactive. A weakly active bound on a variable "
+            "coupled to its neighbours often gets this label.")
+    parts.append(
+        "At a weakly active bound the solution has two one-sided "
+        "derivatives, and this value is one side's. sens_solution() "
+        "computes the directional derivative for the perturbation it is "
+        "given.")
+    return "sens_jacobian: " + " ".join(parts)
 
 
 def _perturbation_deltas(session, perturb):
