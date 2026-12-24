@@ -205,18 +205,24 @@ def test_a_release_the_step_hides_stays_held_and_warns():
         f"{corrected}, re-solve {tx}")
 
 
-@pytest.mark.parametrize("fraction, bound", [
+@pytest.mark.parametrize("fraction, bound, first", [
     # one and two crossings, which converged before gh#1443 too
-    (0.02, 1e-5), (0.05, 1e-5),
+    (0.02, 1e-5, 1e-5), (0.05, 1e-5, 3e-5),
     # four crossings, and `v1[8]` is held by the step and by the re-solve
     # with a multiplier the step extrapolates below zero. This read 0.338
     # against 0.060 uncorrected, and nothing warned.
-    (0.10, 1e-4),
+    (0.10, 1e-4, 4.5e-4),
     # more crossings than one pass closes, so better but not converged
-    (0.15, 0.03),
+    (0.15, 0.03, 0.03),
 ])
-def test_the_correction_keeps_the_bounds_the_step_holds(fraction, bound):
-    """Notebook 36's CSTR against a re-solve (gh#1443)."""
+def test_the_correction_keeps_the_bounds_the_step_holds(
+        fraction, bound, first):
+    """Notebook 36's CSTR against a re-solve (gh#1443).
+
+    `first` bounds the error after one iteration. The corrector starts
+    from the multipliers of the mode's own step: the first iteration
+    reads 1.6e-5 at 5% and 2.1e-4 at 10%. From the linear step's
+    multipliers it reads 5.4e-5 and 8.8e-4."""
     pytest.importorskip("pyomo_cvp")
     from pounce.examples.asnmpc_cstr import (
         BASE_STATE, ZC_SS, ZT_SS, CstrConfig, build_controller)
@@ -258,6 +264,7 @@ def test_the_correction_keeps_the_bounds_the_step_holds(fraction, bound):
     assert all(e < plain for e in corrected.values()), (
         f"no budget may lose to the uncorrected {plain}: {corrected}")
     assert corrected[8] < bound, corrected
+    assert corrected[1] < first, corrected
 
 
 def test_the_corrector_reaches_a_bound_the_step_arrives_at():

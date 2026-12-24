@@ -564,8 +564,8 @@ on a bound. A release no step endpoint shows is applied by no mode.
 The modes that decide the release cross exactly.
 
 A bound the step holds can still have its multiplier extrapolated below
-zero, since the multipliers are linear over the whole perturbation and
-every mode hands over the plain step's. That sign does not say which of
+zero, since the multipliers are linear over the whole perturbation.
+That sign does not say which of
 two cases it is: a release the endpoint hides, or a bound that stays
 active. Until gh#1443 the multiplier was floored, which left a weak
 diagonal entry. The iterations then followed a hidden release partway,
@@ -582,14 +582,31 @@ their own, and counting its removal as progress would report a
 correction that improved nothing. If the iterations end above the
 handed step's residual, the handed step comes back.
 
+Each mode hands over the multipliers of its own step. `fix_relax` and
+`path` enforce a bound they add through a row of their own, and the
+step vector has no entry for that row's multiplier. The corrector
+recovers it before the first iteration. For each bound the step keeps
+or puts on its limit, the stationarity row of the bound's variable
+gives the multiplier, since every other term of that row is known at
+the predicted point. The estimate replaces the multiplier when it is
+positive and the slack $\mu/z$ still counts as on the limit. A
+coordinate that the corrector put back inside its bound moves to that
+slack when it is larger than the put-back margin, and a pinned row's
+diagonal term drops by the term its bound row now carries. A bound that was active at the base point keeps its
+multiplier otherwise, and a bound the step newly brings onto its limit
+gets at least $\mu/s$. On the `parametric` fixture one iteration takes
+`fix_relax` and `path` below $10^{-6}$ at five perturbations. From the
+linear step's multipliers the same iteration leaves four of them above
+0.3.
+
 What to expect from it:
 
 - It converges to the barrier solution at the $\mu$ the solve finished
   on, so that offset, $O(\mu)$ by Biegler's Theorem 6.7, is as close as
   it gets.
-- The multipliers stay as the predictor extrapolated them over the whole
-  perturbation, and once the perturbation is large that is the dominant
-  error.
+- Apart from the bound multipliers above, the multipliers stay as the
+  predictor extrapolated them over the whole perturbation, and once the
+  perturbation is large that is the dominant error.
 - How far it gets depends on how many crossings the predictor handed
   over rather than on the size of the perturbation, and
   `sens_solution()` warns when the correction ends without at least

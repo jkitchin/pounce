@@ -54,6 +54,18 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- `corrector_iter` reaches the same accuracy in fewer iterations under
+  `mode="fix_relax"` and `mode="path"`. The corrector started those modes
+  from the linear step's multipliers, which belong to a different active
+  set. It now starts each mode from the multipliers of its own step, and
+  it reads the multiplier of each bound that step keeps or puts on its
+  limit from the stationarity row of the bound's variable. On the CSTR of
+  notebook 36 the largest error against a re-solve after one iteration
+  falls from 5.4e-5 to 1.6e-5 at a 5% change and from 8.8e-4 to 2.1e-4 at
+  10%. Results after four or more iterations do not change there (#1443).
+- A coordinate with exactly zero slack no longer sets the corrector's step
+  length to zero when the Newton direction points at its bound, however
+  small that direction is.
 - `corrector_iter` no longer moves a variable off a bound the step holds.
   Where the step extrapolated such a bound's multiplier below zero, the
   corrector gave the bound almost no stiffness, and the iterations could

@@ -289,8 +289,8 @@ fn exact_at(p: Number) -> (Number, Number) {
     ((a - G * b) / det, (b - G * a) / det)
 }
 
-/// The step `pyomo-pounce` hands the corrector under `mode="fix_relax"`:
-/// that mode's primal block carrying the plain step's multipliers.
+/// A `fix_relax` step for the corrector: that mode's primal block carrying
+/// the plain step's multipliers.
 ///
 /// It matters which one the corrector gets. A bound the solve held
 /// contributes a barrier diagonal the plain step cannot move against,

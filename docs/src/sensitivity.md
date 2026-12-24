@@ -913,7 +913,8 @@ so the single factorization at the predicted point serves the whole
 correction.
 
 That decision is where the modes start from different places.
-`fix_relax` and `path` compute an active set and hand it over.
+`fix_relax` and `path` compute an active set and hand it over with the
+multipliers of their own step.
 `mode="linear"` holds the active set fixed as it builds the step, so
 all the correction has to work with is whatever the clamp left sitting
 on a bound. On the CSTR at a quarter of the change to its steady state
@@ -931,13 +932,17 @@ directly. Past the crossings the step decided, what limits it is the
 multiplier handoff below.
 
 The reason it stops is the multipliers rather than the operator. They
-arrive extrapolated over the whole perturbation, nothing sets them at
-handoff, and once the perturbation is large that is the dominant error.
-Fitting them to minimize the stationarity residual at the predictor's
-variables does not help: it absorbs the error into the multipliers and
-removes the signal the iterations need, which is why the algorithm uses
-that estimate only to initialize multipliers before its first
-iteration.
+arrive extrapolated over the whole perturbation, and once the
+perturbation is large that is the dominant error. The corrector sets one
+kind before it iterates. `fix_relax` and `path` enforce a bound they add
+through a row of their own, and the step carries no multiplier for that
+row. For each bound the step keeps or puts on its limit, the corrector
+reads the multiplier from the stationarity row of the bound's variable.
+Fitting every multiplier to minimize the stationarity residual at the
+predictor's variables does not help: it absorbs the error into the
+multipliers and removes the signal the iterations need, which is why the
+algorithm uses that estimate only to initialize multipliers before its
+first iteration.
 
 So a budget past the crossing count the correction carries buys little,
 and at large perturbations it can return an estimate no better than the
