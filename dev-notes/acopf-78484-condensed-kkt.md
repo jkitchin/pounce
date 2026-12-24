@@ -99,28 +99,45 @@ One of 112 matrices fell back to the full system. Before the retry with a 1e-6
 shift was added, eight did: seven because the backend called the condensed
 matrix singular late in the solve.
 
-## Where it does not help
+## Where it helps, and where it does not
 
-**Mittelmann ampl-nlp.** Models regenerated from the public `.mod` sources (a
-Pyomo transcription; variable and constraint counts match the published ones,
-apart from two substituted-out variables in `steering_12800`). One thread, one
-run each, seconds in the final solve; `fallbacks` is out of the matrices tried.
+**Mittelmann ampl-nlp**, 13 of the 47 models. The robot files come from
+`gen_robot_nl.py`; the rest are a Pyomo transcription of the public `.mod`
+sources, not AMPL's own `.nl` (variable and constraint counts match, apart from
+two substituted-out variables in `steering_12800`). One thread, one run each,
+seconds for the whole run. `fallbacks` is out of the matrices tried in the final
+solve. All runs end in `SolveSucceeded` at matching objectives.
 
 | model | default | `feral_refine=no` | condensed | fallbacks |
 |---|---|---|---|---|
+| robot_a | 194.5 | 148.6 | 65.6 | 0 / 161 |
+| robot_b | 158.3 | 157.8 | 86.8 | 0 / 179 |
+| robot_c | 99.9 | 96.3 | 58.9 | 2 / 154 |
 | svanberg | 14.9 | 14.0 | 7.6 | 0 / 34 |
-| cont5_1_l | 11.3 | 10.4 | 11.6 | 0 / 14 |
-| cont5_2_2_l | 35.6 | 32.4 | 35.6 | off after 3 |
-| ex1_160 | 4.9 | 3.7 | 5.0 | 2 / 17 |
-| ex1_320 | 25.2 | 21.5 | 28.6 | off after 3 |
-| ex4_2_160 | 6.1 | 4.9 | 6.9 | off after 3 |
-| steering_12800 | 4.9 | 3.7 | 9.0 | 9 / 47 (28 iterations, not 20) |
+| cont5_1_l | 27.4 | 22.5 | 30.4 | 0 / 14 |
+| cont5_2_2_l | 77.9 | 69.8 | 79.3 | off after 3 |
+| ex1_160 | 8.5 | 6.3 | 8.9 | 2 / 17 |
+| ex1_320 | 42.2 | 35.9 | 50.1 | off after 3 |
+| ex4_2_160 | 12.1 | 10.4 | 13.4 | off after 3 |
+| ex4_2_320 | 74.9 | 66.7 | 77.5 | off after 3 |
+| steering_12800 | 4.9 | 3.7 | 9.0 | 9 / 47 |
 | dtoc2 | 10.6 | 7.7 | 12.7 | off after 3 |
+| clnlbeam | 309.5 | 53.9 | 278.7 | see below |
 
-The gain is on `svanberg`, whose rows are all inequalities: that elimination is
-exact, and it removes two thirds of the matrix. The others are equality
-constrained, where the 1e-8 shift often cannot be refined away, and their factor
-is not much smaller condensed. `feral_refine=no` beat the default on all eight.
+The four gains are the four models whose rows are all inequalities, where the
+elimination is exact. `robot_a/b/c` go from a matrix of 105 027 rows to one of
+1 001, and factorization drops from tens of seconds to about one; function
+evaluation is what is left. The other models are equality constrained: the 1e-8
+shift often cannot be refined away, the factor is not much smaller, and all but
+`clnlbeam` are slower condensed.
+
+`clnlbeam` is a comparison of paths, not of linear algebra: its first solve took
+2388, 494 and 678 iterations in the three columns. Its default and condensed runs
+also shared the machine with each other.
+
+Ten of these models are solved twice, because the scale audit (gh#983) re-solves
+from the returned point. An earlier version of this table counted only the second
+solve.
 
 **Fixture sweep with the option forced on** (it diffs empty with the option
 off). Degenerate models do worse: `infeasible_square_scaled_1em4` ends in
