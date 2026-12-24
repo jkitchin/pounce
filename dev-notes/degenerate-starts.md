@@ -42,6 +42,10 @@ not ten hard problems.
 | **one displaced start, relative 1e-2** | **13** |
 | restoration + displaced start | 14 |
 
+The `expect_infeasible_problem` row was measured when POUNCE accepted that
+option without acting on it (gh#1442), so it says nothing about the
+heuristic. It has not been measured again.
+
 The two zeros at the top are the finding. Restoration is the textbook
 answer to an infeasibility verdict and it recovers *nothing*, because
 restoration inherits the same degenerate point — it is a different

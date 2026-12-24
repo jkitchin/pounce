@@ -92,10 +92,10 @@ fn requesting_an_unimplemented_feature_fails_with_an_explanation() {
     }
 }
 
-/// #551 / #677 round 3: the corrector knobs and the three restoration /
+/// #551 / #677 round 3: the corrector knobs and the two restoration /
 /// L-BFGS sub-capabilities. Separate from the loop above because these
 /// carry their own tracking issue, and because the point of the last
-/// three is the *shape* of the message — a user who set one of them has
+/// two is the *shape* of the message — a user who set one of them has
 /// to be able to tell "restoration does not run here" (which would be
 /// false) from "restoration runs, this part of it does not".
 #[test]
@@ -104,10 +104,6 @@ fn the_corrector_and_resto_sub_capability_refusals_explain_themselves() {
         ("corrector_type=affine", "TryCorrector"),
         ("skip_corr_if_neg_curv=no", "corrector step"),
         ("corrector_compl_avrg_red_fact=2.0", "corrector step"),
-        (
-            "expect_infeasible_problem_ctol=1e-4",
-            "restoration phase itself runs",
-        ),
         (
             "limited_memory_special_for_resto=yes",
             "L-BFGS runs in the restoration sub-solve",

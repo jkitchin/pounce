@@ -3762,6 +3762,25 @@ impl IpoptAlgorithm {
             // is already in hand, rather than recomputed at the gate.
             self.last_step_rel = self.scale_relative_step_max(&delta);
 
+            // gh#1442: `expect_infeasible_problem` may skip the line search
+            // for restoration. It means nothing without a restoration phase,
+            // and on a square problem only an exactly feasible iterate
+            // switches it off (`IpBacktrackingLineSearch.cpp:276-280`).
+            if self.bundle.line_search.expect_infeasible_problem {
+                if self.restoration.is_none() {
+                    self.bundle.line_search.expect_infeasible_problem = false;
+                } else if self.is_square_problem() {
+                    self.bundle.line_search.expect_infeasible_problem_ctol = 0.0;
+                }
+                if self
+                    .bundle
+                    .line_search
+                    .multipliers_call_for_restoration(&self.data)
+                {
+                    return self.invoke_restoration_debugged();
+                }
+            }
+
             if self.detect_tiny_step(&delta) {
                 let alpha_p = alpha_p_max;
                 let alpha_d = alpha_d_max;
@@ -3805,6 +3824,8 @@ impl IpoptAlgorithm {
                     );
                 }
                 self.tiny_step_last_iteration = y_settled || stalled;
+                // An accepted full step, to `expect_infeasible_problem`.
+                self.bundle.line_search.note_accepted_step(&self.cq, 0);
             } else {
                 self.tiny_step_last_iteration = false;
                 self.tiny_stall.not_tiny();
@@ -4791,6 +4812,7 @@ impl IpoptAlgorithm {
                 // where upstream would not. See
                 // `BacktrackingLineSearch::reset_after_restoration`.
                 self.bundle.line_search.reset_after_restoration();
+                self.bundle.line_search.expect_infeasible_problem = false;
                 // An unreleased hand-back from a restoration that a
                 // non-finite Hessian forced at a point already feasible to
                 // `tol` restarts the filter (gh#1076). Pounce enters

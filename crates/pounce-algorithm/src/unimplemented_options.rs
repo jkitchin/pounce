@@ -313,10 +313,10 @@ pub const UNIMPLEMENTED_FEATURES: &[UnimplementedFeature] = &[
                  which is where the solve actually begins",
         options: &["point_perturbation_radius"],
     },
-    // ---- #551 / #677 round 3. Four groups whose *name* appears nowhere
+    // ---- #551 / #677 round 3. Three groups whose *name* appears nowhere
     // outside the registry and whose feature is absent too, so they were
     // silent no-ops. The first is a whole feature pounce never ported;
-    // the other three are sub-capabilities of features that do run —
+    // the other two are sub-capabilities of features that do run —
     // restoration and L-BFGS — which is why each `advice` says what the
     // parent feature does instead of what a replacement option is.
     UnimplementedFeature {
@@ -337,25 +337,6 @@ pub const UNIMPLEMENTED_FEATURES: &[UnimplementedFeature] = &[
             "skip_corr_if_neg_curv",
             "skip_corr_in_monotone_mode",
             "corrector_compl_avrg_red_fact",
-        ],
-    },
-    UnimplementedFeature {
-        issue: 551,
-        feature: "the `expect_infeasible_problem` heuristics inside the \
-                  filter line search — switching them off once the \
-                  constraint violation drops below a threshold (`_ctol`), \
-                  and diverting to restoration once the constraint \
-                  multipliers' max-norm rises above one (`_ytol`)",
-        advice: "the restoration phase itself runs and is unaffected; \
-                 pounce enters it when the line search cannot make \
-                 progress, and `required_infeasibility_reduction` sets how \
-                 much infeasibility reduction it must deliver before \
-                 handing back. `IpBacktrackingLineSearch`'s \
-                 `count_successive_shortened_steps_` machinery, which is \
-                 what these two thresholds steer, has no counterpart here",
-        options: &[
-            "expect_infeasible_problem_ctol",
-            "expect_infeasible_problem_ytol",
         ],
     },
     UnimplementedFeature {
@@ -1649,28 +1630,13 @@ mod tests {
         assert_eq!(refusal(&opts, &reg), None);
     }
 
-    /// The remaining three restoration/L-BFGS sub-capabilities. Each
+    /// The remaining two restoration/L-BFGS sub-capabilities. Each
     /// message must distinguish "the feature runs, this part of it does
     /// not" from "pounce does not implement this feature" — that is what
     /// the `advice` half is for, and a user who set one of these needs to
     /// know restoration itself is still doing its job.
     #[test]
     fn the_missing_restoration_sub_capabilities_are_refused() {
-        let (mut opts, reg) = fixture();
-        opts.set_numeric_value("expect_infeasible_problem_ctol", 1e-4, true, false)
-            .unwrap();
-        let msg = refusal(&opts, &reg).expect("must refuse");
-        assert!(msg.contains("filter line search"), "{msg}");
-        assert!(
-            msg.contains("restoration phase itself runs"),
-            "the message must say the parent feature is unaffected: {msg}",
-        );
-
-        let (mut opts, reg) = fixture();
-        opts.set_numeric_value("expect_infeasible_problem_ytol", 1e6, true, false)
-            .unwrap();
-        assert!(refusal(&opts, &reg).is_some());
-
         let (mut opts, reg) = fixture();
         opts.set_string_value("limited_memory_special_for_resto", "yes", true, false)
             .unwrap();
@@ -1692,8 +1658,6 @@ mod tests {
 
         // Defaults ask for nothing, on every one of them.
         let (mut opts, reg) = fixture();
-        opts.set_numeric_value("expect_infeasible_problem_ctol", 1e-3, true, false)
-            .unwrap();
         opts.set_string_value("limited_memory_special_for_resto", "no", true, false)
             .unwrap();
         opts.set_numeric_value("resto_failure_feasibility_threshold", 0.0, true, false)

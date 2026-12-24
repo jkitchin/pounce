@@ -17,6 +17,14 @@ changes.
   ambiguous and false when it labeled it weakly active. The two older
   functions still return pairs. `WeakBound` in Rust has an `ambiguous`
   field.
+- `expect_infeasible_problem=yes` now does what it does in Ipopt (gh#1442).
+  It was accepted and ignored. The solve enters restoration after five
+  accepted steps in a row that needed backtracking, or when a constraint
+  multiplier passes `expect_infeasible_problem_ytol`, and the first
+  restoration must cut the constraint violation to a thousandth. The
+  heuristics turn off once the violation is below
+  `expect_infeasible_problem_ctol`. Both thresholds used to be refused as
+  unimplemented. The default is still `no`, which changes nothing.
 
 ### Changed
 - The `sens_jacobian()` warning at a degenerate base point now names the

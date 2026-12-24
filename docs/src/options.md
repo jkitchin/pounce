@@ -151,13 +151,8 @@ search-direction right-hand side: `mehrotra_algorithm=yes` is read and
 honoured, and it also selects `mu_strategy=adaptive` and
 `mu_oracle=probing`.
 
-And three **sub-capabilities of features that do run**, where the
+And two **sub-capabilities of features that do run**, where the
 refusal message has to say so or it reads as "restoration is missing":
-`expect_infeasible_problem_ctol` / `_ytol` steer
-`IpBacktrackingLineSearch`'s `count_successive_shortened_steps_`
-machinery, which POUNCE does not have — the restoration phase itself
-runs, and `expect_infeasible_problem` and
-`required_infeasibility_reduction` are read;
 `resto_failure_feasibility_threshold` asks for a threshold below which a
 stopped restoration is reclassified as a failure, and POUNCE has no such
 reclassification (`max_resto_iter`, below, is what bounds a restoration);
@@ -1540,6 +1535,38 @@ What still bounds the option when you do turn it on:
   is also initialised feasible, so it hit the same degeneracy. Stacking
   the row floor on top would push that inner ceiling to `1e8 · m`, i.e.
   remove it, so the sub-IPM always runs with `kappa = 0`.
+
+## Entering restoration early (`expect_infeasible_problem`)
+
+By default POUNCE enters the feasibility restoration phase only when the
+line search can find no acceptable step. A solve can spend many iterations
+before that on short steps that hardly reduce the constraint violation.
+`expect_infeasible_problem=yes` enters it sooner. It is Ipopt's heuristic,
+off by default, and meant for a model you suspect is infeasible.
+
+While it is on:
+
+- after 5 accepted steps in a row that each needed backtracking, the next
+  rejected trial point goes to restoration instead of being shortened;
+- restoration is also entered as soon as a constraint multiplier exceeds
+  `expect_infeasible_problem_ytol` (default `1e8`);
+- the watchdog and the soft restoration phase are not used;
+- the first restoration must cut the constraint violation to a thousandth of
+  its value at entry before it hands back, unless you set
+  `required_infeasibility_reduction` yourself or the violation at entry is
+  below `1e-3`.
+
+The line-search part turns off for the rest of the solve once the
+constraint violation (1-norm, scaled) falls to
+`expect_infeasible_problem_ctol` (default `1e-3`), or after the first
+successful restoration. A square system uses a `ctol` of 0.
+
+Two limits. The count is of steps the *backtracking* shortened. A step cut
+short only by the fraction-to-the-boundary rule and then accepted on the
+first trial resets it, as in Ipopt, so a run of those does not trigger
+restoration. And the option text inherited from Ipopt used to say that it
+is enabled automatically for a square problem; neither Ipopt 3.14 nor
+POUNCE does that.
 
 ## Large gradients and `dual_inf_scale_kappa`
 

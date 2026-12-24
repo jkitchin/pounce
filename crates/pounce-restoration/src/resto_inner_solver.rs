@@ -276,6 +276,7 @@ pub fn make_resto_inner_solver_capped(
     mut backend_factory_factory: InnerBackendFactoryFactory,
     solve_max_iter: Rc<std::cell::Cell<Option<pounce_common::types::Index>>>,
 ) -> crate::min_c_1nrm::RestoInnerSolver {
+    let mut entries: Index = 0;
     Box::new(
         move |outer_data,
               outer_cq,
@@ -314,6 +315,12 @@ pub fn make_resto_inner_solver_capped(
                     first_iter,
                 )
             };
+            entries += 1;
+            let resto_builder = builder_for_entry(
+                &resto_builder,
+                entries,
+                outer_cq.borrow().curr_constraint_violation(),
+            );
             let (saved_mu, saved_tau) = {
                 let d = outer_data.borrow();
                 (d.curr_mu, d.curr_tau)
@@ -337,7 +344,7 @@ pub fn make_resto_inner_solver_capped(
                 d.curr_mu = saved_mu;
                 d.curr_tau = saved_tau;
             }
-            let mut relaxed = resto_builder.clone();
+            let mut relaxed = resto_builder.into_owned();
             relaxed.eta_factor *= PROXIMITY_RELAXATION;
             attempt(&relaxed, Some(first.inner_iter_count)).0
         },
@@ -441,6 +448,7 @@ fn apply_outer_resto_options(rb: &mut RestoAlgorithmBuilder, ab: &AlgorithmBuild
     rb.bound_mult_reset_threshold = ab.resto.bound_mult_reset_threshold;
     rb.constr_mult_reset_threshold = ab.resto.constr_mult_reset_threshold;
     rb.required_infeasibility_reduction = ab.resto.required_infeasibility_reduction;
+    rb.required_infeasibility_reduction_set = ab.resto.required_infeasibility_reduction_set;
     rb.evaluate_orig_obj_at_resto_trial = ab.resto.evaluate_orig_obj_at_resto_trial;
     rb.expect_infeasible_problem = ab.resto.expect_infeasible_problem;
     rb.start_with_resto = ab.resto.start_with_resto;
@@ -461,6 +469,38 @@ fn effective_kappa_resto(required_infeasibility_reduction: f64, is_square_proble
         0.0
     } else {
         required_infeasibility_reduction
+    }
+}
+
+/// κ_resto for the first restoration of an `expect_infeasible_problem`
+/// solve: the original violation must fall to a thousandth of its entry
+/// value, in the hope that an infeasible model is settled inside restoration
+/// rather than handed back (`IpRestoMinC_1Nrm.cpp:164-174`).
+pub const EXPECT_INFEASIBLE_KAPPA: f64 = 1e-3;
+
+/// Entry violation at or below which that demand is not made (same place).
+const EXPECT_INFEASIBLE_MIN_VIOLATION: f64 = 1e-3;
+
+/// `rb` as restoration entry number `entry` (from 1) should run it, given
+/// the outer violation `theta` it starts from. Only `expect_infeasible_problem`
+/// makes a difference, and only on the first entry; a
+/// `required_infeasibility_reduction` the user set stands.
+/// [`effective_kappa_resto`] applies the square-problem case on top.
+fn builder_for_entry(
+    rb: &RestoAlgorithmBuilder,
+    entry: Index,
+    theta: f64,
+) -> std::borrow::Cow<'_, RestoAlgorithmBuilder> {
+    if rb.expect_infeasible_problem
+        && !rb.required_infeasibility_reduction_set
+        && entry == 1
+        && theta > EXPECT_INFEASIBLE_MIN_VIOLATION
+    {
+        let mut rb = rb.clone();
+        rb.required_infeasibility_reduction = EXPECT_INFEASIBLE_KAPPA;
+        std::borrow::Cow::Owned(rb)
+    } else {
+        std::borrow::Cow::Borrowed(rb)
     }
 }
 
@@ -754,6 +794,10 @@ fn run_inner_resto_impl(
         inner_alg_builder.hessian_approximation =
             pounce_algorithm::alg_builder::HessianApproxChoice::LimitedMemory;
     }
+    // Restoration's own problem is always feasible, so nothing in it is
+    // expected to be infeasible. Upstream says so for a non-square model
+    // (`resto.expect_infeasible_problem = no`); here it holds for all.
+    inner_alg_builder.line_search.expect_infeasible_problem = false;
     // An augmented-system provider reads its options with the restoration
     // prefix here, as Ipopt components do in the restoration phase.
     if let Some(sel) = inner_alg_builder.aug_system_provider.as_mut() {
@@ -2068,6 +2112,31 @@ mod tests {
         assert_eq!(rb.bound_mult_reset_threshold, 7.0e2);
         assert_eq!(rb.constr_mult_reset_threshold, 9.0);
         assert_eq!(rb.required_infeasibility_reduction, 0.25);
+    }
+
+    /// gh#1442: only the first restoration of an `expect_infeasible_problem`
+    /// solve, entered with real violation and without the user's own κ, is
+    /// held to the larger reduction.
+    #[test]
+    fn expect_infeasible_problem_tightens_only_the_first_restoration() {
+        let on = RestoAlgorithmBuilder {
+            expect_infeasible_problem: true,
+            ..RestoAlgorithmBuilder::default()
+        };
+        let user_set = RestoAlgorithmBuilder {
+            required_infeasibility_reduction: 0.5,
+            required_infeasibility_reduction_set: true,
+            ..on.clone()
+        };
+        let off = RestoAlgorithmBuilder::default();
+        let kappa = |rb: &RestoAlgorithmBuilder, entry, theta| {
+            builder_for_entry(rb, entry, theta).required_infeasibility_reduction
+        };
+        assert_eq!(kappa(&on, 1, 1.0), EXPECT_INFEASIBLE_KAPPA);
+        assert_eq!(kappa(&on, 2, 1.0), 0.9);
+        assert_eq!(kappa(&on, 1, 1e-3), 0.9);
+        assert_eq!(kappa(&user_set, 1, 1.0), 0.5);
+        assert_eq!(kappa(&off, 1, 1.0), 0.9);
     }
 
     /// #439: `required_infeasibility_reduction` was registered but the
