@@ -352,8 +352,16 @@ fn released_rows(
     out
 }
 
-/// Give a bound the step holds its base multiplier back, where the step
-/// extrapolated that multiplier to zero or below.
+/// Give a bound the step holds a working multiplier back, where the step
+/// extrapolated its multiplier clearly below zero: the base multiplier,
+/// capped at `mu / s`.
+///
+/// The cap is what usually binds. Near a converged solve the base
+/// multiplier is about `mu / s_base`, so the base value is carried whole
+/// only when the slack shrank along the step. Every firing in the
+/// `pounce-sens-core` and `pounce-sensitivity` suites carried `mu / s`
+/// (41 of 41, counted in review of gh#1445); the uncapped case is pinned
+/// by `a_held_bound_whose_slack_shrank_keeps_its_base_multiplier`.
 ///
 /// The barrier diagonal is built from the predicted multipliers, `z / s`.
 /// A step that holds a bound can still carry its multiplier through zero:
@@ -893,6 +901,49 @@ mod tests {
         // wins `now < best_residual`, where 0.0 always did.
         let beats_the_best_seen = residual_norm(&[Number::NAN]) < 1e-30;
         assert!(!beats_the_best_seen);
+    }
+
+    /// `hold_what_the_step_holds`, one branch per case, on one lower bound
+    /// on `x0` that the base solve held: slack `1e-3`, multiplier `10`,
+    /// so `z / s = 1e4` and, at `mu = 1e-2`, the multiplier is `mu / s`.
+    /// The suites reach only the capped case (gh#1445 review), so the
+    /// rest are pinned here.
+    fn hold_at(x0: Number, z0: Number) -> Number {
+        let rows = [BoundRow {
+            row: 2,
+            var_row: 0,
+            lower: true,
+        }];
+        let base = [1e-3, 0.0, 10.0, 0.0];
+        let mut it = [x0, 0.0, z0, 0.0];
+        let lo = [0.0, Number::NEG_INFINITY];
+        let hi = [Number::INFINITY, Number::INFINITY];
+        hold_what_the_step_holds(&rows, &base, &mut it, &lo, &hi, 1e-2);
+        it[2]
+    }
+
+    #[test]
+    fn a_held_bound_whose_slack_shrank_keeps_its_base_multiplier() {
+        // s = 5e-4: mu / s = 20 is above the base 10, so the base binds.
+        assert_eq!(hold_at(5e-4, -0.1), 10.0);
+    }
+
+    #[test]
+    fn a_held_bound_whose_slack_grew_is_capped_at_mu_over_s() {
+        // s = 2e-3, still inside the release test's 10 * s_base: mu / s = 5.
+        assert_eq!(hold_at(2e-3, -0.1), 1e-2 / 2e-3);
+    }
+
+    #[test]
+    fn a_roundoff_negative_or_positive_multiplier_is_left_as_predicted() {
+        assert_eq!(hold_at(2e-3, -1e-12), -1e-12);
+        assert_eq!(hold_at(2e-3, 0.3), 0.3);
+    }
+
+    #[test]
+    fn a_bound_the_step_releases_is_left_to_released_rows() {
+        // s = 0.1 > 10 * s_base: released, so its multiplier is not carried.
+        assert_eq!(hold_at(0.1, -0.1), -0.1);
     }
 
     /// Two variables, one bound row each: a lower bound on `x0` and an

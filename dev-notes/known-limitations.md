@@ -2917,3 +2917,49 @@ measured across the corpus.
 Export the model with the script in gh#1437 and run it with only
 `mu_strategy=adaptive mu_oracle=probing`; expect `Optimal Solution Found`. `case10000_goc` (68
 iterations) and `case30000_goc` (233) must still solve.
+
+## Sensitivity corrector: a release the step's endpoint hides stays on its bound (gh#1443)
+
+### What is wrong, and how big
+
+Where a perturbation needs a bound to leave the active set but the
+step's endpoint still shows the variable on it, the corrector cannot
+tell that case from a bound that stays active: in both, the step
+extrapolates the bound's multiplier below zero. Since gh#1443 it treats
+both as held, so the variable stays on the bound and the correction
+does not follow the release. Measured on notebook 36's CSTR with
+`mode="linear"` and `corrector_iter=4` at a 10 percent change: the
+largest error against a re-solve was 0.082 before gh#1443 and is 0.389
+after, the same as no correction. `mode="fix_relax"` and `mode="path"`
+decide releases themselves and are unaffected; `fix_relax` at the same
+change went from 0.338 to 5e-7. Pinned by
+`a_release_the_step_hides_is_left_to_the_releasing_modes` (`corrector.rs`)
+and `the_corrector_stays_short_of_the_resolve_across_a_release`
+(`sens_resolve_oracle.rs`).
+
+### Workaround
+
+Use `mode="fix_relax"` or `mode="path"` when a perturbation may move a
+variable off a bound.
+
+### What was tried
+
+Before gh#1443 the negative multiplier was floored at `1e-12`. That
+followed a hidden release partway (never to the re-solve), and on the
+CSTR walked a variable that should stay held off its bound: 0.060
+uncorrected became 0.338 corrected, with the residual falling and no
+warning. A wrong answer reported as an improvement was judged worse than
+an uncorrected one.
+
+### What would fix it
+
+Information that separates the two cases, which the multiplier's sign
+alone does not carry: for example, deciding the release inside the
+corrector from the multiplier's trajectory, as `fix_relax` does outside it.
+
+### How to tell whether a fix works
+
+`test_the_correction_keeps_the_bounds_the_step_holds` (pyomo-pounce) must
+still pass, `mode="linear"` at 10 percent on the CSTR should come in
+under 0.082, and `a_release_the_step_hides_is_left_to_the_releasing_modes`
+should then be updated on purpose.

@@ -326,7 +326,8 @@ def solution(session, pin_rows, deltas, clamp=True, mode="linear",
     failed to improve it. Where the perturbation needs a bound to
     leave the active set and the step's endpoint does not show the
     release, no released row is applied: the variable stays on the
-    bound the step holds, and the estimate is not the re-solve. mode="fix_relax" and mode="path" decide such releases
+    bound the step holds, and the estimate is not the re-solve.
+    mode="fix_relax" and mode="path" decide such releases
     themselves, and the corrector applies the rows they decided. It
     applies under every mode, refining whatever step that mode
     produced.
