@@ -81,69 +81,128 @@ That was one matrix. The full solves follow.
 
 ## `kkt_system=condensed` in POUNCE
 
-One session, one run per cell, seconds in the solver. Every run takes the same
-104 iterations to the same objective (to 13 digits).
+78 484 buses, one thread, one run per cell. Each row was timed back to back; the
+rows are hours apart. Every run takes 104 iterations to the same objective (13
+digits).
 
-| | 1 thread | 4 threads | factorize (1) | back-solve (1) | peak memory (1) |
-|---|---|---|---|---|---|
-| default | 529 | 335 | 366 | 19 | 3.5 GB |
-| `feral_refine=no` | 466 | - | 288 | 32 | 3.4 GB |
-| `kkt_system=condensed` | 396 | 284 | 144 | 59 | 4.3 GB |
+| | without | `kkt_system=condensed` | gain |
+|---|---|---|---|
+| defaults | 525 | 469 | 1.12x |
+| `feral_refine=no` | 488 | 412 | 1.19x |
 
-So 1.34x on one thread and 1.18x on four, of which `feral_refine=no` alone gives
-1.14x on one thread. FERAL refines inside every back-solve by default; the
-condensed path turns that off, because it would converge on the shifted matrix.
-With it left on, a run took 627 s and spent 250 s in back-solves.
+`feral_refine` does not act on the condensed matrix, and only one of 111
+matrices fell back, so the two condensed runs did almost the same work: the 57 s
+between them is mostly timing noise. The gain is real but not known better than
+that.
 
-One of 112 matrices fell back to the full system. Before the retry with a 1e-6
-shift was added, eight did: seven because the backend called the condensed
-matrix singular late in the solve.
+The first version measured 396 s against 529 s (1.34x) by accepting less
+accurate steps, which was not safe (next section). FERAL's own refinement is off
+for the condensed matrix because it would converge on the shifted one; with it
+left on a run took 627 s and spent 250 s in back-solves.
 
-## Where it helps, and where it does not
+## Three defects in the first version
 
-**Mittelmann ampl-nlp**, 13 of the 47 models. The robot files come from
-`gen_robot_nl.py`; the rest are a Pyomo transcription of the public `.mod`
-sources, not AMPL's own `.nl` (variable and constraint counts match, apart from
-two substituted-out variables in `steering_12800`). One thread, one run each,
-seconds for the whole run. `fallbacks` is out of the matrices tried in the final
-solve. All runs end in `SolveSucceeded` at matching objectives.
+A 190-model smoke run in review found `grid_ecf` models that stopped solving:
+`case1888_rte` ended at 3000 iterations against 166, `case10000_goc` took 1078
+against 99. The iteration counts moved because the steps were wrong, for three
+separate reasons.
 
-| model | default | `feral_refine=no` | condensed | fallbacks |
-|---|---|---|---|---|
-| robot_a | 194.5 | 148.6 | 65.6 | 0 / 161 |
-| robot_b | 158.3 | 157.8 | 86.8 | 0 / 179 |
-| robot_c | 99.9 | 96.3 | 58.9 | 2 / 154 |
-| svanberg | 14.9 | 14.0 | 7.6 | 0 / 34 |
-| cont5_1_l | 27.4 | 22.5 | 30.4 | 0 / 14 |
-| cont5_2_2_l | 77.9 | 69.8 | 79.3 | off after 3 |
-| ex1_160 | 8.5 | 6.3 | 8.9 | 2 / 17 |
-| ex1_320 | 42.2 | 35.9 | 50.1 | off after 3 |
-| ex4_2_160 | 12.1 | 10.4 | 13.4 | off after 3 |
-| ex4_2_320 | 74.9 | 66.7 | 77.5 | off after 3 |
-| steering_12800 | 4.9 | 3.7 | 9.0 | 9 / 47 |
-| dtoc2 | 10.6 | 7.7 | 12.7 | off after 3 |
-| clnlbeam | 309.5 | 53.9 | 278.7 | see below |
+1. **Dependent equality rows were hidden.** The 1e-8 shift makes a rank-deficient
+   `J_c` factorable, so the solver never reported the singularity that the
+   perturbation handler answers with `delta_c`. When a later right-hand side
+   would not refine, the full-space factorization said "singular" from
+   `resolve`, where the caller cannot regularize and drops the whole direction.
+   `case14_ieee` then went into restoration at iteration 15. On `case1888_rte`,
+   47 of 110 wrong-inertia verdicts of `K` were a singular augmented matrix.
+   Now the full-space solver confirms every wrong inertia of a shifted `K`, a
+   singular verdict turns condensing off for good, and a singularity found on
+   `resolve` keeps the refined condensed step.
+2. **Residuals were accepted at 1e-8.** The caller's own target is 1e-10. On
+   polar `case1888_rte`, with the start `mu` nudged by parts per million, 1e-8
+   gave 128 to 561 iterations and twice a worse local optimum
+   (1464750 against 1402531); 1e-10 gave 121 to 132 and the right one, all 12
+   times.
+3. **Refinement stopped at 1e-10,** well short of what the pivoted factorization
+   delivers. `cresc4`, whose elimination is exact, needed three solves. The
+   target is now 1e-14, or as far as refinement still halves the residual.
 
-The four gains are the four models whose rows are all inequalities, where the
-elimination is exact. `robot_a/b/c` go from a matrix of 105 027 rows to one of
-1 001, and factorization drops from tens of seconds to about one; function
-evaluation is what is left. The other models are equality constrained: the 1e-8
-shift often cannot be refined away, the factor is not much smaller, and all but
-`clnlbeam` are slower condensed.
+A control helps here: rerun the default with `feral_refine=no`, which changes
+only rounding. Models that move under that too (the ECF `case1888_rte` takes 151
+to 386 iterations under the same `mu` nudges) say nothing about condensing.
 
-`clnlbeam` is a comparison of paths, not of linear algebra: its first solve took
-2388, 494 and 678 iterations in the three columns. Its default and condensed runs
-also shared the machine with each other.
+## Measurements
 
-Ten of these models are solved twice, because the scale audit (gh#983) re-solves
-from the returned point. An earlier version of this table counted only the second
-solve.
+One thread, one run each, whole-run seconds. The first and third columns ran
+together, as did the second and fourth, and had wall-time limits of 150 s and
+200 s. `feral_refine=no` is the baseline to beat, since it is usually faster than
+the default at no cost in verdicts (0 of 190 changed in the smoke run). `work
+ratio` is FERAL's predicted factorization flops for the augmented matrix over
+those for the condensed one.
 
-**Fixture sweep with the option forced on** (it diffs empty with the option
-off). Degenerate models do worse: `infeasible_square_scaled_1em4` ends in
-`ErrorInStepComputation` instead of a verdict; `cresc4`, `discs` and `deb7` need
-a rescue re-solve; `pooling_rt2stp` and `mpcc_worse_local_solution` stop at worse
-local optima. That is why the option is off by default.
+**Mittelmann ampl-nlp**, regenerated models (`gen_robot_nl.py`, otherwise a
+Pyomo transcription of the public `.mod` sources). Two iteration counts mean the
+scale audit (gh#983) solved the model again.
+
+| model | default | `feral_refine=no` | condensed | condensed + `feral_refine=no` | iterations (`feral_refine=no` / condensed) | fallbacks | work ratio |
+|---|---|---|---|---|---|---|---|
+| robot_a | >150.0 | 129.0 | 59.3 | 60.3 | 160 + 160 / 160 + 142 | 0 of 200 | 11.7 |
+| robot_b | >150.0 | 135.0 | 80.7 | 86.5 | 264 + 156 / 269 + 156 | 0 of 179 | 11.7 |
+| robot_c | 114.5 | 94.3 | 62.6 | 54.9 | 145 + 117 / 145 + 119 | 2 of 153 | 11.7 |
+| svanberg | 14.0 | 15.1 | 7.4 | 8.1 | 27 / 27 | 0 of 34 | 1.6 |
+| cont5_1_l | 25.0 | 23.1 | 28.1 | 28.3 | 16 + 12 / 16 + 12 | 0 of 14 | 1.8 |
+| cont5_2_2_l | 78.2 | 65.6 | 83.7 | 72.8 | 48 + 44 / 48 + 44 | 3 of 8, off | 1.8 |
+| ex1_160 | 7.7 | 6.4 | 7.9 | 8.4 | 10 + 15 / 10 + 15 | 2 of 17 | 1.0 |
+| ex1_320 | 51.7 | 40.9 | 57.1 | 52.7 | 9 + 15 / 9 + 15 | 3 of 4, off | 1.0 |
+| ex4_2_160 | 12.2 | 9.9 | 12.6 | 12.8 | 21 + 21 / 21 + 21 | 3 of 5, off | 1.0 |
+| ex4_2_320 | 73.5 | 71.8 | 75.2 | 75.3 | 18 + 25 / 18 + 25 | 3 of 3, off | 1.0 |
+| steering_12800 | 5.3 | 4.0 | 6.5 | 4.5 | 20 / 20 | 3 of 6, off | 0.8 |
+| dtoc2 | 10.9 | 8.0 | 10.8 | 9.5 | 5 / 5 | 1 of 3, off | 1.1 |
+
+**PGLib-OPF** in three formulations: `flow_nl_export.py` (flow), and
+`ecf_nl_export.py` as polar and ECF.
+
+| model | default | `feral_refine=no` | condensed | condensed + `feral_refine=no` | iterations (`feral_refine=no` / condensed) | fallbacks | work ratio |
+|---|---|---|---|---|---|---|---|
+| flow 1354_pegase | 2.5 | 2.7 | 1.8 | 2.2 | 50 / 50 | 0 of 52 | 1.9 |
+| flow 1888_rte | 14.2 | 15.2 | 16.0 | 14.0 | 217 / 214 | 8 of 29, off | 1.8 |
+| flow 2000_goc | 3.6 | 3.5 | 2.7 | 2.8 | 43 / 43 | 1 of 45 | 2.1 |
+| flow 4661_sdet | 13.1 | 11.6 | 11.6 | 12.9 | 57 / 59 | 14 of 66 | 1.7 |
+| flow 10000_goc | 32.7 | 39.8 | 22.6 | 27.4 | 85 / 85 | 0 of 87 | 2.3 |
+| polar 1354_pegase | 2.7 | 3.0 | 2.2 | 2.7 | 41 / 41 | 0 of 43 | 1.7 |
+| polar 1888_rte | 11.7 | 13.9 | 11.5 | 13.2 | 131 / 130 | 13 of 41, off | 1.5 |
+| polar 2000_goc | 5.1 | 6.3 | 4.5 | 5.4 | 44 / 44 | 0 of 46 | 1.5 |
+| polar 4661_sdet | 53.3 | 107.1 | 57.8 | 66.7 | 84 + 265 / 91 + 125 | 6 of 10, off | 0.6 |
+| polar 10000_goc | 47.9 | 49.9 | 45.5 | 49.0 | 85 / 85 | 4 of 15, off | 1.0 |
+| ecf 1354_pegase | 2.2 | 2.7 | 1.9 | 2.3 | 47 / 47 | 7 of 49 | 1.5 |
+| ecf 1888_rte | 18.3 | 17.9 | 25.9 | 25.1 | 172 / 214 | 1 of 21, off | 1.5 |
+| ecf 2000_goc | 5.1 | 5.6 | 6.0 | 6.7 | 44 / 44 | 1 of 7, off | 1.4 |
+| ecf 4661_sdet | 74.7 | 44.3 | 36.9 | 49.6 | 124 + 69 / 112 + 122 | 3 of 8, off | 0.6 |
+| ecf 10000_goc | 46.3 | 45.7 | 55.4 | 63.5 | 99 / 99 | 1 of 14, off | 1.1 |
+
+`clnlbeam` and `laptime` hit the limit on every path, so their effect is unknown.
+
+Of the 48 smaller cases in those formulations, and the 158 CLI fixtures, 179 of
+206 take identical iteration counts. No model lost a solve.
+
+**What predicts a gain.** Per iteration, against `feral_refine=no`:
+
+- work ratio 2 or more (the robots, flow `2000_goc` and `10000_goc`, and the
+  78 484-bus case at 2.2): all gain, 1.19x to 2.0x. `laptime` is at 3.3 and did
+  about as many iterations per second either way before its time limit;
+- 1.5 to 2: `svanberg` (inequality rows only) gains 1.9x; models with equality
+  rows run from 0.82x to 1.26x;
+- below 1.5: 0.72x to 1.08x, so nothing worth having.
+
+So a rule "condense when the ratio is at least 2, or at least 1.5 with no
+equality rows" would have picked no slowdown here. It is fitted to the models it
+is quoted on, has not been tried on others, and the cost of the second symbolic
+analysis has not been measured. It is not implemented.
+
+**Fixture sweep with the option forced on.** Every verdict is kept. `deb7` and
+the declared-pair `ralph1` end at the acceptable level instead of optimal, and
+`circle_parabola_t0p5` at a worse local optimum (10.43 against 8.16); `deb7` and
+`circle_parabola_t0p5` also move under `feral_refine=no`. With the option off the
+sweep diffs empty.
 
 ## Two traps met on the way
 

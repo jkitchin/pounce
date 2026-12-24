@@ -33,16 +33,22 @@
 //! (shifted) augmented matrix has `n_c + n_d + neg(K)` negative eigenvalues:
 //! right inertia is exactly "`K` is positive definite". A positive definite
 //! `K` implies the reduced Hessian is positive definite, for any shift. The
-//! converse holds only for a small enough shift, so the error this can make is
-//! an unnecessary `δ_x`, never an accepted wrong-curvature step.
+//! converse holds only for a small enough shift, so with shifted rows the
+//! full-space solver confirms a wrong inertia before the caller hears of it.
+//!
+//! **Dependent equality rows.** The shift makes a rank-deficient `J_c`
+//! factorable, which hides the singularity the caller answers with `δ_c`. It
+//! shows up as a wrong inertia the full-space solver calls singular, or as a
+//! right-hand side that will not refine. Either turns condensing off for good.
 //!
 //! **Fallback.** [`StdAugSystemSolver`] takes over
 //! * permanently, when condensing would fill `K` ([`MAX_FILL`]), when there
-//!   are no rows to eliminate, or when single-matrix fallbacks keep happening;
-//! * for the current matrix only, when `K` cannot be factored, refinement does
-//!   not reach [`REFINE_ACCEPT`], a weight has the wrong sign, or the caller
-//!   asked for better quality (the pivoted full-space factorization *is* the
-//!   better-quality answer here).
+//!   are no rows to eliminate, when the equality rows turn out dependent, or
+//!   when single-matrix fallbacks keep happening;
+//! * for the current matrix only, when a shifted `K` has the wrong inertia, `K`
+//!   cannot be factored, refinement does not reach [`REFINE_ACCEPT`], a weight
+//!   has the wrong sign, or the caller asked for better quality (the pivoted
+//!   full-space factorization *is* the better-quality answer here).
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -73,11 +79,16 @@ const EXACT_SHIFT_MIN: Number = 1e-10;
 /// Refuse to condense when the row products number more than this many times
 /// the entries they came from. One dense row does it.
 const MAX_FILL: u64 = 20;
-/// Refinement target for the relative residual of the unshifted system; the
-/// caller's own default target (`residual_ratio_max`).
-const REFINE_TARGET: Number = 1e-10;
-/// Worst relative residual accepted before the matrix goes full-space.
-const REFINE_ACCEPT: Number = 1e-8;
+/// Refinement target for the relative residual of the unshifted system: about
+/// what the pivoted factorization delivers. Refinement stops earlier once it
+/// no longer halves the residual. At `1e-10` the `cresc4` fixture needs a
+/// rescue re-solve that the full-space path does not.
+const REFINE_TARGET: Number = 1e-14;
+/// Worst relative residual accepted before the matrix goes full-space; the
+/// caller's own target (`residual_ratio_max`). `1e-8` sent polar
+/// `case1888_rte` to a worse local optimum, depending on the last digits of
+/// the starting point.
+const REFINE_ACCEPT: Number = 1e-10;
 const MAX_REFINE_STEPS: usize = 10;
 /// Permanent fallback once this many matrices went full-space *and* they are
 /// more than a quarter of the matrices seen.
@@ -223,6 +234,8 @@ struct System {
     /// Elimination weights: `1/ε_c` (shifted) and `ω`.
     wc: Vec<Number>,
     wd: Vec<Number>,
+    /// Some `1/ε_c` in the current `K` came from [`DUAL_SHIFT`].
+    shifted: bool,
     /// Slot in `k_val` of each `W` triplet, each diagonal, and each `J_c` then
     /// `J_d` row product.
     w_slot: Vec<u32>,
@@ -311,6 +324,7 @@ impl System {
             eps_d: vec![0.0; n_s],
             wc: vec![0.0; n_c],
             wd: vec![0.0; n_s],
+            shifted: false,
             w_slot,
             diag_slot,
             product_slot,
@@ -355,8 +369,11 @@ impl System {
 
     /// Form `K` from the loaded coefficients.
     fn form(&mut self, shift: Number) {
+        self.shifted = false;
         for (w, &e) in self.wc.iter_mut().zip(&self.eps_c) {
-            *w = 1.0 / if e >= EXACT_SHIFT_MIN { e } else { shift };
+            let exact = e >= EXACT_SHIFT_MIN;
+            self.shifted |= !exact;
+            *w = 1.0 / if exact { e } else { shift };
         }
 
         self.k_val.fill(0.0);
@@ -479,6 +496,9 @@ pub struct CondensedAugSystemSolver {
     disabled: bool,
     /// The next matrix goes to `full` (a quality request).
     full_next: bool,
+    /// `full` found the current matrix singular after a solve with it was
+    /// accepted. `disabled` takes effect from the next matrix.
+    hidden_singular: bool,
     neg_evals: Index,
     last_status: ESymSolverStatus,
     stats: CondensedSummary,
@@ -501,6 +521,7 @@ impl CondensedAugSystemSolver {
             active: Active::None,
             disabled: false,
             full_next: false,
+            hidden_singular: false,
             neg_evals: 0,
             last_status: ESymSolverStatus::FatalError,
             stats: CondensedSummary::default(),
@@ -532,6 +553,18 @@ impl CondensedAugSystemSolver {
         if let Some(mut g) = self.summary_sink.as_ref().and_then(|s| s.lock().ok()) {
             g.condensed = Some(self.stats.clone());
         }
+    }
+
+    /// Fall back permanently.
+    fn disable(&mut self, why: &str) {
+        tracing::warn!(
+            target: "pounce::kkt",
+            fallbacks = self.stats.n_fallbacks, factors = self.stats.n_factors, why,
+            "condensed KKT is off; staying with the full-space solver"
+        );
+        self.disabled = true;
+        self.stats.disabled = true;
+        self.publish();
     }
 
     /// Pin the pattern if it changed. `false` disables condensing.
@@ -576,9 +609,10 @@ impl CondensedAugSystemSolver {
             .multi_solve(&self.sys.k_val, false, 1, b, false, 0)
     }
 
-    /// Expand the condensed solution `dx` and refine it. `None` when the
-    /// residual does not reach [`REFINE_ACCEPT`].
-    fn refine(&mut self, rhs: &[Number], dx: &[Number]) -> Option<Vec<Number>> {
+    /// Expand the condensed solution `dx` and refine it. Returns the best
+    /// solution found and whether its residual reached [`REFINE_ACCEPT`];
+    /// `None` when a back-solve failed.
+    fn refine(&mut self, rhs: &[Number], dx: &[Number]) -> Option<(Vec<Number>, bool)> {
         let mut sol = vec![0.0; rhs.len()];
         self.sys.expand_add(dx, rhs, &mut sol);
         let norm_rhs = norm_inf(rhs);
@@ -605,7 +639,7 @@ impl CondensedAugSystemSolver {
             self.sys.expand_add(&b, &res, &mut trial);
             let trial_res = self.sys.residual(rhs, &trial);
             let r = ratio(&trial, &trial_res);
-            if !(r < best) {
+            if r >= best || r.is_nan() {
                 break;
             }
             let stalled = r > 0.5 * best;
@@ -617,11 +651,10 @@ impl CondensedAugSystemSolver {
         if best > REFINE_ACCEPT {
             tracing::debug!(
                 target: "pounce::kkt", residual = best,
-                "condensed solve did not refine; using the full-space solver"
+                "condensed solve did not refine"
             );
-            return None;
         }
-        Some(sol)
+        Some((sol, best <= REFINE_ACCEPT))
     }
 
     fn pack(&self, rhs: &AugSysRhs<'_>) -> Vec<Number> {
@@ -684,6 +717,13 @@ impl CondensedAugSystemSolver {
             );
             return None;
         }
+        if status == ESymSolverStatus::WrongInertia && self.sys.shifted {
+            tracing::debug!(
+                target: "pounce::kkt",
+                "wrong inertia of a shifted matrix; asking the full-space solver"
+            );
+            return None;
+        }
         let m = self.sys.n_c + self.sys.n_s;
         let neg = if self.linsol.provides_inertia() {
             self.linsol.number_of_neg_evals()
@@ -693,11 +733,56 @@ impl CondensedAugSystemSolver {
         self.neg_evals = m as Index + neg;
         self.publish_inertia(coeffs, neg as usize, m);
         if status == ESymSolverStatus::Success {
-            let full = self.refine(&packed, &dx)?;
+            let (full, converged) = self.refine(&packed, &dx)?;
+            if !converged {
+                return None;
+            }
             self.unpack(&full, sol);
             self.active = Active::Condensed;
         }
         Some(status)
+    }
+
+    /// Another right-hand side for the matrix the condensed factor holds.
+    ///
+    /// When it does not refine, or the caller asked for better quality, the
+    /// same matrix is factored full-space. If *that* is singular the equality
+    /// rows are dependent, which the shift had hidden. The condensed step is
+    /// then kept: the caller regularizes on `solve`'s verdict only, and would
+    /// drop the whole direction on a `Singular` from here.
+    fn resolve_condensed(
+        &mut self,
+        coeffs: &AugSysCoeffs<'_>,
+        rhs: &AugSysRhs<'_>,
+        sol: &mut AugSysSol<'_>,
+    ) -> ESymSolverStatus {
+        let want_full = std::mem::take(&mut self.full_next);
+        let packed = self.pack(rhs);
+        let mut dx = self.sys.condense_rhs(&packed);
+        let best = if self.backsolve(&mut dx) == ESymSolverStatus::Success {
+            self.refine(&packed, &dx)
+        } else {
+            None
+        };
+        let good = best.as_ref().is_some_and(|b| b.1) && !want_full;
+        if !good && !self.hidden_singular {
+            self.stats.n_fallbacks += 1;
+            let st = self.full.solve(coeffs, rhs, sol, false, 0);
+            if st != ESymSolverStatus::Singular {
+                self.active = Active::Full;
+                self.publish();
+                return st;
+            }
+            self.hidden_singular = true;
+        }
+        self.publish();
+        match best {
+            Some((v, _)) => {
+                self.unpack(&v, sol);
+                ESymSolverStatus::Success
+            }
+            None => ESymSolverStatus::Singular,
+        }
     }
 
     fn publish_inertia(&self, coeffs: &AugSysCoeffs<'_>, neg: usize, m: usize) {
@@ -770,9 +855,10 @@ impl AugSystemSolver for CondensedAugSystemSolver {
         if self.uses_full() {
             return self.full.increase_quality();
         }
-        self.active = Active::None;
-        self.full_next = true;
-        true
+        // Nothing better exists for a matrix the full-space solver found
+        // singular; the caller then regularizes.
+        self.full_next = !self.hidden_singular;
+        self.full_next
     }
 
     fn last_solve_status(&self) -> ESymSolverStatus {
@@ -804,7 +890,11 @@ impl AugSystemSolver for CondensedAugSystemSolver {
         num_neg_evals: Index,
     ) -> ESymSolverStatus {
         self.active = Active::None;
-        if !self.disabled {
+        if std::mem::take(&mut self.hidden_singular) {
+            self.disable("the equality rows are dependent");
+        }
+        let mut try_condensed = !self.disabled;
+        if try_condensed {
             let full_next = std::mem::take(&mut self.full_next);
             if !self.pin(coeffs) {
                 self.disabled = true;
@@ -819,13 +909,8 @@ impl AugSystemSolver for CondensedAugSystemSolver {
                 self.stats.n_fallbacks += 1;
                 let n = self.stats.n_fallbacks;
                 if n >= MIN_STRIKES && 4 * n > self.stats.n_factors {
-                    tracing::warn!(
-                        target: "pounce::kkt",
-                        fallbacks = n, factors = self.stats.n_factors,
-                        "condensed KKT keeps falling back; staying with the full-space solver"
-                    );
-                    self.disabled = true;
-                    self.stats.disabled = true;
+                    self.disable("it keeps falling back");
+                    try_condensed = false;
                 }
                 self.publish();
             }
@@ -834,6 +919,11 @@ impl AugSystemSolver for CondensedAugSystemSolver {
         self.last_status = self
             .full
             .solve(coeffs, rhs, sol, check_neg_evals, num_neg_evals);
+        // Dependent equality rows. The shift hides them from `K`, so its
+        // verdicts mean nothing until they are gone, which is rare.
+        if try_condensed && self.sys.shifted && self.last_status == ESymSolverStatus::Singular {
+            self.disable("the equality rows are dependent");
+        }
         self.last_status
     }
 
@@ -846,28 +936,7 @@ impl AugSystemSolver for CondensedAugSystemSolver {
         self.last_status = match self.active {
             Active::Full => self.full.resolve(coeffs, rhs, sol),
             Active::None => return self.solve(coeffs, rhs, sol, false, 0),
-            Active::Condensed => {
-                let packed = self.pack(rhs);
-                let mut dx = self.sys.condense_rhs(&packed);
-                let refined = if self.backsolve(&mut dx) == ESymSolverStatus::Success {
-                    self.refine(&packed, &dx)
-                } else {
-                    None
-                };
-                match refined {
-                    Some(v) => {
-                        self.unpack(&v, sol);
-                        self.publish();
-                        ESymSolverStatus::Success
-                    }
-                    // This right-hand side is beyond the condensed factor:
-                    // factor the same matrix full-space and stay there.
-                    None => {
-                        self.full_next = true;
-                        return self.solve(coeffs, rhs, sol, false, 0);
-                    }
-                }
-            }
+            Active::Condensed => self.resolve_condensed(coeffs, rhs, sol),
         };
         self.last_status
     }
@@ -1063,24 +1132,45 @@ mod tests {
         assert_eq!(st, ESymSolverStatus::Success);
         assert_close(&x, &c.run(&mut std, 1.0, false).1);
         assert_eq!(cond.stats().n_fallbacks, 0);
-        assert_eq!(cond.stats().n_refinement_steps, 0);
+        assert!(cond.stats().n_refinement_steps <= 1, "no shift to undo");
     }
 
+    /// Exact elimination: the condensed verdict stands on its own.
     #[test]
     fn reports_the_full_space_inertia_when_it_is_wrong() {
-        let c = case(-4.0);
+        let mut c = case(-4.0);
+        c.d_c = Some(vector(&[0.3, 2.0]));
         let (mut cond, mut std) = (condensed(), full());
+        for s in [&mut cond as &mut dyn AugSystemSolver, &mut std] {
+            assert_eq!(c.run(s, 1.0, false).0, ESymSolverStatus::WrongInertia);
+            assert_eq!(s.number_of_neg_evals(), 5);
+        }
+        assert_eq!((cond.stats().n_factors, cond.stats().n_fallbacks), (1, 0));
+    }
+
+    /// Shifted elimination: `K` can be indefinite where the reduced Hessian is
+    /// not, so the full-space solver decides. Here it agrees, then disagrees.
+    #[test]
+    fn a_shifted_inertia_verdict_is_confirmed_full_space() {
+        let c = case(-4.0);
+        let mut cond = condensed();
         assert_eq!(
             c.run(&mut cond, 1.0, false).0,
             ESymSolverStatus::WrongInertia
         );
-        assert_eq!(
-            c.run(&mut std, 1.0, false).0,
-            ESymSolverStatus::WrongInertia
-        );
         assert_eq!(cond.number_of_neg_evals(), 5);
-        assert_eq!(std.number_of_neg_evals(), 5);
-        assert_eq!(cond.stats().n_fallbacks, 0);
+        assert_eq!((cond.stats().n_factors, cond.stats().n_fallbacks), (1, 1));
+
+        // Curvature -1e9 along x1, which the equality x1 = r pins: `K` has
+        // `-1e9 + 1/1e-8 < 0` there although the reduced Hessian is positive.
+        let mut c = case(4.0);
+        c.d_x = vector(&[-1e9, 0.0, 0.0, 0.0]);
+        c.j_c = jacobian(2, 4, &[(1, 1, 1.0), (2, 2, 1.0)]);
+        let mut cond = condensed();
+        let (st, x) = c.run(&mut cond, 1.0, false);
+        assert_eq!(st, ESymSolverStatus::Success);
+        assert_close(&x, &c.run(&mut full(), 1.0, false).1);
+        assert_eq!((cond.stats().n_factors, cond.stats().n_fallbacks), (1, 1));
     }
 
     /// Two copies of a row with different right-hand sides: the shifted system
@@ -1182,6 +1272,49 @@ mod tests {
             let s = cond.stats();
             assert_eq!((s.n_factors, s.n_fallbacks), (2, fallbacks));
         }
+    }
+
+    fn with_singular_full(singular: usize) -> CondensedAugSystemSolver {
+        let flaky = Flaky {
+            inner: FeralSolverInterface::new(),
+            singular,
+        };
+        let full = StdAugSystemSolver::new(TSymLinearSolver::new(Box::new(flaky), None, false));
+        CondensedAugSystemSolver::new(full, backend())
+    }
+
+    /// The caller answers a `Singular` from `solve` with `δ_c`, so it gets
+    /// one, and condensing ends: the shift would hide the next one.
+    #[test]
+    fn a_singular_full_space_verdict_ends_condensing() {
+        let c = case(-4.0);
+        let mut cond = with_singular_full(1);
+        assert_eq!(c.run(&mut cond, 1.0, false).0, ESymSolverStatus::Singular);
+        assert!(cond.stats().disabled);
+        let c = case(4.0);
+        assert_eq!(c.run(&mut cond, 1.0, false).0, ESymSolverStatus::Success);
+        assert_eq!((cond.stats().n_factors, cond.stats().n_fallbacks), (1, 1));
+    }
+
+    /// The caller drops the whole direction on a `Singular` from `resolve`,
+    /// so there the condensed step stands and the next matrix goes full-space.
+    #[test]
+    fn a_singularity_found_on_resolve_keeps_the_condensed_step() {
+        let c = case(4.0);
+        let mut cond = with_singular_full(1);
+        c.run(&mut cond, 1.0, false);
+        assert!(cond.increase_quality());
+        let want = c.run(&mut full(), -3.0, false).1;
+        for _ in 0..2 {
+            let (st, x) = c.run(&mut cond, -3.0, true);
+            assert_eq!(st, ESymSolverStatus::Success);
+            assert_close(&x, &want);
+        }
+        assert_eq!((cond.stats().n_factors, cond.stats().n_fallbacks), (1, 1));
+        assert!(!cond.increase_quality(), "nothing better to offer");
+        c.run(&mut cond, 1.0, false);
+        assert!(cond.stats().disabled);
+        assert_eq!(cond.stats().n_factors, 1);
     }
 
     #[test]

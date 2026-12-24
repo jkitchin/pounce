@@ -74,3 +74,32 @@ fn limited_memory_ignores_it() {
     );
     assert!(r["linear_solver"].get("condensed").is_none());
 }
+
+/// AC-OPF on `case14_ieee` in the equivalent-circuit formulation (`grid_ecf`),
+/// whose equality rows become dependent near the solution. The dual shift hid
+/// that, the step was dropped when a later solve found out, and the run took
+/// 125 to 1457 iterations where the augmented path takes 18.
+#[test]
+fn dependent_equality_rows_keep_the_augmented_path() {
+    let aug = solve("dep_aug", "acopf_ecf_case14.nl", &[]);
+    let cond = solve("dep_cond", "acopf_ecf_case14.nl", &["kkt_system=condensed"]);
+    let c = &cond["linear_solver"]["condensed"];
+    assert!(c["n_factors"].as_u64().expect("condensed ran") > 0, "{c}");
+    assert_eq!(aug["solution"]["status"], "SolveSucceeded");
+    assert_eq!(cond["solution"]["status"], "SolveSucceeded");
+    let it = |r: &serde_json::Value| r["statistics"]["iteration_count"].as_u64().unwrap();
+    assert!(it(&cond) <= it(&aug) + 5, "{} vs {}", it(&cond), it(&aug));
+}
+
+/// Only inequality rows, so the elimination is exact. Refined to `1e-10` only,
+/// this took three solves (102, 84 and 87 iterations) instead of one.
+#[test]
+fn an_ill_conditioned_inequality_model_needs_no_rescue() {
+    let r = solve("cresc4", "cresc4.nl", &["kkt_system=condensed"]);
+    let c = &r["linear_solver"]["condensed"];
+    assert!(c["n_factors"].as_u64().expect("condensed ran") > 0, "{c}");
+    assert_eq!(c["n_fallbacks"], 0);
+    assert_eq!(r["solution"]["status"], "SolveSucceeded");
+    let n = r["statistics"]["iteration_count"].as_u64().unwrap();
+    assert!(n <= 75, "{n} iterations");
+}

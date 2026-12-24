@@ -2873,12 +2873,14 @@ is absent, the partition was refused — the log says why.
 
 `kkt_system=condensed` (experimental; default `augmented`) eliminates the
 slacks and constraint multipliers before factorizing. The matrix left has one
-row per variable and is positive definite at a good iterate. It helped on a
-78 484-bus AC optimal power flow (1.34x) and on four models with only
-inequality rows (1.7x to 3x). On equality-constrained control and PDE models it was mostly
-slower, and degenerate models can lose a verdict they get by default: see
-[`dev-notes/acopf-78484-condensed-kkt.md`](https://github.com/jkitchin/pounce/blob/main/dev-notes/acopf-78484-condensed-kkt.md)
-for measurements, and time it on your own model.
+row per variable and is positive definite at a good iterate.
+
+It pays off mostly on models with only inequality rows, and most when they have
+many more rows than variables: 1.5x to 2.1x on four such models. With equality
+rows the gain is smaller and often absent, and it can be slower. Compare it with
+`feral_refine=no` as well as with the defaults, since that option alone is often
+as fast. Measurements are in
+[`dev-notes/acopf-78484-condensed-kkt.md`](https://github.com/jkitchin/pounce/blob/main/dev-notes/acopf-78484-condensed-kkt.md).
 
 Inequality rows are eliminated exactly. Equality rows need a dual shift of
 1e-8, whose error is removed by iterative refinement against the unshifted
@@ -2886,9 +2888,14 @@ system; FERAL's own refinement (`feral_refine`) is off for the condensed
 matrix. POUNCE factors the augmented system instead
 
 - for one matrix, when the condensed form cannot be factored or refined to a
-  relative residual of 1e-8, or when better quality is asked for;
+  relative residual of 1e-10, when a shifted matrix has the wrong inertia, or
+  when better quality is asked for;
 - for the rest of the solve, when a dense constraint row would fill the
-  condensed matrix, or when single-matrix fallbacks keep happening.
+  condensed matrix, when the equality rows turn out to be linearly dependent, or
+  when single-matrix fallbacks keep happening.
+
+The steps are not bit-identical to the default's, so a sensitive nonconvex model
+can take a different path, or reach a different local optimum.
 
 It applies to the interior-point method and its restoration phase with the
 exact Hessian. L-BFGS runs, a declared block or Schur partition, and registered
