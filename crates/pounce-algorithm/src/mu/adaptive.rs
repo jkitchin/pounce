@@ -1083,8 +1083,20 @@ impl MuUpdate for AdaptiveMuUpdate {
                 // Nor is the LOQO step below: with evenly balanced pairs
                 // (always so with one pair) its sigma is 0, μ drops to
                 // `mu_min`, and the guard fires on that. Measured with
-                // probing on 158 fixtures, both Hessian legs: 14 more solve
-                // and none is lost; with the LOQO step, 11 and 3.
+                // probing on 158 fixtures, both Hessian legs, against the
+                // parent commit: strict Optimal 230 -> 240 of 316 legs and
+                // no leg fails that solved before; `hs71_obj1e8` (L-BFGS) is
+                // relabelled Optimal -> Acceptable at a point with a lower
+                // dual infeasibility. With the LOQO step, 11 more solve and
+                // 3 are lost.
+                //
+                // Turning the guard off also turns off its `Recenter` action
+                // below, which answers a high ratio at a feasible iterate
+                // with a centering step and cannot loop. That is deliberate:
+                // turning it off only at infeasible iterates, so `Recenter`
+                // survives, changed no verdict on the same 316 legs and was
+                // slower where it moved (square_flowsheet_resto 32 -> 71,
+                // circle_parabola_t0p5 179 -> 213 iterations).
                 if ratio_high && guard_just_restored {
                     self.probing_guard_off = true;
                     if std::env::var("POUNCE_DBG_ORACLE").is_ok() {
