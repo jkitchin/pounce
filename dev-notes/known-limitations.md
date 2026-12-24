@@ -2873,3 +2873,30 @@ the first, set its two small coefficients to `s = 1` and add
 `S4 3 scaling_factor` with three ones. The callback case is pinned, as it
 stands, by `limited_memory_never_calls_a_callback_hessian`. Then sweep both
 legs: only `nonconvex_qp_ineq` on L-BFGS should move.
+
+## `mu_oracle=probing`: PGLib `case30000_goc__sad` crawls on short steps (gh#1437)
+
+### What is wrong, and how big
+
+gh#1437's restoration loop is fixed, and this model no longer ends in a false
+`Infeasible_Problem_Detected`. It still does not solve with
+`mu_strategy=adaptive mu_oracle=probing`: 596 iterations in 1600 s, stopped by
+the wall clock. The default options solve it.
+
+No restoration is involved. From about iteration 130 on, `inf_pr` stays near
+`1e-3` and μ near `1e-3` to `1e-4` while most step lengths are between `0.004`
+and `0.07`. The objective is still falling when time runs out (`1.313e6`).
+
+### What was tried
+
+- `probing_iterate_quality_factor=0` (no guard at all) does not solve it
+  either, before or after the fix: over 1245 iterations in 660 s, per the
+  issue.
+- The same options on the model rebuilt in scaled variables solve it in 198
+  iterations, also per the issue. That points at scaling, not at the guard.
+
+### How to tell whether a fix works
+
+Export the model with the script in gh#1437 and run it with the two options
+above; expect `Optimal Solution Found`. `case10000_goc` (68 iterations) and
+`case30000_goc` (233) must still solve.

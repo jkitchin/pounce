@@ -9,6 +9,17 @@ changes.
 
 ## [Unreleased]
 
+### Fixed
+- `mu_oracle=probing`: the iterate-quality guard no longer loops through
+  restoration (gh#1437). It could ask for a restoration that did not help and
+  then ask again before taking a step; after ten rounds the solve ended
+  `Error_In_Step_Computation`, or `Infeasible_Problem_Detected` on a feasible
+  model. The guard now turns off for the rest of the solve when its
+  restoration does not help, and it no longer runs before the first barrier
+  parameter is chosen. PGLib-OPF `case10000_goc` now solves in 68 iterations
+  and `case30000_goc` in 233. Only `mu_oracle=probing` is affected, which
+  includes `mehrotra_algorithm=yes`.
+
 ## [0.24.1] - 2026-12-23
 
 ### Fixed

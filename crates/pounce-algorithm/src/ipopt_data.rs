@@ -153,6 +153,13 @@ pub struct IpoptData {
     /// counterpart. See pounce#58.
     pub request_resto: bool,
 
+    /// The main loop answered [`Self::request_resto`] with a restoration,
+    /// and no μ update has run since. The next one consumes it: if the
+    /// guard would still fire there, no step was taken in between and the
+    /// restoration did not help, so the guard turns off (gh#1437). Not set when no restoration phase
+    /// is configured, where the loop steps on instead.
+    pub mu_guard_resto_done: bool,
+
     /// How long this solve has sat at a constraint violation it could
     /// not get below (gh#661, gh#664). Fed once per outer iteration from
     /// the `inf_pr` the iteration output already computes.
@@ -306,6 +313,7 @@ impl IpoptData {
             objective_noise_limited: false,
             stall_iters: 0,
             request_resto: false,
+            mu_guard_resto_done: false,
             inf_pr_floor: InfPrFloor::default(),
             warm_start_diagnostics: None,
             curr_from_crossover: false,

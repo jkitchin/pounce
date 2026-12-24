@@ -61,6 +61,10 @@ pub enum AdaptiveMuKktNorm {
 /// `tol`. The builder overwrites it with the caller's `tol` (gh#986 review).
 const PROBING_GUARD_FEASIBLE_TOL: Number = 1e-8;
 
+/// `curr_mu` as [`MuUpdate::initialize`] leaves it, before any update has
+/// chosen a μ (upstream `IpAdaptiveMuUpdate.cpp:246`).
+const PLACEHOLDER_MU: Number = 1.0;
+
 /// What the probing iterate-quality guard does with an iterate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbingGuardAction {
@@ -174,8 +178,11 @@ pub struct AdaptiveMuUpdate {
     /// iterate out of the convergence neighborhood. This guard
     /// short-circuits that case: when `curr_avrg_compl / curr_mu >
     /// probing_iterate_quality_factor`, we signal restoration via
-    /// [`IpoptData::request_resto`] and keep μ unchanged. Set to 0 or
-    /// any non-positive value to disable.
+    /// [`IpoptData::request_resto`] and keep μ unchanged. The guard does
+    /// not run before the first μ is chosen, and turns itself off for the
+    /// rest of the solve when a restoration it requested does not cure
+    /// what it fired on (gh#1437). Set to 0 or any non-positive value to
+    /// disable.
     pub probing_iterate_quality_factor: Number,
 
     /// Scaled max-norm primal infeasibility at or below which the probing
@@ -247,6 +254,14 @@ pub struct AdaptiveMuUpdate {
     /// slacks → zero complementarity) and the later `clamp(mu_min,
     /// mu_max)` panics with `min > max`.
     no_bounds: bool,
+    /// Whether an update has run since [`MuUpdate::initialize`]. Until then
+    /// `curr_mu` may still be [`PLACEHOLDER_MU`], which the probing
+    /// iterate-quality guard must not compare against (gh#1437).
+    updated_once: bool,
+    /// The probing iterate-quality guard fired again straight after a
+    /// restoration it had requested, so it stays off for the rest of this
+    /// solve (gh#1437).
+    probing_guard_off: bool,
 }
 
 impl Default for AdaptiveMuUpdate {
@@ -300,6 +315,8 @@ impl Default for AdaptiveMuUpdate {
             filter: Filter::new(),
             accepted_point: None,
             no_bounds: false,
+            updated_once: false,
+            probing_guard_off: false,
         }
     }
 }
@@ -675,7 +692,7 @@ impl MuUpdate for AdaptiveMuUpdate {
         // (PFIT3: upstream iter 0 oracle picked μ=1.6e-6, pounce was
         // stuck at μ=0.1, producing different iter-1 trial point).
         let mut d = data.borrow_mut();
-        d.curr_mu = 1.0;
+        d.curr_mu = PLACEHOLDER_MU;
         d.curr_tau = 0.0;
         drop(d);
         self.free_mu_mode = true;
@@ -691,6 +708,8 @@ impl MuUpdate for AdaptiveMuUpdate {
         self.mu_max = -1.0;
         // Reset no-bounds detection on re-solve.
         self.no_bounds = false;
+        self.updated_once = false;
+        self.probing_guard_off = false;
         // Both mode-pinning mechanisms are per-solve state, and
         // `initialize` is what a re-solve calls. Carrying either across
         // would let the first solve's history pin the second one before
@@ -795,6 +814,13 @@ impl MuUpdate for AdaptiveMuUpdate {
             d.tiny_step_flag = false;
             out
         };
+
+        // Both consumed here, on every path, so neither outlives the update
+        // it describes. A restoration solve overwrites the placeholder with
+        // its own starting μ after `initialize`; that one is a real μ.
+        let mu_chosen =
+            std::mem::replace(&mut self.updated_once, true) || curr_mu != PLACEHOLDER_MU;
+        let guard_just_restored = std::mem::take(&mut data.borrow_mut().mu_guard_resto_done);
 
         // NB: do NOT short-circuit at iter_count==0. Upstream's
         // `UpdateBarrierParameter` runs the oracle at iter 0 (the
@@ -1030,11 +1056,46 @@ impl MuUpdate for AdaptiveMuUpdate {
                 // signalling restoration and keeping μ unchanged; the
                 // main loop in `ipopt_alg.rs` consumes the flag
                 // before the search-direction step.
-                let guard_fired = Self::probing_iterate_guard_fires(
-                    self.probing_iterate_quality_factor,
-                    curr_mu,
-                    avrg_compl,
-                );
+                //
+                // gh#1437: not before a μ has been chosen. The placeholder
+                // says nothing about the iterate, and at the starting point
+                // `avrg_compl` is just the bound slacks times the initial
+                // multipliers, so wide bounds alone tripped the guard
+                // (PGLib case10000_goc: 3.8e4). Upstream runs the oracle
+                // there.
+                let ratio_high = mu_chosen
+                    && Self::probing_iterate_guard_fires(
+                        self.probing_iterate_quality_factor,
+                        curr_mu,
+                        avrg_compl,
+                    );
+                // gh#1437: restoration leaves `curr_mu` alone and need not
+                // lower the complementarity. When the guard would fire again
+                // with no step since the restoration it asked for, its remedy
+                // does not work on this model. Asking again looped until the
+                // no-outer-progress limit in `ipopt_alg.rs` ended the solve
+                // as `Error_In_Step_Computation` or a false
+                // `Infeasible_Problem_Detected`, so let the oracle run, for
+                // the rest of the solve.
+                //
+                // Skipping only this one firing is not enough: the guard
+                // returns one step later and the cycle just gains a step.
+                // Nor is the LOQO step below: with evenly balanced pairs
+                // (always so with one pair) its sigma is 0, μ drops to
+                // `mu_min`, and the guard fires on that. Measured with
+                // probing on 158 fixtures, both Hessian legs: 14 more solve
+                // and none is lost; with the LOQO step, 11 and 3.
+                if ratio_high && guard_just_restored {
+                    self.probing_guard_off = true;
+                    if std::env::var("POUNCE_DBG_ORACLE").is_ok() {
+                        tracing::debug!(target: "pounce::mu",
+                            "[PN_PROBE_GUARD] iter={} ratio={:.3e} straight after the requested restoration → guard off",
+                            iter_count,
+                            avrg_compl / curr_mu,
+                        );
+                    }
+                }
+                let guard_fired = ratio_high && !self.probing_guard_off;
                 // gh#986 item 5. Restoration is the remedy for an iterate the
                 // oracle's `sigma * mu_curr` would throw out of the convergence
                 // neighborhood *because it is infeasible* (arki0012). At an
