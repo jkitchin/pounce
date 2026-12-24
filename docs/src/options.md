@@ -2873,10 +2873,12 @@ is absent, the partition was refused — the log says why.
 
 `kkt_system=condensed` (experimental; default `augmented`) eliminates the
 slacks and constraint multipliers before factorizing. The matrix left has one
-row per variable and is positive definite at a good iterate. It pays when the
-rows are short and numerous, as in AC optimal power flow: see
+row per variable and is positive definite at a good iterate. It helped on a
+78 484-bus AC optimal power flow (1.34x) and on a model with only inequality
+rows (2x). On equality-constrained control and PDE models it was level or
+slower, and degenerate models can lose a verdict they get by default: see
 [`dev-notes/acopf-78484-condensed-kkt.md`](https://github.com/jkitchin/pounce/blob/main/dev-notes/acopf-78484-condensed-kkt.md)
-for timings.
+for measurements, and time it on your own model.
 
 Inequality rows are eliminated exactly. Equality rows need a dual shift of
 1e-8, whose error is removed by iterative refinement against the unshifted
