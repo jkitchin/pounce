@@ -1879,10 +1879,12 @@ where
 /// without the constraint the released direction is measurably wrong:
 /// on a two-variable QP the free direction after a release came back
 /// [1.154, 0.194] against the analytic [1.227, 0.454].
-/// A bound the classifier could not call active or inactive at the
-/// base point: variable on the bound with a multiplier of the same
-/// order as the slack, both order sqrt(mu). The solution map has a
-/// kink there, and no single linear step is right for both sides.
+/// A bound the classifier labeled weakly active or ambiguous at the
+/// base point. A weakly active bound has the variable on the bound
+/// with a multiplier of the same order as the slack, both order
+/// sqrt(mu). The solution map has a kink there, and no single linear
+/// step is right for both sides. An ambiguous bound may be a kink on a
+/// coupled coordinate (gh#763) or an inactive bound with a small slack.
 #[derive(Clone, Copy, Debug)]
 pub struct WeakBound {
     /// Bound-multiplier row in the compound KKT vector.
@@ -1891,6 +1893,12 @@ pub struct WeakBound {
     pub var_row: usize,
     /// `true` when the bound is the variable's lower bound.
     pub lower: bool,
+    /// `true` when the classifier labeled the bound [`AMBIGUOUS`],
+    /// `false` when it labeled it [`WEAKLY_ACTIVE`].
+    ///
+    /// [`AMBIGUOUS`]: crate::activity::AMBIGUOUS
+    /// [`WEAKLY_ACTIVE`]: crate::activity::WEAKLY_ACTIVE
+    pub ambiguous: bool,
 }
 
 /// Which operator a caller wants the walk's Schur pin applied to.

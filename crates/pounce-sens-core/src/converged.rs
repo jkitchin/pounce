@@ -1472,11 +1472,11 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         Ok((d[..n_x].to_vec(), held, work))
     }
 
-    /// The bounds the activity classifier could not call at the base
-    /// point: on the bound with a multiplier of the same order as the
-    /// slack. Each entry is a bound row present in the held
-    /// factorization, with the side taken from the smaller slack,
-    /// which is the only side an ambiguous label can come from.
+    /// The bounds the activity classifier labeled weakly active or
+    /// ambiguous at the base point, each with the label it got. Each
+    /// entry is a bound row present in the held factorization, with
+    /// the side taken from the smaller slack, which is the only side an
+    /// ambiguous label can come from.
     ///
     /// Both [`WEAKLY_ACTIVE`] and [`AMBIGUOUS`] count as weak here,
     /// deliberately: the ambiguous class contains genuine kinks whose
@@ -1552,6 +1552,7 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
                     row: br.row,
                     var_row,
                     lower,
+                    ambiguous: st == AMBIGUOUS,
                 });
             }
         }

@@ -469,11 +469,11 @@ impl PySolver {
         ))
     }
 
-    /// The weakly active bounds at the converged base point, as
-    /// `(var_row, lower)` pairs: on the bound with a multiplier of the
-    /// same order as the slack, the classifier's WEAKLY_ACTIVE and
-    /// AMBIGUOUS labels. Empty when the base point is clean. Requires
-    /// `bound_relax_factor=0`, like `classify_activity`.
+    /// The weakly active and ambiguous bounds at the converged base
+    /// point, as `(var_row, lower)` pairs. Empty when the base point is
+    /// clean. Requires `bound_relax_factor=0`, like
+    /// `classify_activity`. `weakly_active_bounds_labeled` returns the
+    /// same bounds with the label each one got.
     ///
     /// Taking both labels is deliberate. The ambiguous class contains
     /// genuine kinks whose coordinate is coupled to a neighbour —
@@ -490,6 +490,24 @@ impl PySolver {
         })?;
         let weak = s.inner.weakly_active_bounds().map_err(solver_error_to_py)?;
         Ok(weak.iter().map(|w| (w.var_row as i64, w.lower)).collect())
+    }
+
+    /// The bounds `weakly_active_bounds` returns, as
+    /// `(var_row, lower, ambiguous)` triples. `ambiguous` is `False`
+    /// for a bound the classifier labeled WEAKLY_ACTIVE, on the bound
+    /// with a multiplier of the same order as the slack, and `True` for
+    /// one it labeled AMBIGUOUS.
+    fn weakly_active_bounds_labeled(&self) -> PyResult<Vec<(i64, bool, bool)>> {
+        let s = self.state.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "weakly_active_bounds_labeled: no converged factor (call solve() first)",
+            )
+        })?;
+        let weak = s.inner.weakly_active_bounds().map_err(solver_error_to_py)?;
+        Ok(weak
+            .iter()
+            .map(|w| (w.var_row as i64, w.lower, w.ambiguous))
+            .collect())
     }
 
     /// `parametric_step_bounded` with the weak-row decision
