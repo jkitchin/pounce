@@ -2891,15 +2891,13 @@ most step lengths are between `0.004` and `0.07`.
 
 ### Workaround
 
-Add either option; both reach `1.30997e6`, as the default options do:
+Add one option; each reaches `1.30997e6`, as the default options do:
 
+- `mu_max=1`: 163 iterations. Up to 0.24.1 this option was ignored under
+  `mu_strategy=adaptive`; use one of the next two there.
 - `mu_max_fact=2e-5` (caps μ near 1 on this model): 203 iterations.
 - `bound_mult_init_val=1e-4`: 221 iterations. `1e-2` is not enough: it had
   not converged after 278.
-
-`mu_max=1` should do the same as the first but has no effect:
-`AdaptiveMuUpdate::initialize` resets `mu_max` to its unset value, so a value
-set by the user is ignored.
 
 ### What was tried
 
