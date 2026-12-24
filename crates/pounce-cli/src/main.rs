@@ -726,13 +726,27 @@ fn real_main() -> ExitCode {
                     // functions that `$AMPLFUNC` cannot resolve is a load
                     // error like any other, not a panic (gh#1069).
                     let t_build = std::time::Instant::now();
-                    let nl_tnlp = match nl_reader::NlTnlp::try_new(prob) {
+                    let mut nl_tnlp = match nl_reader::NlTnlp::try_new(prob) {
                         Ok(t) => t,
                         Err(e) => {
                             eprintln!("pounce: failed to load {}: {e}", path.display());
                             return ExitCode::from(2);
                         }
                     };
+                    // gh#1440: the trees are taped now, and only FBBT still
+                    // reads them. On a 78k-bus AC OPF they are a quarter of
+                    // the live heap, so free them before the solve allocates
+                    // its own. Bad presolve options are reported below, where
+                    // the wrapper is built; keep the trees here. This thread
+                    // has the stack that deep trees need to drop (`main`).
+                    let fbbt_reads_trees =
+                        pounce_presolve::PresolveOptions::from_options_list(app.options())
+                            .map_or(true, |o| o.reads_expression_trees());
+                    if !fbbt_reads_trees {
+                        let trees = nl_tnlp.drop_expression_trees();
+                        tracing::debug!(target: "pounce::nl", count = trees.len(),
+                            "freed the model's expression trees");
+                    }
                     // Reported apart from the parse (gh#1255): on a large
                     // model the tape build is a comparable cost of its own.
                     let build_elapsed = t_build.elapsed().as_secs_f64();

@@ -844,6 +844,19 @@ fn solve_loaded_with(
         Ok(o) => o,
         Err(e) => return serde_json::json!({ "error": format!("presolve setup failed: {e}") }),
     };
+    // gh#1440: only FBBT reads the model's expression trees once it is
+    // loaded, and they are a large part of the 4 GB a wasm instance has. The
+    // options first arrive here, so the first solve that does not run FBBT
+    // frees them, before it allocates anything of its own. They cannot be
+    // rebuilt, so a later solve that wants FBBT has to reload the model.
+    if !presolve_opts.reads_expression_trees() {
+        drop(tnlp.borrow_mut().drop_expression_trees());
+    } else if tnlp.borrow().expression_trees_dropped() {
+        return serde_json::json!({ "error":
+            "presolve_fbbt=yes needs the model's expression trees, which an earlier solve \
+             without it freed to save memory; load the model again and solve with \
+             presolve_fbbt=yes first" });
+    }
     let presolve = presolve_opts.enabled.then(|| {
         app.set_presolve_already_applied(true);
         Rc::new(RefCell::new(
@@ -1530,6 +1543,45 @@ mod tests {
         let ptr = unsafe { pounce_solve(opts.as_ptr(), opts.len()) };
         let s = take_payload(ptr).expect("solve must return a payload");
         serde_json::from_str(&s).expect("entry points must return JSON")
+    }
+
+    /// gh#1440: a solve without FBBT frees the expression trees, FBBT before
+    /// that works, and FBBT after it is refused rather than a panic.
+    #[test]
+    fn expression_trees_are_freed_by_the_first_solve_without_fbbt() {
+        let dropped = || {
+            LOADED.with(|slot| {
+                let slot = slot.borrow();
+                slot.as_ref().unwrap().borrow().expression_trees_dropped()
+            })
+        };
+        let fbbt = "presolve yes\npresolve_fbbt yes\n";
+        // A `sin` in row 1: a body the parser keeps as a tree.
+        let nl = SIMPLE_NL.replace("C1\nn0\n", "C1\no41\nv0\n");
+        assert_ne!(nl, SIMPLE_NL);
+
+        call_load(&nl, "", "");
+        assert!(!dropped(), "loading keeps them");
+        let first = call_solve(fbbt);
+        assert!(first["error"].is_null(), "{first}");
+        assert!(!dropped(), "an FBBT solve keeps them");
+        let second = call_solve("");
+        assert!(second["error"].is_null(), "{second}");
+        assert!(dropped(), "a solve without FBBT frees them");
+        let again = call_solve("presolve yes\n");
+        assert_eq!(again["x"], call_solve("presolve yes\n")["x"]);
+
+        let refused = call_solve(fbbt);
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("load the model again"),
+            "{refused}"
+        );
+        call_load(&nl, "", "");
+        let reloaded = call_solve(fbbt);
+        assert_eq!(reloaded["x"], first["x"], "{reloaded}");
     }
 
     #[test]

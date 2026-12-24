@@ -340,6 +340,10 @@ either (`canDebug` says which) and is what
 
 - **Single-threaded.** No threads are spawned; rayon-parallel paths run
   serially. Results are unaffected.
+- **Run FBBT first.** The first solve without
+  `presolve_fbbt yes` frees the model's expression trees, which are a large
+  part of its memory. FBBT reads them, so a later solve that asks for it
+  returns an error; load the model again and solve with FBBT first.
 - **No AMPL imported functions.** A model that calls compiled-C external
   functions (`funcadd_ASL` — IDAES property packages, for instance) needs a
   dynamic loader the browser sandbox does not provide. The summary flags

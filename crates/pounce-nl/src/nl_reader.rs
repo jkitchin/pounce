@@ -1079,6 +1079,34 @@ impl NlProblem {
         self.body_expr(&self.con_nonlinear[k], "constraint")
     }
 
+    /// Whether re-parsing some recognized body would look up a `V`-segment
+    /// body: its text has a `v<i>` token with `i >= n`. Tokens are one to a
+    /// line. Anything unreadable counts as a reference.
+    fn recognized_bodies_read_cses(&self) -> bool {
+        if self.cse_bodies.is_empty() {
+            return false;
+        }
+        std::iter::once(&self.obj_nonlinear)
+            .chain(self.con_nonlinear.iter())
+            .filter_map(|b| match b {
+                NlBody::Quad(q) => Some(q),
+                NlBody::Tree(_) | NlBody::Taped(_) => None,
+            })
+            .any(|q| {
+                let Some(text) = self.src.as_deref().and_then(|s| s.get(q.src.clone())) else {
+                    return true;
+                };
+                text.lines()
+                    .filter_map(|l| l.trim_start().strip_prefix('v'))
+                    .any(|rest| {
+                        let digits = rest
+                            .find(|c: char| !c.is_ascii_digit())
+                            .map_or(rest, |end| &rest[..end]);
+                        digits.parse::<usize>().map_or(true, |i| i >= self.n)
+                    })
+            })
+    }
+
     fn body_expr<'a>(&'a self, body: &'a NlBody, what: &str) -> std::borrow::Cow<'a, Expr> {
         match body {
             NlBody::Tree(e) => std::borrow::Cow::Borrowed(e),
@@ -5588,15 +5616,27 @@ impl NlTnlp {
     /// Measured on discopt#2293's rows this was the largest single item in
     /// a nonlinear row's footprint, 544–700 B in 14 small allocations.
     ///
+    /// The `V`-segment bodies ([`NlProblem::cse_bodies`]) go too, since only
+    /// a tree or a re-parse reads them (gh#1440). A recognized body is still
+    /// re-parsed on demand after this, so they stay when one refers to them.
+    ///
     /// Returns the trees, so a caller holding deep ones can drop them on a
     /// stack sized for them (pounce#472); dropping the `Vec` frees them.
     #[must_use = "the trees are freed when the returned Vec is dropped"]
     pub fn drop_expression_trees(&mut self) -> Vec<Expr> {
         let prob = &mut self.prob;
-        std::iter::once(&mut prob.obj_nonlinear)
+        let mut trees: Vec<Expr> = std::iter::once(&mut prob.obj_nonlinear)
             .chain(prob.con_nonlinear.iter_mut())
             .filter_map(NlBody::forget_tree)
-            .collect()
+            .collect();
+        if !prob.recognized_bodies_read_cses() {
+            // Last first: a `V` body can only refer to earlier ones, so each
+            // is freed while those are still held, and a long chain of them
+            // is not one deep recursive drop.
+            let cses = std::mem::take(&mut prob.cse_bodies);
+            trees.extend(cses.into_iter().rev().map(Expr::Cse));
+        }
+        trees
     }
 
     /// Whether [`Self::drop_expression_trees`] has run on this problem —
@@ -12865,5 +12905,53 @@ mod issue1248_parse_memory_tests {
         let want = recognize_expr(&t.obj_expr()).expect("tree walk");
         assert_eq!(format!("{:?}", body.form), format!("{want:?}"));
         assert!(matches!(*t.obj_expr(), Expr::Unary(..)));
+    }
+}
+
+/// gh#1440: [`NlTnlp::drop_expression_trees`] frees the `V`-segment bodies
+/// too, unless a recognized body is re-parsed through them.
+#[cfg(test)]
+mod issue1440_drop_cses_tests {
+    use super::*;
+
+    /// One variable, `V1` = `x0²`, and two rows with the given bodies.
+    fn model(c0: &str, c1: &str) -> NlTnlp {
+        let txt = format!(
+            "g3 0 1 0\n1 2 1 0 0\n2 0\n0 0\n1 0 0\n0 0 0 1\n0 0 0 0 0\n0 0\n0 0\n0 1 0 0 0\n\
+             V1 0 0\no2\nv0\nv0\nC0\n{c0}\nC1\n{c1}\nO0 0\nn0\nr\n1 5.0\n1 5.0\nb\n3\nk0\n"
+        );
+        NlTnlp::try_new(parse_nl_text_with_quadratic(&txt, true).unwrap()).unwrap()
+    }
+
+    const SIN_CSE: &str = "o41\nv1";
+
+    fn is_quad(t: &NlTnlp, k: usize) -> bool {
+        matches!(t.problem().con_nonlinear[k], NlBody::Quad(_))
+    }
+
+    #[test]
+    fn freed_when_no_recognized_body_reads_them() {
+        // Row 1 is recognized, but mentions only the variable `v0`.
+        let mut t = model(SIN_CSE, "o2\nv0\nv0");
+        assert!(is_quad(&t, 1) && !is_quad(&t, 0));
+        let cse = Arc::downgrade(&t.problem().cse_bodies[0]);
+        let before = format!("{:?}", t.problem().con_expr(1));
+        drop(t.drop_expression_trees());
+        assert!(cse.upgrade().is_none(), "the V body is freed");
+        assert_eq!(format!("{:?}", t.problem().con_expr(1)), before);
+        let mut g = [0.0; 2];
+        assert!(t.eval_g(&[0.5], true, &mut g));
+        assert_eq!(g, [0.25_f64.sin(), 0.25]);
+    }
+
+    #[test]
+    fn kept_when_a_recognized_body_reads_them() {
+        let mut t = model(SIN_CSE, "o0\nv1\nv1");
+        assert!(is_quad(&t, 1) && !is_quad(&t, 0));
+        let before = format!("{:?}", t.problem().con_expr(1));
+        drop(t.drop_expression_trees());
+        assert!(t.expression_trees_dropped());
+        assert_eq!(t.problem().cse_bodies.len(), 1);
+        assert_eq!(format!("{:?}", t.problem().con_expr(1)), before);
     }
 }

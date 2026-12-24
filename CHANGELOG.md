@@ -28,6 +28,15 @@ changes.
   that way. With pounce-solver 0.24.1 or earlier, which has no
   `weakly_active_labeled()`, pyomo-pounce names all the bounds in one
   list as weakly active or ambiguous.
+- The CLI and the WebAssembly build free a `.nl` model's expression trees
+  before the solve, as `keep_expressions=False` does in Python (gh#1440). On
+  a 78k-bus AC OPF they were 1.0 GB of a 4.4 GB live heap. They are kept when
+  `presolve=yes presolve_fbbt=yes` will read them. In WebAssembly the first
+  solve without FBBT frees them, so a later FBBT solve of the same loaded
+  model returns an error asking to load it again.
+- `NlTnlp::drop_expression_trees` (`keep_expressions=False`) also frees the
+  model's defined variables, unless a quadratic row that can still be rebuilt
+  refers to them.
 
 ### Fixed
 - `mu_oracle=probing`: the iterate-quality guard no longer loops through
