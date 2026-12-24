@@ -1644,35 +1644,91 @@ fn a_negative_variance_is_reported() {
     }
 }
 
-/// Under `fix_relax` at `(0.3, 1.5)`, one corrector iteration takes the
-/// residual to `0.83` of where it started and a second to `9e-7`. A
-/// correction that does not halve the residual is reported, and one that
+/// Under the linear step at `(0.05, 0.4)`, one corrector iteration takes
+/// the residual to `0.64` of where it started and four take it to `3e-5`.
+/// A correction that does not halve the residual is reported, and one that
 /// reduces it by orders is not.
 #[test]
 fn a_correction_that_does_not_halve_the_residual_is_reported() {
     let s = solved(PARAMETRIC);
     let runs = over_engines!(s, |conv, x| {
         let functions = TnlpModel::new(model(PARAMETRIC));
-        [1, 2].map(|corrector_iter| {
+        [1, 4].map(|corrector_iter| {
             let o = StepOptions {
-                mode: Mode::FixRelax,
                 corrector_iter,
                 ..StepOptions::default()
             };
-            kinds(&step::solution(conv, &functions, &x, &PINS, &[0.3, 1.5], &o, true).findings)
+            kinds(&step::solution(conv, &functions, &x, &PINS, &[0.05, 0.4], &o, true).findings)
         })
     });
-    for (k, [one, two]) in runs.into_iter().enumerate() {
+    for (k, [one, four]) in runs.into_iter().enumerate() {
         assert!(
             one.contains(&"CorrectorWeak".to_string()),
             "{}: {one:?}",
             RUNS[k]
         );
         assert!(
-            !two.contains(&"CorrectorWeak".to_string()),
-            "{}: {two:?}",
+            !four.contains(&"CorrectorWeak".to_string()),
+            "{}: {four:?}",
             RUNS[k]
         );
+    }
+}
+
+/// The perturbations of [`a_correction_starts_from_the_modes_own_multipliers`].
+/// Between them the steps keep `x1` on its upper bound, take it off, and
+/// bring the `cap` row onto its limit.
+const CORRECTED: [[Number; 2]; 5] = [
+    [0.6, 3.0],
+    [0.3, 1.5],
+    [0.05, 0.4],
+    [-0.3, 1.0],
+    [0.2, -1.0],
+];
+
+/// gh#1443. The corrector starts from the multipliers of the step it
+/// corrects, and reads the multiplier of each bound that step keeps or
+/// puts on its limit from the stationarity row. `fix_relax` and `path`
+/// decide the active set themselves, so one iteration takes their residual
+/// below `1e-6` at every perturbation here. From the linear step's
+/// multipliers the same iteration leaves it at `0.33` or more at four of
+/// the five. The linear step's endpoint shows the same active set, and eight
+/// iterations take it to the same point.
+#[test]
+fn a_correction_starts_from_the_modes_own_multipliers() {
+    let s = solved(PARAMETRIC);
+    let runs = over_engines!(s, |conv, x| {
+        CORRECTED.map(|deltas| {
+            [(Mode::FixRelax, 1), (Mode::Path, 1), (Mode::Linear, 8)].map(
+                |(mode, corrector_iter)| {
+                    let o = StepOptions {
+                        mode,
+                        corrector_iter,
+                        ..StepOptions::default()
+                    };
+                    let mut functions = TnlpModel::new(model(PARAMETRIC));
+                    let rep =
+                        step::solution_report(conv, &mut functions, &x, &PINS, &deltas, &o, true);
+                    let residual = ok("report", rep.result)
+                        .corrector
+                        .expect("a correction ran")
+                        .residual;
+                    let functions = TnlpModel::new(model(PARAMETRIC));
+                    let est = step::solution(conv, &functions, &x, &PINS, &deltas, &o, true);
+                    (residual, ok("solution", est.result))
+                },
+            )
+        })
+    });
+    for (k, run) in runs.iter().enumerate() {
+        for (deltas, [fix_relax, path, linear]) in CORRECTED.iter().zip(run) {
+            let at = format!("{} at {deltas:?}", RUNS[k]);
+            assert!(fix_relax.0 < 1e-6, "{at}: fix_relax {:e}", fix_relax.0);
+            assert!(path.0 < 1e-6, "{at}: path {:e}", path.0);
+            assert!(linear.0 < 1e-6, "{at}: linear {:e}", linear.0);
+            assert_close(&format!("{at}, path"), &fix_relax.1, &path.1, 1e-6);
+            assert_close(&format!("{at}, linear"), &fix_relax.1, &linear.1, 1e-6);
+        }
     }
 }
 

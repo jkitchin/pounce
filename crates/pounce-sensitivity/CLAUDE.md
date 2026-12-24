@@ -162,6 +162,15 @@ close, and no internal guard can tell you that. It is pinned, so a
 corrector that learns to cross a release fails the test deliberately
 rather than silently.
 
+**What the corrector starts from.** Each mode hands over the multipliers
+of its own step, and the corrector reads the multiplier of each bound
+that step keeps or puts on its limit from the stationarity row of the
+bound's variable (`estimate_active_multipliers`).
+`a_correction_starts_from_the_modes_own_multipliers`
+(`notebook_calcs_over_engines.rs`) pins what that buys: one iteration
+takes `fix_relax` and `path` below `1e-6` on the `parametric` fixture at
+five perturbations, on every engine.
+
 The file carries its own mutation table and, in the same breath, the
 list of what it is **not** evidence about: index spaces (both fixtures
 have `m = 1`, so g index and KKT row coincide — `cd_split_pin_mapping.rs`

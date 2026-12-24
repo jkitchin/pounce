@@ -298,12 +298,21 @@ fn check_inputs(
 
 /// The step a mode and a degeneracy treatment take, and what came with it.
 struct Dispatched {
-    /// The primal step over the factor's `x` block.
-    step: Vec<Number>,
+    /// The step over the compound KKT vector, multipliers included.
+    compound: Vec<Number>,
+    /// Length of the factor's `x` block.
+    n_x: usize,
     /// Under [`Mode::FixRelax`], the rows pinned and why it stopped.
     refined: Option<(Vec<Index>, RefineStop)>,
     /// Under [`Mode::Path`], the breakpoints crossed.
     segments: Vec<PathSegment>,
+}
+
+impl Dispatched {
+    /// The primal step over the factor's `x` block.
+    fn step(&self) -> &[Number] {
+        &self.compound[..self.n_x]
+    }
 }
 
 fn directional_failed(e: &SolverError) -> bool {
@@ -318,8 +327,10 @@ fn dispatch<E: BarrierIterate + ?Sized>(
     budget: usize,
     findings: &mut Vec<StepFinding>,
 ) -> Result<Dispatched, SolverError> {
+    let n_x = conv.engine().block_dims()[0];
     let mut out = Dispatched {
-        step: Vec::new(),
+        compound: Vec::new(),
+        n_x,
         refined: None,
         segments: Vec::new(),
     };
@@ -330,11 +341,12 @@ fn dispatch<E: BarrierIterate + ?Sized>(
         // At a clean base point these are the plain calls. A failed decision
         // falls back to the one-sided step and says so.
         let attempt = (|| -> Result<Dispatched, SolverError> {
-            let (step, held, _) = conv.parametric_step_directional(pins, deltas, budget)?;
+            let (compound, held, _) =
+                conv.parametric_step_directional_compound(pins, deltas, budget)?;
             let held: Vec<Index> = held.iter().map(|&r| r as Index).collect();
             Ok(match o.mode {
                 Mode::FixRelax => {
-                    let (step, pinned, stop) = conv.parametric_step_bounded_decided(
+                    let (compound, pinned, stop) = conv.parametric_step_bounded_decided_compound(
                         pins,
                         deltas,
                         o.predictor_iter,
@@ -342,22 +354,29 @@ fn dispatch<E: BarrierIterate + ?Sized>(
                         o.bound_eps,
                     )?;
                     Dispatched {
-                        step,
+                        compound,
+                        n_x,
                         refined: Some((pinned, stop)),
                         segments: Vec::new(),
                     }
                 }
                 Mode::Path => {
-                    let (step, segments) =
-                        conv.parametric_step_path_decided(pins, deltas, o.predictor_iter, &held)?;
+                    let (compound, segments) = conv.parametric_step_path_decided_compound(
+                        pins,
+                        deltas,
+                        o.predictor_iter,
+                        &held,
+                    )?;
                     Dispatched {
-                        step,
+                        compound,
+                        n_x,
                         refined: None,
                         segments,
                     }
                 }
                 Mode::Linear => Dispatched {
-                    step,
+                    compound,
+                    n_x,
                     refined: None,
                     segments: Vec::new(),
                 },
@@ -378,7 +397,7 @@ fn dispatch<E: BarrierIterate + ?Sized>(
         // crossings for the mode or a correction to handle.
         out = match o.mode {
             Mode::FixRelax => {
-                let (step, pinned, stop) = conv.parametric_step_bounded_decided(
+                let (compound, pinned, stop) = conv.parametric_step_bounded_decided_compound(
                     pins,
                     deltas,
                     o.predictor_iter,
@@ -386,22 +405,29 @@ fn dispatch<E: BarrierIterate + ?Sized>(
                     o.bound_eps,
                 )?;
                 Dispatched {
-                    step,
+                    compound,
+                    n_x,
                     refined: Some((pinned, stop)),
                     segments: Vec::new(),
                 }
             }
             Mode::Path => {
-                let (step, segments) =
-                    conv.parametric_step_path_decided(pins, deltas, o.predictor_iter, &[])?;
+                let (compound, segments) = conv.parametric_step_path_decided_compound(
+                    pins,
+                    deltas,
+                    o.predictor_iter,
+                    &[],
+                )?;
                 Dispatched {
-                    step,
+                    compound,
+                    n_x,
                     refined: None,
                     segments,
                 }
             }
             Mode::Linear => Dispatched {
-                step: conv.parametric_step_release_all(pins, deltas)?.0,
+                compound: conv.parametric_step_release_all_compound(pins, deltas)?.0,
+                n_x,
                 refined: None,
                 segments: Vec::new(),
             },
@@ -410,24 +436,32 @@ fn dispatch<E: BarrierIterate + ?Sized>(
     if o.degeneracy == Degeneracy::OneSided || fell_back {
         out = match o.mode {
             Mode::FixRelax => {
-                let (step, pinned, stop) =
-                    conv.parametric_step_bounded(pins, deltas, o.predictor_iter, o.bound_eps)?;
+                let (compound, pinned, stop) = conv.parametric_step_bounded_compound(
+                    pins,
+                    deltas,
+                    o.predictor_iter,
+                    o.bound_eps,
+                )?;
                 Dispatched {
-                    step,
+                    compound,
+                    n_x,
                     refined: Some((pinned, stop)),
                     segments: Vec::new(),
                 }
             }
             Mode::Path => {
-                let (step, segments) = conv.parametric_step_path(pins, deltas, o.predictor_iter)?;
+                let (compound, segments) =
+                    conv.parametric_step_path_compound(pins, deltas, o.predictor_iter)?;
                 Dispatched {
-                    step,
+                    compound,
+                    n_x,
                     refined: None,
                     segments,
                 }
             }
             Mode::Linear => Dispatched {
-                step: conv.parametric_step(pins, deltas)?,
+                compound: conv.parametric_step_full(pins, deltas)?,
+                n_x,
                 refined: None,
                 segments: Vec::new(),
             },
@@ -454,21 +488,18 @@ fn budget(o: &StepOptions, findings: &mut Vec<StepFinding>) -> usize {
 /// refined primal step and what the iterations did.
 ///
 /// The corrector starts from a point, so it needs the multipliers as well
-/// as the primal step, and only the plain parametric step reports both.
-/// The start is the mode's own primal block carrying the plain step's
-/// multipliers, and the iterations correct the multipliers from there.
+/// as the primal step. `d` carries both as the mode computed them, so the
+/// multipliers the iterations start from belong to the same active set as
+/// the variables.
 fn correct<E: BarrierIterate + ?Sized>(
     conv: &ConvergedSolve<'_, E>,
     pins: &[Index],
     deltas: &[Number],
-    step: &[Number],
+    d: &Dispatched,
     corrector_iter: usize,
 ) -> Result<(Vec<Number>, CorrectorReport), SolverError> {
-    let mut full = conv.parametric_step_full(pins, deltas)?;
-    let n_x = step.len();
-    full[..n_x].copy_from_slice(step);
-    let (out, report) = conv.correct_step(pins, deltas, &full, corrector_iter)?;
-    Ok((out[..n_x].to_vec(), report))
+    let (out, report) = conv.correct_step(pins, deltas, &d.compound, corrector_iter)?;
+    Ok((out[..d.n_x].to_vec(), report))
 }
 
 /// How far outside a bound a coordinate has to end to count as having left
@@ -541,9 +572,9 @@ fn solution_inner<E: BarrierIterate + ?Sized>(
     let maps = Maps::new(conv)?;
     check_inputs(&maps, model, base_x, pins, deltas)?;
     let d = dispatch(conv, pins, deltas, o, b, findings)?;
-    let mut step = d.step;
+    let mut step = d.step().to_vec();
     if o.corrector_iter > 0 {
-        let (s, report) = correct(conv, pins, deltas, &step, o.corrector_iter)?;
+        let (s, report) = correct(conv, pins, deltas, &d, o.corrector_iter)?;
         step = s;
         // A correction that works drives the residual down by orders, and
         // one that finds nothing to reduce shaves a few percent off.
@@ -866,7 +897,7 @@ fn report_inner<E: BarrierIterate + ?Sized>(
     }
     let d = dispatch(conv, pins, deltas, o, b, findings)?;
     let refine_stop = d.refined.as_ref().map(|(_, s)| *s);
-    let dx = maps.scatter_x(&d.step);
+    let dx = maps.scatter_x(d.step());
     let x_new: Vec<Number> = base_x.iter().zip(&dx).map(|(a, b)| a + b).collect();
     let (lo, hi) = model.variable_bounds();
 
@@ -972,7 +1003,7 @@ fn report_inner<E: BarrierIterate + ?Sized>(
     let violation = max_violation(&g_at, &gl_p, &gu_p);
 
     let corrector = if o.corrector_iter > 0 {
-        Some(correct(conv, pins, deltas, &d.step, o.corrector_iter)?.1)
+        Some(correct(conv, pins, deltas, &d, o.corrector_iter)?.1)
     } else {
         None
     };

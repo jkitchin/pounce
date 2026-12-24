@@ -319,11 +319,12 @@ def solution(session, pin_rows, deltas, clamp=True, mode="linear",
     the step, against an operator assembled at the predicted point:
     one derivative evaluation and one factorization there, every
     block including the barrier diagonal, then a back-solve per
-    iteration. It aims at the barrier solution at the mu the solve
-    finished on rather than at a re-solve, so the accuracy it reaches
-    is bounded by that offset, and it stops as soon as an iteration
-    fails to improve the residual, warning when the whole correction
-    failed to improve it. Where the perturbation needs a bound to
+    iteration. The iterations start from the variables and the
+    multipliers of the mode's own step. It aims at the barrier
+    solution at the mu the solve finished on rather than at a
+    re-solve, so the accuracy it reaches is bounded by that offset,
+    and it stops as soon as an iteration fails to improve the
+    residual, warning when the whole correction failed to improve it. Where the perturbation needs a bound to
     leave the active set and the step's endpoint does not show the
     release, no released row is applied: the variable stays on the
     bound the step holds, and the estimate is not the re-solve.
