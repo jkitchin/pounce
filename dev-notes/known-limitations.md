@@ -2873,3 +2873,49 @@ the first, set its two small coefficients to `s = 1` and add
 `S4 3 scaling_factor` with three ones. The callback case is pinned, as it
 stands, by `limited_memory_never_calls_a_callback_hessian`. Then sweep both
 legs: only `nonconvex_qp_ineq` on L-BFGS should move.
+
+## `mu_oracle=probing`: PGLib `case30000_goc__sad` starts with a huge μ and crawls (gh#1437)
+
+### What is wrong, and how big
+
+gh#1437's restoration loop is fixed, and this model no longer ends in a false
+`Infeasible_Problem_Detected`. It still does not solve with
+`mu_strategy=adaptive mu_oracle=probing`: 596 iterations in 1600 s, stopped by
+the wall clock. The default options solve it in 186.
+
+The damage is done in the first steps. Every bound multiplier starts at 1, so
+the average complementarity is the width of the flow limits (about 6e4), and
+probing takes μ from it: `10^4.8`. The first steps are about 1e6 long and are
+cut to `1e-8` to `1e-5`; by iteration 5 `inf_du` is 5e6. From iteration 130 on
+most step lengths are between `0.004` and `0.07`.
+
+### Workaround
+
+Add either option; both reach `1.30997e6`, as the default options do:
+
+- `mu_max_fact=2e-5` (caps μ near 1 on this model): 203 iterations.
+- `bound_mult_init_val=1e-4`: 221 iterations. `1e-2` is not enough: it had
+  not converged after 278.
+
+`mu_max=1` should do the same as the first but has no effect:
+`AdaptiveMuUpdate::initialize` resets `mu_max` to its unset value, so a value
+set by the user is ignored.
+
+### What was tried
+
+- `probing_iterate_quality_factor=0` (no guard at all) does not solve it, per
+  gh#1437: over 1245 iterations in 660 s.
+- The same options on the model rebuilt in scaled variables solve it in 198
+  iterations, also per the issue. That fits: scaling shrinks the bound widths.
+
+### What would fix it
+
+Limit the first μ by something other than the bound widths, or implement
+`bound_mult_init_method=mu-based` (refused today, gh#604). Neither has been
+measured across the corpus.
+
+### How to tell whether a fix works
+
+Export the model with the script in gh#1437 and run it with only
+`mu_strategy=adaptive mu_oracle=probing`; expect `Optimal Solution Found`. `case10000_goc` (68
+iterations) and `case30000_goc` (233) must still solve.
