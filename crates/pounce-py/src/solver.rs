@@ -470,12 +470,10 @@ impl PySolver {
     }
 
     /// The weakly active and ambiguous bounds at the converged base
-    /// point, as `(var_row, lower, ambiguous)` triples. `ambiguous` is
-    /// `False` for a bound the classifier labeled WEAKLY_ACTIVE, on the
-    /// bound with a multiplier of the same order as the slack, and
-    /// `True` for one it labeled AMBIGUOUS. Empty when the base point
-    /// is clean. Requires `bound_relax_factor=0`, like
-    /// `classify_activity`.
+    /// point, as `(var_row, lower)` pairs. Empty when the base point is
+    /// clean. Requires `bound_relax_factor=0`, like
+    /// `classify_activity`. `weakly_active_bounds_labeled` returns the
+    /// same bounds with the label each one got.
     ///
     /// Taking both labels is deliberate. The ambiguous class contains
     /// genuine kinks whose coordinate is coupled to a neighbour —
@@ -484,10 +482,25 @@ impl PySolver {
     /// (pounce#763) — so reading `"ambiguous"` as "not a kink" would
     /// drop real weak rows here. To ask which of them are kinks, call
     /// `reduced_activity` on them.
-    fn weakly_active_bounds(&self) -> PyResult<Vec<(i64, bool, bool)>> {
+    fn weakly_active_bounds(&self) -> PyResult<Vec<(i64, bool)>> {
         let s = self.state.as_ref().ok_or_else(|| {
             PyRuntimeError::new_err(
                 "weakly_active_bounds: no converged factor (call solve() first)",
+            )
+        })?;
+        let weak = s.inner.weakly_active_bounds().map_err(solver_error_to_py)?;
+        Ok(weak.iter().map(|w| (w.var_row as i64, w.lower)).collect())
+    }
+
+    /// The bounds `weakly_active_bounds` returns, as
+    /// `(var_row, lower, ambiguous)` triples. `ambiguous` is `False`
+    /// for a bound the classifier labeled WEAKLY_ACTIVE, on the bound
+    /// with a multiplier of the same order as the slack, and `True` for
+    /// one it labeled AMBIGUOUS.
+    fn weakly_active_bounds_labeled(&self) -> PyResult<Vec<(i64, bool, bool)>> {
+        let s = self.state.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "weakly_active_bounds_labeled: no converged factor (call solve() first)",
             )
         })?;
         let weak = s.inner.weakly_active_bounds().map_err(solver_error_to_py)?;

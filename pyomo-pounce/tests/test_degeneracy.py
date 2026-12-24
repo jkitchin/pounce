@@ -1,12 +1,14 @@
 """Tests for degeneracy="directional": the directional-derivative QP
 at a weakly active base point, in every sens_solution() mode, and the
 sens_jacobian() warning at a kink."""
+import math
 import warnings
 
 import pytest
 import pyomo.environ as pyo
 
 import pyomo_pounce  # noqa: F401  (registers 'pounce')
+import pyomo_pounce.sens as sens_module
 from pyomo_pounce import (
     declare_sens_param,
     sens_active_set_changes,
@@ -465,8 +467,8 @@ def controller(n=100):
     """The feedback controller of Pyomo's sensitivity_toolbox example,
     by backward Euler over `n` elements: min 0.5*H*x(T)^2 + F(T) with
     dx/dt = a*x + u, dF/dt = 0.25*u^2, x(0) = 5 and -0.2 <= u <= 0. No
-    bound is active at the solution, and the controls near the end sit
-    close enough to u = 0 that the classifier labels them ambiguous."""
+    bound is active at the solution, and the first controls sit close
+    enough to u = 0 that the classifier labels them ambiguous."""
     m = pyo.ConcreteModel()
     h = 15.0 / n
     m.a = pyo.Param(initialize=-0.2, mutable=True)
@@ -512,3 +514,28 @@ def test_the_jacobian_warning_names_ambiguous_bounds_apart():
     assert "The base point may be degenerate." in text, text
     assert "sit on a bound" not in text, text
     assert "'u[1] (upper)'" in text and "] ambiguous" in text, text
+
+
+def test_the_warning_lists_both_kinds_of_bound_when_both_occur():
+    text = sens_module._degeneracy_warning([
+        ("x", "lower", False), ("y", "upper", True), ("z", "lower", True)])
+    assert text.startswith(
+        "sens_jacobian: The base point is degenerate. ['x (lower)'] sit on "
+        "a bound with a multiplier of the same order as the slack. The "
+        "activity classifier labeled ['y (upper)', 'z (lower)'] ambiguous,"
+    ), text
+    assert "may be degenerate" not in text, text
+
+
+def test_an_older_pounce_solver_without_the_labels_still_warns(monkeypatch):
+    """pounce-solver 0.24.1 and earlier have no weakly_active_labeled,
+    and a pyomo-pounce installed beside one has to warn rather than
+    raise."""
+    monkeypatch.setattr(sens_module, "_weakly_active_labeled", None)
+    m = kink()
+    with pytest.warns(UserWarning) as rec:
+        value = sens_jacobian(m.x, wrt=m.p)
+    text = str(rec[0].message)
+    assert "The base point may be degenerate. The activity classifier " \
+        "labeled ['x (lower)'] weakly active or ambiguous." in text, text
+    assert math.isfinite(value), value

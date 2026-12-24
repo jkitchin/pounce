@@ -9,6 +9,15 @@ changes.
 
 ## [Unreleased]
 
+### Added
+- `pounce.sensitivity.weakly_active_labeled()` and
+  `Solver.weakly_active_bounds_labeled()` return the bounds that
+  `weakly_active()` and `Solver.weakly_active_bounds()` return, each with
+  a flag that is true when the activity classifier labeled the bound
+  ambiguous and false when it labeled it weakly active. The two older
+  functions still return pairs. `WeakBound` in Rust has an `ambiguous`
+  field.
+
 ### Changed
 - The `sens_jacobian()` warning at a degenerate base point now names the
   weakly active bounds and the ambiguous bounds in separate lists. It
@@ -16,9 +25,9 @@ changes.
   the same order as the slack, which is false for an ambiguous bound
   that is inactive with a small slack. On a feedback-control model with
   100 controls and no active bound, it named 65 of the controls' bounds
-  that way. `Solver.weakly_active_bounds()` in
-  Python now returns `(var_row, lower, ambiguous)` triples, and
-  `WeakBound` in Rust has an `ambiguous` field.
+  that way. With pounce-solver 0.24.1 or earlier, which has no
+  `weakly_active_labeled()`, pyomo-pounce names all the bounds in one
+  list as weakly active or ambiguous.
 
 ## [0.24.1] - 2026-12-23
 

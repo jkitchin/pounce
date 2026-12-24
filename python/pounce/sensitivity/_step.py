@@ -26,15 +26,25 @@ from .. import _pounce
 from ._session import user_row_names
 
 def weakly_active(session):
-    """The weakly active and ambiguous bounds at the held solve, cached
-    per session.
+    """The weakly active and ambiguous bounds at the held solve.
 
-    `(variable name, "lower" or "upper", ambiguous)` for every bound the
-    classifier labeled weakly active (`ambiguous` False) or ambiguous
-    (`ambiguous` True). Empty when the
-    solve relaxed its bounds, since the classifier cannot read shifted
-    slacks. Cached because the factor is fixed per solve and
-    `sens_jacobian()` runs in tight loops.
+    `(variable name, "lower" or "upper")` for every bound the
+    classifier labeled weakly active or ambiguous. Empty when the solve
+    relaxed its bounds, since the classifier cannot read shifted
+    slacks. :func:`weakly_active_labeled` returns the same bounds with
+    their labels.
+    """
+    return [(name, side) for name, side, _ in weakly_active_labeled(session)]
+
+
+def weakly_active_labeled(session):
+    """The bounds :func:`weakly_active` returns, with their labels,
+    cached per session.
+
+    `(variable name, "lower" or "upper", ambiguous)`, where `ambiguous`
+    is False for a bound the classifier labeled weakly active and True
+    for one it labeled ambiguous. Cached because the factor is fixed
+    per solve and `sens_jacobian()` runs in tight loops.
     """
     cached = getattr(session, "_weakly_active_cache", None)
     if cached is None:
@@ -48,7 +58,7 @@ def weakly_active(session):
                 (session.var_names[full_of[vr]],
                  "lower" if low else "upper", ambiguous)
                 for vr, low, ambiguous
-                in session.solver.weakly_active_bounds()
+                in session.solver.weakly_active_bounds_labeled()
                 if vr in full_of
             ]
         session._weakly_active_cache = cached
