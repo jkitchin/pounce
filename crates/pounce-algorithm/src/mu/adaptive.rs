@@ -105,12 +105,17 @@ pub struct AdaptiveMuUpdate {
     /// space while `compl_inf_tol` is enforced on the *unscaled*
     /// complementarity.
     pub compl_inf_tol: Number,
-    /// Upper bound on μ. Sentinel `-1.0` means "not yet computed; init
-    /// lazily on the first `update_barrier_parameter` call to
-    /// `mu_max_fact * curr_avrg_compl()`". Mirrors
-    /// `IpAdaptiveMuUpdate.cpp:160-165` (load step) and
-    /// `IpAdaptiveMuUpdate.cpp:267-274` (lazy init).
+    /// Option `mu_max`, as the caller set it; `-1.0` when unset. Never
+    /// written here: the bound in force is [`Self::mu_upper`]. Mirrors
+    /// `IpAdaptiveMuUpdate.cpp:160-165`.
     pub mu_max: Number,
+    /// Upper bound on μ for this solve, `-1.0` until the first
+    /// `update_barrier_parameter` call resolves it: [`Self::mu_max`] when
+    /// set, else `mu_max_fact * curr_avrg_compl()`
+    /// (`IpAdaptiveMuUpdate.cpp:267-274`). Kept apart from the option so
+    /// that `initialize` can reset it for a re-solve without discarding
+    /// the caller's value.
+    mu_upper: Number,
     /// `mu_max_fact` (default 1e3) — factor for lazy init of `mu_max`.
     /// Upstream `IpAdaptiveMuUpdate.cpp:RegisterOptions` line 42.
     /// Ignored if the user explicitly sets `mu_max` to a non-sentinel
@@ -279,11 +284,10 @@ impl Default for AdaptiveMuUpdate {
             mu_min: 1e-11,
             mu_target: 0.0,
             compl_inf_tol: 1e-4,
-            // Sentinel; lazy-initialised to `mu_max_fact * avrg_compl`
-            // on the first `update_barrier_parameter` call. Upstream
-            // `IpAdaptiveMuUpdate.cpp:164` sets `mu_max_ = -1.` when
-            // the option is not user-specified.
+            // Unset. Upstream `IpAdaptiveMuUpdate.cpp:164` uses the same
+            // sentinel when the option is not user-specified.
             mu_max: -1.0,
+            mu_upper: -1.0,
             mu_max_fact: 1e3,
             tau_min: 0.99,
             mu_init: 0.1,
@@ -377,6 +381,22 @@ impl AdaptiveMuUpdate {
     ) -> Number {
         let avrg = if avrg > 0.0 { avrg } else { mu_init };
         (mu_max_fact * avrg).max(mu_min)
+    }
+
+    /// The upper bound on μ for this solve: the caller's `mu_max` if set
+    /// (it overrides `mu_max_fact`), else [`Self::lazy_mu_max`].
+    ///
+    /// Never below the lower ends the bound is clamped against, `mu_min`
+    /// and `mu_target`, because `clamp` panics on an empty band. A caller
+    /// can ask for one, and need not know it: the restoration solve raises
+    /// `mu_min` to 100 times the outer one.
+    fn resolve_mu_upper(&self, avrg_compl: Number) -> Number {
+        let upper = if self.mu_max > 0.0 {
+            self.mu_max
+        } else {
+            Self::lazy_mu_max(self.mu_max_fact, avrg_compl, self.mu_init, self.mu_min)
+        };
+        upper.max(self.mu_min).max(self.mu_target)
     }
 
     /// Scalar core of `AdaptiveMuUpdate::lower_mu_safeguard`
@@ -569,12 +589,12 @@ impl AdaptiveMuUpdate {
     /// wired; matches `fixed_mu_oracle = average_compl`).
     ///
     /// The lower clamp is the certificate-safe `mu_min` (pounce#266);
-    /// capped ≤ raw `mu_min`, so the `[mu_min, mu_max]` band the lazy
-    /// `mu_max` init guarantees stays valid.
+    /// capped ≤ raw `mu_min`, so the `[mu_min, mu_upper]` band
+    /// [`Self::resolve_mu_upper`] guarantees stays valid.
     fn new_fixed_mu(&self, cq: &IpoptCqHandle, mu_min: Number) -> Number {
         let avrg = cq.borrow().curr_avrg_compl();
         let new_mu = self.adaptive_mu_monotone_init_factor * avrg;
-        new_mu.clamp(mu_min, self.mu_max)
+        new_mu.clamp(mu_min, self.mu_upper)
     }
 
     /// Upstream's tiny-step termination test (pounce#512), shared by the
@@ -701,11 +721,10 @@ impl MuUpdate for AdaptiveMuUpdate {
         self.accepted_point = None;
         self.init_dual_inf = -1.0;
         self.init_primal_inf = -1.0;
-        // Reset mu_max sentinel so a re-solve re-runs the lazy init
-        // against the fresh starting iterate's curr_avrg_compl.
-        // Upstream re-enters InitializeImpl on each solve which
-        // (lines 160-165) resets `mu_max_ = -1.` when not user-set.
-        self.mu_max = -1.0;
+        // Resolve the upper bound afresh on a re-solve: the lazy value
+        // belongs to the old starting iterate. The `mu_max` option itself
+        // must survive; resetting it here is what made it a no-op.
+        self.mu_upper = -1.0;
         // Reset no-bounds detection on re-solve.
         self.no_bounds = false;
         self.updated_once = false;
@@ -769,9 +788,9 @@ impl MuUpdate for AdaptiveMuUpdate {
         // which let `new_fixed_mu = 0.8 * curr_avrg_compl` cap at 1e5
         // — on DECONVBNE that allowed μ to jump from 2.5e-3 to ~2000
         // at iter 198, destabilising the rest of the run.
-        if self.mu_max < 0.0 {
+        if self.mu_upper < 0.0 {
             let avrg = cq.borrow().curr_avrg_compl();
-            self.mu_max = Self::lazy_mu_max(self.mu_max_fact, avrg, self.mu_init, self.mu_min);
+            self.mu_upper = self.resolve_mu_upper(avrg);
         }
 
         // No-bounds short-circuit — port of `IpAdaptiveMuUpdate.cpp:282-296`.
@@ -910,7 +929,7 @@ impl MuUpdate for AdaptiveMuUpdate {
                     // [`Self::fixed_mode_mu_floor`] (pounce#511).
                     let tol = data.borrow().tol;
                     let floor = self.fixed_mode_mu_floor(tol, obj_scaling_factor);
-                    let new_mu = lin.min(sup).max(floor).min(self.mu_max);
+                    let new_mu = lin.min(sup).max(floor).min(self.mu_upper);
                     // `cpp:330-333` — a tiny step was flagged and the
                     // decrease left μ where it was (it is pinned at the
                     // floor), so there is nothing left to try. Upstream
@@ -1032,7 +1051,7 @@ impl MuUpdate for AdaptiveMuUpdate {
         let loqo_candidate = || {
             let mut oracle = LoqoMuOracle {
                 mu_min: oracle_mu_min,
-                mu_max: self.mu_max,
+                mu_max: self.mu_upper,
                 avrg_compl,
                 centrality_xi,
             };
@@ -1180,7 +1199,7 @@ impl MuUpdate for AdaptiveMuUpdate {
                                 // reached only the quality-function oracle (L3).
                                 sigma_max: self.sigma_max,
                                 mu_min: oracle_mu_min,
-                                mu_max: self.mu_max,
+                                mu_max: self.mu_upper,
                                 mu_curr: curr_mu,
                                 mu_aff: curr_mu,
                             };
@@ -1196,7 +1215,7 @@ impl MuUpdate for AdaptiveMuUpdate {
                 (Some(nlp), Some(sd)) => {
                     let mut oracle = QualityFunctionMuOracle::new();
                     oracle.mu_min = oracle_mu_min;
-                    oracle.mu_max = self.mu_max;
+                    oracle.mu_max = self.mu_upper;
                     oracle.sigma_min = self.sigma_min;
                     oracle.sigma_max = self.sigma_max;
                     oracle.norm_type = self.qf_norm_type;
@@ -1219,7 +1238,7 @@ impl MuUpdate for AdaptiveMuUpdate {
 
         // Safeguard floor + global band clamp (cpp:410-426).
         let lower = self.lower_mu_safeguard(dual_inf, primal_inf, candidate);
-        let mu = candidate.max(mu_min).max(lower).min(self.mu_max);
+        let mu = candidate.max(mu_min).max(lower).min(self.mu_upper);
 
         // Upstream `cpp:431` — the free-mode block closes with an
         // unconditional `linesearch_->Reset()`. This is the point the
@@ -1813,6 +1832,37 @@ mod tests {
         let avrg = 2.5e-3;
         let mu_max = AdaptiveMuUpdate::lazy_mu_max(a.mu_max_fact, avrg, a.mu_init, a.mu_min);
         assert!((mu_max - a.mu_max_fact * avrg).abs() < 1e-15);
+    }
+
+    // `initialize` used to reset the option itself, so `mu_max` did nothing.
+    #[test]
+    fn a_user_mu_max_survives_initialize_and_overrides_mu_max_fact() {
+        let data = std::rc::Rc::new(std::cell::RefCell::new(crate::ipopt_data::IpoptData::new()));
+        let mut a = AdaptiveMuUpdate::new();
+        a.mu_max = 2.0;
+        a.initialize(&data);
+        assert_eq!(a.resolve_mu_upper(1e3), 2.0);
+    }
+
+    // Unset, a re-solve must still take the bound from its own iterate.
+    #[test]
+    fn an_unset_mu_max_is_resolved_afresh_on_a_re_solve() {
+        let data = std::rc::Rc::new(std::cell::RefCell::new(crate::ipopt_data::IpoptData::new()));
+        let mut a = AdaptiveMuUpdate::new();
+        a.mu_upper = 7.0;
+        a.initialize(&data);
+        assert!(a.mu_upper < 0.0);
+        assert_eq!(a.resolve_mu_upper(3.0), a.mu_max_fact * 3.0);
+    }
+
+    // `clamp` panics when min > max.
+    #[test]
+    fn mu_upper_is_never_below_mu_min_or_mu_target() {
+        let mut a = AdaptiveMuUpdate::new();
+        a.mu_max = 1e-15;
+        assert_eq!(a.resolve_mu_upper(1.0), a.mu_min);
+        a.mu_target = 1e-3;
+        assert_eq!(a.resolve_mu_upper(1.0), 1e-3);
     }
 
     #[test]

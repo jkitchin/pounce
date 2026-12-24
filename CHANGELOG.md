@@ -39,6 +39,9 @@ changes.
   parameter is chosen. PGLib-OPF `case10000_goc` now solves in 68 iterations
   and `case30000_goc` in 233. Only `mu_oracle=probing` is affected, which
   includes `mehrotra_algorithm=yes`.
+- `mu_max` now caps the barrier parameter under `mu_strategy=adaptive`. The
+  option was accepted and then ignored. Solves that do not set it are
+  unchanged.
 
 ## [0.24.1] - 2026-12-23
 
