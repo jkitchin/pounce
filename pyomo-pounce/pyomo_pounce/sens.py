@@ -99,6 +99,14 @@ from pounce.sensitivity import (
     weakly_active as _weakly_active,
 )
 
+try:
+    from pounce.sensitivity import (
+        weakly_active_labeled as _weakly_active_labeled,
+    )
+except ImportError:
+    # pounce-solver 0.24.1 and earlier return the bounds without labels.
+    _weakly_active_labeled = None
+
 from pyomo_pounce.scaling import (
     problem_scaling,
     user_scaling_requested,
@@ -1737,15 +1745,12 @@ def sens_jacobian(of=None, *, wrt, max_pdpert=None):
     session = _session_for(wrt)
     _check_margins(None, max_pdpert, "sens_jacobian")
     _refuse_on_pdpert(session, max_pdpert, "sens_jacobian")
-    weak = _weakly_active(session)
+    if _weakly_active_labeled is None:
+        weak = [(nm, side, None) for nm, side in _weakly_active(session)]
+    else:
+        weak = _weakly_active_labeled(session)
     if weak:
-        warnings.warn(
-            "sens_jacobian: the base point is degenerate: "
-            f"{[f'{nm} ({side})' for nm, side in weak]} sit on a bound "
-            "with a multiplier of the same order as the slack, so the "
-            "solution has two one-sided derivatives there and this "
-            "value is one side's. sens_solution() computes the directional "
-            "derivative for the perturbation it is given.")
+        warnings.warn(_degeneracy_warning(weak))
     params = list(_iter_data(wrt))
     if of is None:
         targets = [v for v in session.var_data if v is not None]
@@ -1755,6 +1760,38 @@ def sens_jacobian(of=None, *, wrt, max_pdpert=None):
         return Jacobian(session, targets, params)._value(
             targets[0], params[0])
     return Jacobian(session, targets, params)
+
+
+def _degeneracy_warning(weak):
+    """The `sens_jacobian()` warning for `(name, side, ambiguous)`
+    triples, naming the weakly active and the ambiguous bounds apart.
+    `ambiguous` is None for every bound when pounce-solver does not
+    report the labels."""
+    named = {label: [f"{nm} ({side})" for nm, side, amb in weak if amb is label]
+             for label in (False, True, None)}
+    parts = []
+    if named[False]:
+        parts.append(
+            f"The base point is degenerate. {named[False]} sit on a bound "
+            "with a multiplier of the same order as the slack.")
+    else:
+        parts.append("The base point may be degenerate.")
+    if named[True]:
+        parts.append(
+            f"The activity classifier labeled {named[True]} ambiguous, "
+            "which means it could not tell whether they are active, weakly "
+            "active or inactive. A weakly active bound on a variable "
+            "coupled to its neighbours often gets this label.")
+    if named[None]:
+        parts.append(
+            f"The activity classifier labeled {named[None]} weakly active "
+            "or ambiguous.")
+    parts.append(
+        "At a weakly active bound the solution has two one-sided "
+        "derivatives, and this value is one side's. sens_solution() "
+        "computes the directional derivative for the perturbation it is "
+        "given.")
+    return "sens_jacobian: " + " ".join(parts)
 
 
 def _perturbation_deltas(session, perturb):

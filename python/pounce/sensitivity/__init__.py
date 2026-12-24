@@ -46,6 +46,7 @@ from ._step import (
     solution,
     solution_report,
     weakly_active,
+    weakly_active_labeled,
 )
 
 __all__ = [
@@ -65,6 +66,7 @@ __all__ = [
     "Information",
     "DEFAULT_HINTS",
     "weakly_active",
+    "weakly_active_labeled",
     "check_margins",
     "refuse_on_pdpert",
 ]

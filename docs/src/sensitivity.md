@@ -681,7 +681,9 @@ The activity classifier reports such a bound as `weakly_active`, or as
 `ambiguous` where the coordinate is coupled to a neighbour — see
 [`ambiguous` is not "probably not a kink"](#ambiguous-is-not-probably-not-a-kink).
 Everything downstream treats both as weak, so the distinction does not
-reach the step.
+reach the step. The `sens_jacobian()` warning names the two groups
+apart, because an `ambiguous` bound can also be inactive with a small
+slack.
 
 The factorization carries every bound as `sigma = z / s` on the
 variable's diagonal. At a strongly active bound that is around 1e8
