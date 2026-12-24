@@ -12,7 +12,8 @@ const FREED: &str = "freed the model's expression trees";
 const FBBT_RAN: &str = "Presolve FBBT:";
 
 fn solve(tag: &str, extra: &[&str]) -> String {
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/s223_presolve.nl");
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/circle_parabola_t0p5.nl");
     let sol = std::env::temp_dir().join(format!("pounce_gh1440_{}_{tag}.sol", std::process::id()));
     let out = Command::new(env!("CARGO_BIN_EXE_pounce"))
         .arg(fixture)
