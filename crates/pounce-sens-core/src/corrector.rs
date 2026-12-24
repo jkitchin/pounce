@@ -48,6 +48,13 @@ pub enum CorrectorError {
 /// algorithm uses once `μ` is small.
 const TAU: Number = 0.9995;
 
+/// How far below zero an extrapolated multiplier has to land, as a fraction
+/// of its base value, for its sign to mean anything. See
+/// [`hold_what_the_step_holds`]. Measured on each side: roundoff reads
+/// `2e-16` on `corrector_ceiling.rs`, and the multiplier behind gh#1443
+/// reads `3e-2`.
+const Z_SIGN_RTOL: Number = 1e-10;
+
 /// What one call to the corrector did.
 ///
 /// `residual` is the primal-dual barrier residual at the returned
@@ -61,11 +68,12 @@ pub struct CorrectorReport {
     pub iterations: usize,
     /// Residual at the returned point.
     pub residual: Number,
-    /// Residual at the point the iterations start from, which is the
-    /// step handed in after the active-set decision has been applied
-    /// and any coordinate outside a bound has been put back inside. It
-    /// is not the residual of the caller's own step, and the two differ
-    /// by exactly what that decision and that clamp changed.
+    /// Residual at the step handed in, after the active-set decision has
+    /// been applied and any coordinate outside a bound has been put back
+    /// inside. It is not the residual of the caller's own step, and the
+    /// two differ by exactly what that decision and that clamp changed.
+    /// The iterations can start from other multipliers than these
+    /// (`hold_what_the_step_holds`), and that start is not the baseline.
     pub initial_residual: Number,
     /// True when the loop stopped because an iteration failed to
     /// improve on the best residual seen, rather than because it ran
@@ -344,6 +352,68 @@ fn released_rows(
     out
 }
 
+/// Give a bound the step holds its base multiplier back, where the step
+/// extrapolated that multiplier to zero or below.
+///
+/// The barrier diagonal is built from the predicted multipliers, `z / s`.
+/// A step that holds a bound can still carry its multiplier through zero:
+/// the multipliers are a linear extrapolation over the whole perturbation,
+/// and `fix_relax` and `path` hand over the plain step's. Floored at the
+/// positivity limit, such a multiplier leaves a bound the predictor decided
+/// to hold with next to no stiffness, and the iterations walk the variable
+/// off it while the residual falls (gh#1443: notebook 36 at 10 percent,
+/// `v1[8]` held at 0.1667 by the step and by a re-solve, corrected to
+/// 0.2230). The base multiplier is what the solve held the bound with, so
+/// the predictor's decision and the operator agree again, and the
+/// iterations are free to move it from there.
+///
+/// It is carried up to `mu / s`, what the barrier assigns at the slack the
+/// step ends at. The two agree at a converged solve. They part where the
+/// multiplier split is not unique and the solve finished on a very large
+/// one: `corrector_ceiling.rs`'s base multiplier is near `1e9`, and starting
+/// from it whole puts that much into stationarity.
+///
+/// The test is the multiplier's sign, so no length enters. The sign has to
+/// be one the extrapolation can resolve: `base + step` cancels to roundoff
+/// where the multiplier lands on zero, so it counts as negative only past
+/// [`Z_SIGN_RTOL`] of the base multiplier, a ratio. A positive multiplier is
+/// left as predicted: at a slack of order `mu / z` even a small one is
+/// stiff, and carrying the base value where the prediction is good would
+/// cost accuracy on every small step. A bound the step releases is skipped,
+/// since [`released_rows`] takes it out of the operator.
+///
+/// What this gives up is a release the step's endpoint hides. Such a bound
+/// stays held, and `mode="fix_relax"` or `mode="path"` is what applies it.
+/// The two cases look the same from here, and the predictor's decision is the
+/// only information there is to separate them.
+fn hold_what_the_step_holds(
+    rows: &[crate::backsolver::BoundRow],
+    base: &[Number],
+    iterate: &mut [Number],
+    lo: &[Number],
+    hi: &[Number],
+    mu: Number,
+) {
+    let released: std::collections::HashSet<usize> = released_rows(rows, base, iterate, lo, hi)
+        .into_iter()
+        .collect();
+    for b in rows {
+        let i = b.var_row;
+        let s = if b.lower {
+            iterate[i] - lo[i]
+        } else {
+            hi[i] - iterate[i]
+        };
+        if iterate[b.row] < -Z_SIGN_RTOL * base[b.row]
+            && s > 0.0
+            && held_at_base(b, base, lo, hi)
+            && !released.contains(&b.row)
+        {
+            iterate[b.row] = base[b.row].min(mu / s);
+        }
+    }
+}
+
 /// The bounds the step brings into the active set, with the barrier
 /// stiffness each one needs.
 ///
@@ -540,20 +610,27 @@ pub fn run<E: BarrierIterate + ?Sized>(
             iterate[i] = iterate[i].min(hi[i] - margin);
         }
     }
-    for z in iterate[off[4]..off[8]].iter_mut() {
-        *z = z.max(1e-12);
+    // The step as handed in, for the baseline the report is measured
+    // against. The iterations start from `iterate`, which differs from it
+    // in the multipliers `hold_what_the_step_holds` carries over.
+    let mut handed = iterate.clone();
+    hold_what_the_step_holds(&rows, base, &mut iterate, lo, hi, mu);
+    for v in [&mut handed, &mut iterate] {
+        for z in v[off[4]..off[8]].iter_mut() {
+            *z = z.max(1e-12);
+        }
+        clamp_multipliers(&rows, v, lo, hi, mu);
     }
-
-    clamp_multipliers(&rows, &mut iterate, lo, hi, mu);
 
     // The bounds the step takes out of the active set, decided once
     // here and held for every iteration. Their barrier terms come out
     // of the operator, their multipliers are held at zero, and their
     // complementarity rows leave the system, which is what an inactive
-    // bound means. Everything else keeps the base point's barrier term.
+    // bound means. Every other row carries the predicted point's own term.
     let released = released_rows(&rows, base, &iterate, lo, hi);
     let pinned = pinned_rows(&rows, base, &iterate, lo, hi, mu);
     for &r in &released {
+        handed[r] = 0.0;
         iterate[r] = 0.0;
     }
     // The operator is assembled at the PREDICTED point: the Hessian and
@@ -584,8 +661,12 @@ pub fn run<E: BarrierIterate + ?Sized>(
         }
     };
 
+    // The baseline is the caller's step, not the point the iterations
+    // start from. A multiplier carried over from the base adds
+    // stationarity error of its own there, and measuring against that
+    // would report its removal as progress on a step that got no better.
     let mut resid = vec![0.0; dim];
-    residual_at(bs, &iterate, pin_rows, deltas, mu, &mut resid)?;
+    residual_at(bs, &handed, pin_rows, deltas, mu, &mut resid)?;
     clear(&mut resid);
     let norm = residual_norm;
     let initial_residual = norm(&resid);
@@ -603,8 +684,13 @@ pub fn run<E: BarrierIterate + ?Sized>(
         ));
     }
 
-    let mut best = iterate.clone();
     let mut best_residual = initial_residual;
+    if handed != iterate {
+        residual_at(bs, &iterate, pin_rows, deltas, mu, &mut resid)?;
+        clear(&mut resid);
+        best_residual = norm(&resid);
+    }
+    let mut best = iterate.clone();
     let mut iterations = 0usize;
     let mut converged = false;
 
@@ -725,6 +811,14 @@ pub fn run<E: BarrierIterate + ?Sized>(
             converged = true;
             break;
         }
+    }
+
+    // Iterations that started from carried multipliers can end worse than
+    // the step handed in. The caller then gets that step back. A NaN best
+    // residual cannot reach here: `residual_norm` maps it to infinity.
+    if best_residual >= initial_residual {
+        best_residual = initial_residual;
+        best.copy_from_slice(&handed);
     }
 
     // the returned point's residual, split by what each block means

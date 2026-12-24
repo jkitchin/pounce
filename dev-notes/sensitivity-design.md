@@ -561,11 +561,26 @@ A release and a new pin are both a change to one diagonal entry, so
 one factorization serves every iteration. `fix_relax` and `path` hand
 over their active set, and `linear` hands over whatever the clamp left
 on a bound. A release no step endpoint shows is applied by no mode.
-The step's clamped multiplier leaves a weak diagonal entry at that
-bound, the iterations can carry the variable partway off it, by a
-delta-dependent margin and never to the re-solve, and the residual
-they measure genuinely falls, so the warning below stays quiet. The
-modes that decide the release cross exactly.
+The modes that decide the release cross exactly.
+
+A bound the step holds can still have its multiplier extrapolated below
+zero, since the multipliers are linear over the whole perturbation and
+every mode hands over the plain step's. That sign does not say which of
+two cases it is: a release the endpoint hides, or a bound that stays
+active. Until gh#1443 the multiplier was floored, which left a weak
+diagonal entry. The iterations then followed a hidden release partway,
+and walked a variable off a bound that should hold, both with a falling
+residual and no warning. Such a bound now starts from its base
+multiplier, capped at $\mu/s$, so the operator holds what the step
+holds. On notebook 36's CSTR at a 10 percent change, `fix_relax` with
+four iterations went from an error of 0.338 to under 1e-5, against
+0.060 uncorrected. A hidden release now stays on its bound.
+
+The reported starting residual is the handed step's, not that of the
+point with the carried multipliers. Those add stationarity error of
+their own, and counting its removal as progress would report a
+correction that improved nothing. If the iterations end above the
+handed step's residual, the handed step comes back.
 
 What to expect from it:
 

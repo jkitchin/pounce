@@ -29,6 +29,23 @@ changes.
   `weakly_active_labeled()`, pyomo-pounce names all the bounds in one
   list as weakly active or ambiguous.
 
+### Fixed
+- `corrector_iter` no longer moves a variable off a bound the step holds.
+  Where the step extrapolated such a bound's multiplier below zero, the
+  corrector gave the bound almost no stiffness, and the iterations could
+  walk the variable off it while the residual they report fell. On the
+  CSTR of notebook 36 at a 10% change, `mode="fix_relax"` with four
+  iterations ended 0.338 from a re-solve, against 0.060 uncorrected, with
+  no warning. It now ends within 1e-6. A release that the step's endpoint
+  does not show is no longer followed partway: the variable stays on its
+  bound, and `mode="linear"` can end further from a re-solve there than it
+  did. `mode="fix_relax"` and `mode="path"` decide releases (#1443).
+- A corrected step no longer changes what later calls on the same solve
+  return. When the corrector's matrix needed an inertia correction, the
+  correction's size was left behind: the next corrected call started from
+  it and gave a different answer, and `kkt_perturbations()` and the
+  `max_pdpert` check reported it as the solve's own (#1444).
+
 ## [0.24.1] - 2026-12-23
 
 ### Fixed

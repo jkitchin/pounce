@@ -1173,16 +1173,13 @@ fn leg_oracle_improved_means_closer_to_the_resolve() {
 /// release, whatever its residual report says.
 ///
 /// Crossing exactly needs the released bound's row taken out of the
-/// operator, and the step's endpoint shows no release to apply. What
-/// the weak diagonal entry the step's clamped multiplier builds lets
-/// through instead is delta-dependent and deliberately not pinned:
-/// just past the breakpoint the iterations decline, at mid deltas
-/// they reduce the residual while the answer keeps most of the
-/// released distance, and deep past the breakpoint they carry the
-/// answer most of the way while still orders short of the re-solve
-/// the releasing mode reaches (`corrector.rs`'s hidden-release pin
-/// owns the same shape on a curvature fixture). `improved()` follows
-/// the same gradation and is measured, not asserted. The
+/// operator, and the step's endpoint shows no release to apply. The
+/// step's multiplier goes negative there, which the corrector does
+/// not read as a release, since a bound that stays active can show
+/// the same (gh#1443). So the bound stays held and the answer keeps
+/// the released distance (`corrector.rs`'s hidden-release pin owns
+/// the same fact on a second fixture). `improved()` is measured,
+/// not asserted. The
 /// improved-versus-oracle contract is owned by
 /// [`leg_oracle_improved_means_closer_to_the_resolve`]; this test
 /// owns the two facts that hold at every measured delta: the

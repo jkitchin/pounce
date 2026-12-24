@@ -255,16 +255,14 @@ Every internal guard compares a number the sensitivity layer produced against
 another number it produced. Those catch a rule that is not invariant. They
 cannot catch a step that is **self-consistently** wrong.
 
-The number that makes this concrete is pinned in
-`the_corrector_stays_short_of_the_resolve_across_a_release`
-(`sens_resolve_oracle.rs`): across a strongly active release the corrector's
-answer stays short of the re-solve while the residual it measures falls, by
-a delta-dependent margin, and where the step hides the release behind
-curvature (`corrector.rs`'s `a_release_the_step_hides_is_followed_partway`)
-the same weak entry moves the variable partway. Not a defect; crossing
-exactly needs the released row taken out of the operator, which only the
-release decision applies. But it is the proof that a falling residual does
-**not** imply the answer is close.
+The number that makes this concrete is gh#1443: on notebook 36's CSTR at 10
+percent the corrector cut the residual from 0.70 to 0.025 and raised the
+largest error from 0.060 to 0.338, and nothing warned. It had walked a
+variable off a bound the step held, because the step's multiplier had
+extrapolated below zero and the floor left the bound with no stiffness.
+`a_bound_the_step_holds_stays_held`
+(`issue_1443_1444_corrector_active_set_and_state.rs`) pins the fix. It is the
+proof that a falling residual does **not** imply the answer is close.
 
 **Discharge.** `sens_resolve_oracle.rs` — a warm re-solve at the perturbed
 parameter, tolerance two orders tighter than the base solve. It is the only

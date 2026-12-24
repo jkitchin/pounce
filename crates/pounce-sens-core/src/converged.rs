@@ -881,9 +881,9 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
     /// is kept as is, since no exact Hessian exists to evaluate
     /// elsewhere. Where the perturbation needs a bound to leave the
     /// active set that the step's endpoint does not show, no released
-    /// row is applied: the step's clamped multiplier leaves a weak
-    /// diagonal entry there, the iterations can move the coordinate
-    /// partway off the bound, and the answer is not the re-solve. The
+    /// row is applied: the bound stays held where the step held it,
+    /// whatever sign the step extrapolated its multiplier to, and the
+    /// answer is not the re-solve (gh#1443). The
     /// release-deciding modes are the ones that cross exactly.
     /// `CorrectorReport::improved` reports whether the residual fell,
     /// and when it did not, the step handed back is the caller's own.
