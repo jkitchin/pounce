@@ -3364,6 +3364,7 @@ impl IpoptAlgorithm {
             let mut d = self.data.borrow_mut();
             let f = d.request_resto;
             d.request_resto = false;
+            d.mu_guard_resto_done = f && self.restoration.is_some();
             // `start_with_resto` — upstream's "switch to the feasibility
             // restoration phase in the first iteration". It rides the
             // same request flag rather than adding a second path into
