@@ -199,7 +199,6 @@ pub type RestoInnerSolver = Box<
 pub struct MinC1NormRestoration {
     pub bound_mult_reset_threshold: Number,
     pub constr_mult_reset_threshold: Number,
-    pub expect_infeasible_problem: bool,
     pub start_with_resto: bool,
     /// Equality-multiplier recomputation strategy used after the
     /// inner solver succeeds. Defaults to [`LeastSquareMults`].
@@ -289,7 +288,6 @@ impl Default for MinC1NormRestoration {
             // Defaults from `IpRestoMinC_1Nrm.cpp:RegisterOptions`.
             bound_mult_reset_threshold: 1e3,
             constr_mult_reset_threshold: 0.0,
-            expect_infeasible_problem: false,
             start_with_resto: false,
             eq_mult: Box::new(LeastSquareMults::new()),
             inner_solver: Box::new(|_, _, _, _, _, _, _| RestoInnerReturn {

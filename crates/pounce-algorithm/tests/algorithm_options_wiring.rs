@@ -412,6 +412,37 @@ fn resto_constants_default_match_registered() {
     assert_eq!(r.required_infeasibility_reduction, 0.9);
 }
 
+/// gh#1442. `expect_infeasible_problem` has two readers, the line search and
+/// the restoration phase, and the two thresholds belong to the first.
+#[test]
+fn expect_infeasible_problem_flows_through_to_both_readers() {
+    let b = builder_from(|_| {});
+    assert!(!b.line_search.expect_infeasible_problem);
+    assert_eq!(b.line_search.expect_infeasible_problem_ctol, 1e-3);
+    assert_eq!(b.line_search.expect_infeasible_problem_ytol, 1e8);
+    assert!(!b.resto.expect_infeasible_problem);
+    assert!(!b.resto.required_infeasibility_reduction_set);
+
+    let b = builder_from(|app| {
+        let o = app.options_mut();
+        o.set_string_value("expect_infeasible_problem", "yes", true, false)
+            .unwrap();
+        for (k, v) in [
+            ("expect_infeasible_problem_ctol", 1e-5),
+            ("expect_infeasible_problem_ytol", 1e4),
+            // The default value, but set: it must still count as the user's.
+            ("required_infeasibility_reduction", 0.9),
+        ] {
+            o.set_numeric_value(k, v, true, false).unwrap();
+        }
+    });
+    assert!(b.line_search.expect_infeasible_problem);
+    assert_eq!(b.line_search.expect_infeasible_problem_ctol, 1e-5);
+    assert_eq!(b.line_search.expect_infeasible_problem_ytol, 1e4);
+    assert!(b.resto.expect_infeasible_problem);
+    assert!(b.resto.required_infeasibility_reduction_set);
+}
+
 /// #551 / #677. `max_resto_iter` is the one option in this file whose
 /// builder default deliberately does **not** match the registered one:
 /// the registry declares upstream's `3000000`, pounce has capped

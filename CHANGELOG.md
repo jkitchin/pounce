@@ -17,6 +17,14 @@ changes.
   ambiguous and false when it labeled it weakly active. The two older
   functions still return pairs. `WeakBound` in Rust has an `ambiguous`
   field.
+- `expect_infeasible_problem=yes` now does what it does in Ipopt (gh#1442).
+  It was accepted and ignored. The solve enters restoration after five
+  accepted steps in a row that needed backtracking, or when a constraint
+  multiplier passes `expect_infeasible_problem_ytol`, and the first
+  restoration must cut the constraint violation to a thousandth. The
+  heuristics turn off once the violation is below
+  `expect_infeasible_problem_ctol`. Both thresholds used to be refused as
+  unimplemented. The default is still `no`, which changes nothing.
 
 ### Changed
 - The `sens_jacobian()` warning at a degenerate base point now names the
@@ -28,6 +36,22 @@ changes.
   that way. With pounce-solver 0.24.1 or earlier, which has no
   `weakly_active_labeled()`, pyomo-pounce names all the bounds in one
   list as weakly active or ambiguous.
+- The CLI and the WebAssembly build free a `.nl` model's expression trees
+  before the solve, as `keep_expressions=False` does in Python (gh#1440). On
+  a 78k-bus AC OPF they were 1.0 GB of a 4.4 GB live heap. They are kept when
+  `presolve=yes presolve_fbbt=yes` will read them. In WebAssembly the first
+  solve without FBBT frees them, so a later FBBT solve of the same loaded
+  model returns an error asking to load it again.
+- `NlTnlp::drop_expression_trees` (`keep_expressions=False`) also frees the
+  model's defined variables, unless a quadratic row that can still be rebuilt
+  refers to them.
+- The interior-point KKT system is stored with two fewer copies (gh#1441).
+  The linear-solver wrapper shares the assembly's index arrays instead of
+  copying them, and FERAL reads the values straight into its own matrix
+  instead of through a staging array. The map between the two is half its
+  former size. By array length that is about 150 MB of a 4.4 GB live heap on
+  a 78k-bus AC OPF. Results do not change. A Rust linear-solver backend gains
+  an optional `set_values` method; existing backends need no change.
 
 ### Fixed
 - `mu_oracle=probing`: the iterate-quality guard no longer loops through

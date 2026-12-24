@@ -424,8 +424,9 @@ missing reset predicts.
 
 The fix is `BacktrackingLineSearch::reset_after_restoration()`, called from the
 `RestorationOutcome::Recovered` arm of `invoke_restoration`. It ports the three
-resets that apply (`count_successive_shortened_steps_` is not ported at all —
-upstream reads it only under `expect_infeasible_problem_`, `cpp:798-804`).
+resets that apply (`count_successive_shortened_steps_` was not ported then —
+upstream reads it only under `expect_infeasible_problem_`, `cpp:798-804` — and
+has been since gh#1442).
 
 With it, `steenbrf` converges in 481 iterations to `Solve_Succeeded`, at
 constraint violation 4.4e-11 and objective 282.678 — a *lower* minimum than the

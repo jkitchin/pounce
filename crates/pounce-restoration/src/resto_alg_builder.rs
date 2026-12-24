@@ -112,7 +112,8 @@ pub struct RestoAlgorithmBuilder {
     /// — propagated to the restoration driver.
     pub bound_mult_reset_threshold: f64,
     pub constr_mult_reset_threshold: f64,
-    /// `expect_infeasible_problem` — propagated to the driver.
+    /// `expect_infeasible_problem` — hold the first restoration of the
+    /// solve to [`crate::resto_inner_solver::EXPECT_INFEASIBLE_KAPPA`].
     pub expect_infeasible_problem: bool,
     /// `start_with_resto` — initial-step short-circuit knob.
     pub start_with_resto: bool,
@@ -135,6 +136,9 @@ pub struct RestoAlgorithmBuilder {
     /// [`crate::resto_inner_solver::run_inner_resto`], which applies
     /// upstream's square-problem override on top.
     pub required_infeasibility_reduction: f64,
+    /// Whether the user set `required_infeasibility_reduction`, which then
+    /// wins over `expect_infeasible_problem`.
+    pub required_infeasibility_reduction_set: bool,
 }
 
 impl Default for RestoAlgorithmBuilder {
@@ -152,6 +156,7 @@ impl Default for RestoAlgorithmBuilder {
             print_info_string: PrintInfoString::No,
             obj_max_inc: 5.0,
             required_infeasibility_reduction: 0.9,
+            required_infeasibility_reduction_set: false,
         }
     }
 }
@@ -198,7 +203,6 @@ impl RestoAlgorithmBuilder {
         let driver = MinC1NormRestoration {
             bound_mult_reset_threshold: self.bound_mult_reset_threshold,
             constr_mult_reset_threshold: self.constr_mult_reset_threshold,
-            expect_infeasible_problem: self.expect_infeasible_problem,
             start_with_resto: self.start_with_resto,
             ..MinC1NormRestoration::default()
         };
@@ -328,14 +332,12 @@ mod tests {
         let b = RestoAlgorithmBuilder {
             bound_mult_reset_threshold: 2.5e2,
             constr_mult_reset_threshold: 7.0,
-            expect_infeasible_problem: true,
             start_with_resto: true,
             ..RestoAlgorithmBuilder::default()
         };
         let bundle = b.build(1, 0, 0, &[0.0]);
         assert_eq!(bundle.driver.bound_mult_reset_threshold, 2.5e2);
         assert_eq!(bundle.driver.constr_mult_reset_threshold, 7.0);
-        assert!(bundle.driver.expect_infeasible_problem);
         assert!(bundle.driver.start_with_resto);
     }
 

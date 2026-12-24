@@ -234,6 +234,14 @@ impl PresolveOptions {
             certify_viol_tol,
         })
     }
+
+    /// Whether presolve under these options reads constraint expression
+    /// trees through its `ExpressionProvider`. FBBT is the only pass that
+    /// does. When this is `false`, a frontend may free the trees before the
+    /// solve (gh#1440).
+    pub fn reads_expression_trees(&self) -> bool {
+        self.enabled && self.fbbt
+    }
 }
 
 /// Register every `presolve_*` key into `reg`. Called once from

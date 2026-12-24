@@ -87,6 +87,18 @@ pub trait SparseSymLinearSolverInterface {
     /// same order as `ja` from [`Self::initialize_structure`]).
     fn values_array_mut(&mut self) -> &mut [Number];
 
+    /// Hand the backend a complete set of nonzeros, in the same order as
+    /// [`Self::values_array_mut`]. Equivalent to copying `vals` into that
+    /// array, which is what the default does.
+    ///
+    /// gh#1441: a backend that keeps its own copy of the matrix can
+    /// override this to read `vals` straight into it, and so never hold
+    /// the staging array `values_array_mut` returns. Only that array is
+    /// saved; the call order around [`Self::multi_solve`] is unchanged.
+    fn set_values(&mut self, vals: &[Number]) {
+        self.values_array_mut()[..vals.len()].copy_from_slice(vals);
+    }
+
     /// Factor (if `new_matrix`) and back-substitute against `nrhs`
     /// right-hand sides packed in `rhs_vals` (length `nrhs * dim`).
     /// Solutions overwrite `rhs_vals`.

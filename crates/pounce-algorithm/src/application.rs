@@ -9626,6 +9626,7 @@ impl IpoptApplication {
         // no-op.
         if let Some(v) = read_num("required_infeasibility_reduction") {
             builder.resto.required_infeasibility_reduction = v;
+            builder.resto.required_infeasibility_reduction_set = true;
         }
         // gh#483 / #191 round 2: three restoration switches whose fields
         // `RestoAlgorithmBuilder` has consumed all along — the read site
@@ -9640,7 +9641,16 @@ impl IpoptApplication {
             builder.resto.evaluate_orig_obj_at_resto_trial = v;
         }
         if let Some(v) = read_yes("expect_infeasible_problem") {
+            // Two consumers: the line search enters restoration sooner, and
+            // the first restoration is held to a larger reduction (gh#1442).
             builder.resto.expect_infeasible_problem = v;
+            builder.line_search.expect_infeasible_problem = v;
+        }
+        if let Some(v) = read_num("expect_infeasible_problem_ctol") {
+            builder.line_search.expect_infeasible_problem_ctol = v;
+        }
+        if let Some(v) = read_num("expect_infeasible_problem_ytol") {
+            builder.line_search.expect_infeasible_problem_ytol = v;
         }
         if let Some(v) = read_yes("start_with_resto") {
             builder.resto.start_with_resto = v;

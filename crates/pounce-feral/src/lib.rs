@@ -120,9 +120,17 @@ pub struct FeralSolverInterface {
     rows_0: Vec<usize>,
     /// 0-based column indices, fixed by `initialize_structure`.
     cols_0: Vec<usize>,
-    /// Caller-filled numerical values, in the same order as
-    /// `(rows_0, cols_0)`.
+    /// Staging array behind `values_array_mut`, in the same order as
+    /// `(rows_0, cols_0)`. Allocated on the first call to it, and released
+    /// by `set_values`, which writes into `matrix` directly: the interior
+    /// point uses only the latter and never holds this array (gh#1441).
     values: Vec<Number>,
+    /// Whether `values`, rather than `matrix`, holds the caller's current
+    /// nonzeros. Set by `values_array_mut`, cleared by `set_values`.
+    values_staged: bool,
+    /// `set_values` was given a triplet set `from_triplets` rejects. The
+    /// next `factor` reports it, since `set_values` returns no status.
+    triplets_rejected: bool,
 
     /// Last factored matrix, retained so `backsolve` can run iterative
     /// refinement against it (feral's `solve_*_refined` requires `A`), and
@@ -142,7 +150,10 @@ pub struct FeralSolverInterface {
     /// replayed as an allocation-free O(nnz) scatter thereafter; `None`
     /// until then, and reset to `None` by `initialize_structure` — the only
     /// place the pattern can change.
-    slot: Option<Vec<usize>>,
+    ///
+    /// `u32` is wide enough: the triplet count is an [`Index`] (`i32`), and
+    /// the matrix stores at most one entry per triplet.
+    slot: Option<Vec<u32>>,
 
     negevals: Index,
 
@@ -1339,13 +1350,13 @@ pub fn parse_scaling_strategy(s: &str) -> Option<ScalingStrategy> {
 /// `from_triplets`'s own postcondition; the caller then keeps rebuilding
 /// from scratch, so an unexpected feral-side change degrades to the old
 /// behavior rather than to a wrong matrix.
-fn slot_map(matrix: &CscMatrix, rows: &[usize], cols: &[usize]) -> Option<Vec<usize>> {
+fn slot_map(matrix: &CscMatrix, rows: &[usize], cols: &[usize]) -> Option<Vec<u32>> {
     let mut slot = Vec::with_capacity(rows.len());
     for (&r, &c) in rows.iter().zip(cols.iter()) {
         let start = *matrix.col_ptr.get(c)?;
         let end = *matrix.col_ptr.get(c + 1)?;
         let within = matrix.row_idx.get(start..end)?.binary_search(&r).ok()?;
-        slot.push(start + within);
+        slot.push(u32::try_from(start + within).ok()?);
     }
     Some(slot)
 }
@@ -1486,6 +1497,8 @@ impl FeralSolverInterface {
             nonzeros: 0,
             rows_0: Vec::new(),
             cols_0: Vec::new(),
+            values_staged: false,
+            triplets_rejected: false,
             values: Vec::new(),
             matrix: None,
             slot: None,
@@ -1682,7 +1695,37 @@ impl FeralSolverInterface {
         span.record("ordering", tracing::field::debug(&self.ordering));
     }
 
-    /// Build the CSC view of the caller-filled triplets, ready to hand to
+    /// Bring `matrix` up to date with the staging array, if that is where
+    /// the caller put the current nonzeros. After `set_values` the matrix is
+    /// already current, and there is nothing to do.
+    fn refresh_staged(&mut self) -> bool {
+        if self.triplets_rejected {
+            return false;
+        }
+        // A factorization asked for before any values were supplied reads the
+        // zeros of a fresh staging array.
+        if self.matrix.is_none() {
+            self.stage_values();
+        }
+        if !self.values_staged {
+            return true;
+        }
+        let values = std::mem::take(&mut self.values);
+        let ok = self.refresh_matrix(&values);
+        self.values = values;
+        ok
+    }
+
+    /// Allocate the staging array if there is none, and make it the source
+    /// of the next factorization.
+    fn stage_values(&mut self) {
+        if self.values.len() != self.nonzeros as usize {
+            self.values = vec![0.0; self.nonzeros as usize];
+        }
+        self.values_staged = true;
+    }
+
+    /// Build the CSC view of the triplet `values`, ready to hand to
     /// `feral`. The first call after an `initialize_structure` goes through
     /// [`CscMatrix::from_triplets`] and records the triplet → slot
     /// permutation; every later call replays that permutation into the
@@ -1691,7 +1734,7 @@ impl FeralSolverInterface {
     /// Returns `false` on a structurally invalid triplet set (the
     /// `from_triplets` error paths: out-of-range index, upper-triangle
     /// entry, length mismatch), leaving `self.matrix` untouched.
-    fn refresh_matrix(&mut self) -> bool {
+    fn refresh_matrix(&mut self, values: &[Number]) -> bool {
         let n = self.dim as usize;
 
         // Fast path: the pattern is unchanged, so `col_ptr` / `row_idx`
@@ -1701,11 +1744,11 @@ impl FeralSolverInterface {
         // `from_triplets`'s duplicate-summing semantics for the case where
         // several triplets share one (row, col) slot.
         if let (Some(slot), Some(matrix)) = (self.slot.as_ref(), self.matrix.as_mut()) {
-            debug_assert_eq!(slot.len(), self.values.len());
+            debug_assert_eq!(slot.len(), values.len());
             debug_assert_eq!(matrix.n, n);
             matrix.values.fill(0.0);
-            for (&s, &v) in slot.iter().zip(self.values.iter()) {
-                matrix.values[s] += v;
+            for (&s, &v) in slot.iter().zip(values.iter()) {
+                matrix.values[s as usize] += v;
             }
             // Correctness net: in debug builds redo the full rebuild and
             // check that the scatter landed on the same structure and the
@@ -1714,7 +1757,7 @@ impl FeralSolverInterface {
             // `initialize_structure`'s back shows up here as a `col_ptr` /
             // `row_idx` mismatch rather than as silent wrong arithmetic.
             #[cfg(debug_assertions)]
-            self.assert_refill_matches_rebuild();
+            self.assert_refill_matches_rebuild(values);
             return true;
         }
 
@@ -1728,7 +1771,7 @@ impl FeralSolverInterface {
         // (feral#46) the strip was meant to avoid. The permutation
         // replay above inherits that property by construction: it keeps
         // every slot this build created, whatever the values do later.
-        let matrix = match CscMatrix::from_triplets(n, &self.rows_0, &self.cols_0, &self.values) {
+        let matrix = match CscMatrix::from_triplets(n, &self.rows_0, &self.cols_0, values) {
             Ok(m) => m,
             Err(_) => return false,
         };
@@ -1759,10 +1802,10 @@ impl FeralSolverInterface {
     /// (`col_ptr`, `row_idx`) is compared exactly — that is the part the
     /// permutation is asserting.
     #[cfg(debug_assertions)]
-    fn assert_refill_matches_rebuild(&self) {
+    fn assert_refill_matches_rebuild(&self, values: &[Number]) {
         let matrix = self.matrix.as_ref().expect("fast path holds a matrix");
         let rebuilt =
-            CscMatrix::from_triplets(self.dim as usize, &self.rows_0, &self.cols_0, &self.values)
+            CscMatrix::from_triplets(self.dim as usize, &self.rows_0, &self.cols_0, values)
                 .expect("pattern factored once already, so the triplets are structurally valid");
         assert_eq!(
             matrix.col_ptr, rebuilt.col_ptr,
@@ -1797,7 +1840,7 @@ impl FeralSolverInterface {
         // solves against a stale factor in some restart paths, and this
         // keeps that matrix consistent with the values just supplied
         // regardless of the factor outcome.
-        if !self.refresh_matrix() {
+        if !self.refresh_staged() {
             return ESymSolverStatus::FatalError;
         }
         // gh#1249: a budget refusal earlier in this solve is terminal for all
@@ -2483,7 +2526,9 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
 
         self.dim = dim;
         self.nonzeros = nonzeros;
-        self.values = vec![0.0; nonzeros as usize];
+        self.values = Vec::new();
+        self.values_staged = false;
+        self.triplets_rejected = false;
 
         // This is the only place the sparsity pattern can change, so it is
         // the only place the cached triplet → CSC permutation (and the
@@ -2525,7 +2570,17 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
 
     fn values_array_mut(&mut self) -> &mut [Number] {
         debug_assert!(self.initialized);
+        self.stage_values();
+        self.triplets_rejected = false;
         &mut self.values
+    }
+
+    fn set_values(&mut self, vals: &[Number]) {
+        debug_assert!(self.initialized);
+        assert_eq!(vals.len(), self.nonzeros as usize);
+        self.values = Vec::new();
+        self.values_staged = false;
+        self.triplets_rejected = !self.refresh_matrix(vals);
     }
 
     fn multi_solve(
@@ -4537,7 +4592,7 @@ mod tests {
         // duplicate summing included (slot 2 takes triplets 1 and 5).
         let mut refilled = vec![0.0f64; m.nnz()];
         for (&s, &v) in slot.iter().zip(vals.iter()) {
-            refilled[s] += v;
+            refilled[s as usize] += v;
         }
         assert_eq!(refilled, m.values);
     }
@@ -4630,6 +4685,95 @@ mod tests {
             ESymSolverStatus::Success
         );
         check_residual(&dense_from_triplets(&second), &rhs, &b);
+    }
+
+    /// gh#1441: `set_values` reads the caller's slice straight into the
+    /// matrix. It must give the same matrix, bit for bit, as going through
+    /// the staging array, on the first (`from_triplets`) call and on a
+    /// refill, and it must not leave a staging array behind.
+    #[test]
+    fn set_values_matches_the_staging_array_and_does_not_keep_one() {
+        let init = || {
+            let mut s = FeralSolverInterface::new();
+            assert_eq!(
+                s.initialize_structure(3, 7, &SLOT_IRN, &SLOT_JCN),
+                ESymSolverStatus::Success
+            );
+            s
+        };
+        let (mut staged, mut direct) = (init(), init());
+        for vals in [
+            [4.1, 1.3, 5.7, 1.1, 3.9, 0.7, 1.9],
+            [4.3, 0.9, 5.1, 1.7, 0.0, 0.3, 1.1],
+        ] {
+            let b = [1.0, -2.0, 3.0];
+            let (mut x_staged, mut x_direct) = (b, b);
+            staged.values_array_mut().copy_from_slice(&vals);
+            direct.set_values(&vals);
+            for (s, x) in [(&mut staged, &mut x_staged), (&mut direct, &mut x_direct)] {
+                assert_eq!(
+                    s.multi_solve(true, &SLOT_IRN, &SLOT_JCN, 1, x, false, 0),
+                    ESymSolverStatus::Success
+                );
+            }
+            assert_eq!(
+                staged.matrix.as_ref().unwrap().values,
+                direct.matrix.as_ref().unwrap().values
+            );
+            assert_eq!(x_staged, x_direct);
+            check_residual(&dense_from_triplets(&vals), &x_direct, &b);
+            assert_eq!(direct.values.capacity(), 0, "a staging array was kept");
+        }
+    }
+
+    /// The two ways of supplying values can be mixed on one interface; the
+    /// later one is what gets factored, in both directions.
+    #[test]
+    fn the_last_values_supplied_win_whichever_way_they_came() {
+        let first = [4.0, 1.0, 5.0, 1.0, 3.0, 1.0, 1.0];
+        let second = [6.0, 1.0, 7.0, 2.0, 9.0, 1.0, 1.0];
+        let b = [1.0, 2.0, 3.0];
+        let mut s = FeralSolverInterface::new();
+        s.initialize_structure(3, 7, &SLOT_IRN, &SLOT_JCN);
+        for (vals, direct) in [(first, true), (second, false), (first, true)] {
+            if direct {
+                s.set_values(&vals);
+            } else {
+                s.values_array_mut().copy_from_slice(&vals);
+            }
+            // Twice: a second factorization without new values sees the same.
+            for _ in 0..2 {
+                let mut x = b;
+                assert_eq!(
+                    s.multi_solve(true, &SLOT_IRN, &SLOT_JCN, 1, &mut x, false, 0),
+                    ESymSolverStatus::Success
+                );
+                check_residual(&dense_from_triplets(&vals), &x, &b);
+            }
+        }
+    }
+
+    /// `set_values` has no status to return, so a triplet set `from_triplets`
+    /// rejects surfaces at the factorization, as it does through the staging
+    /// array.
+    #[test]
+    fn set_values_reports_an_invalid_pattern_at_the_factorization() {
+        let (irn, jcn): ([Index; 2], [Index; 2]) = ([1, 5], [1, 1]);
+        for direct in [false, true] {
+            let mut s = FeralSolverInterface::new();
+            s.initialize_structure(2, 2, &irn, &jcn);
+            if direct {
+                s.set_values(&[1.0, 1.0]);
+            } else {
+                s.values_array_mut().copy_from_slice(&[1.0, 1.0]);
+            }
+            let mut rhs = [1.0, 1.0];
+            assert_eq!(
+                s.multi_solve(true, &irn, &jcn, 1, &mut rhs, false, 0),
+                ESymSolverStatus::FatalError,
+                "direct = {direct}"
+            );
+        }
     }
 
     /// `A x` must reproduce `b`.

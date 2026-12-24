@@ -950,6 +950,16 @@ pub struct LineSearchOptions {
     /// wiring it moves no default trajectory. Mirrors
     /// `IpBacktrackingLineSearch.cpp:759-770`.
     pub accept_after_max_steps: Index,
+    /// `expect_infeasible_problem` as the line search reads it: enter
+    /// restoration early (gh#1442). [`RestoOptions`] carries its other half.
+    pub expect_infeasible_problem: bool,
+    /// `expect_infeasible_problem_ctol` — constraint violation at or below
+    /// which those heuristics switch off for the rest of the solve. The
+    /// algorithm uses `0` on a square problem, as upstream does.
+    pub expect_infeasible_problem_ctol: Number,
+    /// `expect_infeasible_problem_ytol` — largest constraint multiplier
+    /// above which they enter restoration outright.
+    pub expect_infeasible_problem_ytol: Number,
 
     // Filter switching / Armijo / margin constants baked onto the
     // assembled [`crate::line_search::filter_acceptor::FilterLsAcceptor`]
@@ -1069,6 +1079,9 @@ impl Default for LineSearchOptions {
             alpha_for_y: crate::line_search::backtracking::AlphaForY::Primal,
             alpha_for_y_tol: 10.0,
             accept_after_max_steps: -1,
+            expect_infeasible_problem: false,
+            expect_infeasible_problem_ctol: 1e-3,
+            expect_infeasible_problem_ytol: 1e8,
             eta_phi: 1e-8,
             delta: 1.0,
             theta_min_fact: 1e-4,
@@ -1179,6 +1192,10 @@ pub struct RestoOptions {
     /// (`κ_resto` in `IpRestoConvCheck.cpp:58`). `0` disables the guard,
     /// i.e. restoration runs until the sub-NLP itself converges.
     pub required_infeasibility_reduction: Number,
+    /// Whether the user set `required_infeasibility_reduction`. If so, it
+    /// also stands for the first restoration of an
+    /// `expect_infeasible_problem` solve.
+    pub required_infeasibility_reduction_set: bool,
     /// `evaluate_orig_obj_at_resto_trial` — evaluate the *original*
     /// objective at every restoration trial point, so an iterate the
     /// restoration problem likes but the original cannot evaluate is
@@ -1186,9 +1203,10 @@ pub struct RestoOptions {
     /// `yes`. `RestoAlgorithmBuilder` has consumed this since it landed;
     /// only the read site was missing (gh#483, #191 round 2).
     pub evaluate_orig_obj_at_resto_trial: bool,
-    /// `expect_infeasible_problem` — enter restoration sooner and demand
-    /// more infeasibility reduction before leaving it. Upstream default
-    /// `no`. Same story: consumed, never read.
+    /// `expect_infeasible_problem` as restoration reads it: the first
+    /// restoration of the solve must cut the infeasibility by a factor of
+    /// 1000 before it hands back. Upstream default `no`. The line search's
+    /// half, entering restoration sooner, is in [`LineSearchOptions`].
     pub expect_infeasible_problem: bool,
     /// `start_with_resto` — switch to restoration in the first iteration.
     /// Upstream default `no`. Same story.
@@ -1222,6 +1240,7 @@ impl Default for RestoOptions {
             resto_penalty_parameter: 1e3,
             resto_proximity_weight: 1.0,
             required_infeasibility_reduction: 0.9,
+            required_infeasibility_reduction_set: false,
             evaluate_orig_obj_at_resto_trial: true,
             expect_infeasible_problem: false,
             start_with_resto: false,
@@ -1889,6 +1908,11 @@ impl AlgorithmBuilder {
         line_search.alpha_for_y = self.line_search.alpha_for_y;
         line_search.alpha_for_y_tol = self.line_search.alpha_for_y_tol;
         line_search.accept_after_max_steps = self.line_search.accept_after_max_steps;
+        line_search.expect_infeasible_problem = self.line_search.expect_infeasible_problem;
+        line_search.expect_infeasible_problem_ctol =
+            self.line_search.expect_infeasible_problem_ctol;
+        line_search.expect_infeasible_problem_ytol =
+            self.line_search.expect_infeasible_problem_ytol;
         // Second-order-correction constants (#191): registered but
         // previously never read. Same direct-field pattern as the
         // watchdog knobs above.

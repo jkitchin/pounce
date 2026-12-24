@@ -580,7 +580,31 @@ pub struct BacktrackingLineSearch {
     /// convergence guarantee: the accepted point satisfies neither the
     /// filter nor the Armijo condition.
     pub accept_after_max_steps: i32,
+
+    // ---- Early hand-off to restoration (gh#1442; port of
+    //      `IpBacktrackingLineSearch`'s `expect_infeasible_problem_`).
+    /// `expect_infeasible_problem` — live state, not just the option: it is
+    /// switched off for the rest of the solve once the constraint violation
+    /// falls to [`Self::expect_infeasible_problem_ctol`] or a restoration
+    /// succeeds. While on, the watchdog and the soft restoration phase stay
+    /// out of the way, and restoration is entered when a step is rejected
+    /// after [`EXPECT_INFEASIBLE_SHORTENED_STEPS`] backtracked ones in a row
+    /// or when the multipliers pass `expect_infeasible_problem_ytol`.
+    pub expect_infeasible_problem: bool,
+    /// `expect_infeasible_problem_ctol` (default 1e-3).
+    pub expect_infeasible_problem_ctol: Number,
+    /// `expect_infeasible_problem_ytol` (default 1e8).
+    pub expect_infeasible_problem_ytol: Number,
+    /// Accepted steps in a row that needed backtracking, counted only while
+    /// `expect_infeasible_problem` is on. Unlike `watchdog_shortened_iter`
+    /// it survives a barrier-parameter change, as upstream's does.
+    successive_shortened_steps: i32,
 }
+
+/// Backtracked steps in a row after which `expect_infeasible_problem` hands
+/// the next rejected trial to restoration
+/// (`IpBacktrackingLineSearch.cpp:800`).
+const EXPECT_INFEASIBLE_SHORTENED_STEPS: i32 = 5;
 
 /// Internal alpha-loop outcome. The watchdog wrapper translates this
 /// into the public [`Outcome`] after applying its state machine.
@@ -650,6 +674,56 @@ impl BacktrackingLineSearch {
             alpha_for_y: AlphaForY::Primal,
             alpha_for_y_tol: 10.0,
             accept_after_max_steps: -1,
+            expect_infeasible_problem: false,
+            expect_infeasible_problem_ctol: 1e-3,
+            expect_infeasible_problem_ytol: 1e8,
+            successive_shortened_steps: 0,
+        }
+    }
+
+    /// Whether `expect_infeasible_problem` sends this iteration to
+    /// restoration before any trial point: the largest constraint multiplier
+    /// is above `expect_infeasible_problem_ytol`
+    /// (`IpBacktrackingLineSearch.cpp:351-356`). Stamps the hand-off's info
+    /// fields when it does. The caller checks that a restoration phase
+    /// exists.
+    pub(crate) fn multipliers_call_for_restoration(&self, data: &IpoptDataHandle) -> bool {
+        if !self.expect_infeasible_problem {
+            return false;
+        }
+        let y_max = match data.borrow().curr.as_ref() {
+            Some(c) => c.y_c.amax().max(c.y_d.amax()),
+            None => return false,
+        };
+        if !(y_max > self.expect_infeasible_problem_ytol) {
+            return false;
+        }
+        tracing::debug!(target: "pounce::linesearch",
+            y_max, ytol = self.expect_infeasible_problem_ytol,
+            "expect_infeasible_problem: multipliers above ytol, entering restoration");
+        self.fail_to_restoration(data);
+        true
+    }
+
+    /// Bookkeeping of `expect_infeasible_problem` on an accepted step, still
+    /// at the iterate the step leaves from
+    /// (`IpBacktrackingLineSearch.cpp:644-663`). Inert while the option is
+    /// off.
+    pub(crate) fn note_accepted_step(&mut self, cq: &IpoptCqHandle, n_steps: i32) {
+        if !self.expect_infeasible_problem {
+            return;
+        }
+        if n_steps == 0 {
+            self.successive_shortened_steps = 0;
+        } else {
+            self.successive_shortened_steps += 1;
+        }
+        let theta = cq.borrow().curr_constraint_violation();
+        if theta <= self.expect_infeasible_problem_ctol {
+            tracing::debug!(target: "pounce::linesearch",
+                theta, ctol = self.expect_infeasible_problem_ctol,
+                "expect_infeasible_problem: violation below ctol, heuristics off");
+            self.expect_infeasible_problem = false;
         }
     }
 
@@ -826,14 +900,15 @@ impl BacktrackingLineSearch {
     /// Ipopt's longest run on this problem is 6) and the same
     /// trajectory converges.
     ///
-    /// `count_successive_shortened_steps_` (cpp:624) is not ported —
-    /// upstream reads it only under `expect_infeasible_problem_`
-    /// (cpp:798-804), which pounce does not implement.
+    /// The caller also switches `expect_infeasible_problem` off on a
+    /// successful restoration (cpp:625-628); that is not done here because
+    /// the saddle escape in `ipopt_alg` resets through this method too.
     pub fn reset_after_restoration(&mut self) {
         self.last_accept = None;
         self.in_soft_resto_phase = false;
         self.soft_resto_counter = 0;
         self.watchdog_shortened_iter = 0;
+        self.successive_shortened_steps = 0;
     }
 
     /// Public line-search entry point. Wraps the regular filter line
@@ -945,6 +1020,11 @@ impl BacktrackingLineSearch {
         // terminal outcome straight back.
         if outcome == Outcome::Deadline {
             return Outcome::Deadline;
+        }
+        // `expect_infeasible_problem` skips the soft restoration phase and
+        // goes straight to the full one (`IpBacktrackingLineSearch.cpp:529`).
+        if self.expect_infeasible_problem {
+            return outcome;
         }
 
         // ---- Regular line search failed. Before the (expensive) full
@@ -1132,7 +1212,10 @@ impl BacktrackingLineSearch {
 
         // ---- Watchdog: maybe wake up.
         // Mirrors `IpBacktrackingLineSearch.cpp:376-380`.
+        // `expect_infeasible_problem` keeps the watchdog off: it exists to
+        // ride out the shortened steps the option treats as a warning.
         if !self.in_watchdog
+            && !self.expect_infeasible_problem
             && self.watchdog_shortened_iter_trigger > 0
             && self.watchdog_shortened_iter >= self.watchdog_shortened_iter_trigger
         {
@@ -1260,6 +1343,7 @@ impl BacktrackingLineSearch {
                 } else {
                     self.watchdog_shortened_iter += 1;
                 }
+                self.note_accepted_step(cq, n_steps);
                 if self.in_watchdog {
                     // Watchdog success — clear state, info char already
                     // stamped by the alpha loop's
@@ -1927,6 +2011,23 @@ impl BacktrackingLineSearch {
             // leaving the iterate stalled (observed on HATFLDFLNE: iter 11
             // accepted α=1.22e-4 'h' instead of α=1.00 'w').
             if self.in_watchdog {
+                return AlphaResult::Failed {
+                    n_steps: trial,
+                    last_alpha: alpha,
+                    evaluation_error,
+                };
+            }
+
+            // gh#1442: after enough backtracked steps in a row, a model
+            // expected to be infeasible does not get another shortened one:
+            // the first rejected trial ends the search and restoration takes
+            // over (`IpBacktrackingLineSearch.cpp:798-804`).
+            if self.expect_infeasible_problem
+                && self.successive_shortened_steps >= EXPECT_INFEASIBLE_SHORTENED_STEPS
+            {
+                tracing::debug!(target: "pounce::linesearch",
+                    shortened_steps = self.successive_shortened_steps,
+                    "expect_infeasible_problem: successive shortened steps, entering restoration");
                 return AlphaResult::Failed {
                     n_steps: trial,
                     last_alpha: alpha,
@@ -2883,6 +2984,217 @@ mod tests {
         assert_eq!(outcome, Outcome::Deadline);
         // No trial was staged/promoted — curr is still the best iterate.
         assert!(data.borrow().trial.is_none());
+    }
+
+    // ------------------------------- gh#1442: expect_infeasible_problem
+
+    /// Rejects the next `rejects` trials, then accepts. Counts the trials.
+    struct ScriptedAcceptor {
+        rejects: Rc<std::cell::Cell<i32>>,
+        trials: Rc<std::cell::Cell<i32>>,
+    }
+
+    impl BacktrackingLsAcceptor for ScriptedAcceptor {
+        fn reset(&mut self) {}
+        fn check_trial_point(
+            &mut self,
+            _alpha_primal: Number,
+            _theta: Number,
+            _phi: Number,
+            _d_phi: Number,
+            _theta_trial: Number,
+            _phi_trial: Number,
+        ) -> AcceptDecision {
+            self.trials.set(self.trials.get() + 1);
+            if self.rejects.get() > 0 {
+                self.rejects.set(self.rejects.get() - 1);
+                AcceptDecision::Reject
+            } else {
+                AcceptDecision::Accept
+            }
+        }
+    }
+
+    /// A line search driven by `ScriptedAcceptor` from one fixed iterate.
+    /// The mock has no constraint rows, so its violation is 0 throughout;
+    /// `ctol` is what decides whether that counts as feasible.
+    struct ScriptedSearch {
+        bls: BacktrackingLineSearch,
+        data: IpoptDataHandle,
+        cq: IpoptCqHandle,
+        delta: IteratesVector,
+        rejects: Rc<std::cell::Cell<i32>>,
+        trials: Rc<std::cell::Cell<i32>>,
+    }
+
+    impl ScriptedSearch {
+        fn new(expect_infeasible: bool, ctol: Number) -> Self {
+            let nlp: Rc<RefCell<dyn IpoptNlp>> = Rc::new(RefCell::new(F4MockNlp::new()));
+            let data: IpoptDataHandle = Rc::new(RefCell::new(IpoptData::new()));
+            let iv = |x: Number, z: Number| {
+                IteratesVector::new(
+                    dense(1, &[x]),
+                    empty(),
+                    empty(),
+                    empty(),
+                    dense(1, &[z]),
+                    empty(),
+                    empty(),
+                    empty(),
+                )
+            };
+            {
+                let mut d = data.borrow_mut();
+                d.curr_mu = 0.1;
+                d.curr_tau = 1.0;
+                d.set_curr(iv(2.0, 0.5));
+            }
+            let cq: IpoptCqHandle = Rc::new(RefCell::new(IpoptCalculatedQuantities::new(
+                data.clone(),
+                nlp,
+            )));
+            let rejects = Rc::new(std::cell::Cell::new(0));
+            let trials = Rc::new(std::cell::Cell::new(0));
+            let mut bls = BacktrackingLineSearch::new(Box::new(ScriptedAcceptor {
+                rejects: rejects.clone(),
+                trials: trials.clone(),
+            }));
+            bls.expect_infeasible_problem = expect_infeasible;
+            bls.expect_infeasible_problem_ctol = ctol;
+            // gh#945's retry is for an iterate feasible to round-off, which
+            // these stand in for the opposite of; the mock cannot rate one.
+            bls.filter_theta_roundoff_retry = false;
+            Self {
+                bls,
+                data,
+                cq,
+                delta: iv(-1.0, 0.0),
+                rejects,
+                trials,
+            }
+        }
+
+        /// One line search whose first `rejects` trials are refused.
+        /// Returns the outcome and how many trials it judged.
+        fn search(&mut self, rejects: i32) -> (Outcome, i32) {
+            self.rejects.set(rejects);
+            self.trials.set(0);
+            let outcome = self.bls.find_acceptable_trial_point(
+                &self.data,
+                &self.cq,
+                &self.delta,
+                1.0,
+                1.0,
+                None,
+                None,
+            );
+            (outcome, self.trials.get())
+        }
+    }
+
+    /// Never satisfied by the mock's zero violation, i.e. an iterate that
+    /// stays infeasible.
+    const STAYS_INFEASIBLE: Number = -1.0;
+
+    #[test]
+    fn five_shortened_steps_send_the_next_rejection_to_restoration() {
+        let mut s = ScriptedSearch::new(true, STAYS_INFEASIBLE);
+        for _ in 0..5 {
+            assert_eq!(s.search(1), (Outcome::Accepted, 2));
+        }
+        // One trial, no backtracking, and no soft-restoration step after it.
+        assert_eq!(s.search(1), (Outcome::Failed, 1));
+        assert!(s.data.borrow().trial.is_none());
+        assert_eq!(s.data.borrow().info_alpha_primal_char, 'R');
+    }
+
+    /// The same sequence with the option off backtracks as ever.
+    #[test]
+    fn shortened_steps_do_nothing_with_the_option_off() {
+        let mut s = ScriptedSearch::new(false, STAYS_INFEASIBLE);
+        for _ in 0..8 {
+            assert_eq!(s.search(1), (Outcome::Accepted, 2));
+        }
+        assert_eq!(s.bls.successive_shortened_steps, 0);
+    }
+
+    /// The trigger needs a rejection: a full step after five shortened ones
+    /// is taken, and it starts the count again.
+    #[test]
+    fn a_full_step_restarts_the_shortened_step_count() {
+        let mut s = ScriptedSearch::new(true, STAYS_INFEASIBLE);
+        for _ in 0..5 {
+            assert_eq!(s.search(1), (Outcome::Accepted, 2));
+        }
+        assert_eq!(s.search(0), (Outcome::Accepted, 1));
+        for _ in 0..5 {
+            assert_eq!(s.search(1), (Outcome::Accepted, 2));
+        }
+        assert_eq!(s.search(1), (Outcome::Failed, 1));
+    }
+
+    /// An accepted step from an iterate at or below `ctol` switches the
+    /// heuristics off for good, whatever the steps after it do.
+    #[test]
+    fn reaching_ctol_switches_expect_infeasible_problem_off() {
+        let mut s = ScriptedSearch::new(true, 1e-3);
+        for _ in 0..8 {
+            assert_eq!(s.search(1), (Outcome::Accepted, 2));
+        }
+        assert!(!s.bls.expect_infeasible_problem);
+    }
+
+    /// The watchdog would swallow the shortened steps the trigger counts, so
+    /// it does not start while the option is on.
+    #[test]
+    fn expect_infeasible_problem_keeps_the_watchdog_off() {
+        for on in [false, true] {
+            let mut s = ScriptedSearch::new(on, STAYS_INFEASIBLE);
+            s.bls.watchdog_shortened_iter_trigger = 1;
+            s.search(1);
+            s.search(1);
+            assert_eq!(s.bls.in_watchdog(), !on, "expect_infeasible_problem = {on}");
+        }
+    }
+
+    #[test]
+    fn restoration_clears_the_successive_shortened_step_count() {
+        let mut s = ScriptedSearch::new(true, STAYS_INFEASIBLE);
+        for _ in 0..5 {
+            s.search(1);
+        }
+        s.bls.reset_after_restoration();
+        assert_eq!(s.search(1), (Outcome::Accepted, 2));
+    }
+
+    /// `ytol`: strictly above it, in either multiplier block, and only with
+    /// the option on.
+    #[test]
+    fn multipliers_above_ytol_call_for_restoration() {
+        let cases = [
+            (true, 2e8, 0.0, true),
+            (true, 0.0, -2e8, true),
+            (true, 1e8, 1e8, false),
+            (false, 2e8, 2e8, false),
+        ];
+        for (on, y_c, y_d, want) in cases {
+            let s = ScriptedSearch::new(on, STAYS_INFEASIBLE);
+            s.data.borrow_mut().set_curr(IteratesVector::new(
+                dense(1, &[2.0]),
+                empty(),
+                dense(1, &[y_c]),
+                dense(1, &[y_d]),
+                empty(),
+                empty(),
+                empty(),
+                empty(),
+            ));
+            assert_eq!(
+                s.bls.multipliers_call_for_restoration(&s.data),
+                want,
+                "on = {on}, y_c = {y_c}, y_d = {y_d}"
+            );
+        }
     }
 
     fn iv_from(x: &[Number], s: &[Number]) -> IteratesVector {

@@ -604,6 +604,10 @@ feasible to `2.4e-7` or better, so the verdict was wrong. Of those fifteen:
 | a displaced start | **13 / 15** |
 | a displaced start + restoration | 14 / 15 |
 
+The `expect_infeasible_problem` row was measured when POUNCE accepted that
+option without acting on it (gh#1442), so it says nothing about the
+heuristic. It has not been measured again.
+
 That ordering is the diagnosis. The iterate does not need to be *better*,
 it needs to be *non-degenerate*. The common failure is a start at which
 the constraint Jacobian is structurally rank-deficient — a squared slack
