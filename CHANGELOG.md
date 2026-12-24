@@ -37,6 +37,13 @@ changes.
 - `NlTnlp::drop_expression_trees` (`keep_expressions=False`) also frees the
   model's defined variables, unless a quadratic row that can still be rebuilt
   refers to them.
+- The interior-point KKT system is stored with two fewer copies (gh#1441).
+  The linear-solver wrapper shares the assembly's index arrays instead of
+  copying them, and FERAL reads the values straight into its own matrix
+  instead of through a staging array. The map between the two is half its
+  former size. By array length that is about 150 MB of a 4.4 GB live heap on
+  a 78k-bus AC OPF. Results do not change. A Rust linear-solver backend gains
+  an optional `set_values` method; existing backends need no change.
 
 ### Fixed
 - `mu_oracle=probing`: the iterate-quality guard no longer loops through

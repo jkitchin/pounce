@@ -27,6 +27,7 @@ use crate::status::ESymSolverStatus;
 use crate::sym_solver::SymLinearSolver;
 use pounce_common::types::{Index, Number};
 use pounce_linalg::triplet_convert::{TriFull, TripletToCsrConverter};
+use std::sync::Arc;
 
 /// Driver wrapping a [`SparseSymLinearSolverInterface`] (and optionally
 /// a [`TSymScalingMethod`]).
@@ -56,10 +57,11 @@ pub struct TSymLinearSolver {
     nonzeros_triplet: Index,
     nonzeros_compressed: Index,
 
-    /// 1-based row indices, one per triplet entry.
-    airn: Vec<Index>,
-    /// 1-based column indices, one per triplet entry.
-    ajcn: Vec<Index>,
+    /// 1-based row indices, one per triplet entry. Shared with the caller
+    /// when it came in through [`Self::initialize_structure_shared`].
+    airn: Arc<Vec<Index>>,
+    /// 1-based column indices, one per triplet entry. Shared like `airn`.
+    ajcn: Arc<Vec<Index>>,
     /// Per-row symmetric scaling factors (length `dim`). Empty unless
     /// a scaling method is configured.
     scaling_factors: Vec<Number>,
@@ -118,15 +120,12 @@ impl TSymLinearSolver {
             dim: 0,
             nonzeros_triplet: 0,
             nonzeros_compressed: 0,
-            airn: Vec::new(),
-            ajcn: Vec::new(),
+            airn: Arc::default(),
+            ajcn: Arc::default(),
             scaling_factors: Vec::new(),
         }
     }
 
-    /// Pin the triplet sparsity pattern. Must be called once before
-    /// the first [`Self::multi_solve`]. `airn` / `ajcn` are 1-based.
-    /// Mirrors the bulk of `TSymLinearSolver::InitializeStructure`.
     /// Forward per-iterate data to the scaling method, if it wants any.
     /// No-op for matrix-only methods. See
     /// [`crate::TSymScalingMethod::set_slack_scaling`].
@@ -136,18 +135,37 @@ impl TSymLinearSolver {
         }
     }
 
+    /// Pin the triplet sparsity pattern. Must be called once before
+    /// the first [`Self::multi_solve`]. `airn` / `ajcn` are 1-based.
+    /// Mirrors the bulk of `TSymLinearSolver::InitializeStructure`.
+    ///
+    /// Copies the indices. A caller that keeps them for the life of the
+    /// solve anyway should use [`Self::initialize_structure_shared`].
     pub fn initialize_structure(
         &mut self,
         dim: Index,
         airn: &[Index],
         ajcn: &[Index],
     ) -> ESymSolverStatus {
+        self.initialize_structure_shared(dim, Arc::new(airn.to_vec()), Arc::new(ajcn.to_vec()))
+    }
+
+    /// [`Self::initialize_structure`] without the copy: the index arrays
+    /// are shared with the caller (gh#1441). The interior point's KKT
+    /// assembly holds the same two arrays for the whole solve, and the
+    /// second pair was 59 MB on an OPF model with 7.4 M KKT triplets.
+    pub fn initialize_structure_shared(
+        &mut self,
+        dim: Index,
+        airn: Arc<Vec<Index>>,
+        ajcn: Arc<Vec<Index>>,
+    ) -> ESymSolverStatus {
         assert_eq!(airn.len(), ajcn.len());
         let nz = airn.len() as Index;
         self.dim = dim;
         self.nonzeros_triplet = nz;
-        self.airn = airn.to_vec();
-        self.ajcn = ajcn.to_vec();
+        self.airn = airn;
+        self.ajcn = ajcn;
 
         let (ia, ja, nonzeros) = match self.converter.as_mut() {
             None => (&self.airn[..], &self.ajcn[..], self.nonzeros_triplet),
@@ -246,10 +264,10 @@ impl TSymLinearSolver {
                         let _ = f.write_all(&dim.to_le_bytes());
                         let _ = f.write_all(&nnz.to_le_bytes());
                         let _ = f.write_all(&nrhs64.to_le_bytes());
-                        for &i in &self.airn {
+                        for &i in self.airn.iter() {
                             let _ = f.write_all(&(i as i64).to_le_bytes());
                         }
-                        for &j in &self.ajcn {
+                        for &j in self.ajcn.iter() {
                             let _ = f.write_all(&(j as i64).to_le_bytes());
                         }
                         for &v in vals {
@@ -340,13 +358,12 @@ impl TSymLinearSolver {
     /// layout, optionally computing scaling factors and applying the
     /// symmetric scale. Mirrors `TSymLinearSolver::GiveMatrixToSolver`.
     fn give_matrix_to_solver(&mut self, new_matrix: bool, vals: &[Number]) {
-        // For triplet-format backends we write directly into the
-        // backend's array; for CSR backends we marshal via a temporary
-        // and call `convert_values`.
+        // For triplet-format backends the caller's slice goes to the backend
+        // as it is; for CSR backends we marshal via a temporary and call
+        // `convert_values`.
         if self.matrix_format == EMatrixFormat::TripletFormat && !self.use_scaling {
-            let pa = self.backend.values_array_mut();
-            pa[..self.nonzeros_triplet as usize]
-                .copy_from_slice(&vals[..self.nonzeros_triplet as usize]);
+            self.backend
+                .set_values(&vals[..self.nonzeros_triplet as usize]);
             return;
         }
 
@@ -384,8 +401,7 @@ impl TSymLinearSolver {
         }
 
         if self.matrix_format == EMatrixFormat::TripletFormat {
-            let pa = self.backend.values_array_mut();
-            pa[..self.nonzeros_triplet as usize].copy_from_slice(&atriplet);
+            self.backend.set_values(&atriplet);
         } else {
             let Some(conv) = self.converter.as_ref() else {
                 unreachable!("non-triplet matrix_format requires a converter");
@@ -531,6 +547,20 @@ mod tests {
 
     fn make_2x2_indef_pattern() -> ([Index; 3], [Index; 3]) {
         ([1, 2, 2], [1, 1, 2])
+    }
+
+    /// gh#1441: the shared entry point keeps the caller's arrays, not a copy.
+    #[test]
+    fn shared_structure_is_not_copied() {
+        let (irn, jcn) = make_2x2_indef_pattern();
+        let (irn, jcn) = (Arc::new(irn.to_vec()), Arc::new(jcn.to_vec()));
+        let mut solver = TSymLinearSolver::new(Box::new(MockBackend::default()), None, false);
+        assert_eq!(
+            solver.initialize_structure_shared(2, Arc::clone(&irn), Arc::clone(&jcn)),
+            ESymSolverStatus::Success
+        );
+        assert!(Arc::ptr_eq(&solver.airn, &irn));
+        assert!(Arc::ptr_eq(&solver.ajcn, &jcn));
     }
 
     #[test]

@@ -38,6 +38,7 @@ use pounce_linalg::triplet::{GenTMatrix, SymTMatrix};
 use pounce_linsol::{ESymSolverStatus, FactorPattern, SymLinearSolver, TSymLinearSolver};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Standard augmented-system solver.
 pub struct StdAugSystemSolver {
@@ -61,10 +62,11 @@ pub struct StdAugSystemSolver {
     /// Total dim = `n_x + n_s + n_c + n_d`.
     dim: Index,
 
-    /// 1-based row indices, length = total triplet nnz.
-    irn: Vec<Index>,
-    /// 1-based col indices.
-    jcn: Vec<Index>,
+    /// 1-based row indices, length = total triplet nnz. Shared with
+    /// `linsol`, which reads the same pattern (gh#1441).
+    irn: Arc<Vec<Index>>,
+    /// 1-based col indices, shared like `irn`.
+    jcn: Arc<Vec<Index>>,
     /// Working values array reused across calls.
     vals: Vec<Number>,
 
@@ -140,8 +142,8 @@ impl StdAugSystemSolver {
             n_c: 0,
             n_d: 0,
             dim: 0,
-            irn: Vec::new(),
-            jcn: Vec::new(),
+            irn: Arc::default(),
+            jcn: Arc::default(),
             vals: Vec::new(),
             w_range: 0..0,
             dx_range: 0..0,
@@ -193,107 +195,111 @@ impl StdAugSystemSolver {
             + (n_s as usize) // -I block
             + (n_d as usize); // dd diagonal (negative)
 
-        self.irn = Vec::with_capacity(total);
-        self.jcn = Vec::with_capacity(total);
+        let mut irn: Vec<Index> = Vec::with_capacity(total);
+        let mut jcn: Vec<Index> = Vec::with_capacity(total);
         self.vals = vec![0.0; total];
 
         // ---- (1,1) block: W ----
-        let w_start = self.irn.len();
+        let w_start = irn.len();
         if let Some(w) = coeffs.w {
             if let Some(t) = w.as_any().downcast_ref::<SymTMatrix>() {
-                self.irn.extend_from_slice(t.irows());
-                self.jcn.extend_from_slice(t.jcols());
+                irn.extend_from_slice(t.irows());
+                jcn.extend_from_slice(t.jcols());
             } else if let Some(dm) = w.as_any().downcast_ref::<DiagMatrix>() {
                 // Diagonal W (e.g. the quasi-Newton `B0` substituted by
                 // `LowRankAugSystemSolver`): one (i, i) entry per row.
                 let n = w_diag_dim(dm);
                 for i in 0..n {
-                    self.irn.push(i + 1);
-                    self.jcn.push(i + 1);
+                    irn.push(i + 1);
+                    jcn.push(i + 1);
                 }
             } else {
                 unreachable!("StdAugSystemSolver: W must be a SymTMatrix or DiagMatrix in v1.0")
             }
         }
-        self.w_range = w_start..self.irn.len();
+        self.w_range = w_start..irn.len();
 
         // ---- (1,1) diagonal: D_x + δ_x ----
-        let dx_start = self.irn.len();
+        let dx_start = irn.len();
         for i in 0..n_x {
-            self.irn.push(i + 1);
-            self.jcn.push(i + 1);
+            irn.push(i + 1);
+            jcn.push(i + 1);
         }
-        self.dx_range = dx_start..self.irn.len();
+        self.dx_range = dx_start..irn.len();
 
         // ---- (2,2) diagonal: D_s + δ_s ----
-        let ds_start = self.irn.len();
+        let ds_start = irn.len();
         for i in 0..n_s {
             let r = n_x + i + 1;
-            self.irn.push(r);
-            self.jcn.push(r);
+            irn.push(r);
+            jcn.push(r);
         }
-        self.ds_range = ds_start..self.irn.len();
+        self.ds_range = ds_start..irn.len();
 
         // ---- (3,1) block: J_c ----
-        let jc_start = self.irn.len();
+        let jc_start = irn.len();
         let j_c = gen_t_downcast(coeffs.j_c);
         let row_off_c = n_x + n_s;
         for (&i, &j) in j_c.irows().iter().zip(j_c.jcols().iter()) {
             // Upstream rows/cols are 1-based already; remap row to the
             // (3,_) compound block.
-            self.irn.push(row_off_c + i);
-            self.jcn.push(j);
+            irn.push(row_off_c + i);
+            jcn.push(j);
         }
-        self.jc_range = jc_start..self.irn.len();
+        self.jc_range = jc_start..irn.len();
 
         // ---- (3,3) diagonal: -(D_c + δ_c) ----
-        let dc_start = self.irn.len();
+        let dc_start = irn.len();
         for i in 0..n_c {
             let r = n_x + n_s + i + 1;
-            self.irn.push(r);
-            self.jcn.push(r);
+            irn.push(r);
+            jcn.push(r);
         }
-        self.dc_range = dc_start..self.irn.len();
+        self.dc_range = dc_start..irn.len();
 
         // ---- (4,1) block: J_d ----
-        let jd_start = self.irn.len();
+        let jd_start = irn.len();
         let j_d = gen_t_downcast(coeffs.j_d);
         let row_off_d = n_x + n_s + n_c;
         for (&i, &j) in j_d.irows().iter().zip(j_d.jcols().iter()) {
-            self.irn.push(row_off_d + i);
-            self.jcn.push(j);
+            irn.push(row_off_d + i);
+            jcn.push(j);
         }
-        self.jd_range = jd_start..self.irn.len();
+        self.jd_range = jd_start..irn.len();
 
         // ---- (4,2) block: -I ----
-        let mi_start = self.irn.len();
+        let mi_start = irn.len();
         for i in 0..n_s {
-            self.irn.push(n_x + n_s + n_c + i + 1);
-            self.jcn.push(n_x + i + 1);
+            irn.push(n_x + n_s + n_c + i + 1);
+            jcn.push(n_x + i + 1);
         }
-        self.minus_i_range = mi_start..self.irn.len();
+        self.minus_i_range = mi_start..irn.len();
 
         // ---- (4,4) diagonal: -(D_d + δ_d) ----
-        let dd_start = self.irn.len();
+        let dd_start = irn.len();
         for i in 0..n_d {
             let r = n_x + n_s + n_c + i + 1;
-            self.irn.push(r);
-            self.jcn.push(r);
+            irn.push(r);
+            jcn.push(r);
         }
-        self.dd_range = dd_start..self.irn.len();
+        self.dd_range = dd_start..irn.len();
 
-        debug_assert_eq!(self.irn.len(), total);
-        debug_assert_eq!(self.jcn.len(), total);
+        debug_assert_eq!(irn.len(), total);
+        debug_assert_eq!(jcn.len(), total);
 
         self.n_x = n_x;
         self.n_s = n_s;
         self.n_c = n_c;
         self.n_d = n_d;
         self.dim = n_x + n_s + n_c + n_d;
+        self.irn = Arc::new(irn);
+        self.jcn = Arc::new(jcn);
 
-        let status = self
-            .linsol
-            .initialize_structure(self.dim, &self.irn, &self.jcn);
+        let status = self.linsol.initialize_structure_shared(
+            self.dim,
+            Arc::clone(&self.irn),
+            Arc::clone(&self.jcn),
+        );
         if status == ESymSolverStatus::Success {
             self.initialized = true;
         }
@@ -490,8 +496,8 @@ impl AugSystemSolver for StdAugSystemSolver {
         }
         Some((
             self.dim,
-            self.irn.clone(),
-            self.jcn.clone(),
+            self.irn.to_vec(),
+            self.jcn.to_vec(),
             self.vals.clone(),
         ))
     }

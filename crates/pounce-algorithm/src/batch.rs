@@ -339,6 +339,10 @@ impl SparseSymLinearSolverInterface for PooledFeralBackend {
     fn values_array_mut(&mut self) -> &mut [Number] {
         self.get().values_array_mut()
     }
+    // gh#1441: has a default, so it must be forwarded like the hooks below.
+    fn set_values(&mut self, vals: &[Number]) {
+        self.get().set_values(vals);
+    }
     fn multi_solve(
         &mut self,
         new_matrix: bool,
