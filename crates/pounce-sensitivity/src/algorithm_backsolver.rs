@@ -1424,6 +1424,14 @@ impl PdSensBacksolver {
         })
     }
 
+    /// The solver's inertia-correction handler, for a caller that factors
+    /// its own matrix and has to put the handler back after.
+    pub(crate) fn perturbation_handler(
+        &self,
+    ) -> Rc<RefCell<pounce_algorithm::kkt::perturbation_handler::PdPerturbationHandler>> {
+        self.pd.borrow().perturbation_handler()
+    }
+
     /// A natural-units compound vector, packed as a frozen
     /// `IteratesVector` in the algorithm's scaled frame, so a caller
     /// can install it as the current iterate. The corrector uses this

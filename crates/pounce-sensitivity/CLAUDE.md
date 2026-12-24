@@ -143,16 +143,19 @@ Across a strongly active release, `linear` *and* `directional` are both
 wrong by the full released distance (`directional` is a no-op with no
 weak rows); only `fix_relax` reproduces the re-solve.
 
-**What a falling residual does not tell you.** Across a release the
-corrector's answer stays short of the re-solve by a delta-dependent
-margin while the residual it measures falls
-(`the_corrector_stays_short_of_the_resolve_across_a_release`), and
-where the step hides the release behind curvature the same weak entry
-moves the variable partway
-(`a_release_the_step_hides_is_followed_partway`). That is not a
-defect: crossing exactly needs the released row taken out of the
-operator, which only the release decision applies, and `correct_step`
-says so.
+**What a falling residual does not tell you.** gh#1443: on notebook
+36's CSTR at 10 percent, the corrector cut the residual from 0.70 to
+0.025 and raised the largest error from 0.060 to 0.338. The step held
+a bound and extrapolated its multiplier below zero, the floor left the
+bound with no stiffness, and the iterations walked the variable off
+it. A bound the step holds now stays held
+(`a_bound_the_step_holds_stays_held`). The price is a release the
+step's endpoint hides, which reads the same way to the corrector: it
+stays held too, short of the re-solve
+(`the_corrector_stays_short_of_the_resolve_across_a_release`,
+`a_release_the_step_hides_is_left_to_the_releasing_modes`). Crossing
+exactly needs the released row taken out of the operator, which only
+the release decision applies, and `correct_step` says so.
 It is the gh#764 thesis as a number —
 `improved()` plus a converged residual does **not** imply the answer is
 close, and no internal guard can tell you that. It is pinned, so a

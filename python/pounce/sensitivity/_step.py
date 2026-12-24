@@ -325,10 +325,9 @@ def solution(session, pin_rows, deltas, clamp=True, mode="linear",
     fails to improve the residual, warning when the whole correction
     failed to improve it. Where the perturbation needs a bound to
     leave the active set and the step's endpoint does not show the
-    release, no released row is applied: the iterations can move the
-    variable partway off the bound on the weak diagonal entry the
-    step's clamped multiplier builds, and the estimate is not the
-    re-solve. mode="fix_relax" and mode="path" decide such releases
+    release, no released row is applied: the variable stays on the
+    bound the step holds, and the estimate is not the re-solve.
+    mode="fix_relax" and mode="path" decide such releases
     themselves, and the corrector applies the rows they decided. It
     applies under every mode, refining whatever step that mode
     produced.

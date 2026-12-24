@@ -919,11 +919,11 @@ all the correction has to work with is whatever the clamp left sitting
 on a bound. On the CSTR at a quarter of the change to its steady state
 that is one bound against the seven the other two pass over, which is
 why the linear estimate stays furthest from a re-solve. Below the first
-crossing all three are the same step. A release no step endpoint
-shows is applied by no mode: the correction can move such a variable
-partway off its bound, on the weak diagonal entry the step's clamped
-multiplier builds at the predicted point, and the estimate is then
-not the re-solve.
+crossing all three are the same step. A bound the step holds stays
+held through the correction, also where the step's multiplier for it
+extrapolates below zero. A release no step endpoint shows is therefore
+applied by no mode: the variable stays on its bound, and the estimate
+is not the re-solve.
 
 How far the correction reaches is set by how many crossings the
 predictor hands over rather than by the size of the perturbation

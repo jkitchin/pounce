@@ -127,6 +127,17 @@ pub struct PdFullSpaceSolver {
 const FACTOR_OVERSHOOT_BUDGET_FRACTION: Number = 0.5;
 
 impl PdFullSpaceSolver {
+    /// The inertia-correction handler this solver escalates through.
+    ///
+    /// It carries state from one factorization to the next: the last
+    /// accepted `delta_x` seeds the next trial. A caller that factors a
+    /// matrix which is not the algorithm's own saves the handler first and
+    /// puts it back after, or the excursion seeds every later factorization
+    /// (gh#1444).
+    pub fn perturbation_handler(&self) -> Rc<RefCell<PdPerturbationHandler>> {
+        Rc::clone(&self.perturb)
+    }
+
     pub fn new(
         aug_solver: Box<dyn AugSystemSolver>,
         perturb: Rc<RefCell<PdPerturbationHandler>>,
