@@ -973,7 +973,7 @@ fn dump_kkt(
 /// an explicit [`SymTMatrix`] and a diagonal [`DiagMatrix`] (the latter
 /// is what [`crate::kkt::low_rank_aug_system_solver`] substitutes for the
 /// limited-memory quasi-Newton `B0`).
-fn w_nonzeros(w: &dyn pounce_linalg::SymMatrix) -> usize {
+pub(crate) fn w_nonzeros(w: &dyn pounce_linalg::SymMatrix) -> usize {
     if let Some(t) = w.as_any().downcast_ref::<SymTMatrix>() {
         t.nonzeros() as usize
     } else if let Some(dm) = w.as_any().downcast_ref::<DiagMatrix>() {
@@ -989,7 +989,7 @@ fn w_diag_dim(dm: &DiagMatrix) -> Index {
         .dim()
 }
 
-fn w_diag_values(dm: &DiagMatrix) -> Vec<Number> {
+pub(crate) fn w_diag_values(dm: &DiagMatrix) -> Vec<Number> {
     let diag = dm.get_diag().expect("DiagMatrix W has no diagonal set");
     diag.as_any()
         .downcast_ref::<DenseVector>()
@@ -997,7 +997,7 @@ fn w_diag_values(dm: &DiagMatrix) -> Vec<Number> {
         .expanded_values()
 }
 
-fn gen_t_downcast(m: &dyn pounce_linalg::Matrix) -> &GenTMatrix {
+pub(crate) fn gen_t_downcast(m: &dyn pounce_linalg::Matrix) -> &GenTMatrix {
     let Some(t) = m.as_any().downcast_ref::<GenTMatrix>() else {
         unreachable!("StdAugSystemSolver: J_c / J_d must be GenTMatrix in v1.0")
     };
@@ -1057,7 +1057,7 @@ fn flat_write(dst: &mut dyn Vector, src: &[Number]) {
 
 /// Write `sign · (D[i] + delta)` into each slot. `D = None` means
 /// the diagonal weight is zero, leaving just `sign · delta`.
-fn fill_diag(dst: &mut [Number], d: Option<&dyn Vector>, delta: Number, sign: Number) {
+pub(crate) fn fill_diag(dst: &mut [Number], d: Option<&dyn Vector>, delta: Number, sign: Number) {
     match d {
         None => {
             for v in dst.iter_mut() {
@@ -1074,13 +1074,13 @@ fn fill_diag(dst: &mut [Number], d: Option<&dyn Vector>, delta: Number, sign: Nu
     }
 }
 
-fn copy_vec(src: &dyn Vector, dst: &mut [Number]) {
+pub(crate) fn copy_vec(src: &dyn Vector, dst: &mut [Number]) {
     let xs = flat_read(src);
     debug_assert_eq!(xs.len(), dst.len());
     dst.copy_from_slice(&xs);
 }
 
-fn write_vec(dst: &mut dyn Vector, src: &[Number]) {
+pub(crate) fn write_vec(dst: &mut dyn Vector, src: &[Number]) {
     flat_write(dst, src);
 }
 

@@ -2506,6 +2506,10 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
         nrhs <= FERAL_BITWISE_MULTI_SOLVE_MAX_NRHS
     }
 
+    fn disable_inner_refinement(&mut self) {
+        self.refine = false;
+    }
+
     fn initialize_structure(
         &mut self,
         dim: Index,

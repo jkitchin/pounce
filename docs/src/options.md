@@ -2869,6 +2869,33 @@ Python's `info["linear_solver"]["blocks"]`) carries `n_blocks`, `border_dim`,
 restoration's appear under `linear_solver.restoration.blocks`. If that object
 is absent, the partition was refused — the log says why.
 
+## Condensed KKT system
+
+`kkt_system=condensed` (experimental; default `augmented`) eliminates the
+slacks and constraint multipliers before factorizing. The matrix left has one
+row per variable and is positive definite at a good iterate. It pays when the
+rows are short and numerous, as in AC optimal power flow: see
+[`dev-notes/acopf-78484-condensed-kkt.md`](https://github.com/jkitchin/pounce/blob/main/dev-notes/acopf-78484-condensed-kkt.md)
+for timings.
+
+Inequality rows are eliminated exactly. Equality rows need a dual shift of
+1e-8, whose error is removed by iterative refinement against the unshifted
+system; FERAL's own refinement (`feral_refine`) is off for the condensed
+matrix. POUNCE factors the augmented system instead
+
+- for one matrix, when the condensed form cannot be factored or refined to a
+  relative residual of 1e-8, or when better quality is asked for;
+- for the rest of the solve, when a dense constraint row would fill the
+  condensed matrix, or when single-matrix fallbacks keep happening.
+
+It applies to the interior-point method and its restoration phase with the
+exact Hessian. L-BFGS runs, a declared block or Schur partition, and registered
+linear-solver providers ignore it. `linear_solver.condensed` in the solve report
+says what it did.
+
+The method follows MadNLP's condensed KKT system and the papers behind it; see
+[Key references](acknowledgments.md#key-references).
+
 ## Parallel function evaluation
 
 On a large `.nl` model, evaluation — not factorization — is usually where the

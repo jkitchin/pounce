@@ -537,6 +537,11 @@ pub struct AlgorithmBuilder {
     /// crossover the block path is slower than the monolithic one — see
     /// [`crate::kkt::block_aug_system_solver::DEFAULT_MIN_BLOCK_SIZE`].
     pub kkt_block_min_size: usize,
+    /// `kkt_system=condensed`: eliminate slacks and multipliers and factor an
+    /// `n_x`-dimensional matrix ([`crate::kkt::CondensedAugSystemSolver`]).
+    /// A declared block or Schur partition, L-BFGS and a registered provider
+    /// all take precedence.
+    pub kkt_condensed: bool,
     pub kkt_schur_summary_sink:
         Option<std::sync::Arc<std::sync::Mutex<pounce_linsol::summary::LinearSolverSummary>>>,
     /// Sink the standard augmented-system solver publishes the inertia of
@@ -1399,6 +1404,7 @@ impl Default for AlgorithmBuilder {
             kkt_blocks: None,
             kkt_blocks_shared: None,
             kkt_block_min_size: crate::kkt::block_aug_system_solver::DEFAULT_MIN_BLOCK_SIZE,
+            kkt_condensed: false,
             kkt_schur_summary_sink: None,
             inertia_sink: None,
             custom_linear_solver: None,
@@ -1586,6 +1592,25 @@ impl AlgorithmBuilder {
             } else {
                 Box::new(inner_aug)
             }
+        } else if self.kkt_condensed {
+            let full = std_aug(&mut factory);
+            let linsol = TSymLinearSolver::new(
+                factory(self.linear_solver),
+                // Slack-based scaling has no slack block to act on here.
+                match self.linear_system_scaling {
+                    LinearSystemScalingChoice::SlackBased => None,
+                    _ => make_scaling(),
+                },
+                self.linear_scaling_on_demand,
+            );
+            let mut aug = crate::kkt::CondensedAugSystemSolver::new(full, linsol);
+            if let Some(sink) = self.kkt_schur_summary_sink.clone() {
+                aug = aug.with_summary_sink(sink);
+            }
+            if let Some(sink) = self.inertia_sink.clone() {
+                aug = aug.with_inertia_sink(sink);
+            }
+            Box::new(aug)
         } else {
             Box::new(std_aug(&mut factory))
         };
@@ -2207,6 +2232,7 @@ mod tests {
                             kkt_blocks_shared: None,
                             kkt_block_min_size:
                                 crate::kkt::block_aug_system_solver::DEFAULT_MIN_BLOCK_SIZE,
+                            kkt_condensed: false,
                             kkt_schur_summary_sink: None,
                             inertia_sink: None,
                             custom_linear_solver: None,

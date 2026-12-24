@@ -468,6 +468,10 @@ pub struct LinearSolverSummaryInfo {
     /// Present only when the Schur KKT path actually factored.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub schur: Option<SchurSummaryInfo>,
+    /// Present only when the condensed KKT path (`kkt_system=condensed`)
+    /// factored a matrix.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub condensed: Option<CondensedSummaryInfo>,
     /// Present only when the block-parallel KKT path actually factored.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub blocks: Option<BlockSummaryInfo>,
@@ -485,6 +489,19 @@ pub struct BlockSummaryInfo {
     pub largest_block: usize,
     pub n_factors: u64,
     pub factor_secs: f64,
+}
+
+/// Serializable mirror of [`pounce_linsol::summary::CondensedSummary`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CondensedSummaryInfo {
+    pub dim: usize,
+    pub full_dim: usize,
+    pub nnz: usize,
+    pub n_factors: u64,
+    pub n_fallbacks: u64,
+    pub n_refinement_steps: u64,
+    pub form_secs: f64,
+    pub disabled: bool,
 }
 
 /// Serializable mirror of [`pounce_linsol::summary::SchurSummary`].
@@ -527,6 +544,16 @@ impl From<LinearSolverSummary> for LinearSolverSummaryInfo {
             last_n_tiny: s.last_n_tiny,
             last_ordering: s.last_ordering,
             last_ordering_preprocess: s.last_ordering_preprocess,
+            condensed: s.condensed.map(|c| CondensedSummaryInfo {
+                dim: c.dim,
+                full_dim: c.full_dim,
+                nnz: c.nnz,
+                n_factors: c.n_factors,
+                n_fallbacks: c.n_fallbacks,
+                n_refinement_steps: c.n_refinement_steps,
+                form_secs: c.form_secs,
+                disabled: c.disabled,
+            }),
             schur: s.schur.map(|c| SchurSummaryInfo {
                 n_eliminated: c.n_eliminated,
                 n_schur: c.n_schur,

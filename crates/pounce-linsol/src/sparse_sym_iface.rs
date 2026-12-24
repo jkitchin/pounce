@@ -217,6 +217,12 @@ pub trait SparseSymLinearSolverInterface {
         false
     }
 
+    /// Turn off any iterative refinement the backend does inside a solve.
+    /// For a caller that factors a deliberately modified matrix and refines
+    /// against the one it means, refining against the factored matrix only
+    /// costs time. Default no-op, for backends that do none.
+    fn disable_inner_refinement(&mut self) {}
+
     /// Required matrix layout. Caller marshals data into this format.
     fn matrix_format(&self) -> EMatrixFormat;
 

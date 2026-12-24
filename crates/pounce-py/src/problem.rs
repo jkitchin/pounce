@@ -2040,6 +2040,22 @@ fn linear_solver_dict<'py>(
         None => py.None(),
     };
     d.set_item("schur", schur)?;
+    let condensed: PyObject = match &s.condensed {
+        Some(c) => {
+            let cd = PyDict::new_bound(py);
+            cd.set_item("dim", c.dim)?;
+            cd.set_item("full_dim", c.full_dim)?;
+            cd.set_item("nnz", c.nnz)?;
+            cd.set_item("n_factors", c.n_factors)?;
+            cd.set_item("n_fallbacks", c.n_fallbacks)?;
+            cd.set_item("n_refinement_steps", c.n_refinement_steps)?;
+            cd.set_item("form_secs", c.form_secs)?;
+            cd.set_item("disabled", c.disabled)?;
+            cd.into_any().unbind()
+        }
+        None => py.None(),
+    };
+    d.set_item("condensed", condensed)?;
     let blocks: PyObject = match &s.blocks {
         Some(b) => {
             let bd = PyDict::new_bound(py);

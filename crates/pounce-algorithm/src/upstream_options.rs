@@ -1993,6 +1993,16 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
         &[("*", "Any acceptable standard file name")],
         "Text file: `n m` on the first line, then n variable block ids and m constraint block ids, whitespace-separated, negative for the shared ones. Blocks must couple only through the shared entries. pounce maps the declaration to KKT indices itself (fixed variables, equality / inequality split) and falls back to the standard solver when it does not fit the problem or the matrix. This is the .nl-file route to the structure a modelling layer would otherwise pass through the API; see IpoptApplication::set_block_structure.",
     )?;
+    r.add_string_option(
+        "kkt_system",
+        "Form of the primal-dual system that is factorized.",
+        "augmented",
+        &[
+            ("augmented", "Factor the full symmetric indefinite system in the variables, slacks and multipliers."),
+            ("condensed", "Eliminate slacks and multipliers first and factor a matrix in the variables only. Experimental."),
+        ],
+        "`condensed` factors a matrix that is several times smaller and positive definite at a good iterate. Equality rows are eliminated through a dual shift of 1e-8 whose error is removed by iterative refinement against the unshifted system. A matrix that cannot be solved that way is factored in augmented form, and the solver stays with the augmented form when condensing would fill the matrix (a dense constraint row) or keeps failing. Applies to the interior-point method with the exact Hessian; limited-memory runs, a declared block or Schur partition, and registered linear-solver providers ignore it. linear_solver.condensed in the JSON report records what it did.",
+    )?;
     r.add_lower_bounded_integer_option(
         "kkt_block_min_size",
         "Refuse a block partition whose median block is narrower than this.",

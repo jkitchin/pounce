@@ -7703,6 +7703,9 @@ impl IpoptApplication {
         // the A_FF sub-block, so the Schur path keeps the default sub-block
         // ordering. `build_with_backend` honors this only on the IPM + feral +
         // exact-Hessian path and falls back to the standard solver otherwise.
+        if builder.kkt_condensed {
+            builder.set_kkt_schur_summary_sink(Arc::clone(&self.linsol_summary_sink));
+        }
         if let Some(indices) = &self.kkt_schur_block {
             builder.set_kkt_schur(indices.clone(), feral_cfg.clone());
             builder.set_kkt_schur_summary_sink(Arc::clone(&self.linsol_summary_sink));
@@ -8558,6 +8561,9 @@ impl IpoptApplication {
         // the rest of restoration's linear algebra is reported.
         if let Ok((v, _)) = self.options.get_integer_value("kkt_block_min_size", "") {
             builder.kkt_block_min_size = v.max(0) as usize;
+        }
+        if let Ok((v, _)) = self.options.get_string_value("kkt_system", "") {
+            builder.kkt_condensed = v == "condensed";
         }
         builder.set_kkt_blocks_cell(Arc::clone(&self.kkt_blocks_published));
         builder.set_kkt_schur_summary_sink(Arc::clone(&self.resto_linsol_summary_sink));

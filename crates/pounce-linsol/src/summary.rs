@@ -122,6 +122,9 @@ pub struct LinearSolverSummary {
     /// ran. The sparse eliminated block's factorizations are recorded in
     /// the fields above like any other factorization.
     pub schur: Option<SchurSummary>,
+    /// What the condensed KKT path (`kkt_system=condensed`) did. `None` when
+    /// it never factored a matrix.
+    pub condensed: Option<CondensedSummary>,
 
     /// Factorizations inside the restoration phase's sub-solves, kept
     /// apart so the fields above describe the main solve alone. `None`
@@ -144,6 +147,27 @@ pub struct BlockSummary {
     /// Seconds in those factorizations, summed (wall time, so the blocks'
     /// parallelism is already in it).
     pub factor_secs: f64,
+}
+
+/// Condensed KKT path counters. See [`LinearSolverSummary::condensed`].
+#[derive(Debug, Clone, Default)]
+pub struct CondensedSummary {
+    /// Order of the condensed matrix.
+    pub dim: usize,
+    /// Order of the augmented system it stands for.
+    pub full_dim: usize,
+    /// Entries in the condensed matrix's lower triangle.
+    pub nnz: usize,
+    /// Condensed factorizations.
+    pub n_factors: u64,
+    /// Matrices factored in augmented form instead.
+    pub n_fallbacks: u64,
+    /// Refinement steps against the augmented system, each one back-solve.
+    pub n_refinement_steps: u64,
+    /// Seconds forming the condensed matrix, summed.
+    pub form_secs: f64,
+    /// Whether repeated fallbacks turned the path off for the rest of the run.
+    pub disabled: bool,
 }
 
 /// Block-triangular / Schur KKT path breakdown. See

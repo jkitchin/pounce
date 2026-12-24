@@ -425,6 +425,12 @@ impl TSymLinearSolver {
     pub fn multi_solve_matches_single_solve(&self, nrhs: usize) -> bool {
         self.backend.multi_solve_matches_single_solve(nrhs)
     }
+
+    /// Pass-through to
+    /// [`SparseSymLinearSolverInterface::disable_inner_refinement`].
+    pub fn disable_inner_refinement(&mut self) {
+        self.backend.disable_inner_refinement();
+    }
 }
 
 impl SymLinearSolver for TSymLinearSolver {
