@@ -41,6 +41,10 @@
 //! shows up as a wrong inertia the full-space solver calls singular, or as a
 //! right-hand side that will not refine. Either turns condensing off for good.
 //!
+//! **`kkt_system=auto`.** The first regular matrix is factored full-space. Its
+//! factorization work is compared with what the symbolic analysis predicts for
+//! `K`, and condensing starts with the next matrix if the ratio is high enough.
+//!
 //! **Fallback.** [`StdAugSystemSolver`] takes over
 //! * permanently, when condensing would fill `K` ([`MAX_FILL`]), when there
 //!   are no rows to eliminate, when the equality rows turn out dependent, or
@@ -93,6 +97,15 @@ const MAX_REFINE_STEPS: usize = 10;
 /// Permanent fallback once this many matrices went full-space *and* they are
 /// more than a quarter of the matrices seen.
 const MIN_STRIKES: u64 = 3;
+/// `kkt_system=auto` condenses when the augmented matrix takes at least this
+/// many times the predicted factorization work. With equality rows the shift
+/// costs refinement steps and fallbacks, so more is asked. Fitted to the models
+/// in `dev-notes/acopf-78484-condensed-kkt.md`.
+const AUTO_RATIO_EXACT: f64 = 1.5;
+const AUTO_RATIO_SHIFTED: f64 = 2.0;
+/// Below this augmented order `auto` does not look: a factorization takes
+/// milliseconds, and a different path through the solve is all there is to get.
+pub const AUTO_MIN_DIM: usize = 10_000;
 
 /// Compressed rows with duplicates merged, plus the triplet → entry map.
 #[derive(Default)]
@@ -494,6 +507,9 @@ pub struct CondensedAugSystemSolver {
     active: Active,
     /// Permanent fallback to `full`.
     disabled: bool,
+    /// `kkt_system=auto` has not decided yet; everything goes to `full`.
+    undecided: bool,
+    auto_min_dim: usize,
     /// The next matrix goes to `full` (a quality request).
     full_next: bool,
     /// `full` found the current matrix singular after a solve with it was
@@ -520,6 +536,8 @@ impl CondensedAugSystemSolver {
             sig: None,
             active: Active::None,
             disabled: false,
+            undecided: false,
+            auto_min_dim: AUTO_MIN_DIM,
             full_next: false,
             hidden_singular: false,
             neg_evals: 0,
@@ -529,6 +547,15 @@ impl CondensedAugSystemSolver {
             inertia_sink: None,
             timing: None,
         }
+    }
+
+    /// `kkt_system=auto`: start full-space, and switch only if the first
+    /// regular matrix shows that condensing cuts the factorization work
+    /// enough. Until then, and for good if it does not, every solve is exactly
+    /// [`StdAugSystemSolver`]'s.
+    pub fn auto(mut self) -> Self {
+        self.undecided = true;
+        self
     }
 
     /// Record the condensed-path counters, and the *augmented* system's
@@ -565,6 +592,64 @@ impl CondensedAugSystemSolver {
         self.disabled = true;
         self.stats.disabled = true;
         self.publish();
+    }
+
+    /// `kkt_system=auto`, after `full` factored the matrix of `coeffs`.
+    fn decide(&mut self, coeffs: &AugSysCoeffs<'_>) {
+        // The multiplier initialization has no Hessian: a different pattern.
+        if coeffs.w.is_none() {
+            return;
+        }
+        let (n_c, n_d) = (coeffs.j_c.n_rows() as usize, coeffs.j_d.n_rows() as usize);
+        let full_dim = coeffs.j_c.n_cols() as usize + n_c + 2 * n_d;
+        let why = if full_dim < self.auto_min_dim {
+            "the model is small"
+        } else if self.last_status == ESymSolverStatus::Singular && n_c > 0 {
+            "the equality rows may be dependent"
+        } else if self.last_status != ESymSolverStatus::Success {
+            return;
+        } else if !self.pin(coeffs) {
+            "condensing does not apply or would fill the matrix"
+        } else {
+            if !self.sys.refill(coeffs) {
+                return;
+            }
+            self.sys.form(DUAL_SHIFT[0]);
+            let guard = self
+                .timing
+                .as_deref()
+                .map(|t| t.linear_system_symbolic_factorization.guard());
+            let condensed = self.linsol.predict_factor_flops(&self.sys.k_val);
+            drop(guard);
+            self.stats.work_ratio = match (self.full.factor_flops(), condensed) {
+                (Some(f), Some(c)) if c > 0.0 => Some(f / c),
+                _ => None,
+            };
+            let need = if n_c == 0 {
+                AUTO_RATIO_EXACT
+            } else {
+                AUTO_RATIO_SHIFTED
+            };
+            match self.stats.work_ratio {
+                Some(r) if r >= need => "",
+                Some(_) => "it would not save enough work",
+                None => "the linear solver does not predict its work",
+            }
+        };
+        self.undecided = false;
+        self.disabled = !why.is_empty();
+        self.stats.disabled = self.disabled;
+        tracing::info!(
+            target: "pounce::kkt",
+            work_ratio = self.stats.work_ratio, condensed = !self.disabled, why,
+            "kkt_system=auto decided"
+        );
+        if self.disabled {
+            self.sys = System::default();
+        }
+        if self.stats.work_ratio.is_some() {
+            self.publish();
+        }
     }
 
     /// Pin the pattern if it changed. `false` disables condensing.
@@ -804,7 +889,7 @@ impl CondensedAugSystemSolver {
     }
 
     fn uses_full(&self) -> bool {
-        self.disabled || self.active == Active::Full
+        self.disabled || self.undecided || self.active == Active::Full
     }
 }
 
@@ -893,7 +978,7 @@ impl AugSystemSolver for CondensedAugSystemSolver {
         if std::mem::take(&mut self.hidden_singular) {
             self.disable("the equality rows are dependent");
         }
-        let mut try_condensed = !self.disabled;
+        let mut try_condensed = !self.disabled && !self.undecided;
         if try_condensed {
             let full_next = std::mem::take(&mut self.full_next);
             if !self.pin(coeffs) {
@@ -923,6 +1008,9 @@ impl AugSystemSolver for CondensedAugSystemSolver {
         // verdicts mean nothing until they are gone, which is rare.
         if try_condensed && self.sys.shifted && self.last_status == ESymSolverStatus::Singular {
             self.disable("the equality rows are dependent");
+        }
+        if self.undecided {
+            self.decide(coeffs);
         }
         self.last_status
     }
@@ -1367,5 +1455,140 @@ mod tests {
         assert_eq!(st, ESymSolverStatus::Success);
         assert_close(&x, &c.run(&mut std, 1.0, false).1);
         assert_eq!(cond.stats().n_factors, 0);
+    }
+
+    /// FERAL with a made-up work prediction.
+    struct Predicts(FeralSolverInterface, Option<f64>);
+
+    impl SparseSymLinearSolverInterface for Predicts {
+        fn initialize_structure(
+            &mut self,
+            dim: Index,
+            nonzeros: Index,
+            ia: &[Index],
+            ja: &[Index],
+        ) -> ESymSolverStatus {
+            self.0.initialize_structure(dim, nonzeros, ia, ja)
+        }
+        fn values_array_mut(&mut self) -> &mut [Number] {
+            self.0.values_array_mut()
+        }
+        fn multi_solve(
+            &mut self,
+            new_matrix: bool,
+            ia: &[Index],
+            ja: &[Index],
+            nrhs: Index,
+            rhs: &mut [Number],
+            check: bool,
+            neg: Index,
+        ) -> ESymSolverStatus {
+            self.0
+                .multi_solve(new_matrix, ia, ja, nrhs, rhs, check, neg)
+        }
+        fn number_of_neg_evals(&self) -> Index {
+            self.0.number_of_neg_evals()
+        }
+        fn increase_quality(&mut self) -> bool {
+            self.0.increase_quality()
+        }
+        fn provides_inertia(&self) -> bool {
+            true
+        }
+        fn matrix_format(&self) -> EMatrixFormat {
+            self.0.matrix_format()
+        }
+        fn predict_factor_flops(&mut self) -> Option<f64> {
+            self.1
+        }
+    }
+
+    /// `auto` with the size gate off and a chosen work ratio on `c`.
+    fn auto(c: &Case, ratio: Option<f64>) -> CondensedAugSystemSolver {
+        let mut f = full();
+        c.run(&mut f, 1.0, false);
+        let flops = f.factor_flops().expect("FERAL counts its work");
+        let k = Predicts(FeralSolverInterface::new(), ratio.map(|r| flops / r));
+        let k = TSymLinearSolver::new(Box::new(k), None, false);
+        let mut s = CondensedAugSystemSolver::new(full(), k).auto();
+        s.auto_min_dim = 0;
+        s
+    }
+
+    fn inequalities_only() -> Case {
+        let mut c = case(4.0);
+        c.j_c = jacobian(0, 4, &[]);
+        c
+    }
+
+    /// Both thresholds from both sides, and a backend that cannot predict.
+    /// The first matrix is full-space every time, digit for digit.
+    #[test]
+    fn auto_decides_on_the_work_ratio_after_one_full_space_matrix() {
+        for (c, ratio, on) in [
+            (case(4.0), Some(2.1), true),
+            (case(4.0), Some(1.9), false),
+            (inequalities_only(), Some(1.6), true),
+            (inequalities_only(), Some(1.4), false),
+            (inequalities_only(), None, false),
+        ] {
+            let (mut s, mut std) = (auto(&c, ratio), full());
+            assert_eq!(c.run(&mut s, 1.0, false), c.run(&mut std, 1.0, false));
+            assert_eq!(s.stats().n_factors, 0);
+            assert_eq!(c.run(&mut s, 2.0, true), c.run(&mut std, 2.0, true));
+            let (st, x) = c.run(&mut s, 1.0, false);
+            assert_eq!(st, ESymSolverStatus::Success);
+            assert_close(&x, &c.run(&mut std, 1.0, false).1);
+            assert_eq!((s.stats().n_factors, s.stats().disabled), (on as u64, !on));
+            match (s.stats().work_ratio, ratio) {
+                (Some(a), Some(b)) => assert!((a - b).abs() < 1e-9),
+                (a, b) => assert_eq!(a, b),
+            }
+        }
+    }
+
+    #[test]
+    fn auto_leaves_small_models_alone() {
+        let c = inequalities_only();
+        let mut s = auto(&c, Some(100.0));
+        s.auto_min_dim = AUTO_MIN_DIM;
+        for _ in 0..2 {
+            c.run(&mut s, 1.0, false);
+        }
+        assert_eq!((s.stats().n_factors, s.stats().work_ratio), (0, None));
+    }
+
+    /// A wrong inertia puts the decision off; a singular matrix with equality
+    /// rows settles it, since the shift would hide the next one.
+    #[test]
+    fn auto_waits_for_a_regular_matrix() {
+        let good = case(4.0);
+        let mut s = auto(&good, Some(100.0));
+        let st = case(-4.0).run(&mut s, 1.0, false).0;
+        assert_eq!(st, ESymSolverStatus::WrongInertia);
+        assert!(s.undecided);
+        good.run(&mut s, 1.0, false);
+        good.run(&mut s, 1.0, false);
+        assert_eq!(s.stats().n_factors, 1);
+
+        let mut s = with_singular_full(1).auto();
+        s.auto_min_dim = 0;
+        assert_eq!(good.run(&mut s, 1.0, false).0, ESymSolverStatus::Singular);
+        assert!(!s.undecided);
+        assert_eq!(good.run(&mut s, 1.0, false).0, ESymSolverStatus::Success);
+        assert_eq!(s.stats().n_factors, 0);
+    }
+
+    /// The prediction is the work FERAL then does.
+    #[test]
+    fn the_backend_predicts_its_own_work() {
+        let c = case(4.0);
+        let mut s = condensed();
+        assert!(s.pin(&c.coeffs()) && s.sys.refill(&c.coeffs()));
+        s.sys.form(1e-8);
+        let predicted = s.linsol.predict_factor_flops(&s.sys.k_val);
+        assert!(predicted.is_some_and(|f| f > 0.0), "{predicted:?}");
+        c.run(&mut s, 1.0, false);
+        assert_eq!(s.linsol.factor_flops(), predicted);
     }
 }

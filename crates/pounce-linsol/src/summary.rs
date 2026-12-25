@@ -166,8 +166,13 @@ pub struct CondensedSummary {
     pub n_refinement_steps: u64,
     /// Seconds forming the condensed matrix, summed.
     pub form_secs: f64,
-    /// Whether repeated fallbacks turned the path off for the rest of the run.
+    /// Whether the path is off for the rest of the run: `kkt_system=auto`
+    /// declined it, or fallbacks did.
     pub disabled: bool,
+    /// Predicted factorization work of the augmented matrix over that of the
+    /// condensed one, which `kkt_system=auto` decided on. `None` under
+    /// `kkt_system=condensed`.
+    pub work_ratio: Option<f64>,
 }
 
 /// Block-triangular / Schur KKT path breakdown. See

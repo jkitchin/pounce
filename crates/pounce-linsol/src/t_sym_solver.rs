@@ -411,6 +411,19 @@ impl TSymLinearSolver {
         }
     }
 
+    /// Pass-through to [`SparseSymLinearSolverInterface::factor_flops`].
+    pub fn factor_flops(&self) -> Option<f64> {
+        self.backend.factor_flops()
+    }
+
+    /// Stage `vals` and ask the backend what factoring them would cost. See
+    /// [`SparseSymLinearSolverInterface::predict_factor_flops`].
+    pub fn predict_factor_flops(&mut self, vals: &[Number]) -> Option<f64> {
+        debug_assert!(self.initialized);
+        self.give_matrix_to_solver(true, vals);
+        self.backend.predict_factor_flops()
+    }
+
     /// Pass-through to the backend's diagnostic factor-pattern
     /// accessor. Returns `None` when the backend does not expose its
     /// factor data (e.g. MA57). Consumed by the `--dump kkt:*+L` path.

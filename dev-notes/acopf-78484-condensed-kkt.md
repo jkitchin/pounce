@@ -193,10 +193,39 @@ Of the 48 smaller cases in those formulations, and the 158 CLI fixtures, 179 of
   rows run from 0.82x to 1.26x;
 - below 1.5: 0.72x to 1.08x, so nothing worth having.
 
-So a rule "condense when the ratio is at least 2, or at least 1.5 with no
-equality rows" would have picked no slowdown here. It is fitted to the models it
-is quoted on, has not been tried on others, and the cost of the second symbolic
-analysis has not been measured. It is not implemented.
+## `kkt_system=auto`
+
+The rule: condense when the work ratio is at least 2, or at least 1.5 with no
+equality rows, and leave models under 10 000 augmented rows alone. The first
+regular matrix is factored in augmented form, so its work is known; the
+condensed matrix gets a symbolic analysis only. When `auto` declines, every step
+is the default's. A singular first matrix with equality rows declines at once
+(ECF `1888_rte`, `2000_goc`, `10000_goc`). The extra analysis took at most 1 s on
+the models here up to 230 000 rows.
+
+The thresholds were fitted to the models above. The check is twelve PGLib cases
+in the flow formulation that were not used for that, one thread, seconds, all
+runs `SolveSucceeded` with the same iteration count (one forced run took one
+more):
+
+| model | work ratio | default | `feral_refine=no` | `auto` + `feral_refine=no` | condensing forced |
+|---|---|---|---|---|---|
+| 2383wp_k | 2.14 | 4.3 | 3.6 | 3.2 | - |
+| 3012wp_k | 2.10 | 5.3 | 4.8 | 4.9 | - |
+| 2742_goc | 2.39 | 14.7 | 13.0 | 10.6 | - |
+| 2869_pegase | 1.92 | 6.9 | 6.0 | 6.1 (stayed augmented) | 5.7 |
+| 3970_goc | 2.30 | 11.1 | 10.2 | 7.7 | - |
+| 4837_goc | 2.37 | 11.8 | 10.2 | 8.2 | - |
+| 5658_epigrids | 2.40 | 13.2 | 11.1 | 9.4 | - |
+| 6468_rte | 1.80 | 39.4 | 30.9 | 31.8 (stayed augmented) | 29.8 |
+| 7336_epigrids | 2.06 | 15.4 | 13.7 | 11.5 | - |
+| 8387_pegase | 1.45 | 31.0 | 27.1 | 27.3 (stayed augmented) | 26.3 |
+| 9241_pegase | 1.47 | 35.2 | 27.4 | 27.8 (stayed augmented) | 31.8 |
+| 13659_pegase | 1.50 | 43.1 | 36.5 | 37.4 (stayed augmented) | 38.6 |
+
+Against `feral_refine=no`, the seven it switched ran 0.98x to 1.32x as fast. On
+the five it declined, forcing condensing gave 0.86x to 1.05x. These are all of
+one formulation; inequality-only models beyond the four above are untested.
 
 **Fixture sweep with the option forced on.** Every verdict is kept. `deb7` and
 the declared-pair `ralph1` end at the acceptable level instead of optimal, and

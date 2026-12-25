@@ -130,6 +130,11 @@ impl std::fmt::Debug for StdAugSystemSolver {
 }
 
 impl StdAugSystemSolver {
+    /// Operations of the last factorization, if the backend reports them.
+    pub(crate) fn factor_flops(&self) -> Option<f64> {
+        self.linsol.factor_flops()
+    }
+
     /// Build a solver around a configured [`TSymLinearSolver`].
     pub fn new(linsol: TSymLinearSolver) -> Self {
         Self {

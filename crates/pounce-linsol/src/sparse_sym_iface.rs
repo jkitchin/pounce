@@ -173,6 +173,20 @@ pub trait SparseSymLinearSolverInterface {
         false
     }
 
+    /// Floating-point operations of the last factorization, as the symbolic
+    /// analysis counted them. `None` when the backend does not report it.
+    fn factor_flops(&self) -> Option<f64> {
+        None
+    }
+
+    /// What [`Self::factor_flops`] would be for the values now staged, from a
+    /// symbolic analysis alone: no factorization, and nothing kept from it.
+    /// `None` when the backend cannot say. `kkt_system=auto` compares two
+    /// forms of the KKT system with it.
+    fn predict_factor_flops(&mut self) -> Option<f64> {
+        None
+    }
+
     /// gh#1244: switch static pivoting (force-accepting a failing pivot in
     /// place instead of delaying it) on or off for the factorizations that
     /// follow.

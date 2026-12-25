@@ -2882,6 +2882,15 @@ rows the gain is smaller and often absent, and it can be slower. Compare it with
 as fast. Measurements are in
 [`dev-notes/acopf-78484-condensed-kkt.md`](https://github.com/jkitchin/pounce/blob/main/dev-notes/acopf-78484-condensed-kkt.md).
 
+`kkt_system=auto` (experimental) makes that choice for you. It factors the
+first matrix in augmented form and compares the work with what a symbolic
+analysis predicts for the condensed one. It condenses from the next matrix on
+when the augmented form takes at least 2 times the work, or 1.5 times when there
+are no equality rows. Otherwise, and always when the augmented system has fewer
+than 10,000 rows, the solve takes the same steps as `augmented`. It needs a
+linear solver that predicts its work, which FERAL does. The report gives the
+ratio as `linear_solver.condensed.work_ratio`.
+
 Inequality rows are eliminated exactly. Equality rows need a dual shift of
 1e-8, whose error is removed by iterative refinement against the unshifted
 system; FERAL's own refinement (`feral_refine`) is off for the condensed

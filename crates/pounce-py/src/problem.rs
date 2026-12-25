@@ -2051,6 +2051,7 @@ fn linear_solver_dict<'py>(
             cd.set_item("n_refinement_steps", c.n_refinement_steps)?;
             cd.set_item("form_secs", c.form_secs)?;
             cd.set_item("disabled", c.disabled)?;
+            cd.set_item("work_ratio", c.work_ratio)?;
             cd.into_any().unbind()
         }
         None => py.None(),

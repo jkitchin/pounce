@@ -103,3 +103,16 @@ fn an_ill_conditioned_inequality_model_needs_no_rescue() {
     let n = r["statistics"]["iteration_count"].as_u64().unwrap();
     assert!(n <= 75, "{n} iterations");
 }
+
+/// Too small to gain anything: `auto` takes the default's path exactly.
+#[test]
+fn auto_is_the_default_on_a_small_model() {
+    let aug = solve("auto_aug", "cresc4.nl", &[]);
+    let auto = solve("auto_auto", "cresc4.nl", &["kkt_system=auto"]);
+    for f in ["iteration_count", "final_constr_viol", "final_dual_inf"] {
+        assert_eq!(auto["statistics"][f], aug["statistics"][f], "{f}");
+    }
+    assert!(auto["statistics"]["iteration_count"].is_u64());
+    assert_eq!(auto["solution"]["objective"], aug["solution"]["objective"]);
+    assert!(auto["linear_solver"]["condensed"].is_null());
+}

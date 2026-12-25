@@ -13,6 +13,8 @@ changes.
 - `kkt_system=condensed` (experimental, off by default) eliminates slacks
   and constraint multipliers and factors a matrix in the variables only,
   falling back to the augmented system where that does not work.
+  `kkt_system=auto` picks between the two from the predicted
+  factorization work.
   `linear_solver.condensed` in the solve report records what it did.
 - `pounce.sensitivity.weakly_active_labeled()` and
   `Solver.weakly_active_bounds_labeled()` return the bounds that
