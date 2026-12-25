@@ -121,8 +121,6 @@ make book       # builds docs/book/ (requires `cargo install mdbook`)
 | [`pounce-sens-core`](crates/pounce-sens-core)     | Engine-agnostic sensitivity core — the `SensBacksolver` contract, fix-relax, path following, directional derivatives, Schur-complement reduced Hessian. |
 | [`pounce-qp`](crates/pounce-qp)                   | Sparse parametric active-set QP subproblem solver — drives the SQP path and the sensitivity corrector.                        |
 | [`pounce-convex`](crates/pounce-convex)           | Convex/conic interior-point solver — LP, QP, SOCP, exponential/power cones, small SDP, and SOS polynomial optimization.       |
-| [`pounce-acopf`](crates/pounce-acopf)             | Experimental, unpublished: specialized AC optimal power flow solver for MATPOWER cases, with POUNCE as the fallback. |
-| [`pounce-acopf-py`](crates/pounce-acopf-py)       | Its Python package, `pounce_acopf`. A wheel of its own, not on PyPI. |
 | [`pounce-minima`](crates/pounce-minima)           | Multistart search for several local minima (`--minima`, `pounce.find_minima`): multistart, MLSL, basin-hopping, flooding, deflation, tunneling. |
 | [`pounce-solve-report`](crates/pounce-solve-report) | `pounce.solve-report/v1` JSON writer (shared by `pounce-cli --json-output` and `IpoptWriteSolveReport`).                     |
 | [`pounce-observability`](crates/pounce-observability) | `tracing` subscriber install + per-iteration collector layer that feeds the iteration stream into the solve report.       |

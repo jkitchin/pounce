@@ -903,24 +903,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pounce-acopf"
-version = "0.24.1"
-dependencies = [
- "pounce-rs",
- "rayon",
- "serde_json",
-]
-
-[[package]]
-name = "pounce-acopf-py"
-version = "0.24.1"
-dependencies = [
- "numpy",
- "pounce-acopf",
- "pyo3",
-]
-
-[[package]]
 name = "pounce-algorithm"
 version = "0.24.1"
 dependencies = [
