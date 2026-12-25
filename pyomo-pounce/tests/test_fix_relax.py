@@ -158,27 +158,44 @@ def test_scaling_does_not_change_the_answer():
 
 
 def two_bounded():
-    """y = 2x + 1 with both bounded below by 0, so there is one degree
-    of freedom and two bounds that a large downward move wants."""
+    """y = 2x + q with both in [0, 10], so there is one degree of freedom
+    and a large downward move of p wants two bounds. At q = 20 the
+    equality cannot hold inside the box at all."""
     m = pyo.ConcreteModel()
     m.p = pyo.Param(initialize=1.0, mutable=True)
+    m.q = pyo.Param(initialize=1.0, mutable=True)
     m.x = pyo.Var(bounds=(0.0, 10.0), initialize=1.0)
     m.y = pyo.Var(bounds=(0.0, 10.0), initialize=3.0)
-    m.link = pyo.Constraint(expr=m.y == 2 * m.x + 1)
+    m.link = pyo.Constraint(expr=m.y == 2 * m.x + m.q)
     m.obj = pyo.Objective(
         expr=(m.x - m.p) ** 2 + 0.5 * (m.y - 3 * m.p) ** 2)
     declare_sens_param(m.p)
+    declare_sens_param(m.q)
     pyo.SolverFactory("pounce").solve(m)
     return m
 
 
+def test_fix_relax_spends_the_last_freedom_on_the_bound_reached_first():
+    """x reaches 0 a sixth of the way along the step and y a quarter, so
+    x is held and y = 1 is inside. y ends further past its bound, 9
+    against 5, and holding it instead forces x to -0.5."""
+    m = two_bounded()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        est = sens_solution(m, [(m.p, -5.0)], mode="fix_relax")
+    m.p.set_value(-5.0)
+    pyo.SolverFactory("pounce").solve(m)
+    assert est[m.x] == pytest.approx(pyo.value(m.x), abs=1e-6)
+    assert est[m.y] == pytest.approx(pyo.value(m.y), abs=1e-6)
+
+
 def test_fix_relax_says_which_limit_stopped_it():
-    """Pinning y at 0 forces x to -0.5 through the equality, and the
-    single degree of freedom is already spent, so no step holds both.
-    The warning names that limit rather than the pass budget."""
+    """Holding x at 0 puts y at 20 through the equality, and the single
+    degree of freedom is already spent, so no step holds both. The
+    warning names that limit rather than the pass budget."""
     m = two_bounded()
     with pytest.warns(UserWarning, match="degrees of freedom"):
-        sens_solution(m, [(m.p, -5.0)], mode="fix_relax")
+        sens_solution(m, [(m.q, 20.0)], mode="fix_relax")
 
 
 def test_clamp_decides_what_happens_to_what_is_left_outside():
@@ -188,17 +205,17 @@ def test_clamp_decides_what_happens_to_what_is_left_outside():
     solved against, which is why the caller can turn it off."""
     m = two_bounded()
     with pytest.warns(UserWarning, match="clamped"):
-        clipped = sens_solution(m, [(m.p, -5.0)], mode="fix_relax", clamp=True)
+        clipped = sens_solution(m, [(m.q, 20.0)], mode="fix_relax", clamp=True)
     with pytest.warns(UserWarning, match="unclamped"):
-        raw = sens_solution(m, [(m.p, -5.0)], mode="fix_relax", clamp=False)
+        raw = sens_solution(m, [(m.q, 20.0)], mode="fix_relax", clamp=False)
 
     # clamped: inside the bounds, and the equality no longer holds
-    assert clipped[m.x] == pytest.approx(0.0, abs=1e-9)
-    assert abs(clipped[m.y] - (2 * clipped[m.x] + 1)) > 0.5
+    assert clipped[m.y] == pytest.approx(10.0, abs=1e-6)
+    assert abs(clipped[m.y] - (2 * clipped[m.x] + 20)) > 0.5
 
     # unclamped: outside a bound, and the equality still holds
-    assert raw[m.x] < -1e-3
-    assert raw[m.y] == pytest.approx(2 * raw[m.x] + 1, abs=1e-6)
+    assert raw[m.y] > 10 + 1e-3
+    assert raw[m.y] == pytest.approx(2 * raw[m.x] + 20, abs=1e-6)
 
 
 def test_predictor_iter_is_exposed_and_bounds_the_work():

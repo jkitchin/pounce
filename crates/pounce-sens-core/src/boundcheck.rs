@@ -408,56 +408,134 @@ mod tests {
     #[test]
     fn a_release_batch_that_makes_the_step_worse_backs_off_to_one() {
         // Two multipliers are negative. Releasing both takes x0 five
-        // below its lower bound; releasing the most negative one alone
-        // settles. The batch has to earn its place the way the pin
+        // below its lower bound; releasing the one that reached zero
+        // first alone settles. The batch has to earn its place the way the pin
         // batch does — without that, the CSTR of notebook 36 released
         // 56 bounds where 41 were right and the step came back worse
         // than not refining at all (gh#734 review).
-        let calls = Rc::new(std::cell::Cell::new(0));
-        let bs = ScriptedRelease {
-            base: crate::backsolver::DenseLuBacksolver::from_dense(4, &lever_matrix(4, 0.0))
-                .expect("nonsingular"),
-            rows: vec![
-                crate::backsolver::BoundRow {
-                    row: 2,
-                    var_row: 0,
-                    lower: true,
-                },
-                crate::backsolver::BoundRow {
-                    row: 3,
-                    var_row: 1,
-                    lower: true,
-                },
-            ],
-            steps: [
-                (2usize, vec![-5.0, 0.0, 0.0, 0.0]),
-                (1usize, vec![0.0, 0.0, 0.0, 0.0]),
-            ]
-            .into_iter()
-            .collect(),
-            calls: Rc::clone(&calls),
-        };
-        let mults = [
-            BoundMultiplier { row: 2, base: 1.0 },
-            BoundMultiplier { row: 3, base: 1.0 },
-        ];
-        // z2 = 1 - 2 = -1 and z3 = 1 - 1.5 = -0.5, so both want out
-        let (dx, rows, stop) = refine_step_onto_bounds(
-            &bs,
-            &[0.0, 0.0, -2.0, -1.5],
-            &[0.0, 0.0],
-            &[0.0, 0.0],
-            &[Number::INFINITY, Number::INFINITY],
-            &mults,
-            &[0.0; 4],
-            1e-9,
-            1e-9,
-            8,
-        )
-        .expect("refinement");
-        assert_eq!(rows, vec![2], "the most negative one, alone");
-        assert_eq!(stop, RefineStop::Settled);
-        assert_eq!(dx, vec![0.0, 0.0, -1.0, 0.0], "and its multiplier is zero");
+        //
+        // The second multiplier belongs to a variable in units `c` times
+        // larger. At `c = 10` it ends at -5 and is the more negative of the
+        // two, and it still reached zero later (gh#1450).
+        for c in [1.0, 10.0] {
+            let calls = Rc::new(std::cell::Cell::new(0));
+            let bs = ScriptedRelease {
+                base: crate::backsolver::DenseLuBacksolver::from_dense(4, &lever_matrix(4, 0.0))
+                    .expect("nonsingular"),
+                rows: vec![
+                    crate::backsolver::BoundRow {
+                        row: 2,
+                        var_row: 0,
+                        lower: true,
+                    },
+                    crate::backsolver::BoundRow {
+                        row: 3,
+                        var_row: 1,
+                        lower: true,
+                    },
+                ],
+                steps: [
+                    (2usize, vec![-5.0, 0.0, 0.0, 0.0]),
+                    (1usize, vec![0.0, 0.0, 0.0, 0.0]),
+                ]
+                .into_iter()
+                .collect(),
+                calls: Rc::clone(&calls),
+            };
+            let mults = [
+                BoundMultiplier { row: 2, base: 1.0 },
+                BoundMultiplier { row: 3, base: c },
+            ];
+            // z2 = 1 - 2 = -1 and z3 = c (1 - 1.5) = -c/2, so both want out
+            let (dx, rows, stop) = refine_step_onto_bounds(
+                &bs,
+                &[0.0, 0.0, -2.0, -1.5 * c],
+                &[0.0, 0.0],
+                &[0.0, 0.0],
+                &[Number::INFINITY, Number::INFINITY],
+                &mults,
+                &[0.0; 4],
+                1e-9,
+                1e-9,
+                8,
+            )
+            .expect("refinement");
+            assert_eq!(rows, vec![2], "the first to reach zero, alone");
+            assert_eq!(stop, RefineStop::Settled);
+            assert_eq!(dx, vec![0.0, 0.0, -1.0, 0.0], "and its multiplier is zero");
+        }
+    }
+
+    /// A quadratic in `x` and `w = c · y`, with `y` coupled to `x`. The step
+    /// carries `x` one below its bound and leaves `y` where it is, and
+    /// putting `x` back moves `y` by a half, which is `c / 2` in `w`. At
+    /// `c = 1e6` that is `5e5` times the largest entry of the step, and the
+    /// pass costs as much as the perturbation did, no more (gh#1450).
+    #[test]
+    fn a_healthy_pass_is_not_refused_in_small_units() {
+        for c in [1.0, 1e6] {
+            let k = [2.0, 1.0 / c, 1.0 / c, 2.0 / (c * c)];
+            let bs = crate::backsolver::DenseLuBacksolver::from_dense(2, &k).expect("nonsingular");
+            let (dx, rows, stop) = refine_step_onto_bounds(
+                &bs,
+                &[-1.0, 0.0],
+                &[0.0, 0.0],
+                &[0.0, Number::NEG_INFINITY],
+                &[Number::INFINITY; 2],
+                &[],
+                // what the step answers, `K · (-1, 0)`
+                &[-2.0, -1.0 / c],
+                1e-9,
+                1e-9,
+                8,
+            )
+            .expect("refinement");
+            assert_eq!((rows, stop), (vec![0], RefineStop::Settled), "c = {c:e}");
+            assert!(dx[0].abs() < 1e-9, "c = {c:e}: {dx:?}");
+            assert!((dx[1] / c + 0.5).abs() < 1e-9, "c = {c:e}: {dx:?}");
+        }
+    }
+
+    /// A multiplier driven from `1e-12` to `-1e-12` has changed sign as
+    /// clearly as one driven from `1` to `-1`. A fixed margin of `1e-9` sees
+    /// only the second, and a share of the base value sees both.
+    #[test]
+    fn a_relative_release_margin_reads_a_multiplier_of_any_size() {
+        for size in [1.0, 1e-12] {
+            let released = |release: ReleaseMargin| {
+                let bs = ScriptedRelease {
+                    base: crate::backsolver::DenseLuBacksolver::from_dense(
+                        2,
+                        &lever_matrix(2, 0.0),
+                    )
+                    .expect("nonsingular"),
+                    rows: vec![crate::backsolver::BoundRow {
+                        row: 1,
+                        var_row: 0,
+                        lower: true,
+                    }],
+                    steps: [(1usize, vec![0.0, 0.0])].into_iter().collect(),
+                    calls: Rc::new(std::cell::Cell::new(0)),
+                };
+                refine_step_with(
+                    &bs,
+                    &[0.0, -2.0 * size],
+                    &[0.0],
+                    &[0.0],
+                    &[Number::INFINITY],
+                    &[BoundMultiplier { row: 1, base: size }],
+                    &[0.0; 2],
+                    1e-9,
+                    release,
+                    8,
+                )
+                .expect("refinement")
+                .1
+            };
+            assert_eq!(released(ReleaseMargin::OfBase(1e-9)), vec![1], "{size:e}");
+            let absolute = released(ReleaseMargin::Absolute(1e-9));
+            assert_eq!(absolute.is_empty(), size < 1e-9, "{size:e}: {absolute:?}");
+        }
     }
 
     /// The primal margin and the release threshold are two numbers.
@@ -639,6 +717,25 @@ impl RefineStop {
 /// comes back around `1e15`, so this only has to sit above the
 /// leverage a real pin can have — moving one coordinate onto its bound
 /// can legitimately move another by orders of magnitude more.
+///
+/// A pass is refused only when it is past this on two measures:
+///
+/// - The largest entry of the correction against the largest of the step
+///   and the pinned distances. The entries carry different units, so one
+///   variable measured in units `1e6` times smaller than the others puts a
+///   healthy correction past it (gh#1450).
+/// - What the pins cost against what the perturbation did, `λ·d` against
+///   `r·dx`, with `d` the pinned distances, `λ` the forces that hold them
+///   and `r` the right-hand side `dx` answers. Both are in the objective's
+///   units whatever the variables are in. On its own it refuses a healthy
+///   pass where the perturbation costs nothing to first order, so `r·dx`
+///   is near zero.
+///
+/// Measured on the second: `13.5` and `25.5` on gh#1450's passes, the same
+/// at `c = 1e6` and `1e8` where the first reads `9e3` to `2.5e6`; `9.3e15`
+/// on the pin past the degrees of freedom in `parametric_cpp.rs`; and
+/// `1.9e9` on that file's healthy three-pin pass, where the first reads
+/// `4.7`.
 const CORRECTION_SCALE_LIMIT: Number = 1e4;
 
 /// How much further outside the bounds the refinement may end than the
@@ -664,8 +761,80 @@ const WORSE_THAN_PLAIN_FACTOR: Number = 10.0;
 /// which depends on this crate, so they cannot be intra-doc links from here.
 /// One derivation, so they cannot drift on what the solve's own margin
 /// is.
+///
+/// At a barrier solve all three read it as a share of the multiplier the
+/// bound had, [`ReleaseMargin::OfBase`].
 pub fn release_floor(bound_relax_factor: Number) -> Number {
     bound_relax_factor.abs().max(1e-9)
+}
+
+/// How far negative a step has to drive a bound multiplier before its bound
+/// is released.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReleaseMargin {
+    /// Below a fixed value, in the model's own units.
+    Absolute(Number),
+    /// Below this share of the multiplier the bound had at the base point.
+    /// A multiplier carries the units of the objective over those of the
+    /// variable, so a fixed value stops every release on a model with
+    /// multipliers below it, and one variable in other units is enough to
+    /// put them there (gh#1450).
+    ///
+    /// Every multiplier passed with it has to belong to a bound the base
+    /// point holds ([`held_multipliers`]). At an inactive bound the base
+    /// value is of order `mu`, and the linearized one turns negative
+    /// whenever the slack more than doubles.
+    OfBase(Number),
+}
+
+/// The multipliers of the bounds a converged barrier solve holds, by
+/// [`crate::barrier::slack_exponents`], from the multipliers of all of them.
+/// `None` when the back-solve behind that fails.
+///
+/// `multipliers` are in the solve's own coordinates and come back in them.
+/// `x_curr`, `lo` and `hi` are in the model's units, over the `x` block or
+/// over `x` and `s`, and a bound outside the range they cover is not
+/// reported. Which bounds a solve holds does not depend on the model's
+/// units, where a multiplier outweighing its slack does.
+pub fn held_multipliers<B: crate::backsolver::SensBacksolver + ?Sized>(
+    backsolver: &B,
+    multipliers: &[BoundMultiplier],
+    x_curr: &[Number],
+    lo: &[Number],
+    hi: &[Number],
+) -> Option<Vec<BoundMultiplier>> {
+    use crate::barrier::{HELD_EXPONENT, slack_exponents};
+    let n_p = x_curr.len().min(lo.len()).min(hi.len());
+    let rows: Vec<crate::backsolver::BoundRow> = backsolver
+        .bound_rows()
+        .unwrap_or_default()
+        .iter()
+        .filter(|b| b.var_row < n_p)
+        .copied()
+        .collect();
+    let f = backsolver.natural_units_factor();
+    let mut base = vec![0.0; backsolver.dim()];
+    base[..n_p].copy_from_slice(&x_curr[..n_p]);
+    for m in multipliers {
+        base[m.row] = m.base * f.map_or(1.0, |f| f[m.row]);
+    }
+    let exponents = slack_exponents(backsolver, &rows, &base, lo, hi)?;
+    let held: std::collections::HashSet<usize> = rows
+        .iter()
+        .zip(&exponents)
+        .filter(|&(_, &t)| t >= HELD_EXPONENT)
+        .map(|(b, _)| b.row)
+        .collect();
+    Some(
+        multipliers
+            .iter()
+            .filter(|m| held.contains(&m.row))
+            .map(|m| BoundMultiplier {
+                row: m.row,
+                base: m.base,
+            })
+            .collect(),
+    )
 }
 
 /// Repair the active set the step implies, by pinning and releasing.
@@ -691,6 +860,10 @@ pub fn release_floor(bound_relax_factor: Number) -> Number {
 /// `x_bound_violations_idx` and its caller's `while (bounds_violated)`
 /// re-solving over the lot. The loop then ends on its own, when the
 /// list comes back empty.
+///
+/// Where one batch asks for more than the degrees of freedom left can
+/// hold, the crossing the step makes first is held alone and the rest are
+/// looked at again under it.
 ///
 /// Taking only the worst one per pass, which this did until gh#732,
 /// needs as many passes as there are crossings. On a model with more
@@ -772,7 +945,8 @@ pub fn release_floor(bound_relax_factor: Number) -> Number {
 /// # Two guards, independent of the loop
 ///
 /// A pass is refused when its correction is out of scale with the step
-/// it corrects, not only when a pinned row misses its target. Checking
+/// it corrects ([`CORRECTION_SCALE_LIMIT`] says how that is read), not
+/// only when a pinned row misses its target. Checking
 /// the pinned rows alone is what let gh#732's 100 pins each land within
 /// `1e-3` of where they were asked to go while the step as a whole came
 /// back unusable: hitting the pinned coordinates says nothing about
@@ -793,6 +967,37 @@ pub fn refine_step_onto_bounds<B>(
     rhs_plain: &[Number],
     eps: Number,
     release_eps: Number,
+    max_iter: usize,
+) -> Result<(Vec<Number>, Vec<usize>, RefineStop), String>
+where
+    B: crate::backsolver::SensBacksolver + Clone,
+{
+    refine_step_with(
+        backsolver,
+        dx_plain,
+        x_curr,
+        lo,
+        hi,
+        multipliers,
+        rhs_plain,
+        eps,
+        ReleaseMargin::Absolute(release_eps),
+        max_iter,
+    )
+}
+
+/// [`refine_step_onto_bounds`] with the release test the caller names.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_step_with<B>(
+    backsolver: &B,
+    dx_plain: &[Number],
+    x_curr: &[Number],
+    lo: &[Number],
+    hi: &[Number],
+    multipliers: &[BoundMultiplier],
+    rhs_plain: &[Number],
+    eps: Number,
+    release: ReleaseMargin,
     max_iter: usize,
 ) -> Result<(Vec<Number>, Vec<usize>, RefineStop), String>
 where
@@ -832,9 +1037,12 @@ where
             .map_or(0.0, |&(_, _, over)| over)
     };
 
-    // Which multiplier rows the step drives negative, most negative
-    // first, ignoring any already out of the active set and any the
-    // factorization has already refused to release.
+    // Which multiplier rows the step drives negative, the one that reaches
+    // zero earliest along the step first, ignoring any already out of the
+    // active set and any the factorization has already refused to release.
+    // Earliest is most negative as a share of the base value. The raw
+    // values carry their variables' units and rank differently in others
+    // (gh#1450).
     let releasable = |dx: &[Number], released: &[usize], refused: &[usize]| -> Vec<usize> {
         if !can_release {
             return Vec::new();
@@ -843,8 +1051,15 @@ where
             .iter()
             .filter(|m| !released.contains(&m.row) && !refused.contains(&m.row))
             .filter(|m| bound_rows.is_some_and(|br| br.iter().any(|b| b.row == m.row)))
-            .map(|m| (m.row, m.base + dx[m.row]))
-            .filter(|&(_, v)| v < -release_eps)
+            .map(|m| {
+                let below = match release {
+                    ReleaseMargin::Absolute(e) => e,
+                    ReleaseMargin::OfBase(share) => share * m.base.abs(),
+                };
+                (m.row, m.base + dx[m.row], below, m.base.abs())
+            })
+            .filter(|&(_, v, below, _)| v < -below)
+            .map(|(row, v, _, base)| (row, v / base))
             .collect();
         v.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         v.into_iter().map(|(r, _)| r).collect()
@@ -908,8 +1123,26 @@ where
         // correction's own size is checked too.
         let inf = |v: &[Number]| v.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
         let scale = inf(dx_base).max(inf(&rhs)).max(1.0);
-        if inf(&corr) > CORRECTION_SCALE_LIMIT * scale {
-            return Ok(None);
+        if !(inf(&corr) <= CORRECTION_SCALE_LIMIT * scale) {
+            // The rows of the bound multipliers are left out: their
+            // equations are products, so an entry there times a multiplier
+            // is not in the objective's units.
+            let products: std::collections::HashSet<usize> = bound_rows
+                .unwrap_or_default()
+                .iter()
+                .map(|b| b.row)
+                .collect();
+            let base: Number = rhs_plain
+                .iter()
+                .zip(dx_base)
+                .enumerate()
+                .filter(|(i, _)| !products.contains(i))
+                .map(|(_, (r, d))| r * d)
+                .sum();
+            let pinning: Number = du.iter().zip(&rhs).map(|(l, d)| l * d).sum();
+            if !(pinning.abs() <= CORRECTION_SCALE_LIMIT * base.abs()) {
+                return Ok(None);
+            }
         }
         Ok(Some(
             dx_base
@@ -988,8 +1221,8 @@ where
             // of freedom left to pin them back (gh#734 review). So the
             // batch is kept only when the step it produces is no
             // further outside the bounds than the one in hand, and
-            // otherwise the most negative multiplier goes alone and the
-            // next pass re-measures the rest under it.
+            // otherwise the multiplier that reached zero first goes alone
+            // and the next pass re-measures the rest under it.
             let before = worst_over(&dx);
             let mut sets: Vec<&[usize]> = vec![&fresh_releases[..]];
             if fresh_releases.len() > 1 {
@@ -1053,11 +1286,23 @@ where
         let mut next = solve_pins(&pins, &released, &dx_base)?;
         if next.is_none() && fresh_pins.len() > 1 {
             // The batch asked for more than the remaining degrees of
-            // freedom hold. Keep the worst of the new crossings and let
-            // the next pass re-measure the rest under it, which is what
-            // the one-at-a-time loop would have done.
+            // freedom hold. Keep the crossing the step makes first and let
+            // the next pass re-measure the rest under it. First is the
+            // largest share of its own movement a coordinate spends past
+            // its bound. The largest distance past, which this was until
+            // gh#1450, is another coordinate in other units: on the
+            // `recycle` fixture it chose the temperature limit in kelvin
+            // and the feed limit in kilokelvin, and only one of the two
+            // settled.
+            let share = |&(i, _, over): &(usize, Number, Number)| over / keep_dx[i].abs();
+            let mut first = fresh_pins[0];
+            for p in &fresh_pins[1..] {
+                if share(p) > share(&first) {
+                    first = *p;
+                }
+            }
             pins.truncate(keep_pins.len());
-            pins.push((fresh_pins[0].0, fresh_pins[0].1));
+            pins.push((first.0, first.1));
             next = solve_pins(&pins, &released, &dx_base)?;
         }
         match next {

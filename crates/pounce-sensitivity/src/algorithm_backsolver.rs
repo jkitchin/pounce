@@ -230,6 +230,8 @@ struct EffectiveSigma {
     /// entry from the bounds that stay active, and a rebuilt entry has
     /// to land under the same ceiling the rest of the diagonal did.
     cap_x: Rc<Vec<Number>>,
+    /// The same ceiling per entry of the `s` block, [`row_pin_caps`].
+    cap_s: Rc<Vec<Number>>,
     /// `Σ_used / Σ_base` per var-x row — how much of each variable's
     /// barrier stiffness survived the ceiling. `1.0` wherever the
     /// ceiling did not bind, which is every entry of an uncapped
@@ -424,7 +426,9 @@ impl PdSensBacksolver {
         let conj = Self::natural_units_conj(nlp, &dims, d_var.as_ref().map(|v| v.as_slice()))?;
         let bound_vars = Self::bound_variable_rows(nlp, &dims);
         let declared = Self::declared_frame_barrier(data, nlp, &dims);
-        let sigma = Self::effective_sigma(cq, declared.as_ref(), &dims);
+        // read out first: the Jacobians the ceiling takes borrow the NLP
+        let df = nlp.borrow().obj_scaling_factor();
+        let sigma = Self::effective_sigma(cq, declared.as_ref(), &dims, df);
         Ok(Self {
             pd,
             data: Rc::clone(data),
@@ -450,8 +454,9 @@ impl PdSensBacksolver {
         cq: &IpoptCqHandle,
         declared: Option<&Rc<DeclaredFrameBarrier>>,
         dims: &[usize; 8],
+        df: Number,
     ) -> EffectiveSigma {
-        let cap_x = Rc::new(sigma_pin_caps(cq, dims[0]));
+        let cap_x = Rc::new(sigma_pin_caps(cq, dims[0], df));
         let base_x = match declared {
             Some(d) => Rc::clone(&d.sigma_x),
             None => cq.borrow().curr_sigma_x(),
@@ -460,19 +465,18 @@ impl PdSensBacksolver {
             Some(d) => Rc::clone(&d.sigma_s),
             None => cq.borrow().curr_sigma_s(),
         };
-        // The `s` block's single model coefficient is the `−I` that ties
-        // each row's slack to its `d(x)` row, exactly `1` in the scaled
-        // space this is measured in, so its ceiling is one scalar.
-        let cap_s = sigma_pin_cap(1.0);
+        let cap_s = Rc::new(row_pin_caps(cq, dims[1], df));
+        let cap_of_s = |i: usize| cap_s.get(i).copied().unwrap_or(Number::INFINITY);
         let cap_of_x = |i: usize| cap_x.get(i).copied().unwrap_or(Number::INFINITY);
         let ratio_x = Rc::new(cap_ratio(&base_x, &cap_of_x));
-        let ratio_s = Rc::new(cap_ratio(&base_s, &|_| cap_s));
+        let ratio_s = Rc::new(cap_ratio(&base_s, &cap_of_s));
         let x = cap_sigma(&base_x, &cap_of_x).or_else(|| declared.map(|d| Rc::clone(&d.sigma_x)));
-        let s = cap_sigma(&base_s, &|_| cap_s).or_else(|| declared.map(|d| Rc::clone(&d.sigma_s)));
+        let s = cap_sigma(&base_s, &cap_of_s).or_else(|| declared.map(|d| Rc::clone(&d.sigma_s)));
         EffectiveSigma {
             x,
             s,
             cap_x,
+            cap_s,
             ratio_x,
             ratio_s,
         }
@@ -848,10 +852,9 @@ impl PdSensBacksolver {
     ///
     /// A variable in no constraint row reports no ceiling at all
     /// (gh#653), and `INFINITY` here is not a stiffer pin but a `NaN`
-    /// in the factorization. Those get the scalar the `s` diagonal is
-    /// built under, `sigma_pin_cap(1.0)` -- unit coupling, and a pin
-    /// the coordinate moves under by `eps * SIGMA_PIN_HEADROOM` per
-    /// unit of force, which is roundoff.
+    /// in the factorization. Those get [`sigma_pin_cap`] at a unit
+    /// coefficient -- a pin the coordinate moves under by
+    /// `eps * SIGMA_PIN_HEADROOM` per unit of force, which is roundoff.
     ///
     /// The addend is the ceiling itself rather than something under
     /// it, so [`pinned_entry`] returns the ceiling exactly and the
@@ -862,19 +865,13 @@ impl PdSensBacksolver {
     /// order `1e13`, so that factor is `1 - 1e-13` and the multiplier
     /// rows need no [`Self::rescale_bound_multipliers`] pass.
     fn path_pin_add(&self, row: usize) -> Number {
-        let cap = if row < self.dims[0] {
-            self.sigma
-                .cap_x
-                .get(row)
-                .copied()
-                .unwrap_or(Number::INFINITY)
-        } else {
-            sigma_pin_cap(1.0)
+        let cap = match row.checked_sub(self.dims[0]) {
+            None => self.sigma.cap_x.get(row),
+            Some(k) => self.sigma.cap_s.get(k),
         };
-        if cap.is_finite() {
-            cap
-        } else {
-            sigma_pin_cap(1.0)
+        match cap {
+            Some(&cap) if cap.is_finite() => cap,
+            _ => sigma_pin_cap(1.0, self.obj_scaling_factor()),
         }
     }
 
@@ -1138,9 +1135,7 @@ impl PdSensBacksolver {
             // Under the same ceiling the rest of the diagonal is held
             // to (gh#737): a rebuilt entry is `z/s` off the iterate
             // like any other, and a released variable is the one most
-            // likely to be reached through a constraint row. The `s`
-            // block's ceiling is the scalar its diagonal was built
-            // under, `sigma_pin_cap(1.0)`, exactly as at construction.
+            // likely to be reached through a constraint row.
             if br.var_row < n_x {
                 let cap = self
                     .sigma
@@ -1154,7 +1149,8 @@ impl PdSensBacksolver {
                     Some(v) => v,
                     None => sigma_s.insert(dense(self.barrier_sigma_s())?),
                 };
-                *ss.get_mut(br.var_row - n_x)? = fresh.min(sigma_pin_cap(1.0));
+                let k = br.var_row - n_x;
+                *ss.get_mut(k)? = fresh.min(*self.sigma.cap_s.get(k)?);
             }
         }
         for &(var_row, add) in pinned {
@@ -1178,8 +1174,9 @@ impl PdSensBacksolver {
                     Some(v) => v,
                     None => sigma_s.insert(dense(self.barrier_sigma_s())?),
                 };
-                let slot = ss.get_mut(var_row - n_x)?;
-                *slot = pinned_entry(*slot, add, sigma_pin_cap(1.0));
+                let k = var_row - n_x;
+                let slot = ss.get_mut(k)?;
+                *slot = pinned_entry(*slot, add, *self.sigma.cap_s.get(k)?);
             }
         }
         let pack = |vals: &[Number]| -> Rc<dyn pounce_linalg::Vector> {
@@ -1374,8 +1371,8 @@ impl PdSensBacksolver {
             let c = self.cq.borrow();
             (c.curr_sigma_x(), c.curr_sigma_s())
         };
-        let caps = sigma_pin_caps(&self.cq, self.dims[0]);
-        let cap_s = sigma_pin_cap(1.0);
+        let caps = sigma_pin_caps(&self.cq, self.dims[0], self.obj_scaling_factor());
+        let caps_s = row_pin_caps(&self.cq, self.dims[1], self.obj_scaling_factor());
         let mut x = dense(live_x)?;
         // What the diagonal would have been with no ceiling, kept
         // entry by entry so the multiplier rows can be read back in
@@ -1389,9 +1386,9 @@ impl PdSensBacksolver {
         }
         let mut s = dense(live_s)?;
         let mut base_s = s.clone();
-        for v in s.iter_mut() {
-            if *v > cap_s {
-                *v = cap_s;
+        for (v, &c) in s.iter_mut().zip(&caps_s) {
+            if *v > c {
+                *v = c;
             }
         }
         // `var_row` is a *primal* KKT row and the primal blocks are
@@ -1407,7 +1404,7 @@ impl PdSensBacksolver {
             } else {
                 let k = var_row - self.dims[0];
                 let slot = s.get_mut(k)?;
-                *slot = pinned_entry(*slot, add, cap_s);
+                *slot = pinned_entry(*slot, add, *caps_s.get(k)?);
                 *base_s.get_mut(k)? += add;
             }
         }
@@ -2336,6 +2333,21 @@ const SIGMA_PIN_HEADROOM: Number = 64.0;
 /// in the solver's own scaled space, which is the space the factor
 /// lives in.
 ///
+/// # The objective's factor
+///
+/// One ulp of what is the other half of the rule. The row also holds
+/// `a_jk²/H_kk` from each variable `k` its curvature carries, and the
+/// ulp is of that. Read as one ulp of unity it assumes curvatures of
+/// order one, and a solver that multiplied the objective by `df`
+/// multiplied every curvature and every `Σ` by it. At `df = 5e9`, which
+/// is what the solver chose for gh#1450's model at `c = 1e6`, the row's
+/// other entries are `5e9` times below unity. The ceiling was `5e9`
+/// times too low there: the bounds the corrector held gave way under the
+/// operator, and its first iteration was cut to `2.6e-8` of its length.
+/// So `df` multiplies the ceiling where it is above one. A factor below
+/// one leaves the ceiling where it was, which is the direction that
+/// keeps a held bound as stiff as before.
+///
 /// # What it is not
 ///
 /// It is not a release. A capped bound is still a bound, and still
@@ -2353,7 +2365,7 @@ const SIGMA_PIN_HEADROOM: Number = 64.0;
 /// its diagonal to swamp, and that is the gh#653 / gh#654 case, where a
 /// bound-pinned variable coupled to the rest of the model only through
 /// the Hessian wants every digit of stiffness it has.
-fn sigma_pin_caps(cq: &IpoptCqHandle, n_x: usize) -> Vec<Number> {
+fn sigma_pin_caps(cq: &IpoptCqHandle, n_x: usize, df: Number) -> Vec<Number> {
     use pounce_linalg::triplet::GenTMatrix;
 
     let mut a_max: Vec<Number> = vec![0.0; n_x];
@@ -2376,12 +2388,54 @@ fn sigma_pin_caps(cq: &IpoptCqHandle, n_x: usize) -> Vec<Number> {
         .into_iter()
         .map(|a| {
             if a > 0.0 && a.is_finite() {
-                sigma_pin_cap(a)
+                sigma_pin_cap(a, df)
             } else {
                 Number::INFINITY
             }
         })
         .collect()
+}
+
+/// [`sigma_pin_caps`] for the slacks of the inequality rows.
+///
+/// A slack meets the model in one place, the `-I` that ties it to its row,
+/// so eliminating it leaves `1/Σ` in that row. What the row holds besides
+/// is `a_jk²/H_kk` from each of its variables, and one ulp is of that. With
+/// a largest coefficient `a_j` of one the ceiling is [`sigma_pin_cap`] at a
+/// unit coefficient. A row in units `1e3` times larger has an `a_j` of
+/// `1e-3`, a slack `1e3` times smaller and a multiplier `1e3` times larger:
+/// `Σ` grows by `1e6` and so does what the row can represent. Held to the
+/// unit ceiling, the bound gave way under forces it carries in the row's
+/// other units, and an uncorrected step went from `4.6e-9` of the re-solve
+/// to `4.7e-3` (gh#1450, `purity_spec` of the `recycle` fixture).
+///
+/// Like the objective's factor, `a_j` only ever raises the ceiling. A row
+/// with a coefficient above one keeps the pin it had.
+fn row_pin_caps(cq: &IpoptCqHandle, n_s: usize, df: Number) -> Vec<Number> {
+    use pounce_linalg::triplet::GenTMatrix;
+
+    let mut a_max: Vec<Number> = vec![0.0; n_s];
+    let jac_d = cq.borrow().curr_jac_d();
+    if let Some(t) = jac_d.as_any().downcast_ref::<GenTMatrix>() {
+        for (&row, &v) in t.irows().iter().zip(t.values().iter()) {
+            if let Some(slot) = a_max.get_mut((row - 1) as usize) {
+                *slot = slot.max(v.abs());
+            }
+        }
+    }
+    a_max.into_iter().map(|a| row_pin_cap(a, df)).collect()
+}
+
+/// One entry of [`row_pin_caps`]. A row with no coefficient has nothing to
+/// be measured against and gets the ceiling of a unit one.
+fn row_pin_cap(a: Number, df: Number) -> Number {
+    let unit = sigma_pin_cap(1.0, df);
+    let raised = unit / (a * a);
+    if a > 0.0 && a < 1.0 && raised.is_finite() {
+        raised
+    } else {
+        unit
+    }
 }
 
 /// [`sigma_pin_caps`]' ceiling for one coefficient magnitude, `a²/eps`
@@ -2395,9 +2449,16 @@ fn sigma_pin_caps(cq: &IpoptCqHandle, n_x: usize) -> Vec<Number> {
 /// representable, and a ceiling at or below `1` would not be a looser
 /// pin but a released bound. There is nothing to buy there, so those
 /// report no ceiling too and leave the diagonal as it stands.
-fn sigma_pin_cap(a: Number) -> Number {
+///
+/// `df` is the factor the solver multiplied the objective by. Its sign
+/// is the objective's sense and not a scale.
+fn sigma_pin_cap(a: Number, df: Number) -> Number {
     let cap = (a / Number::EPSILON) * (a / SIGMA_PIN_HEADROOM);
-    if cap > 1.0 { cap } else { Number::INFINITY }
+    if cap > 1.0 {
+        cap * df.abs().max(1.0)
+    } else {
+        Number::INFINITY
+    }
 }
 
 /// One diagonal entry after a step brings a bound onto its variable:
@@ -2415,27 +2476,20 @@ fn sigma_pin_cap(a: Number) -> Number {
 /// # How far the addend can actually reach
 ///
 /// `pinned_rows` itself bounds that slack from below by nothing beyond
-/// `> 0`, but the caller does: `correct_step` clamps the iterate to
-/// `margin = 1e-10 * (1 + |base_i|)` inside each bound *before*
-/// measuring it. So the addend is bounded after all, at
-/// `mu / margin²`, and at a converged `mu` of `1e-9` on a variable of
-/// order one that is `2.5e10` -- three orders under the `7.0e13` a
-/// unit Jacobian coefficient allows.
+/// `> 0`, but the caller does: `corrector::run` puts a coordinate back
+/// at `1e-10` of the slack the bound had at the base point, `s_base`,
+/// before measuring it. So the addend reaches `mu / (1e-10 · s_base)²`.
+/// At a converged `mu` of `1e-9` and `s_base` of order one that is
+/// `1e11`, two orders under the `7.0e13` a unit Jacobian coefficient
+/// allows. It meets that ceiling at `s_base` near `0.04`, and a bound
+/// that started closer than that brings an addend over it.
 ///
-/// The ceiling therefore binds on this path only where the coefficient
-/// is small enough to bring it down to meet the addend, below
-/// `sqrt(mu · eps · SIGMA_PIN_HEADROOM) / margin`, about `2e-2` at
-/// that `mu`. That is measured, not deduced: on PR #738 the corrector
-/// was driven with pinned coefficients of `1e-3` and `1e-4` and two of
-/// twelve cases moved -- an iteration count of 1 against 12 at
-/// identical residuals, and a residual differing in the fifth digit.
-/// Live, and far too small to assert on.
-///
-/// So this clamp is prophylaxis rather than a fix for a reachable
-/// failure: what makes the corrector's door narrow is a `1e-10` margin
-/// in a different file, which no rule keeps in step with this ceiling.
-/// The ceiling costs nothing to hold here and does not depend on that
-/// margin staying where it is.
+/// The margin was `1e-10 · (1 + |base|)` before gh#1450, a length no
+/// smaller than `1e-10` whatever the variable's units, and the ceiling
+/// was then prophylaxis at a unit coefficient. PR #738 measured it on
+/// that margin with coefficients of `1e-3` and `1e-4`: two of twelve
+/// corrections moved, one from 12 iterations to 1 at an identical
+/// residual and one in the residual's fifth digit.
 fn pinned_entry(had: Number, add: Number, cap: Number) -> Number {
     (had + add).min(cap)
 }
@@ -2811,7 +2865,7 @@ mod tests {
     #[test]
     fn the_ceiling_leaves_the_schur_contribution_representable() {
         for a in [1.0, 3.5, 1e-3, 1e6] {
-            let ratio = a * a / sigma_pin_cap(a);
+            let ratio = a * a / sigma_pin_cap(a, 1.0);
             assert!(
                 (ratio / (Number::EPSILON * SIGMA_PIN_HEADROOM) - 1.0).abs() < 1e-12,
                 "a={a:e}: a²/cap = {ratio:e}, want {:e}",
@@ -2833,9 +2887,9 @@ mod tests {
     #[test]
     fn the_ceiling_is_invariant_to_rescaling_the_variable() {
         for c in [1e-3, 1e-1, 1.0, 1e1, 1e3] {
-            let over = 1e27 / (c * c) > sigma_pin_cap(1.0 / c);
+            let over = 1e27 / (c * c) > sigma_pin_cap(1.0 / c, 1.0);
             assert!(over, "c={c:e}: rescaling moved the entry under its ceiling");
-            let under = 1e6 / (c * c) > sigma_pin_cap(1.0 / c);
+            let under = 1e6 / (c * c) > sigma_pin_cap(1.0 / c, 1.0);
             assert!(
                 !under,
                 "c={c:e}: rescaling moved the entry over its ceiling"
@@ -2851,7 +2905,7 @@ mod tests {
     #[test]
     fn a_ceiling_that_cannot_help_is_no_ceiling() {
         for a in [Number::MAX, 1e200, 1e-9, 1e-200, Number::MIN_POSITIVE] {
-            let cap = sigma_pin_cap(a);
+            let cap = sigma_pin_cap(a, 1.0);
             assert!(
                 cap.is_infinite() || cap > 1.0,
                 "a={a:e} produced a ceiling of {cap:e}, which would release the bound",
@@ -2866,47 +2920,74 @@ mod tests {
     fn a_newly_pinned_bound_lands_under_the_ceiling_too() {
         // An addend over the ceiling is held at it, wherever it came
         // from.
-        let cap = sigma_pin_cap(1.0);
+        let cap = sigma_pin_cap(1.0, 1.0);
         let add = 1e-9 / (1e-14 * 1e-14);
         assert!(add > cap, "the fixture needs an addend over the ceiling");
         assert_eq!(pinned_entry(1e6, add, cap), cap);
     }
 
     /// Where the corrector's addend stands against the ceiling once
-    /// `correct_step`'s own clamp is accounted for -- the reason this
-    /// path is narrow, in the two numbers that make it narrow. Both
-    /// live elsewhere (`corrector.rs` sets the margin, `pinned_rows`
-    /// the form of the addend), so this reads as documentation until
-    /// one of them moves, which is the point.
+    /// `corrector::run`'s own clamp is accounted for. Both numbers live
+    /// elsewhere (`corrector.rs` sets the margin, `pinned_rows` the form
+    /// of the addend), so this reads as documentation until one of them
+    /// moves, which is the point.
     #[test]
-    fn the_correctors_clamp_is_what_keeps_its_addend_under_a_unit_ceiling() {
+    fn the_correctors_addend_meets_a_unit_ceiling_at_a_small_base_slack() {
         let mu = 1e-9;
-        // `correct_step`: margin = 1e-10 * (1 + |base|), base ~ 1.
-        let margin = 1e-10 * 2.0;
-        let most = mu / (margin * margin);
+        // `Bound::put_back_margin` of a bound the solve did not hold.
+        let addend = |s_base: Number| mu / (1e-10 * s_base).powi(2);
 
-        // At a unit coefficient the clamp already does it, three
-        // orders clear, and `pinned_entry` is a pass-through.
-        let unit = sigma_pin_cap(1.0);
+        // A slack of order one leaves the addend clear of the ceiling,
+        // and `pinned_entry` is a pass-through.
+        let unit = sigma_pin_cap(1.0, 1.0);
+        let most = addend(1.0);
         assert!(most < unit, "{most:e} should sit under {unit:e}");
         assert_eq!(pinned_entry(0.0, most, unit), most);
 
-        // The ceiling binds only once the coefficient brings it down
-        // to meet the addend. #738 measured the corrector moving at
-        // 1e-3 and 1e-4, and not at 1.
-        assert!(sigma_pin_cap(1e-3) < most);
-        assert_eq!(
-            pinned_entry(0.0, most, sigma_pin_cap(1e-3)),
-            sigma_pin_cap(1e-3)
-        );
+        // A bound that started nearer brings more than the row can
+        // represent, and lands on the ceiling.
+        assert!(addend(1e-2) > unit);
+        assert_eq!(pinned_entry(0.0, addend(1e-2), unit), unit);
 
         // The crossover between the two, which is what would move if
         // either the margin or the headroom were retuned.
-        let crossover = (mu * Number::EPSILON * SIGMA_PIN_HEADROOM).sqrt() / margin;
+        let crossover = (mu * Number::EPSILON * SIGMA_PIN_HEADROOM).sqrt() / 1e-10;
         assert!(
-            (1e-2..1e-1).contains(&crossover),
-            "the corrector's door is this wide: {crossover:e}",
+            (3e-2..5e-2).contains(&crossover),
+            "the ceiling binds below a base slack of {crossover:e}",
         );
+    }
+
+    /// The objective's factor multiplies every curvature and every `Σ`, so
+    /// the ceiling follows it up (gh#1450). It does not follow it down, a
+    /// negative factor is a maximization of the same scale, and "no
+    /// ceiling" stays that.
+    #[test]
+    fn the_ceiling_follows_the_objectives_factor_up() {
+        let unit = sigma_pin_cap(1.0, 1.0);
+        for (df, want) in [(5e9, 5e9 * unit), (-5e9, 5e9 * unit), (1e-3, unit)] {
+            assert_eq!(sigma_pin_cap(1.0, df), want, "df = {df:e}");
+        }
+        assert!(sigma_pin_cap(1e-9, 5e9).is_infinite());
+        // gh#1450 at c = 1e6: the `cap` row's Σ of 1.5e20 is `3e10` in the
+        // model's units, which the ceiling has to leave standing.
+        assert!(1.5e20 < sigma_pin_cap(1.0, 5e9) && 1.5e20 > unit);
+    }
+
+    /// gh#1450: a constraint row multiplied by `r` has a slack `r` times as
+    /// large, a multiplier `1/r` times and a coefficient `r` times, so `Σ`
+    /// is on the same side of the ceiling for every `r` below one.
+    #[test]
+    fn a_rows_ceiling_follows_its_coefficients_up() {
+        let unit = sigma_pin_cap(1.0, 1.0);
+        for r in [1.0, 1e-1, 1e-3, 1e-6] {
+            for sigma in [1e-3 * unit, 1e3 * unit] {
+                assert_eq!(sigma / (r * r) > row_pin_cap(r, 1.0), sigma > unit, "{r:e}");
+            }
+        }
+        for a in [0.0, 1.0, 1e3, 1e-200] {
+            assert_eq!(row_pin_cap(a, 1.0), unit, "a = {a:e}");
+        }
     }
 
     #[test]
@@ -2914,7 +2995,7 @@ mod tests {
         // Neither half is over the ceiling; their sum is. Capping the
         // addend alone would let this through, which is why the
         // ceiling is applied to the entry.
-        let cap = sigma_pin_cap(1.0);
+        let cap = sigma_pin_cap(1.0, 1.0);
         let (had, add) = (0.7 * cap, 0.7 * cap);
         assert!(had < cap && add < cap && had + add > cap);
         assert_eq!(pinned_entry(had, add, cap), cap);
@@ -2922,7 +3003,7 @@ mod tests {
 
     #[test]
     fn a_pinned_entry_under_the_ceiling_is_just_the_sum() {
-        let cap = sigma_pin_cap(1.0);
+        let cap = sigma_pin_cap(1.0, 1.0);
         assert_eq!(pinned_entry(2.0, 3.0, cap), 5.0);
         // A variable in no constraint row has no ceiling, so the
         // corrector's pin reaches the diagonal whole.
@@ -2932,13 +3013,13 @@ mod tests {
     #[test]
     fn a_diagonal_under_its_ceiling_is_left_alone() {
         let sigma = dense(&[1.0, 1e6, 0.0, 1e12]);
-        assert!(cap_sigma(&sigma, &|_| sigma_pin_cap(1.0)).is_none());
+        assert!(cap_sigma(&sigma, &|_| sigma_pin_cap(1.0, 1.0)).is_none());
     }
 
     /// Over the ceiling, only the offending entries move.
     #[test]
     fn only_the_entries_over_their_ceiling_move() {
-        let cap = sigma_pin_cap(1.0);
+        let cap = sigma_pin_cap(1.0, 1.0);
         let sigma = dense(&[1.0, 1e27, 1e6, Number::INFINITY]);
         let capped = cap_sigma(&sigma, &|i| if i == 2 { Number::INFINITY } else { cap })
             .expect("two entries are over their ceiling");

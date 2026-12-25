@@ -84,6 +84,7 @@ fn corrector_dict<'py>(py: Python<'py>, rep: &CorrectorReport) -> PyResult<Bound
     info.set_item("iterations", rep.iterations)?;
     info.set_item("residual", rep.residual)?;
     info.set_item("initial_residual", rep.initial_residual)?;
+    info.set_item("reduction", rep.reduction)?;
     info.set_item("converged", rep.converged)?;
     info.set_item("active_set_changes", rep.released + rep.pinned)?;
     info.set_item("released", rep.released)?;

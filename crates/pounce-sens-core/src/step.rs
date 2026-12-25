@@ -637,7 +637,7 @@ fn solution_inner<E: BarrierIterate + ?Sized>(
         // one that finds nothing to reduce shaves a few percent off.
         // Halving separates them, and a non-finite residual counts as not
         // halved.
-        if !(report.residual <= 0.5 * report.initial_residual) {
+        if !(report.reduction <= 0.5) {
             findings.push(StepFinding::CorrectorWeak { report });
         }
     }

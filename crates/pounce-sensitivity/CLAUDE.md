@@ -38,6 +38,36 @@ and only that leg — goes red.
    returns a *neighbouring* variable's answer — plausible and wrong. That is
    gh#450, and gh#672 finding 1 shipped it again.
 
+**A fourth dimension has its own file: the units the model is written in.**
+`issue_1450_change_of_variables.rs` runs the `parametric` fixture and a
+coupled two-kink model through a substitution the solver cannot see
+(`tests/common/change_of_variables.rs`). Leg 1 cannot stand in for it:
+under `user-scaling` the layer knows the factors and undoes them, so an
+absolute length in the model's units reads the same on both arms. The rule
+it enforces is that a slack or a multiplier is compared with the one the
+solve left (`slack_exponents`, `Bound` in `corrector.rs`), and that a
+barrier level beside natural-units quantities is `natural_mu`, never
+`barrier_mu`: the two differ by the objective's factor, `5e9` at `x1`
+in units `1e6` times smaller. Put `1 + |x|`, a bare `1e-6` or the largest
+entry of a mixed-unit vector into a decision and a leg goes red. Rules no
+leg reaches are pinned by unit tests: `ReleaseMargin::OfBase`
+(`a_relative_release_margin_reads_a_multiplier_of_any_size`) and which
+multiplier goes when a release batch backs off
+(`a_release_batch_that_makes_the_step_worse_backs_off_to_one`).
+
+Its second fixture, `recycle`, is notebook 41's reactor. A constraint row
+there is held harder than the factorization can represent, which no other
+fixture does. That is the branch where the ceiling on a stiffness matters
+(`row_pin_caps`), where a held coordinate has to be read from its
+complementarity row (`follow_held_rows`), and where two crossings compete
+for one degree of freedom.
+
+Its third, `unseen_state`, has a state the objective does not see. A
+measure in the objective's units cannot see that state either, since its
+equation's multiplier is zero, and the corrector carried it to `-1e19` in
+review of PR 1457 while reporting a reduction of `4e-16`. A measure of
+progress needs a fixture with a zero-multiplier equation in it.
+
 The legs compare **slopes, not `dx/delta`**. The parametric step is affine
 in `delta`, not linear: it carries a base-point term of order `mu` that
 dividing by `delta` inflates until, at `1e-10`, it is the whole answer.
@@ -45,7 +75,7 @@ dividing by `delta` inflates until, at `1e-10`, it is the whole answer.
 a reason its name does not describe.
 
 A change to membership, to the directional decision, or to any frame
-conversion in the sensitivity layer runs these before merge — that is
+conversion in the sensitivity layer runs all of these before merge — that is
 `pounce-sensitivity` **and** `pounce-sens-core`, which holds the
 engine-agnostic half (`SensBacksolver`, `boundcheck`'s fix-relax / path /
 directional machinery, the Schur stack). The legs live in

@@ -29,7 +29,7 @@ use std::rc::Rc;
 use pounce_common::types::Number;
 use pounce_linalg::{Matrix, SymMatrix};
 
-use crate::backsolver::SensBacksolver;
+use crate::backsolver::{BoundRow, SensBacksolver};
 
 /// A converged iterate of a barrier method, with the evaluations the
 /// corrector and the activity classification need.
@@ -93,6 +93,35 @@ pub trait BarrierIterate: SensBacksolver {
         None
     }
 
+    /// The barrier level of one complementarity row in natural units: what
+    /// the product of that bound's slack and multiplier comes to, both in
+    /// the model's own units, where [`Self::barrier_mu`] gives it in the
+    /// engine frame.
+    ///
+    /// `row` is a compound bound-multiplier row. The two levels differ by the
+    /// factor the engine multiplied the objective by, since a variable's or a
+    /// row's own factor cancels between the slack and the multiplier. That
+    /// factor is not close to one in general: scaling by the model's
+    /// derivatives makes it `5e9` on a two-variable quadratic with one
+    /// variable in units a million times smaller (gh#1450). So anything that
+    /// combines a barrier level with natural-units slacks or multipliers, or
+    /// puts one on a right-hand side [`SensBacksolver::solve`] takes, reads
+    /// it here.
+    fn natural_mu(&self, row: usize) -> Number {
+        let mu = self.barrier_mu();
+        let factor = self.scaled_rhs_factor();
+        // A row outside the compound vector is a row of another space, and
+        // the engine's own level would come back for it without a sound.
+        debug_assert!(
+            factor.is_none_or(|e| row < e.len()),
+            "row {row} is outside the compound vector"
+        );
+        match factor.and_then(|e| e.get(row)) {
+            Some(&e) if e != 0.0 => mu / e,
+            _ => mu,
+        }
+    }
+
     /// Writes the barrier KKT residual at `point` into `out`, block by block
     /// in the compound layout and in the engine frame. `point` is in the
     /// engine frame too.
@@ -118,7 +147,9 @@ pub trait BarrierIterate: SensBacksolver {
     ///
     /// * Each `(row, add)` in `pinned` names a primal row, a row of the `x`
     ///   or `s` block, whose diagonal gets `add` on top of what the barrier
-    ///   puts there. These are bounds the step brought into the active set.
+    ///   puts there. `add` is in the engine frame, so it goes onto the
+    ///   engine's own diagonal as it stands. These are bounds the step
+    ///   brought into the active set.
     /// * With `exact_hessian` the Hessian of the Lagrangian is evaluated at
     ///   `predicted`, with its multipliers. Without it the engine keeps the
     ///   Hessian it last held, which is all a quasi-Newton engine has.
@@ -187,6 +218,77 @@ pub trait BarrierIterate: SensBacksolver {
         }))
     }
 }
+
+/// How strongly the held factor enforces each bound: the exponent `T` in
+/// `s ~ mu^T`, the rate at which the bound's slack closes as the barrier
+/// level falls. `None` when the back-solve fails.
+///
+/// `T = d ln s / d ln mu` along the central path through the converged
+/// point. A bound that is active with a positive multiplier has a slack
+/// proportional to `mu`, so `T` is 1. An inactive bound keeps its slack, so
+/// `T` is 0. At a kink the slack and the multiplier both close as `sqrt(mu)`,
+/// and `T` is 1/2, whatever the curvature, and whether or not the coordinate
+/// is coupled to others. `T / (1 - T)` is `Sigma` over the reduced curvature,
+/// the ratio [`crate::activity`] classifies by.
+///
+/// It is a ratio of two lengths of the same variable, so it does not change
+/// with the units of the variable, of any other variable, of a row or of the
+/// objective (gh#1450). The comparisons it replaces, a multiplier against a
+/// slack or either against a fixed number, all do.
+///
+/// One back-solve against the held factor gives all of them: the
+/// complementarity row of each bound reads `z ds + s dz = s z`, the
+/// derivative of `s z = mu` in `ln mu`. The point's own products stand on the
+/// right, not `mu`, so a point that is not exactly centred is read along its
+/// own path.
+///
+/// `base`, `lo` and `hi` are in natural units, `base` over the compound
+/// vector and the box over the primal prefix `x`, `s`. A bound with no slack
+/// left reads 1: the factor holds its coordinate on it.
+pub fn slack_exponents<B: SensBacksolver + ?Sized>(
+    bs: &B,
+    rows: &[BoundRow],
+    base: &[Number],
+    lo: &[Number],
+    hi: &[Number],
+) -> Option<Vec<Number>> {
+    let slack = |b: &BoundRow| {
+        if b.lower {
+            base[b.var_row] - lo[b.var_row]
+        } else {
+            hi[b.var_row] - base[b.var_row]
+        }
+    };
+    let mut rhs = vec![0.0; bs.dim()];
+    for b in rows {
+        let s = slack(b);
+        if s > 0.0 && s.is_finite() {
+            rhs[b.row] = s * base[b.row];
+        }
+    }
+    let mut d = vec![0.0; bs.dim()];
+    if !bs.solve(&rhs, &mut d) {
+        return None;
+    }
+    Some(
+        rows.iter()
+            .map(|b| {
+                let s = slack(b);
+                let ds = if b.lower { d[b.var_row] } else { -d[b.var_row] };
+                if s > 0.0 { ds / s } else { 1.0 }
+            })
+            .collect(),
+    )
+}
+
+/// The exponent [`slack_exponents`] reports from which a bound counts as held
+/// by the converged factor. Halfway between an inactive bound, 0, and a kink,
+/// 1/2, so a kink counts as held.
+///
+/// Measured at 11000 bounds of the crate's fixtures, two of them in many
+/// units (`issue_1450_change_of_variables.rs`): `0.500` or more at an active
+/// bound or a kink, and `2.4e-4` or less in size at an inactive one.
+pub const HELD_EXPONENT: Number = 0.25;
 
 /// [`BarrierIterate::released_operator`]'s default: every solve is a call
 /// to [`SensBacksolver::solve_released`].

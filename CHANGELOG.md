@@ -101,6 +101,27 @@ changes.
   notebook 36 the largest error against a re-solve after one iteration
   falls from 5.4e-5 to 1.6e-5 at a 5% change and from 8.8e-4 to 2.1e-4 at
   10%. Results after four or more iterations do not change there (#1443).
+- Parametric steps and their corrections no longer depend on the units the
+  model is written in. With one variable written in units a thousand or a
+  million times smaller, or the objective multiplied by a constant, the
+  same model gave a different estimate: on a five-variable model the error
+  after eight corrector iterations went from 1e-9 to 1.6. The tests that
+  decide which bounds a step holds, releases or brings in now compare each
+  slack and multiplier with the value the solve left, the barrier term uses
+  the barrier level in the model's own units, and a bound at a kink is
+  found where the classifier calls it unidentified. The directional
+  decision no longer flips for perturbations below about 1e-10. The
+  corrector block of the report has a new `reduction`, the share of the
+  residual left, which does not depend on units either. How far outside a
+  bound counts as outside (`bound_eps`) is still a length in the variable's
+  units. `SensSolve` and the CLI's `sens_boundcheck` release bounds by the
+  same rule (#1450).
+- When `mode="fix_relax"` meets more crossings than it has degrees of
+  freedom for, it holds the bound the step reaches first and no longer the
+  one it passes by the most. With one degree of freedom left that is the
+  only choice that keeps the step inside the bounds: on a two-variable
+  model it now gives the re-solve's answer where it gave a point outside a
+  bound and a warning (#1450).
 - A coordinate with exactly zero slack no longer sets the corrector's step
   length to zero when the Newton direction points at its bound, however
   small that direction is.

@@ -134,8 +134,13 @@ pub fn assert_same_iterations(label: &str, ra: &CorrectorReport, rb: &CorrectorR
     // engines are at roundoff they stop on different iterations at the
     // same point, and only the same frame makes the count comparable.
     // Within the same frame it is still decided by roundoff once the
-    // residual is there, so it is compared only above that level.
+    // residual is there, so it is compared only above that level, and so
+    // is the share of the residual left.
     if ra.residual.max(rb.residual) > RESIDUAL_ATOL {
+        assert!(
+            close(ra.reduction, rb.reduction, RESIDUAL_RTOL, 0.0),
+            "{label}: the share of the residual left differs\n  pounce  {ra:?}\n  outside {rb:?}",
+        );
         assert_eq!(
             (ra.iterations, ra.converged),
             (rb.iterations, rb.converged),

@@ -63,6 +63,7 @@
 
 use crate::PdSensBacksolver;
 use crate::backsolver::SensBacksolver;
+use crate::barrier::BarrierIterate;
 use crate::schur_data::IndexSchurData;
 use crate::sens_app::{SensApplication, SensOptions};
 use crate::vec_util::dense_to_vec;
@@ -553,16 +554,15 @@ impl SensSolve {
                     let dims = backsolver_for_refine.block_dims();
                     let start = dims[0] + dims[1] + dims[2] + dims[3];
                     let end = start + dims[4] + dims[5] + dims[6] + dims[7];
-                    let mu = backsolver_for_refine.barrier_mu();
                     let mut rhs = vec![0.0; n_full];
-                    for r in rhs.iter_mut().take(end).skip(start) {
-                        *r = mu;
+                    for (row, r) in rhs.iter_mut().enumerate().take(end).skip(start) {
+                        *r = backsolver_for_refine.natural_mu(row);
                     }
                     // the same term on the right-hand side a release
                     // re-solves against, since the step carries it as a
                     // correction to the solution instead
-                    for r in rhs_plain.iter_mut().take(end).skip(start) {
-                        *r += mu * crate::solver::BARRIER_SIGN;
+                    for (r, m) in rhs_plain.iter_mut().zip(&rhs) {
+                        *r += m * crate::solver::BARRIER_SIGN;
                     }
                     let mut bc = vec![0.0; n_full];
                     if !backsolver_for_refine.solve(&rhs, &mut bc) {
@@ -624,18 +624,32 @@ impl SensSolve {
                         }
                         out
                     };
-                    match crate::boundcheck::refine_step_onto_bounds(
+                    // Only a bound the solve holds can be released, and by
+                    // a share of the multiplier it had, as
+                    // `ConvergedSolve` reads both (gh#1450).
+                    let refined = crate::boundcheck::held_multipliers(
                         &backsolver_for_refine,
-                        &dx_full,
+                        &mults,
                         &x_nat[..n_x],
                         &lo,
                         &hi,
-                        &mults,
-                        &rhs_plain,
-                        eps,
-                        release_eps,
-                        16,
-                    ) {
+                    )
+                    .ok_or_else(|| "sens_boundcheck: KKT backsolve failed".to_string())
+                    .and_then(|held| {
+                        crate::boundcheck::refine_step_with(
+                            &backsolver_for_refine,
+                            &dx_full,
+                            &x_nat[..n_x],
+                            &lo,
+                            &hi,
+                            &held,
+                            &rhs_plain,
+                            eps,
+                            crate::boundcheck::ReleaseMargin::OfBase(release_eps),
+                            16,
+                        )
+                    });
+                    match refined {
                         Ok((refined, _rows, _stop)) => dx_full = refined,
                         Err(e) => {
                             outbox_cb.borrow_mut().error = Some(e);
