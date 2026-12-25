@@ -24,7 +24,8 @@ From Python, see [`pounce-acopf-py`](../pounce-acopf-py).
 
 1. **Specialized engine.** An interior point method for this one problem.
    Slacks, limits, generators and branch flows are eliminated by formula. What
-   is left is a 4x4 block per bus, factored on the network's own graph.
+   is left is a 4x4 block per bus, factored on the network's own graph. Each
+   factorization serves two solves, a predictor and a corrector.
 2. **Check.** Whatever the engine says, its point is measured against the
    original network: balances, limits, stationarity and complementarity.
 3. **Fallback.** With no answer, or one that fails the check, POUNCE solves the
@@ -40,18 +41,22 @@ the file.
 
 | Network | Specialized | POUNCE | Ratio |
 | --- | --- | --- | --- |
-| 2869_pegase | 0.33 | 4.4 | 13 |
-| 10192_epigrids | 1.1 | 16.1 | 15 |
-| 13659_pegase | 1.5 | 36.3 | 24 |
-| 19402_goc | 3.6 | 40.4 | 11 |
-| 30000_goc | 6.8 | not run | |
-| 78484_epigrids | 17.3 | not run | |
-| 6470_rte | gives up after 2.5 | 12.7 | |
+| 2869_pegase | 0.19 | 4.4 | 23 |
+| 10192_epigrids | 0.73 | 16.1 | 22 |
+| 13659_pegase | 1.1 | 36.3 | 33 |
+| 19402_goc | 2.0 | 40.4 | 20 |
+| 30000_goc | 3.5 | not run | |
+| 78484_epigrids | 8.3 | not run | |
+| 6470_rte | gives up | 12.7 | |
+
+Best of three runs for the specialized engine, one run for POUNCE; the machine
+varied by about 20%.
 
 The specialized engine solved 14 of the 15 networks tried; `6470_rte` needs the
-fallback. Its settings were chosen on these networks. On 60 variants of five
-smaller ones with random loads it solved 58, and POUNCE reports the other two
-as infeasible.
+fallback. Its settings were chosen on these networks. Of 100 others, five
+smaller networks with random loads that played no part in that, it solved 84.
+POUNCE solves one of the rest, reports 14 infeasible, and had not finished the
+last after several minutes.
 
 ## Limits
 
