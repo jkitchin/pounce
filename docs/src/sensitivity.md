@@ -523,7 +523,10 @@ exactly the budget for every budget tried, and at 100 pins (half that
 problem's degrees of freedom) the refined step came back 8.6 times
 worse than the unrefined one (gh#732). `sens_solution()`'s warning now names
 which stopping condition was reached rather than inferring it from the
-pin count.
+pin count. It warns whenever the refinement stops on a condition other
+than its own test, which is that nothing is outside a bound and no bound
+multiplier is negative. That includes a step with every variable inside
+its bounds.
 
 A **release** does re-factor, once per released set. It has to. An
 active bound contributes `sigma = z / s` to the KKT's `x` diagonal, and
@@ -660,10 +663,14 @@ base-point linearization and not something more segments repair.
 
 `predictor_iter` is the same knob it is under `fix_relax`: it caps the
 active-set changes applied, and past the cap the rest of the
-perturbation is taken in one step under the active set reached, with
-the warning naming the cap. On the cost side a reach adds a Schur row
-without re-factoring, each release re-factors once, and the wall time
-grows about linearly with the changes applied, well under a re-solve.
+perturbation is taken in one step under the active set reached. When the
+cap stops the walk with another change before the target,
+`sens_solution()` and `sens_active_set_changes()` warn and give the
+fraction of the perturbation the walk had applied, whether or not the
+step leaves a variable outside its bounds. On the cost side a reach adds
+a Schur row without re-factoring, each release re-factors once, and the
+wall time grows about linearly with the changes applied, well under a
+re-solve.
 
 See
 [`python/notebooks/36_active_set_parametric_sensitivity.ipynb`](https://github.com/jkitchin/pounce/blob/main/python/notebooks/36_active_set_parametric_sensitivity.ipynb)
@@ -913,17 +920,18 @@ so the single factorization at the predicted point serves the whole
 correction.
 
 That decision is where the modes start from different places.
-`fix_relax` and `path` compute an active set and hand it over.
+`fix_relax` and `path` compute an active set and hand it over with the
+multipliers of their own step.
 `mode="linear"` holds the active set fixed as it builds the step, so
 all the correction has to work with is whatever the clamp left sitting
 on a bound. On the CSTR at a quarter of the change to its steady state
 that is one bound against the seven the other two pass over, which is
 why the linear estimate stays furthest from a re-solve. Below the first
-crossing all three are the same step. A release no step endpoint
-shows is applied by no mode: the correction can move such a variable
-partway off its bound, on the weak diagonal entry the step's clamped
-multiplier builds at the predicted point, and the estimate is then
-not the re-solve.
+crossing all three are the same step. A bound the step holds stays
+held through the correction, also where the step's multiplier for it
+extrapolates below zero. A release no step endpoint shows is therefore
+applied by no mode: the variable stays on its bound, and the estimate
+is not the re-solve.
 
 How far the correction reaches is set by how many crossings the
 predictor hands over rather than by the size of the perturbation
@@ -931,13 +939,17 @@ directly. Past the crossings the step decided, what limits it is the
 multiplier handoff below.
 
 The reason it stops is the multipliers rather than the operator. They
-arrive extrapolated over the whole perturbation, nothing sets them at
-handoff, and once the perturbation is large that is the dominant error.
-Fitting them to minimize the stationarity residual at the predictor's
-variables does not help: it absorbs the error into the multipliers and
-removes the signal the iterations need, which is why the algorithm uses
-that estimate only to initialize multipliers before its first
-iteration.
+arrive extrapolated over the whole perturbation, and once the
+perturbation is large that is the dominant error. The corrector sets one
+kind before it iterates. `fix_relax` and `path` enforce a bound they add
+through a row of their own, and the step carries no multiplier for that
+row. For each bound the step keeps or puts on its limit, the corrector
+reads the multiplier from the stationarity row of the bound's variable.
+Fitting every multiplier to minimize the stationarity residual at the
+predictor's variables does not help: it absorbs the error into the
+multipliers and removes the signal the iterations need, which is why the
+algorithm uses that estimate only to initialize multipliers before its
+first iteration.
 
 So a budget past the crossing count the correction carries buys little,
 and at large perturbations it can return an estimate no better than the

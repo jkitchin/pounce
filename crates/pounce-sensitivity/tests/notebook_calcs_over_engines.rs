@@ -1644,35 +1644,238 @@ fn a_negative_variance_is_reported() {
     }
 }
 
-/// Under `fix_relax` at `(0.3, 1.5)`, one corrector iteration takes the
-/// residual to `0.83` of where it started and a second to `9e-7`. A
-/// correction that does not halve the residual is reported, and one that
+/// Under the linear step at `(0.05, 0.4)`, one corrector iteration takes
+/// the residual to `0.64` of where it started and four take it to `3e-5`.
+/// A correction that does not halve the residual is reported, and one that
 /// reduces it by orders is not.
 #[test]
 fn a_correction_that_does_not_halve_the_residual_is_reported() {
     let s = solved(PARAMETRIC);
     let runs = over_engines!(s, |conv, x| {
         let functions = TnlpModel::new(model(PARAMETRIC));
-        [1, 2].map(|corrector_iter| {
+        [1, 4].map(|corrector_iter| {
             let o = StepOptions {
-                mode: Mode::FixRelax,
                 corrector_iter,
                 ..StepOptions::default()
             };
-            kinds(&step::solution(conv, &functions, &x, &PINS, &[0.3, 1.5], &o, true).findings)
+            kinds(&step::solution(conv, &functions, &x, &PINS, &[0.05, 0.4], &o, true).findings)
         })
     });
-    for (k, [one, two]) in runs.into_iter().enumerate() {
+    for (k, [one, four]) in runs.into_iter().enumerate() {
         assert!(
             one.contains(&"CorrectorWeak".to_string()),
             "{}: {one:?}",
             RUNS[k]
         );
         assert!(
-            !two.contains(&"CorrectorWeak".to_string()),
-            "{}: {two:?}",
+            !four.contains(&"CorrectorWeak".to_string()),
+            "{}: {four:?}",
             RUNS[k]
         );
+    }
+}
+
+/// `mode="path"` applies one active-set change for each pass, and
+/// `predictor_iter` caps the passes. A cap that stops the walk with another
+/// change before the target is reported with the fraction of the
+/// perturbation applied there, since the step past it is one linear step. A
+/// cap the walk fits in exactly is not reported, and a cap of zero asks for
+/// the linear step.
+#[test]
+fn a_path_the_cap_stops_is_reported() {
+    let s = solved(PARAMETRIC);
+    let capped = |f: &[step::StepFinding]| {
+        f.iter().find_map(|f| match f {
+            step::StepFinding::PathCapped { changes, at } => Some((*changes, *at)),
+            _ => None,
+        })
+    };
+    let mut longest = 0;
+    for deltas in CORRECTED {
+        let runs = over_engines!(s, |conv, _x| {
+            let at = |cap: usize| {
+                let o = StepOptions {
+                    predictor_iter: cap,
+                    ..StepOptions::default()
+                };
+                let out = step::active_set_changes(conv, &PINS, &deltas, &o);
+                (out.findings, out.result.expect("the changes of the path"))
+            };
+            let (findings, all) = at(64);
+            assert_eq!(capped(&findings), None, "{deltas:?}: a cap of 64");
+            (0..=all.len()).map(at).collect::<Vec<_>>()
+        });
+        for (k, run) in runs.into_iter().enumerate() {
+            let l = format!("{}, {deltas:?}", RUNS[k]);
+            let n = run.len() - 1;
+            longest = longest.max(n);
+            let whole = &run[n].1;
+            assert_eq!(whole.len(), n, "{l}: the walk takes {n} changes");
+            for (cap, (findings, changes)) in run.iter().enumerate() {
+                if cap == 0 || cap == n {
+                    assert_eq!(capped(findings), None, "{l}: a cap of {cap}");
+                    continue;
+                }
+                let (count, at) = capped(findings)
+                    .unwrap_or_else(|| panic!("{l}: a cap of {cap} of {n} is not reported"));
+                assert_eq!(count, changes.len(), "{l}: a cap of {cap}");
+                assert_eq!(count, cap, "{l}: a cap of {cap}");
+                assert_eq!(at, whole[cap - 1].fraction, "{l}: a cap of {cap}");
+            }
+        }
+    }
+    assert!(longest >= 2, "no walk here takes two changes: {longest}");
+}
+
+/// A capped path is reported once by `solution`. When the step leaves a
+/// variable outside its bounds, that finding carries the fraction the walk
+/// reached. Otherwise the cap has a finding of its own.
+#[test]
+fn a_capped_path_is_reported_once_by_the_step() {
+    let s = solved(PARAMETRIC);
+    let mut capped_inside = 0;
+    for deltas in CORRECTED {
+        let runs = over_engines!(s, |conv, x| {
+            let at = |cap: usize| {
+                let o = StepOptions {
+                    mode: Mode::Path,
+                    predictor_iter: cap,
+                    ..StepOptions::default()
+                };
+                let functions = TnlpModel::new(model(PARAMETRIC));
+                let step = step::solution(conv, &functions, &x, &PINS, &deltas, &o, false);
+                let changes = step::active_set_changes(conv, &PINS, &deltas, &o);
+                (step.findings, changes.result.expect("the changes").len())
+            };
+            let n = at(64).1;
+            (0..=n).map(at).collect::<Vec<_>>()
+        });
+        for (k, run) in runs.into_iter().enumerate() {
+            let n = run.len() - 1;
+            for (cap, (findings, _)) in run.iter().enumerate() {
+                let l = format!("{}, {deltas:?}, a cap of {cap} of {n}", RUNS[k]);
+                let outside = findings.iter().find_map(|f| match f {
+                    step::StepFinding::StillOutside { stopped_at, .. } => Some(*stopped_at),
+                    _ => None,
+                });
+                let capped = findings
+                    .iter()
+                    .any(|f| matches!(f, step::StepFinding::PathCapped { .. }));
+                if cap == n {
+                    assert!(!capped, "{l}: {findings:?}");
+                    assert!(outside.flatten().is_none(), "{l}: {findings:?}");
+                } else if cap > 0 {
+                    match outside {
+                        Some(at) => {
+                            assert!(at.is_some(), "{l}: no fraction: {findings:?}");
+                            assert!(!capped, "{l}: reported twice: {findings:?}");
+                        }
+                        None => {
+                            assert!(capped, "{l}: not reported: {findings:?}");
+                            capped_inside += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        capped_inside > 0,
+        "no capped walk here ends inside its bounds"
+    );
+}
+
+/// `fix_relax` reports a refinement that stops short of its own test when
+/// the step leaves no variable outside its bounds. Here one pass ends
+/// further outside the bounds than the plain step, so the plain step comes
+/// back, and nothing else says the refinement was discarded. The default
+/// budget settles the active set and reports nothing.
+#[test]
+fn a_refinement_that_stops_short_inside_the_bounds_is_reported() {
+    let s = solved(PARAMETRIC);
+    let deltas = [0.2, -1.0];
+    let runs = over_engines!(s, |conv, x| {
+        let at = |cap: usize| {
+            let o = StepOptions {
+                mode: Mode::FixRelax,
+                predictor_iter: cap,
+                ..StepOptions::default()
+            };
+            let functions = TnlpModel::new(model(PARAMETRIC));
+            step::solution(conv, &functions, &x, &PINS, &deltas, &o, false).findings
+        };
+        (at(1), at(StepOptions::default().predictor_iter))
+    });
+    for (k, (one, default)) in runs.into_iter().enumerate() {
+        let l = RUNS[k];
+        assert!(
+            matches!(
+                one.as_slice(),
+                [step::StepFinding::RefinementStopped {
+                    stop: pounce_sens_core::boundcheck::RefineStop::WorseThanPlain,
+                    ..
+                }]
+            ),
+            "{l}: one pass: {one:?}"
+        );
+        assert!(default.is_empty(), "{l}: the default budget: {default:?}");
+    }
+}
+
+/// The perturbations of [`a_correction_starts_from_the_modes_own_multipliers`].
+/// Between them the steps keep `x1` on its upper bound, take it off, and
+/// bring the `cap` row onto its limit.
+const CORRECTED: [[Number; 2]; 5] = [
+    [0.6, 3.0],
+    [0.3, 1.5],
+    [0.05, 0.4],
+    [-0.3, 1.0],
+    [0.2, -1.0],
+];
+
+/// gh#1443. The corrector starts from the multipliers of the step it
+/// corrects, and reads the multiplier of each bound that step keeps or
+/// puts on its limit from the stationarity row. `fix_relax` and `path`
+/// decide the active set themselves, so one iteration takes their residual
+/// below `1e-6` at every perturbation here. From the linear step's
+/// multipliers the same iteration leaves it at `0.33` or more at four of
+/// the five. The linear step's endpoint shows the same active set, and eight
+/// iterations take it to the same point.
+#[test]
+fn a_correction_starts_from_the_modes_own_multipliers() {
+    let s = solved(PARAMETRIC);
+    let runs = over_engines!(s, |conv, x| {
+        CORRECTED.map(|deltas| {
+            [(Mode::FixRelax, 1), (Mode::Path, 1), (Mode::Linear, 8)].map(
+                |(mode, corrector_iter)| {
+                    let o = StepOptions {
+                        mode,
+                        corrector_iter,
+                        ..StepOptions::default()
+                    };
+                    let mut functions = TnlpModel::new(model(PARAMETRIC));
+                    let rep =
+                        step::solution_report(conv, &mut functions, &x, &PINS, &deltas, &o, true);
+                    let residual = ok("report", rep.result)
+                        .corrector
+                        .expect("a correction ran")
+                        .residual;
+                    let functions = TnlpModel::new(model(PARAMETRIC));
+                    let est = step::solution(conv, &functions, &x, &PINS, &deltas, &o, true);
+                    (residual, ok("solution", est.result))
+                },
+            )
+        })
+    });
+    for (k, run) in runs.iter().enumerate() {
+        for (deltas, [fix_relax, path, linear]) in CORRECTED.iter().zip(run) {
+            let at = format!("{} at {deltas:?}", RUNS[k]);
+            assert!(fix_relax.0 < 1e-6, "{at}: fix_relax {:e}", fix_relax.0);
+            assert!(path.0 < 1e-6, "{at}: path {:e}", path.0);
+            assert!(linear.0 < 1e-6, "{at}: linear {:e}", linear.0);
+            assert_close(&format!("{at}, path"), &fix_relax.1, &path.1, 1e-6);
+            assert_close(&format!("{at}, linear"), &fix_relax.1, &linear.1, 1e-6);
+        }
     }
 }
 

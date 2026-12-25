@@ -178,15 +178,13 @@ def test_it_applies_under_every_mode():
             f"step, {plain:.3e} -> {corr:.3e}")
 
 
-def test_a_release_the_step_hides_is_corrected_partway():
+def test_a_release_the_step_hides_stays_held_and_warns():
     """A bound that has to LEAVE the active set, on a step whose
-    endpoint does not show it. The operator at the predicted point
-    carries the step's clamped multiplier at that bound, a weak entry,
-    so the iterations move x partway off the bound and genuinely
-    reduce the residual: no achieves-nothing warning fires, the
-    estimate lands closer than the plain step, and it is still not
-    the re-solve. The modes that decide the release and get there
-    exactly are owned by
+    endpoint does not show it. The step's multiplier goes negative
+    there, but a bound that stays active can show the same (gh#1443),
+    so the corrector keeps what the step holds, the residual does not
+    halve, and the caller is warned and pointed at the modes that
+    decide the release. Those are owned by
     `test_the_modes_disagree_when_a_held_bound_must_be_released`.
     Pinned deliberately: a corrector that reaches the re-solve here
     has learned to apply the release inside its own loop, and this
@@ -200,16 +198,73 @@ def test_a_release_the_step_hides_is_corrected_partway():
         warnings.simplefilter("always")
         corrected = sens_solution(m, [(m.p, 2.0)], corrector_iter=6)[m.x]
         msgs = [str(x.message) for x in w]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        plain = sens_solution(m, [(m.p, 2.0)])[m.x]
-    assert not any("corrector spent" in x for x in msgs), (
-        f"the residual genuinely falls here, so no warning: {msgs}")
-    assert abs(corrected - tx) < abs(plain - tx) / 2, (
-        f"partway lands closer than the plain step: {plain} -> "
+    assert any("corrector spent" in x and "fix_relax" in x for x in msgs), (
+        f"nothing was closed here, so the caller must be told: {msgs}")
+    assert corrected < 1e-6, (
+        f"the step holds x on its bound, so the correction does too: "
         f"{corrected}, re-solve {tx}")
-    assert abs(corrected - tx) > 1e-2, (
-        f"partway is not the re-solve: {corrected}, re-solve {tx}")
+
+
+@pytest.mark.parametrize("fraction, bound, first", [
+    # one and two crossings, which converged before gh#1443 too
+    (0.02, 1e-5, 1e-5), (0.05, 1e-5, 3e-5),
+    # four crossings, and `v1[8]` is held by the step and by the re-solve
+    # with a multiplier the step extrapolates below zero. This read 0.338
+    # against 0.060 uncorrected, and nothing warned.
+    (0.10, 1e-4, 4.5e-4),
+    # more crossings than one pass closes, so better but not converged
+    (0.15, 0.03, 0.03),
+])
+def test_the_correction_keeps_the_bounds_the_step_holds(
+        fraction, bound, first):
+    """Notebook 36's CSTR against a re-solve (gh#1443).
+
+    `first` bounds the error after one iteration. The corrector starts
+    from the multipliers of the mode's own step: the first iteration
+    reads 1.6e-5 at 5% and 2.1e-4 at 10%. From the linear step's
+    multipliers it reads 5.4e-5 and 8.8e-4."""
+    pytest.importorskip("pyomo_cvp")
+    from pounce.examples.asnmpc_cstr import (
+        BASE_STATE, ZC_SS, ZT_SS, CstrConfig, build_controller)
+
+    config = CstrConfig(horizon_intervals=100, collocation_points=3,
+                        temperature_limit=1.0, solver_tol=1e-8)
+
+    def solved_from(state):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            m = build_controller(state, config)
+        pyo.SolverFactory("pounce").solve(m, options={"tol": 1e-8})
+        return m
+
+    def predicted(items):
+        return {v.name: x for v, x in items
+                if v.name.startswith(("zc[", "zt[", "v1[", "v2["))}
+
+    base = solved_from(BASE_STATE)
+    state = tuple(b + fraction * (s - b)
+                  for b, s in zip(BASE_STATE, (ZC_SS, ZT_SS)))
+    again = solved_from(state)
+    truth = predicted(
+        (v, pyo.value(v, exception=False))
+        for v in again.component_data_objects(pyo.Var, active=True))
+
+    def worst(k):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            est = sens_solution(
+                base, [(base.zc0, state[0]), (base.zt0, state[1])],
+                mode="fix_relax", corrector_iter=k)
+        return max(abs(x - truth[n]) / max(abs(truth[n]), 1e-2)
+                   for n, x in predicted(est.items()).items()
+                   if truth.get(n) is not None)
+
+    plain = worst(0)
+    corrected = {k: worst(k) for k in (1, 4, 8)}
+    assert all(e < plain for e in corrected.values()), (
+        f"no budget may lose to the uncorrected {plain}: {corrected}")
+    assert corrected[8] < bound, corrected
+    assert corrected[1] < first, corrected
 
 
 def test_the_corrector_reaches_a_bound_the_step_arrives_at():
@@ -295,8 +350,7 @@ def test_it_pins_a_bound_the_step_reaches():
 def test_the_modes_disagree_when_a_held_bound_must_be_released():
     """`mode="linear"` holds the active set fixed as it builds the step,
     so its endpoint keeps `x` on the bound and there is no release for
-    the corrector to apply. The corrector moves `x` partway on the
-    weak entry the step's clamped multiplier builds and does not
+    the corrector to apply. The corrector keeps `x` there and does not
     reach the re-solve. `fix_relax` and `path` decide the release
     themselves and converge."""
     m = held()
@@ -305,15 +359,14 @@ def test_the_modes_disagree_when_a_held_bound_must_be_released():
     lin = mode_corrector(m, 2.0, "linear", 8)
     assert lin["released"] == 0, (
         f"the linear step's endpoint shows no release: {lin}")
-    # the weak clamped entry at the hidden release lets the iterations
-    # reduce the residual and move x partway, without the released-row
-    # elimination that would take it to the re-solve
-    assert lin["residual"] < lin["initial_residual"], (
-        f"the iterations reduce the residual they measure: "
+    # the bound the step holds stays held, so there is next to nothing
+    # for the iterations to close
+    assert lin["residual"] > 0.5 * lin["initial_residual"], (
+        f"a hidden release must not look like progress: "
         f"{lin['initial_residual']:.3e} -> {lin['residual']:.3e}")
     lx, _ = estimated(m, 2.0, mode="linear", corrector_iter=8)
     assert abs(lx - tx) > 1e-2, (
-        f"partway is not the re-solve, at {lx} vs {tx}")
+        f"the held bound is not the re-solve, at {lx} vs {tx}")
     for mode in ("fix_relax", "path"):
         c = mode_corrector(m, 2.0, mode, 8)
         assert c["released"] == 1, f"mode={mode} should release: {c}"

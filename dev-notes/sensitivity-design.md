@@ -281,6 +281,13 @@ Three details apply in every mode.
   bound at the end. Under `fix_relax` and `path` that is usually
   nothing, and when it is not, the warning names the stopping condition
   that left it. `clamp=False` returns the raw step.
+- `fix_relax` and `path` warn whenever `predictor_iter`, or another
+  condition short of the mode's own stopping test, stops them. A step with
+  every variable inside its bounds raises that warning too
+  (`StepFinding::RefinementStopped` and `StepFinding::PathCapped`). The
+  `path` warning gives the fraction of the perturbation the walk had
+  applied, which `boundcheck::walk_path` returns. Each call raises one
+  warning for the stop.
 - "Outside" is an absolute comparison against
   `max(|bound_relax_factor|, 1e-9)`, the same test the refinement uses,
   so the clamp and the pins agree on a coordinate of any magnitude.
@@ -385,8 +392,11 @@ run pays the back-solves and re-factorizations of its own stretches and
 releases.
 
 `predictor_iter` caps the number of changes. Past the cap the rest of
-the perturbation is taken in one step under the active set reached,
-which degrades smoothly, since $t$ advances toward 1 either way.
+the perturbation is taken in one step under the active set reached, and
+the walk returns the value of $t$ where it stopped, which the warning
+reports. The error of that last step grows with the changes it skips.
+Each release costs a re-factorization, so a model with many inactive
+bounds at small slacks can need far more changes than the cap allows.
 
 `fix_relax` decides every change from the step at the base point, and
 `path` decides each one where it happens. They agree when nothing
@@ -561,20 +571,52 @@ A release and a new pin are both a change to one diagonal entry, so
 one factorization serves every iteration. `fix_relax` and `path` hand
 over their active set, and `linear` hands over whatever the clamp left
 on a bound. A release no step endpoint shows is applied by no mode.
-The step's clamped multiplier leaves a weak diagonal entry at that
-bound, the iterations can carry the variable partway off it, by a
-delta-dependent margin and never to the re-solve, and the residual
-they measure genuinely falls, so the warning below stays quiet. The
-modes that decide the release cross exactly.
+The modes that decide the release cross exactly.
+
+A bound the step holds can still have its multiplier extrapolated below
+zero, since the multipliers are linear over the whole perturbation.
+That sign does not say which of
+two cases it is: a release the endpoint hides, or a bound that stays
+active. Until gh#1443 the multiplier was floored, which left a weak
+diagonal entry. The iterations then followed a hidden release partway,
+and walked a variable off a bound that should hold, both with a falling
+residual and no warning. Such a bound now starts from its base
+multiplier, capped at $\mu/s$, so the operator holds what the step
+holds. On notebook 36's CSTR at a 10 percent change, `fix_relax` with
+four iterations went from an error of 0.338 to under 1e-5, against
+0.060 uncorrected. A hidden release now stays on its bound.
+
+The reported starting residual is the handed step's, not that of the
+point with the carried multipliers. Those add stationarity error of
+their own, and counting its removal as progress would report a
+correction that improved nothing. If the iterations end above the
+handed step's residual, the handed step comes back.
+
+Each mode hands over the multipliers of its own step. `fix_relax` and
+`path` enforce a bound they add through a row of their own, and the step
+vector has no entry for that row's multiplier. The corrector recovers it
+before the first iteration. For each bound the step keeps or puts on its
+limit, the stationarity row of the bound's variable gives the
+multiplier, since every other term of that row is known at the predicted
+point. The estimate replaces the multiplier when it is positive and the
+slack $\mu/z$ still counts as on the limit. A coordinate that the
+corrector put back inside its bound moves to that slack when it is
+larger than the put-back margin, and a pinned row's diagonal term drops
+by the term its bound row now carries. A bound that was active at the
+base point keeps its multiplier otherwise, and a bound the step newly
+brings onto its limit gets at least $\mu/s$.
+On the `parametric` fixture one iteration takes `fix_relax` and `path`
+below $10^{-6}$ at five perturbations. From the linear step's
+multipliers the same iteration leaves four of them above 0.3.
 
 What to expect from it:
 
 - It converges to the barrier solution at the $\mu$ the solve finished
   on, so that offset, $O(\mu)$ by Biegler's Theorem 6.7, is as close as
   it gets.
-- The multipliers stay as the predictor extrapolated them over the whole
-  perturbation, and once the perturbation is large that is the dominant
-  error.
+- Apart from the bound multipliers above, the multipliers stay as the
+  predictor extrapolated them over the whole perturbation, and once the
+  perturbation is large that is the dominant error.
 - How far it gets depends on how many crossings the predictor handed
   over rather than on the size of the perturbation, and
   `sens_solution()` warns when the correction ends without at least

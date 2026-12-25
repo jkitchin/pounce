@@ -33,6 +33,15 @@ changes.
   unimplemented. The default is still `no`, which changes nothing.
 
 ### Changed
+- The Lagrangian Hessian of a `.nl` model, or of a model built with
+  `build_nl_problem`, evaluates faster: 2.8 times on one thread, 2.6 on two
+  and 2 to 3 on four, on a 78,484-bus AC OPF. Up to four Hessian colors now
+  share one sweep over a nonlinear term, which evaluates its sines, powers
+  and external functions once instead of once a color. The parallel walk
+  divides the variables among threads instead of the colors, and a solve on
+  one thread no longer takes it.
+  Every value is bit-identical, so iterates do not change. Models that take
+  the shared-subexpression path are unaffected.
 - The `sens_jacobian()` warning at a degenerate base point now names the
   weakly active bounds and the ambiguous bounds in separate lists. It
   said that every bound it named sat on the bound with a multiplier of
@@ -60,6 +69,44 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- `mode="path"` and `mode="fix_relax"` warn whenever `predictor_iter`, or
+  another condition short of the mode's own stopping test, stops them.
+  Both warned only when the step left a variable outside its bounds. On a
+  62,167-variable distillation model the default cap of 16 stopped the
+  `path` walk at 41% to 69% of the perturbation with every variable inside
+  its bounds, and the estimate came back up to 0.42 from the re-solve with
+  no warning. The `path` warning gives the fraction of the perturbation
+  the walk had applied, and `active_set_changes()` raises it too. The
+  `fix_relax` warning gives the reason `sens_solution_report().refine_stop`
+  reports. `StepFinding::PathCapped`, `StepFinding::RefinementStopped` and
+  `boundcheck::walk_path` carry these in Rust.
+- `corrector_iter` reaches the same accuracy in fewer iterations under
+  `mode="fix_relax"` and `mode="path"`. The corrector started those modes
+  from the linear step's multipliers, which belong to a different active
+  set. It now starts each mode from the multipliers of its own step, and
+  it reads the multiplier of each bound that step keeps or puts on its
+  limit from the stationarity row of the bound's variable. On the CSTR of
+  notebook 36 the largest error against a re-solve after one iteration
+  falls from 5.4e-5 to 1.6e-5 at a 5% change and from 8.8e-4 to 2.1e-4 at
+  10%. Results after four or more iterations do not change there (#1443).
+- A coordinate with exactly zero slack no longer sets the corrector's step
+  length to zero when the Newton direction points at its bound, however
+  small that direction is.
+- `corrector_iter` no longer moves a variable off a bound the step holds.
+  Where the step extrapolated such a bound's multiplier below zero, the
+  corrector gave the bound almost no stiffness, and the iterations could
+  walk the variable off it while the residual they report fell. On the
+  CSTR of notebook 36 at a 10% change, `mode="fix_relax"` with four
+  iterations ended 0.338 from a re-solve, against 0.060 uncorrected, with
+  no warning. It now ends within 1e-6. A release that the step's endpoint
+  does not show is no longer followed partway: the variable stays on its
+  bound, and `mode="linear"` can end further from a re-solve there than it
+  did. `mode="fix_relax"` and `mode="path"` decide releases (#1443).
+- A corrected step no longer changes what later calls on the same solve
+  return. When the corrector's matrix needed an inertia correction, the
+  correction's size was left behind: the next corrected call started from
+  it and gave a different answer, and `kkt_perturbations()` and the
+  `max_pdpert` check reported it as the solve's own (#1444).
 - `mu_oracle=probing`: the iterate-quality guard no longer loops through
   restoration (gh#1437). It could ask for a restoration that did not help and
   then ask again before taking a step; after ten rounds the solve ended

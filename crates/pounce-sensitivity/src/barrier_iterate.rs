@@ -5,10 +5,12 @@
 //! of the solve the backsolver holds, in the scaled frame the algorithm
 //! iterated in. The arithmetic of both analyses lives in `pounce-sens-core`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
-use pounce_algorithm::ipopt_data::IpoptDataHandle;
+use pounce_algorithm::ipopt_data::{IpoptDataHandle, PdPerturbations};
 use pounce_algorithm::iterates_vector::IteratesVector;
+use pounce_algorithm::kkt::perturbation_handler::PdPerturbationHandler;
 use pounce_common::types::{Index, Number};
 use pounce_linalg::Matrix;
 use pounce_linalg::expansion_matrix::ExpansionMatrix;
@@ -111,8 +113,14 @@ impl BarrierIterate for PdSensBacksolver {
         let predicted = self
             .pack_natural(predicted)
             .ok_or_else(|| "corrector: packing the predicted point failed".to_string())?;
+        let handler = self.perturbation_handler();
+        let saved_handler = handler.borrow().clone();
+        let saved_perturbations = data_h.borrow().perturbations;
         let mut restore = RestoreCurr {
             data: data_h,
+            handler,
+            saved_handler,
+            saved_perturbations,
             saved: data_h.borrow().curr.clone(),
             saved_w: None,
             restore_w: false,
@@ -347,10 +355,21 @@ impl KktOperator for PdCorrectorOperator<'_> {
     }
 }
 
-/// Puts back the current iterate, and the stored Hessian when it was
-/// replaced, that [`BarrierIterate::corrector_operator`] swapped out.
+/// Puts back what [`BarrierIterate::corrector_operator`] moved: the current
+/// iterate, the stored Hessian when it was replaced, and the
+/// inertia-correction state its factorization left.
+///
+/// The last one is two pieces, and both outlive the correction (gh#1444).
+/// The handler's last `delta_x` seeds the next correction's escalation, so
+/// one call repeated on one held solve factored a different matrix and
+/// returned a different step each time. `IpoptData::perturbations` is what
+/// `kkt_perturbations` reports as the held factor's own, so `max_pdpert`
+/// refused a solve whose factor carried nothing.
 struct RestoreCurr<'a> {
     data: &'a IpoptDataHandle,
+    handler: Rc<RefCell<PdPerturbationHandler>>,
+    saved_handler: PdPerturbationHandler,
+    saved_perturbations: PdPerturbations,
     saved: Option<IteratesVector>,
     saved_w: Option<Rc<dyn pounce_linalg::SymMatrix>>,
     restore_w: bool,
@@ -358,6 +377,8 @@ struct RestoreCurr<'a> {
 
 impl Drop for RestoreCurr<'_> {
     fn drop(&mut self) {
+        std::mem::swap(&mut *self.handler.borrow_mut(), &mut self.saved_handler);
+        self.data.borrow_mut().perturbations = self.saved_perturbations;
         if let Some(c) = self.saved.take() {
             self.data.borrow_mut().set_curr(c);
         }

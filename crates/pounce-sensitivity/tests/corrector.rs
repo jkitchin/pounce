@@ -289,8 +289,8 @@ fn exact_at(p: Number) -> (Number, Number) {
     ((a - G * b) / det, (b - G * a) / det)
 }
 
-/// The step `pyomo-pounce` hands the corrector under `mode="fix_relax"`:
-/// that mode's primal block carrying the plain step's multipliers.
+/// A `fix_relax` step for the corrector: that mode's primal block carrying
+/// the plain step's multipliers.
 ///
 /// It matters which one the corrector gets. A bound the solve held
 /// contributes a barrier diagonal the plain step cannot move against,
@@ -348,18 +348,21 @@ fn the_corrector_releases_a_bound_the_solve_held() {
 }
 
 #[test]
-fn a_release_the_step_hides_is_followed_partway() {
+fn a_release_the_step_hides_is_left_to_the_releasing_modes() {
     // The same p through the plain step. Its endpoint keeps x2 on the
     // bound, so there is no release for the corrector to apply and
     // the bound's row stays in the operator. The step's multiplier
-    // block still encodes the release, the clamp floors that
-    // multiplier at the weak end of the kappa-sigma band, and the
-    // entry rebuilt at the predicted point is weak, so the iterations
-    // move x2 partway off the bound and reduce the residual they
-    // measure without reaching the released answer. Pinned
-    // deliberately: a corrector that reaches the exact answer here
-    // has learned to apply the release inside its own loop, and this
-    // test should then be updated on purpose.
+    // block does say release, by going negative, and the corrector
+    // does not take that as a decision: a bound that stays active
+    // reads the same way (gh#1443, and
+    // `issue_1443_1444_corrector_active_set_and_state.rs`). So x2 stays where
+    // the step put it, and the report says that nothing was closed.
+    //
+    // Until gh#1443 the negative multiplier was floored, which left a
+    // weak diagonal entry, and the iterations moved x2 partway off the
+    // bound. Pinned deliberately: a corrector that reaches the exact
+    // answer here has learned to apply the release inside its own loop,
+    // and this test should then be updated on purpose.
     let solver = solved();
     let base = solver.converged().expect("converged").x.clone();
     let step = solver
@@ -383,21 +386,15 @@ fn a_release_the_step_hides_is_followed_partway() {
         "the plain step should leave x2 on the bound, at {}",
         base[1] + step[1],
     );
-    assert!(
-        report.residual < report.initial_residual,
-        "the weak entry lets the iterations reduce the residual: {:.3e} -> {:.3e}",
-        report.initial_residual,
-        report.residual,
-    );
     let corrected = base[1] + out[1];
     assert!(
-        corrected > 1e-2,
-        "the weak entry moves x2 partway off the bound, at {corrected}",
+        corrected < 1e-6,
+        "the step holds x2, so the correction holds it too, at {corrected}",
     );
     assert!(
-        (corrected - x2).abs() > 1e-2,
-        "partway is not the released answer: x2 {corrected}, exact {x2} \
-         (residual {:.3e} -> {:.3e})",
+        report.residual > 0.5 * report.initial_residual,
+        "a release nobody applied must not look like progress, or the \
+         caller's halving warning stays quiet: {:.3e} -> {:.3e}",
         report.initial_residual,
         report.residual,
     );
@@ -712,7 +709,7 @@ fn the_corrector_releases_a_bound_the_solve_held_over_an_outside_engine() {
 }
 
 #[test]
-fn a_release_the_step_hides_is_followed_partway_over_an_outside_engine() {
+fn a_release_the_step_hides_is_left_to_the_releasing_modes_over_an_outside_engine() {
     let (solver, model) = solved_recorded(None, None, 1.0, None);
     let step = solver
         .parametric_step_full(&[0], &[RELEASE_DP])

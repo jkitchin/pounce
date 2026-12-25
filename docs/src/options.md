@@ -2924,7 +2924,7 @@ evaluators now use the machine's cores for all three of the expensive walks:
 
 | Walk | Split over | Measured (case1354_pegase, K=16) |
 |---|---|---|
-| Lagrangian Hessian | Hessian colors | 4.890 s → 1.114 s |
+| Lagrangian Hessian | sets of variables, or Hessian colors | see below |
 | Constraint Jacobian | row groups | 1.214 s → 0.193 s |
 | Constraint values | rows | 12.3 ms → 1.8 ms per call |
 
@@ -2934,8 +2934,8 @@ structure (see [Block-structured KKT](#block-structured-kkt)) 18.1 s → 4.68 s.
 **The results are bit-identical to the serial ones**, which is the property
 worth relying on: the iteration counts and objectives do not move, because each
 walk contributes the same terms in the same order. It is not "the same to
-within a tolerance" — the parallel Hessian keeps every color's contributions in
-ascending row order precisely so the sums are identical term by term. So this
+within a tolerance" — in the parallel Hessian every entry has one owner, which
+adds its terms in ascending row order, so the sums are identical term by term. So this
 changes how long a solve takes and nothing else.
 
 It switches on automatically above a measured size threshold per walk, and
@@ -2944,11 +2944,13 @@ saves. Nothing to configure.
 
 **What to expect, and what not to.** The Jacobian and constraint walks split
 over rows, so their parallelism is bounded only by the core count (~6× at 8
-threads on the models measured). The **Hessian's is bounded by the number of
-colors** in its compressed Hessian: 28 colors on this AC-SCOPF gives 4.9×,
-while a banded model needing only 3 colors reaches 1.7× and cannot do better
-however many cores are free. A model whose Hessian colors well will gain more
-than one that does not.
+threads on the models measured). The Hessian walk gives each thread a set of
+variables and has it evaluate every term that reads one of them, so terms on
+the boundary between two sets are evaluated twice. That costs little where each
+term involves a few nearby variables: one Hessian of a 78,484-bus AC OPF takes
+133 ms on one thread, 74 ms on two and 43 to 64 ms on four. Where one variable
+appears in most terms, the walk splits by Hessian color instead and gains less,
+and it stays serial if neither split is worth it.
 
 | Variable | Meaning |
 |---|---|
