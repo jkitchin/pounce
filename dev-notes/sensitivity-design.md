@@ -605,6 +605,9 @@ larger than the put-back margin, and a pinned row's diagonal term drops
 by the term its bound row now carries. A bound that was active at the
 base point keeps its multiplier otherwise, and a bound the step newly
 brings onto its limit gets at least $\mu/s$.
+On the `parametric` fixture one iteration takes `fix_relax` and `path`
+below $10^{-6}$ at five perturbations. From the linear step's
+multipliers the same iteration leaves four of them above 0.3.
 
 What to expect from it:
 
