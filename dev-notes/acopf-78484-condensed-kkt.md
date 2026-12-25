@@ -106,8 +106,23 @@ MadNLP, `feral_refine=no`; nothing else running):
 | POUNCE default | 469 | 104 | 321 | 22 | - |
 
 So `auto` is 1.39x faster than the default, 1.27x faster than `feral_refine=no`,
-and MadNLP is still 1.5x to 1.6x faster. Hessian evaluation alone is 41 s here
-against 7 s there (tapes read from `.nl` against ExaModels' compiled kernels).
+and MadNLP is still 1.5x to 1.6x faster. Hessian evaluation alone was 41 s here
+against 7 s there, before gh#1452 (tapes read from `.nl` against ExaModels' compiled kernels).
+
+**Later session, same case.** With the faster Hessian (gh#1452) and the diagonal
+scaling below, again one thread and nothing else running:
+
+| | seconds | factorize | back-solve | function evaluations |
+|---|---|---|---|---|
+| MadNLP 0.12.1 `CondensedPreset` | 211 | 55 | 42 | 17 |
+| POUNCE `auto`, both changes | 377, 382 | 136, 138 | 78, 80 | 44, 45 |
+| POUNCE `auto`, faster Hessian only | 423, 389 | 167, 155 | 79, 71 | 43, 38 |
+| POUNCE `auto`, neither (the binary of the table above) | 435 | 156 | 74 | - |
+
+The last row took 337 s in the earlier session, so POUNCE ran about 1.3x slower
+on this VM that day while MadNLP did not. The cause is unknown. Within the
+session the two changes together save about 13%, and MadNLP is 1.8x faster; the
+ratio across sessions is not comparable.
 
 The first version measured 396 s against 529 s (1.34x) by accepting less
 accurate steps, which was not safe (next section). FERAL's own refinement is off
@@ -225,7 +240,7 @@ gperftools at 100 Hz), as shares of the whole run:
 - **Scaling.** FERAL's default equilibrates by up to ten passes over the matrix
   and stops at 1e-8, which it rarely reaches. If `K` is positive definite,
   `1/sqrt(K_ii)` gets there in one pass: every row's largest entry is then
-  exactly 1. That took FERAL's factorization time from 134-143 s to 106 s.
+  exactly 1. That took FERAL's factorization time from 128-143 s to 104-106 s.
 - **Small models keep FERAL's scaling.** With the diagonal one the `deb7` fixture
   ended in `Restoration_Failed` on 14 of 70 starts (`mu_init` nudged by parts per
   million), against none before and 14 with the augmented system. There is no
