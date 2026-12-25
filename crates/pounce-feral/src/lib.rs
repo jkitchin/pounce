@@ -3599,6 +3599,92 @@ mod tests {
         assert!(vals[0].is_finite());
     }
 
+    /// The exported L belongs to the rows its front pivoted on. With `L` taken
+    /// from the export, `L^-1 A L^-T` must be the block diagonal `D`: at most
+    /// one off-diagonal per row, from a 2x2 pivot. The 2x2 matrix above never
+    /// permutes a front, so it cannot see a row read at the wrong position.
+    #[test]
+    fn factor_pattern_follows_the_pivot_order_inside_a_front() {
+        const N: usize = 6;
+        // Dense and indefinite, with diagonals too small to pivot on first.
+        let mut a = [[0.0f64; N]; N];
+        let (mut irn, mut jcn, mut vals) = (vec![], vec![], vec![]);
+        for i in 0..N {
+            for j in 0..=i {
+                let v = if i == j {
+                    [1e-9, 0.0, 5.0, -1e-9, 7.0, -3.0][i]
+                } else {
+                    1.0 + ((3 * i + 5 * j) % 7) as f64
+                };
+                a[i][j] = v;
+                a[j][i] = v;
+                irn.push(i as Index + 1);
+                jcn.push(j as Index + 1);
+                vals.push(v);
+            }
+        }
+        let mut s = FeralSolverInterface::with_config(FeralConfig {
+            scaling: ScalingStrategy::Identity,
+            ..FeralConfig::default()
+        });
+        s.initialize_structure(N as Index, irn.len() as Index, &irn, &jcn);
+        s.values_array_mut().copy_from_slice(&vals);
+        let mut rhs = [1.0; N];
+        assert_eq!(
+            s.multi_solve(true, &irn, &jcn, 1, &mut rhs, false, 0),
+            ESymSolverStatus::Success
+        );
+        let permuted = s.solver.factors().unwrap().node_factors.iter().any(|nf| {
+            let ff = &nf.frontal_factors;
+            (0..ff.nelim).any(|i| ff.perm[i] as usize != i)
+        });
+        assert!(permuted, "the fixture must permute a front");
+
+        let pat = s.factor_pattern(true).expect("factors present");
+        let perm: Vec<usize> = pat.perm.iter().map(|&p| p as usize).collect();
+        let mut l = [[0.0f64; N]; N];
+        for (i, row) in l.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        let l_vals = pat.l_vals.as_ref().unwrap();
+        for ((&i, &j), &v) in pat.l_irn.iter().zip(&pat.l_jcn).zip(l_vals) {
+            l[i as usize - 1][j as usize - 1] = v;
+        }
+        // Solve L X = B by elimination with row swaps: in these coordinates L
+        // is a permuted triangle, not a triangle.
+        let solve = |b: [[f64; N]; N]| {
+            let (mut m, mut x) = (l, b);
+            for c in 0..N {
+                let p = (c..N)
+                    .max_by(|&i, &k| m[i][c].abs().total_cmp(&m[k][c].abs()))
+                    .unwrap();
+                m.swap(c, p);
+                x.swap(c, p);
+                for r in (0..N).filter(|&r| r != c) {
+                    let f = m[r][c] / m[c][c];
+                    for k in 0..N {
+                        m[r][k] -= f * m[c][k];
+                        x[r][k] -= f * x[c][k];
+                    }
+                }
+            }
+            for r in 0..N {
+                for k in 0..N {
+                    x[r][k] /= m[r][r];
+                }
+            }
+            x
+        };
+        let transpose =
+            |b: [[f64; N]; N]| std::array::from_fn(|i| std::array::from_fn(|j| b[j][i]));
+        let ap = std::array::from_fn(|i| std::array::from_fn(|j| a[perm[i]][perm[j]]));
+        let d = solve(transpose(solve(ap)));
+        for (i, row) in d.iter().enumerate() {
+            let off = (0..N).filter(|&j| j != i && row[j].abs() > 1e-9).count();
+            assert!(off <= 1, "row {i} of L^-1 A L^-T is not from D: {row:?}");
+        }
+    }
+
     /// Before any factor, `factor_pattern` returns `None`.
     #[test]
     fn factor_pattern_none_before_factor() {
