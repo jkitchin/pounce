@@ -95,6 +95,20 @@ matrices fell back, so the two condensed runs did almost the same work: the 57 s
 between them is mostly timing noise. The gain is real but not known better than
 that.
 
+**Head to head, one session, one thread** (in the order MadNLP, `auto`, default,
+MadNLP, `feral_refine=no`; nothing else running):
+
+| | seconds | iterations | factorize | back-solve | function evaluations |
+|---|---|---|---|---|---|
+| MadNLP 0.12.1 `CondensedPreset` | 211, 222 | 110 | - | - | 17 |
+| POUNCE `kkt_system=auto feral_refine=no` | 337 | 104 | 119 | 56 | 56 |
+| POUNCE `feral_refine=no` | 429 | 104 | 268 | 27 | - |
+| POUNCE default | 469 | 104 | 321 | 22 | - |
+
+So `auto` is 1.39x faster than the default, 1.27x faster than `feral_refine=no`,
+and MadNLP is still 1.5x to 1.6x faster. Hessian evaluation alone is 41 s here
+against 7 s there (tapes read from `.nl` against ExaModels' compiled kernels).
+
 The first version measured 396 s against 529 s (1.34x) by accepting less
 accurate steps, which was not safe (next section). FERAL's own refinement is off
 for the condensed matrix because it would converge on the shifted one; with it
