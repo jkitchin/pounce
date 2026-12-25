@@ -80,6 +80,21 @@ pub struct Condenser {
     negative: usize,
 }
 
+/// `v - u`, with a result that is only the rounding error of a full
+/// cancellation read as the zero it stands for. A singular matrix (a repeated
+/// constraint row) condenses to exact zeros in exact arithmetic; left as
+/// noise, the backend's equilibration scales them up to ordinary pivots and
+/// the singularity goes unreported.
+#[inline]
+fn cancel_sub(v: f64, u: f64) -> f64 {
+    let d = v - u;
+    if d.abs() <= 16.0 * f64::EPSILON * u.abs() {
+        0.0
+    } else {
+        d
+    }
+}
+
 /// `D^-1` of a 1x1 pivot that passes `|d| >= tol * max|b|`.
 #[inline]
 fn accept_1x1(d: f64, bmax: f64, tol: f64) -> Option<f64> {
@@ -289,7 +304,8 @@ impl Condenser {
                     };
                     targets.push(slot);
                     let wr = w[first + r];
-                    vals[slot as usize] -= wr[0] * bp + wr[1] * bq;
+                    let u = wr[0] * bp + wr[1] * bq;
+                    vals[slot as usize] = cancel_sub(vals[slot as usize], u);
                 }
             }
             for &(v, _, _) in &union {
@@ -393,7 +409,8 @@ impl Condenser {
                 for c in 0..m {
                     let b = vals[sp[c] as usize];
                     for wr in &w[c..] {
-                        vals[self.targets[t] as usize] -= wr[0] * b;
+                        let v = &mut vals[self.targets[t] as usize];
+                        *v = cancel_sub(*v, wr[0] * b);
                         t += 1;
                     }
                 }
@@ -421,7 +438,8 @@ impl Condenser {
                 for c in 0..m {
                     let (x, y) = (vals[sp[c] as usize], vals[sq[c] as usize]);
                     for wr in &w[c..] {
-                        vals[self.targets[t] as usize] -= wr[0] * x + wr[1] * y;
+                        let v = &mut vals[self.targets[t] as usize];
+                        *v = cancel_sub(*v, wr[0] * x + wr[1] * y);
                         t += 1;
                     }
                 }

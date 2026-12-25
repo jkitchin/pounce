@@ -1855,7 +1855,8 @@ impl FeralSolverInterface {
     /// Bring the condensation up to date with `matrix`: replay it, or choose
     /// a new pivot sequence when there is none or a recorded pivot has gone
     /// bad. Leaves `condenser` at `None` when condensing is off or removes
-    /// less than a quarter of the variables.
+    /// no more than a quarter of the variables; an empty matrix, which
+    /// presolve can leave, is always declined.
     fn refresh_condenser(&mut self) {
         let Some(matrix) = self.matrix.as_ref() else {
             return;
@@ -1871,7 +1872,7 @@ impl FeralSolverInterface {
         }
         let replaced = self.condenser.is_some();
         self.condenser =
-            Condenser::analyze(matrix, &params).filter(|c| c.reduced().n * 4 <= matrix.n * 3);
+            Condenser::analyze(matrix, &params).filter(|c| c.reduced().n * 4 < matrix.n * 3);
         self.condense_declined = self.condenser.is_none();
         tracing::debug!(
             target: "pounce::linsol",
@@ -2930,6 +2931,60 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn condensing() -> FeralSolverInterface {
+        FeralSolverInterface::with_config(FeralConfig {
+            condense: true,
+            ..FeralConfig::default()
+        })
+    }
+
+    #[test]
+    fn condensing_an_empty_matrix_is_declined() {
+        let mut s = condensing();
+        s.initialize_structure(0, 0, &[], &[]);
+        s.values_array_mut();
+        let st = s.multi_solve(true, &[], &[], 1, &mut [], true, 0);
+        assert_eq!(st, ESymSolverStatus::Success);
+        assert!(s.condenser.is_none());
+    }
+
+    /// The caller must see the original system's inertia and solution, for
+    /// both an accepted and a mismatching expected count.
+    #[test]
+    fn condensed_backend_reports_the_original_system() {
+        // Tridiagonal, alternating signs: diagonally dominant, so 5 of the
+        // 10 eigenvalues are negative.
+        let n = 10;
+        let (mut ia, mut ja, mut v) = (vec![], vec![], vec![]);
+        for i in 1..=n {
+            ia.push(i);
+            ja.push(i);
+            v.push(if i % 2 == 0 { -4.0 } else { 4.0 });
+            if i > 1 {
+                ia.push(i);
+                ja.push(i - 1);
+                v.push(1.0);
+            }
+        }
+        let run = |s: &mut FeralSolverInterface, expect: Index| {
+            s.initialize_structure(n, ia.len() as Index, &ia, &ja);
+            s.values_array_mut().copy_from_slice(&v);
+            let mut b: Vec<f64> = (0..2 * n).map(|i| f64::from(i % 3) - 1.0).collect();
+            let st = s.multi_solve(true, &ia, &ja, 2, &mut b, true, expect);
+            (st, s.number_of_neg_evals(), b)
+        };
+        let (_, want_neg, want) = run(&mut FeralSolverInterface::new(), 5);
+        let mut s = condensing();
+        let (st, neg, got) = run(&mut s, 5);
+        assert!(s.condenser.is_some(), "the fixture must condense");
+        assert_eq!((st, neg), (ESymSolverStatus::Success, want_neg));
+        assert_eq!(neg, 5);
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-12, "{g} vs {w}");
+        }
+        assert_eq!(run(&mut s, 4).0, ESymSolverStatus::WrongInertia);
+    }
 
     /// Every boolean env knob in this crate speaks one grammar, in both
     /// directions. `FERAL_PARALLEL` used to be the outlier: it parsed only
