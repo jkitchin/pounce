@@ -108,6 +108,10 @@ pub enum StepFinding {
         pinned: Option<(usize, RefineStop)>,
         /// Under [`Mode::Path`], the active-set changes applied.
         changes: Option<usize>,
+        /// Under [`Mode::Path`], the fraction of the perturbation applied
+        /// when the cap stopped the walk. `None` when the walk reached the
+        /// target.
+        stopped_at: Option<Number>,
         /// Whether the values were clamped.
         clamped: bool,
     },
@@ -116,6 +120,27 @@ pub enum StepFinding {
     LinearClamped {
         /// Full-x indices.
         vars: Vec<usize>,
+    },
+    /// Under [`Mode::Path`] the cap on active-set changes stopped the walk
+    /// with another change still before the target, so the step past
+    /// `at` is one linear step under the active set reached there. Reported
+    /// when the step leaves no variable outside its bounds, since
+    /// [`Self::StillOutside`] carries the same fraction otherwise.
+    PathCapped {
+        /// The active-set changes applied.
+        changes: usize,
+        /// The fraction of the perturbation applied when the walk stopped.
+        at: Number,
+    },
+    /// Under [`Mode::FixRelax`] the refinement stopped for a reason other
+    /// than [`RefineStop::Settled`]. Reported when the step leaves no
+    /// variable outside its bounds, since [`Self::StillOutside`] carries
+    /// the same reason otherwise.
+    RefinementStopped {
+        /// The variables pinned.
+        pinned: usize,
+        /// Why the refinement stopped.
+        stop: RefineStop,
     },
 }
 
@@ -306,6 +331,8 @@ struct Dispatched {
     refined: Option<(Vec<Index>, RefineStop)>,
     /// Under [`Mode::Path`], the breakpoints crossed.
     segments: Vec<PathSegment>,
+    /// Under [`Mode::Path`], the fraction where the cap stopped the walk.
+    path_stopped_at: Option<Number>,
 }
 
 impl Dispatched {
@@ -333,6 +360,7 @@ fn dispatch<E: BarrierIterate + ?Sized>(
         n_x,
         refined: None,
         segments: Vec::new(),
+        path_stopped_at: None,
     };
     let mut fell_back = false;
     if o.degeneracy == Degeneracy::Directional {
@@ -358,20 +386,22 @@ fn dispatch<E: BarrierIterate + ?Sized>(
                         n_x,
                         refined: Some((pinned, stop)),
                         segments: Vec::new(),
+                        path_stopped_at: None,
                     }
                 }
                 Mode::Path => {
-                    let (compound, segments) = conv.parametric_step_path_decided_compound(
+                    let w = conv.parametric_step_path_decided_compound(
                         pins,
                         deltas,
                         o.predictor_iter,
                         &held,
                     )?;
                     Dispatched {
-                        compound,
+                        compound: w.step,
                         n_x,
                         refined: None,
-                        segments,
+                        segments: w.segments,
+                        path_stopped_at: w.stopped_at,
                     }
                 }
                 Mode::Linear => Dispatched {
@@ -379,6 +409,7 @@ fn dispatch<E: BarrierIterate + ?Sized>(
                     n_x,
                     refined: None,
                     segments: Vec::new(),
+                    path_stopped_at: None,
                 },
             })
         })();
@@ -409,20 +440,22 @@ fn dispatch<E: BarrierIterate + ?Sized>(
                     n_x,
                     refined: Some((pinned, stop)),
                     segments: Vec::new(),
+                    path_stopped_at: None,
                 }
             }
             Mode::Path => {
-                let (compound, segments) = conv.parametric_step_path_decided_compound(
+                let w = conv.parametric_step_path_decided_compound(
                     pins,
                     deltas,
                     o.predictor_iter,
                     &[],
                 )?;
                 Dispatched {
-                    compound,
+                    compound: w.step,
                     n_x,
                     refined: None,
-                    segments,
+                    segments: w.segments,
+                    path_stopped_at: w.stopped_at,
                 }
             }
             Mode::Linear => Dispatched {
@@ -430,6 +463,7 @@ fn dispatch<E: BarrierIterate + ?Sized>(
                 n_x,
                 refined: None,
                 segments: Vec::new(),
+                path_stopped_at: None,
             },
         };
     }
@@ -447,16 +481,17 @@ fn dispatch<E: BarrierIterate + ?Sized>(
                     n_x,
                     refined: Some((pinned, stop)),
                     segments: Vec::new(),
+                    path_stopped_at: None,
                 }
             }
             Mode::Path => {
-                let (compound, segments) =
-                    conv.parametric_step_path_compound(pins, deltas, o.predictor_iter)?;
+                let w = conv.parametric_step_path_compound(pins, deltas, o.predictor_iter)?;
                 Dispatched {
-                    compound,
+                    compound: w.step,
                     n_x,
                     refined: None,
-                    segments,
+                    segments: w.segments,
+                    path_stopped_at: w.stopped_at,
                 }
             }
             Mode::Linear => Dispatched {
@@ -464,10 +499,32 @@ fn dispatch<E: BarrierIterate + ?Sized>(
                 n_x,
                 refined: None,
                 segments: Vec::new(),
+                path_stopped_at: None,
             },
         };
     }
     Ok(out)
+}
+
+/// The finding for a mode that `predictor_iter`, or another condition short
+/// of its own stopping test, stopped. A path cap of zero asks for the plain
+/// linear step, so it is not one.
+fn stopped_early(d: &Dispatched, o: &StepOptions) -> Option<StepFinding> {
+    if let Some(at) = d.path_stopped_at {
+        return (o.predictor_iter > 0).then_some(StepFinding::PathCapped {
+            changes: d.segments.len(),
+            at,
+        });
+    }
+    match &d.refined {
+        Some((pinned, stop)) if *stop != RefineStop::Settled => {
+            Some(StepFinding::RefinementStopped {
+                pinned: pinned.len(),
+                stop: *stop,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The budget's default, and a finding when it is inert: only the
@@ -613,11 +670,14 @@ fn solution_inner<E: BarrierIterate + ?Sized>(
                 vars: out,
                 pinned: d.refined.as_ref().map(|(p, s)| (p.len(), *s)),
                 changes: (o.mode == Mode::Path).then_some(d.segments.len()),
+                stopped_at: d.path_stopped_at,
                 clamped: clamp,
             });
             if clamp {
                 clip(&mut x_new);
             }
+        } else {
+            findings.extend(stopped_early(&d, o));
         }
     } else if clamp {
         // a linear step takes the predictor as given, so a crossing shows
@@ -896,6 +956,7 @@ fn report_inner<E: BarrierIterate + ?Sized>(
         }
     }
     let d = dispatch(conv, pins, deltas, o, b, findings)?;
+    findings.extend(stopped_early(&d, o));
     let refine_stop = d.refined.as_ref().map(|(_, s)| *s);
     let dx = maps.scatter_x(d.step());
     let x_new: Vec<Number> = base_x.iter().zip(&dx).map(|(a, b)| a + b).collect();
@@ -1096,6 +1157,7 @@ fn changes_inner<E: BarrierIterate + ?Sized>(
     check_margins(None, path.max_pdpert)?;
     refuse_on_pdpert(conv, path.max_pdpert)?;
     let d = dispatch(conv, pins, deltas, &path, b, findings)?;
+    findings.extend(stopped_early(&d, &path));
     // A segment names its bounded quantity by primal KKT row, `x` then `s`.
     // Below `n_x` it is a variable in var-x, and at or above it a row's own
     // limit, which resolving against the variable map would misname as a

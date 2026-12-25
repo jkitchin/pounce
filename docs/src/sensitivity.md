@@ -523,7 +523,10 @@ exactly the budget for every budget tried, and at 100 pins (half that
 problem's degrees of freedom) the refined step came back 8.6 times
 worse than the unrefined one (gh#732). `sens_solution()`'s warning now names
 which stopping condition was reached rather than inferring it from the
-pin count.
+pin count. It warns whenever the refinement stops on a condition other
+than its own test, which is that nothing is outside a bound and no bound
+multiplier is negative. That includes a step with every variable inside
+its bounds.
 
 A **release** does re-factor, once per released set. It has to. An
 active bound contributes `sigma = z / s` to the KKT's `x` diagonal, and
@@ -660,10 +663,14 @@ base-point linearization and not something more segments repair.
 
 `predictor_iter` is the same knob it is under `fix_relax`: it caps the
 active-set changes applied, and past the cap the rest of the
-perturbation is taken in one step under the active set reached, with
-the warning naming the cap. On the cost side a reach adds a Schur row
-without re-factoring, each release re-factors once, and the wall time
-grows about linearly with the changes applied, well under a re-solve.
+perturbation is taken in one step under the active set reached. When the
+cap stops the walk with another change before the target,
+`sens_solution()` and `sens_active_set_changes()` warn and give the
+fraction of the perturbation the walk had applied, whether or not the
+step leaves a variable outside its bounds. On the cost side a reach adds
+a Schur row without re-factoring, each release re-factors once, and the
+wall time grows about linearly with the changes applied, well under a
+re-solve.
 
 See
 [`python/notebooks/36_active_set_parametric_sensitivity.ipynb`](https://github.com/jkitchin/pounce/blob/main/python/notebooks/36_active_set_parametric_sensitivity.ipynb)

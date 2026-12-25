@@ -1266,13 +1266,14 @@ struct PathHold {
 /// the same bound twice through a near-singular complement.
 ///
 /// Returns the accumulated step and the breakpoints crossed. When
-/// `max_iter` segments are used before the target is reached, the
-/// remainder is taken in one step under the active set reached, since
-/// stopping short would answer a perturbation the caller did not ask
-/// for. A returned segment count of at least `max_iter` is what says that
-/// happened. The count can exceed `max_iter` without the walk having been
-/// capped: a bound the box repair below adds to the watch list brings a
-/// breakpoint the caller did not budget for, and extends the cap by one.
+/// `max_iter` segments are used and another change lies before the
+/// target, the remainder is taken in one step under the active set
+/// reached, since stopping short would answer a perturbation the caller
+/// did not ask for. [`walk_path`] returns the fraction where that
+/// happened. The segment count does not say it: the count can exceed
+/// `max_iter` without the walk having been capped, because a bound the
+/// box repair below adds to the watch list brings a breakpoint the caller
+/// did not budget for, and extends the cap by one.
 #[allow(clippy::too_many_arguments)]
 pub fn step_along_path<B>(
     backsolver: &B,
@@ -1287,6 +1288,54 @@ pub fn step_along_path<B>(
     weak_rows: &[usize],
     eps: Number,
 ) -> Result<(Vec<Number>, Vec<PathSegment>), String>
+where
+    B: crate::backsolver::SensBacksolver + Clone,
+{
+    walk_path(
+        backsolver,
+        rhs_plain,
+        x_curr,
+        lo,
+        hi,
+        multipliers,
+        max_iter,
+        forced_active,
+        initial_holds,
+        weak_rows,
+        eps,
+    )
+    .map(|w| (w.step, w.segments))
+}
+
+/// What [`walk_path`] returns.
+#[derive(Clone, Debug)]
+pub struct PathWalk {
+    /// The accumulated step over the compound KKT vector.
+    pub step: Vec<Number>,
+    /// The breakpoints crossed.
+    pub segments: Vec<PathSegment>,
+    /// The fraction of the perturbation applied when the cap stopped the
+    /// walk with another active-set change still before the target. The
+    /// step past this fraction is one linear step under the active set
+    /// reached there. `None` when the walk reached the target.
+    pub stopped_at: Option<Number>,
+}
+
+/// [`step_along_path`], with the fraction where the cap stopped the walk.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_path<B>(
+    backsolver: &B,
+    rhs_plain: &[Number],
+    x_curr: &[Number],
+    lo: &[Number],
+    hi: &[Number],
+    multipliers: &[BoundMultiplier],
+    max_iter: usize,
+    forced_active: &[usize],
+    initial_holds: &[(usize, bool)],
+    weak_rows: &[usize],
+    eps: Number,
+) -> Result<PathWalk, String>
 where
     B: crate::backsolver::SensBacksolver + Clone,
 {
@@ -1471,7 +1520,7 @@ where
         let mut grew = false;
         for (i, _, _) in bound_violations(
             setup.x_curr,
-            &best.0[..setup.n_p],
+            &best.step[..setup.n_p],
             setup.lo,
             setup.hi,
             eps,
@@ -1480,7 +1529,7 @@ where
             // Which side it left, read off the answer rather than the
             // base point: the base point is ON the bound here, so its
             // slack cannot say which way the walk went.
-            let side = usize::from(setup.x_curr[i] + best.0[i] > setup.hi[i]);
+            let side = usize::from(setup.x_curr[i] + best.step[i] > setup.hi[i]);
             if let Some(r) = setup.base_active_row[i][side]
                 && !watch.contains(&r)
             {
@@ -1525,12 +1574,12 @@ where
     // read here is the extended one: a walk that ran out of segments only
     // because the repair's own breakpoints used them was not capped by
     // the caller.
-    if best.1.len() >= setup.max_iter {
+    if best.segments.len() >= setup.max_iter {
         return Ok(best);
     }
     let left = bound_violations(
         setup.x_curr,
-        &best.0[..setup.n_p],
+        &best.step[..setup.n_p],
         setup.lo,
         setup.hi,
         eps,
@@ -1549,7 +1598,7 @@ where
              length are variables; at or above it they are constraint \
              slacks, so read the row against `block_dims()`.",
             watch.len(),
-            best.1.len(),
+            best.segments.len(),
             setup.max_iter
         ));
     }
@@ -1584,11 +1633,7 @@ struct WalkSetup<'a> {
 /// from the base point: the accumulated step, the holds and the
 /// released list are all local, so a repair pass is a fresh walk and
 /// not a continuation of the one that missed the crossing.
-fn walk_once<B>(
-    backsolver: &B,
-    su: &WalkSetup<'_>,
-    weak_rows: &[usize],
-) -> Result<(Vec<Number>, Vec<PathSegment>), String>
+fn walk_once<B>(backsolver: &B, su: &WalkSetup<'_>, weak_rows: &[usize]) -> Result<PathWalk, String>
 where
     B: crate::backsolver::SensBacksolver + Clone,
 {
@@ -1664,7 +1709,11 @@ where
         DropHold,
     }
 
-    for _ in 0..max_iter {
+    // One pass more than the cap. The last pass applies no change: it
+    // looks for the next one, so a walk that needed exactly `max_iter`
+    // changes is told apart from one the cap stopped.
+    let mut stopped_at = None;
+    for pass in 0..=max_iter {
         if last_beta > PATH_MIN_SEGMENT {
             changed_here.clear();
         }
@@ -1768,9 +1817,17 @@ where
             for (a, dv) in acc.iter_mut().zip(d.iter()) {
                 *a += remaining * dv;
             }
-            t = 1.0;
             break;
         };
+        if pass == max_iter {
+            // The cap is spent and a change lies before the target, so
+            // the rest is one step under the active set reached.
+            for (a, dv) in acc.iter_mut().zip(d.iter()) {
+                *a += remaining * dv;
+            }
+            stopped_at = Some(t);
+            break;
+        }
 
         for (a, dv) in acc.iter_mut().zip(d.iter()) {
             *a += beta * dv;
@@ -1855,16 +1912,11 @@ where
         });
     }
 
-    // The cap bound before the target was reached, so take what is left
-    // under the active set reached.
-    if t < 1.0 {
-        let held: Vec<usize> = holds.iter().map(|h| h.row).collect();
-        let (d, _) = path_direction(backsolver, rhs_plain, &released, &held)?;
-        for (a, dv) in acc.iter_mut().zip(d.iter()) {
-            *a += (1.0 - t) * dv;
-        }
-    }
-    Ok((acc, segments))
+    Ok(PathWalk {
+        step: acc,
+        segments,
+        stopped_at,
+    })
 }
 
 /// The step for the whole perturbation under the active set the path

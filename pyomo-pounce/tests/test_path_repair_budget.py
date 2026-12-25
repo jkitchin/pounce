@@ -97,6 +97,56 @@ def test_the_walk_agrees_with_fix_relax_again(case_a):
     assert gap < 1e-4, gap
 
 
+def capped(caught):
+    return [str(w.message) for w in caught
+            if "of the perturbation applied" in str(w.message)]
+
+
+@pytest.mark.parametrize("cap", [1, 4, 8])
+def test_a_cap_that_stops_the_walk_is_reported(case_a, cap):
+    """The walk needs 12 changes of its own here. Under a smaller cap it
+    takes the rest of the perturbation in one linear step, and each
+    function says so once, with the fraction the walk reached. The step
+    leaves v1 outside its minimum, so `sens_solution` says it in the
+    warning that names those variables."""
+    base, perturb = case_a
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sens_solution(base, perturb, mode="path", clamp=False,
+                      predictor_iter=cap)
+        sens_active_set_changes(base, perturb, predictor_iter=cap)
+    messages = capped(caught)
+    assert len(messages) == 2, messages
+    step, record = messages
+    assert step.startswith("sens_solution"), step
+    assert "still leaves the bounds" in step, step
+    assert f"the limit of {cap} " in step, step
+    assert record.startswith("sens_active_set_changes"), record
+    assert f"reached its limit of {cap} " in record, record
+
+
+@pytest.mark.parametrize("cap", [12, 16])
+def test_a_cap_the_walk_fits_in_is_not_reported(case_a, cap):
+    """Twelve is exactly the number of changes the walk needs."""
+    base, perturb = case_a
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sens_solution(base, perturb, mode="path", clamp=False,
+                      predictor_iter=cap)
+        sens_active_set_changes(base, perturb, predictor_iter=cap)
+    assert not capped(caught), capped(caught)
+
+
+def test_a_cap_of_zero_asks_for_the_linear_step(case_a):
+    """`active_set_changes` has no change to report and does not warn. The
+    linear step leaves v1 outside its minimum, and that warning stays."""
+    base, perturb = case_a
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sens_active_set_changes(base, perturb, predictor_iter=0)
+    assert not caught, [str(w.message) for w in caught]
+
+
 def test_predictor_iter_zero_is_still_the_plain_linear_step(case_a):
     base, perturb = case_a
     with warnings.catch_warnings():

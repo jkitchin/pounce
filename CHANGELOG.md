@@ -54,6 +54,17 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- `mode="path"` and `mode="fix_relax"` warn whenever `predictor_iter`, or
+  another condition short of the mode's own stopping test, stops them.
+  Both warned only when the step left a variable outside its bounds. On a
+  62,167-variable distillation model the default cap of 16 stopped the
+  `path` walk at 41% to 69% of the perturbation with every variable inside
+  its bounds, and the estimate came back up to 0.42 from the re-solve with
+  no warning. The `path` warning gives the fraction of the perturbation
+  the walk had applied, and `active_set_changes()` raises it too. The
+  `fix_relax` warning gives the reason `sens_solution_report().refine_stop`
+  reports. `StepFinding::PathCapped`, `StepFinding::RefinementStopped` and
+  `boundcheck::walk_path` carry these in Rust.
 - `corrector_iter` reaches the same accuracy in fewer iterations under
   `mode="fix_relax"` and `mode="path"`. The corrector started those modes
   from the linear step's multipliers, which belong to a different active

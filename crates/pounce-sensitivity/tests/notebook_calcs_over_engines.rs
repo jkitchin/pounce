@@ -1675,6 +1675,153 @@ fn a_correction_that_does_not_halve_the_residual_is_reported() {
     }
 }
 
+/// `mode="path"` applies one active-set change for each pass, and
+/// `predictor_iter` caps the passes. A cap that stops the walk with another
+/// change before the target is reported with the fraction of the
+/// perturbation applied there, since the step past it is one linear step. A
+/// cap the walk fits in exactly is not reported, and a cap of zero asks for
+/// the linear step.
+#[test]
+fn a_path_the_cap_stops_is_reported() {
+    let s = solved(PARAMETRIC);
+    let capped = |f: &[step::StepFinding]| {
+        f.iter().find_map(|f| match f {
+            step::StepFinding::PathCapped { changes, at } => Some((*changes, *at)),
+            _ => None,
+        })
+    };
+    let mut longest = 0;
+    for deltas in CORRECTED {
+        let runs = over_engines!(s, |conv, _x| {
+            let at = |cap: usize| {
+                let o = StepOptions {
+                    predictor_iter: cap,
+                    ..StepOptions::default()
+                };
+                let out = step::active_set_changes(conv, &PINS, &deltas, &o);
+                (out.findings, out.result.expect("the changes of the path"))
+            };
+            let (findings, all) = at(64);
+            assert_eq!(capped(&findings), None, "{deltas:?}: a cap of 64");
+            (0..=all.len()).map(at).collect::<Vec<_>>()
+        });
+        for (k, run) in runs.into_iter().enumerate() {
+            let l = format!("{}, {deltas:?}", RUNS[k]);
+            let n = run.len() - 1;
+            longest = longest.max(n);
+            let whole = &run[n].1;
+            assert_eq!(whole.len(), n, "{l}: the walk takes {n} changes");
+            for (cap, (findings, changes)) in run.iter().enumerate() {
+                if cap == 0 || cap == n {
+                    assert_eq!(capped(findings), None, "{l}: a cap of {cap}");
+                    continue;
+                }
+                let (count, at) = capped(findings)
+                    .unwrap_or_else(|| panic!("{l}: a cap of {cap} of {n} is not reported"));
+                assert_eq!(count, changes.len(), "{l}: a cap of {cap}");
+                assert_eq!(count, cap, "{l}: a cap of {cap}");
+                assert_eq!(at, whole[cap - 1].fraction, "{l}: a cap of {cap}");
+            }
+        }
+    }
+    assert!(longest >= 2, "no walk here takes two changes: {longest}");
+}
+
+/// A capped path is reported once by `solution`. When the step leaves a
+/// variable outside its bounds, that finding carries the fraction the walk
+/// reached. Otherwise the cap has a finding of its own.
+#[test]
+fn a_capped_path_is_reported_once_by_the_step() {
+    let s = solved(PARAMETRIC);
+    let mut capped_inside = 0;
+    for deltas in CORRECTED {
+        let runs = over_engines!(s, |conv, x| {
+            let at = |cap: usize| {
+                let o = StepOptions {
+                    mode: Mode::Path,
+                    predictor_iter: cap,
+                    ..StepOptions::default()
+                };
+                let functions = TnlpModel::new(model(PARAMETRIC));
+                let step = step::solution(conv, &functions, &x, &PINS, &deltas, &o, false);
+                let changes = step::active_set_changes(conv, &PINS, &deltas, &o);
+                (step.findings, changes.result.expect("the changes").len())
+            };
+            let n = at(64).1;
+            (0..=n).map(at).collect::<Vec<_>>()
+        });
+        for (k, run) in runs.into_iter().enumerate() {
+            let n = run.len() - 1;
+            for (cap, (findings, _)) in run.iter().enumerate() {
+                let l = format!("{}, {deltas:?}, a cap of {cap} of {n}", RUNS[k]);
+                let outside = findings.iter().find_map(|f| match f {
+                    step::StepFinding::StillOutside { stopped_at, .. } => Some(*stopped_at),
+                    _ => None,
+                });
+                let capped = findings
+                    .iter()
+                    .any(|f| matches!(f, step::StepFinding::PathCapped { .. }));
+                if cap == n {
+                    assert!(!capped, "{l}: {findings:?}");
+                    assert!(outside.flatten().is_none(), "{l}: {findings:?}");
+                } else if cap > 0 {
+                    match outside {
+                        Some(at) => {
+                            assert!(at.is_some(), "{l}: no fraction: {findings:?}");
+                            assert!(!capped, "{l}: reported twice: {findings:?}");
+                        }
+                        None => {
+                            assert!(capped, "{l}: not reported: {findings:?}");
+                            capped_inside += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        capped_inside > 0,
+        "no capped walk here ends inside its bounds"
+    );
+}
+
+/// `fix_relax` reports a refinement that stops short of its own test when
+/// the step leaves no variable outside its bounds. Here one pass ends
+/// further outside the bounds than the plain step, so the plain step comes
+/// back, and nothing else says the refinement was discarded. The default
+/// budget settles the active set and reports nothing.
+#[test]
+fn a_refinement_that_stops_short_inside_the_bounds_is_reported() {
+    let s = solved(PARAMETRIC);
+    let deltas = [0.2, -1.0];
+    let runs = over_engines!(s, |conv, x| {
+        let at = |cap: usize| {
+            let o = StepOptions {
+                mode: Mode::FixRelax,
+                predictor_iter: cap,
+                ..StepOptions::default()
+            };
+            let functions = TnlpModel::new(model(PARAMETRIC));
+            step::solution(conv, &functions, &x, &PINS, &deltas, &o, false).findings
+        };
+        (at(1), at(StepOptions::default().predictor_iter))
+    });
+    for (k, (one, default)) in runs.into_iter().enumerate() {
+        let l = RUNS[k];
+        assert!(
+            matches!(
+                one.as_slice(),
+                [step::StepFinding::RefinementStopped {
+                    stop: pounce_sens_core::boundcheck::RefineStop::WorseThanPlain,
+                    ..
+                }]
+            ),
+            "{l}: one pass: {one:?}"
+        );
+        assert!(default.is_empty(), "{l}: the default budget: {default:?}");
+    }
+}
+
 /// The perturbations of [`a_correction_starts_from_the_modes_own_multipliers`].
 /// Between them the steps keep `x1` on its upper bound, take it off, and
 /// bring the `cap` row onto its limit.

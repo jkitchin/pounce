@@ -312,6 +312,37 @@ def test_hints_name_the_callers_own_declarations():
 
 # ── the packaging claim itself ───────────────────────────────────────────────
 
+def test_a_mode_its_limit_stops_inside_the_bounds_is_reported():
+    """`path` and `fix_relax` each have a finding for a step that stopped
+    short of the mode's own test with every variable inside its bounds, and
+    each becomes one warning that names the caller and the reason."""
+    from pounce.sensitivity._step import _warn_step_findings
+
+    with pytest.warns(UserWarning) as caught:
+        _warn_step_findings(None, [("path_capped", 16, 0.41)], "mine",
+                            "path", 16)
+    (w,) = caught
+    text = str(w.message)
+    assert text.startswith("mine: path applied 16 active-set change(s)"), text
+    assert "reached its limit of 16 " in text, text
+    assert "41% of the perturbation applied" in text, text
+
+    reasons = {
+        "iteration_limit": "the safety limit of 3 pass(es) was reached",
+        "degrees_of_freedom": "more pins than the problem has degrees",
+        "worse_than_plain": "the plain step, which was returned instead",
+    }
+    for stop, reason in reasons.items():
+        with pytest.warns(UserWarning) as caught:
+            _warn_step_findings(None, [("refinement_stopped", 5, stop)],
+                                "mine", "fix_relax", 3)
+        (w,) = caught
+        text = str(w.message)
+        assert text.startswith("mine: fix_relax pinned 5 variable(s)"), text
+        assert reason in text, text
+        assert "Every variable is inside its bounds." in text, text
+
+
 def test_the_core_does_not_import_pyomo():
     """The reason this package exists. Run in a subprocess so an earlier
     test that imported Pyomo cannot mask a real import here."""
