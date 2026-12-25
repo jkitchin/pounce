@@ -23,11 +23,15 @@
 //! stiffness, the correction's repair of it, and the choice between two
 //! crossings that cannot both be held.
 //!
+//! In both of those every equation the solution depends on has a multiplier.
+//! `unseen_state` has one whose multiplier is zero.
+//!
 //! Which rule each leg holds, by undoing the rule and running the file:
 //!
 //! | Undone | Goes red |
 //! |---|---|
 //! | corrector stops, or keeps its result, on the largest entry alone | `a_process_model_is_corrected_onto_the_resolve_in_any_units`, `a_correction_that_helps_is_kept_in_any_units` |
+//! | what the equations still ask for left out of the loop, out of `reduction`, or read only where the largest entry rose | `a_state_the_objective_does_not_see_is_not_carried_off` |
 //! | put-back margin `1e-10 (1 + abs(x))` | `a_process_model_is_corrected_onto_the_resolve_in_any_units` |
 //! | `follow_held_rows` left out | `a_process_model_is_corrected_onto_the_resolve_in_any_units` |
 //! | `row_pin_caps` at a unit coefficient | `a_process_model_steps_the_same_in_any_units` |
@@ -57,7 +61,7 @@ use pounce_nlp::tnlp::{
 use pounce_sens_core::activity::{UNIDENTIFIED, WEAKLY_ACTIVE};
 use pounce_sens_core::backsolver::SensBacksolver;
 use pounce_sens_core::barrier::BarrierIterate;
-use pounce_sens_core::step::{self, Degeneracy, Mode, StepOptions};
+use pounce_sens_core::step::{self, Degeneracy, Mode, StepFinding, StepOptions};
 use pounce_sensitivity::Solver;
 
 mod common;
@@ -204,6 +208,12 @@ impl Base {
     }
 
     fn estimate_at(&self, pins: &[Index], d: &[Number], o: StepOptions) -> Vec<Number> {
+        self.outcome_at(pins, d, o).0
+    }
+
+    /// The estimate, and whether it came with the finding that the correction
+    /// was weak.
+    fn outcome_at(&self, pins: &[Index], d: &[Number], o: StepOptions) -> (Vec<Number>, bool) {
         let model: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new((self.make)()));
         let f = TnlpModel::new(model);
         let est = self
@@ -213,7 +223,8 @@ impl Base {
         let w = est
             .result
             .unwrap_or_else(|e| panic!("{} at {d:?}, {o:?}: {e:?}", self.name));
-        (self.make)().x_of(&w)
+        let weak = |f: &StepFinding| matches!(f, StepFinding::CorrectorWeak { .. });
+        ((self.make)().x_of(&w), est.findings.iter().any(weak))
     }
 }
 
@@ -485,6 +496,85 @@ fn a_process_model_steps_the_same_in_any_units() {
                     b.name
                 );
             }
+        }
+    }
+}
+
+/// `unseen_state` in other units: each variable, each row and the objective.
+/// Its variables are `u`, `x` and `p`, and its rows the one that defines `u`
+/// and the one that holds `p`.
+fn unseen_units() -> Units {
+    let mut v: Units = vec![("its own units".into(), Box::new(|| fixture("unseen_state")))];
+    for c in [1e-6, 1e-3, 1e3, 1e6] {
+        for i in 0..3 {
+            v.push((
+                format!("variable {i} by {c:e}"),
+                Box::new(move || fixture("unseen_state").variable(i, 0.0, 1.0 / c)),
+            ));
+        }
+        v.push((
+            format!("the state's row by {c:e}"),
+            Box::new(move || fixture("unseen_state").row(0, c)),
+        ));
+        v.push((
+            format!("the objective by {c:e}"),
+            Box::new(move || fixture("unseen_state").objective(c)),
+        ));
+    }
+    v
+}
+
+/// `u^3 = p` defines a state the objective does not see, so its row has a
+/// multiplier of zero and weighs nothing in the objective's units, while `x`
+/// converges. Two things follow from `p = 1` down.
+///
+/// The step ends near `u = 0` for `p` at `-1` and below, where the row is
+/// nearly flat, and an iteration from there throws `u` off: to `-2.8` at
+/// `p = -1` and to `-1e19` after eight. It has to be refused, and the caller
+/// told. In the row's own units the residual shows it, and with the row
+/// multiplied by `1e-6` it does not.
+///
+/// At `p = -0.5` the first two iterations bring `u` from 1.3 to 0.16 of its
+/// answer and the third would take it away again. `x` is exact by then, and
+/// that may not hide a state that is not.
+///
+/// At `p = -0.7` the second iteration is already one too many, and leaves `u`
+/// off by 0.23 and not 0.065. With the row multiplied by `1e-6` the largest
+/// entry is `x`'s and falls there, so the refusal cannot wait for it to rise.
+#[test]
+fn a_state_the_objective_does_not_see_is_not_carried_off() {
+    let (u, x) = (0, 1);
+    let bases = solved_in(unseen_units());
+    let at = |b: &Base, d: Number, corrector_iter| {
+        let o = StepOptions {
+            corrector_iter,
+            ..StepOptions::default()
+        };
+        b.outcome_at(&[1], &[d], o)
+    };
+    for b in &bases {
+        for d in [-3.5, -2.9, -2.5, -2.0] {
+            let (step, _) = at(b, d, 0);
+            for k in [1, 8] {
+                let (e, weak) = at(b, d, k);
+                let moved = apart(&e, &step);
+                assert!(moved < 1e-9, "{} at {d}/{k}: moved {moved:e}", b.name);
+                assert!(weak, "{} at {d}/{k}: refused without a word", b.name);
+            }
+        }
+        // the state's error after eight iterations, and whether they were weak
+        for (d, most, want) in [
+            (-1.7, 0.1, false),
+            (-1.5, 0.2, true),
+            (-0.5, 1e-6, false),
+            (2.0, 1e-5, false),
+        ] {
+            let truth = solved_again(fixture("unseen_state").move_row(1, d), 1e-12);
+            let (e, weak) = at(b, d, 8);
+            let (off_u, off_x) = ((e[u] - truth[u]).abs(), (e[x] - truth[x]).abs());
+            assert!(off_u < most, "{} at {d}: u is off by {off_u:e}", b.name);
+            assert!(off_x < 1e-5, "{} at {d}: x is off by {off_x:e}", b.name);
+            assert_eq!(weak, want, "{} at {d}", b.name);
         }
     }
 }

@@ -4,7 +4,7 @@
 //! solution moves. It leaves a residual in the barrier KKT system at
 //! the perturbed parameter values, and that residual can be driven
 //! down by Newton iterations that reuse the converged factorization,
-//! so each one costs a back-solve rather than a factorization.
+//! so each one costs two back-solves rather than a factorization.
 //!
 //! The operator is the one the solve left behind, evaluated at the
 //! base point. That is what makes an iteration cheap and also what
@@ -67,7 +67,8 @@ const Z_SIGN_RTOL: Number = 1e-10;
 /// carries none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CorrectorReport {
-    /// Back-solves spent. One per iteration.
+    /// Iterations taken. Each costs a back-solve for its direction and one
+    /// for how far it left the model's equations from met.
     pub iterations: usize,
     /// Residual at the returned point.
     pub residual: Number,
@@ -81,7 +82,7 @@ pub struct CorrectorReport {
     /// The share of the handed step's residual left at the returned point,
     /// 1 when that step is what came back.
     ///
-    /// It is the smaller of two ratios. One is `residual` over
+    /// It starts as the smaller of two ratios. One is `residual` over
     /// `initial_residual`. The other weighs each row before taking the
     /// largest ([`work_norm`]). The first alone compares a stationarity row
     /// with a feasibility row in whatever units the model has, and with one
@@ -89,9 +90,15 @@ pub struct CorrectorReport {
     /// that took the error from `0.48` to `1.9e-4` (gh#1450). The second
     /// alone says nothing where every multiplier is zero, as in a square
     /// system with no objective.
+    ///
+    /// Neither says anything about one equation whose multiplier is zero
+    /// among others whose are not, such as the one that defines a state the
+    /// objective does not see. So this is never below the share left of how
+    /// far the model's equations still ask a variable to move
+    /// ([`need_norm`]), once that is worth counting.
     pub reduction: Number,
     /// True when the loop stopped because an iteration failed to
-    /// improve on the best residual seen, by either of the measures
+    /// improve on the best residual seen, by the measures
     /// [`Self::reduction`] takes, rather than because it ran out of
     /// budget.
     ///
@@ -200,6 +207,35 @@ fn work_norm(
         })
         .collect();
     residual_norm(&weighed)
+}
+
+/// How far the model's equations still ask a coordinate to move, as the
+/// largest share of what it has moved already.
+///
+/// `need` is the primal part of the operator's answer to the feasibility rows
+/// alone. Both lengths are in the coordinate's own units, so the share has
+/// none. A coordinate that moved less than [`RESOLVED`] of its size is
+/// measured against that, and one that is zero and did not move has no length
+/// to be measured against and is left out. `held` names the coordinates the correction holds
+/// on a bound, which complementarity places and not the equations.
+fn need_norm(
+    need: &[Number],
+    base: &[Number],
+    points: &[&[Number]],
+    held: &std::collections::HashSet<usize>,
+) -> Number {
+    let shares: Vec<Number> = need
+        .iter()
+        .enumerate()
+        .filter(|&(i, &d)| d != 0.0 && !held.contains(&i))
+        .map(|(i, &d)| {
+            let span = points.iter().fold(0.0_f64, |a, p| {
+                a.max((p[i] - base[i]).abs()).max(RESOLVED * p[i].abs())
+            });
+            if span > 0.0 { d / span } else { 0.0 }
+        })
+        .collect();
+    residual_norm(&shares)
 }
 
 /// The barrier residual's blocks, in the compound layout's order.
@@ -390,6 +426,26 @@ type PutBack = std::collections::HashMap<usize, Number>;
 /// Measured: the ones that stay end at `3.4` or less and the ones that leave
 /// at `87` or more.
 const OFF_BOUND: Number = 10.0;
+/// How far the model's equations may still ask a coordinate to move, as a
+/// share of what it has moved ([`need_norm`]), before an iteration that
+/// raised it is refused.
+///
+/// Measured over the 8401 iterations of the `pounce-sensitivity` suites:
+/// where an iteration raises it, it ends at `2.8e-8` or less, or at `0.27` or
+/// more. All of the second kind are on the `unseen_state` fixture of
+/// `issue_1450_change_of_variables.rs`, at iterations that carry the state
+/// away.
+const STILL_ASKED: Number = 1e-2;
+/// The share of its size below which a coordinate's movement is not what its
+/// need is measured by ([`need_norm`]). With [`STILL_ASKED`] it lets an
+/// equation be off by `1e-8` of the coordinate, about what a solve leaves.
+///
+/// It is for a coordinate that a constraint row holds. `pur` of the `recycle`
+/// fixture moves `1e-12` there, and asks for `2e-9` more after an iteration
+/// that is otherwise good, because the ceiling on that row's stiffness lets
+/// it give. Measured against `1e-12` or `1.5e-8` that refused the iteration
+/// and left the answer `1.2e-2` off.
+const RESOLVED: Number = 1e-6;
 /// See [`Bound::put_back_margin`].
 const HELD_MARGIN: Number = 1e-2;
 /// See [`Bound::put_back_margin`].
@@ -1054,10 +1110,12 @@ pub fn run<E: BarrierIterate + ?Sized>(
         // What the perturbation did to the objective to second order, the
         // moved right-hand sides against the change of their multipliers.
         // `deltas` are in the engine's scaled block and `start` is natural.
+        // The parameters are summed by size, so two that pull the objective
+        // opposite ways do not read as a step that cost nothing.
         let work: Number = pin_rows
             .iter()
             .zip(deltas)
-            .map(|(&r, &d)| d / bs.scaled_rhs_factor().map_or(1.0, |e| e[r]) * start[r])
+            .map(|(&r, &d)| (d / bs.scaled_rhs_factor().map_or(1.0, |e| e[r]) * start[r]).abs())
             .sum();
         estimate_active_multipliers(
             &bounds,
@@ -1068,7 +1126,7 @@ pub fn run<E: BarrierIterate + ?Sized>(
             &released,
             &pinned,
             &put_back,
-            work.abs(),
+            work,
         );
         clamp_multipliers(&bounds, &mut iterate);
         reduce_pinned_terms(&bounds, &iterate, &mut pinned);
@@ -1116,6 +1174,22 @@ pub fn run<E: BarrierIterate + ?Sized>(
     let mut iterations = 0usize;
     let mut converged = false;
 
+    // The primal movement the feasibility rows of a residual ask for.
+    let need_of = |resid: &[Number]| -> Result<Vec<Number>, CorrectorError> {
+        let mut rhs = vec![0.0; dim];
+        let e = bs.scaled_rhs_factor();
+        for r in off[2]..off[4] {
+            let e = e.map_or(1.0, |e| e[r]);
+            rhs[r] = if e == 0.0 { resid[r] } else { resid[r] / e };
+        }
+        let mut need = vec![0.0; dim];
+        if !solve(&rhs, &mut need) {
+            return Err(CorrectorError::Backsolve);
+        }
+        need.truncate(n_p);
+        Ok(need)
+    };
+
     // The released rows as positions inside the dual slice the fraction
     // rule reads, since they are held at zero and must not bound it.
     let released_dual: Vec<usize> = released.iter().map(|&r| r - off[4]).collect();
@@ -1139,6 +1213,20 @@ pub fn run<E: BarrierIterate + ?Sized>(
         .filter(|b| b.held && active.contains(&b.row))
         .map(|b| b.row)
         .collect();
+    let on_a_bound: std::collections::HashSet<usize> = bounds
+        .iter()
+        .filter(|b| active.contains(&b.row))
+        .map(|b| b.var_row)
+        .collect();
+    // The handed step and the point the iterations start from differ in the
+    // multipliers alone, so one answer serves both.
+    let handed_need = if max_iter > 0 {
+        need_of(&resid)?
+    } else {
+        Vec::new()
+    };
+    let mut best_need = handed_need.clone();
+    let asked = |need: &[Number], points: &[&[Number]]| need_norm(need, base, points, &on_a_bound);
     let factors = bs.scaled_rhs_factor().zip(bs.natural_units_factor());
 
     let mut rhs = vec![0.0; dim];
@@ -1237,10 +1325,23 @@ pub fn run<E: BarrierIterate + ?Sized>(
         // the second iteration takes it from 11.6 to 11.1. With one flow in
         // other units it rises instead, and ending the loop there left the
         // answer `4.7e-3` from the re-solve (gh#1450). An iteration has to
-        // fail by both measures to end the loop.
+        // fail by both measures to end the loop, or to leave the model's
+        // equations further from met. Neither measure sees that one in
+        // every units: the first where the row's own unit is small, the
+        // second where its multiplier is zero.
         let now = norm(&resid);
         let points: [&[Number]; 3] = [&handed, &best, &iterate];
-        if now < best_residual || work(&resid, &points) < work(&best_resid, &points) {
+        let mut better = now < best_residual || work(&resid, &points) < work(&best_resid, &points);
+        if better {
+            let need = need_of(&resid)?;
+            let left = asked(&need, &points);
+            if left > STILL_ASKED && left > asked(&best_need, &points) {
+                better = false;
+            } else {
+                best_need = need;
+            }
+        }
+        if better {
             best_residual = now;
             best_resid.copy_from_slice(&resid);
             best.copy_from_slice(&iterate);
@@ -1260,11 +1361,15 @@ pub fn run<E: BarrierIterate + ?Sized>(
     // Iterations that started from carried multipliers can end worse than
     // the step handed in. The caller then gets that step back. A NaN best
     // residual cannot reach here: `residual_norm` maps it to infinity.
-    // See [`CorrectorReport::reduction`] for the two ratios.
+    // See [`CorrectorReport::reduction`] for the three ratios.
     let mut reduction = share(best_residual, initial_residual);
     if iterations > 0 && best_residual.is_finite() {
         let points: [&[Number]; 2] = [&handed, &best];
         reduction = reduction.min(share(work(&resid, &points), work(&handed_resid, &points)));
+        let (left, before) = (asked(&best_need, &points), asked(&handed_need, &points));
+        if left.max(before) > STILL_ASKED {
+            reduction = reduction.max(share(left, before));
+        }
     }
     if reduction >= 1.0 {
         best_residual = initial_residual;
@@ -1313,6 +1418,34 @@ mod tests {
     use super::*;
 
     const MU: Number = 1e-8;
+
+    /// [`need_norm`] is a share, so the units of a coordinate cancel, and each
+    /// of its exceptions changes the answer.
+    #[test]
+    fn what_the_equations_ask_for_is_a_share_of_what_has_moved() {
+        let none = std::collections::HashSet::new();
+        // The first coordinate moved by 2 and is asked for 1 more, the second
+        // by 4 and is asked for 1 more.
+        for c in [1.0, 1e-6, 1e6] {
+            let (need, base, at) = ([c, -1.0], [10.0 * c, 0.0], [12.0 * c, 4.0]);
+            let share = need_norm(&need, &base, &[&at], &none);
+            assert!((share - 0.5).abs() < 1e-9, "in units {c:e}: {share}");
+            // on a bound, where complementarity places it
+            let held = std::collections::HashSet::from([0]);
+            assert_eq!(need_norm(&need, &base, &[&at], &held), 0.25);
+        }
+        // The furthest of the points counts, so an iteration back towards the
+        // base does not shrink what the others are measured against.
+        let share = need_norm(&[1.0], &[10.0], &[&[11.0], &[14.0]], &none);
+        assert_eq!(share, 0.25);
+        // Nothing moved: measured against the coordinate's size, or left out.
+        let still = need_norm(&[1e-7], &[10.0], &[&[10.0]], &none);
+        assert!((still - 1e-8 / RESOLVED).abs() < 1e-9, "{still}");
+        assert_eq!(need_norm(&[1.0], &[0.0], &[&[0.0]], &none), 0.0);
+        // A back-solve that overflowed asks for everything.
+        let nan = need_norm(&[Number::NAN, 1.0], &[0.0; 2], &[&[1.0; 2]], &none);
+        assert_eq!(nan, Number::INFINITY);
+    }
 
     /// gh#845 at the arithmetic. `residual_at` produces the residual
     /// this norms, and a fixture that goes non-finite only *inside* the

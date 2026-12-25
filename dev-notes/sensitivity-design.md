@@ -548,7 +548,8 @@ K \begin{bmatrix} d_x \\ d_v \end{bmatrix}
 ```
 
 so every correction costs one derivative evaluation and one
-factorization, and each iteration after that costs one back-solve.
+factorization, and each iteration after that costs two back-solves, one
+for its direction and one for what the model's equations still ask for.
 This is Newton's method with a frozen Jacobian, which converges
 linearly at a rate set by the distance between $K$ and the KKT matrix
 at the answer. The answer lies near the predicted point, so a $K$
@@ -639,7 +640,12 @@ The `corrector` block of the report carries:
 - `reduction`, the share of the residual left. It is the smaller of
   `residual / initial_residual` and the same ratio with each row weighed
   by how far its unknown moved, which puts every row in the objective's
-  units (gh#1450).
+  units (gh#1450). It is never below the share left of how far the
+  model's equations still ask a variable to move. An equation the
+  objective does not depend on has a multiplier of zero and weighs
+  nothing in the objective's units, so without this a state that such an
+  equation defines could be carried off to `-1e19` in a correction that
+  reported `4e-16`.
 - `iterations`, `residual` and `converged`, what the loop spent, where
   the residual ended, and whether the loop stopped because an
   iteration failed to improve rather than because the budget ran out.

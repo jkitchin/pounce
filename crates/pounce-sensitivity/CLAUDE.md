@@ -62,6 +62,12 @@ fixture does. That is the branch where the ceiling on a stiffness matters
 complementarity row (`follow_held_rows`), and where two crossings compete
 for one degree of freedom.
 
+Its third, `unseen_state`, has a state the objective does not see. A
+measure in the objective's units cannot see that state either, since its
+equation's multiplier is zero, and the corrector carried it to `-1e19` in
+review of PR 1457 while reporting a reduction of `4e-16`. A measure of
+progress needs a fixture with a zero-multiplier equation in it.
+
 The legs compare **slopes, not `dx/delta`**. The parametric step is affine
 in `delta`, not linear: it carries a base-point term of order `mu` that
 dividing by `delta` inflates until, at `1e-10`, it is the whole answer.

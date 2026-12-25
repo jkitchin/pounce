@@ -721,8 +721,8 @@ impl PySolver {
     }
 
     /// Newton iterations on the barrier system, refining a compound
-    /// step against the held factor. One back-solve per iteration and
-    /// no factorization.
+    /// step against one factorization at the predicted point. Two
+    /// back-solves per iteration.
     ///
     /// `step` is a full compound step, the shape
     /// [`Self::parametric_step_full`] returns, so any mode's result

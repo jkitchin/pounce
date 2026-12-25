@@ -3024,7 +3024,9 @@ correction was lost.
 For the second item, closing the complementarity rows of the bounds the
 correction holds (`close_active_rows`) and measuring progress by each row's
 work as well as by the largest entry (`work_norm`), in the report and in
-the loop, brought the count from 92 to 2. What is left are cases where the
+the loop, brought the count from 92 to 2. `need_norm`, which refuses an
+iteration that leaves the equations further from met, left it at 2. What is
+left are cases where the
 operator has the wrong bounds active, so no measure of progress along it
 reaches the re-solve.
 

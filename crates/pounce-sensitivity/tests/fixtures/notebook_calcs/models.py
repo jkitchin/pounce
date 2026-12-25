@@ -59,6 +59,12 @@ with a multiplier of 3600 and a slack of 7e-13, a ratio far above what the
 factorization can represent. tests/issue_1450_change_of_variables.rs runs
 it.
 
+unseen_state: x is optimized against a parameter p held by a pin row, and
+the row u^3 = p defines a state u the objective does not see, so that row's
+multiplier is zero. Near p = 0 the row is nearly flat in u, and a Newton
+iteration from there throws u far off while x converges. The same test runs
+it.
+
 coupled, unidentified, held, concave, kinkrow and recycle run over pounce's
 solve only.
 """
@@ -206,8 +212,20 @@ def recycle():
     return m
 
 
+def unseen_state():
+    m = pyo.ConcreteModel()
+    m.p = pyo.Var(initialize=1.0)
+    m.x = pyo.Var(initialize=1.0)
+    m.u = pyo.Var(initialize=1.0)
+    m.pin_p = pyo.Constraint(expr=m.p == 1.0)
+    m.state = pyo.Constraint(expr=m.u ** 3 - m.p == 0.0)
+    m.obj = pyo.Objective(expr=(m.x - m.p) ** 2 + 0.2 * pyo.exp(0.5 * m.x))
+    return m
+
+
 MODELS = {"decay": decay, "bounded": bounded, "parametric": parametric,
           "coupled": coupled, "unidentified": unidentified, "held": held,
-          "concave": concave, "kinkrow": kinkrow, "recycle": recycle}
+          "concave": concave, "kinkrow": kinkrow, "recycle": recycle,
+          "unseen_state": unseen_state}
 for name in sys.argv[1:] or MODELS:
     write(MODELS[name](), f"{name}.nl")

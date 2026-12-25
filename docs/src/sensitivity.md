@@ -899,7 +899,7 @@ drive that residual down against an operator assembled at the
 predicted point: the Hessian, the constraint Jacobians, and the
 barrier diagonal are all evaluated at the stepped iterate with the
 step's own multipliers, one factorization is paid there, and each
-iteration afterwards costs one back-solve. A
+iteration afterwards costs two back-solves. A
 chord iteration contracts at the rate the distance between its
 operator and the true Jacobian sets, and the predicted point is where
 the truth is. Under a `limited-memory` solve the quasi-Newton matrix
@@ -914,7 +914,10 @@ and after does not by itself say whether the correction helped.
 `reduction` in the report does: it is the share of the residual left,
 with each entry also weighed by what it is worth in the objective. Below
 1 the corrected step is what you get back, and at 1 it is the step the
-correction started from.
+correction started from. A variable the objective does not depend on
+counts too: `reduction` is never below the share left of how far the
+model's equations still ask a variable to move, and an iteration that
+leaves a variable further from its equations ends the correction.
 
 The correction aims at the barrier solution at the `mu` the solve
 finished on, not at a re-solve, so the accuracy it can reach is bounded

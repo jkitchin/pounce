@@ -109,7 +109,14 @@ pub trait BarrierIterate: SensBacksolver {
     /// it here.
     fn natural_mu(&self, row: usize) -> Number {
         let mu = self.barrier_mu();
-        match self.scaled_rhs_factor().and_then(|e| e.get(row)) {
+        let factor = self.scaled_rhs_factor();
+        // A row outside the compound vector is a row of another space, and
+        // the engine's own level would come back for it without a sound.
+        debug_assert!(
+            factor.is_none_or(|e| row < e.len()),
+            "row {row} is outside the compound vector"
+        );
+        match factor.and_then(|e| e.get(row)) {
             Some(&e) if e != 0.0 => mu / e,
             _ => mu,
         }

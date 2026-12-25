@@ -190,7 +190,7 @@ def _warn_step_findings(session, findings, who, mode, predictor_iter,
             c = f[1]
             warnings.warn(
                 f"{who}: the corrector spent "
-                f"{c['iterations']} back-solve(s) and moved the "
+                f"{c['iterations']} iteration(s) and moved the "
                 f"residual from {c['initial_residual']:.2e} to "
                 f"{c['residual']:.2e}, measured from the point the "
                 "iterations start at rather than from the step handed in, "
@@ -497,7 +497,7 @@ class SolutionReport:
         report them, which is not the same as all zero.
     corrector : dict or None
         What `corrector_iter` iterations did, None when none were run.
-        Holds the back-solves spent under `iterations`, the residual
+        Holds the iterations taken under `iterations`, the residual
         before and after under `initial_residual` and `residual`
         (`initial_residual` is measured at the point the iterations
         start from, after the active-set decision and the clamp, not at
