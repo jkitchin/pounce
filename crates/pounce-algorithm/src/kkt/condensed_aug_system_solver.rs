@@ -45,7 +45,7 @@
 //! factorization work is compared with what the symbolic analysis predicts for
 //! `K`, and condensing starts with the next matrix if the ratio is high enough.
 //! It ends there if that matrix falls back. Restoration has a solver of its
-//! own, which decides for itself. A solver built into a sink whose last
+//! own, which decides for itself. A solver built into a sink where an earlier
 //! solver condensed and gave up does not try again: later restoration entries,
 //! and the main phase of a re-solve of the whole problem.
 //!
@@ -577,9 +577,6 @@ pub struct CondensedAugSystemSolver {
     /// What the sink held when this solver was built: a restoration phase
     /// entered several times builds one each time, for the same report.
     before: CondensedSummary,
-    /// An earlier solver recording into the same sink condensed and then gave
-    /// up. `auto` then does not try again in this solve.
-    gave_up_before: bool,
     summary_sink: Option<Sink>,
     inertia_sink: Option<Sink>,
     timing: Option<Rc<TimingStatistics>>,
@@ -607,7 +604,6 @@ impl CondensedAugSystemSolver {
             last_status: ESymSolverStatus::FatalError,
             stats: CondensedSummary::default(),
             before: CondensedSummary::default(),
-            gave_up_before: false,
             summary_sink: None,
             inertia_sink: None,
             timing: None,
@@ -628,9 +624,6 @@ impl CondensedAugSystemSolver {
     /// Counters already there are added to.
     pub fn with_summary_sink(mut self, sink: Sink) -> Self {
         if let Some(c) = sink.lock().ok().and_then(|g| g.condensed.clone()) {
-            // Declining is not giving up: a later solver may see other
-            // matrices, with another work ratio.
-            self.gave_up_before = c.disabled && c.n_fallbacks > 0;
             self.before = c;
         }
         self.summary_sink = Some(sink);
@@ -656,6 +649,7 @@ impl CondensedAugSystemSolver {
                 n_fallbacks: was.n_fallbacks + now.n_fallbacks,
                 n_refinement_steps: was.n_refinement_steps + now.n_refinement_steps,
                 form_secs: was.form_secs + now.form_secs,
+                gave_up: was.gave_up || now.gave_up,
                 ..now.clone()
             });
         }
@@ -670,6 +664,7 @@ impl CondensedAugSystemSolver {
         );
         self.disabled = true;
         self.stats.disabled = true;
+        self.stats.gave_up = true;
         self.publish();
     }
 
@@ -683,7 +678,9 @@ impl CondensedAugSystemSolver {
         let full_dim = coeffs.j_c.n_cols() as usize + n_c + 2 * n_d;
         let why = if full_dim < self.min_dim {
             "the model is small"
-        } else if self.gave_up_before {
+        } else if self.before.gave_up {
+            // Declining is not giving up: after a decline the next solver
+            // decides for itself, since it may see other matrices.
             "it gave up earlier in this solve"
         } else if self.last_status == ESymSolverStatus::Singular && n_c > 0 {
             "the equality rows may be dependent"
@@ -1817,6 +1814,35 @@ mod tests {
             good.run(&mut next, 1.0, false);
         }
         assert_eq!((next.stats().n_factors, next.stats().disabled), (1, false));
+
+        // The record adds counters up and keeps the latest `disabled`, so a
+        // decline after a solver that fell back without giving up must not
+        // read as giving up.
+        let sink = Sink::default();
+        let mut first = auto(&good, Some(100.0)).with_summary_sink(Arc::clone(&sink));
+        for _ in 0..2 {
+            good.run(&mut first, 1.0, false);
+        }
+        bad.run(&mut first, 1.0, false);
+        assert_eq!(
+            (first.stats().n_fallbacks, first.stats().disabled),
+            (1, false)
+        );
+        let mut second = auto(&good, Some(1.0)).with_summary_sink(Arc::clone(&sink));
+        good.run(&mut second, 1.0, false);
+        let seen = sink.lock().unwrap().condensed.clone().unwrap();
+        assert_eq!(
+            (seen.n_fallbacks, seen.disabled, seen.gave_up),
+            (1, true, false)
+        );
+        let mut third = auto(&good, Some(100.0)).with_summary_sink(sink);
+        for _ in 0..2 {
+            good.run(&mut third, 1.0, false);
+        }
+        assert_eq!(
+            (third.stats().n_factors, third.stats().disabled),
+            (1, false)
+        );
     }
 
     /// Restoration builds a solver every time it is entered.

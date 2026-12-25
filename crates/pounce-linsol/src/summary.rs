@@ -169,6 +169,11 @@ pub struct CondensedSummary {
     /// Whether the path is off for the rest of the run: `kkt_system=auto`
     /// declined it, or fallbacks did.
     pub disabled: bool,
+    /// Whether some solver recording here condensed and then turned it off
+    /// (fallbacks, or dependent equality rows), as opposed to declining. It
+    /// stays set for the solvers that record here after it, which then do
+    /// not try again; [`Self::disabled`] is only the latest one's.
+    pub gave_up: bool,
     /// Predicted factorization work of the augmented matrix over that of the
     /// condensed one, which `kkt_system=auto` decided on. `None` under
     /// `kkt_system=condensed`.
