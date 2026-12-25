@@ -2887,9 +2887,14 @@ first matrix in augmented form and compares the work with what a symbolic
 analysis predicts for the condensed one. It condenses from the next matrix on
 when the augmented form takes at least 2 times the work, or 1.5 times when there
 are no equality rows. Otherwise, and always when the augmented system has fewer
-than 10,000 rows, the solve takes the same steps as `augmented`. It needs a
-linear solver that predicts its work, which FERAL does. The report gives the
-ratio as `linear_solver.condensed.work_ratio`.
+than 10,000 rows, it takes the same steps as `augmented`. If the first condensed
+matrix falls back (below), it stops condensing. It needs a linear solver that
+predicts its work, which FERAL does. The report gives the ratio as
+`linear_solver.condensed.work_ratio`.
+
+The restoration phase factors different matrices and decides for itself, each
+time it is entered. So a solve whose main phase declined can still differ from
+`augmented` once it has been in restoration.
 
 Inequality rows are eliminated exactly. Equality rows need a dual shift of
 1e-8, whose error is removed by iterative refinement against the unshifted
@@ -2909,7 +2914,8 @@ can take a different path, or reach a different local optimum.
 It applies to the interior-point method and its restoration phase with the
 exact Hessian. L-BFGS runs, a declared block or Schur partition, and registered
 linear-solver providers ignore it. `linear_solver.condensed` in the solve report
-says what it did.
+says what it did in the main phase, and `linear_solver.restoration.condensed` in
+all restoration phases together.
 
 The method follows MadNLP's condensed KKT system and the papers behind it; see
 [Key references](acknowledgments.md#key-references).

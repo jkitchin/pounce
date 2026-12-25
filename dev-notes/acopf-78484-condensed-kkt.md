@@ -213,9 +213,23 @@ The rule: condense when the work ratio is at least 2, or at least 1.5 with no
 equality rows, and leave models under 10 000 augmented rows alone. The first
 regular matrix is factored in augmented form, so its work is known; the
 condensed matrix gets a symbolic analysis only. When `auto` declines, every step
-is the default's. A singular first matrix with equality rows declines at once
+is the default's, up to the first restoration: that phase has a solver of its own,
+which decides for its own matrices. A singular first matrix with equality rows declines at once
 (ECF `1888_rte`, `2000_goc`, `10000_goc`). The extra analysis took at most 1 s on
 the models here up to 230 000 rows.
+
+A first condensed matrix that falls back ends it. On the models here that gained,
+the first one always held and any fallback came late; on `rocket_12800`,
+`gasoil_3200` and `bratu` the first one failed, and none was ever used.
+
+**The 190-model smoke set** (a 14-core machine under load, at `8fc14cf4`, before
+that rule: `auto` gave up after three failures). `auto feral_refine=no` against
+`feral_refine=no`: no status changes; 17 models condensed, 655 s against 679 s in
+total (defaults: 841 s). `robot_c` went from 211 iterations to 117,
+`camshape_6400` took half the time, and `gaslib40_dynamic` (0.88x) and `corkscrw`
+(0.79x) were slower. `condensed` alone took 744 s, with no status changes against
+the defaults. `brainpc1` moved although the main phase had declined, which is
+restoration condensing by itself.
 
 The thresholds were fitted to the models above. The check is twelve PGLib cases
 in the flow formulation that were not used for that, one thread, seconds, all

@@ -44,6 +44,8 @@
 //! **`kkt_system=auto`.** The first regular matrix is factored full-space. Its
 //! factorization work is compared with what the symbolic analysis predicts for
 //! `K`, and condensing starts with the next matrix if the ratio is high enough.
+//! It ends there if that matrix falls back. Restoration has a solver of its
+//! own, which decides for itself.
 //!
 //! **Fallback.** [`StdAugSystemSolver`] takes over
 //! * permanently, when condensing would fill `K` ([`MAX_FILL`]), when there
@@ -509,6 +511,9 @@ pub struct CondensedAugSystemSolver {
     disabled: bool,
     /// `kkt_system=auto` has not decided yet; everything goes to `full`.
     undecided: bool,
+    /// `kkt_system=auto` chose to condense, and no condensed solve has been
+    /// accepted yet. The first failure then ends it.
+    on_trial: bool,
     auto_min_dim: usize,
     /// The next matrix goes to `full` (a quality request).
     full_next: bool,
@@ -518,6 +523,9 @@ pub struct CondensedAugSystemSolver {
     neg_evals: Index,
     last_status: ESymSolverStatus,
     stats: CondensedSummary,
+    /// What the sink held when this solver was built: a restoration phase
+    /// entered several times builds one each time, for the same report.
+    before: CondensedSummary,
     summary_sink: Option<Sink>,
     inertia_sink: Option<Sink>,
     timing: Option<Rc<TimingStatistics>>,
@@ -537,12 +545,14 @@ impl CondensedAugSystemSolver {
             active: Active::None,
             disabled: false,
             undecided: false,
+            on_trial: false,
             auto_min_dim: AUTO_MIN_DIM,
             full_next: false,
             hidden_singular: false,
             neg_evals: 0,
             last_status: ESymSolverStatus::FatalError,
             stats: CondensedSummary::default(),
+            before: CondensedSummary::default(),
             summary_sink: None,
             inertia_sink: None,
             timing: None,
@@ -560,7 +570,11 @@ impl CondensedAugSystemSolver {
 
     /// Record the condensed-path counters, and the *augmented* system's
     /// inertia in place of the condensed one the backend saw, into `sink`.
+    /// Counters already there are added to.
     pub fn with_summary_sink(mut self, sink: Sink) -> Self {
+        if let Some(c) = sink.lock().ok().and_then(|g| g.condensed.clone()) {
+            self.before = c;
+        }
         self.summary_sink = Some(sink);
         self
     }
@@ -578,7 +592,14 @@ impl CondensedAugSystemSolver {
 
     fn publish(&self) {
         if let Some(mut g) = self.summary_sink.as_ref().and_then(|s| s.lock().ok()) {
-            g.condensed = Some(self.stats.clone());
+            let (was, now) = (&self.before, &self.stats);
+            g.condensed = Some(CondensedSummary {
+                n_factors: was.n_factors + now.n_factors,
+                n_fallbacks: was.n_fallbacks + now.n_fallbacks,
+                n_refinement_steps: was.n_refinement_steps + now.n_refinement_steps,
+                form_secs: was.form_secs + now.form_secs,
+                ..now.clone()
+            });
         }
     }
 
@@ -638,6 +659,7 @@ impl CondensedAugSystemSolver {
         };
         self.undecided = false;
         self.disabled = !why.is_empty();
+        self.on_trial = !self.disabled;
         self.stats.disabled = self.disabled;
         tracing::info!(
             target: "pounce::kkt",
@@ -987,13 +1009,17 @@ impl AugSystemSolver for CondensedAugSystemSolver {
                 if !full_next
                     && let Some(st) = self.solve_condensed(coeffs, rhs, sol, check_neg_evals)
                 {
+                    self.on_trial &= st != ESymSolverStatus::Success;
                     self.publish();
                     self.last_status = st;
                     return st;
                 }
                 self.stats.n_fallbacks += 1;
                 let n = self.stats.n_fallbacks;
-                if n >= MIN_STRIKES && 4 * n > self.stats.n_factors {
+                if self.on_trial {
+                    self.disable("its first matrix fell back");
+                    try_condensed = false;
+                } else if n >= MIN_STRIKES && 4 * n > self.stats.n_factors {
                     self.disable("it keeps falling back");
                     try_condensed = false;
                 }
@@ -1027,6 +1053,22 @@ impl AugSystemSolver for CondensedAugSystemSolver {
             Active::Condensed => self.resolve_condensed(coeffs, rhs, sol),
         };
         self.last_status
+    }
+
+    fn try_resolve_many_flat(
+        &mut self,
+        coeffs: &AugSysCoeffs<'_>,
+        packed_rhs: &mut [Number],
+        nrhs: usize,
+    ) -> Option<ESymSolverStatus> {
+        // `None` has the caller solve one column at a time, which a condensed
+        // factor needs: each column is refined on its own.
+        if self.active != Active::Full {
+            return None;
+        }
+        let st = self.full.try_resolve_many_flat(coeffs, packed_rhs, nrhs)?;
+        self.last_status = st;
+        Some(st)
     }
 }
 
@@ -1577,6 +1619,64 @@ mod tests {
         assert!(!s.undecided);
         assert_eq!(good.run(&mut s, 1.0, false).0, ESymSolverStatus::Success);
         assert_eq!(s.stats().n_factors, 0);
+    }
+
+    /// One failure ends it before a condensed solve was accepted, not after.
+    #[test]
+    fn auto_ends_when_its_first_matrix_falls_back() {
+        let (good, bad) = (case(4.0), case(-4.0));
+        for (warm_up, off) in [(1, true), (2, false)] {
+            let mut s = auto(&good, Some(100.0));
+            for _ in 0..warm_up {
+                good.run(&mut s, 1.0, false);
+            }
+            assert_eq!(s.stats().n_factors, warm_up - 1);
+            assert_eq!(
+                bad.run(&mut s, 1.0, false).0,
+                ESymSolverStatus::WrongInertia
+            );
+            assert_eq!((s.stats().n_fallbacks, s.stats().disabled), (1, off));
+        }
+        // Not under `condensed`.
+        let mut s = condensed();
+        bad.run(&mut s, 1.0, false);
+        assert_eq!((s.stats().n_fallbacks, s.stats().disabled), (1, false));
+    }
+
+    /// Restoration builds a solver every time it is entered.
+    #[test]
+    fn a_second_solver_adds_to_the_same_report() {
+        let c = case(4.0);
+        let sink = Sink::default();
+        for n in 1..=3 {
+            let mut s = condensed().with_summary_sink(Arc::clone(&sink));
+            c.run(&mut s, 1.0, false);
+            let seen = sink.lock().unwrap().condensed.clone().unwrap();
+            assert_eq!((seen.n_factors, s.stats().n_factors), (n, 1));
+            assert_eq!(seen.n_refinement_steps, n * s.stats().n_refinement_steps);
+        }
+    }
+
+    /// Several right-hand sides at once go straight to the full-space factor
+    /// when that is what holds the matrix, and are declined otherwise.
+    #[test]
+    fn a_batch_of_right_hand_sides_needs_the_full_space_factor() {
+        let c = inequalities_only();
+        let columns: Vec<Number> = (0..16).map(|i| i as Number * 0.7 - 1.3).collect();
+        let (mut off, mut std) = (auto(&c, Some(1.0)), full());
+        c.run(&mut off, 1.0, false);
+        c.run(&mut std, 1.0, false);
+        let (mut a, mut b) = (columns.clone(), columns.clone());
+        let st = off.try_resolve_many_flat(&c.coeffs(), &mut a, 2);
+        assert_eq!(st, Some(ESymSolverStatus::Success));
+        std.try_resolve_many_flat(&c.coeffs(), &mut b, 2);
+        assert_eq!(a, b);
+
+        let mut on = condensed();
+        c.run(&mut on, 1.0, false);
+        let mut a = columns.clone();
+        assert_eq!(on.try_resolve_many_flat(&c.coeffs(), &mut a, 2), None);
+        assert_eq!(a, columns);
     }
 
     /// The prediction is the work FERAL then does.
