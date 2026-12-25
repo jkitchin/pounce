@@ -27,6 +27,15 @@ changes.
   unimplemented. The default is still `no`, which changes nothing.
 
 ### Changed
+- The Lagrangian Hessian of a `.nl` model, or of a model built with
+  `build_nl_problem`, evaluates faster: 2.8 times on one thread, 2.6 on two
+  and 2 to 3 on four, on a 78,484-bus AC OPF. Up to four Hessian colors now
+  share one sweep over a nonlinear term, which evaluates its sines, powers
+  and external functions once instead of once a color. The parallel walk
+  divides the variables among threads instead of the colors, and a solve on
+  one thread no longer takes it.
+  Every value is bit-identical, so iterates do not change. Models that take
+  the shared-subexpression path are unaffected.
 - The `sens_jacobian()` warning at a degenerate base point now names the
   weakly active bounds and the ambiguous bounds in separate lists. It
   said that every bound it named sat on the bound with a multiplier of

@@ -25,8 +25,9 @@ TIMEOUT_S = 120
 
 # Deterministic form (the issue's repro2.py): one pool thread, held inside a
 # callback, while the main thread evaluates an unrelated tape large enough that
-# all three walks cross their size gates: 4096 rows (constraints gate 4096),
-# 8192 Jacobian nonzeros (gate 4096), 2 colors x 4096 Hessian pairs (gate 1024).
+# the walks cross their size gates: 4096 rows (constraints gate 4096),
+# 8192 Jacobian nonzeros (gate 4096). The Hessian's gate is shut on one thread,
+# so its leg proves something only where POUNCE_NL_PARALLEL_EVAL=1 forces it.
 CROSS_THREAD = textwrap.dedent(
     """
     import threading, time
@@ -79,7 +80,7 @@ CROSS_THREAD = textwrap.dedent(
 )
 
 # Nested form (the issue's repro.py, fewer rounds): callbacks running on pool
-# workers evaluate their own tape, whose Hessian is above the parallel gate.
+# workers evaluate their own tape, whose parallel walks are forced on.
 NESTED = textwrap.dedent(
     """
     import numpy as np
@@ -172,9 +173,9 @@ def test_python_eval_during_sequential_callback_batch(walk):
     # parallel walk. That must still not deadlock: no pool worker is waiting
     # for the GIL.
     _run(CROSS_THREAD, prelude=f"WALK = {walk!r}\nPARALLEL = False\n",
-         RAYON_NUM_THREADS="1")
+         RAYON_NUM_THREADS="1", POUNCE_NL_PARALLEL_EVAL="1")
 
 
 @pytest.mark.parametrize("threads", ["3", "4"])
 def test_callback_batch_evaluating_parallel_sized_tapes(threads):
-    _run(NESTED, RAYON_NUM_THREADS=threads)
+    _run(NESTED, RAYON_NUM_THREADS=threads, POUNCE_NL_PARALLEL_EVAL="1")
