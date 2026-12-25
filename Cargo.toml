@@ -23,6 +23,7 @@ members = [
     "crates/pounce-py",
     "crates/pounce-cli",
     "crates/pounce-rs",
+    "crates/pounce-acopf",
     "crates/pounce-studio-core",
     "crates/pounce-studio-pyo3",
     "crates/pounce-wasm",
@@ -55,6 +56,7 @@ default-members = [
     "crates/pounce-cinterface",
     "crates/pounce-cli",
     "crates/pounce-rs",
+    "crates/pounce-acopf",
     "crates/pounce-studio-core",
     "tools/iter-diff",
 ]
