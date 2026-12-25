@@ -31,7 +31,8 @@
 
 use pounce_common::types::Number;
 
-use crate::barrier::BarrierIterate;
+use crate::backsolver::BoundRow;
+use crate::barrier::{BarrierIterate, HELD_EXPONENT, slack_exponents};
 
 /// Why a correction could not be made.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,9 +60,11 @@ const Z_SIGN_RTOL: Number = 1e-10;
 ///
 /// `residual` is the primal-dual barrier residual at the returned
 /// point, and `initial_residual` the same quantity at the step the
-/// caller handed in, so the ratio says what the iterations bought.
-/// When they are equal the corrector made no progress, which happens
-/// when the perturbation needs a bound the base point held to leave.
+/// caller handed in. When they are equal the corrector made no progress,
+/// which happens when the perturbation needs a bound the base point held
+/// to leave. Each is the largest entry of a vector whose rows carry
+/// different units, so what the iterations bought is `reduction`, which
+/// carries none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CorrectorReport {
     /// Back-solves spent. One per iteration.
@@ -75,9 +78,22 @@ pub struct CorrectorReport {
     /// The iterations can start from other multipliers than these
     /// (`hold_what_the_step_holds`), and that start is not the baseline.
     pub initial_residual: Number,
+    /// The share of the handed step's residual left at the returned point,
+    /// 1 when that step is what came back.
+    ///
+    /// It is the smaller of two ratios. One is `residual` over
+    /// `initial_residual`. The other weighs each row before taking the
+    /// largest ([`work_norm`]). The first alone compares a stationarity row
+    /// with a feasibility row in whatever units the model has, and with one
+    /// variable in units `1e6` times smaller it threw away a correction
+    /// that took the error from `0.48` to `1.9e-4` (gh#1450). The second
+    /// alone says nothing where every multiplier is zero, as in a square
+    /// system with no objective.
+    pub reduction: Number,
     /// True when the loop stopped because an iteration failed to
-    /// improve on the best residual seen, rather than because it ran
-    /// out of budget.
+    /// improve on the best residual seen, by either of the measures
+    /// [`Self::reduction`] takes, rather than because it ran out of
+    /// budget.
     ///
     /// An iteration whose residual is not finite -- the Newton
     /// direction stepped a variable out of the domain of one of the
@@ -117,16 +133,16 @@ impl CorrectorReport {
     /// is what happens when the operator cannot represent the
     /// active-set change the perturbation needs.
     pub fn improved(&self) -> bool {
-        self.residual < self.initial_residual
+        self.reduction < 1.0
     }
 }
 
-/// The barrier residual's blocks, in the compound layout's order.
-///
-/// Assembled from the trial iterate's calculated quantities, with the
-/// parametric shift applied to the equality rows the caller pinned:
-/// the corrector is aiming at the perturbed problem, whose equality
-/// constraints sit at the shifted right-hand side.
+/// `now / before`, and 1 where that is no reduction: `now` is not smaller,
+/// or `before` is already zero.
+fn share(now: Number, before: Number) -> Number {
+    if now < before { now / before } else { 1.0 }
+}
+
 /// Sup-norm of a residual block, where a non-finite entry norms to
 /// infinity rather than being skipped.
 ///
@@ -151,6 +167,47 @@ fn residual_norm(v: &[Number]) -> Number {
     worst
 }
 
+/// The largest entry of a residual with every row in the objective's units,
+/// so that a change of units leaves it alone.
+///
+/// A stationarity or feasibility row is weighed by how far the unknown it
+/// pairs with moved from `base`, at whichever of `points` moved it furthest.
+/// The product is the objective's change along that row, the unit a
+/// complementarity row already has. Two residuals compare only under the
+/// same `points`.
+///
+/// `rows` is the engine's row factor, and `n` the length of the primal and
+/// equality multiplier blocks, the rows that get weighed.
+fn work_norm(
+    resid: &[Number],
+    rows: Option<&[Number]>,
+    base: &[Number],
+    points: &[&[Number]],
+    n: usize,
+) -> Number {
+    let weighed: Vec<Number> = resid
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| {
+            let e = rows.map_or(1.0, |e| e[i]);
+            let r = if e == 0.0 { r } else { r / e };
+            if i < n {
+                let moved = |p: &&[Number]| (p[i] - base[i]).abs();
+                r * points.iter().map(moved).fold(0.0, Number::max)
+            } else {
+                r
+            }
+        })
+        .collect();
+    residual_norm(&weighed)
+}
+
+/// The barrier residual's blocks, in the compound layout's order.
+///
+/// Assembled from the trial iterate's calculated quantities, with the
+/// parametric shift applied to the equality rows the caller pinned:
+/// the corrector is aiming at the perturbed problem, whose equality
+/// constraints sit at the shifted right-hand side.
 pub(crate) fn residual_at<E: BarrierIterate + ?Sized>(
     bs: &E,
     flat: &[Number],
@@ -201,6 +258,267 @@ pub(crate) fn residual_at<E: BarrierIterate + ?Sized>(
     Ok(())
 }
 
+/// One bound of the corrected point, with what the base point says about it.
+///
+/// Every length the corrector compares a slack against comes from here, and
+/// each is a multiple of the bound's own base slack. A slack carries the
+/// units of its variable, so a fixed length, or one scaled by `1 + |x|`,
+/// decides differently for the same model in other units: at a variable
+/// measured in units `1e3` times smaller the corrector kept a bound's old
+/// multiplier, and stopped 1.6 from a re-solve it otherwise reaches to
+/// `1e-9` (gh#1450). The base slack changes with the units exactly as the
+/// slack it is compared with does.
+#[derive(Clone, Copy, Debug)]
+struct Bound {
+    /// Bound-multiplier row in the compound vector.
+    row: usize,
+    /// Primal row of the coordinate it bounds.
+    var_row: usize,
+    lower: bool,
+    /// Where the bound sits.
+    limit: Number,
+    /// The slack the solve left, and the multiplier.
+    s_base: Number,
+    z_base: Number,
+    /// Whether the converged factor holds the coordinate on this bound. See
+    /// [`slack_exponents`].
+    held: bool,
+    /// The barrier level in natural units, `s · z` on the central path. See
+    /// [`BarrierIterate::natural_mu`].
+    mu: Number,
+}
+
+impl Bound {
+    /// The slack `x` leaves.
+    fn slack(&self, x: &[Number]) -> Number {
+        self.slack_at(x[self.var_row])
+    }
+
+    /// The slack at the coordinate value `v`.
+    fn slack_at(&self, v: Number) -> Number {
+        if self.lower {
+            v - self.limit
+        } else {
+            self.limit - v
+        }
+    }
+
+    /// The coordinate value at slack `s`.
+    fn at_slack(&self, s: Number) -> Number {
+        if self.lower {
+            self.limit + s
+        } else {
+            self.limit - s
+        }
+    }
+
+    /// The smallest slack floating point resolves here: a few units in the
+    /// last place of the bound and of the coordinate. It is a property of
+    /// the numbers and not a tolerance, and it is zero at a bound of zero
+    /// the coordinate sits on.
+    fn roundoff(&self) -> Number {
+        8.0 * Number::EPSILON * self.limit.abs().max(self.at_slack(self.s_base).abs())
+    }
+
+    /// How far inside the bound the corrector holds a coordinate it puts
+    /// back.
+    ///
+    /// A bound the solve held gets [`HELD_MARGIN`] of the slack it had. One
+    /// it did not hold starts from a slack of the variable's own size, and
+    /// gets [`FREE_MARGIN`] of that.
+    fn put_back_margin(&self) -> Number {
+        let share = if self.held { HELD_MARGIN } else { FREE_MARGIN };
+        (share * self.s_base).max(self.roundoff())
+    }
+
+    /// The largest slack at which a bound the solve held still counts as on
+    /// its limit.
+    fn reach(&self) -> Number {
+        (OFF_BOUND * self.s_base).max(self.roundoff())
+    }
+
+    /// Whether a multiplier `z` puts the coordinate on the bound: whether the
+    /// slack complementarity gives it, `mu / z`, is one the bound can have
+    /// while it is active.
+    fn active_with(&self, z: Number) -> bool {
+        let share = if self.held { SAME_BOUND } else { NEW_BOUND };
+        z > 0.0 && self.mu / z <= (share * self.s_base).max(self.roundoff())
+    }
+
+    /// A multiplier large enough to hold the coordinate on a bound the step
+    /// carried it `past`, where the step did `work` on the objective.
+    ///
+    /// Moving the coordinate the whole way, `D = s_base + past`, took at
+    /// most about that work, so its curvature is at most `work / D²`, and
+    /// bringing it back `past` takes a force of `past · work / D²`. That is
+    /// a scale and not a bound, since a coordinate can be tied to the
+    /// perturbation more tightly than to the objective, and
+    /// [`FORCE_MARGIN`] leaves room.
+    ///
+    /// The barrier's own multiplier at the put-back slack, `mu / s`, is
+    /// usually far above this. It is not where the solve ended at a very
+    /// small `mu`: at gh#1450's `c = 1e6` the engine multiplied the
+    /// objective by `5e9` and `mu` is `1.8e-19` in the model's units. The
+    /// bound then carried `3e-8` against a force of `3.1`, the operator let
+    /// the coordinate through it, and the first iteration was cut to
+    /// `1e-8` of its length.
+    fn holding_force(&self, past: Number, work: Number) -> Number {
+        let travel = self.s_base + past;
+        if past > 0.0 && travel > 0.0 {
+            FORCE_MARGIN * work * past / (travel * travel)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// How far the corrector moved each coordinate it put back inside a bound,
+/// by the bound's multiplier row.
+type PutBack = std::collections::HashMap<usize, Number>;
+
+// The thresholds below were measured over the corrected steps of
+// `corrector_ceiling.rs`, `notebook_calcs_over_engines.rs`,
+// `sens_resolve_oracle.rs`, `sens_invariance_legs.rs`,
+// `issue_1450_change_of_variables.rs`, `issue_828_capped_bound_multipliers.rs`
+// and `corrector_predicted_operator.rs`: about 11000 bounds, 2100 of them
+// with a multiplier estimate. Lengths are in base slacks.
+
+/// How many base slacks a held coordinate has to end from its bound to have
+/// left it, and how many the full step may land past it and still count as
+/// on it.
+///
+/// Measured: the ones that stay end at `3.4` or less and the ones that leave
+/// at `87` or more.
+const OFF_BOUND: Number = 10.0;
+/// See [`Bound::put_back_margin`].
+const HELD_MARGIN: Number = 1e-2;
+/// See [`Bound::put_back_margin`].
+const FREE_MARGIN: Number = 1e-10;
+/// See [`Bound::active_with`]. Measured: a held bound's estimate gives it a
+/// slack of `2.0` or less where it is positive, and nothing measured reaches
+/// the other side.
+const SAME_BOUND: Number = 100.0;
+/// See [`Bound::active_with`]. Measured: the estimate for a bound the step
+/// newly reaches gives it a slack of `1.9e-6` or less, or of `1.8e-2` or
+/// more, and a bound the step does not reach keeps `0.10` or more.
+const NEW_BOUND: Number = 1e-4;
+/// How far above its scale [`Bound::holding_force`] puts a multiplier. The
+/// force needed read `0.5` to `34` times the scale on gh#1450's model. Short
+/// of it the coordinate walks through its bound. Too large costs nothing
+/// until the multiplier is `1 / (1 - TAU) = 2000` times the force, where
+/// bringing it down in one iteration starts to cut the dual step.
+const FORCE_MARGIN: Number = 1e3;
+
+/// The bounds of a solve, read once at its converged point.
+///
+/// `base`, `lo` and `hi` are in natural units.
+fn bounds_at<E: BarrierIterate + ?Sized>(
+    bs: &E,
+    rows: &[BoundRow],
+    base: &[Number],
+    lo: &[Number],
+    hi: &[Number],
+) -> Option<Vec<Bound>> {
+    let exponents = slack_exponents(bs, rows, base, lo, hi)?;
+    Some(
+        rows.iter()
+            .zip(exponents)
+            .map(|(b, t)| {
+                let limit = if b.lower {
+                    lo[b.var_row]
+                } else {
+                    hi[b.var_row]
+                };
+                let x = base[b.var_row];
+                let (z_base, mu) = (base[b.row], bs.natural_mu(b.row));
+                let mut s_base = if b.lower { x - limit } else { limit - x };
+                if s_base <= 0.0 && z_base > 0.0 {
+                    // an engine that reports its point clipped onto the
+                    // bound: the slack its multiplier implies
+                    s_base = mu / z_base;
+                }
+                Bound {
+                    row: b.row,
+                    var_row: b.var_row,
+                    lower: b.lower,
+                    limit,
+                    s_base,
+                    z_base,
+                    held: t >= HELD_EXPONENT,
+                    mu,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Whether the full step `x + dx` carries the coordinate past its bound by
+/// too little to cut the step for. The iterate sits on such a bound, and
+/// the Newton step lands it a hair past because it linearizes `s · z = mu`
+/// around a slack of order `mu / z`.
+///
+/// A bound the base solve held may be past by [`Bound::reach`]. One the
+/// step newly brings onto its limit may be past by [`Bound::roundoff`]
+/// alone, which is where a landing on the limit itself reads when `mu / z`
+/// is below it, and otherwise keeps cutting the step: where the predictor
+/// hands over several such crossings the operator is the wrong system, and
+/// a full step on it moves the answer away from the re-solve while the
+/// residual falls (notebook 36, case B: `mode="linear"` went from 0.564
+/// uncorrected to 0.72 after one iteration when those bounds were exempted
+/// too).
+///
+/// A coordinate with exactly zero slack counts when the step points at its
+/// bound, however small the step. In floating point `x + dx` then equals
+/// the bound and the overshoot reads zero, and without this case the
+/// fraction-to-boundary rule returns a step length of zero for the whole
+/// iteration.
+fn grazes(b: &Bound, x: Number, dx: Number) -> bool {
+    let toward = if b.lower { dx < 0.0 } else { dx > 0.0 };
+    let past = -b.slack_at(x + dx);
+    let allowed = if b.held { b.reach() } else { b.roundoff() };
+    toward && past >= 0.0 && past <= allowed
+}
+
+/// Moves the coordinate of each bound the correction holds by what the
+/// bound's own complementarity row says, `z ds + s dz = mu - s z` with `z`
+/// and `s` on the left from `at`, the point the operator was assembled at.
+///
+/// The step satisfies that row already, unless the engine lowered `z / s` to
+/// what its factorization can represent. The coordinate then moves too far
+/// by the ratio of the two. On notebook 41's `purity_spec`, where `z / s` is
+/// 33 times over the ceiling, a slack that belongs at `1.0e-12` went to
+/// `3.5e-11` on one iteration and `1.1e-9` past the limit on the next.
+/// Neither length means anything to the model, but the overshoot cut every
+/// other coordinate to 0.03 of its step, and at `dq = -3` the correction
+/// stopped `5.6e-3` from the re-solve it now reaches to `4.6e-10`
+/// (`test_corrector_grazing_bound.py`).
+///
+/// `held` names the multiplier rows of the bounds the correction holds
+/// from the base point. A variable with two of them is left alone.
+fn follow_held_rows(
+    bounds: &[Bound],
+    held: &std::collections::HashSet<usize>,
+    at: &[Number],
+    iterate: &[Number],
+    dir: &mut [Number],
+) {
+    let on: Vec<&Bound> = bounds.iter().filter(|b| held.contains(&b.row)).collect();
+    let mut bounds_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for b in &on {
+        *bounds_of.entry(b.var_row).or_default() += 1;
+    }
+    for b in on {
+        let (s0, z0) = (b.slack(at), at[b.row]);
+        if bounds_of[&b.var_row] > 1 || !(z0 > 0.0) {
+            continue;
+        }
+        let ds = (b.mu - b.slack(iterate) * iterate[b.row] - s0 * dir[b.row]) / z0;
+        if ds.is_finite() {
+            dir[b.var_row] = if b.lower { ds } else { -ds };
+        }
+    }
+}
+
 /// The largest step from `val` along `dir` that keeps every entry of a
 /// positive quantity at or above `1 - TAU` of where it started.
 /// `skip` names entries to leave out, by position in `val`. A released
@@ -208,69 +526,6 @@ pub(crate) fn residual_at<E: BarrierIterate + ?Sized>(
 /// a positive quantity: `-TAU * 0 / d` is exactly zero, so leaving one
 /// in with a negative direction sets the step length to zero and
 /// freezes every other entry with it.
-/// How far inside its bound the corrector holds a coordinate it puts
-/// back, scaled to the coordinate's base value. A coordinate this close
-/// to its bound is on it, as far as the corrector is concerned: the
-/// predicted start is put back to it, and a step that would carry a
-/// coordinate past its bound by no more than this is a roundoff-scale
-/// crossing, not a change of the active set.
-fn put_back_margin(base_value: Number) -> Number {
-    1e-10 * (1.0 + base_value.abs())
-}
-
-/// Whether the base solve held this bound: its slack at the base point is
-/// gone, or its multiplier outweighs it. The same test [`pinned_rows`]
-/// reads to leave a bound the solve already held alone.
-fn held_at_base(
-    b: &crate::backsolver::BoundRow,
-    base: &[Number],
-    lo: &[Number],
-    hi: &[Number],
-) -> bool {
-    let i = b.var_row;
-    let s_base = if b.lower {
-        base[i] - lo[i]
-    } else {
-        hi[i] - base[i]
-    };
-    s_base <= 0.0 || base[b.row] / s_base > 1.0
-}
-
-/// Whether the full step `x + dx` carries a bound the base solve held past
-/// it by no more than [`put_back_margin`]. The iterate sits on such a
-/// bound, and the Newton step lands it a hair past because it linearizes
-/// `s · z = mu` around a slack of order `mu / z`.
-///
-/// A coordinate with exactly zero slack counts when the step points at its
-/// bound, however small the step. In floating point `x + dx` then equals
-/// the bound and the overshoot reads zero, and without this case the
-/// fraction-to-boundary rule returns a step length of zero for the whole
-/// iteration.
-///
-/// Only a held bound qualifies. A bound the step newly brings onto its
-/// limit keeps cutting the step: where the predictor hands over several
-/// such crossings the operator is the wrong system, and a full step on it
-/// moves the answer away from the re-solve while the residual falls
-/// (notebook 36, case B: `mode="linear"` went from 0.564 uncorrected to
-/// 0.72 after one iteration when those bounds were exempted too).
-fn grazes(
-    b: &crate::backsolver::BoundRow,
-    x: Number,
-    dx: Number,
-    base: &[Number],
-    lo: &[Number],
-    hi: &[Number],
-) -> bool {
-    let i = b.var_row;
-    let over = if b.lower {
-        lo[i] - (x + dx)
-    } else {
-        (x + dx) - hi[i]
-    };
-    let toward = if b.lower { dx < 0.0 } else { dx > 0.0 };
-    toward && over >= 0.0 && over <= put_back_margin(base[i]) && held_at_base(b, base, lo, hi)
-}
-
 fn fraction_to_boundary(val: &[Number], dir: &[Number], skip: &[usize]) -> Number {
     let mut a = 1.0;
     for (k, (&v, &d)) in val.iter().zip(dir).enumerate() {
@@ -284,33 +539,20 @@ fn fraction_to_boundary(val: &[Number], dir: &[Number], skip: &[usize]) -> Numbe
     a.max(0.0)
 }
 
-/// The slacks a primal point sits at, per bound row, and the direction
-/// those slacks move under a primal direction.
-///
-/// The bound rows carry the variable each one constrains and its side,
-/// which is what turns a primal vector into the per-bound quantity the
-/// fraction rule needs.
+/// The slacks a primal point sits at, per bound, and the direction those
+/// slacks move under a primal direction.
 fn slacks_and_directions(
-    rows: &[crate::backsolver::BoundRow],
+    bounds: &[Bound],
     x: &[Number],
     dx: &[Number],
-    lo: &[Number],
-    hi: &[Number],
-    lower: bool,
 ) -> (Vec<Number>, Vec<Number>) {
-    let mut s = Vec::new();
-    let mut ds = Vec::new();
-    for b in rows.iter().filter(|b| b.lower == lower) {
-        let i = b.var_row;
-        if lower {
-            s.push(x[i] - lo[i]);
-            ds.push(dx[i]);
-        } else {
-            s.push(hi[i] - x[i]);
-            ds.push(-dx[i]);
-        }
-    }
-    (s, ds)
+    bounds
+        .iter()
+        .map(|b| {
+            let d = dx[b.var_row];
+            (b.slack(x), if b.lower { d } else { -d })
+        })
+        .unzip()
 }
 
 /// The bounds the step takes out of the active set.
@@ -325,38 +567,18 @@ fn slacks_and_directions(
 ///
 /// Which bounds those are is the predictor's answer, read off the step
 /// it produced rather than decided here. A bound is released when the
-/// solve held it, meaning its barrier diagonal is above one, and the
-/// step carries the variable off it by more than roundoff. Reading the
+/// solve held it and the step ends the variable more than
+/// [`Bound::reach`] from it. Reading the
 /// primal endpoint works for every mode: `fix_relax` and `path` have
 /// already applied their releases by the time the step is handed over,
 /// and the plain step shows the same crossing in the coordinate it
 /// carries past the bound.
-fn released_rows(
-    rows: &[crate::backsolver::BoundRow],
-    base: &[Number],
-    end: &[Number],
-    lo: &[Number],
-    hi: &[Number],
-) -> Vec<usize> {
-    let mut out = Vec::new();
-    for b in rows {
-        let i = b.var_row;
-        let (s_base, s_end) = if b.lower {
-            (base[i] - lo[i], end[i] - lo[i])
-        } else {
-            (hi[i] - base[i], hi[i] - end[i])
-        };
-        let z_base = base[b.row];
-        if s_base <= 0.0 || z_base / s_base <= 1.0 {
-            continue; // the solve did not hold this bound
-        }
-        // Off the bound by more than the slack it sat at, and by more
-        // than roundoff against the variable's own size.
-        if s_end > 10.0 * s_base && s_end > 1e-9 * (1.0 + base[i].abs()) {
-            out.push(b.row);
-        }
-    }
-    out
+fn released_rows(bounds: &[Bound], end: &[Number]) -> Vec<usize> {
+    bounds
+        .iter()
+        .filter(|b| b.held && b.s_base > 0.0 && b.slack(end) > b.reach())
+        .map(|b| b.row)
+        .collect()
 }
 
 /// Give a bound the step holds a working multiplier back, where the step
@@ -373,11 +595,11 @@ fn released_rows(
 /// The barrier diagonal is built from the predicted multipliers, `z / s`.
 /// A step that holds a bound can still carry its multiplier through zero:
 /// the multipliers are a linear extrapolation over the whole perturbation.
-/// Floored at the positivity limit, such a multiplier leaves a bound the predictor decided
-/// to hold with next to no stiffness, and the iterations walk the variable
-/// off it while the residual falls (gh#1443: notebook 36 at 10 percent,
-/// `v1[8]` held at 0.1667 by the step and by a re-solve, corrected to
-/// 0.2230). The base multiplier is what the solve held the bound with, so
+/// Floored at the positivity limit, such a multiplier leaves a bound the
+/// predictor decided to hold with next to no stiffness, and the iterations
+/// walk the variable off it while the residual falls (gh#1443: notebook 36
+/// at 10 percent, `v1[8]` held at 0.1667 by the step and by a re-solve,
+/// corrected to 0.2230). The base multiplier is what the solve held the bound with, so
 /// the predictor's decision and the operator agree again, and the
 /// iterations are free to move it from there.
 ///
@@ -400,30 +622,17 @@ fn released_rows(
 /// stays held, and `mode="fix_relax"` or `mode="path"` is what applies it.
 /// The two cases look the same from here, and the predictor's decision is the
 /// only information there is to separate them.
-fn hold_what_the_step_holds(
-    rows: &[crate::backsolver::BoundRow],
-    base: &[Number],
-    iterate: &mut [Number],
-    lo: &[Number],
-    hi: &[Number],
-    mu: Number,
-) {
-    let released: std::collections::HashSet<usize> = released_rows(rows, base, iterate, lo, hi)
-        .into_iter()
-        .collect();
-    for b in rows {
-        let i = b.var_row;
-        let s = if b.lower {
-            iterate[i] - lo[i]
-        } else {
-            hi[i] - iterate[i]
-        };
-        if iterate[b.row] < -Z_SIGN_RTOL * base[b.row]
+fn hold_what_the_step_holds(bounds: &[Bound], iterate: &mut [Number]) {
+    let released: std::collections::HashSet<usize> =
+        released_rows(bounds, iterate).into_iter().collect();
+    for b in bounds {
+        let s = b.slack(iterate);
+        if iterate[b.row] < -Z_SIGN_RTOL * b.z_base
             && s > 0.0
-            && held_at_base(b, base, lo, hi)
+            && b.held
             && !released.contains(&b.row)
         {
-            iterate[b.row] = base[b.row].min(mu / s);
+            iterate[b.row] = b.z_base.min(b.mu / s);
         }
     }
 }
@@ -441,29 +650,20 @@ fn hold_what_the_step_holds(
 /// The stiffness a bound at slack `s` carries is `mu / s²`, which is
 /// what the barrier itself would assign there, so that is what goes on
 /// the diagonal. The variable sits at the margin the start put it at.
-fn pinned_rows(
-    rows: &[crate::backsolver::BoundRow],
-    base: &[Number],
-    end: &[Number],
-    lo: &[Number],
-    hi: &[Number],
-    mu: Number,
-) -> Vec<(usize, Number)> {
+///
+/// The stiffness is in natural units, like the slack it comes from. The
+/// caller takes it into the engine frame for
+/// [`BarrierIterate::corrector_operator`].
+fn pinned_rows(bounds: &[Bound], end: &[Number], put_back: &PutBack) -> Vec<(usize, Number)> {
     let mut out = Vec::new();
-    for b in rows {
-        let i = b.var_row;
-        let (s_base, s_end) = if b.lower {
-            (base[i] - lo[i], end[i] - lo[i])
-        } else {
-            (hi[i] - base[i], hi[i] - end[i])
-        };
-        let z_base = base[b.row];
-        if s_base <= 0.0 || z_base / s_base > 1.0 {
+    for b in bounds {
+        if b.held {
             continue; // the solve already held this bound
         }
+        let s = b.slack(end);
         // On the bound now, and it was not before.
-        if s_end > 0.0 && s_end < 0.1 * s_base && s_end < 1e-6 * (1.0 + base[i].abs()) {
-            out.push((i, mu / (s_end * s_end)));
+        if s > 0.0 && (put_back.contains_key(&b.row) || s < NEW_BOUND * b.s_base) {
+            out.push((b.var_row, b.mu / (s * s)));
         }
     }
     out
@@ -478,21 +678,10 @@ fn pinned_rows(
 /// places the solver does not: the multipliers arrive from the
 /// predictor, extrapolated across the whole perturbation and never
 /// passed through this, and each iteration produces new ones.
-fn clamp_multipliers(
-    rows: &[crate::backsolver::BoundRow],
-    iterate: &mut [Number],
-    lo: &[Number],
-    hi: &[Number],
-    mu: Number,
-) {
+fn clamp_multipliers(bounds: &[Bound], iterate: &mut [Number]) {
     const KAPPA_SIGMA: Number = 1e10;
-    for b in rows {
-        let i = b.var_row;
-        let s = if b.lower {
-            iterate[i] - lo[i]
-        } else {
-            hi[i] - iterate[i]
-        };
+    for b in bounds {
+        let s = b.slack(iterate);
         if s <= 0.0 || !s.is_finite() {
             continue;
         }
@@ -500,7 +689,7 @@ fn clamp_multipliers(
         if *z <= 0.0 {
             continue; // released, and held there deliberately
         }
-        *z = z.clamp(mu / (KAPPA_SIGMA * s), KAPPA_SIGMA * mu / s);
+        *z = z.clamp(b.mu / (KAPPA_SIGMA * s), KAPPA_SIGMA * b.mu / s);
     }
 }
 
@@ -523,13 +712,14 @@ fn clamp_multipliers(
 ///
 /// The estimate replaces the multiplier where the bound can be active
 /// with it, which is where the slack that complementarity gives, `mu / z`,
-/// is small enough to count as on the limit. A smaller or negative
-/// estimate says that the bound is weakly active or should leave the
-/// active set. The corrector does not decide that. A bound that was active
+/// is small enough to count as on the limit ([`Bound::active_with`]). A
+/// smaller or negative estimate says that the bound is weakly active or
+/// should leave the active set. The corrector does not decide that. A bound that was active
 /// at the base point then keeps the multiplier
 /// [`hold_what_the_step_holds`] left it, and a bound the step newly
 /// brings onto its limit gets at least `mu / s`, the multiplier the
-/// barrier problem assigns at its slack.
+/// barrier problem assigns at its slack, and at least what holds it there
+/// against a step that did `work` ([`Bound::holding_force`]).
 ///
 /// A coordinate the corrector put back sits at the put-back margin, which
 /// is the corrector's own choice of slack. With the multiplier known,
@@ -537,57 +727,40 @@ fn clamp_multipliers(
 /// there when that is further inside the bound than the margin. Left at
 /// the margin, the first iteration moves the multiplier to fit the slack,
 /// and the stationarity row then loses what the estimate gave it. The
-/// coordinate never moves closer to the bound than the margin: the
-/// step-length rule reads a crossing of up to the margin as roundoff
-/// ([`grazes`]), and from a smaller slack an ordinary Newton step crosses
-/// by more than that and cuts the whole step (notebook 41's reactor,
-/// `mu / z = 1e-12` against a margin of `1e-10`, stopped at the fourth
-/// iteration). A slack the step itself produced stays where the step put
-/// it.
+/// coordinate never moves closer to the bound than the margin. A slack
+/// the step itself produced stays where the step put it.
 ///
 /// `released` names the multiplier rows the step takes out of the active
 /// set, which stay at zero, `pinned` the primal rows the step brings onto
-/// a bound, and `put_back` the multiplier rows of the bounds whose
-/// coordinate the corrector put back. A variable with both of its bounds
+/// a bound, and `put_back` the bounds whose coordinate the corrector put
+/// back, with how far. A variable with both of its bounds
 /// in the active set is skipped, since one row cannot determine two
 /// multipliers.
 #[allow(clippy::too_many_arguments)]
 fn estimate_active_multipliers(
-    rows: &[crate::backsolver::BoundRow],
-    base: &[Number],
+    bounds: &[Bound],
     at: &[Number],
     iterate: &mut [Number],
     resid: &[Number],
     factor: Option<&[Number]>,
-    lo: &[Number],
-    hi: &[Number],
-    mu: Number,
     released: &[usize],
     pinned: &[(usize, Number)],
-    put_back: &std::collections::HashSet<usize>,
+    put_back: &PutBack,
+    work: Number,
 ) {
     use std::collections::{HashMap, HashSet};
     let released: HashSet<usize> = released.iter().copied().collect();
     let pinned: HashSet<usize> = pinned.iter().map(|&(i, _)| i).collect();
-    let slack = |b: &crate::backsolver::BoundRow, x: &[Number]| {
-        if b.lower {
-            x[b.var_row] - lo[b.var_row]
-        } else {
-            hi[b.var_row] - x[b.var_row]
-        }
-    };
-    // Close enough to its limit to count as on it, the test `pinned_rows`
-    // applies to the step's endpoint.
-    let on_bound = |i: usize| 1e-6 * (1.0 + base[i].abs());
-    let active: Vec<crate::backsolver::BoundRow> = rows
+    let active: Vec<Bound> = bounds
         .iter()
         .filter(|b| !released.contains(&b.row))
         .filter(|b| {
-            let s = slack(b, iterate);
+            let s = b.slack(iterate);
             s > 0.0
                 && s.is_finite()
-                && (held_at_base(b, base, lo, hi)
-                    || (pinned.contains(&b.var_row) && s < on_bound(b.var_row)))
+                && (b.held
+                    || (pinned.contains(&b.var_row)
+                        && (put_back.contains_key(&b.row) || s < NEW_BOUND * b.s_base)))
         })
         .copied()
         .collect();
@@ -603,20 +776,61 @@ fn estimate_active_multipliers(
         let f = factor.map_or(1.0, |f| f[b.row]);
         let shift = if b.lower { resid[i] } else { -resid[i] };
         let estimate = at[b.row] + shift * f;
-        // The bound can be active with this multiplier when the slack
-        // complementarity gives it, `mu / z`, still counts as on the limit.
-        if estimate > 0.0 && mu / estimate <= on_bound(i) {
+        if b.active_with(estimate) {
             iterate[b.row] = estimate;
-            let s_new = mu / estimate;
-            if put_back.contains(&b.row) && s_new > slack(b, iterate) {
-                iterate[i] = if b.lower {
-                    lo[i] + s_new
-                } else {
-                    hi[i] - s_new
-                };
+            let s_new = b.mu / estimate;
+            if put_back.contains_key(&b.row) && s_new > b.slack(iterate) {
+                iterate[i] = b.at_slack(s_new);
             }
-        } else if !held_at_base(b, base, lo, hi) {
-            iterate[b.row] = estimate.max(mu / slack(b, iterate));
+        } else if !b.held {
+            let past = put_back.get(&b.row).copied().unwrap_or(0.0);
+            iterate[b.row] = estimate
+                .max(b.mu / b.slack(iterate))
+                .max(b.holding_force(past, work));
+        }
+    }
+}
+
+/// Gives each variable on an active bound the multiplier that closes its
+/// stationarity row, and moves the error into the complementarity row, where
+/// it is `s` times as large.
+///
+/// The row is linear in the bound's own multiplier and nothing else reads
+/// that multiplier, so no function of the model is evaluated again: `resid`,
+/// the residual at `iterate`, is updated in place. The iterations measure
+/// their progress by the largest entry of `resid`, whose rows carry
+/// different units. In a stationarity row the unit is the objective's over
+/// the variable's, and with a variable in units `1e6` times larger an error
+/// that only moves its multiplier in the eleventh digit outweighed every
+/// other row and ended the iterations on the point before (gh#1450).
+///
+/// `active` names the rows of the bounds the correction holds. A row whose
+/// multiplier would not come out positive is left alone, since its bound is
+/// asking to leave, and so is a variable with two bounds in the set.
+fn close_active_rows(
+    bounds: &[Bound],
+    active: &std::collections::HashSet<usize>,
+    iterate: &mut [Number],
+    resid: &mut [Number],
+    factors: Option<(&[Number], &[Number])>,
+) {
+    let on: Vec<&Bound> = bounds.iter().filter(|b| active.contains(&b.row)).collect();
+    let mut bounds_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for b in &on {
+        *bounds_of.entry(b.var_row).or_default() += 1;
+    }
+    for b in on {
+        let r = resid[b.var_row];
+        let s = b.slack(iterate);
+        if bounds_of[&b.var_row] > 1 || !r.is_finite() || !(s > 0.0) {
+            continue;
+        }
+        let (e, f) = factors.map_or((1.0, 1.0), |(e, f)| (e[b.row], f[b.row]));
+        let dz = if b.lower { r * f } else { -r * f };
+        if iterate[b.row] + dz > 0.0 {
+            iterate[b.row] += dz;
+            resid[b.var_row] = 0.0;
+            resid[b.row] += e * s * dz;
         }
     }
 }
@@ -629,31 +843,23 @@ fn estimate_active_multipliers(
 /// carries that term itself. Adding `mu / s^2` on top doubles the
 /// stiffness, and the chord iteration then converges linearly at a rate
 /// near one half.
-fn reduce_pinned_terms(
-    rows: &[crate::backsolver::BoundRow],
-    iterate: &[Number],
-    pinned: &mut [(usize, Number)],
-    lo: &[Number],
-    hi: &[Number],
-    mu: Number,
-) {
+fn reduce_pinned_terms(bounds: &[Bound], iterate: &[Number], pinned: &mut [(usize, Number)]) {
     for p in pinned.iter_mut() {
-        let i = p.0;
         let mut own: Number = 0.0;
+        let mut term = 0.0;
         let mut s_min = Number::INFINITY;
-        for b in rows.iter().filter(|b| b.var_row == i) {
-            let s = if b.lower {
-                iterate[i] - lo[i]
-            } else {
-                hi[i] - iterate[i]
-            };
+        for b in bounds.iter().filter(|b| b.var_row == p.0) {
+            let s = b.slack(iterate);
             if s > 0.0 {
                 own = own.max(iterate[b.row] / s);
-                s_min = s_min.min(s);
+                if s < s_min {
+                    s_min = s;
+                    term = b.mu / (s * s);
+                }
             }
         }
         if s_min.is_finite() {
-            p.1 = (mu / (s_min * s_min) - own).max(0.0);
+            p.1 = (term - own).max(0.0);
         }
     }
 }
@@ -768,32 +974,29 @@ pub fn run<E: BarrierIterate + ?Sized>(
         Some(f) => base_scaled.iter().zip(f).map(|(&v, &s)| v * s).collect(),
     };
     let base = &base[..];
+    let bounds = bounds_at(bs, &rows, base, lo, hi).ok_or(CorrectorError::Backsolve)?;
     let mut iterate: Vec<Number> = base.iter().zip(start).map(|(&b, &s)| b + s).collect();
-    // The multiplier rows of the bounds whose coordinate this moves.
-    let mut put_back = std::collections::HashSet::new();
-    for b in &rows {
-        let i = b.var_row;
-        let margin = put_back_margin(base[i]);
-        let inside = if b.lower {
-            iterate[i].max(lo[i] + margin)
-        } else {
-            iterate[i].min(hi[i] - margin)
-        };
-        if inside != iterate[i] {
-            put_back.insert(b.row);
-            iterate[i] = inside;
+    let mut put_back = PutBack::new();
+    for b in &bounds {
+        let margin = b.put_back_margin();
+        // Not `slack < margin`: a coordinate that is not a number goes back
+        // inside its box too.
+        let slack = b.slack(&iterate);
+        if !(slack >= margin) {
+            put_back.insert(b.row, margin - slack);
+            iterate[b.var_row] = b.at_slack(margin);
         }
     }
     // The step as handed in, for the baseline the report is measured
     // against. The iterations start from `iterate`, which differs from it
     // in the multipliers `hold_what_the_step_holds` carries over.
     let mut handed = iterate.clone();
-    hold_what_the_step_holds(&rows, base, &mut iterate, lo, hi, mu);
+    hold_what_the_step_holds(&bounds, &mut iterate);
     for v in [&mut handed, &mut iterate] {
         for z in v[off[4]..off[8]].iter_mut() {
-            *z = z.max(1e-12);
+            *z = z.max(Number::MIN_POSITIVE);
         }
-        clamp_multipliers(&rows, v, lo, hi, mu);
+        clamp_multipliers(&bounds, v);
     }
 
     // The bounds the step takes out of the active set, decided once
@@ -801,8 +1004,8 @@ pub fn run<E: BarrierIterate + ?Sized>(
     // of the operator, their multipliers are held at zero, and their
     // complementarity rows leave the system, which is what an inactive
     // bound means. Every other row carries the predicted point's own term.
-    let released = released_rows(&rows, base, &iterate, lo, hi);
-    let mut pinned = pinned_rows(&rows, base, &iterate, lo, hi, mu);
+    let released = released_rows(&bounds, &iterate);
+    let mut pinned = pinned_rows(&bounds, &iterate, &put_back);
     for &r in &released {
         handed[r] = 0.0;
         iterate[r] = 0.0;
@@ -838,6 +1041,8 @@ pub fn run<E: BarrierIterate + ?Sized>(
         ));
     }
 
+    let handed_resid = resid.clone();
+
     // The multipliers of the bounds the step keeps or puts on their
     // limits, from the stationarity rows of their variables. The residual
     // of the handed step serves: a stationarity row is linear in the
@@ -846,22 +1051,35 @@ pub fn run<E: BarrierIterate + ?Sized>(
     // A budget of zero measures the caller's step, so it keeps the
     // multipliers that step came with.
     if max_iter > 0 {
+        // What the perturbation did to the objective to second order, the
+        // moved right-hand sides against the change of their multipliers.
+        // `deltas` are in the engine's scaled block and `start` is natural.
+        let work: Number = pin_rows
+            .iter()
+            .zip(deltas)
+            .map(|(&r, &d)| d / bs.scaled_rhs_factor().map_or(1.0, |e| e[r]) * start[r])
+            .sum();
         estimate_active_multipliers(
-            &rows,
-            base,
+            &bounds,
             &handed,
             &mut iterate,
             &resid,
             bs.natural_units_factor(),
-            lo,
-            hi,
-            mu,
             &released,
             &pinned,
             &put_back,
+            work.abs(),
         );
-        clamp_multipliers(&rows, &mut iterate, lo, hi, mu);
-        reduce_pinned_terms(&rows, &iterate, &mut pinned, lo, hi, mu);
+        clamp_multipliers(&bounds, &mut iterate);
+        reduce_pinned_terms(&bounds, &iterate, &mut pinned);
+    }
+    // The stiffness of a pin was formed from natural slacks and multipliers,
+    // and the operator takes it in the engine frame. `K̃ = E K F` there, row
+    // by row and column by column, so a diagonal entry takes both factors.
+    if let (Some(e), Some(f)) = (bs.scaled_rhs_factor(), bs.natural_units_factor()) {
+        for (i, add) in pinned.iter_mut() {
+            *add *= e[*i] * f[*i];
+        }
     }
     // The operator is assembled at the PREDICTED point: the Hessian and
     // the constraint Jacobians at the stepped point with the step's own
@@ -882,6 +1100,7 @@ pub fn run<E: BarrierIterate + ?Sized>(
         .corrector_operator(&iterate, &pinned, exact_hessian)
         .map_err(CorrectorError::Failed)?;
     let solve = |rhs: &[Number], lhs: &mut [Number]| -> bool { op.solve(rhs, lhs) };
+    let assembled_at = iterate.clone();
 
     let mut best_residual = initial_residual;
     if handed != iterate {
@@ -890,12 +1109,37 @@ pub fn run<E: BarrierIterate + ?Sized>(
         best_residual = norm(&resid);
     }
     let mut best = iterate.clone();
+    let mut best_resid = resid.clone();
+    let work = |resid: &[Number], points: &[&[Number]]| {
+        work_norm(resid, bs.scaled_rhs_factor(), base, points, off[4])
+    };
     let mut iterations = 0usize;
     let mut converged = false;
 
     // The released rows as positions inside the dual slice the fraction
     // rule reads, since they are held at zero and must not bound it.
     let released_dual: Vec<usize> = released.iter().map(|&r| r - off[4]).collect();
+
+    // The multiplier rows of the bounds the correction holds: the ones the
+    // step keeps, and the ones it newly brings onto their limits.
+    let active: std::collections::HashSet<usize> = bounds
+        .iter()
+        .filter(|b| {
+            if b.held {
+                !released.contains(&b.row)
+            } else {
+                b.slack(&iterate) < NEW_BOUND * b.s_base
+                    && pinned.iter().any(|&(i, _)| i == b.var_row)
+            }
+        })
+        .map(|b| b.row)
+        .collect();
+    let kept: std::collections::HashSet<usize> = bounds
+        .iter()
+        .filter(|b| b.held && active.contains(&b.row))
+        .map(|b| b.row)
+        .collect();
+    let factors = bs.scaled_rhs_factor().zip(bs.natural_units_factor());
 
     let mut rhs = vec![0.0; dim];
     let mut dir = vec![0.0; dim];
@@ -923,6 +1167,7 @@ pub fn run<E: BarrierIterate + ?Sized>(
             return Err(CorrectorError::Backsolve);
         }
         iterations += 1;
+        follow_held_rows(&bounds, &kept, &assembled_at, &iterate, &mut dir);
 
         // The whole primal prefix, not just `x`: a bound row's
         // `var_row` reaches into the `s` block when the limit is
@@ -930,43 +1175,30 @@ pub fn run<E: BarrierIterate + ?Sized>(
         // `bound_context` span the same (x, s) prefix (gh#928).
         // Truncating at `n_x` would index past the end for those rows.
         //
-        // A bound the base solve held, which the full step only grazes --
-        // carries past by no more than the put-back margin -- does not cut
-        // the step. The iterate sits on it, with a slack of order `mu / z`
-        // that the linearized `s · z = mu` lands a hair past zero. Letting it set `alpha_p` shortens EVERY primal
-        // coordinate while the duals take the full step, and the mismatch
-        // lands in stationarity: on notebook 41's process model a held
-        // row cut the second step to 0.953, stationarity rose 1.04 ->
-        // 2.21, and the loop stopped there with the plan $0.71/h off a
-        // re-solve it otherwise reaches to $0.013/h. That surfaced when
+        // A bound the full step only grazes does not cut the step. The
+        // coordinate sits on it, with a slack of order `mu / z` that the
+        // linearized `s · z = mu` lands a hair past zero. Letting it set
+        // `alpha_p` shortens EVERY primal coordinate while the duals take
+        // the full step, and the mismatch lands in stationarity: on
+        // notebook 41's process model a held row cut the second step to
+        // 0.953, stationarity rose 1.04 -> 2.21, and the loop stopped
+        // there with the plan $0.71/h off a re-solve it otherwise reaches
+        // to $0.013/h. That surfaced when
         // gh#928 brought constraint-row limits into `rows`, and a held
         // variable bound reaches the same branch (`corrector_ceiling.rs`).
         // The grazing coordinate is held back on its own, by its own
         // fraction to the boundary, below. Any other bound the step
         // reaches still cuts the whole step, so no limit is walked past.
-        let grazing: Vec<(usize, bool, Number)> = rows
+        let (grazing, cutting): (Vec<Bound>, Vec<Bound>) = bounds
             .iter()
-            .filter(|b| grazes(b, iterate[b.var_row], dir[b.var_row], base, lo, hi))
-            .map(|b| {
-                let i = b.var_row;
-                let slack = if b.lower {
-                    iterate[i] - lo[i]
-                } else {
-                    hi[i] - iterate[i]
-                };
-                (i, b.lower, slack)
-            })
+            .partition(|b| grazes(b, iterate[b.var_row], dir[b.var_row]));
+        // Each one's slack before the step, which its floor is a share of.
+        let grazing: Vec<(Bound, Number)> = grazing
+            .into_iter()
+            .map(|b| (b, b.slack(&iterate)))
             .collect();
-        let cutting: Vec<crate::backsolver::BoundRow> = rows
-            .iter()
-            .filter(|b| !grazes(b, iterate[b.var_row], dir[b.var_row], base, lo, hi))
-            .copied()
-            .collect();
-        let (sl, dsl) = slacks_and_directions(&cutting, &iterate[..n_p], &dir[..n_p], lo, hi, true);
-        let (su, dsu) =
-            slacks_and_directions(&cutting, &iterate[..n_p], &dir[..n_p], lo, hi, false);
-        let alpha_p =
-            fraction_to_boundary(&sl, &dsl, &[]).min(fraction_to_boundary(&su, &dsu, &[]));
+        let (s, ds) = slacks_and_directions(&cutting, &iterate[..n_p], &dir[..n_p]);
+        let alpha_p = fraction_to_boundary(&s, &ds, &[]);
         let alpha_d = fraction_to_boundary(
             &iterate[off[4]..off[8]],
             &dir[off[4]..off[8]],
@@ -977,17 +1209,17 @@ pub fn run<E: BarrierIterate + ?Sized>(
             iterate[i] += alpha_p * dir[i];
         }
         // Each grazing coordinate keeps the fraction of its own slack the
-        // global rule would have kept, and no more is cut.
-        for &(i, lower, slack) in &grazing {
-            let floor = (1.0 - TAU) * slack;
-            if lower {
-                iterate[i] = iterate[i].max(lo[i] + floor);
-            } else {
-                iterate[i] = iterate[i].min(hi[i] - floor);
+        // global rule would have kept, and no more is cut. It keeps a slack
+        // floating point can resolve, too: at a slack of zero the
+        // complementarity row holds the multiplier where it is.
+        for (b, slack) in &grazing {
+            let floor = ((1.0 - TAU) * slack).max(b.roundoff());
+            if b.slack(&iterate) < floor {
+                iterate[b.var_row] = b.at_slack(floor);
             }
         }
         for i in off[4]..off[8] {
-            iterate[i] = (iterate[i] + alpha_d * dir[i]).max(1e-14);
+            iterate[i] = (iterate[i] + alpha_d * dir[i]).max(Number::MIN_POSITIVE);
         }
         // A released multiplier stays at zero: the bound is out of the
         // active set for the whole correction, not something the
@@ -995,13 +1227,22 @@ pub fn run<E: BarrierIterate + ?Sized>(
         for &r in &released {
             iterate[r] = 0.0;
         }
-        clamp_multipliers(&rows, &mut iterate, lo, hi, mu);
+        clamp_multipliers(&bounds, &mut iterate);
 
         residual_at(bs, &iterate, pin_rows, deltas, mu, &mut resid)?;
         clear(&mut resid);
+        close_active_rows(&bounds, &active, &mut iterate, &mut resid, factors);
+        // The largest entry alone is not a measure of progress, since its
+        // row changes with the units. On notebook 41's model at `dq = -3`
+        // the second iteration takes it from 11.6 to 11.1. With one flow in
+        // other units it rises instead, and ending the loop there left the
+        // answer `4.7e-3` from the re-solve (gh#1450). An iteration has to
+        // fail by both measures to end the loop.
         let now = norm(&resid);
-        if now < best_residual {
+        let points: [&[Number]; 3] = [&handed, &best, &iterate];
+        if now < best_residual || work(&resid, &points) < work(&best_resid, &points) {
             best_residual = now;
+            best_resid.copy_from_slice(&resid);
             best.copy_from_slice(&iterate);
         } else {
             // An iteration that did not improve on the best residual
@@ -1012,17 +1253,25 @@ pub fn run<E: BarrierIterate + ?Sized>(
         }
     }
 
+    // the returned point's residual, split by what each block means below
+    residual_at(bs, &best, pin_rows, deltas, mu, &mut resid)?;
+    clear(&mut resid);
+
     // Iterations that started from carried multipliers can end worse than
     // the step handed in. The caller then gets that step back. A NaN best
     // residual cannot reach here: `residual_norm` maps it to infinity.
-    if best_residual >= initial_residual {
+    // See [`CorrectorReport::reduction`] for the two ratios.
+    let mut reduction = share(best_residual, initial_residual);
+    if iterations > 0 && best_residual.is_finite() {
+        let points: [&[Number]; 2] = [&handed, &best];
+        reduction = reduction.min(share(work(&resid, &points), work(&handed_resid, &points)));
+    }
+    if reduction >= 1.0 {
         best_residual = initial_residual;
         best.copy_from_slice(&handed);
+        resid.copy_from_slice(&handed_resid);
     }
 
-    // the returned point's residual, split by what each block means
-    residual_at(bs, &best, pin_rows, deltas, mu, &mut resid)?;
-    clear(&mut resid);
     let part = |a: usize, b: usize| norm(&resid[off[a]..off[b]]);
     let (stationarity, feasibility, complementarity) = (part(0, 2), part(2, 4), part(4, 8));
 
@@ -1048,6 +1297,7 @@ pub fn run<E: BarrierIterate + ?Sized>(
             iterations,
             residual: best_residual,
             initial_residual,
+            reduction,
             converged,
             released: released.len(),
             pinned: pinned.len(),
@@ -1061,7 +1311,6 @@ pub fn run<E: BarrierIterate + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backsolver::BoundRow;
 
     const MU: Number = 1e-8;
 
@@ -1094,22 +1343,36 @@ mod tests {
         assert!(!beats_the_best_seen);
     }
 
+    /// A bound at `limit` whose base slack is `s_base`.
+    fn bound(
+        (row, var_row, lower): (usize, usize, bool),
+        limit: Number,
+        s_base: Number,
+        z_base: Number,
+        held: bool,
+        mu: Number,
+    ) -> Bound {
+        Bound {
+            row,
+            var_row,
+            lower,
+            limit,
+            s_base,
+            z_base,
+            held,
+            mu,
+        }
+    }
+
     /// `hold_what_the_step_holds`, one branch per case, on one lower bound
     /// on `x0` that the base solve held: slack `1e-3`, multiplier `10`,
-    /// so `z / s = 1e4` and, at `mu = 1e-2`, the multiplier is `mu / s`.
+    /// at `mu = 1e-2`, so the multiplier is `mu / s`.
     /// The suites reach only the capped case (gh#1445 review), so the
     /// rest are pinned here.
     fn hold_at(x0: Number, z0: Number) -> Number {
-        let rows = [BoundRow {
-            row: 2,
-            var_row: 0,
-            lower: true,
-        }];
-        let base = [1e-3, 0.0, 10.0, 0.0];
+        let bounds = [bound((2, 0, true), 0.0, 1e-3, 10.0, true, 1e-2)];
         let mut it = [x0, 0.0, z0, 0.0];
-        let lo = [0.0, Number::NEG_INFINITY];
-        let hi = [Number::INFINITY, Number::INFINITY];
-        hold_what_the_step_holds(&rows, &base, &mut it, &lo, &hi, 1e-2);
+        hold_what_the_step_holds(&bounds, &mut it);
         it[2]
     }
 
@@ -1137,21 +1400,24 @@ mod tests {
         assert_eq!(hold_at(0.1, -0.1), -0.1);
     }
 
-    /// Two variables, one bound row each: a lower bound on `x0` and an
-    /// upper bound on `x1`. The compound layout puts the multipliers
-    /// after the primal block, which is all `clamp_multipliers` needs.
-    fn rows() -> Vec<BoundRow> {
-        vec![
-            BoundRow {
-                row: 2,
-                var_row: 0,
-                lower: true,
-            },
-            BoundRow {
-                row: 3,
-                var_row: 1,
-                lower: false,
-            },
+    #[test]
+    fn a_bound_the_solve_did_not_hold_carries_nothing() {
+        let bounds = [bound((2, 0, true), 0.0, 1e-3, 10.0, false, 1e-2)];
+        let mut it = [2e-3, 0.0, -0.1, 0.0];
+        hold_what_the_step_holds(&bounds, &mut it);
+        assert_eq!(it[2], -0.1);
+    }
+
+    /// Two variables, one bound row each: a lower bound of 0 on `x0` and an
+    /// upper bound of 10 on `x1`. The solve left `x0` on its bound, slack
+    /// `1e-9` against a multiplier of `9`, and `x1` one unit inside its own
+    /// with a multiplier of `1e-8`. The compound layout puts the
+    /// multipliers after the primal block, which is all these functions
+    /// need.
+    fn bounds() -> [Bound; 2] {
+        [
+            bound((2, 0, true), 0.0, 1e-9, 9.0, true, MU),
+            bound((3, 1, false), HI1, 1.0, 1e-8, false, MU),
         ]
     }
 
@@ -1161,13 +1427,12 @@ mod tests {
         vec![1.0, 9.0, z0, z1]
     }
 
-    const LO: [Number; 2] = [0.0, 0.0];
-    const HI: [Number; 2] = [10.0, 10.0];
+    const HI1: Number = 10.0;
 
     #[test]
     fn a_multiplier_inside_the_band_is_left_alone() {
         let mut it = iterate(1.0, 2.0);
-        clamp_multipliers(&rows(), &mut it, &LO, &HI, MU);
+        clamp_multipliers(&bounds(), &mut it);
         assert_eq!((it[2], it[3]), (1.0, 2.0));
     }
 
@@ -1176,7 +1441,7 @@ mod tests {
         // the slack is 1.0 on both, so the ceiling is kappa * mu
         let ceiling = 1e10 * MU;
         let mut it = iterate(1e6, 1e6);
-        clamp_multipliers(&rows(), &mut it, &LO, &HI, MU);
+        clamp_multipliers(&bounds(), &mut it);
         assert_eq!(
             (it[2], it[3]),
             (ceiling, ceiling),
@@ -1188,7 +1453,7 @@ mod tests {
     fn a_multiplier_below_the_band_comes_up_to_it() {
         let floor = MU / 1e10;
         let mut it = iterate(1e-30, 1e-30);
-        clamp_multipliers(&rows(), &mut it, &LO, &HI, MU);
+        clamp_multipliers(&bounds(), &mut it);
         assert_eq!((it[2], it[3]), (floor, floor));
     }
 
@@ -1199,7 +1464,7 @@ mod tests {
         // of one, and the upper bound reads its slack from the other
         // side.
         let mut it = vec![0.01, 9.99, 1e6, 1e6];
-        clamp_multipliers(&rows(), &mut it, &LO, &HI, MU);
+        clamp_multipliers(&bounds(), &mut it);
         let ceiling = 1e10 * MU / 0.01;
         assert!(
             (it[2] - ceiling).abs() < 1e-9 * ceiling && (it[3] - ceiling).abs() < 1e-9 * ceiling,
@@ -1214,7 +1479,7 @@ mod tests {
         // A released bound is held at zero for the whole correction,
         // so the clamp must not lift it back into the band.
         let mut it = iterate(0.0, -1.0);
-        clamp_multipliers(&rows(), &mut it, &LO, &HI, MU);
+        clamp_multipliers(&bounds(), &mut it);
         assert_eq!((it[2], it[3]), (0.0, -1.0));
     }
 
@@ -1223,7 +1488,7 @@ mod tests {
         // No positive slack means no band to clamp into, and dividing
         // by it would produce a sign the barrier cannot use.
         let mut it = vec![-1.0, 11.0, 1e6, 1e6];
-        clamp_multipliers(&rows(), &mut it, &LO, &HI, MU);
+        clamp_multipliers(&bounds(), &mut it);
         assert_eq!((it[2], it[3]), (1e6, 1e6));
     }
 
@@ -1243,12 +1508,7 @@ mod tests {
         assert_eq!(fraction_to_boundary(&[0.0, 1.0], &[-1.0, -1.0], &[0]), TAU);
     }
 
-    /// The base point of the tests below. The solve left `x0` on its lower
-    /// bound, slack `1e-9` against a multiplier of `9`, and `x1` one unit
-    /// inside its upper bound with a multiplier of `1e-8`.
-    const ACTIVE_BASE: [Number; 4] = [1e-9, 9.0, 9.0, 1e-8];
-
-    /// `estimate_active_multipliers` on [`ACTIVE_BASE`] at `it`, with the
+    /// `estimate_active_multipliers` on [`bounds`] at `it`, with the
     /// stationarity residuals `r0` and `r1` at the two variables.
     fn estimated(
         mut it: Vec<Number>,
@@ -1259,20 +1519,17 @@ mod tests {
         put_back: &[usize],
         factor: Option<&[Number]>,
     ) -> Vec<Number> {
-        let put_back = put_back.iter().copied().collect();
+        let put_back = put_back.iter().map(|&r| (r, 0.0)).collect();
         estimate_active_multipliers(
-            &rows(),
-            &ACTIVE_BASE,
+            &bounds(),
             &it.clone(),
             &mut it,
             &[r0, r1, 0.0, 0.0],
             factor,
-            &LO,
-            &HI,
-            MU,
             released,
             pinned,
             &put_back,
+            0.0,
         );
         it
     }
@@ -1311,7 +1568,8 @@ mod tests {
         // corrector does not decide.
         let it = estimated(vec![5e-10, 9.0, 3.0, 1e-8], -5.0, 0.0, &[], &[], &[], None);
         assert_eq!(it[2], 3.0);
-        // Positive, and `mu / z = 1e-4` is far inside the bound.
+        // Positive, and `mu / z = 1e-4` is far inside the bound, `1e5`
+        // times the slack the solve left.
         let it = estimated(
             vec![5e-10, 9.0, 3.0, 1e-8],
             -3.0 + 1e-4,
@@ -1326,25 +1584,26 @@ mod tests {
 
     #[test]
     fn a_coordinate_the_corrector_put_back_takes_the_slack_complementarity_gives() {
-        let margin = put_back_margin(ACTIVE_BASE[0]);
+        let margin = bounds()[0].put_back_margin();
         let it = estimated(vec![margin, 9.0, 3.0, 1e-8], 1.0, 0.0, &[], &[], &[2], None);
         assert_eq!((it[0], it[2]), (MU / 4.0, 4.0));
     }
 
     #[test]
     fn a_coordinate_the_corrector_put_back_never_moves_closer_to_its_bound() {
-        // A multiplier of 1e3 gives `mu / z = 1e-11`, inside the margin.
-        let margin = put_back_margin(ACTIVE_BASE[0]);
+        // A multiplier of 1e4 gives `mu / z = 1e-12`, inside the margin of
+        // `1e-11`.
+        let margin = bounds()[0].put_back_margin();
         let it = estimated(
             vec![margin, 9.0, 3.0, 1e-8],
-            997.0,
+            9997.0,
             0.0,
             &[],
             &[],
             &[2],
             None,
         );
-        assert_eq!((it[0], it[2]), (margin, 1e3));
+        assert_eq!((it[0], it[2]), (margin, 1e4));
     }
 
     #[test]
@@ -1358,52 +1617,36 @@ mod tests {
         // An upper bound: the residual subtracts from the multiplier. The
         // step carried x1 past its bound, and the corrector put it back.
         let s = 1e-9;
-        let on = vec![5e-10, HI[1] - s, 3.0, 1e-8];
+        let on = vec![5e-10, HI1 - s, 3.0, 1e-8];
         let it = estimated(on.clone(), 0.0, -2.0, &[], &[(1, 0.0)], &[3], None);
         assert_eq!(it[3], 2.0 + 1e-8);
-        assert!(
-            (HI[1] - it[1] - MU / it[3]).abs() < 1e-14,
-            "{}",
-            HI[1] - it[1]
-        );
+        assert!((HI1 - it[1] - MU / it[3]).abs() < 1e-14, "{}", HI1 - it[1]);
         // With no multiplier in the stationarity row to read, the bound
         // gets what the barrier problem assigns at its slack.
         let it = estimated(on.clone(), 0.0, 0.0, &[], &[(1, 0.0)], &[3], None);
         assert_eq!(it[1], on[1]);
-        let s_on = HI[1] - on[1];
+        let s_on = HI1 - on[1];
         assert_eq!(it[3], MU / s_on);
     }
 
     #[test]
     fn a_variable_with_both_bounds_active_is_skipped() {
         // x0 between two bounds that are both active at the base point.
-        let rows = [
-            BoundRow {
-                row: 2,
-                var_row: 0,
-                lower: true,
-            },
-            BoundRow {
-                row: 3,
-                var_row: 0,
-                lower: false,
-            },
+        let bounds = [
+            bound((2, 0, true), 0.0, 1e-9, 9.0, true, MU),
+            bound((3, 0, false), 2e-9, 1e-9, 9.0, true, MU),
         ];
-        let base = [1e-9, 0.0, 9.0, 9.0];
         let mut it = [1e-9, 0.0, 3.0, 3.0];
         estimate_active_multipliers(
-            &rows,
-            &base,
+            &bounds,
             &it.clone(),
             &mut it,
             &[1.0, 0.0, 0.0, 0.0],
             None,
-            &[0.0, 0.0],
-            &[2e-9, 10.0],
-            MU,
             &[],
             &[],
-            &std::collections::HashSet::new(),
+            &PutBack::new(),
+            0.0,
         );
         assert_eq!((it[2], it[3]), (3.0, 3.0));
     }
@@ -1412,20 +1655,20 @@ mod tests {
     fn a_pinned_row_loses_the_term_its_bound_row_carries() {
         // s = 1e-9 on x1's upper bound, where `mu / s^2 = 1e10`.
         let s = 1e-9;
-        let x1 = HI[1] - s;
-        let s = HI[1] - x1;
+        let x1 = HI1 - s;
+        let s = HI1 - x1;
         let whole = MU / (s * s);
         // A multiplier of zero leaves the whole term.
         let mut pinned = [(1, whole)];
-        reduce_pinned_terms(&rows(), &[1.0, x1, 1.0, 0.0], &mut pinned, &LO, &HI, MU);
+        reduce_pinned_terms(&bounds(), &[1.0, x1, 1.0, 0.0], &mut pinned);
         assert_eq!(pinned[0].1, whole);
         // The multiplier complementarity gives, `mu / s`, takes all of it.
         let mut pinned = [(1, whole)];
-        reduce_pinned_terms(&rows(), &[1.0, x1, 1.0, MU / s], &mut pinned, &LO, &HI, MU);
+        reduce_pinned_terms(&bounds(), &[1.0, x1, 1.0, MU / s], &mut pinned);
         assert!(pinned[0].1 <= 1e-6 * whole, "{}", pinned[0].1);
         // A larger one leaves nothing, and the term never goes negative.
         let mut pinned = [(1, whole)];
-        reduce_pinned_terms(&rows(), &[1.0, x1, 1.0, 1e3], &mut pinned, &LO, &HI, MU);
+        reduce_pinned_terms(&bounds(), &[1.0, x1, 1.0, 1e3], &mut pinned);
         assert_eq!(pinned[0].1, 0.0);
     }
 
@@ -1435,13 +1678,173 @@ mod tests {
         // bound leaves `x + dx` equal to the bound in floating point, so
         // the overshoot reads zero, and the coordinate is still exempt
         // from the fraction-to-boundary rule.
-        let r = rows();
-        assert!(grazes(&r[0], 0.0, -2e-26, &ACTIVE_BASE, &LO, &HI));
+        let r = bounds();
+        assert!(grazes(&r[0], 0.0, -2e-26));
         // A step away from the bound is not a crossing.
-        assert!(!grazes(&r[0], 0.0, 2e-26, &ACTIVE_BASE, &LO, &HI));
-        // A step past the margin still cuts the step.
-        assert!(!grazes(&r[0], 0.0, -1e-3, &ACTIVE_BASE, &LO, &HI));
-        // x1's bound is inactive at the base point, so it never qualifies.
-        assert!(!grazes(&r[1], 10.0, 2e-26, &ACTIVE_BASE, &LO, &HI));
+        assert!(!grazes(&r[0], 0.0, 2e-26));
+        // A step past ten base slacks still cuts the step.
+        assert!(grazes(&r[0], 0.0, -9e-9));
+        assert!(!grazes(&r[0], 0.0, -1.1e-8));
+        // The solve did not hold x1's bound, so a step past it cuts by
+        // more than roundoff, 1.8e-14 here.
+        assert!(!grazes(&r[1], 10.0 - 1e-9, 1e-9 + 1e-13));
+        assert!(grazes(&r[1], 10.0 - 1e-9, 1e-9 + 3e-15));
+    }
+
+    /// A held bound at slack 1e-12 with multiplier 2500, `mu = 2.5e-9`, and
+    /// an iterate that has drifted to a slack of 3.5e-11.
+    fn follow(var_row_dir: Number, both: bool) -> Number {
+        let mut bounds = vec![bound((2, 0, false), 0.0, 1e-12, 2500.0, true, 2.5e-9)];
+        let mut held: std::collections::HashSet<usize> = [2].into();
+        if both {
+            bounds.push(bound((3, 0, true), -1e-12, 1e-12, 2500.0, true, 2.5e-9));
+            held.insert(3);
+        }
+        let at = [-1e-12, 0.0, 2500.0, 2500.0];
+        let iterate = [-3.5e-11, 0.0, 2500.0, 2500.0];
+        let mut dir = [var_row_dir, 7.0, 25.0, 0.0];
+        follow_held_rows(&bounds, &held, &at, &iterate, &mut dir);
+        assert_eq!(&dir[1..], &[7.0, 25.0, 0.0], "nothing else moves");
+        dir[0]
+    }
+
+    #[test]
+    fn a_held_coordinate_moves_as_its_complementarity_row_says() {
+        // z ds + s dz = mu - s z: 2500 ds + 1e-12 * 25 = 2.5e-9 - 8.75e-8,
+        // so the slack closes by 3.401e-11 and x rises by that.
+        let want = 3.401e-11;
+        // A direction 33 times too long, as a factor whose ceiling binds
+        // gives it.
+        assert!((follow(33.0 * want, false) / want - 1.0).abs() < 1e-12);
+        // One that satisfies the row already is left where it was.
+        assert!((follow(want, false) / want - 1.0).abs() < 1e-12);
+        // Two held bounds give one coordinate two rows, so it is left alone.
+        assert_eq!(follow(33.0 * want, true), 33.0 * want);
+    }
+
+    #[test]
+    fn every_length_is_a_share_of_the_base_slack() {
+        // gh#1450: the same bound measured in units `c` times smaller has
+        // every one of its lengths `c` times larger, the bound at zero and
+        // off it. Its multiplier is `c` times smaller.
+        for limit in [0.0, 3.0] {
+            for held in [true, false] {
+                let at = |c: Number| bound((2, 0, true), c * limit, c * 1e-6, 1.0 / c, held, MU);
+                for c in [1e-6, 1e-3, 1e3, 1e6] {
+                    let (one, b) = (at(1.0), at(c));
+                    for (a, w) in [
+                        (b.put_back_margin(), one.put_back_margin()),
+                        (b.reach(), one.reach()),
+                        (b.roundoff(), one.roundoff()),
+                    ] {
+                        assert!(
+                            (a - c * w).abs() <= 1e-9 * c * w,
+                            "limit {limit}, held {held}, c {c}: {a} against {w}"
+                        );
+                    }
+                    for z in [1e-9, 1e-6, 1e-3, 1.0, 1e3] {
+                        assert_eq!(b.active_with(z / c), one.active_with(z), "c {c}, z {z}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_length_is_never_below_what_floating_point_resolves() {
+        // A base slack of 1e-14 at a bound of 10: a hundredth of it is below
+        // the spacing of the numbers there, so the coordinate would land on
+        // the bound exactly and its slack would read zero.
+        let b = bound((2, 0, true), 10.0, 1e-14, 1.0, true, MU);
+        assert_eq!(b.put_back_margin(), b.roundoff());
+        assert!(b.slack_at(b.at_slack(b.put_back_margin())) > 0.0);
+        assert_eq!(b.reach(), 10.0 * 1e-14_f64.max(b.roundoff() / 10.0));
+        // Well above it, the share decides.
+        let b = bound((2, 0, true), 10.0, 1e-9, 1.0, true, MU);
+        assert_eq!(b.put_back_margin(), HELD_MARGIN * 1e-9);
+    }
+
+    #[test]
+    fn a_held_bound_and_a_free_one_are_put_back_at_their_own_margins() {
+        let b = bounds();
+        assert_eq!(b[0].put_back_margin(), 1e-2 * 1e-9);
+        assert_eq!(b[1].put_back_margin(), 1e-10);
+    }
+
+    #[test]
+    fn a_new_bound_needs_a_multiplier_that_puts_it_on_its_limit() {
+        // x1 has a base slack of 1. `mu / z` is `1e-4` of it at `z = 1e-4`,
+        // the most a bound the step newly reaches may have.
+        let b = bounds()[1];
+        assert!(b.active_with(1.1e-4));
+        assert!(!b.active_with(0.9e-4));
+        assert!(!b.active_with(0.0));
+        assert!(!b.active_with(-1.0));
+    }
+
+    #[test]
+    fn the_step_brings_a_free_bound_in_and_never_a_held_one() {
+        let b = bounds();
+        let none = PutBack::new();
+        // x1 ends 1e-5 from its limit, below 1e-4 of its base slack.
+        let end = [1e-9, HI1 - 1e-5, 9.0, 1e-8];
+        let s = HI1 - end[1];
+        assert_eq!(pinned_rows(&b, &end, &none), [(1, MU / (s * s))]);
+        // Short of that it stays free, unless the corrector put it there.
+        let end = [1e-9, HI1 - 1e-3, 9.0, 1e-8];
+        assert!(pinned_rows(&b, &end, &none).is_empty());
+        let put_back = [(3, 0.5)].into_iter().collect();
+        assert_eq!(pinned_rows(&b, &end, &put_back).len(), 1);
+        // x0 was held already.
+        assert!(pinned_rows(&b, &end, &[(2, 0.5)].into_iter().collect()).is_empty());
+    }
+
+    #[test]
+    fn a_bound_carried_past_its_limit_gets_what_holds_it_there() {
+        // x1 started one unit inside its limit, the step carried it 3 past,
+        // and the step did a work of 8: a curvature of at most 8 / 4^2, and
+        // 3 times that to bring it back.
+        let b = bounds()[1];
+        assert_eq!(b.holding_force(3.0, 8.0), FORCE_MARGIN * 1.5);
+        // Nothing carried past needs nothing.
+        assert_eq!(b.holding_force(0.0, 8.0), 0.0);
+        // In units `c` times smaller the lengths grow and the force shrinks.
+        for c in [1e-6, 1e6] {
+            let b = Bound {
+                s_base: c * b.s_base,
+                ..b
+            };
+            let f = b.holding_force(c * 3.0, 8.0);
+            assert!((f * c / (FORCE_MARGIN * 1.5) - 1.0).abs() < 1e-12, "{f}");
+        }
+        // It decides where `mu / s` falls below it, and only there.
+        for (mu, want) in [
+            (1e-4, 1e-4 / b.put_back_margin()),
+            (1e-19, FORCE_MARGIN * 1.5),
+        ] {
+            let mut bounds = bounds();
+            bounds[1].mu = mu;
+            let s = bounds[1].put_back_margin();
+            let mut it = [1e-9, HI1 - s, 9.0, 0.0];
+            estimate_active_multipliers(
+                &bounds,
+                &it.clone(),
+                &mut it,
+                &[0.0; 4],
+                None,
+                &[],
+                &[(1, 0.0)],
+                &[(3, 3.0)].into_iter().collect(),
+                8.0,
+            );
+            assert!((it[3] / want - 1.0).abs() < 1e-4, "mu {mu}: {}", it[3]);
+        }
+    }
+
+    #[test]
+    fn a_held_bound_is_released_past_ten_base_slacks() {
+        let b = bounds();
+        assert!(released_rows(&b, &[0.9e-8, 0.0]).is_empty());
+        assert_eq!(released_rows(&b, &[1.1e-8, 0.0]), [2]);
     }
 }

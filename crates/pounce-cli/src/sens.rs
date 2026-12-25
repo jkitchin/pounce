@@ -469,18 +469,27 @@ fn try_compute_sens_step(
             }
             out
         };
-        match pounce_sensitivity::boundcheck::refine_step_onto_bounds(
+        let x_nat = &x_nat[..n_x.min(x_nat.len())];
+        // Only a bound the solve holds can be released, and by a share of
+        // the multiplier it had, as the library reads both (gh#1450).
+        let Some(held) =
+            pounce_sensitivity::boundcheck::held_multipliers(&backsolver, &mults, x_nat, &lo, &hi)
+        else {
+            eprintln!("pounce: KKT backsolve failed");
+            return None;
+        };
+        match pounce_sensitivity::boundcheck::refine_step_with(
             &backsolver,
             &dx_full,
-            &x_nat[..n_x.min(x_nat.len())],
+            x_nat,
             &lo,
             &hi,
-            &mults,
+            &held,
             // the right-hand side this path's own step came from, so a
             // release re-solves the system it started in
             &rhs_full,
             eps,
-            release_eps,
+            pounce_sensitivity::boundcheck::ReleaseMargin::OfBase(release_eps),
             16,
         ) {
             Ok((refined, rows, stop)) => {

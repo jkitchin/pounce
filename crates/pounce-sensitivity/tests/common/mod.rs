@@ -2,6 +2,7 @@
 //! classification over an iterate pounce did not build itself.
 #![allow(dead_code)]
 
+pub mod change_of_variables;
 pub mod compare;
 pub mod model_functions;
 pub mod outside_engine;

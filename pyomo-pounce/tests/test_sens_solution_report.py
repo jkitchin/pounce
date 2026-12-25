@@ -845,11 +845,7 @@ def test_settled_means_nothing_is_left_outside_a_bound(mk, target):
 def test_bound_eps_sets_what_counts_as_leaving_a_bound():
     """The refinement pins a coordinate only once it is outside by more
     than the margin, so a margin wider than the crossing pins nothing
-    and the step stays where the plain predictor put it. To solver
-    tolerance rather than bit for bit: the release test runs at the
-    solve's own margin whatever the primal one is, and the bounds it
-    releases here are inactive ones, which moves the step by the
-    multiplier's own size."""
+    and the step stays where the plain predictor put it."""
     m = coupled()
     plain = sens_solution(m, [(m.p, -1.2)], mode="linear", clamp=False)
     tight = sens_solution(m, [(m.p, -1.2)], mode="fix_relax", bound_eps=1e-9)
@@ -863,21 +859,36 @@ def test_bound_eps_sets_what_counts_as_leaving_a_bound():
             f"a margin wider than the crossing should leave {v.name} alone")
 
 
+def on_a_bound():
+    """`x` rests on its lower bound with a multiplier of 1, and `y` is
+    free. Raising `p` past 0.5 takes `x` off the bound, and carries `y`
+    past its upper one."""
+    m = pyo.ConcreteModel()
+    m.p = pyo.Param(initialize=0.0, mutable=True)
+    m.x = pyo.Var(bounds=(0.0, 5.0), initialize=1.0)
+    m.y = pyo.Var(bounds=(-5.0, 1.0), initialize=0.0)
+    m.obj = pyo.Objective(
+        expr=(m.x + 0.5 - m.p) ** 2 + (m.y - m.p) ** 2)
+    declare_sens_param(m.p)
+    pyo.SolverFactory("pounce").solve(m)
+    return m
+
+
 def test_a_wide_primal_margin_does_not_stop_a_release():
     """`bound_eps` is a primal margin and says nothing about whether a
     multiplier has changed sign. With one number for both, a margin of
     ten stopped every release, so the refinement returned a different
     active set from the one the step asked for. Rows below `n_x` are
     pins and rows above are releases."""
-    m = coupled()
+    m = on_a_bound()
     sess = _session_for(m)
-    pin_idx, deltas = _perturbation_deltas(sess, [(m.p, -1.2)])
+    pin_idx, deltas = _perturbation_deltas(sess, [(m.p, 1.5)])
     n_x = len(sess.solver.parametric_step(pin_idx, deltas))
 
     _, rows, stop = sess.solver.parametric_step_bounded(
         pin_idx, deltas, 16, 10.0)
     assert stop == "settled"
-    assert rows, "the step drives bound multipliers negative here"
+    assert rows, "the step drives x's multiplier negative here"
     assert all(r >= n_x for r in rows), (
         f"a margin of ten pins nothing, got rows {list(rows)}")
 
@@ -885,6 +896,23 @@ def test_a_wide_primal_margin_does_not_stop_a_release():
         pin_idx, deltas, 16, 1e-9)
     assert any(r < n_x for r in rows), "the floor pins the crossing"
     assert any(r >= n_x for r in rows), "and releases what both do"
+
+
+def test_only_a_bound_the_solve_holds_is_released():
+    """`coupled()` solves to a point inside every bound. Its multipliers
+    are the barrier's own 1e-9, and the step extrapolates two of them
+    below zero by more than that, which says nothing about a bound
+    (gh#1450)."""
+    m = coupled()
+    sess = _session_for(m)
+    pin_idx, deltas = _perturbation_deltas(sess, [(m.p, -1.2)])
+    n_x = len(sess.solver.parametric_step(pin_idx, deltas))
+    for eps in (10.0, 1e-9):
+        _, rows, stop = sess.solver.parametric_step_bounded(
+            pin_idx, deltas, 16, eps)
+        assert stop == "settled"
+        assert all(r < n_x for r in rows), (
+            f"released rows {list(rows)} at a margin of {eps:g}")
 
 
 def test_bound_eps_decides_crossed_and_the_stop_reason_together():

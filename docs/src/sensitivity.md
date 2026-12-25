@@ -501,9 +501,9 @@ count as having left it, and so decides what a pass pins, what
 `sens_solution()` clamps, and what `crossed` reports. It is absolute, as the
 refinement's own test is. Unset, it is how far outside the solve itself
 was willing to settle, so nothing moves for a caller who does not set
-it. A constraint row keeps its own floor, and a bound is released when
-the step drives its multiplier negative past the solve's own margin,
-whatever `bound_eps` is. `mode="path"` does not take one — it uses the
+it. A constraint row keeps its own floor, and a bound the solve holds is
+released when the step drives its multiplier negative by more than the
+solve's own margin times the value it had, whatever `bound_eps` is. `mode="path"` does not take one — it uses the
 solve's own margin internally, to decide when its answer has ended up
 outside the box (gh#928) — and passing `bound_eps` under `linear` or
 `path` warns.
@@ -554,8 +554,11 @@ Take too many at once and variables that were sitting on their bounds
 are carried off them, with no degrees of freedom left to pin them back
 — and no failed solve anywhere to say so. So a release batch is kept
 only when the step it produces is no further outside the bounds than
-the step in hand; otherwise the most negative multiplier goes alone and
-the next pass re-measures the rest under it.
+the step in hand; otherwise the multiplier that reached zero earliest
+along the step goes alone and the next pass re-measures the rest under
+it. Pins back off the same way: when the crossings of one pass ask for
+more than the degrees of freedom left, the one the step reached first is
+held alone.
 
 Three things stop it short of holding every bound. The pass limit,
 which a caller can raise. The problem's degrees of freedom, which no
@@ -569,7 +572,10 @@ still outside, and says which of the three it was. `clamp` then decides
 what happens to them, exactly as under `linear`.
 
 A pass is also refused when its correction is out of scale with the
-step it corrects, not only when a pinned row misses its target.
+step it corrects, not only when a pinned row misses its target. The
+scale is read twice, by the largest entry and by what the pins cost the
+objective, and only a pass past both is refused, since the largest entry
+depends on the units of the variables.
 Checking the pinned rows alone is what let gh#732's hundred pins each
 land within `1e-3` of where they were asked to go while the step as a
 whole came back unusable: hitting the pinned coordinates says nothing
@@ -903,6 +909,13 @@ is kept, since no exact Hessian exists to evaluate elsewhere.
 improve the residual, so it is a budget rather than a count. It
 defaults to zero.
 
+The entries of that residual carry different units, so its size before
+and after does not by itself say whether the correction helped.
+`reduction` in the report does: it is the share of the residual left,
+with each entry also weighed by what it is worth in the objective. Below
+1 the corrected step is what you get back, and at 1 it is the step the
+correction started from.
+
 The correction aims at the barrier solution at the `mu` the solve
 finished on, not at a re-solve, so the accuracy it can reach is bounded
 by that offset. It does not converge to the exact answer and does not
@@ -953,8 +966,8 @@ first iteration.
 
 So a budget past the crossing count the correction carries buys little,
 and at large perturbations it can return an estimate no better than the
-step it was handed. `sens_solution()` warns when a correction ends without
-at least halving the residual, so an uncorrected step is never passed
+step it was handed. `sens_solution()` warns when a correction ends with
+`reduction` above one half, so an uncorrected step is never passed
 off as a corrected one, and `sens_solution_report(corrector_iter=...)`
 carries the iterations spent, the residual before and after, and that
 residual split into stationarity, feasibility and complementarity. The
@@ -1825,6 +1838,24 @@ every accessor answers in your units
 solve ran under are readable back from `Solver.nlp_scaling["x_scaling"]`
 (Python) / `Solver::variable_scaling` (Rust) — diagnostic rather than a
 correction to apply, since the outputs already carry it.
+
+**The units you write the model in** do not change an estimate either.
+Substituting `x = a + w/c` for a variable, or multiplying a constraint
+row or the objective by a constant, gives the same `sens_solution()`
+under every mode, corrected or not, once it is mapped back
+([#1450](https://github.com/jkitchin/pounce/issues/1450)). An uncorrected
+estimate still moves by as much as the solve's own answer does, which
+is of order `sqrt(mu)` at a kink. Every length the step and the corrector
+compare is a multiple of a slack or a multiplier the solve left, with one
+exception. How far outside a bound counts as outside is a length in the
+variable's own units: `bound_relax_factor`, at least `1e-9`, or the
+`bound_eps` you pass. Scale a variable so that `1e-9` of it is negligible.
+
+A correction that cannot finish can stop at a different place in other
+units. That happens under `linear` when the perturbation needs a bound
+released, which the corrector does not do, and under `path` past a point
+where the active bounds have used up the degrees of freedom. `reduction`
+says how much of the residual was left.
 
 `classify_activity()` is scale-invariant for the same reason, and
 mostly by construction rather than by undoing anything: its ratios are

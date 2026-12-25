@@ -501,7 +501,9 @@ class SolutionReport:
         before and after under `initial_residual` and `residual`
         (`initial_residual` is measured at the point the iterations
         start from, after the active-set decision and the clamp, not at
-        the step handed in), and
+        the step handed in), the share of it left under `reduction`,
+        which weighs the residual's entries so that their units do not
+        matter and is 1 when the step handed in is what came back, and
         that residual split into `stationarity`, `feasibility` and
         `complementarity`. `released` counts the bounds the step took
         out of the active set and `pinned` the ones it brought in, with

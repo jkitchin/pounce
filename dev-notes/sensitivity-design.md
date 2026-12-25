@@ -349,8 +349,11 @@ Four decisions in that loop are not the obvious ones:
   pins come back as a system that cannot be solved. Too many releases
   solve anyway and carry variables off bounds they were sitting on, so
   a release batch is kept only when its step is no further outside the
-  bounds than the one in hand, and otherwise the most negative
-  multiplier goes alone.
+  bounds than the one in hand, and otherwise the multiplier that reached
+  zero earliest along the step goes alone. A pin batch that cannot be
+  solved backs off to the crossing reached earliest. With one degree of
+  freedom left that is the only one that keeps the step in the box, and
+  unlike "furthest past" it does not change with the units (gh#1450).
 - **A release re-factorizes rather than becoming a Schur row.** On a
   tightly converged bound $\Sigma_i$ is so large that computing the
   released step from the held factor loses digits in proportion to
@@ -619,8 +622,8 @@ What to expect from it:
   perturbation is large that is the dominant error.
 - How far it gets depends on how many crossings the predictor handed
   over rather than on the size of the perturbation, and
-  `sens_solution()` warns when the correction ends without at least
-  halving the residual.
+  `sens_solution()` warns when the correction ends with `reduction`
+  above one half.
 
 The `corrector` block of the report carries:
 
@@ -633,6 +636,10 @@ The `corrector` block of the report carries:
 - `initial_residual`, measured where the iterations start, after the
   active set is applied and any coordinate outside a bound is put back
   inside.
+- `reduction`, the share of the residual left. It is the smaller of
+  `residual / initial_residual` and the same ratio with each row weighed
+  by how far its unknown moved, which puts every row in the objective's
+  units (gh#1450).
 - `iterations`, `residual` and `converged`, what the loop spent, where
   the residual ended, and whether the loop stopped because an
   iteration failed to improve rather than because the budget ran out.

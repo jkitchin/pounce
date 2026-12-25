@@ -1644,32 +1644,33 @@ fn a_negative_variance_is_reported() {
     }
 }
 
-/// Under the linear step at `(0.05, 0.4)`, one corrector iteration takes
-/// the residual to `0.64` of where it started and four take it to `3e-5`.
 /// A correction that does not halve the residual is reported, and one that
-/// reduces it by orders is not.
+/// reduces it by orders is not. Both take four iterations from the linear
+/// step. At `(0.2, 2.0)` that step takes `x1` off a bound the re-solve keeps
+/// it on, the corrector keeps it off, and `0.999` of the residual is left. At
+/// `(0.05, 0.4)` the step has the right active set.
 #[test]
 fn a_correction_that_does_not_halve_the_residual_is_reported() {
     let s = solved(PARAMETRIC);
     let runs = over_engines!(s, |conv, x| {
         let functions = TnlpModel::new(model(PARAMETRIC));
-        [1, 4].map(|corrector_iter| {
+        [[0.2, 2.0], [0.05, 0.4]].map(|deltas| {
             let o = StepOptions {
-                corrector_iter,
+                corrector_iter: 4,
                 ..StepOptions::default()
             };
-            kinds(&step::solution(conv, &functions, &x, &PINS, &[0.05, 0.4], &o, true).findings)
+            kinds(&step::solution(conv, &functions, &x, &PINS, &deltas, &o, true).findings)
         })
     });
-    for (k, [one, four]) in runs.into_iter().enumerate() {
+    for (k, [stalled, working]) in runs.into_iter().enumerate() {
         assert!(
-            one.contains(&"CorrectorWeak".to_string()),
-            "{}: {one:?}",
+            stalled.contains(&"CorrectorWeak".to_string()),
+            "{}: {stalled:?}",
             RUNS[k]
         );
         assert!(
-            !four.contains(&"CorrectorWeak".to_string()),
-            "{}: {four:?}",
+            !working.contains(&"CorrectorWeak".to_string()),
+            "{}: {working:?}",
             RUNS[k]
         );
     }
@@ -1786,14 +1787,13 @@ fn a_capped_path_is_reported_once_by_the_step() {
 }
 
 /// `fix_relax` reports a refinement that stops short of its own test when
-/// the step leaves no variable outside its bounds. Here one pass ends
-/// further outside the bounds than the plain step, so the plain step comes
-/// back, and nothing else says the refinement was discarded. The default
-/// budget settles the active set and reports nothing.
+/// the step leaves no variable outside its bounds. Here a cap of one pass
+/// stops it with another active-set change to make, and nothing else says
+/// so. The default budget settles the active set and reports nothing.
 #[test]
 fn a_refinement_that_stops_short_inside_the_bounds_is_reported() {
     let s = solved(PARAMETRIC);
-    let deltas = [0.2, -1.0];
+    let deltas = [0.2, -2.0];
     let runs = over_engines!(s, |conv, x| {
         let at = |cap: usize| {
             let o = StepOptions {
@@ -1812,7 +1812,7 @@ fn a_refinement_that_stops_short_inside_the_bounds_is_reported() {
             matches!(
                 one.as_slice(),
                 [step::StepFinding::RefinementStopped {
-                    stop: pounce_sens_core::boundcheck::RefineStop::WorseThanPlain,
+                    stop: pounce_sens_core::boundcheck::RefineStop::IterationLimit,
                     ..
                 }]
             ),

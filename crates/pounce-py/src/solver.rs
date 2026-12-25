@@ -738,7 +738,7 @@ impl PySolver {
     /// offset, and where the perturbation needs a bound the base point
     /// held tightly to leave, the held barrier diagonal cannot
     /// represent the change and the iterations make no progress. A
-    /// returned `residual` equal to `initial_residual` is that case.
+    /// returned `reduction` of 1 is that case.
     /// The returned point always satisfies the variable bounds, so
     /// `max_iter = 0` costs one evaluation and reports the step's
     /// residual without iterating.
@@ -770,6 +770,7 @@ impl PySolver {
         info.set_item("iterations", rep.iterations)?;
         info.set_item("residual", rep.residual)?;
         info.set_item("initial_residual", rep.initial_residual)?;
+        info.set_item("reduction", rep.reduction)?;
         info.set_item("converged", rep.converged)?;
         info.set_item("active_set_changes", rep.released + rep.pinned)?;
         info.set_item("released", rep.released)?;

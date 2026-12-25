@@ -2963,3 +2963,74 @@ corrector from the multiplier's trajectory, as `fix_relax` does outside it.
 still pass, `mode="linear"` at 10 percent on the CSTR should come in
 under 0.082, and `a_release_the_step_hides_is_left_to_the_releasing_modes`
 should then be updated on purpose.
+
+## Sensitivity steps: what still depends on the units of the model (gh#1450)
+
+### What is wrong
+
+gh#1450 made the parametric step and its corrector give one answer
+whatever units the model is written in. Five things still read a length
+or a curvature in the model's own units, or stop at a place that moves
+with them.
+
+1. **How far outside a bound counts as outside.** `bound_relax_factor`,
+   at least `1e-9`, or the `bound_eps` the caller passes. It is absolute on
+   purpose: it is the solve's own feasibility tolerance.
+2. **`mode="linear"` corrected across a release.** The corrector does not
+   decide releases (previous entry), so where the step needs one it ends
+   wherever its iterations stall, and that place moves with the units.
+3. **`mode="path"` past a point where the active bounds use up the degrees
+   of freedom.** The system there is singular but for the ceiling on each
+   bound's stiffness. The walk's primal step is right and its multipliers
+   are not, and the correction starts from them.
+4. **The refinement's two last checks.** A release batch is kept, and a
+   refined step returned, by the largest distance outside any bound. That
+   compares variables in different units.
+5. **The public classifier's identification floor.** `classify_activity`
+   calls a bound unidentified when its curvature is below a floor taken from
+   the whole model, so a variable's class can change with the units of the
+   others. The step does not use that class to decide whether a bound is at
+   a kink any more; it uses `slack_exponents`.
+
+### How big
+
+Second item, on the `parametric` fixture with `x1` in units 1, `1e-6` and
+`1e6`, at 143 perturbations (`p1` within 1.2, `p2` within 5): the answers
+differ at one perturbation after one iteration, `(0.2, 4)`, and at two
+after eight, `(0.2, 2)` and `(0.2, 4)`. At `(0.2, 2)` the error against a
+re-solve is 1.0, 0.071 and 1.0. Before gh#1450 the counts were 104 and 92.
+`mode="fix_relax"` and `mode="path"` differ at none of them (67 and 80
+before).
+
+Third item, on the `recycle` fixture with the cooling limit raised by 1:
+twelve corrector iterations end `2e-11` from a re-solve in the model's own
+units, and `1.1e-2` with `Q_max` in units `1e3` times larger or the
+objective multiplied by `1e6`. The uncorrected step is `1.2e-2` off in all
+of them, so the correction is lost, not harmful. These are the only 2 of
+2016 estimates that differ over 48 choices of units, six perturbations and
+seven combinations of mode and iterations (111 before gh#1450).
+
+No difference has been measured for the fourth.
+
+### Workaround
+
+Scale a variable so that `1e-9` of it is negligible. Use
+`mode="fix_relax"` or `mode="path"` when a perturbation may move a variable
+off a bound. `reduction` in the corrector's report near 1 says the
+correction was lost.
+
+### What was tried
+
+For the second item, closing the complementarity rows of the bounds the
+correction holds (`close_active_rows`) and measuring progress by each row's
+work as well as by the largest entry (`work_norm`), in the report and in
+the loop, brought the count from 92 to 2. What is left are cases where the
+operator has the wrong bounds active, so no measure of progress along it
+reaches the re-solve.
+
+### How to tell whether a fix works
+
+In `issue_1450_change_of_variables.rs`, add `mode="linear"` at `(0.2, 2)`
+and `(0.2, 4)` to the corrected leg for the second item, and `COOLING` at
+`+1` under `Mode::Path` to
+`a_process_model_is_corrected_onto_the_resolve_in_any_units` for the third.

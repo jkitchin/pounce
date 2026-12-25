@@ -1470,9 +1470,8 @@ impl BarrierIterate for OutsideEngine {
             Some((_, f)) => predicted.iter().zip(f).map(|(&v, &fi)| v / fi).collect(),
             None => predicted.to_vec(),
         };
-        // A pin's stiffness `μ/s²` is formed from the engine's own `μ` and
-        // the primal slack, which the objective factor leaves alone, so it is
-        // already an engine-frame diagonal value and goes in as it stands.
+        // A pin's stiffness arrives in the engine frame, so it goes onto the
+        // diagonal as it stands.
         let k = self.kkt_dense(&at, pinned, hess_at);
         let lu = Factored::new(self.dim(), k).map_err(|_| {
             "outside engine: the operator at the predicted point is singular".to_string()
@@ -1729,7 +1728,8 @@ pub fn correct_outside_holding(
 /// The parametric step over the outside engine, built the way
 /// `Solver::parametric_step_full` builds pounce's: the sIPOPT step through
 /// `SensApplication` against the engine's own factorization, plus the
-/// barrier correction, a back-solve with `μ` in every complementarity row.
+/// barrier correction, a back-solve with the barrier level in every
+/// complementarity row, in natural units like every right-hand side.
 pub fn parametric_step_outside(
     eng: &OutsideEngine,
     pins: &[Index],
@@ -1747,8 +1747,8 @@ pub fn parametric_step_outside(
     assert!(app.parametric_step(deltas, &mut dx), "parametric step");
     let o = eng.offsets();
     let mut rhs = vec![0.0; dim];
-    for r in &mut rhs[o[4]..o[8]] {
-        *r = eng.mu();
+    for (row, r) in rhs.iter_mut().enumerate().take(o[8]).skip(o[4]) {
+        *r = eng.natural_mu(row);
     }
     let mut corr = vec![0.0; dim];
     assert!(eng.solve(&rhs, &mut corr), "barrier correction");

@@ -52,8 +52,15 @@ kinkrow: min (x - p)^2 with p pinned at 1 and the row x <= 1. At the
 solve x sits on the row with a vanishing multiplier, so the row is weakly
 active and its multiplier has no one derivative to read.
 
-coupled, unidentified, held, concave and kinkrow run over pounce's solve
-only.
+recycle: the recycle reactor of notebook 41, the model of
+python/tests/test_corrector_grazing_bound.py, with its four parameters held
+by pin rows. The rows cool_cap and purity_spec bind at the solve, the second
+with a multiplier of 3600 and a slack of 7e-13, a ratio far above what the
+factorization can represent. tests/issue_1450_change_of_variables.rs runs
+it.
+
+coupled, unidentified, held, concave, kinkrow and recycle run over pounce's
+solve only.
 """
 import sys
 
@@ -160,8 +167,47 @@ def unidentified():
     return m
 
 
+def recycle():
+    T0, g1, g2 = 520.0, 13.9, 25.4
+    m = pyo.ConcreteModel()
+    inf = None
+    box = {"F": (0.0, inf, 90.0), "T": (495.0, 555.0, 530.0),
+           "y": (0.005, 0.60, 0.06), "a": (1.0, inf, 200.0),
+           "w": (0.0, inf, 25.0), "P": (0.0, inf, 60.0),
+           "Q": (0.0, inf, 4.0), "Rc": (0.0, inf, 200.0),
+           "pur": (0.5, inf, 0.99)}
+    for name, (lo, hi, x0) in box.items():
+        m.add_component(name, pyo.Var(bounds=(lo, hi), initialize=x0))
+    par = {"F_max": 100.0, "Q_max": 5.2, "pur_min": 0.985, "z_w": 0.004}
+    for name, value in par.items():
+        v = pyo.Var(initialize=value)
+        m.add_component(name, v)
+        m.add_component(f"pin_{name}", pyo.Constraint(expr=v == value))
+    k1 = 1.20 * pyo.exp(-g1 * (T0 / m.T - 1.0))
+    k2 = 0.0372 * pyo.exp(-g2 * (T0 / m.T - 1.0))
+    S = k1 / (k1 + k2)
+    X = 1.0 - pyo.exp(-(k1 + k2) * 60.0 / (m.a + m.w))
+    w_sep = m.w + m.a * X * (1.0 - S)
+    m.bal_A = pyo.Constraint(
+        expr=m.a - (1.0 - m.z_w) * m.F - (1.0 - m.y) * m.a * (1.0 - X) == 0.0)
+    m.bal_W = pyo.Constraint(
+        expr=m.w - m.z_w * m.F - (1.0 - m.y) * 0.98 * w_sep == 0.0)
+    m.def_P = pyo.Constraint(expr=m.P - m.a * X * S == 0.0)
+    m.def_Q = pyo.Constraint(
+        expr=m.Q - (0.060 * S + 0.110 * (1.0 - S)) * m.a * X == 0.0)
+    m.def_Rc = pyo.Constraint(
+        expr=m.Rc - (1.0 - m.y) * (m.a * (1.0 - X) + 0.98 * w_sep) == 0.0)
+    m.def_pur = pyo.Constraint(expr=m.pur * (m.P + 0.02 * w_sep) - m.P == 0.0)
+    m.feed_cap = pyo.Constraint(expr=m.F - m.F_max <= 0.0)
+    m.cool_cap = pyo.Constraint(expr=m.Q - m.Q_max <= 0.0)
+    m.purity_spec = pyo.Constraint(expr=m.pur_min - m.pur <= 0.0)
+    m.obj = pyo.Objective(
+        expr=-(95.0 * m.P - 52.0 * m.F - 22.0 * m.Q - 0.35 * m.Rc))
+    return m
+
+
 MODELS = {"decay": decay, "bounded": bounded, "parametric": parametric,
           "coupled": coupled, "unidentified": unidentified, "held": held,
-          "concave": concave, "kinkrow": kinkrow}
+          "concave": concave, "kinkrow": kinkrow, "recycle": recycle}
 for name in sys.argv[1:] or MODELS:
     write(MODELS[name](), f"{name}.nl")

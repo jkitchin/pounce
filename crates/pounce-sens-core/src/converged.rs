@@ -14,11 +14,11 @@ use pounce_linalg::triplet::{GenTMatrix, GenTMatrixSpace, SymTMatrix, SymTMatrix
 
 use crate::activity::{
     AMBIGUOUS, ActivityReport, ReducedActivityError, ReducedActivityReport,
-    ReducedRowActivityError, ReducedRowActivityReport, WEAKLY_ACTIVE,
+    ReducedRowActivityError, ReducedRowActivityReport, UNIDENTIFIED, WEAKLY_ACTIVE,
 };
 use crate::barrier::{ActivityData, BarrierIterate, EngineScaling, ModelMaps};
 use crate::boundcheck::{
-    BoundMultiplier, PathOperator, PathSegment, PathWalk, RefineStop, WeakBound,
+    BoundMultiplier, PathOperator, PathSegment, PathWalk, RefineStop, ReleaseMargin, WeakBound,
 };
 use crate::corrector::{CorrectorError, CorrectorReport};
 use crate::index::{FullXSlice, VarToFull, VarX};
@@ -83,7 +83,8 @@ struct BoundContext {
     /// How far outside a bound still counts as on it.
     eps: Number,
     /// How far negative a bound multiplier has to go before its bound
-    /// is released. Always the solve's own margin, whatever `eps` is.
+    /// is released, as a share of the multiplier the bound had. Always
+    /// the solve's own margin, whatever `eps` is.
     release_eps: Number,
     /// Bound multipliers at the base point, in the solve's own
     /// coordinates, with the compound row each occupies: `z_l`, `z_u`,
@@ -634,26 +635,50 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         pin_constraint_indices: &[Index],
         deltas: &[Number],
     ) -> Result<Vec<Number>, SolverError> {
-        let dims = self.engine.block_dims();
-        let n_full = self.engine.dim();
+        let mut rhs = self.perturbation_rhs(pin_constraint_indices, deltas)?;
+        for (r, m) in rhs.iter_mut().zip(self.barrier_rhs()) {
+            *r += m * BARRIER_SIGN;
+        }
+        Ok(rhs)
+    }
+
+    /// The part of [`Self::parametric_rhs_full`] the perturbation causes,
+    /// without the barrier term. It is linear in `deltas`, so a step solved
+    /// from it is too.
+    fn perturbation_rhs(
+        &self,
+        pin_constraint_indices: &[Index],
+        deltas: &[Number],
+    ) -> Result<Vec<Number>, SolverError> {
         let opts = SensOptions {
             run_sens: true,
             ..SensOptions::default()
         };
         let sens_app = self.sens_app(pin_constraint_indices, opts)?;
-        let mut rhs = vec![0.0; n_full];
+        let mut rhs = vec![0.0; self.engine.dim()];
         if !sens_app.parametric_rhs(deltas, &mut rhs) {
             return Err(SolverError::SensComputationFailed(
                 "SensApplication::parametric_rhs failed".into(),
             ));
         }
-        let mu = self.engine.barrier_mu();
-        let start = dims[0] + dims[1] + dims[2] + dims[3];
-        let end = start + dims[4] + dims[5] + dims[6] + dims[7];
-        for r in rhs.iter_mut().take(end).skip(start) {
-            *r += mu * BARRIER_SIGN;
-        }
         Ok(rhs)
+    }
+
+    /// The barrier term's right-hand side: the barrier level in each
+    /// complementarity row, `z_l`, `z_u`, `v_l`, `v_u`, and zero elsewhere.
+    ///
+    /// Each level is [`BarrierIterate::natural_mu`], since a back-solve
+    /// takes its right-hand side in the model's own units. The engine's own
+    /// `mu` differs from it by the factor the engine put on the objective,
+    /// and using it there makes the correction wrong by that factor
+    /// (gh#1450).
+    fn barrier_rhs(&self) -> Vec<Number> {
+        let off = self.engine.offsets();
+        let mut rhs = vec![0.0; self.engine.dim()];
+        for (row, r) in rhs.iter_mut().enumerate().take(off[8]).skip(off[4]) {
+            *r = self.engine.natural_mu(row);
+        }
+        rhs
     }
 
     /// The barrier correction of the parametric step: the paper's
@@ -673,19 +698,8 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
     /// blocks of the compound vector. Returns the correction over the
     /// whole compound vector, to be added to the step.
     fn barrier_correction(&self) -> Result<Vec<Number>, SolverError> {
-        let dims = self.engine.block_dims();
-        let n_full = self.engine.dim();
-        let mu = self.engine.barrier_mu();
-        // z_l, z_u, v_l, v_u: the rows carrying the complementarity
-        // conditions, which are the ones the barrier perturbs
-        let start = dims[0] + dims[1] + dims[2] + dims[3];
-        let end = start + dims[4] + dims[5] + dims[6] + dims[7];
-        let mut rhs = vec![0.0; n_full];
-        for r in rhs.iter_mut().take(end).skip(start) {
-            *r = mu;
-        }
-        let mut corr = vec![0.0; n_full];
-        if !self.engine.solve(&rhs, &mut corr) {
+        let mut corr = vec![0.0; self.engine.dim()];
+        if !self.engine.solve(&self.barrier_rhs(), &mut corr) {
             return Err(SolverError::BacksolveFailed);
         }
         Ok(corr)
@@ -753,16 +767,16 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         let dx_full = self.parametric_step_full(pin_constraint_indices, deltas)?;
         let rhs_plain = self.parametric_rhs_full(pin_constraint_indices, deltas)?;
         let ctx = self.bound_context(bound_eps)?;
-        let (dx, pinned, stop) = crate::boundcheck::refine_step_onto_bounds(
+        let (dx, pinned, stop) = crate::boundcheck::refine_step_with(
             &self.engine,
             &dx_full,
             &ctx.x_curr,
             &ctx.lo,
             &ctx.hi,
-            &ctx.mults,
+            &self.held_multipliers(&ctx)?,
             &rhs_plain,
             ctx.eps,
-            ctx.release_eps,
+            ReleaseMargin::OfBase(ctx.release_eps),
             max_iter,
         )
         .map_err(SolverError::SensComputationFailed)?;
@@ -822,7 +836,7 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             &ctx.hi,
             &ctx.mults,
             max_iter,
-            &[],
+            &self.active_rows(&ctx, &[])?,
             &[],
             &weak_rows,
             ctx.eps,
@@ -903,7 +917,7 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             &ctx.hi,
             &ctx.mults,
             max_iter,
-            &forced_active,
+            &self.active_rows(&ctx, &forced_active)?,
             &holds,
             &weak_rows,
             ctx.eps,
@@ -1057,16 +1071,16 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         let (d, _) =
             crate::boundcheck::path_direction(&self.engine, &rhs_plain, &released, &pinned_rows)
                 .map_err(SolverError::SensComputationFailed)?;
-        let (dx, pinned, stop) = crate::boundcheck::refine_step_onto_bounds(
+        let (dx, pinned, stop) = crate::boundcheck::refine_step_with(
             &self.engine,
             &d,
             &ctx.x_curr,
             &ctx.lo,
             &ctx.hi,
-            &ctx.mults,
+            &self.held_multipliers(&ctx)?,
             &rhs_plain,
             ctx.eps,
-            ctx.release_eps,
+            ReleaseMargin::OfBase(ctx.release_eps),
             max_iter,
         )
         .map_err(SolverError::SensComputationFailed)?;
@@ -1167,6 +1181,13 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
     /// until no new row violates. Nothing reads the perturbation's size,
     /// so the decision is linear in the step.
     ///
+    /// `d0` and `m` are the perturbation's alone. The barrier term is added
+    /// after the decision, with the held rows kept where they are, because
+    /// it does not shrink with the perturbation. Decided on their sum, a
+    /// small enough step has every row decided by the barrier term, and a
+    /// kink the perturbation presses into its bound reads as leaving it
+    /// (gh#1450).
+    ///
     /// An engaged row is decided only when its bound is at a kink, read
     /// off `kappa = sigma * S_kk`, the barrier weight times the row's own
     /// diagonal of the reduced matrix. `sigma` equals the curvature
@@ -1181,9 +1202,11 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
     /// equality pins is the limiting case, `S_kk` exactly zero, dropped
     /// by the same test.
     ///
-    /// `max_iter` is the total back-solve budget: the all-released solve,
-    /// every basis column, and the combined solve that recovers the
-    /// direction all count against it. A budget of zero errs before any
+    /// `max_iter` is the decision's back-solve budget: the all-released
+    /// solve, every basis column, and the combined solve that recovers the
+    /// direction all count against it. The barrier term's own back-solves,
+    /// at most two, do not, since it decides nothing and every step carries
+    /// it. A budget of zero errs before any
     /// work. Any budget above that pays the all-released factorization
     /// first, because which rows engage is only known once that solve has
     /// run, and the shortfall is reported when the basis columns cannot
@@ -1209,6 +1232,7 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         deltas: &[Number],
         max_iter: usize,
     ) -> Result<(Vec<Number>, Vec<usize>, usize), SolverError> {
+        use crate::backsolver::SensBacksolver;
         use pounce_qp::QpStatus;
         use pounce_qp::options::QpOptions;
         use pounce_qp::problem::{HessianInertia, QpProblem};
@@ -1226,12 +1250,10 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         /// or below zero.
         const KAPPA_MIN: Number = 1e-3;
 
-        let rhs_plain = self.parametric_rhs_full(pin_constraint_indices, deltas)?;
         let weak = self.weakly_active_bounds()?;
         let ctx = self.bound_context(None)?;
         let bs = self.engine;
         let dim = bs.dim();
-        let n_x = ctx.n_x;
         let nw = weak.len();
         let mut work = 0usize;
         // A weak bound's slack and multiplier are both of order
@@ -1239,15 +1261,16 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         // movement below sqrt(mu) of the direction's scale cannot be
         // resolved against the bound and does not warrant an exact
         // complementarity decision. The engagement and expansion
-        // tests use this band. Acceptance-level roundoff tests keep
-        // EPS_REL.
+        // tests use this band, against `reach` below. Acceptance-level
+        // roundoff tests keep EPS_REL.
         let band = bs.barrier_mu().max(0.0).sqrt().max(EPS_REL);
 
         if weak.is_empty() {
             // a clean base point takes the plain step and no decision
             // happens, so the reported decision work is zero
             let mut d = vec![0.0; dim];
-            if !bs.solve(&rhs_plain, &mut d) {
+            let rhs = self.parametric_rhs_full(pin_constraint_indices, deltas)?;
+            if !bs.solve(&rhs, &mut d) {
                 return Err(SolverError::BacksolveFailed);
             }
             return Ok((d, Vec::new(), 0));
@@ -1324,7 +1347,8 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         // convention holds it at exactly zero, so the step shift's
         // multiplier injection is deliberately omitted, matching
         // `path_direction`'s all-released solve.
-        if !op.solve(&rhs_plain, &mut d0) {
+        let rhs = self.perturbation_rhs(pin_constraint_indices, deltas)?;
+        if !op.solve(&rhs, &mut d0) {
             return Err(SolverError::BacksolveFailed);
         }
         work += 1;
@@ -1357,17 +1381,111 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
                 })
                 .collect()
         };
-        let scale_of = |d: &[Number]| -> Number {
-            d[..n_x]
-                .iter()
-                .fold(0.0_f64, |a, &b| a.max(b.abs()))
-                .max(1e-300)
+        // How far a direction reaches along weak row `k`, the length its
+        // movement there is measured against. `rhs · d` is the work the
+        // perturbation does, in the objective's units, and `sigma` is the
+        // curvature along the coordinate at a kink, so `sqrt(work / sigma)`
+        // is a length in that coordinate's own units. The largest `|d_x|`
+        // over the model is a length in the units of whichever variable is
+        // largest: with one variable in units `1e6` times larger than the
+        // others, its movement read as below the band and a bound the
+        // perturbation presses into was released (gh#1450).
+        let reach = |k: usize, d: &[Number]| -> Number {
+            let work: Number = rhs.iter().zip(d).map(|(r, v)| r * v).sum();
+            if nat_sigma[k] > 0.0 {
+                (work.abs() / nat_sigma[k]).sqrt()
+            } else {
+                Number::INFINITY
+            }
         };
 
-        let tol0 = band * scale_of(&d0);
-        let mut engaged: Vec<usize> = (0..nw).filter(|&k| movement(k, &d0) < -tol0).collect();
+        // The length along row `k` one unit of the objective reaches, the
+        // square root of its own compliance `S_kk`. Only read on rows the
+        // `kappa` test below passed, where `S_kk` is positive.
+        let length = |k: usize, proj: &[Option<Vec<Number>>]| -> Number {
+            (sign(k) * proj[k].as_ref().expect("column built")[k]).sqrt()
+        };
+
+        // The barrier term of the step, against the same released operator,
+        // added to `d` with the `held` weak rows kept where they are:
+        // `K_rel^{-1} (b + Σ λ_k a_k)` with `λ` from `S_HH λ = -m_H`, `m_H`
+        // the term's own movement of those rows. Where the held rows'
+        // compliance has no usable inverse, because two of them hold the
+        // same coordinate, say, the term is left out, which costs its own
+        // size, of order `mu`.
+        let with_barrier_term = |mut d: Vec<Number>,
+                                 held: &[usize],
+                                 proj: &[Option<Vec<Number>>]|
+         -> Result<Vec<Number>, SolverError> {
+            let mut rhs = self.barrier_rhs();
+            for r in rhs.iter_mut() {
+                *r *= BARRIER_SIGN;
+            }
+            let mut b = vec![0.0; dim];
+            if !op.solve(&rhs, &mut b) {
+                return Err(SolverError::BacksolveFailed);
+            }
+            if !held.is_empty() {
+                // each row by its own length, so the solve and the check
+                // on it compare rows whatever units they are in
+                let nh = held.len();
+                let own: Vec<Number> = held.iter().map(|&k| length(k, proj)).collect();
+                let mut s_hh = vec![0.0; nh * nh];
+                for (j, &kj) in held.iter().enumerate() {
+                    let col = proj[kj].as_ref().expect("column built");
+                    for (i, &ki) in held.iter().enumerate() {
+                        s_hh[i * nh + j] = sign(ki) * col[ki] / (own[i] * own[j]);
+                    }
+                }
+                let along = |v: &[Number]| -> Vec<Number> {
+                    held.iter()
+                        .zip(&own)
+                        .map(|(&k, &w)| movement(k, v) / w)
+                        .collect()
+                };
+                let m: Vec<Number> = along(&b).iter().map(|v| -v).collect();
+                let mut lambda = vec![0.0; nh];
+                if !crate::DenseLuBacksolver::from_dense(nh, &s_hh)
+                    .is_ok_and(|lu| lu.solve(&m, &mut lambda))
+                {
+                    return Ok(d);
+                }
+                let mut comb = vec![0.0; dim];
+                for ((&l, &k), &w) in lambda.iter().zip(held).zip(&own) {
+                    comb[weak[k].var_row] += l / w * sign(k);
+                }
+                let mut corr = vec![0.0; dim];
+                if !op.solve(&comb, &mut corr) {
+                    return Err(SolverError::BacksolveFailed);
+                }
+                let worst = |v: &mut dyn Iterator<Item = Number>| {
+                    v.fold(0.0_f64, |a, b| {
+                        if b.is_finite() {
+                            a.max(b.abs())
+                        } else {
+                            f64::INFINITY
+                        }
+                    })
+                };
+                let left = worst(&mut along(&corr).iter().zip(&m).map(|(c, m)| c - m));
+                if !(left <= 1e-6 * worst(&mut m.iter().copied())) {
+                    return Ok(d);
+                }
+                for (bv, &cv) in b.iter_mut().zip(&corr) {
+                    *bv += cv;
+                }
+            }
+            for (dv, &bv) in d.iter_mut().zip(&b) {
+                *dv += bv;
+            }
+            Ok(d)
+        };
+
+        let mut engaged: Vec<usize> = (0..nw)
+            .filter(|&k| movement(k, &d0) < -band * reach(k, &d0))
+            .collect();
         if engaged.is_empty() {
-            return Ok((d0, Vec::new(), work));
+            return Ok((with_barrier_term(d0, &[], &[])?, Vec::new(), work));
         }
 
         // Each basis column is only ever read at the weak rows' own
@@ -1418,11 +1536,12 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             }
             engaged.retain(|k| !inert.contains(k));
             if engaged.is_empty() {
-                return Ok((d, Vec::new(), work));
+                return Ok((with_barrier_term(d, &[], &proj)?, Vec::new(), work));
             }
 
             // dense reduced data over the engaged rows, upper triangle
             let ke = engaged.len();
+            let own: Vec<Number> = engaged.iter().map(|&k| length(k, &proj)).collect();
             let mut irows = Vec::new();
             let mut jcols = Vec::new();
             let mut vals = Vec::new();
@@ -1436,7 +1555,8 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
                     // own index is where its `a` picks the column out.
                     let s_ij = 0.5
                         * (sign(engaged[i]) * col_j[engaged[i]]
-                            + sign(engaged[j]) * col_i[engaged[j]]);
+                            + sign(engaged[j]) * col_i[engaged[j]])
+                        / (own[i] * own[j]);
                     // pounce-linalg triplets are one-based
                     irows.push((i + 1) as Index);
                     jcols.push((j + 1) as Index);
@@ -1446,26 +1566,25 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             // The engine's feasibility and optimality tolerances are
             // absolute and act on the QP's variables, which are the
             // pin forces, so both sides of the problem are scaled to
-            // order one: the gradient against the direction's scale
-            // (a 1e-10 perturbation must decide the same way a 1e-2
-            // one does) and S against its largest entry, which is a
-            // compliance in the model's units. The joint scaling maps
-            // the solution by g_scale / s_scale exactly, so the
-            // scaled solve loses nothing.
-            let g_raw: Vec<Number> = engaged.iter().map(|&k| movement(k, &d0)).collect();
+            // order one: each row by its own `length`, which gives S a
+            // unit diagonal whatever units the rows are in, and the
+            // gradient against the direction's scale (a 1e-10
+            // perturbation must decide the same way a 1e-2 one does).
+            // The scaling maps the solution by g_scale / length exactly,
+            // so the scaled solve loses nothing.
+            let g_raw: Vec<Number> = engaged
+                .iter()
+                .zip(&own)
+                .map(|(&k, &w)| movement(k, &d0) / w)
+                .collect();
             let g_scale = g_raw
                 .iter()
                 .fold(0.0_f64, |a, &b| a.max(b.abs()))
                 .max(1e-300);
             let g: Vec<Number> = g_raw.iter().map(|&v| v / g_scale).collect();
-            let s_scale = vals
-                .iter()
-                .fold(0.0_f64, |a, &b| a.max(b.abs()))
-                .max(1e-300);
-            let vals_scaled: Vec<Number> = vals.iter().map(|&v| v / s_scale).collect();
             let space = SymTMatrixSpace::new(ke as Index, irows, jcols);
             let mut h = SymTMatrix::new(space);
-            h.set_values(&vals_scaled);
+            h.set_values(&vals);
             let a_space = GenTMatrixSpace::new(0, ke as Index, Vec::new(), Vec::new());
             let a = GenTMatrix::new(a_space);
             let xl = vec![0.0; ke];
@@ -1503,7 +1622,12 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
                     sol.status
                 )));
             }
-            let lambda: Vec<Number> = sol.x.iter().map(|&v| v * (g_scale / s_scale)).collect();
+            let lambda: Vec<Number> = sol
+                .x
+                .iter()
+                .zip(&own)
+                .map(|(&v, &w)| v * g_scale / w)
+                .collect();
 
             // plus, not minus: the QP's optimality gradient is
             // S lambda + m, so the direction's movement must be
@@ -1534,13 +1658,12 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
                 }
             }
 
-            let tol = band * scale_of(&d);
             let mut grew = false;
             for k in 0..nw {
                 if engaged.contains(&k) || inert.contains(&k) {
                     continue;
                 }
-                if movement(k, &d) < -tol {
+                if movement(k, &d) < -band * reach(k, &d) {
                     engaged.push(k);
                     grew = true;
                 }
@@ -1550,20 +1673,26 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
                 // floor: a 1e-10-scale perturbation's pins are as real
                 // as a 1e-2 one's, and a floor here silently unlabels
                 // them while the direction still carries the pin
-                let lam_scale = lambda
+                //
+                // the QP's own variables, which carry no units to compare
+                // across rows
+                let lam_scale = sol
+                    .x
                     .iter()
                     .fold(0.0_f64, |a, &b| a.max(b.abs()))
                     .max(1e-300);
                 held = engaged
                     .iter()
-                    .enumerate()
-                    .filter(|(i, _)| lambda[*i] > EPS_REL * lam_scale)
-                    .map(|(_, &k)| weak[k].var_row)
+                    .zip(&sol.x)
+                    .filter(|&(_, &l)| l > EPS_REL * lam_scale)
+                    .map(|(&k, _)| k)
                     .collect();
                 break;
             }
         }
 
+        let d = with_barrier_term(d, &held, &proj)?;
+        let held = held.into_iter().map(|k| weak[k].var_row).collect();
         Ok((d, held, work))
     }
 
@@ -1579,6 +1708,23 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
     /// "not a kink" would drop real weak rows. That is why the
     /// mislabeling is not a wrong answer in the step path. See
     /// [`Self::reduced_activity`] for the class itself.
+    ///
+    /// An [`UNIDENTIFIED`] variable has no class to read: its curvature is
+    /// below a floor set by the largest curvature in the model. The floor is
+    /// what an estimate off the Hessian diagonal can tell from noise, and
+    /// one variable measured in units `1e6` times smaller than the others
+    /// puts its own curvature under it, kink or not (gh#1450). Such a
+    /// variable is read off the held factor instead, by
+    /// [`crate::barrier::slack_exponents`], at the price of one back-solve
+    /// for all of them. The ratio `T / (1 - T)` is the classifier's ratio
+    /// against the reduced curvature, 1 at a kink, and a bound is weak in
+    /// the classifier's own weakly active band, `0.1` to `10`. No ambiguous
+    /// band is needed around it, since coupling does not move this ratio.
+    /// Measured: `1.00` at the kink of gh#1450, and at most `1.4e-3` and at
+    /// least `900` on the linear programs of
+    /// `issue_928_two_soft_bounds_at_once.rs`, down to a distance of `1e-8`
+    /// from a kink. Every bound of a linear program is unidentified, and
+    /// none of those is weak.
     ///
     /// The classifier reports per user variable, in full-x, while the
     /// bound context and the factor's rows are var-x, and the two index
@@ -1615,6 +1761,19 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             VarToFull::build(ctx.n_x, |r| maps.var_x_to_full_x[r.get()])
         };
         let status = FullXSlice::new(&report.var_status);
+        // the exponent of each bound row, only where a variable needs it
+        let exponents = if report.var_status.contains(&UNIDENTIFIED) {
+            let mut base = vec![0.0; self.engine.dim()];
+            base[..ctx.x_curr.len()].copy_from_slice(&ctx.x_curr);
+            let f = self.engine.natural_units_factor();
+            for m in &ctx.mults {
+                base[m.row] = m.base * f.map_or(1.0, |f| f[m.row]);
+            }
+            crate::barrier::slack_exponents(self.engine, rows, &base, &ctx.lo, &ctx.hi)
+                .ok_or(SolverError::BacksolveFailed)?
+        } else {
+            Vec::new()
+        };
         let mut out = Vec::new();
         for row in map.rows() {
             let Some(full) = map.full_of(row) else {
@@ -1623,7 +1782,7 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             let Some(st) = status.at(full) else {
                 continue;
             };
-            if st != WEAKLY_ACTIVE && st != AMBIGUOUS {
+            if st != WEAKLY_ACTIVE && st != AMBIGUOUS && st != UNIDENTIFIED {
                 continue;
             }
             let (s_lo, s_hi) = ctx.slacks_at(row);
@@ -1638,11 +1797,18 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             // which is exactly the kind of thing that silently stops
             // being true, so it is a filter rather than a coincidence.
             debug_assert!(var_row < ctx.n_x);
-            if let Some(br) = rows
+            if let Some((k, br)) = rows
                 .iter()
-                .filter(|b| b.var_row < ctx.n_x)
-                .find(|b| b.var_row == var_row && b.lower == lower)
+                .enumerate()
+                .filter(|(_, b)| b.var_row < ctx.n_x)
+                .find(|(_, b)| b.var_row == var_row && b.lower == lower)
             {
+                if st == UNIDENTIFIED {
+                    let ratio = exponents[k] / (1.0 - exponents[k]);
+                    if !(0.1..=10.0).contains(&ratio) {
+                        continue;
+                    }
+                }
                 out.push(WeakBound {
                     row: br.row,
                     var_row,
@@ -1789,6 +1955,29 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             release_eps,
             mults,
         })
+    }
+
+    /// The multipliers of the bounds the base point holds. See
+    /// [`crate::boundcheck::held_multipliers`].
+    fn held_multipliers(&self, ctx: &BoundContext) -> Result<Vec<BoundMultiplier>, SolverError> {
+        crate::boundcheck::held_multipliers(&self.engine, &ctx.mults, &ctx.x_curr, &ctx.lo, &ctx.hi)
+            .ok_or(SolverError::BacksolveFailed)
+    }
+
+    /// The rows the walk is told are active at the base point: those of
+    /// the bounds the base point holds, with the ones in `also` added.
+    ///
+    /// The walk also calls a bound active when its multiplier outweighs its
+    /// slack. That comparison is across units, and on a variable in units
+    /// `1e6` times smaller it misses a bound the solve holds, which the walk
+    /// then never releases (gh#1450). Naming the held ones settles those.
+    /// What the comparison still decides is which inactive bounds sit close
+    /// enough for their weight in the factor to matter once the step has
+    /// moved off them.
+    fn active_rows(&self, ctx: &BoundContext, also: &[usize]) -> Result<Vec<usize>, SolverError> {
+        let mut rows: Vec<usize> = self.held_multipliers(ctx)?.iter().map(|m| m.row).collect();
+        rows.extend_from_slice(also);
+        Ok(rows)
     }
 
     /// Flat rows of the compound KKT vector holding the equality
