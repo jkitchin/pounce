@@ -381,6 +381,11 @@ self-instruments (the default FERAL backend does; HSL MA57 and
 custom backends plugged through `set_linear_backend_factory` do not).
 Omitted from JSON when no backend reported.
 
+When POUNCE solves the problem again within one run and keeps the first answer
+(a declined mu-strategy fallback, gh#884 retry, gh#983 scale audit or
+second-opinion rung), this block is the first attempt's: the counters of the
+discarded attempt are not added in.
+
 | Field | Type | Notes |
 |---|---|---|
 | `solver_name` | string | Backend identifier (e.g. `"feral"`): the backend that actually factored. |

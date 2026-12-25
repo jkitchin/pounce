@@ -69,6 +69,18 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- The solve report's `linear_solver` block now describes the attempt whose
+  answer is returned. A declined mu-strategy fallback, gh#884 retry or gh#983
+  scale audit put back the first attempt's point and statistics but left the
+  discarded attempt's factorizations in the summary: 768 factorizations
+  reported against 266 in the attempt returned on one fixture. Under
+  `kkt_system=auto` the condensed counters could also say the main phase
+  condensed when it had declined.
+- `kkt_system=auto` no longer tries to condense again after it has tried and
+  given up in the same solve: later restoration entries, and the main phase of
+  a re-solve of the whole problem, stay with the augmented system. On one
+  model restoration had condensed 277 matrices with 30 fallbacks over two
+  entries.
 - `mode="path"` and `mode="fix_relax"` warn whenever `predictor_iter`, or
   another condition short of the mode's own stopping test, stops them.
   Both warned only when the step left a variable outside its bounds. On a
