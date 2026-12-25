@@ -1,4 +1,4 @@
-//! The network model, in per unit, and the MATPOWER case reader.
+//! The MATPOWER case reader, and the network model in per unit.
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -8,6 +8,8 @@ use std::f64::consts::PI;
 pub struct Bus {
     /// The number the case file gives it.
     pub id: i64,
+    /// Its row in the case's bus table. Carried along, never used to solve.
+    pub row: usize,
     pub pd: f64,
     pub qd: f64,
     pub gs: f64,
@@ -23,6 +25,8 @@ pub struct Bus {
 pub struct Generator {
     /// Index into [`Network::buses`].
     pub bus: usize,
+    /// Its row in the case's generator table.
+    pub row: usize,
     pub pmin: f64,
     pub pmax: f64,
     pub qmin: f64,
@@ -40,6 +44,8 @@ pub struct Generator {
 pub struct Branch {
     pub from: usize,
     pub to: usize,
+    /// Its row in the case's branch table.
+    pub row: usize,
     pub flow: [[f64; 3]; 4],
     /// Apparent power limit at both ends; infinite for none.
     pub smax: f64,
@@ -86,6 +92,66 @@ impl Branch {
         h[2][1] = h[1][2];
         h
     }
+}
+
+/// A MATPOWER version 2 case as its tables, in the file's own units and column
+/// order, with nothing dropped or converted.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Case {
+    pub base_mva: f64,
+    pub bus: Vec<Vec<f64>>,
+    pub generator: Vec<Vec<f64>>,
+    pub branch: Vec<Vec<f64>>,
+    pub gencost: Vec<Vec<f64>>,
+    /// Empty when the case has none.
+    pub dcline: Vec<Vec<f64>>,
+}
+
+impl Case {
+    /// Read the tables from the text of a case file.
+    pub fn from_matpower(text: &str) -> Result<Self, CaseError> {
+        // Comments go first: they may hold brackets and semicolons.
+        let text: String = text
+            .lines()
+            .map(|l| l.split('%').next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let base = assignment(&text, "baseMVA")
+            .and_then(|t| t.split(';').next())
+            .and_then(|t| t.trim().parse::<f64>().ok());
+        let Some(base_mva) = base else {
+            return malformed("no mpc.baseMVA");
+        };
+        let need = |name: &str| match table(&text, name)? {
+            Some(rows) => Ok(rows),
+            None => malformed(format!("no mpc.{name}")),
+        };
+        Ok(Self {
+            base_mva,
+            bus: need("bus")?,
+            generator: need("gen")?,
+            branch: need("branch")?,
+            gencost: need("gencost")?,
+            dcline: table(&text, "dcline")?.unwrap_or_default(),
+        })
+    }
+}
+
+/// `rows`, once each has at least `width` columns and no NaN.
+fn checked<'a>(
+    name: &str,
+    rows: &'a [Vec<f64>],
+    width: usize,
+) -> Result<&'a [Vec<f64>], CaseError> {
+    for (i, r) in rows.iter().enumerate() {
+        if r.len() < width {
+            return malformed(format!("{name} row {} has too few columns", i + 1));
+        }
+        if r.iter().any(|v| v.is_nan()) {
+            return malformed(format!("{name} row {} has a NaN", i + 1));
+        }
+    }
+    Ok(rows)
 }
 
 /// A network ready to solve. Everything is per unit on `base_mva`.
@@ -167,47 +233,43 @@ fn no_limit(v: f64) -> f64 {
 }
 
 impl Network {
-    /// Read a MATPOWER version 2 case. Out-of-service equipment and isolated
-    /// buses are dropped. Polynomial costs up to quadratic only; piecewise
-    /// linear costs and in-service DC lines are refused.
+    /// Read a MATPOWER version 2 case file: [`Case::from_matpower`], then
+    /// [`Self::from_case`].
     pub fn from_matpower(name: &str, text: &str) -> Result<Self, CaseError> {
-        // Comments go first: they may hold brackets and semicolons.
-        let text: String = text
-            .lines()
-            .map(|l| l.split('%').next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let base = assignment(&text, "baseMVA")
-            .and_then(|t| t.split(';').next())
-            .and_then(|t| t.trim().parse::<f64>().ok())
-            .filter(|b| *b > 0.0 && b.is_finite());
-        let Some(base) = base else {
-            return malformed("no positive mpc.baseMVA");
-        };
-        let need = |name: &str, width: usize| -> Result<Vec<Vec<f64>>, CaseError> {
-            let Some(rows) = table(&text, name)? else {
-                return malformed(format!("no mpc.{name}"));
-            };
-            match rows.iter().position(|r| r.len() < width) {
-                Some(i) => malformed(format!("mpc.{name} row {} has too few columns", i + 1)),
-                None => Ok(rows),
-            }
-        };
-        if let Some(rows) = table(&text, "dcline")?
-            && rows.iter().any(|r| r.get(2).is_some_and(|s| *s > 0.0))
-        {
+        Self::from_case(name, &Case::from_matpower(text)?)
+    }
+
+    /// Build the network. Out-of-service equipment and isolated buses are
+    /// dropped. Polynomial costs up to quadratic only; piecewise linear costs
+    /// and in-service DC lines are refused.
+    pub fn from_case(name: &str, case: &Case) -> Result<Self, CaseError> {
+        let base = case.base_mva;
+        if !(base > 0.0 && base.is_finite()) {
+            return malformed("baseMVA is not positive");
+        }
+        let dclines = checked("dcline", &case.dcline, 3)?;
+        if dclines.iter().any(|r| r[2] > 0.0) {
             return Err(CaseError::Unsupported("in-service DC lines".into()));
         }
 
-        let mut index = HashMap::new();
+        // Bus number to position; `None` for an isolated bus.
+        let mut index: HashMap<i64, Option<usize>> = HashMap::new();
         let mut buses = Vec::new();
-        for r in need("bus", 13)?.iter().filter(|r| r[1] != 4.0) {
+        for (row, r) in checked("bus", &case.bus, 13)?.iter().enumerate() {
             let id = r[0] as i64;
-            if index.insert(id, buses.len()).is_some() {
+            let isolated = r[1] == 4.0;
+            if index
+                .insert(id, (!isolated).then_some(buses.len()))
+                .is_some()
+            {
                 return malformed(format!("bus {id} appears twice"));
+            }
+            if isolated {
+                continue;
             }
             buses.push(Bus {
                 id,
+                row,
                 pd: r[2] / base,
                 qd: r[3] / base,
                 gs: r[4] / base,
@@ -218,8 +280,13 @@ impl Network {
             });
         }
 
-        let gens = need("gen", 10)?;
-        let costs = need("gencost", 4)?;
+        let find = |id: f64| match index.get(&(id as i64)) {
+            Some(at) => Ok(*at),
+            None => malformed(format!("no bus {id}")),
+        };
+
+        let gens = checked("gen", &case.generator, 10)?;
+        let costs = checked("gencost", &case.gencost, 4)?;
         if costs.len() < gens.len() {
             return malformed("fewer gencost rows than generators");
         }
@@ -227,16 +294,19 @@ impl Network {
             return Err(CaseError::Unsupported("reactive power costs".into()));
         }
         let mut generators = Vec::new();
-        for (r, k) in gens.iter().zip(&costs) {
-            let Some(&bus) = index.get(&(r[0] as i64)).filter(|_| r[7] > 0.0) else {
+        for (row, (r, k)) in gens.iter().zip(costs).enumerate() {
+            let Some(bus) = find(r[0])?.filter(|_| r[7] > 0.0) else {
                 continue;
             };
             let terms = k[3] as usize;
             if k[0] != 2.0 {
                 return Err(CaseError::Unsupported("piecewise linear costs".into()));
             }
-            let Some(c) = k.get(4..4 + terms) else {
-                return malformed("a gencost row is shorter than its term count");
+            let Some(c) = k[4..].get(..terms).filter(|c| !c.is_empty()) else {
+                return malformed(format!(
+                    "gencost row {} does not match its term count",
+                    row + 1
+                ));
             };
             // Highest order first; anything above quadratic must be zero.
             let coefficient = |order: usize| -> f64 {
@@ -251,6 +321,7 @@ impl Network {
             }
             generators.push(Generator {
                 bus,
+                row,
                 pmax: r[8] / base,
                 pmin: r[9] / base,
                 qmax: r[3] / base,
@@ -262,11 +333,13 @@ impl Network {
         }
 
         let mut branches = Vec::new();
-        for r in need("branch", 13)?.iter().filter(|r| r[10] > 0.0) {
-            let (Some(&from), Some(&to)) = (index.get(&(r[0] as i64)), index.get(&(r[1] as i64)))
-            else {
+        for (row, r) in checked("branch", &case.branch, 13)?.iter().enumerate() {
+            let (Some(from), Some(to)) = (find(r[0])?, find(r[1])?) else {
                 continue;
             };
+            if r[10] <= 0.0 {
+                continue;
+            }
             let z2 = r[2] * r[2] + r[3] * r[3];
             if z2 == 0.0 {
                 return Err(CaseError::Unsupported(format!(
@@ -286,6 +359,7 @@ impl Network {
             branches.push(Branch {
                 from,
                 to,
+                row,
                 flow: [
                     [g / (tau * tau), fr, -fi],
                     [-(b + half) / (tau * tau), fi, fr],
@@ -378,6 +452,19 @@ impl Network {
             }
         }
         pins
+    }
+
+    /// Power entering each branch at `x`, per unit: `P` and `Q` at its `from`
+    /// end, then at its `to` end.
+    pub fn branch_flows(&self, x: &crate::Point) -> Vec<[f64; 4]> {
+        let ends = |b: &Branch| (x.va[b.from] - x.va[b.to], x.vm[b.from], x.vm[b.to]);
+        self.branches
+            .iter()
+            .map(|b| {
+                let (d, vf, vt) = ends(b);
+                b.flows(d, vf, vt).map(|o| o[0])
+            })
+            .collect()
     }
 
     /// Generation cost at `pg`.

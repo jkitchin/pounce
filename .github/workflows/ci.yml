@@ -408,6 +408,28 @@ jobs:
             python -m pytest python/tests -q
           fi
 
+  # The `pounce_acopf` package (crates/pounce-acopf-py) is a wheel of its own,
+  # so no other job builds or tests it.
+  python-test-acopf:
+    name: Python tests (pounce-acopf)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+      # See `python-test` for why the key names the runner image.
+      - name: Key the build cache on the runner image
+        run: echo "IMAGE_CACHE_KEY=${ImageOS:-unknown}-py3.11" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.IMAGE_CACHE_KEY }}
+      - name: Install from the checkout
+        run: python -m pip install "./crates/pounce-acopf-py[test]"
+      - name: Run tests
+        run: python -m pytest crates/pounce-acopf-py/tests -q
+
   # Exercise the PyTorch frontend (`pounce.torch`, pounce#109) on every
   # PR. Mirrors `python-test` but installs the CPU torch wheel alongside
   # jax so both the torch suite and the JAX↔Torch parity fixtures run.

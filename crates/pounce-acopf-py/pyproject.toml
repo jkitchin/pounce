@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin>=1.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pounce-acopf"
+# From Cargo.toml, so it cannot drift from the workspace.
+dynamic = ["version"]
+description = "Specialized AC optimal power flow solver, with POUNCE as the fallback"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "EPL-2.0" }
+dependencies = ["numpy>=1.23"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    # Refused by PyPI, on purpose, until this is meant to be published.
+    "Private :: Do Not Upload",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "pounce_acopf._native"
+features = ["extension-module"]
+strip = true

@@ -1,0 +1,31 @@
+[package]
+name = "pounce-acopf-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Python bindings for pounce-acopf, the specialized AC optimal power flow solver."
+# A wheel of its own, `pounce-acopf`, built with maturin from this directory.
+# Experimental: nothing publishes it.
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+doc = false
+
+[features]
+# Set by maturin when building the wheel; see pounce-py.
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pounce-acopf = { path = "../pounce-acopf" }
+pyo3 = { version = "0.22", features = ["abi3-py39"] }
+numpy = "0.22"
+
+[lints]
+workspace = true

@@ -33,7 +33,7 @@ mod network;
 mod nlp;
 mod solution;
 
-pub use network::{Branch, Bus, CaseError, Generator, Network};
+pub use network::{Branch, Bus, Case, CaseError, Generator, Network};
 pub use solution::{Point, Residuals, residuals};
 
 use pounce_rs::ApplicationReturnStatus;

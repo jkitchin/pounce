@@ -18,6 +18,8 @@ let report = solve(&net, &Options::default())?;
 println!("{} {:?}", report.cost, report.engine);
 ```
 
+From Python, see [`pounce-acopf-py`](../pounce-acopf-py).
+
 ## How it works
 
 1. **Specialized engine.** An interior point method for this one problem.

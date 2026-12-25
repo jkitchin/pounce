@@ -173,6 +173,10 @@ fn cases_outside_the_model_are_refused_not_approximated() {
     assert!(malformed(refuse("mpc.baseMVA", "mpc.other")));
     assert!(malformed(refuse("mpc.branch", "mpc.other")));
     assert!(malformed(refuse("300.0", "3oo")));
+    // A cost with no terms, and equipment at a bus that does not exist.
+    assert!(malformed(refuse(cost, "\t2\t0\t0\t0\t1\t0\t14\t0;")));
+    let line = CASE5.lines().find(|l| l.contains("0.00281")).unwrap();
+    assert!(malformed(refuse(line, &line.replacen("1", "77", 1))));
     assert!(malformed(refuse("\t2\t 1\t", "\t1\t 1\t")));
 }
 

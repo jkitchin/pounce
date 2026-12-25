@@ -24,6 +24,7 @@ members = [
     "crates/pounce-cli",
     "crates/pounce-rs",
     "crates/pounce-acopf",
+    "crates/pounce-acopf-py",
     "crates/pounce-studio-core",
     "crates/pounce-studio-pyo3",
     "crates/pounce-wasm",

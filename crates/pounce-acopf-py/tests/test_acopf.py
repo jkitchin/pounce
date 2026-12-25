@@ -1,0 +1,147 @@
+import re
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import pounce_acopf as acopf
+
+DATA = Path(__file__).parents[2] / "pounce-acopf" / "tests" / "data"
+CASE5 = DATA / "pglib_opf_case5_pjm.m"
+CASE118 = DATA / "pglib_opf_case118_ieee.m"
+
+
+@pytest.fixture
+def case5():
+    return acopf.read_case(CASE5)
+
+
+def balance(case, sol):
+    """Active and reactive mismatch at each bus, MW and MVAr, in NumPy alone."""
+    bus, gen, branch = case["bus"], case["gen"], case["branch"]
+    at = {int(b): i for i, b in enumerate(bus[:, 0])}
+    p = -bus[:, 2] - bus[:, 4] * sol.vm**2
+    q = -bus[:, 3] + bus[:, 5] * sol.vm**2
+    np.add.at(p, [at[int(b)] for b in gen[:, 0]], sol.pg)
+    np.add.at(q, [at[int(b)] for b in gen[:, 0]], sol.qg)
+    for end, (fp, fq) in enumerate([(sol.pf, sol.qf), (sol.pt, sol.qt)]):
+        i = [at[int(b)] for b in branch[:, end]]
+        np.add.at(p, i, -fp)
+        np.add.at(q, i, -fq)
+    return p, q
+
+
+@pytest.mark.parametrize("engine", ["auto", "specialized", "pounce"])
+@pytest.mark.parametrize("path, cost", [(CASE5, 1.7552e4), (CASE118, 9.7214e4)])
+def test_published_optima(path, cost, engine):
+    sol = acopf.solve(path, engine=engine)
+    assert sol.solved
+    assert sol.engine == ("pounce" if engine == "pounce" else "specialized")
+    assert sol.cost == pytest.approx(cost, rel=1e-4)
+    # Everything in the case's units: power balances and the cost adds up.
+    case = acopf.read_case(path)
+    p, q = balance(case, sol)
+    assert np.abs(p).max() < 1e-2 and np.abs(q).max() < 1e-2
+    c2, c1, c0 = case["gencost"][:, 4:7].T
+    assert (c2 * sol.pg**2 + c1 * sol.pg + c0).sum() == pytest.approx(sol.cost)
+
+
+def test_flows_match_the_branch_equations(case5):
+    sol = acopf.solve(case5)
+    v = sol.vm * np.exp(1j * np.radians(sol.va))
+    for k, row in enumerate(case5["branch"]):
+        f, t = int(row[0]) - 1, int(row[1]) - 1
+        y, half = 1 / (row[2] + 1j * row[3]), 0.5j * row[4]
+        s = 100 * v[f] * np.conj((y + half) * v[f] - y * v[t])
+        assert s == pytest.approx(sol.pf[k] + 1j * sol.qf[k], abs=1e-6)
+
+
+def test_prices_are_the_cost_of_more_load_and_worth_of_more_limit(case5):
+    base = acopf.solve(case5, engine="pounce")
+
+    def change(table, row, col, by):
+        """Central difference of the cost in one entry."""
+        costs = []
+        for sign in (1, -1):
+            trial = {**case5, table: case5[table].copy()}
+            trial[table][row, col] += sign * by
+            costs.append(acopf.solve(trial, engine="pounce").cost)
+        return (costs[0] - costs[1]) / (2 * by)
+
+    assert base.price_p[1] == pytest.approx(change("bus", 1, 2, 0.5), rel=1e-2)
+    assert base.price_q[1] == pytest.approx(change("bus", 1, 3, 0.5), rel=1e-2)
+    k = int(np.argmax(base.price_sf + base.price_st))
+    worth = base.price_sf[k] + base.price_st[k]
+    assert worth > 1.0
+    assert -worth == pytest.approx(change("branch", k, 5, 0.5), rel=1e-2)
+
+
+def test_results_line_up_with_rows_when_equipment_is_out(case5):
+    # An isolated bus first, one generator and one branch off, all at the top
+    # of their tables so that any shift shows.
+    lone = case5["bus"][0].copy()
+    lone[[0, 1]] = 99, 4
+    case5["bus"] = np.vstack([lone, case5["bus"]])
+    for name, status in [("gen", 7), ("branch", 10)]:
+        dead = case5[name][-1:].copy()
+        dead[0, status] = 0
+        case5[name] = np.vstack([dead, case5[name]])
+    case5["gencost"] = np.vstack([case5["gencost"][-1:], case5["gencost"]])
+    want, got = acopf.solve(CASE5), acopf.solve(case5)
+    assert np.isnan(got.vm[0]) and np.isnan(got.price_p[0])
+    assert got.pg[0] == got.qg[0] == got.pf[0] == got.price_sf[0] == 0
+    for name in ("vm", "va", "pg", "qg", "pf", "qt", "price_p", "price_st"):
+        np.testing.assert_allclose(
+            getattr(got, name)[1:], getattr(want, name), rtol=1e-4, atol=1e-2
+        )
+
+
+def test_an_unsolved_network_is_reported_not_raised(case5):
+    before = case5["bus"].copy()
+    case5["bus"][:, 2] *= 10
+    sol = acopf.solve(case5)
+    assert not sol.solved and sol.engine is None and np.isnan(sol.cost)
+    for name, rows in [("vm", 5), ("pg", 5), ("pf", 6), ("price_sf", 6)]:
+        value = getattr(sol, name)
+        assert value.shape == (rows,) and np.isnan(value).all()
+    assert [a["engine"] for a in sol.attempts] == ["specialized", "pounce"]
+    # The case is the caller's: only their own change is in it.
+    before[:, 2] *= 10
+    np.testing.assert_array_equal(case5["bus"], before)
+
+
+def test_plain_lists_and_integer_arrays(case5):
+    as_lists = {k: v.tolist() if k != "baseMVA" else 100 for k, v in case5.items()}
+    assert acopf.solve(as_lists).cost == acopf.solve(case5).cost
+    case5["gen"] = np.asfortranarray(case5["gen"])[:, ::1]
+    assert acopf.solve(case5).cost == acopf.solve(as_lists).cost
+
+
+@pytest.mark.parametrize(
+    "edit, message",
+    [
+        (lambda c: c.pop("branch"), "no 'branch'"),
+        (lambda c: c.pop("baseMVA"), "no 'baseMVA'"),
+        (lambda c: c.update(baseMVA=float("nan")), "baseMVA"),
+        (lambda c: c.update(bus=c["bus"][0]), "two-dimensional"),
+        (lambda c: c.update(bus=c["bus"][:, :8]), "too few columns"),
+        (lambda c: c["bus"].__setitem__((2, 2), np.nan), "bus row 3 has a NaN"),
+        (lambda c: c["gen"].__setitem__((0, 0), 77), "no bus 77"),
+        (lambda c: c["gencost"].__setitem__((0, 0), 1), "piecewise linear"),
+        (lambda c: c.update(dcline=[[1, 2, 1, 10]]), "DC lines"),
+    ],
+)
+def test_bad_cases_raise_value_error(case5, edit, message):
+    edit(case5)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        acopf.solve(case5)
+
+
+def test_bad_arguments(case5, tmp_path):
+    with pytest.raises(ValueError, match="engine must be one of"):
+        acopf.solve(case5, engine="fast")
+    with pytest.raises(FileNotFoundError):
+        acopf.solve(tmp_path / "missing.m")
+    (tmp_path / "x.m").write_text("nothing here")
+    with pytest.raises(ValueError, match="malformed"):
+        acopf.solve(tmp_path / "x.m")

@@ -41,6 +41,7 @@ The publishable set is exactly "every workspace member without
 | `pounce-rs`            | yes        | single-crate Rust facade (re-exports TNLP + driver) |
 | `pounce-py`            | **no**     | ships on PyPI as `pounce-solver` via maturin |
 | `pounce-acopf`         | **no**     | experimental AC optimal power flow solver     |
+| `pounce-acopf-py`      | **no**     | its Python bindings; a wheel of their own, not on PyPI |
 | `pounce-studio-pyo3`   | **no**     | PyO3 wrapper; ships on PyPI                   |
 | `iter-diff`            | **no**     | internal Track-A validation tool             |
 
