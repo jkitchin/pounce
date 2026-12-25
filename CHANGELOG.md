@@ -131,6 +131,9 @@ changes.
   solution, it went on to the optimum of the original problem and ended
   `Search_Direction_Becomes_Too_Small`. Ipopt does the same, so this is a
   deliberate deviation.
+- `mu_strategy=monotone` raises the barrier parameter to a `mu_target` above
+  `mu_init`, as Ipopt does (#1454). It stayed at `mu_init` (0.1 by default),
+  and the solve could not terminate.
 - `mu_max` now caps the barrier parameter under `mu_strategy=adaptive`. The
   option was accepted and then ignored. Solves that do not set it are
   unchanged.

@@ -9,8 +9,9 @@
 //! same (same status and iteration counts), so what is asserted here is a
 //! deliberate deviation from it. gh#1291 is the complementarity half.
 //!
-//! The adaptive strategy also missed a positive `mu_target` by letting μ
-//! itself go under it in fixed mode. That is covered below too.
+//! Two more ways μ itself missed a positive `mu_target` are covered below:
+//! the adaptive strategy's fixed mode went under it, and the monotone one
+//! never climbed to it from a smaller `mu_init`.
 //!
 //! The model is `min c·(x − a)²` with one limit, on the variable or on a row
 //! `d(x) = x`, whose barrier solution has a closed form. The two-sided cases
@@ -231,6 +232,25 @@ fn adaptive_mu_stops_at_the_barrier_solution() {
                 let (f, want) = (r.value("Objective"), m.c * (x - m.a).powi(2));
                 assert!((f - want).abs() < 1e-6, "{}: {f} vs {want}", r.label);
             }
+        }
+    }
+}
+
+/// `mu_target` above `mu_init` (0.1). The monotone strategy held μ at
+/// `mu_init`, on a barrier problem the test does not accept; Ipopt raises it.
+#[test]
+fn monotone_mu_is_raised_to_a_target_above_mu_init() {
+    for m in one_sided().into_iter().chain(two_sided()) {
+        for opts in [
+            ["mu_target=0.5", "mu_init=0.1"],
+            ["mu_target=1e-2", "mu_init=1e-6"],
+        ] {
+            let r = m.solve(&opts);
+            assert!(r.optimal(), "{}:\n{}", r.label, r.stdout);
+            let mu: f64 = opts[0].trim_start_matches("mu_target=").parse().unwrap();
+            let x = m.barrier_solution(mu);
+            let (f, want) = (r.value("Objective"), m.c * (x - m.a).powi(2));
+            assert!((f - want).abs() < 1e-6, "{}: {f} vs {want}", r.label);
         }
     }
 }

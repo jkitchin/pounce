@@ -26,7 +26,8 @@ pub struct MonotoneMuUpdate {
     /// `barrier_tol_factor · μ`.
     pub barrier_tol_factor: Number,
     /// `mu_target` floor — μ never goes below this regardless of the
-    /// reduction formula. Defaults to 0 (the floor is `mu_min`).
+    /// reduction formula, and a `mu_init` under it is raised to it once its
+    /// own subproblem is solved. Defaults to 0 (the floor is `mu_min`).
     pub mu_target: Number,
     /// `mu_allow_fast_monotone_decrease` from
     /// `IpMonotoneMuUpdate.cpp:RegisterOptions`. When `true` (the
@@ -219,9 +220,10 @@ impl MuUpdate for MonotoneMuUpdate {
     /// A reduction also raises [`IpoptData::request_ls_reset`], which the
     /// main loop turns into the `linesearch_->Reset()` upstream issues at
     /// `IpMonotoneMuUpdate.cpp:165`. This is the same behaviour the
-    /// caller previously inferred from "μ changed" — the loop below only
-    /// ever exits with a strictly smaller μ — but the flag is now the
-    /// single source of truth for both μ strategies (pounce#510).
+    /// caller previously inferred from "μ changed" — the loop below exits
+    /// with a different μ only when it moved it, down to the floor or up to
+    /// [`Self::mu_target`] — but the flag is now the single source of truth
+    /// for both μ strategies (pounce#510).
     ///
     /// [`IpoptData::request_ls_reset`]: crate::ipopt_data::IpoptData::request_ls_reset
     fn update_barrier_parameter(
@@ -295,8 +297,17 @@ impl MuUpdate for MonotoneMuUpdate {
             if new_mu < floor {
                 new_mu = floor;
             }
-            if new_mu >= mu {
-                // No further progress (already at floor).
+            // No further progress (already at floor), unless μ started below
+            // `mu_target`, i.e. `mu_init < mu_target`: then `new_mu` is the
+            // floor and this raises μ to it, as upstream's
+            // `Max(new_mu, mu_target_, ...)` does. Holding μ there left the
+            // solve on a barrier problem its termination test does not
+            // accept (gh#1454).
+            //
+            // Only for `mu_target`. Upstream also raises μ to the
+            // tolerance-derived floor; a warm start with `mu_init` under
+            // that one keeps its μ here.
+            if new_mu >= mu && mu >= self.mu_target {
                 break;
             }
             mu = new_mu;
@@ -338,7 +349,7 @@ impl MuUpdate for MonotoneMuUpdate {
         d.monotone_mu_floor = Some(floor);
         // Upstream `IpMonotoneMuUpdate.cpp:165` resets the line search
         // once the reduction loop has moved μ, and not otherwise.
-        if mu < mu_at_entry {
+        if mu != mu_at_entry {
             d.request_ls_reset = true;
         }
         mu
@@ -396,6 +407,40 @@ mod tests {
         // compares live μ, it does not cache a flag.
         data.borrow_mut().curr_mu = 1e-2;
         assert!(!data.borrow().mu_at_floor());
+    }
+
+    /// gh#1454: `mu_init < mu_target`. The first update that finds the
+    /// subproblem solved raises μ to the target, and the next one leaves it.
+    #[test]
+    fn mu_below_mu_target_is_raised_to_it() {
+        let (data, cq) = test_fixture::fixture(0.1);
+        let mut m = MonotoneMuUpdate::new();
+        m.barrier_tol_factor = 1e6;
+        m.mu_target = 0.5;
+        assert_eq!(m.update_barrier_parameter(&data, &cq, None, None), 0.5);
+        assert_eq!(data.borrow().curr_mu, 0.5);
+        assert_eq!(data.borrow().curr_tau, m.compute_tau(0.5));
+        assert!(data.borrow().request_ls_reset);
+
+        data.borrow_mut().request_ls_reset = false;
+        assert_eq!(m.update_barrier_parameter(&data, &cq, None, None), 0.5);
+        assert!(!data.borrow().request_ls_reset);
+    }
+
+    /// The other branch: a μ under the tolerance-derived floor but not under
+    /// `mu_target` (a tiny warm-start `mu_init`) is not raised.
+    #[test]
+    fn mu_below_the_tolerance_floor_alone_is_not_raised() {
+        let (data, cq) = test_fixture::fixture(1e-12);
+        let mut m = MonotoneMuUpdate::new();
+        // Both the subproblem test and the cap on `mu_min` scale with this
+        // factor; `compl_inf_tol` puts the cap back above `mu_min`.
+        m.barrier_tol_factor = 1e15;
+        m.compl_inf_tol = 1e10;
+        m.mu_min = 1e-9;
+        assert_eq!(m.certificate_safe_mu_min(1.0), 1e-9);
+        assert_eq!(m.update_barrier_parameter(&data, &cq, None, None), 1e-12);
+        assert!(!data.borrow().request_ls_reset);
     }
 
     #[test]
