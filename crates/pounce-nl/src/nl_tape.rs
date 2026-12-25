@@ -1861,13 +1861,15 @@ impl TapeRef<'_> {
                 }
             };
             dot[i * L..(i + 1) * L].copy_from_slice(&d);
+            // Cleared here and not by a `fill` each: most tapes are a few ops
+            // long, and two calls to clear them cost as much as the sweep.
+            adj[i] = 0.0;
+            adj_dot[i * L..(i + 1) * L].fill(0.0);
         }
 
         // Reverse over tangent. adj[i] = ∂f/∂vals[i], the same in every
         // direction; adj_dot[i] = derivative of adj[i] along `seed`
         // direction = (Hess · seed) projected onto slot i.
-        adj.fill(0.0);
-        adj_dot.fill(0.0);
         adj[n - 1] = 1.0;
 
         for (i, op) in self.ops.iter().enumerate().rev() {
