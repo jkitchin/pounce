@@ -14,7 +14,8 @@ changes.
   point solver for AC optimal power flow that works on one 4x4 block per
   bus, with a `pounce-acopf case.m` command. It checks its own answer and
   hands the network to POUNCE when it has none. It can start from
-  the solution of a similar network. `crates/pounce-acopf-py` is its
+  the solution of a similar network, and `solve_many` in Python solves
+  independent cases at the same time. `crates/pounce-acopf-py` is its
   Python package, `pounce_acopf`, built as a wheel of its own.
 - `pounce.sensitivity.weakly_active_labeled()` and
   `Solver.weakly_active_bounds_labeled()` return the bounds that

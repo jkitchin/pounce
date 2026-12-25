@@ -64,6 +64,11 @@ pub struct Options {
     /// run fails, the flat start follows. An unsolved report's point is empty
     /// and is refused.
     pub start: Option<Point>,
+    /// Solve on this many threads of its own, instead of rayon's current pool.
+    /// To solve many networks at once, call [`solve`] from as many threads
+    /// as there are cores, with 1 here: that does more per second than one
+    /// network at a time on all cores. At least 1.
+    pub threads: Option<usize>,
 }
 
 impl Default for Options {
@@ -73,6 +78,7 @@ impl Default for Options {
             primal_tol: 1e-5,
             dual_tol: 1e-3,
             start: None,
+            threads: None,
         }
     }
 }
@@ -113,6 +119,17 @@ fn claims_success(status: ApplicationReturnStatus) -> bool {
 
 /// Solve `net`. An unsolved network is not an error: see [`Report::solved`].
 pub fn solve(net: &Network, options: &Options) -> Result<Report, CaseError> {
+    if let Some(threads) = options.threads {
+        // Without threads to spare, the caller's pool still gives the answer.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1));
+        if let Ok(pool) = pool.build() {
+            return pool.install(|| run(net, options));
+        }
+    }
+    run(net, options)
+}
+
+fn run(net: &Network, options: &Options) -> Result<Report, CaseError> {
     net.validate()?;
     if let Some(p) = &options.start {
         p.validate(net)?;

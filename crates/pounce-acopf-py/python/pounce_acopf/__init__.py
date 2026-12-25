@@ -13,15 +13,16 @@ A case is a dictionary of MATPOWER tables, ``baseMVA``, ``bus``, ``gen``,
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Union
+from typing import Any, Iterable, Mapping, Sequence, Union
 
 import numpy as np
 
 from . import _native
 from ._native import __version__
 
-__all__ = ["Solution", "__version__", "read_case", "solve"]
+__all__ = ["Solution", "__version__", "read_case", "solve", "solve_many"]
 
 _ENGINES = {
     "auto": ["specialized", "pounce"],
@@ -93,6 +94,11 @@ def _table(case: Case, name: str, default: Any = None) -> np.ndarray:
     return table
 
 
+def _check_threads(threads: int | None) -> None:
+    if threads is not None and threads < 1:
+        raise ValueError("threads must be at least 1")
+
+
 def solve(
     case: Union[Case, str, "os.PathLike[str]"],
     *,
@@ -100,6 +106,7 @@ def solve(
     primal_tol: float = 1e-5,
     dual_tol: float = 1e-3,
     start: Solution | None = None,
+    threads: int | None = None,
 ) -> Solution:
     """Solve the AC optimal power flow of ``case``, a dictionary or a file.
 
@@ -113,6 +120,9 @@ def solve(
     over without it if that fails. An unsolved ``start`` is ignored. POUNCE
     does not use it.
 
+    ``threads`` is how many threads to use, all cores by default. For many
+    cases, :func:`solve_many` is faster.
+
     An unsolved network does not raise: look at ``solved``. ``ValueError``
     means the case itself is wrong, or has something the model leaves out,
     such as piecewise linear costs. ``case`` is not changed.
@@ -121,6 +131,7 @@ def solve(
         raise ValueError(f"engine must be one of {', '.join(_ENGINES)}, not {engine!r}")
     if start is not None and not isinstance(start, Solution):
         raise ValueError("start must be a Solution")
+    _check_threads(threads)
     if not isinstance(case, Mapping):
         case = read_case(case)
     if "baseMVA" not in case:
@@ -137,5 +148,71 @@ def solve(
             float(primal_tol),
             float(dual_tol),
             vars(start) if start is not None and start.solved else None,
+            threads,
         )
     )
+
+
+def _cores() -> int:
+    # Containers and job schedulers often allow fewer than the machine has.
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def solve_many(
+    cases: Iterable[Union[Case, str, "os.PathLike[str]"]],
+    *,
+    engine: str = "auto",
+    primal_tol: float = 1e-5,
+    dual_tol: float = 1e-3,
+    start: Solution | Sequence[Solution | None] | None = None,
+    threads: int | None = None,
+) -> list[Solution]:
+    """Solve independent cases at the same time; solutions in the same order.
+
+    Each case gets a core, which does more per second than :func:`solve` on
+    all cores, one case after another. ``threads`` is how many to use in
+    total, all cores by default.
+
+    ``start`` is one solution to begin every case from, or one per case, with
+    ``None`` for those that have none. The other arguments are those of
+    :func:`solve`, and so are the solutions.
+
+    Unsolved cases do not raise. A wrong case raises the ``ValueError`` that
+    :func:`solve` would, with its position in front, and the solutions of the
+    others are lost.
+    """
+    _check_threads(threads)
+    cases = list(cases)
+    if start is None or isinstance(start, Solution):
+        starts = [start] * len(cases)
+    else:
+        starts = list(start)
+        if len(starts) != len(cases):
+            raise ValueError(f"{len(starts)} starts for {len(cases)} cases")
+    if not cases:
+        return []
+    total = threads or _cores()
+    workers = min(total, len(cases))
+
+    def one(i: int) -> Solution:
+        try:
+            return solve(
+                cases[i],
+                engine=engine,
+                primal_tol=primal_tol,
+                dual_tol=dual_tol,
+                start=starts[i],
+                # Fewer cases than cores: share out what is left.
+                threads=total // workers,
+            )
+        except ValueError as e:
+            raise ValueError(f"case {i}: {e}") from e
+
+    pool = ThreadPoolExecutor(workers)
+    try:
+        return list(pool.map(one, range(len(cases))))
+    finally:
+        # After an error or Ctrl-C, do not go through the rest first.
+        pool.shutdown(cancel_futures=True)

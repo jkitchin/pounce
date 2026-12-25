@@ -66,7 +66,7 @@ fn column(len: usize, rest: f64, at: impl Iterator<Item = (usize, f64)>) -> Vec<
 
 /// Solve the case given as tables. The interpreter lock is released meanwhile.
 #[pyfunction]
-#[pyo3(signature = (base_mva, bus, generator, branch, gencost, dcline, engines, primal_tol, dual_tol, start))]
+#[pyo3(signature = (base_mva, bus, generator, branch, gencost, dcline, engines, primal_tol, dual_tol, start, threads))]
 #[allow(clippy::too_many_arguments)]
 fn solve<'py>(
     py: Python<'py>,
@@ -80,6 +80,7 @@ fn solve<'py>(
     primal_tol: f64,
     dual_tol: f64,
     start: Option<Bound<'py, PyDict>>,
+    threads: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let case = Case {
         base_mva,
@@ -100,6 +101,7 @@ fn solve<'py>(
         .collect::<PyResult<_>>()?;
     options.primal_tol = primal_tol;
     options.dual_tol = dual_tol;
+    options.threads = threads;
     let start = start.map(|s| Start::read(&s, &case)).transpose()?;
     let (net, report) = py
         .allow_threads(|| {

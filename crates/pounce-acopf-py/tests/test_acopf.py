@@ -207,3 +207,43 @@ def test_price_of_an_angle_limit(case5):
     slope = (cost[2][1] - cost[1][1]) / (cost[1][0] - cost[2][0])
     assert slope > 0
     assert cost[0][2] == pytest.approx(slope, rel=0.02)
+
+
+def test_many_cases_at_once_are_what_they_are_one_by_one():
+    case = acopf.read_case(CASE118)
+    cases = []
+    for factor in np.linspace(0.95, 1.0, 9):
+        cases.append({**case, "bus": case["bus"].copy()})
+        cases[-1]["bus"][:, 2:4] *= factor
+    alone = [acopf.solve(c) for c in cases]
+    for threads in (None, 1, 3, 20):
+        together = acopf.solve_many(iter(cases), threads=threads)
+        # The thread count changes nothing, not even the last digit.
+        assert [s.cost for s in together] == [s.cost for s in alone]
+        np.testing.assert_array_equal(together[4].vm, alone[4].vm)
+    assert acopf.solve_many([]) == []
+
+
+def test_many_cases_with_starts(case5):
+    first = acopf.solve(case5)
+    warm = [s.attempts[0]["warm"] for s in acopf.solve_many([case5] * 3, start=first)]
+    assert warm == [True] * 3
+    sols = acopf.solve_many([case5, CASE5], start=[None, first])
+    assert [s.attempts[0]["warm"] for s in sols] == [False, True]
+    with pytest.raises(ValueError, match="1 starts for 2 cases"):
+        acopf.solve_many([case5, case5], start=[first])
+
+
+def test_a_bad_case_among_many_is_named_and_an_unsolved_one_is_not_raised(case5):
+    heavy = {**case5, "bus": case5["bus"].copy()}
+    heavy["bus"][:, 2] *= 10
+    assert [s.solved for s in acopf.solve_many([case5, heavy, case5])] == [1, 0, 1]
+    with pytest.raises(ValueError, match="case 1: the case has no 'bus'"):
+        acopf.solve_many([case5, {"baseMVA": 100}, case5])
+
+
+@pytest.mark.parametrize("run", [acopf.solve, lambda c, **k: acopf.solve_many([c], **k)])
+def test_threads_must_be_positive(case5, run):
+    with pytest.raises(ValueError, match="at least 1"):
+        run(case5, threads=0)
+    assert run(case5, threads=2)

@@ -39,6 +39,22 @@ for hour in range(24):
 A start only affects speed, unless the case has several local solutions.
 [Measurements](../pounce-acopf/README.md#starting-from-a-solution).
 
+For cases that do not depend on each other, `solve_many` gives each a core:
+
+```python
+base = acopf.solve(case)
+outages = []
+for k in range(len(case["branch"])):
+    trial = {**case, "branch": case["branch"].copy()}
+    trial["branch"][k, 10] = 0
+    outages.append(trial)
+sols = acopf.solve_many(outages, start=base)
+print([k for k, s in enumerate(sols) if not s.solved])
+```
+
+`start` is optional: one solution for all, or a list with one per case.
+[How much faster](../pounce-acopf/README.md#many-networks-at-once).
+
 PYPOWER case dictionaries work as they are.
 
 | Attributes | Per | Unit |

@@ -85,6 +85,23 @@ The gain is for small changes. When the start leads nowhere, it is a loss: up
 to 40 iterations come on top, as in 5 of the 22 solves with 10% changes to each
 load or cost.
 
+## Many networks at once
+
+One core per network does more per second than all cores on one network after
+another. Python has `solve_many`; in Rust, call `solve` from several threads
+with `Options::threads` set to 1. Seconds from Python on 4 cores, each load
+changed by up to 1%, better of two runs:
+
+| Networks | One by one | At once | At once, from one solution |
+| --- | --- | --- | --- |
+| 400 of 118_ieee | 1.09 | 0.30 | 0.17 |
+| 24 of 2869_pegase | 4.85 | 1.65 | 1.15 |
+| 12 of 10192_epigrids | 6.16 | 4.16 | 0.99 |
+| 8 of 24464_goc | 11.35 | 6.83 | 2.43 |
+
+Large networks gain less because one of them already uses all cores well. Each
+network being solved needs its own memory.
+
 ## Limits
 
 - Costs up to quadratic. Piecewise linear costs, in-service DC lines and

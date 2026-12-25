@@ -271,3 +271,25 @@ fn a_start_that_does_not_fit_is_refused() {
     nan.mu_angle[2] = f64::NAN;
     assert!(refused(nan));
 }
+
+#[test]
+fn many_networks_at_once_from_any_kind_of_thread() {
+    let net = read(CASE118);
+    let cost = solve(&net, &Options::default()).unwrap().cost;
+    let mut options = Options::default();
+    options.threads = Some(1);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| assert_eq!(solve(&net, &options).unwrap().cost, cost));
+        }
+    });
+    // Solves that share a pool wait for each other's tasks.
+    for options in [Options::default(), options] {
+        rayon::scope(|s| {
+            for _ in 0..16 {
+                let (net, options) = (&net, options.clone());
+                s.spawn(move |_| assert_eq!(solve(net, &options).unwrap().cost, cost));
+            }
+        });
+    }
+}
