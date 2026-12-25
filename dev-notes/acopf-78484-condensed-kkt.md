@@ -73,11 +73,29 @@ one thread, refactorization with the analysis reused:
 
 The condensed matrix had the right inertia, and with the CHOLMOD factor the
 residual on the *augmented* system was 1e-12 relative after the first solve and
-4e-16 after one refinement step. So FERAL is not what separates the solvers
-here; the matrix it is given is. Forming the condensed matrix took 0.56 s with
+4e-16 after one refinement step. Forming the condensed matrix took 0.56 s with
 generic sparse products, against 0.15 s per factorization in MadNLP.
 
-That was one matrix. The full solves follow.
+**The CHOLMOD time in that table is not what MadNLP gets.** It was measured
+through Julia's standard interface. MadNLP permutes the matrix once, marks the
+factor as naturally ordered so that CHOLMOD makes no permuted copy per
+factorization, and uses 32-bit indices. Measured that way on condensed matrices
+saved from the solve, one thread, typical medians:
+
+| | refactor | solve |
+|---|---|---|
+| FERAL | 0.60 s | 0.11 s |
+| CHOLMOD, standard Julia interface | 0.6 to 0.8 s | 0.10 s |
+| CHOLMOD, as MadNLP calls it | 0.28 s | 0.08 s |
+
+So condensing gives FERAL a much cheaper matrix, but FERAL then takes about twice
+as long on it as MadNLP does. Over the 110 or so factorizations of a solve that
+is about 35 s. The pivot search is not the reason (`with_sqd_mode` was no
+faster), and small fronts alone are not either: the 767 fronts of more than 128
+rows take 36% of the time, about 70% of CHOLMOD's total. The measurements by
+front size are in jkitchin/feral#271.
+
+The full solves follow.
 
 ## `kkt_system=condensed` in POUNCE
 
