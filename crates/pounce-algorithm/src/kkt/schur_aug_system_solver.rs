@@ -212,6 +212,11 @@ impl AugSystemSolver for SchurAugSystemSolver {
         }
     }
 
+    fn inertia_match_is_noise(&self) -> bool {
+        // Not classified on the Schur path either.
+        !self.use_schur && self.inner.inertia_match_is_noise()
+    }
+
     fn number_of_neg_evals(&self) -> Index {
         if self.use_schur {
             self.negevals

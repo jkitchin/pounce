@@ -290,6 +290,9 @@ impl AugSystemSolver for Recorder {
     fn singularity_certified(&self) -> bool {
         self.inner.singularity_certified()
     }
+    fn inertia_match_is_noise(&self) -> bool {
+        self.inner.inertia_match_is_noise()
+    }
     fn number_of_neg_evals(&self) -> Index {
         self.inner.number_of_neg_evals()
     }

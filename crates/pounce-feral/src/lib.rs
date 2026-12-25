@@ -164,6 +164,12 @@ pub struct FeralSolverInterface {
     /// [`SparseSymLinearSolverInterface::singularity_certified`].
     last_singular_certified: bool,
 
+    /// gh#1460: the last factorization matched the requested number of
+    /// negative eigenvalues, but by the gh#540 trust test the count is
+    /// noise. See
+    /// [`SparseSymLinearSolverInterface::inertia_match_is_noise`].
+    last_match_is_noise: bool,
+
     /// gh#1076: refactor under a fresh MC64 scaling when a zero pivot was
     /// read under a reused one. On by default; the active-set QP turns it
     /// off. See
@@ -411,7 +417,7 @@ pub fn sub_floor_count_is_noise(
 /// `floor` and under `100 · floor`, counting each eigenvalue of a 2×2
 /// block separately. Magnitudes are computed exactly as feral's
 /// `min_pivot_magnitude` computes them, so `below > 0` whenever that
-/// minimum is under `floor`. Only called on the mismatch path.
+/// minimum is under `floor`. Only called when it is.
 fn sub_floor_pivot_counts(solver: &Solver, floor: f64) -> (usize, usize) {
     let Some(factors) = solver.factors() else {
         return (0, 0);
@@ -748,6 +754,11 @@ pub struct FeralConfig {
     /// into the rest of the spectrum is still reported `WrongInertia`,
     /// because `δ_c` can only add negatives. See
     /// [`sub_floor_count_is_noise`].
+    ///
+    /// The same test is applied to a count that *agrees* (pounce gh#1460).
+    /// That factor is still reported as a success, but
+    /// [`SparseSymLinearSolverInterface::inertia_match_is_noise`] says so,
+    /// and the IPM then refuses it if the step has almost no curvature.
     ///
     /// `None` — the default — selects the dimension-aware floor
     /// `n * f64::EPSILON` computed by [`inertia_trust_floor`], where
@@ -1514,6 +1525,7 @@ impl FeralSolverInterface {
             slot: None,
             negevals: 0,
             last_singular_certified: false,
+            last_match_is_noise: false,
             reused_scaling_zero_pivot_recheck: true,
             ordering: cfg.ordering,
             singular_pivot_floor: cfg.singular_pivot_floor,
@@ -1845,6 +1857,7 @@ impl FeralSolverInterface {
     /// convention). Rank deficiency (zero pivots) is reported as
     /// `Singular` so the outer loop routes to `perturb_for_singular`.
     fn factor(&mut self, check_neg_evals: bool, number_of_neg_evals: Index) -> ESymSolverStatus {
+        self.last_match_is_noise = false;
         // The matrix is retained across calls for refinement in backsolve
         // and as the refill destination, so it is in place before the
         // factorization rather than after it — the caller may still issue
@@ -2049,6 +2062,27 @@ impl FeralSolverInterface {
                         if min_piv < self.singular_pivot_floor {
                             return ESymSolverStatus::Singular;
                         }
+                    }
+                }
+                // gh#1460: the count is the one asked for, but on such a
+                // factor it can be right by chance. The factor is usable, so
+                // it is not refused here; the caller is told that the match
+                // is no evidence and judges the step instead.
+                if check_neg_evals {
+                    let floor = inertia_trust_floor(self.inertia_pivot_floor, self.dim as usize);
+                    if min_pivot.is_some_and(|m| m < floor) {
+                        let flagged = self
+                            .solver
+                            .factors()
+                            .is_some_and(|f| f.n_tiny() > 0 || f.n_threshold_fail_accepts() > 0);
+                        let (below, below_100x) = sub_floor_pivot_counts(&self.solver, floor);
+                        self.last_match_is_noise = sub_floor_count_is_noise(
+                            self.negevals,
+                            number_of_neg_evals,
+                            flagged,
+                            below,
+                            below_100x,
+                        );
                     }
                 }
                 ESymSolverStatus::Success
@@ -2728,6 +2762,10 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
         self.last_singular_certified
     }
 
+    fn inertia_match_is_noise(&self) -> bool {
+        self.last_match_is_noise
+    }
+
     fn matrix_format(&self) -> EMatrixFormat {
         EMatrixFormat::TripletFormat
     }
@@ -3119,6 +3157,46 @@ mod tests {
             s.multi_solve(true, &irn, &jcn, 1, &mut rhs, true, 1),
             ESymSolverStatus::WrongInertia
         );
+    }
+
+    /// gh#1460: a count that agrees with the caller is not refused, but it
+    /// is flagged when the pivots it was read from are noise.
+    #[test]
+    fn a_matching_count_read_from_noise_is_flagged() {
+        let irn: [Index; 3] = [1, 2, 2];
+        let jcn: [Index; 3] = [1, 1, 2];
+        // `near`: the matrix of the test above, positive definite by a hair.
+        let near = [1.0, 1.0, 1.0 + f64::powi(2.0, -50)];
+        let sound = [2.0, 1.0, 2.0];
+        let flag = |floor: f64, vals: &[f64; 3], check: bool| {
+            let mut s = FeralSolverInterface::with_config(FeralConfig {
+                inertia_pivot_floor: Some(floor),
+                ..FeralConfig::default()
+            });
+            assert_eq!(
+                s.initialize_structure(2, 3, &irn, &jcn),
+                ESymSolverStatus::Success
+            );
+            s.values_array_mut().copy_from_slice(vals);
+            let mut rhs = [1.0, 1.0];
+            assert_eq!(
+                s.multi_solve(true, &irn, &jcn, 1, &mut rhs, check, 0),
+                ESymSolverStatus::Success
+            );
+            let flagged = s.inertia_match_is_noise();
+            // The flag belongs to one factorization: a sound one clears it.
+            s.values_array_mut().copy_from_slice(&sound);
+            assert_eq!(
+                s.multi_solve(true, &irn, &jcn, 1, &mut rhs, true, 0),
+                ESymSolverStatus::Success
+            );
+            assert!(!s.inertia_match_is_noise());
+            flagged
+        };
+        assert!(flag(1e-12, &near, true));
+        assert!(!flag(1e-12, &sound, true), "a sound factor was flagged");
+        assert!(!flag(0.0, &near, true), "a zero floor disables the test");
+        assert!(!flag(1e-12, &near, false), "no count was asked for");
     }
 
     /// gh#592: the floor the trigger consults is `n · eps`, not a

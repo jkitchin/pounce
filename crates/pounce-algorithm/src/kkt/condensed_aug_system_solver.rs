@@ -992,6 +992,10 @@ impl AugSystemSolver for CondensedAugSystemSolver {
         self.uses_full() && self.full.singularity_certified()
     }
 
+    fn inertia_match_is_noise(&self) -> bool {
+        self.uses_full() && self.full.inertia_match_is_noise()
+    }
+
     fn number_of_neg_evals(&self) -> Index {
         if self.uses_full() {
             self.full.number_of_neg_evals()

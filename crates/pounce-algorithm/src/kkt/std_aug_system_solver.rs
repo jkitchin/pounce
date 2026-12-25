@@ -487,6 +487,10 @@ impl AugSystemSolver for StdAugSystemSolver {
         self.linsol.singularity_certified()
     }
 
+    fn inertia_match_is_noise(&self) -> bool {
+        self.linsol.inertia_match_is_noise()
+    }
+
     fn number_of_neg_evals(&self) -> Index {
         self.last_neg_evals
     }
