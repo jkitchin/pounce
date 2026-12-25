@@ -924,6 +924,59 @@ impl TapeSet {
     }
 }
 
+/// Most directions one [`TapeRef::hessian_colors`] sweep carries.
+pub(crate) const MAX_LANES: usize = 4;
+
+/// Longest tape swept several directions at a time. It bounds the scratch a
+/// worker holds for the extra lanes, and keeps it inside a core's cache.
+const LANE_MAX_OPS: usize = 4096;
+
+/// The buffers of [`TapeRef::hessian_colors`], sized once for the longest
+/// tape so that a pass allocates nothing.
+#[derive(Debug, Clone, Default)]
+pub struct HessScratch {
+    dot: Vec<f64>,
+    adj: Vec<f64>,
+    adj_dot: Vec<f64>,
+    partial: Vec<f64>,
+}
+
+impl HessScratch {
+    /// Buffers for tapes of at most `max_ops` ops.
+    pub fn new(max_ops: usize) -> Self {
+        let lane_ops = max_ops.min(LANE_MAX_OPS);
+        let wide = max_ops.max(lane_ops * MAX_LANES);
+        Self {
+            dot: vec![0.0; wide],
+            adj: vec![0.0; max_ops],
+            adj_dot: vec![0.0; wide],
+            partial: vec![0.0; lane_ops],
+        }
+    }
+}
+
+/// Op `i`'s entries in a buffer holding `L` an op.
+#[inline(always)]
+fn lanes<const L: usize>(buf: &[f64], i: usize) -> [f64; L] {
+    let mut out = [0.0; L];
+    out.copy_from_slice(&buf[i * L..(i + 1) * L]);
+    out
+}
+
+/// [`lanes`] of a binary op's two operands.
+#[inline(always)]
+fn lanes2<const L: usize>(buf: &[f64], a: u32, b: u32) -> ([f64; L], [f64; L]) {
+    (lanes(buf, a as usize), lanes(buf, b as usize))
+}
+
+/// Add `f(l)` to op `i`'s entry `l`, for each of its `L` entries.
+#[inline(always)]
+fn add_lanes<const L: usize>(buf: &mut [f64], i: usize, f: impl Fn(usize) -> f64) {
+    for (l, v) in buf[i * L..(i + 1) * L].iter_mut().enumerate() {
+        *v += f(l);
+    }
+}
+
 impl TapeRef<'_> {
     /// Forward sweep: returns `vals[i] = value of tape slot i`. The
     /// scalar tape result is `vals[ops.len() - 1]`.
@@ -1472,26 +1525,204 @@ impl TapeRef<'_> {
         adj: &mut [f64],
         adj_dot: &mut [f64],
     ) {
-        let n = self.ops.len();
-        if n == 0 || weight == 0.0 {
+        if self.ops.is_empty() || weight == 0.0 {
             return;
         }
-        debug_assert!(vals.len() >= n);
-        debug_assert!(dot.len() >= n);
-        debug_assert!(adj.len() >= n);
-        debug_assert!(adj_dot.len() >= n);
+        self.directional_sweep::<1>(
+            vals,
+            |k| [seed.at(k)],
+            dot,
+            adj,
+            adj_dot,
+            &mut [],
+            |k, [wd]| {
+                if wd != 0.0 {
+                    out[k] += weight * wd;
+                }
+            },
+        );
+    }
+
+    /// One [`Self::hessian_directional`] pass for each of `colors`, several
+    /// to a sweep. Each contribution to entry `k` of color `c`'s product goes
+    /// to `add(c, k, value)`. `vals` is the forward pass at the evaluation
+    /// point.
+    ///
+    /// For any one color, `add` receives the values that color's own pass
+    /// would accumulate, bit for bit and in the same order. The lanes of a
+    /// sweep share the op dispatch, the elementary functions and the
+    /// first-order adjoint, which do not depend on the direction, and nothing
+    /// is summed across lanes.
+    pub fn hessian_colors(
+        &self,
+        vals: &[f64],
+        var_color: &[u32],
+        colors: &[u32],
+        weight: f64,
+        scratch: &mut HessScratch,
+        mut add: impl FnMut(u32, usize, f64),
+    ) {
+        if self.ops.is_empty() || weight == 0.0 {
+            return;
+        }
+        let mut rest = colors;
+        while !rest.is_empty() {
+            let lanes = if self.ops.len() > LANE_MAX_OPS {
+                1
+            } else {
+                rest.len().min(MAX_LANES)
+            };
+            let (now, later) = rest.split_at(lanes);
+            rest = later;
+            let done = match lanes {
+                4 => self.color_lanes::<4>(vals, var_color, now, weight, scratch, &mut add),
+                3 => self.color_lanes::<3>(vals, var_color, now, weight, scratch, &mut add),
+                2 => self.color_lanes::<2>(vals, var_color, now, weight, scratch, &mut add),
+                _ => false,
+            };
+            if !done {
+                for &c in now {
+                    self.color_pass(vals, var_color, c, weight, scratch, &mut add);
+                }
+            }
+        }
+    }
+
+    /// The single-color pass of [`Self::hessian_colors`].
+    fn color_pass(
+        &self,
+        vals: &[f64],
+        var_color: &[u32],
+        color: u32,
+        weight: f64,
+        scratch: &mut HessScratch,
+        add: &mut impl FnMut(u32, usize, f64),
+    ) {
+        let HessScratch {
+            dot,
+            adj,
+            adj_dot,
+            partial,
+        } = scratch;
+        // Empty for a tape too long for it.
+        let partial = partial.get_mut(..self.ops.len()).unwrap_or_default();
+        let seed = ColorSeed { var_color, color };
+        self.directional_sweep::<1>(
+            vals,
+            |k| [seed.at(k)],
+            dot,
+            adj,
+            adj_dot,
+            partial,
+            |k, [wd]| {
+                if wd != 0.0 {
+                    add(color, k, weight * wd);
+                }
+            },
+        );
+    }
+
+    /// `L` colors in one sweep; see [`Self::hessian_colors`]. Returns `false`,
+    /// having added nothing, when the colors need passes of their own.
+    ///
+    /// A one-color pass skips a node whose adjoint and adjoint tangent are
+    /// both zero. Here a node is visited when *any* lane needs it, so another
+    /// lane can meet `0 * p` for a partial `p` its own pass never touched.
+    /// That adds a signed zero, which changes nothing (no accumulator here is
+    /// ever `-0.0`), unless `p` is not finite, when it adds a NaN. A NaN
+    /// survives every later step to the variables it reaches, so a sweep with
+    /// a non-finite result is thrown away.
+    fn color_lanes<const L: usize>(
+        &self,
+        vals: &[f64],
+        var_color: &[u32],
+        colors: &[u32],
+        weight: f64,
+        scratch: &mut HessScratch,
+        add: &mut impl FnMut(u32, usize, f64),
+    ) -> bool {
+        let mut lane_color = [0u32; L];
+        lane_color.copy_from_slice(colors);
+        let HessScratch {
+            dot,
+            adj,
+            adj_dot,
+            partial,
+        } = scratch;
+        let mut finite = true;
+        self.directional_sweep::<L>(
+            vals,
+            |k| lane_color.map(|c| if var_color[k] == c { 1.0 } else { 0.0 }),
+            dot,
+            adj,
+            adj_dot,
+            partial,
+            |_, wd| finite &= wd.iter().all(|d| d.is_finite()),
+        );
+        if !finite {
+            return false;
+        }
+        // Emitted in the sweep's order: a variable read by several ops has
+        // several contributions, and their sum depends on it.
+        for (i, op) in self.ops.iter().enumerate().rev() {
+            if let TapeOp::Var(k) = op {
+                let wd: [f64; L] = lanes(adj_dot, i);
+                for (&c, &d) in lane_color.iter().zip(&wd) {
+                    if d != 0.0 {
+                        add(c, *k as usize, weight * d);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// The forward-tangent and reverse-over-tangent sweeps along `L`
+    /// directions at once. `seed(k)` is variable `k`'s entry in each
+    /// direction; `emit(k, wd)` receives each `Var(k)` op's share of
+    /// `(∇²f · direction)[k]`, in reverse op order.
+    ///
+    /// `dot` and `adj_dot` hold `L` consecutive entries an op, `adj` one.
+    /// `partial` carries a sine's or cosine's derivative from the first sweep
+    /// to the second; pass it empty to evaluate it twice instead.
+    #[inline(always)]
+    fn directional_sweep<const L: usize>(
+        &self,
+        vals: &[f64],
+        seed: impl Fn(usize) -> [f64; L],
+        dot: &mut [f64],
+        adj: &mut [f64],
+        adj_dot: &mut [f64],
+        partial: &mut [f64],
+        mut emit: impl FnMut(usize, [f64; L]),
+    ) {
+        let n = self.ops.len();
+        let vals = &vals[..n];
+        let dot = &mut dot[..n * L];
+        let adj = &mut adj[..n];
+        let adj_dot = &mut adj_dot[..n * L];
 
         // Forward tangent: dot[i] = (∂vals[i] / ∂x · seed). At
         // Var(k) the seed entry feeds in; the rest of the chain
         // rule matches `forward_tangent` exactly.
-        for i in 0..n {
-            dot[i] = match &self.ops[i] {
-                TapeOp::Const(_) => 0.0,
-                TapeOp::Var(k) => seed.at(*k as usize),
-                TapeOp::Add(a, b) => dot[*a as usize] + dot[*b as usize],
-                TapeOp::Sub(a, b) => dot[*a as usize] - dot[*b as usize],
+        for (i, op) in self.ops.iter().enumerate() {
+            // The tangent of a unary op with derivative `p`.
+            let scaled = |a: &u32, p: f64| lanes::<L>(dot, *a as usize).map(|d| d * p);
+            let d: [f64; L] = match op {
+                TapeOp::Const(_) => [0.0; L],
+                TapeOp::Var(k) => seed(*k as usize),
+                TapeOp::Add(a, b) => {
+                    let (da, db) = lanes2::<L>(dot, *a, *b);
+                    std::array::from_fn(|l| da[l] + db[l])
+                }
+                TapeOp::Sub(a, b) => {
+                    let (da, db) = lanes2::<L>(dot, *a, *b);
+                    std::array::from_fn(|l| da[l] - db[l])
+                }
                 TapeOp::Mul(a, b) => {
-                    dot[*a as usize] * vals[*b as usize] + vals[*a as usize] * dot[*b as usize]
+                    let (da, db) = lanes2::<L>(dot, *a, *b);
+                    let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                    std::array::from_fn(|l| da[l] * vb + va * db[l])
                 }
                 TapeOp::Div(a, b) => {
                     // (ȧ - q·ḃ)/b, NOT (ȧ·b - a·ḃ)/b². Squaring the denominator
@@ -1501,154 +1732,180 @@ impl TapeRef<'_> {
                     // b*b is inf so the squared form returns -0.0. Dividing by b
                     // twice instead of by b² once is the standard Kahan form, and
                     // costs nothing -- q is this node's own value, already computed.
-                    (dot[*a as usize] - vals[i] * dot[*b as usize]) / vals[*b as usize]
+                    let (da, db) = lanes2::<L>(dot, *a, *b);
+                    let (q, vb) = (vals[i], vals[*b as usize]);
+                    std::array::from_fn(|l| (da[l] - q * db[l]) / vb)
                 }
                 TapeOp::Pow(a, b) => {
                     let u = vals[*a as usize];
                     let r = vals[*b as usize];
-                    let du = dot[*a as usize];
-                    let dr = dot[*b as usize];
-                    let mut result = 0.0;
+                    let (du, dr) = lanes2::<L>(dot, *a, *b);
+                    let mut result = [0.0; L];
                     // Match the reverse-mode gradient's guard (`rv != 0.0` only): at base
                     // u == 0 the slope is still well defined for r >= 1 (and a
                     // genuine ±inf for r < 1), so it must not be silently dropped,
                     // or the forward tangent disagrees with the reverse gradient.
                     if r != 0.0 {
-                        result += r * u.powf(r - 1.0) * du;
+                        let p = r * u.powf(r - 1.0);
+                        for l in 0..L {
+                            result[l] += p * du[l];
+                        }
                     }
                     if u > 0.0 {
-                        result += vals[i] * u.ln() * dr;
+                        let p = vals[i] * u.ln();
+                        for l in 0..L {
+                            result[l] += p * dr[l];
+                        }
                     }
                     result
                 }
-                TapeOp::Neg(a) => -dot[*a as usize],
+                TapeOp::Neg(a) => lanes::<L>(dot, *a as usize).map(|d| -d),
                 TapeOp::Abs(a) => {
+                    let da = lanes::<L>(dot, *a as usize);
                     if vals[*a as usize] >= 0.0 {
-                        dot[*a as usize]
+                        da
                     } else {
-                        -dot[*a as usize]
+                        da.map(|d| -d)
                     }
                 }
                 TapeOp::Sqrt(a) => {
                     let sv = vals[i];
                     if sv > 0.0 {
-                        dot[*a as usize] * 0.5 / sv
+                        lanes::<L>(dot, *a as usize).map(|d| d * 0.5 / sv)
                     } else {
-                        0.0
+                        [0.0; L]
                     }
                 }
-                TapeOp::Exp(a) => vals[i] * dot[*a as usize],
-                TapeOp::Log(a) => dot[*a as usize] / vals[*a as usize],
-                TapeOp::Log10(a) => div_u_ln10(dot[*a as usize], vals[*a as usize]),
-                TapeOp::Sin(a) => vals[*a as usize].cos() * dot[*a as usize],
-                TapeOp::Cos(a) => -vals[*a as usize].sin() * dot[*a as usize],
+                TapeOp::Exp(a) => scaled(a, vals[i]),
+                TapeOp::Log(a) => {
+                    let u = vals[*a as usize];
+                    lanes::<L>(dot, *a as usize).map(|d| d / u)
+                }
+                TapeOp::Log10(a) => {
+                    let u = vals[*a as usize];
+                    lanes::<L>(dot, *a as usize).map(|d| div_u_ln10(d, u))
+                }
+                TapeOp::Sin(a) => {
+                    let p = vals[*a as usize].cos();
+                    if let Some(slot) = partial.get_mut(i) {
+                        *slot = p;
+                    }
+                    scaled(a, p)
+                }
+                TapeOp::Cos(a) => {
+                    let s = vals[*a as usize].sin();
+                    if let Some(slot) = partial.get_mut(i) {
+                        *slot = s;
+                    }
+                    scaled(a, -s)
+                }
                 TapeOp::Tan(a) => {
                     let t = vals[i];
-                    (1.0 + t * t) * dot[*a as usize]
+                    scaled(a, 1.0 + t * t)
                 }
-                TapeOp::Atan(a) => dot[*a as usize] * atan_d1(vals[*a as usize]),
-                TapeOp::Acos(a) => dot[*a as usize] * acos_d1(vals[*a as usize]),
-                TapeOp::Sinh(a) => dot[*a as usize] * vals[*a as usize].cosh(),
-                TapeOp::Cosh(a) => dot[*a as usize] * vals[*a as usize].sinh(),
-                TapeOp::Tanh(a) => dot[*a as usize] * tanh_d1(vals[*a as usize]),
-                TapeOp::Asin(a) => dot[*a as usize] * asin_d1(vals[*a as usize]),
-                TapeOp::Acosh(a) => dot[*a as usize] * acosh_d1(vals[*a as usize]),
-                TapeOp::Asinh(a) => dot[*a as usize] * asinh_d1(vals[*a as usize]),
-                TapeOp::Atanh(a) => dot[*a as usize] * atanh_d1(vals[*a as usize]),
-                TapeOp::Erf(a) => erf_d1(vals[*a as usize]) * dot[*a as usize],
-                TapeOp::XLogX(a) => xlogx_d1(vals[*a as usize]) * dot[*a as usize],
+                TapeOp::Atan(a) => scaled(a, atan_d1(vals[*a as usize])),
+                TapeOp::Acos(a) => scaled(a, acos_d1(vals[*a as usize])),
+                TapeOp::Sinh(a) => scaled(a, vals[*a as usize].cosh()),
+                TapeOp::Cosh(a) => scaled(a, vals[*a as usize].sinh()),
+                TapeOp::Tanh(a) => scaled(a, tanh_d1(vals[*a as usize])),
+                TapeOp::Asin(a) => scaled(a, asin_d1(vals[*a as usize])),
+                TapeOp::Acosh(a) => scaled(a, acosh_d1(vals[*a as usize])),
+                TapeOp::Asinh(a) => scaled(a, asinh_d1(vals[*a as usize])),
+                TapeOp::Atanh(a) => scaled(a, atanh_d1(vals[*a as usize])),
+                TapeOp::Erf(a) => scaled(a, erf_d1(vals[*a as usize])),
+                TapeOp::XLogX(a) => scaled(a, xlogx_d1(vals[*a as usize])),
                 TapeOp::CEntropy(a, b) => {
-                    centropy_da(vals[*a as usize], vals[*b as usize]) * dot[*a as usize]
-                        + centropy_db(vals[*a as usize], vals[*b as usize]) * dot[*b as usize]
+                    let (ua, ub) = (vals[*a as usize], vals[*b as usize]);
+                    let (fa, fb) = (centropy_da(ua, ub), centropy_db(ua, ub));
+                    let (da, db) = lanes2::<L>(dot, *a, *b);
+                    std::array::from_fn(|l| fa * da[l] + fb * db[l])
                 }
                 TapeOp::Atan2(a, b) => {
-                    let y = vals[*a as usize];
-                    let x = vals[*b as usize];
-                    let (fa, fb) = atan2_d1(y, x);
-                    fa * dot[*a as usize] + fb * dot[*b as usize]
+                    let (fa, fb) = atan2_d1(vals[*a as usize], vals[*b as usize]);
+                    let (da, db) = lanes2::<L>(dot, *a, *b);
+                    std::array::from_fn(|l| fa * da[l] + fb * db[l])
                 }
                 // min/max: the tangent follows the selected operand.
                 TapeOp::Min(a, b) => {
-                    if vals[*a as usize] <= vals[*b as usize] {
-                        dot[*a as usize]
-                    } else {
-                        dot[*b as usize]
-                    }
+                    let first = vals[*a as usize] <= vals[*b as usize];
+                    lanes(dot, if first { *a } else { *b } as usize)
                 }
                 TapeOp::Max(a, b) => {
-                    if vals[*a as usize] >= vals[*b as usize] {
-                        dot[*a as usize]
-                    } else {
-                        dot[*b as usize]
-                    }
+                    let first = vals[*a as usize] >= vals[*b as usize];
+                    lanes(dot, if first { *a } else { *b } as usize)
                 }
-                TapeOp::Cmp(_, _, _) | TapeOp::And(_, _) | TapeOp::Or(_, _) | TapeOp::Not(_) => 0.0,
+                TapeOp::Cmp(_, _, _) | TapeOp::And(_, _) | TapeOp::Or(_, _) | TapeOp::Not(_) => {
+                    [0.0; L]
+                }
                 TapeOp::Select(c, t, e) => {
-                    if vals[*c as usize] != 0.0 {
-                        dot[*t as usize]
-                    } else {
-                        dot[*e as usize]
-                    }
+                    let holds = vals[*c as usize] != 0.0;
+                    lanes(dot, if holds { *t } else { *e } as usize)
                 }
                 TapeOp::Funcall(fc) => {
                     let FuncallData { lib, name, args } = fc.as_ref();
                     let call_args = funcall_to_ext_args(args, vals);
                     let res = ext_eval_or_nan(lib, name, &call_args, args.len(), true, false);
                     let derivs = res.derivs.expect("want_derivs=true returns derivs");
-                    let mut acc = 0.0;
+                    let mut acc = [0.0; L];
                     let mut k = 0usize;
                     for arg in args {
                         if let TapeFuncallArg::Tape(idx) = arg {
-                            acc += derivs[k] * dot[*idx];
+                            let da = lanes::<L>(dot, *idx);
+                            for l in 0..L {
+                                acc[l] += derivs[k] * da[l];
+                            }
                             k += 1;
                         }
                     }
                     acc
                 }
             };
+            dot[i * L..(i + 1) * L].copy_from_slice(&d);
         }
 
-        // Reverse over tangent. adj[i] = ∂f/∂vals[i],
-        // adj_dot[i] = derivative of adj[i] along `seed`
+        // Reverse over tangent. adj[i] = ∂f/∂vals[i], the same in every
+        // direction; adj_dot[i] = derivative of adj[i] along `seed`
         // direction = (Hess · seed) projected onto slot i.
-        for slot in adj.iter_mut().take(n) {
-            *slot = 0.0;
-        }
-        for slot in adj_dot.iter_mut().take(n) {
-            *slot = 0.0;
-        }
+        adj.fill(0.0);
+        adj_dot.fill(0.0);
         adj[n - 1] = 1.0;
 
-        for i in (0..n).rev() {
+        for (i, op) in self.ops.iter().enumerate().rev() {
             let w = adj[i];
-            let wd = adj_dot[i];
-            if w == 0.0 && wd == 0.0 {
+            let wd: [f64; L] = lanes(adj_dot, i);
+            if w == 0.0 && wd.iter().all(|&d| d == 0.0) {
                 continue;
             }
-            match &self.ops[i] {
+            // A unary op with first derivative `p`; `wp2` is `w` times its
+            // second derivative.
+            let mut unary = |a: &u32, p: f64, wp2: f64| {
+                let a = *a as usize;
+                adj[a] += w * p;
+                let da = lanes::<L>(dot, a);
+                add_lanes::<L>(adj_dot, a, |l| wd[l] * p + wp2 * da[l]);
+            };
+            match op {
                 TapeOp::Const(_) => {}
-                TapeOp::Var(k) => {
-                    if wd != 0.0 {
-                        out[*k as usize] += weight * wd;
-                    }
-                }
+                TapeOp::Var(k) => emit(*k as usize, wd),
                 TapeOp::Add(a, b) => {
                     adj[*a as usize] += w;
                     adj[*b as usize] += w;
-                    adj_dot[*a as usize] += wd;
-                    adj_dot[*b as usize] += wd;
+                    add_lanes::<L>(adj_dot, *a as usize, |l| wd[l]);
+                    add_lanes::<L>(adj_dot, *b as usize, |l| wd[l]);
                 }
                 TapeOp::Sub(a, b) => {
                     adj[*a as usize] += w;
                     adj[*b as usize] -= w;
-                    adj_dot[*a as usize] += wd;
-                    adj_dot[*b as usize] -= wd;
+                    add_lanes::<L>(adj_dot, *a as usize, |l| wd[l]);
+                    add_lanes::<L>(adj_dot, *b as usize, |l| -wd[l]);
                 }
                 TapeOp::Mul(a, b) => {
-                    adj[*a as usize] += w * vals[*b as usize];
-                    adj[*b as usize] += w * vals[*a as usize];
-                    adj_dot[*a as usize] += wd * vals[*b as usize] + w * dot[*b as usize];
-                    adj_dot[*b as usize] += wd * vals[*a as usize] + w * dot[*a as usize];
+                    let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                    let (da, db) = lanes2::<L>(dot, *a, *b);
+                    adj[*a as usize] += w * vb;
+                    adj[*b as usize] += w * va;
+                    add_lanes::<L>(adj_dot, *a as usize, |l| wd[l] * vb + w * db[l]);
+                    add_lanes::<L>(adj_dot, *b as usize, |l| wd[l] * va + w * da[l]);
                 }
                 TapeOp::Div(a, b) => {
                     // Kahan form, second order. `vb2`/`vb3` overflow for
@@ -1659,179 +1916,155 @@ impl TapeRef<'_> {
                     //   -ȧ/b² + 2q·ḃ/b² == (-q̇ + q·(ḃ/b)) / b.
                     let vb = vals[*b as usize];
                     let q = vals[i];
-                    let qd = dot[i];
+                    let qd = lanes::<L>(dot, i);
+                    let db = lanes::<L>(dot, *b as usize);
                     adj[*a as usize] += w / vb;
-                    adj_dot[*a as usize] += wd / vb - w * (dot[*b as usize] / vb) / vb;
+                    add_lanes::<L>(adj_dot, *a as usize, |l| wd[l] / vb - w * (db[l] / vb) / vb);
                     adj[*b as usize] -= w * q / vb;
-                    adj_dot[*b as usize] +=
-                        -(wd * q) / vb + (w / vb) * (-qd + q * (dot[*b as usize] / vb));
+                    add_lanes::<L>(adj_dot, *b as usize, |l| {
+                        -(wd[l] * q) / vb + (w / vb) * (-qd[l] + q * (db[l] / vb))
+                    });
                 }
                 TapeOp::Pow(a, b) => {
                     let u = vals[*a as usize];
                     let r = vals[*b as usize];
-                    let du = dot[*a as usize];
-                    let dr = dot[*b as usize];
+                    let (du, dr) = lanes2::<L>(dot, *a, *b);
                     if r != 0.0 {
                         if u != 0.0 {
-                            let p_a = r * u.powf(r - 1.0);
+                            let up = u.powf(r - 1.0);
+                            let p_a = r * up;
                             adj[*a as usize] += w * p_a;
-                            let mut dp_a = dr * u.powf(r - 1.0);
                             if u > 0.0 {
-                                dp_a += r * u.powf(r - 1.0) * ((r - 1.0) * du / u + dr * u.ln());
+                                let ln_u = u.ln();
+                                add_lanes::<L>(adj_dot, *a as usize, |l| {
+                                    let dp_a =
+                                        dr[l] * up + p_a * ((r - 1.0) * du[l] / u + dr[l] * ln_u);
+                                    wd[l] * p_a + w * dp_a
+                                });
                             } else {
-                                dp_a += r * (r - 1.0) * u.powf(r - 2.0) * du;
+                                let c2 = r * (r - 1.0) * u.powf(r - 2.0);
+                                add_lanes::<L>(adj_dot, *a as usize, |l| {
+                                    let dp_a = dr[l] * up + c2 * du[l];
+                                    wd[l] * p_a + w * dp_a
+                                });
                             }
-                            adj_dot[*a as usize] += wd * p_a + w * dp_a;
                         } else if r >= 2.0 {
                             let p_a = 0.0;
                             adj[*a as usize] += w * p_a;
-                            let dp_a = if r == 2.0 {
-                                2.0 * du
+                            let c2 = if r == 2.0 {
+                                2.0
                             } else {
-                                r * (r - 1.0) * (0.0_f64).powf(r - 2.0) * du
+                                r * (r - 1.0) * (0.0_f64).powf(r - 2.0)
                             };
-                            adj_dot[*a as usize] += wd * p_a + w * dp_a;
+                            add_lanes::<L>(adj_dot, *a as usize, |l| {
+                                wd[l] * p_a + w * (c2 * du[l])
+                            });
                         }
                     }
                     if u > 0.0 {
                         let ln_u = u.ln();
-                        let p_b = vals[i] * ln_u;
+                        let v = vals[i];
+                        let p_b = v * ln_u;
                         adj[*b as usize] += w * p_b;
-                        let dur = vals[i] * (r * du / u + dr * ln_u);
-                        let dp_b = dur * ln_u + vals[i] * du / u;
-                        adj_dot[*b as usize] += wd * p_b + w * dp_b;
+                        add_lanes::<L>(adj_dot, *b as usize, |l| {
+                            let dur = v * (r * du[l] / u + dr[l] * ln_u);
+                            let dp_b = dur * ln_u + v * du[l] / u;
+                            wd[l] * p_b + w * dp_b
+                        });
                     }
                 }
                 TapeOp::Neg(a) => {
                     adj[*a as usize] -= w;
-                    adj_dot[*a as usize] -= wd;
+                    add_lanes::<L>(adj_dot, *a as usize, |l| -wd[l]);
                 }
                 TapeOp::Abs(a) => {
                     let s = if vals[*a as usize] >= 0.0 { 1.0 } else { -1.0 };
                     adj[*a as usize] += w * s;
-                    adj_dot[*a as usize] += wd * s;
+                    add_lanes::<L>(adj_dot, *a as usize, |l| wd[l] * s);
                 }
                 TapeOp::Sqrt(a) => {
                     let sv = vals[i];
                     if sv > 0.0 {
-                        let fp = 0.5 / sv;
-                        let fpp = sqrt_d2(vals[*a as usize], sv);
-                        adj[*a as usize] += w * fp;
-                        adj_dot[*a as usize] += wd * fp + w * fpp * dot[*a as usize];
+                        unary(a, 0.5 / sv, w * sqrt_d2(vals[*a as usize], sv));
                     }
                 }
-                TapeOp::Exp(a) => {
-                    let ev = vals[i];
-                    adj[*a as usize] += w * ev;
-                    adj_dot[*a as usize] += wd * ev + w * ev * dot[*a as usize];
-                }
+                TapeOp::Exp(a) => unary(a, vals[i], w * vals[i]),
                 TapeOp::Log(a) => {
+                    // `w / u`, not `w * (1 / u)`: the two round differently.
                     let u = vals[*a as usize];
+                    let wp2 = w * log_d2(u);
+                    let da = lanes::<L>(dot, *a as usize);
                     adj[*a as usize] += w / u;
-                    adj_dot[*a as usize] += wd / u + w * log_d2(u) * dot[*a as usize];
+                    add_lanes::<L>(adj_dot, *a as usize, |l| wd[l] / u + wp2 * da[l]);
                 }
                 TapeOp::Log10(a) => {
                     let u = vals[*a as usize];
+                    let wp2 = w * log10_d2(u);
+                    let da = lanes::<L>(dot, *a as usize);
                     adj[*a as usize] += div_u_ln10(w, u);
-                    adj_dot[*a as usize] += div_u_ln10(wd, u) + w * log10_d2(u) * dot[*a as usize];
+                    add_lanes::<L>(adj_dot, *a as usize, |l| div_u_ln10(wd[l], u) + wp2 * da[l]);
                 }
                 TapeOp::Sin(a) => {
                     let u = vals[*a as usize];
-                    let cu = u.cos();
-                    adj[*a as usize] += w * cu;
-                    adj_dot[*a as usize] += wd * cu + w * (-u.sin()) * dot[*a as usize];
+                    let p = partial.get(i).copied().unwrap_or_else(|| u.cos());
+                    unary(a, p, w * -vals[i]);
                 }
                 TapeOp::Cos(a) => {
                     let u = vals[*a as usize];
-                    let su = u.sin();
-                    adj[*a as usize] -= w * su;
-                    adj_dot[*a as usize] += wd * (-su) + w * (-u.cos()) * dot[*a as usize];
+                    let s = partial.get(i).copied().unwrap_or_else(|| u.sin());
+                    unary(a, -s, w * -vals[i]);
                 }
                 TapeOp::Tan(a) => {
                     let t = vals[i];
                     let gp = 1.0 + t * t;
-                    let gpp = 2.0 * t * gp;
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, gp, w * (2.0 * t * gp));
                 }
                 TapeOp::Atan(a) => {
                     let u = vals[*a as usize];
-                    let gp = atan_d1(u);
-                    let gpp = atan_d2(u);
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, atan_d1(u), w * atan_d2(u));
                 }
                 TapeOp::Acos(a) => {
                     let u = vals[*a as usize];
-                    let gp = acos_d1(u);
-                    let gpp = acos_d2(u);
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, acos_d1(u), w * acos_d2(u));
                 }
                 TapeOp::Sinh(a) => {
                     let u = vals[*a as usize];
-                    let gp = u.cosh();
-                    let gpp = u.sinh();
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, u.cosh(), w * u.sinh());
                 }
                 TapeOp::Cosh(a) => {
                     let u = vals[*a as usize];
-                    let gp = u.sinh();
-                    let gpp = u.cosh();
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, u.sinh(), w * u.cosh());
                 }
                 TapeOp::Tanh(a) => {
-                    let t = vals[i];
                     let gp = tanh_d1(vals[*a as usize]);
-                    let gpp = -2.0 * t * gp;
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, gp, w * (-2.0 * vals[i] * gp));
                 }
                 TapeOp::Asin(a) => {
                     let u = vals[*a as usize];
-                    let gp = asin_d1(u);
-                    let gpp = asin_d2(u);
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, asin_d1(u), w * asin_d2(u));
                 }
                 TapeOp::Acosh(a) => {
                     let u = vals[*a as usize];
-                    let gp = acosh_d1(u);
-                    let gpp = acosh_d2(u);
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, acosh_d1(u), w * acosh_d2(u));
                 }
                 TapeOp::Asinh(a) => {
                     let u = vals[*a as usize];
-                    let gp = asinh_d1(u);
-                    let gpp = asinh_d2(u);
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, asinh_d1(u), w * asinh_d2(u));
                 }
                 TapeOp::Atanh(a) => {
                     let u = vals[*a as usize];
-                    let gp = atanh_d1(u);
-                    let gpp = atanh_d2(u);
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, atanh_d1(u), w * atanh_d2(u));
                 }
                 TapeOp::Erf(a) => {
                     let u = vals[*a as usize];
-                    let gp = erf_d1(u);
-                    let gpp = erf_d2(u);
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, erf_d1(u), w * erf_d2(u));
                 }
                 TapeOp::XLogX(a) => {
-                    // gpp is 1/u, NOT the -1/u² any decomposition through
-                    // `ln''` would produce. That is the whole point of the op.
+                    // The second derivative is 1/u, NOT the -1/u² any
+                    // decomposition through `ln''` would produce. That is the
+                    // whole point of the op.
                     let u = vals[*a as usize];
-                    let gp = xlogx_d1(u);
-                    let gpp = xlogx_d2(u);
-                    adj[*a as usize] += w * gp;
-                    adj_dot[*a as usize] += wd * gp + w * gpp * dot[*a as usize];
+                    unary(a, xlogx_d1(u), w * xlogx_d2(u));
                 }
                 TapeOp::CEntropy(a, b) => {
                     let ua = vals[*a as usize];
@@ -1841,54 +2074,55 @@ impl TapeRef<'_> {
                     let faa = centropy_daa(ua);
                     let fab = centropy_dab(ub);
                     let fbb = centropy_dbb(ua, ub);
+                    let (da, db) = lanes2::<L>(dot, *a, *b);
                     adj[*a as usize] += w * fa;
                     adj[*b as usize] += w * fb;
-                    adj_dot[*a as usize] +=
-                        wd * fa + w * (faa * dot[*a as usize] + fab * dot[*b as usize]);
-                    adj_dot[*b as usize] +=
-                        wd * fb + w * (fab * dot[*a as usize] + fbb * dot[*b as usize]);
+                    add_lanes::<L>(adj_dot, *a as usize, |l| {
+                        wd[l] * fa + w * (faa * da[l] + fab * db[l])
+                    });
+                    add_lanes::<L>(adj_dot, *b as usize, |l| {
+                        wd[l] * fb + w * (fab * da[l] + fbb * db[l])
+                    });
                 }
                 TapeOp::Atan2(a, b) => {
                     let y = vals[*a as usize];
                     let x = vals[*b as usize];
                     let (fa, fb) = atan2_d1(y, x);
                     let (faa, fab, fbb) = atan2_d2(y, x);
+                    let (da, db) = lanes2::<L>(dot, *a, *b);
                     adj[*a as usize] += w * fa;
                     adj[*b as usize] += w * fb;
-                    adj_dot[*a as usize] +=
-                        wd * fa + w * (faa * dot[*a as usize] + fab * dot[*b as usize]);
-                    adj_dot[*b as usize] +=
-                        wd * fb + w * (fab * dot[*a as usize] + fbb * dot[*b as usize]);
+                    add_lanes::<L>(adj_dot, *a as usize, |l| {
+                        wd[l] * fa + w * (faa * da[l] + fab * db[l])
+                    });
+                    add_lanes::<L>(adj_dot, *b as usize, |l| {
+                        wd[l] * fb + w * (fab * da[l] + fbb * db[l])
+                    });
                 }
                 // min/max are piecewise linear (zero second derivative):
                 // route the adjoint and its tangent into the selected
                 // operand, exactly like the active branch of a Select.
                 TapeOp::Min(a, b) => {
-                    let br = if vals[*a as usize] <= vals[*b as usize] {
-                        *a
-                    } else {
-                        *b
-                    };
-                    adj[br as usize] += w;
-                    adj_dot[br as usize] += wd;
+                    let first = vals[*a as usize] <= vals[*b as usize];
+                    let br = if first { *a } else { *b } as usize;
+                    adj[br] += w;
+                    add_lanes::<L>(adj_dot, br, |l| wd[l]);
                 }
                 TapeOp::Max(a, b) => {
-                    let br = if vals[*a as usize] >= vals[*b as usize] {
-                        *a
-                    } else {
-                        *b
-                    };
-                    adj[br as usize] += w;
-                    adj_dot[br as usize] += wd;
+                    let first = vals[*a as usize] >= vals[*b as usize];
+                    let br = if first { *a } else { *b } as usize;
+                    adj[br] += w;
+                    add_lanes::<L>(adj_dot, br, |l| wd[l]);
                 }
                 // Zero derivative: no first- or second-order adjoint.
                 TapeOp::Cmp(_, _, _) | TapeOp::And(_, _) | TapeOp::Or(_, _) | TapeOp::Not(_) => {}
                 // Route both the adjoint and its tangent into the
                 // active branch; the condition contributes nothing.
                 TapeOp::Select(c, t, e) => {
-                    let br = if vals[*c as usize] != 0.0 { *t } else { *e };
-                    adj[br as usize] += w;
-                    adj_dot[br as usize] += wd;
+                    let holds = vals[*c as usize] != 0.0;
+                    let br = if holds { *t } else { *e } as usize;
+                    adj[br] += w;
+                    add_lanes::<L>(adj_dot, br, |l| wd[l]);
                 }
                 TapeOp::Funcall(fc) => {
                     let FuncallData { lib, name, args } = fc.as_ref();
@@ -1905,13 +2139,16 @@ impl TapeRef<'_> {
                         .collect();
                     for (k, &tk) in real_tape.iter().enumerate() {
                         adj[tk] += w * derivs[k];
-                        let mut second_term = 0.0;
-                        for (l, &tl) in real_tape.iter().enumerate() {
-                            let (lo, hi) = if k <= l { (k, l) } else { (l, k) };
-                            let h_kl = hes[lo + hi * (hi + 1) / 2];
-                            second_term += h_kl * dot[tl];
+                        let mut second_term = [0.0; L];
+                        for (j, &tj) in real_tape.iter().enumerate() {
+                            let (lo, hi) = if k <= j { (k, j) } else { (j, k) };
+                            let h_kj = hes[lo + hi * (hi + 1) / 2];
+                            let dj = lanes::<L>(dot, tj);
+                            for l in 0..L {
+                                second_term[l] += h_kj * dj[l];
+                            }
                         }
-                        adj_dot[tk] += wd * derivs[k] + w * second_term;
+                        add_lanes::<L>(adj_dot, tk, |l| wd[l] * derivs[k] + w * second_term[l]);
                     }
                 }
             }
@@ -6514,6 +6751,147 @@ mod tests {
             args: vec![FuncallArg::Real(var(0))],
         };
         HybridTape::build_multi(&shooting_chain_roots(64, leaf));
+    }
+
+    /// What [`TapeRef::hessian_colors`] adds for `colors`, by color and
+    /// variable, and what one [`Tape::hessian_directional`] pass a color does.
+    fn colors_and_single_passes(e: &Expr, x: &[f64], n_colors: usize) -> (Vec<u64>, Vec<u64>) {
+        let n = x.len();
+        let t = Tape::build(e);
+        let ops = t.ops.len();
+        let vals = t.forward(x);
+        let var_color: Vec<u32> = (0..n).map(|k| (k % n_colors) as u32).collect();
+        let colors: Vec<u32> = (0..n_colors as u32).collect();
+        let mut together = vec![0.0; n * n_colors];
+        t.as_ref().hessian_colors(
+            &vals,
+            &var_color,
+            &colors,
+            -1.7,
+            &mut HessScratch::new(ops),
+            |c, k, v| together[c as usize * n + k] += v,
+        );
+        let mut alone = vec![0.0; n * n_colors];
+        let (mut dot, mut adj, mut adj_dot) = (vec![0.0; ops], vec![0.0; ops], vec![0.0; ops]);
+        for (&c, out) in colors.iter().zip(alone.chunks_mut(n)) {
+            let seed = ColorSeed {
+                var_color: &var_color,
+                color: c,
+            };
+            t.hessian_directional(&vals, &seed, -1.7, out, &mut dot, &mut adj, &mut adj_dot);
+        }
+        let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect();
+        (bits(together), bits(alone))
+    }
+
+    /// Several colors to a sweep give the bits of one pass a color, for every
+    /// op, at every lane count, including a zero operand.
+    #[test]
+    fn hessian_colors_matches_single_passes_bit_for_bit() {
+        let bin = |op, a, b| Expr::Binary(op, Box::new(a), Box::new(b));
+        // In (0, 1) and in (1, 2): every op below is smooth on one of them.
+        let small = || {
+            div(
+                add(mul(var(0), var(1)), mul(var(2), var(3))),
+                add(cnst(3.0), mul(var(4), var(4))),
+            )
+        };
+        let big = || add(cnst(1.0), small());
+        let mut cases: Vec<Expr> = [
+            UnaryOp::Neg,
+            UnaryOp::Sqrt,
+            UnaryOp::Log,
+            UnaryOp::Exp,
+            UnaryOp::Abs,
+            UnaryOp::Sin,
+            UnaryOp::Cos,
+            UnaryOp::Log10,
+            UnaryOp::Tan,
+            UnaryOp::Atan,
+            UnaryOp::Acos,
+            UnaryOp::Sinh,
+            UnaryOp::Cosh,
+            UnaryOp::Tanh,
+            UnaryOp::Asin,
+            UnaryOp::Asinh,
+            UnaryOp::Atanh,
+            UnaryOp::Erf,
+            UnaryOp::XLogX,
+        ]
+        .into_iter()
+        .map(|op| unary(op, small()))
+        .collect();
+        cases.push(unary(UnaryOp::Acosh, big()));
+        for op in [
+            BinOp::Sub,
+            BinOp::Div,
+            BinOp::Pow,
+            BinOp::Atan2,
+            BinOp::CEntropy,
+        ] {
+            cases.push(bin(op, small(), mul(big(), var(5))));
+        }
+        // A negative base, and the two zero-base branches.
+        cases.push(pow(unary(UnaryOp::Neg, small()), cnst(3.0)));
+        cases.push(pow(mul(var(6), var(1)), cnst(2.0)));
+        cases.push(pow(mul(var(6), var(1)), cnst(3.0)));
+        for op in [CmpOp::Gt, CmpOp::Lt] {
+            cases.push(cond(cmp(op, var(0), var(1)), mul(small(), var(5)), small()));
+        }
+        cases.push(Expr::MinList(vec![small(), big()]));
+        cases.push(Expr::MaxList(vec![small(), big()]));
+
+        let x = [0.4, 0.9, 0.7, 0.8, 0.3, 1.3, 0.0];
+        for (i, e) in cases.into_iter().enumerate() {
+            // The second term has curvature where the op's own vanishes.
+            let e = add(mul(e, var(5)), mul(var(0), var(5)));
+            for n_colors in 1..=x.len() {
+                let (together, alone) = colors_and_single_passes(&e, &x, n_colors);
+                assert!(alone.iter().any(|&b| b << 1 != 0), "case {i} is flat");
+                assert_eq!(together, alone, "case {i}, {n_colors} colors");
+            }
+        }
+    }
+
+    /// A partial that is infinite but multiplied by a zero adjoint is skipped
+    /// by a color's own pass and not by a shared sweep, which then has to be
+    /// redone. `x0·xlogx(x1)` at the origin has one; `x2·x3` has a Hessian
+    /// that must come through it.
+    #[test]
+    fn hessian_colors_redoes_a_sweep_that_is_not_finite() {
+        let e = add(
+            mul(var(0), unary(UnaryOp::XLogX, var(1))),
+            mul(var(2), var(3)),
+        );
+        let x = [0.0, 0.0, 2.0, 3.0];
+        let t = Tape::build(&e);
+        let mut added = 0;
+        let kept = t.as_ref().color_lanes::<4>(
+            &t.forward(&x),
+            &[0, 1, 2, 3],
+            &[0, 1, 2, 3],
+            1.0,
+            &mut HessScratch::new(t.ops.len()),
+            &mut |_, _, _| added += 1,
+        );
+        assert!(!kept && added == 0, "the shared sweep must decline");
+        let (together, alone) = colors_and_single_passes(&e, &x, 4);
+        assert_eq!(together, alone);
+        assert_eq!(f64::from_bits(alone[2 * 4 + 3]), -1.7, "d2/dx2dx3");
+        assert!(alone.iter().any(|&b| !f64::from_bits(b).is_finite()));
+    }
+
+    /// A tape too long to share sweeps takes one pass a color.
+    #[test]
+    fn hessian_colors_on_a_tape_past_the_lane_limit() {
+        let mut e = var(0);
+        for i in 0..LANE_MAX_OPS {
+            e = unary(UnaryOp::Sin, add(e, var(i % 5)));
+        }
+        assert!(Tape::build(&e).ops.len() > LANE_MAX_OPS);
+        let (together, alone) = colors_and_single_passes(&e, &[0.1, 0.2, 0.3, 0.4, 0.5], 5);
+        assert!(alone.iter().any(|&b| b << 1 != 0));
+        assert_eq!(together, alone);
     }
 
     /// The directional hybrid Hessian (issue #557) against the flat

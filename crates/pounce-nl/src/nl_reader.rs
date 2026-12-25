@@ -37,8 +37,8 @@ use crate::nl_quadratic::{
     quad_form_readout, recognize_expr, recognize_factored_quadratic,
 };
 use crate::nl_tape::{
-    ColorSeed, HybridOpCounts, HybridTape, ScaledExpr, Tape, TapeOp, TapeRef, TapeSet,
-    hybrid_supports,
+    ColorSeed, HessScratch, HybridOpCounts, HybridTape, MAX_LANES, ScaledExpr, Tape, TapeOp,
+    TapeRef, TapeSet, hybrid_supports,
 };
 use pounce_common::types::{Index, Number, lower_bound_present, upper_bound_present};
 use pounce_nlp::constant_derivatives::{DerivativeProof, DerivativeProofs};
@@ -4176,8 +4176,11 @@ pub struct NlTnlp {
     /// Same as `obj_tape_colors` but per constraint tape, by its index in
     /// `con_tapes`, packed.
     con_tape_colors: TapeColors,
-    /// The same work, color-major, for the parallel flat Hessian path.
-    hess_color_index: HessColorIndex,
+    /// Made by the first evaluation big enough to run in parallel.
+    #[cfg(not(target_arch = "wasm32"))]
+    hess_plan: Option<HessPlan>,
+    /// [`sweep_cost`] of the serial flat Hessian walk.
+    hess_work: u64,
     /// Offset of each row's run in the Jacobian `values` array, length
     /// `m + 1`. Lets a parallel row group take one contiguous slice.
     jac_row_off: Vec<u32>,
@@ -4212,6 +4215,8 @@ pub struct NlTnlp {
     /// Scratch buffers for `Tape::hessian_directional` (each sized
     /// to `max_tape_n`).
     vals_scratch: Vec<f64>,
+    /// [`HessScratch`] of the serial flat Hessian walk.
+    hess_scratch: HessScratch,
     dot_scratch: Vec<f64>,
     adj_scratch: Vec<f64>,
     adj_dot_scratch: Vec<f64>,
@@ -5264,7 +5269,7 @@ fn build_color_tables(
         h.summand_row = summand_row;
 
         // A summand's variable set (`all_vars`) equals its flat tape's,
-        // so this is `con_tape_colors` inverted to color-major order —
+        // so this is `con_tape_colors` inverted, color by color —
         // the loop `eval_h` actually runs.
         let mut by_color: Vec<Vec<u32>> = vec![Vec::new(); n_colors];
         for (si, s) in h.tape.summands.iter().enumerate() {
@@ -5318,7 +5323,15 @@ fn build_color_tables(
         h.local_adj_dot = vec![0.0; h.tape.max_summand_ops()];
     }
 
+    let obj_cost = (obj_tapes.iter().zip(&obj_tape_colors))
+        .map(|(t, c)| sweep_cost(t.ops.len(), c.len()))
+        .sum::<u64>();
+    let con_cost = (0..con_tapes.n_tapes())
+        .map(|t| sweep_cost(con_tapes.get(t).ops.len(), con_tape_colors.of(t).len()))
+        .sum::<u64>();
+
     ColorTables {
+        hess_work: obj_cost + con_cost,
         var_color,
         n_colors,
         peeled_cols: peeled
@@ -5328,7 +5341,6 @@ fn build_color_tables(
             .map(|(j, _)| j as u32)
             .collect(),
         decoding,
-        hess_color_index: HessColorIndex::build(n_colors, con_tapes, &con_tape_colors),
         obj_tape_colors,
         con_tape_colors,
     }
@@ -5415,6 +5427,7 @@ impl TapeColors {
 /// The color-dependent half of an [`NlTnlp`], as built by
 /// [`build_color_tables`].
 struct ColorTables {
+    hess_work: u64,
     var_color: Vec<u32>,
     n_colors: usize,
     /// Columns given a singleton color and dropped from the conflict
@@ -5423,69 +5436,216 @@ struct ColorTables {
     decoding: Vec<Vec<ColorWrite>>,
     obj_tape_colors: Vec<Vec<u32>>,
     con_tape_colors: TapeColors,
-    /// `con_tape_colors` inverted to color-major, CSR-packed: the (row, tape)
-    /// pairs whose tape touches each color, and the objective tapes likewise.
-    ///
-    /// The flat `eval_h` walks tapes and, inside each, the colors it touches,
-    /// so several rows accumulate into one `compressed[c]` — fine serially,
-    /// unshareable across threads. Walking color-major makes each color's
-    /// accumulator private to its task, at the cost of forwarding a tape once
-    /// per color it touches instead of once (measured at 2.9 colors per tape
-    /// on an AC-SCOPF model, against a directional sweep that costs several
-    /// forwards, so ~20% more serial work for 28-way parallelism).
-    ///
-    /// Within a color the pairs stay in ascending (row, tape) order, which is
-    /// the order the tape-major loop contributes them in, so the two walks
-    /// accumulate identical sums in identical order — bit-for-bit, not merely
-    /// within tolerance. `parallel_matches_serial_bit_for_bit` pins that.
-    hess_color_index: HessColorIndex,
 }
 
-/// Color-major (row, tape) work lists for the flat Hessian path. See
-/// [`ColorTables::hess_color_index`].
-#[derive(Debug, Default, Clone)]
-pub(crate) struct HessColorIndex {
-    /// Constraint (row, tape) pairs per color, CSR. The objective's tapes are
-    /// deliberately absent: `eval_h` accumulates them into `compressed`
-    /// *before* the constraint block and keeps doing so serially, which is
-    /// what makes the parallel walk's per-color ordering identical to the
-    /// serial one — objective first, then rows ascending.
-    con_off: Vec<u32>,
-    con_row: Vec<u32>,
-    con_tape: Vec<u32>,
+/// Relative cost of sweeping a tape of `ops` ops for `colors` colors: the
+/// forward pass, a part of each sweep that its lanes share, and the lanes.
+fn sweep_cost(ops: usize, colors: usize) -> u64 {
+    if colors == 0 {
+        return 0;
+    }
+    (ops * (4 + 4 * colors.div_ceil(MAX_LANES) + colors)) as u64
 }
 
-impl HessColorIndex {
-    fn build(n_colors: usize, con_tapes: &TapeSet, con_tape_colors: &TapeColors) -> Self {
-        // Rows ascending, then tapes ascending: the tape-major loop's order.
-        let mut con: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_colors];
-        for k in 0..con_tapes.n_rows() {
-            for (ti, t) in con_tapes.row_tapes(k).enumerate() {
-                for &c in con_tape_colors.of(t) {
-                    con[c as usize].push((k as u32, ti as u32));
+/// How the parallel flat Hessian walk divides `compressed` among threads.
+///
+/// Each part owns a rectangle of it, a range of colors by a range of
+/// variables, and visits every tape that contributes there, objective first
+/// and then ascending. So each entry has one writer, which adds the terms the
+/// serial walk adds, in the order it adds them, and the two walks agree bit
+/// for bit. A tape that reaches several parts is swept by each of them.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+struct HessPlan {
+    /// The thread count it was made for.
+    threads: usize,
+    /// Where variable `k` lies in each color's buffer. The variables of a
+    /// part are neighbors there.
+    pos: Vec<u32>,
+    parts: Vec<HessPart>,
+    /// Work of the serial walk over that of the busiest part.
+    speedup: f64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+struct HessPart {
+    colors: std::ops::Range<u32>,
+    vars: std::ops::Range<u32>,
+    /// The objective's and the constraint block's tapes to visit.
+    obj: Vec<u32>,
+    con: Vec<u32>,
+    vals: Vec<f64>,
+    scratch: HessScratch,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HessPlan {
+    /// The better of a split by variable and a split by color.
+    ///
+    /// By variable, tapes on disjoint variables never meet, so a model whose
+    /// terms are local divides almost evenly whatever its color count. A
+    /// variable that most tapes read defeats it, since its owner must visit
+    /// them all; the colors then still divide.
+    fn build(
+        threads: usize,
+        n: usize,
+        obj_tapes: &[Tape],
+        obj_colors: &[Vec<u32>],
+        con_tapes: &TapeSet,
+        con_colors: &TapeColors,
+        n_colors: usize,
+    ) -> Self {
+        let tapes: Vec<(TapeRef<'_>, &[u32])> = obj_tapes
+            .iter()
+            .map(Tape::as_ref)
+            .zip(obj_colors.iter().map(Vec::as_slice))
+            .chain((0..con_tapes.n_tapes()).map(|t| (con_tapes.get(t), con_colors.of(t))))
+            .collect();
+        let max_ops = tapes.iter().map(|(t, _)| t.ops.len()).max().unwrap_or(0);
+        let total: u64 = tapes
+            .iter()
+            .map(|(t, c)| sweep_cost(t.ops.len(), c.len()))
+            .sum();
+
+        // Variables in the order the tapes first read them, each charged with
+        // the tapes that reach no earlier one.
+        let mut pos = vec![u32::MAX; n];
+        let mut charge: Vec<u64> = Vec::new();
+        for (t, colors) in &tapes {
+            if colors.is_empty() {
+                continue;
+            }
+            let mut low = u32::MAX;
+            for k in tape_vars(*t) {
+                if pos[k] == u32::MAX {
+                    pos[k] = charge.len() as u32;
+                    charge.push(0);
+                }
+                low = low.min(pos[k]);
+            }
+            if low != u32::MAX {
+                charge[low as usize] += sweep_cost(t.ops.len(), colors.len());
+            }
+        }
+        let mut free = charge.len() as u32;
+        for p in &mut pos {
+            if *p == u32::MAX {
+                *p = free;
+                free += 1;
+            }
+        }
+        let var_cuts = even_cuts(&charge, threads);
+
+        let mut color_cost = vec![0u64; n_colors];
+        for (t, colors) in &tapes {
+            for &c in *colors {
+                color_cost[c as usize] += t.ops.len() as u64;
+            }
+        }
+        let color_cuts = even_cuts(&color_cost, threads);
+
+        // Which parts a tape reaches, and what the busiest part then does.
+        let part_of = |cuts: &[u32], i: u32| cuts.partition_point(|&c| c <= i) - 1;
+        let mut lists = [
+            vec![Vec::new(); var_cuts.len() - 1],
+            vec![Vec::new(); color_cuts.len() - 1],
+        ];
+        let mut costs = [
+            vec![0u64; var_cuts.len() - 1],
+            vec![0u64; color_cuts.len() - 1],
+        ];
+        let mut seen = vec![u32::MAX; threads.max(1)];
+        for (id, (t, colors)) in (0u32..).zip(&tapes) {
+            if colors.is_empty() {
+                continue;
+            }
+            let ops = t.ops.len();
+            for k in tape_vars(*t) {
+                let p = part_of(&var_cuts, pos[k]);
+                if seen[p] != id {
+                    seen[p] = id;
+                    lists[0][p].push(id);
+                    costs[0][p] += sweep_cost(ops, colors.len());
                 }
             }
-        }
-        let mut out = HessColorIndex {
-            con_off: Vec::with_capacity(n_colors + 1),
-            ..Default::default()
-        };
-        out.con_off.push(0);
-        for list in &con {
-            for &(k, ti) in list {
-                out.con_row.push(k);
-                out.con_tape.push(ti);
+            let mut rest = *colors;
+            while let Some(&c) = rest.first() {
+                let p = part_of(&color_cuts, c);
+                let (mine, later) = rest.split_at(rest.partition_point(|&c| c < color_cuts[p + 1]));
+                lists[1][p].push(id);
+                costs[1][p] += sweep_cost(ops, mine.len());
+                rest = later;
             }
-            out.con_off.push(out.con_row.len() as u32);
         }
-        out
+        let speedup =
+            |costs: &[u64]| total as f64 / costs.iter().copied().max().unwrap_or(0).max(1) as f64;
+        let (by_var, by_color) = (speedup(&costs[0]), speedup(&costs[1]));
+        let [var_lists, color_lists] = lists;
+        let part = |colors, vars, mut obj: Vec<u32>| {
+            let first_con = obj.partition_point(|&t| (t as usize) < obj_tapes.len());
+            let con = obj.split_off(first_con);
+            HessPart {
+                colors,
+                vars,
+                obj,
+                con: con.iter().map(|&t| t - obj_tapes.len() as u32).collect(),
+                vals: vec![0.0; max_ops],
+                scratch: HessScratch::new(max_ops),
+            }
+        };
+        let n = n as u32;
+        let parts = if by_var >= by_color {
+            // The variables past the last cut have no curvature, so nobody
+            // owns them: their entries are neither cleared nor read.
+            (var_lists.into_iter().enumerate())
+                .map(|(p, list)| part(0..n_colors as u32, var_cuts[p]..var_cuts[p + 1], list))
+                .collect()
+        } else {
+            (color_lists.into_iter().enumerate())
+                .map(|(p, list)| part(color_cuts[p]..color_cuts[p + 1], 0..n, list))
+                .collect()
+        };
+        Self {
+            threads,
+            pos,
+            parts,
+            speedup: by_var.max(by_color),
+        }
     }
+}
 
-    /// The (row, tape) pairs of color `c`, as two parallel slices.
-    fn con_pairs(&self, c: usize) -> (&[u32], &[u32]) {
-        let (a, b) = (self.con_off[c] as usize, self.con_off[c + 1] as usize);
-        (&self.con_row[a..b], &self.con_tape[a..b])
+/// The variable of every `Var` op of `t`, repeats included.
+#[cfg(not(target_arch = "wasm32"))]
+fn tape_vars(t: TapeRef<'_>) -> impl Iterator<Item = usize> + '_ {
+    t.ops.iter().filter_map(|op| match op {
+        TapeOp::Var(k) => Some(*k as usize),
+        _ => None,
+    })
+}
+
+/// Cut `0..cost.len()` into at most `parts` runs of about equal cost, none of
+/// them empty: the boundaries, both ends included. One empty run when there
+/// is nothing to cut.
+#[cfg(not(target_arch = "wasm32"))]
+fn even_cuts(cost: &[u64], parts: usize) -> Vec<u32> {
+    let mut left: u64 = cost.iter().sum();
+    let mut parts_left = parts.max(1) as u64;
+    let mut cuts = vec![0u32];
+    let mut run = 0u64;
+    for (i, &c) in (0u32..).zip(cost) {
+        // Close the run where stopping short of the share it was due misses
+        // by less than overshooting it would.
+        if i > cuts[cuts.len() - 1] && parts_left > 1 && 2 * run + c > 2 * (left / parts_left) {
+            cuts.push(i);
+            left -= run;
+            parts_left -= 1;
+            run = 0;
+        }
+        run += c;
     }
+    cuts.push(cost.len() as u32);
+    cuts
 }
 
 /// Row `i`'s linear segment as the evaluators should add it: empty when the
@@ -6141,13 +6301,13 @@ impl NlTnlp {
         // many directional Hessian-vector products we need per `eval_h`
         // call — typically O(stencil) for PDE-mesh problems.
         let ColorTables {
+            hess_work,
             var_color,
             n_colors,
             peeled_cols,
             decoding,
             obj_tape_colors,
             con_tape_colors,
-            hess_color_index,
         } = build_color_tables(
             prob.n,
             prob.m,
@@ -6161,10 +6321,7 @@ impl NlTnlp {
 
         if std::env::var("POUNCE_DBG_TAPE_STATS").is_ok() {
             // Mean number of Hessian colors a single constraint tape touches.
-            // It is the cost multiplier of visiting the work color-major
-            // rather than tape-major: each (tape, color) pair needs the
-            // tape's forward values, so a color-major walk forwards each tape
-            // this many times instead of once.
+            // Up to `MAX_LANES` of them share one sweep.
             let (mut tape_color_pairs, mut n_live_tapes) = (0usize, 0usize);
             for t in 0..con_tape_colors.len() {
                 let cols = con_tape_colors.of(t);
@@ -6273,10 +6430,12 @@ impl NlTnlp {
             decoding,
             obj_tape_colors,
             con_tape_colors,
-            hess_color_index,
             jac_row_off: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             jac_scratch_pool: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            hess_plan: None,
+            hess_work,
             var_color,
             peeled_cols,
             final_x: None,
@@ -6286,6 +6445,7 @@ impl NlTnlp {
             final_z_u: None,
             scratch_row_grad: Vec::new(),
             vals_scratch: vec![0.0; max_tape_n],
+            hess_scratch: HessScratch::new(max_tape_n),
             dot_scratch: vec![0.0; max_tape_n],
             adj_scratch: vec![0.0; max_tape_n],
             adj_dot_scratch: vec![0.0; max_tape_n],
@@ -6333,7 +6493,10 @@ impl NlTnlp {
         let mut values = vec![0.0; self.h_irow.len()];
         let lambda = vec![1.0; self.prob.m];
         let x0 = self.prob.x0.clone();
-        if !self.eval_h(
+        // Serially: the loop below reads `compressed` by variable, and the
+        // parallel walk permutes it.
+        let serial = std::mem::replace(&mut self.serial_eval, true);
+        let evaluated = self.eval_h(
             Some(&x0),
             true,
             1.0,
@@ -6342,7 +6505,9 @@ impl NlTnlp {
             SparsityRequest::Values {
                 values: &mut values,
             },
-        ) {
+        );
+        self.serial_eval = serial;
+        if !evaluated {
             return;
         }
 
@@ -6426,13 +6591,13 @@ impl NlTnlp {
             .map(|(&i, &j)| (i as usize, j as usize))
             .collect();
         let ColorTables {
+            hess_work,
             var_color,
             n_colors,
             peeled_cols,
             decoding,
             obj_tape_colors,
             con_tape_colors,
-            hess_color_index,
         } = build_color_tables(
             self.prob.n,
             self.prob.m,
@@ -6448,11 +6613,11 @@ impl NlTnlp {
         self.decoding = decoding;
         self.obj_tape_colors = obj_tape_colors;
         self.con_tape_colors = con_tape_colors;
-        // Recoloring invalidates the color-major index: its entries name
-        // colors, so a stale one would send a row's contribution to whatever
-        // color now holds that slot. Refreshed here, not rebuilt lazily,
-        // because nothing downstream can detect the staleness.
-        self.hess_color_index = hess_color_index;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.hess_plan = None;
+        }
+        self.hess_work = hess_work;
         self.compressed = vec![vec![0.0; self.prob.n]; n_colors];
     }
 
@@ -7032,17 +7197,6 @@ impl pounce_nlp::expression_provider::ExpressionProvider for NlTnlp {
     }
 }
 
-/// Per-worker scratch for the parallel Hessian walk. Four buffers of
-/// `max_tape_n` — the largest tape's node count, tens of entries on the models
-/// this path is for — so a worker's copy costs about a kilobyte.
-#[cfg(not(target_arch = "wasm32"))]
-struct HessScratch {
-    vals: Vec<f64>,
-    dot: Vec<f64>,
-    adj: Vec<f64>,
-    adj_dot: Vec<f64>,
-}
-
 /// Per-worker scratch for the parallel Jacobian walk: one gradient row of
 /// length `n` plus the two small tape arenas `gradient_seed_into` fills.
 #[cfg(not(target_arch = "wasm32"))]
@@ -7064,73 +7218,59 @@ impl JacScratch {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl HessScratch {
-    fn new(n: usize) -> Self {
-        Self {
-            vals: vec![0.0; n],
-            dot: vec![0.0; n],
-            adj: vec![0.0; n],
-            adj_dot: vec![0.0; n],
-        }
-    }
-}
-
 impl NlTnlp {
-    /// Smallest (row, tape) × color work list that earns a parallel walk.
-    /// Below it the rayon dispatch costs more than the sweeps it splits, and
-    /// the serial tape-major walk is also cheaper per unit work because it
-    /// forwards each tape once rather than once per color.
-    ///
-    /// Measured on a banded synthetic (`sin(x_i·x_{i+1}) + x_{i+1}²·x_{i+2}`
-    /// per row, the model in `parallel_hessian_matches_serial.rs`), serial ->
-    /// parallel with the gate forced open:
-    ///
-    /// | pairs | serial | parallel | ratio |
-    /// |---|---|---|---|
-    /// | 400 | 0.028 ms | 0.036 ms | 0.79x |
-    /// | 1 200 | 0.073 ms | 0.066 ms | 1.11x |
-    /// | 4 000 | 0.179 ms | 0.112 ms | 1.60x |
-    /// | 12 000 | 0.344 ms | 0.203 ms | 1.69x |
-    ///
-    /// The crossover sits between 400 and 1 200, hence this value.
-    ///
-    /// **What that table does not say is how big the win gets.** That model
-    /// has three Hessian colors, so it has three tasks to hand out however
-    /// many cores are free, and 1.7x is near its ceiling. The parallelism
-    /// available here *is* the color count: an AC-SCOPF model with 28 colors
-    /// runs the same walk 4.9x faster (108.3 ms -> 22.2 ms at 54 859
-    /// variables, 421.0 ms -> 89.0 ms at 209 755). Gating on pair count alone
-    /// is therefore conservative in the safe direction — at equal pairs, more
-    /// colors can only help.
-    const HESS_PAR_MIN_PAIRS: usize = 1024;
-
-    /// Whether the flat Hessian walk runs color-major and in parallel.
-    ///
-    /// `POUNCE_NL_PARALLEL_EVAL` overrides the size gate: `0` forces the
-    /// serial walk, `1` forces the parallel one whatever the size. The two
-    /// produce bit-identical values, so this is a lever for measurement and
-    /// for pinning a suspected parallelism bug, not a correctness switch —
-    /// and `1` is how the threshold below was measured, since the gate would
-    /// otherwise hide the small end of the curve.
+    /// Least [`sweep_cost`] over all tapes that earns a parallel walk.
     #[cfg(not(target_arch = "wasm32"))]
-    fn hess_flat_parallel(&self) -> bool {
-        if self.serial_eval {
+    const HESS_PAR_MIN_WORK: u64 = 1 << 20;
+
+    /// Least [`HessPlan::speedup`] that earns a parallel walk. Tapes swept by
+    /// several parts can eat what the threads gain.
+    #[cfg(not(target_arch = "wasm32"))]
+    const HESS_PAR_MIN_SPEEDUP: f64 = 1.3;
+
+    /// Whether the flat Hessian walk runs in parallel, making its
+    /// [`HessPlan`] if so.
+    ///
+    /// `POUNCE_NL_PARALLEL_EVAL` overrides the gate: `0` forces the serial
+    /// walk, `1` the parallel one whatever the size. The two produce
+    /// bit-identical values, so this is a lever for measurement and for
+    /// pinning a suspected parallelism bug, not a correctness switch.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hess_flat_parallel(&mut self) -> bool {
+        let hybrid = self.con_hybrid.as_ref().is_some_and(|h| h.use_for_hess);
+        if self.serial_eval || hybrid || self.hess_work == 0 {
             return false;
         }
-        // More than one color is a hard requirement, not a heuristic: with one
-        // color there is one task and the inversion is pure overhead.
-        let multi_color = self.compressed.len() > 1;
-        match std::env::var("POUNCE_NL_PARALLEL_EVAL").as_deref() {
-            Ok("0") | Ok("no") | Ok("false") => false,
-            Ok("1") | Ok("yes") | Ok("true") => multi_color,
-            _ => multi_color && self.hess_color_index.con_row.len() >= Self::HESS_PAR_MIN_PAIRS,
+        let forced = match std::env::var("POUNCE_NL_PARALLEL_EVAL").as_deref() {
+            Ok("0") | Ok("no") | Ok("false") => return false,
+            Ok("1") | Ok("yes") | Ok("true") => true,
+            _ => false,
+        };
+        if !forced && self.hess_work < Self::HESS_PAR_MIN_WORK {
+            return false;
         }
+        // Asked for last: it starts rayon's pool, which a small model never
+        // needs.
+        let threads = rayon::current_num_threads();
+        if !forced && threads < 2 {
+            return false;
+        }
+        if self.hess_plan.as_ref().is_none_or(|p| p.threads != threads) {
+            self.hess_plan = Some(HessPlan::build(
+                threads,
+                self.prob.n,
+                &self.obj_tapes,
+                &self.obj_tape_colors,
+                &self.con_tapes,
+                &self.con_tape_colors,
+                self.compressed.len(),
+            ));
+        }
+        forced || (self.hess_plan.as_ref()).is_some_and(|p| p.speedup >= Self::HESS_PAR_MIN_SPEEDUP)
     }
 
-    /// Smallest Jacobian nonzero count that earns a parallel walk. Same shape
-    /// of trade as [`Self::HESS_PAR_MIN_PAIRS`], but a cheaper one to cross:
-    /// the row walk is *not* reordered or duplicated, so the only cost is the
+    /// Smallest Jacobian nonzero count that earns a parallel walk. The
+    /// row walk is neither reordered nor duplicated, so the only cost is the
     /// dispatch and one length-`n` scratch row per worker.
     #[cfg(not(target_arch = "wasm32"))]
     const JAC_PAR_MIN_NNZ: usize = 4096;
@@ -7280,62 +7420,99 @@ impl NlTnlp {
             });
     }
 
-    /// The flat Hessian's constraint block, walked color-major with one rayon
-    /// task per color.
-    ///
-    /// Each task owns its color's `compressed[c]` outright, so nothing is
-    /// shared mutably and no reduction is needed. Within a color the pairs are
-    /// visited in ascending (row, tape) order — the order the serial walk
-    /// contributes them in — so the sums are identical term by term and the
-    /// two paths agree bit-for-bit, which
-    /// `parallel_matches_serial_bit_for_bit` pins.
-    ///
-    /// The cost of the inversion is forwarding a tape once per color it
-    /// touches instead of once for all of them (2.9 colors per tape measured
-    /// on AC-SCOPF). That is paid back by the parallelism and only above
-    /// `HESS_PAR_MIN_PAIRS`.
+    /// The flat Hessian's sweeps, one rayon task per part of the
+    /// [`HessPlan`]. Leaves variable `k`'s entry of a color at `pos[k]`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn hess_flat_colors_parallel(&mut self, x_arg: Option<&[Number]>, lam: &[Number]) {
+    fn hess_flat_sweep_parallel(
+        &mut self,
+        x_arg: Option<&[Number]>,
+        obj_seed: Number,
+        lambda: Option<&[Number]>,
+    ) {
         use rayon::prelude::*;
         let Self {
             compressed,
             var_color,
+            obj_tapes,
+            obj_tape_colors,
             con_tapes,
-            hess_color_index: idx,
-            vals_scratch,
+            con_tape_colors,
+            hess_plan: Some(plan),
             prob,
             ..
-        } = self;
+        } = self
+        else {
+            return;
+        };
         let x = x_arg.unwrap_or(&prob.x0);
-        let max_tape_n = vals_scratch.len();
-        compressed.par_iter_mut().enumerate().for_each_init(
-            || HessScratch::new(max_tape_n),
-            |sc, (c, out)| {
-                let (rows, tapes) = idx.con_pairs(c);
-                let seed = &ColorSeed {
-                    var_color,
-                    color: c as u32,
-                };
-                let HessScratch {
-                    vals,
-                    dot,
-                    adj,
-                    adj_dot,
-                } = sc;
-                for (&k, &ti) in rows.iter().zip(tapes.iter()) {
-                    let w = lam[k as usize];
-                    if w == 0.0 {
-                        continue;
-                    }
-                    let t = con_tapes.tape(k as usize, ti as usize);
-                    if t.ops.is_empty() {
-                        continue;
-                    }
-                    t.forward_into(x, vals);
-                    t.hessian_directional(vals, seed, w, out, dot, adj, adj_dot);
+        let pos = &plan.pos;
+
+        // Hand each part its rectangle, as one slice a color.
+        let mut owned: Vec<Vec<&mut [f64]>> = Vec::new();
+        owned.resize_with(plan.parts.len(), Vec::new);
+        for (c, buf) in (0u32..).zip(compressed.iter_mut()) {
+            let mut rest = buf.as_mut_slice();
+            for (part, out) in plan.parts.iter().zip(&mut owned) {
+                if part.colors.contains(&c) {
+                    let (mine, later) = rest.split_at_mut(part.vars.len());
+                    out.push(mine);
+                    rest = later;
                 }
-            },
-        );
+            }
+        }
+
+        plan.parts
+            .par_iter_mut()
+            .zip(owned)
+            .for_each(|(part, mut out)| {
+                let HessPart {
+                    colors,
+                    vars,
+                    obj,
+                    con,
+                    vals,
+                    scratch,
+                } = part;
+                for buf in &mut out {
+                    buf.fill(0.0);
+                }
+                let mut sweep = |t: TapeRef<'_>, tape_colors: &[u32], w: f64| {
+                    let from = tape_colors.partition_point(|&c| c < colors.start);
+                    let to = tape_colors.partition_point(|&c| c < colors.end);
+                    t.forward_into(x, vals);
+                    t.hessian_colors(
+                        vals,
+                        var_color,
+                        &tape_colors[from..to],
+                        w,
+                        scratch,
+                        |c, k, v| {
+                            if vars.contains(&pos[k]) {
+                                out[(c - colors.start) as usize][(pos[k] - vars.start) as usize] +=
+                                    v;
+                            }
+                        },
+                    );
+                };
+                if obj_seed != 0.0 {
+                    for &t in obj.iter() {
+                        let t = t as usize;
+                        sweep(obj_tapes[t].as_ref(), &obj_tape_colors[t], obj_seed);
+                    }
+                }
+                if let Some(lam) = lambda {
+                    let mut row = 0;
+                    for &t in con.iter() {
+                        let t = t as usize;
+                        while con_tapes.row_tapes(row).end <= t {
+                            row += 1;
+                        }
+                        if lam[row] != 0.0 {
+                            sweep(con_tapes.get(t), con_tape_colors.of(t), lam[row]);
+                        }
+                    }
+                }
+            });
     }
 }
 
@@ -7824,7 +8001,6 @@ impl TNLP for NlTnlp {
                 // the buffers it writes borrow different fields and neither
                 // has to be copied per evaluation.
                 let x_arg = x;
-                let x = x_arg.unwrap_or(&self.prob.x0);
                 values.fill(0.0);
 
                 let obj_seed = if self.prob.minimize {
@@ -7840,9 +8016,13 @@ impl TNLP for NlTnlp {
                 // `compressed[c]`. After all tapes done, we
                 // decode each color's compressed vector into the
                 // sparse `values` array.
-                for buf in &mut self.compressed {
-                    buf.fill(0.0);
-                }
+                //
+                // Asked before the borrows below: it may build the plan.
+                #[cfg(not(target_arch = "wasm32"))]
+                let parallel = self.hess_flat_parallel();
+                #[cfg(target_arch = "wasm32")]
+                let parallel = false;
+                let x = x_arg.unwrap_or(&self.prob.x0);
 
                 // The constant blocks first: no forward sweep, no
                 // directional product, no decode — the multipliers are the
@@ -7870,35 +8050,42 @@ impl TNLP for NlTnlp {
                     }
                 }
 
+                #[cfg(not(target_arch = "wasm32"))]
+                if parallel {
+                    self.hess_flat_sweep_parallel(x_arg, obj_seed, lambda);
+                    if let Some(plan) = &self.hess_plan {
+                        for (table, comp) in self.decoding.iter().zip(&self.compressed) {
+                            for w in table {
+                                values[w.hess_idx as usize] +=
+                                    comp[plan.pos[w.row as usize] as usize];
+                            }
+                        }
+                    }
+                    return true;
+                }
+                debug_assert!(!parallel);
+
+                for buf in &mut self.compressed {
+                    buf.fill(0.0);
+                }
                 if obj_seed != 0.0 {
                     for (ti, t) in self.obj_tapes.iter().enumerate() {
-                        if t.ops.is_empty() {
+                        let colors = &self.obj_tape_colors[ti];
+                        if colors.is_empty() {
                             continue;
                         }
                         t.forward_into(x, &mut self.vals_scratch);
-                        for &c in &self.obj_tape_colors[ti] {
-                            t.hessian_directional(
-                                &self.vals_scratch,
-                                &ColorSeed {
-                                    var_color: &self.var_color,
-                                    color: c,
-                                },
-                                obj_seed,
-                                &mut self.compressed[c as usize],
-                                &mut self.dot_scratch,
-                                &mut self.adj_scratch,
-                                &mut self.adj_dot_scratch,
-                            );
-                        }
+                        t.as_ref().hessian_colors(
+                            &self.vals_scratch,
+                            &self.var_color,
+                            colors,
+                            obj_seed,
+                            &mut self.hess_scratch,
+                            |c, k, v| self.compressed[c as usize][k] += v,
+                        );
                     }
                 }
 
-                // Computed before the match: its scrutinee takes `self` mutably,
-                // so a guard cannot also read `self`. Absent on wasm32 along
-                // with the arm it guards — the arm still has to *typecheck*
-                // there, dead or not, and the method it calls does not exist.
-                #[cfg(not(target_arch = "wasm32"))]
-                let hess_flat_parallel = self.hess_flat_parallel();
                 match (lambda, self.con_hybrid.as_mut()) {
                     // Shared-CSE path (issue #557). Per color the prelude's
                     // second-order work runs ONCE for the whole constraint
@@ -7986,13 +8173,6 @@ impl TNLP for NlTnlp {
                             );
                         }
                     }
-                    // Color-major and parallel when the work is big enough
-                    // to pay for the dispatch; bit-identical to the walk
-                    // below, which stays the path every small model takes.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    (Some(lam), _) if hess_flat_parallel => {
-                        self.hess_flat_colors_parallel(x_arg, lam);
-                    }
                     (Some(lam), _) => {
                         debug_assert!(self.con_flat, "flat Hessian arm without flat tapes");
                         for k in 0..self.prob.m {
@@ -8001,25 +8181,21 @@ impl TNLP for NlTnlp {
                                 continue;
                             }
                             for gt in self.con_tapes.row_tapes(k) {
-                                let t = self.con_tapes.get(gt);
-                                if t.ops.is_empty() {
+                                // A term with no curvature has no color.
+                                let colors = self.con_tape_colors.of(gt);
+                                if colors.is_empty() {
                                     continue;
                                 }
+                                let t = self.con_tapes.get(gt);
                                 t.forward_into(x, &mut self.vals_scratch);
-                                for &c in self.con_tape_colors.of(gt) {
-                                    t.hessian_directional(
-                                        &self.vals_scratch,
-                                        &ColorSeed {
-                                            var_color: &self.var_color,
-                                            color: c,
-                                        },
-                                        w,
-                                        &mut self.compressed[c as usize],
-                                        &mut self.dot_scratch,
-                                        &mut self.adj_scratch,
-                                        &mut self.adj_dot_scratch,
-                                    );
-                                }
+                                t.hessian_colors(
+                                    &self.vals_scratch,
+                                    &self.var_color,
+                                    colors,
+                                    w,
+                                    &mut self.hess_scratch,
+                                    |c, k, v| self.compressed[c as usize][k] += v,
+                                );
                             }
                         }
                     }
@@ -8215,7 +8391,7 @@ mod tests {
             return;
         }
         use super::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp};
-        let rows = 5000;
+        let rows = 25_000;
         let n = rows + 2;
         let v = |i: usize| Expr::Var(i);
         let mul = |a: Expr, b: Expr| Expr::Binary(BinOp::Mul, Box::new(a), Box::new(b));
@@ -8237,18 +8413,95 @@ mod tests {
         })
         .expect("model builds");
         let mut t = NlTnlp::new(prob);
-        let gates =
-            |t: &NlTnlp| t.hess_flat_parallel() && t.eval_g_parallel() && t.jac_flat_parallel();
+        // On two threads whatever the machine: with one, the Hessian's gate
+        // stays shut.
+        let pool = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().expect("pool")
+        };
+        let two = pool(2);
+        let gates = |t: &mut NlTnlp| {
+            two.install(|| t.hess_flat_parallel()) && t.eval_g_parallel() && t.jac_flat_parallel()
+        };
         assert!(!t.serial_eval());
         assert!(
-            gates(&t),
+            gates(&mut t),
             "model must open every gate for this test to mean anything"
         );
+        assert!(!pool(1).install(|| t.hess_flat_parallel()));
         t.set_serial_eval(true);
-        assert!(!t.hess_flat_parallel() && !t.eval_g_parallel() && !t.jac_flat_parallel());
+        assert!(!two.install(|| t.hess_flat_parallel()));
+        assert!(!t.eval_g_parallel() && !t.jac_flat_parallel());
         assert!(t.clone().serial_eval(), "Clone carries the flag");
         t.set_serial_eval(false);
-        assert!(gates(&t));
+        assert!(gates(&mut t));
+    }
+
+    /// The plan divides local terms by variable, and by color when one
+    /// variable is in every term. Either way each entry has one owner that
+    /// visits every tape reaching it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hessian_plan_splits_by_variable_or_by_color() {
+        use super::{BinOp, Expr, HessPlan, NlProblem, NlProblemParts, NlTnlp, UnaryOp};
+        let rows = 400;
+        // sin of a product of six variables: of x_i.., or of x_0 and x_i..
+        let model = |hub: bool| {
+            let n = rows + 7;
+            let term = |i: usize| {
+                let first = if hub { 0 } else { i + 1 };
+                let vars = std::iter::once(first).chain(i + 2..i + 7);
+                let product = vars
+                    .map(Expr::Var)
+                    .reduce(|a, b| Expr::Binary(BinOp::Mul, Box::new(a), Box::new(b)));
+                Expr::Unary(UnaryOp::Sin, Box::new(product.expect("six factors")))
+            };
+            let prob = NlProblem::from_expressions(NlProblemParts {
+                minimize: true,
+                objective: Expr::Sum((0..rows / 2).map(term).collect()),
+                obj_constant: 0.0,
+                constraints: (0..rows).map(term).collect(),
+                x_l: vec![-5.0; n],
+                x_u: vec![5.0; n],
+                x0: vec![0.5; n],
+                g_l: vec![-1.0; rows],
+                g_u: vec![1.0; rows],
+                var_names: Vec::new(),
+                con_names: Vec::new(),
+            });
+            NlTnlp::new(prob.expect("model builds"))
+        };
+        for hub in [false, true] {
+            let t = model(hub);
+            let n_colors = t.compressed.len();
+            let plan = HessPlan::build(
+                4,
+                t.prob.n,
+                &t.obj_tapes,
+                &t.obj_tape_colors,
+                &t.con_tapes,
+                &t.con_tape_colors,
+                n_colors,
+            );
+            let by_color = plan.parts[0].colors.len() < n_colors;
+            assert_eq!(by_color, hub);
+            assert_eq!(plan.parts.len(), 4);
+            let least = if hub { 1.3 } else { 3.5 };
+            assert!(plan.speedup > least, "hub={hub}: {}", plan.speedup);
+            for tape in 0..t.con_tapes.n_tapes() {
+                for k in super::tape_vars(t.con_tapes.get(tape)) {
+                    for &c in t.con_tape_colors.of(tape) {
+                        let mut owners = plan
+                            .parts
+                            .iter()
+                            .filter(|p| p.colors.contains(&c) && p.vars.contains(&plan.pos[k]));
+                        let owner = owners.next().expect("an owner");
+                        assert!(owners.next().is_none(), "two owners");
+                        assert!(owner.con.contains(&(tape as u32)));
+                    }
+                }
+            }
+        }
     }
 
     /// `.nl` text for `min sum_i exp(x_i) + x_i^2` whose sum is a left-deep
