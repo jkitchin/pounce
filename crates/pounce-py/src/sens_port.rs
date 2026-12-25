@@ -490,6 +490,7 @@ fn step_finding(py: Python<'_>, f: &StepFinding) -> PyResult<PyObject> {
             vars,
             pinned,
             changes,
+            stopped_at,
             clamped,
         } => (
             "still_outside",
@@ -497,9 +498,14 @@ fn step_finding(py: Python<'_>, f: &StepFinding) -> PyResult<PyObject> {
             pinned.map(|(n, s)| (n, stop_name(s))),
             *changes,
             *clamped,
+            *stopped_at,
         )
             .into_py(py),
         StepFinding::LinearClamped { vars } => ("linear_clamped", vars.clone()).into_py(py),
+        StepFinding::PathCapped { changes, at } => ("path_capped", *changes, *at).into_py(py),
+        StepFinding::RefinementStopped { pinned, stop } => {
+            ("refinement_stopped", *pinned, stop_name(*stop)).into_py(py)
+        }
     })
 }
 

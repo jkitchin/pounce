@@ -17,7 +17,9 @@ use crate::activity::{
     ReducedRowActivityError, ReducedRowActivityReport, WEAKLY_ACTIVE,
 };
 use crate::barrier::{ActivityData, BarrierIterate, EngineScaling, ModelMaps};
-use crate::boundcheck::{BoundMultiplier, PathOperator, PathSegment, RefineStop, WeakBound};
+use crate::boundcheck::{
+    BoundMultiplier, PathOperator, PathSegment, PathWalk, RefineStop, WeakBound,
+};
 use crate::corrector::{CorrectorError, CorrectorReport};
 use crate::index::{FullXSlice, VarToFull, VarX};
 use crate::schur_data::IndexSchurData;
@@ -788,19 +790,19 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         deltas: &[Number],
         max_iter: usize,
     ) -> Result<(Vec<Number>, Vec<PathSegment>), SolverError> {
-        let (dx, segments) =
-            self.parametric_step_path_compound(pin_constraint_indices, deltas, max_iter)?;
-        Ok((self.primal_block(dx), segments))
+        let w = self.parametric_step_path_compound(pin_constraint_indices, deltas, max_iter)?;
+        Ok((self.primal_block(w.step), w.segments))
     }
 
     /// [`Self::parametric_step_path`] with the step returned over the
-    /// whole compound KKT vector, multipliers included.
+    /// whole compound KKT vector, multipliers included, and the fraction
+    /// where the cap stopped the walk.
     pub(crate) fn parametric_step_path_compound(
         &self,
         pin_constraint_indices: &[Index],
         deltas: &[Number],
         max_iter: usize,
-    ) -> Result<(Vec<Number>, Vec<PathSegment>), SolverError> {
+    ) -> Result<PathWalk, SolverError> {
         let rhs_plain = self.parametric_rhs_full(pin_constraint_indices, deltas)?;
         // Nothing here decides the weak rows, which is what the
         // "decided" variant below is for, but the walk still has to be
@@ -812,7 +814,7 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         // `weakly_active_bounds` hands every other caller.
         let weak_rows: Vec<usize> = self.weakly_active_bounds()?.iter().map(|w| w.row).collect();
         let ctx = self.bound_context(None)?;
-        let (dx, segments) = crate::boundcheck::step_along_path(
+        crate::boundcheck::walk_path(
             &self.engine,
             &rhs_plain,
             &ctx.x_curr,
@@ -825,8 +827,7 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             &weak_rows,
             ctx.eps,
         )
-        .map_err(SolverError::SensComputationFailed)?;
-        Ok((dx, segments))
+        .map_err(SolverError::SensComputationFailed)
     }
 
     /// [`Self::parametric_step_path`] with the weak-row decision
@@ -847,24 +848,25 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         max_iter: usize,
         held_var_rows: &[Index],
     ) -> Result<(Vec<Number>, Vec<PathSegment>), SolverError> {
-        let (dx, segments) = self.parametric_step_path_decided_compound(
+        let w = self.parametric_step_path_decided_compound(
             pin_constraint_indices,
             deltas,
             max_iter,
             held_var_rows,
         )?;
-        Ok((self.primal_block(dx), segments))
+        Ok((self.primal_block(w.step), w.segments))
     }
 
     /// [`Self::parametric_step_path_decided`] with the step returned over
-    /// the whole compound KKT vector, multipliers included.
+    /// the whole compound KKT vector, multipliers included, and the
+    /// fraction where the cap stopped the walk.
     pub(crate) fn parametric_step_path_decided_compound(
         &self,
         pin_constraint_indices: &[Index],
         deltas: &[Number],
         max_iter: usize,
         held_var_rows: &[Index],
-    ) -> Result<(Vec<Number>, Vec<PathSegment>), SolverError> {
+    ) -> Result<PathWalk, SolverError> {
         let weak = self.weakly_active_bounds()?;
         if weak.is_empty() {
             return self.parametric_step_path_compound(pin_constraint_indices, deltas, max_iter);
@@ -893,7 +895,7 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
         // whole of an empty held list on a holding perturbation
         // (gh#852).
         let weak_rows: Vec<usize> = weak.iter().map(|w| w.row).collect();
-        let (dx, segments) = crate::boundcheck::step_along_path(
+        crate::boundcheck::walk_path(
             &self.engine,
             &rhs_plain,
             &ctx.x_curr,
@@ -906,8 +908,7 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
             &weak_rows,
             ctx.eps,
         )
-        .map_err(SolverError::SensComputationFailed)?;
-        Ok((dx, segments))
+        .map_err(SolverError::SensComputationFailed)
     }
 
     /// Newton iterations on the barrier system, refining a step that

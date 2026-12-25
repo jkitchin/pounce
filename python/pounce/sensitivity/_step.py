@@ -153,6 +153,26 @@ def _raise(err, who, max_pdpert):
     raise AssertionError(f"unknown error {err!r}")
 
 
+def _refine_why(stop, predictor_iter):
+    """Why the `fix_relax` refinement stopped, as a clause of a warning.
+
+    The refinement says why it stopped rather than the count of pins being
+    read as a proxy for it: a pass pins every crossing it sees, so the
+    number of pins says nothing about whether predictor_iter bound the
+    work (gh#732)."""
+    return {
+        "iteration_limit":
+            "the safety limit of %d pass(es) was reached, so "
+            "raising predictor_iter may finish it" % predictor_iter,
+        "degrees_of_freedom":
+            "holding them all would need more pins than the "
+            "problem has degrees of freedom, so no step does",
+        "worse_than_plain":
+            "the refinement ended further outside the bounds "
+            "than the plain step, which was returned instead",
+    }.get(stop, "the refinement settled here")
+
+
 def _warn_step_findings(session, findings, who, mode, predictor_iter,
                         record=False):
     """Each finding of the core, as the warning this package has always
@@ -180,33 +200,19 @@ def _warn_step_findings(session, findings, who, mode, predictor_iter,
                 "mode=\"fix_relax\" and mode=\"path\" decide such releases "
                 "where the step shows them.")
         elif kind == "still_outside":
-            _, vars_, pinned, changes, clamped = f
+            _, vars_, pinned, changes, clamped, stopped_at = f
             names = [session.var_names[i] for i in vars_]
             if mode == "fix_relax":
                 n_pinned, stop = pinned
                 did = f"pinned {n_pinned} variable(s)"
-                # The refinement says why it stopped rather than the
-                # count being read as a proxy for it: a pass pins every
-                # crossing it sees, so the number of pins says nothing
-                # about whether predictor_iter bound the work (gh#732).
-                why = {
-                    "iteration_limit":
-                        "the safety limit of %d pass(es) was reached, so "
-                        "raising predictor_iter may finish it" % predictor_iter,
-                    "degrees_of_freedom":
-                        "holding them all would need more pins than the "
-                        "problem has degrees of freedom, so no step does",
-                    "worse_than_plain":
-                        "the refinement ended further outside the bounds "
-                        "than the plain step, which was returned instead",
-                }.get(stop, "the refinement settled here")
+                why = _refine_why(stop, predictor_iter)
             else:
-                n_changes = changes
-                did = f"applied {n_changes} active-set change(s)"
+                did = f"applied {changes} active-set change(s)"
                 why = ("the limit of %d (plus one for each bound the box "
-                       "repair watched) was reached, so raising "
-                       "predictor_iter may finish it" % predictor_iter
-                       if n_changes >= predictor_iter else
+                       "repair watched) was reached with %.0f%% of the "
+                       "perturbation applied, so raising predictor_iter "
+                       "may finish it" % (predictor_iter, 100 * stopped_at)
+                       if stopped_at is not None else
                        "the path settled the active set here")
             warnings.warn(
                 f"{who}: {mode} {did} and "
@@ -214,6 +220,23 @@ def _warn_step_findings(session, findings, who, mode, predictor_iter,
                 + (" The values were clamped, which breaks the constraints "
                    "the pins were solved against." if clamped else
                    " The values are returned unclamped."))
+        elif kind == "path_capped":
+            _, n_changes, at = f
+            warnings.warn(
+                f"{who}: path applied {n_changes} active-set change(s) "
+                f"and reached its limit of {predictor_iter} (plus one for "
+                "each bound the box repair watched) with "
+                f"{at:.0%} of the perturbation applied. It took the rest "
+                "in one linear step under the active set it had reached, "
+                "so the estimate misses every change past that fraction. "
+                "Raising predictor_iter lets the path go further.")
+        elif kind == "refinement_stopped":
+            _, n_pinned, stop = f
+            warnings.warn(
+                f"{who}: fix_relax pinned {n_pinned} variable(s) and "
+                "stopped before it settled the active set, because "
+                f"{_refine_why(stop, predictor_iter)}. Every variable is "
+                "inside its bounds.")
         elif kind == "linear_clamped":
             names = [session.var_names[i] for i in f[1]]
             warnings.warn(
@@ -289,7 +312,10 @@ def solution(session, pin_rows, deltas, clamp=True, mode="linear",
     perturbation is taken in one step under the active set reached. A
     bound the walk watches only because its first pass leaked past it
     (the box repair) adds one to the cap, since its breakpoint is not a
-    change the caller could have budgeted for.
+    change the caller could have budgeted for. Either mode warns when
+    predictor_iter, or another condition short of the mode's own
+    stopping test, stops it, and "path" gives the fraction of the
+    perturbation it had applied.
 
     degeneracy selects what happens when the base point itself sits at
     an active-set kink: a bound the classifier can call neither active
@@ -823,12 +849,12 @@ def active_set_changes(session, pin_rows, deltas, predictor_iter=16,
     list as a whole says which bounds the re-optimized solution enters
     and leaves between the predicted state and the measured one.
 
-    A list at least `predictor_iter` long can mean the cap stopped the path
-    before the target, the condition `solution()` warns about. It can also
-    be longer without that: a bound the walk watches only because its first
-    pass leaked past it (the box repair) records a change of its own and
-    adds one to the cap, so a finished walk can return more entries than
-    `predictor_iter`. The warning, not the length, says the cap was hit.
+    When the cap stops the path with another change before the target,
+    this function and `solution()` warn and give the fraction of the
+    perturbation the path had applied. The length of the list does not say
+    it: a bound the walk watches only because its first pass leaked past it
+    (the box repair) records a change of its own and adds one to the cap,
+    so a finished walk can return more entries than `predictor_iter`.
 
     degeneracy and degeneracy_iter match `solution()`'s arguments of the
     same names. Under "directional" (the default), a weakly active bound
