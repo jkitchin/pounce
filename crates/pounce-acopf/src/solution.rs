@@ -1,6 +1,6 @@
 //! A solution, whichever engine found it, and the check it has to pass.
 
-use crate::network::Network;
+use crate::network::{CaseError, Network};
 
 /// An operating point with its multipliers. Per unit, angles in radians,
 /// buses, generators and branches in the network's order. Multipliers are
@@ -19,6 +19,31 @@ pub struct Point {
     pub mu_s: Vec<[f64; 2]>,
     /// Of the angle difference, upper minus lower.
     pub mu_angle: Vec<f64>,
+}
+
+impl Point {
+    /// Whether this has a number for everything in `net`.
+    pub(crate) fn validate(&self, net: &Network) -> Result<(), CaseError> {
+        let (n, ng, nl) = (net.buses.len(), net.generators.len(), net.branches.len());
+        let bad = |m: &str| Err(CaseError::Malformed(format!("the start {m}")));
+        let per_bus = [&self.va, &self.vm, &self.lambda_p, &self.lambda_q];
+        let per_generator = [&self.pg, &self.qg];
+        if per_bus.iter().any(|v| v.len() != n)
+            || per_generator.iter().any(|v| v.len() != ng)
+            || self.mu_s.len() != nl
+            || self.mu_angle.len() != nl
+        {
+            return bad("is of another network");
+        }
+        let mut all = (per_bus.iter().chain(&per_generator))
+            .flat_map(|v| v.iter())
+            .chain(self.mu_s.iter().flatten())
+            .chain(&self.mu_angle);
+        if !all.all(|v| v.is_finite()) {
+            return bad("has a NaN or an infinity");
+        }
+        Ok(())
+    }
 }
 
 /// How far a point is from satisfying the optimality conditions.

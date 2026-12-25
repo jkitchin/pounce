@@ -25,6 +25,20 @@ for factor in (0.9, 1.0, 1.1):
     print(factor, acopf.solve(trial).cost)
 ```
 
+For many similar cases, start each from the last solution. Rows must match;
+loads, limits, costs and what is in service may differ. A change of about 1% or
+a single outage is typically 2.5 to 4 times faster, one of 10% hardly:
+
+```python
+sol = acopf.solve(case)
+for hour in range(24):
+    case["bus"][:, 2:4] = load[hour]
+    sol = acopf.solve(case, start=sol)
+```
+
+A start only affects speed, unless the case has several local solutions.
+[Measurements](../pounce-acopf/README.md#starting-from-a-solution).
+
 PYPOWER case dictionaries work as they are.
 
 | Attributes | Per | Unit |
@@ -34,6 +48,7 @@ PYPOWER case dictionaries work as they are.
 | `pg`, `qg` | generator | MW, MVAr |
 | `pf`, `qf`, `pt`, `qt` | branch | MW, MVAr |
 | `price_sf`, `price_st` | branch | cost per MVA of limit, per hour |
+| `price_angle` | branch | cost per degree of limit, per hour |
 
 Rows match the case's tables. An unsolved network does not raise: `solved` is
 false, the numbers are NaN, and `attempts` says what each engine did. A case

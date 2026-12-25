@@ -62,7 +62,10 @@ class Solution:
     #: What one more MVA of limit is worth at each end, per hour.
     price_sf: np.ndarray = field(repr=False)
     price_st: np.ndarray = field(repr=False)
-    #: Every run, failed ones included: ``engine``, ``outcome``,
+    #: What one more degree of angle limit is worth, per hour: positive at the
+    #: upper limit, negative at the lower.
+    price_angle: np.ndarray = field(repr=False)
+    #: Every run, failed ones included: ``engine``, ``warm``, ``outcome``,
     #: ``iterations``, ``seconds``, and the ``primal`` and ``dual`` residuals.
     attempts: list[dict[str, Any]] = field(repr=False)
 
@@ -96,6 +99,7 @@ def solve(
     engine: str = "auto",
     primal_tol: float = 1e-5,
     dual_tol: float = 1e-3,
+    start: Solution | None = None,
 ) -> Solution:
     """Solve the AC optimal power flow of ``case``, a dictionary or a file.
 
@@ -103,12 +107,20 @@ def solve(
     then the second if the first has no answer or its answer fails the check.
     The tolerances are what the check accepts, per unit and in scaled cost.
 
+    ``start`` is the solution of a similar case, to begin from: the same rows
+    with other loads, limits, costs or equipment in service. The specialized
+    engine then needs fewer iterations the smaller the change is, and starts
+    over without it if that fails. An unsolved ``start`` is ignored. POUNCE
+    does not use it.
+
     An unsolved network does not raise: look at ``solved``. ``ValueError``
     means the case itself is wrong, or has something the model leaves out,
     such as piecewise linear costs. ``case`` is not changed.
     """
     if engine not in _ENGINES:
         raise ValueError(f"engine must be one of {', '.join(_ENGINES)}, not {engine!r}")
+    if start is not None and not isinstance(start, Solution):
+        raise ValueError("start must be a Solution")
     if not isinstance(case, Mapping):
         case = read_case(case)
     if "baseMVA" not in case:
@@ -124,5 +136,6 @@ def solve(
             _ENGINES[engine],
             float(primal_tol),
             float(dual_tol),
+            vars(start) if start is not None and start.solved else None,
         )
     )

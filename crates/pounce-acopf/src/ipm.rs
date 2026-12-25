@@ -17,6 +17,9 @@ use rayon::prelude::*;
 const TOL: f64 = 1e-6;
 /// Runs that converge have needed 70 at most; the rest is left to POUNCE.
 const MAX_ITER: usize = 120;
+/// The same for a run from an earlier solution. Few that converge need more, and
+/// the flat start comes next.
+const MAX_WARM_ITER: usize = 40;
 /// Fraction of the average complementarity to aim for when the corrector is
 /// not used. With 0.1 `30000_goc` stalled.
 const CENTERING: f64 = 0.5;
@@ -30,6 +33,10 @@ const SHORT_STEP: f64 = 0.1;
 const DUAL_REG: f64 = 1e-7;
 /// Added to the balance rows' diagonal, against dependent balances.
 const BALANCE_REG: f64 = 1e-9;
+/// An earlier solution starts at complementarity 1, as the flat start does, when
+/// its power imbalance is this fraction of the load, and nearer its limits when
+/// it fits better.
+const FULL_MISMATCH: f64 = 0.1;
 /// Holds the pinned angles at zero.
 const PIN: f64 = 1e8;
 /// Fraction of the way to the boundary.
@@ -67,6 +74,22 @@ impl Row {
         } else {
             Self::default()
         }
+    }
+
+    /// Replace slack and multiplier by the one pair with product `barrier` and
+    /// the same difference. What was at its limit stays near it, and neither
+    /// of the two is left at zero.
+    fn back_off(&mut self, barrier: f64) {
+        if !self.on {
+            return;
+        }
+        let t = self.z - self.mu;
+        let larger = 0.5 * (t.hypot(2.0 * barrier.sqrt()) + t.abs());
+        (self.z, self.mu) = if t > 0.0 {
+            (larger, barrier / larger)
+        } else {
+            (barrier / larger, larger)
+        };
     }
 
     /// Weight of `J^T J` in the condensed Hessian.
@@ -217,8 +240,8 @@ fn spread(lo: f64, hi: f64) -> Limits {
     }
 }
 
-/// Run on `net` from the flat start.
-pub(crate) fn run(net: &Network) -> Run {
+/// Run on `net` from `start`, or from the flat start without one.
+pub(crate) fn run(net: &Network, start: Option<&Point>) -> Run {
     // On a worker thread, so that the many short parallel loops start fast.
     rayon::scope(|_| {
         // Block rows are the `to` buses, block columns the `from` buses.
@@ -227,7 +250,8 @@ pub(crate) fn run(net: &Network) -> Run {
         let (buses, branches) = ldl.renumber();
         let order = Order::new(net, buses, branches);
         let sorted = order.apply(net);
-        let mut run = Ipm::new(&sorted, ldl, order.new_buses(&net.pinned())).run();
+        let mut run = Ipm::new(&sorted, ldl, order.new_buses(&net.pinned()))
+            .run(start.map(|p| order.sort(p)));
         run.result = run.result.map(|p| order.restore(&p));
         run
     })
@@ -280,6 +304,22 @@ impl Order {
             buses: self.buses.iter().map(|&b| net.buses[b].clone()).collect(),
             generators: self.generators.iter().map(generator).collect(),
             branches: self.branches.iter().map(branch).collect(),
+        }
+    }
+
+    fn sort(&self, p: &Point) -> Point {
+        fn get<T: Copy>(v: &[T], old: &[usize]) -> Vec<T> {
+            old.iter().map(|&i| v[i]).collect()
+        }
+        Point {
+            va: get(&p.va, &self.buses),
+            vm: get(&p.vm, &self.buses),
+            pg: get(&p.pg, &self.generators),
+            qg: get(&p.qg, &self.generators),
+            lambda_p: get(&p.lambda_p, &self.buses),
+            lambda_q: get(&p.lambda_q, &self.buses),
+            mu_s: get(&p.mu_s, &self.branches),
+            mu_angle: get(&p.mu_angle, &self.branches),
         }
     }
 
@@ -486,49 +526,196 @@ impl<'a> Ipm<'a> {
         }
     }
 
-    fn run(&mut self) -> Run {
+    /// The flat start: every inequality at complementarity 1.
+    fn flat(&self) -> (Point, Rows) {
         let net = self.net;
-        let (n, ng, nl) = (net.buses.len(), net.generators.len(), net.branches.len());
-        let scale = net.cost_scale();
-        let mut p = Point {
+        let n = net.buses.len();
+        let middle = |l: &Limits| mid(l.lo, l.hi);
+        let p = Point {
             va: vec![0.0; n],
             vm: self.vlim.iter().map(|v| 1.0f64.clamp(v.lo, v.hi)).collect(),
-            pg: self.plim.iter().map(|l| mid(l.lo, l.hi)).collect(),
-            qg: self.qlim.iter().map(|l| mid(l.lo, l.hi)).collect(),
+            pg: self.plim.iter().map(middle).collect(),
+            qg: self.qlim.iter().map(middle).collect(),
             lambda_p: vec![0.0; n],
             lambda_q: vec![0.0; n],
             mu_s: Vec::new(),
             mu_angle: Vec::new(),
         };
-        let mut flows = self.all_flows(&p.va, &p.vm);
-        let branch = (0..nl)
-            .map(|l| {
-                let b = &net.branches[l];
-                let h = self.branch_h(l, &flows[l], p.va[b.from] - p.va[b.to]);
-                let on = [b.smax, b.smax, b.dmax, b.dmin].map(f64::is_finite);
-                std::array::from_fn(|k| Row::new(on[k], h[k]))
-            })
-            .collect();
-        let pair = |x: f64, l: &Limits| {
+        let pair = |(x, l): (&f64, &Limits)| {
             [
                 Row::new(l.hi.is_finite(), x - l.hi),
                 Row::new(l.lo.is_finite(), l.lo - x),
             ]
         };
-        let pairs = |x: &[f64], l: &[Limits]| x.iter().zip(l).map(|(x, l)| pair(*x, l)).collect();
+        let rows = Rows {
+            branch: self.branch_rows(&p, |_, on, h| {
+                std::array::from_fn(|k| Row::new(on[k], h[k]))
+            }),
+            voltage: p.vm.iter().zip(&self.vlim).map(pair).collect(),
+            p: p.pg.iter().zip(&self.plim).map(pair).collect(),
+            q: p.qg.iter().zip(&self.qlim).map(pair).collect(),
+        };
+        (p, rows)
+    }
+
+    fn branch_rows(
+        &self,
+        p: &Point,
+        row: impl Fn(usize, [bool; 4], [f64; 4]) -> [Row; 4],
+    ) -> Vec<[Row; 4]> {
+        let flows = self.all_flows(&p.va, &p.vm);
+        (self.net.branches.iter().zip(&flows).enumerate())
+            .map(|(l, (b, o))| {
+                let on = [b.smax, b.smax, b.dmax, b.dmin].map(f64::is_finite);
+                row(l, on, self.branch_h(l, o, p.va[b.from] - p.va[b.to]))
+            })
+            .collect()
+    }
+
+    /// Shift the angles so that those pinned are zero. The pins of an earlier
+    /// solution may have been others.
+    fn shift_to_pins(&self, va: &mut [f64]) {
+        let mut shift = vec![None; va.len()];
+        let mut reached = self.pins.clone();
+        for &i in &self.pins {
+            shift[i] = Some(va[i]);
+        }
+        while let Some(i) = reached.pop() {
+            for &e in &self.ends[self.at[i]..self.at[i + 1]] {
+                let b = &self.net.branches[e / 2];
+                let other = b.from + b.to - i;
+                if shift[other].is_none() {
+                    shift[other] = shift[i];
+                    reached.push(other);
+                }
+            }
+        }
+        for (v, s) in va.iter_mut().zip(shift) {
+            *v -= s.unwrap_or(0.0);
+        }
+    }
+
+    /// Start from an earlier solution, brought into the limits, with every
+    /// inequality at the complementarity returned. The multipliers a
+    /// [`Point`] leaves out follow from stationarity.
+    fn warm(&self, mut p: Point) -> (Point, Rows, f64) {
+        let net = self.net;
+        let scale = net.cost_scale();
+        for (x, limits) in [
+            (&mut p.vm, &self.vlim),
+            (&mut p.pg, &self.plim),
+            (&mut p.qg, &self.qlim),
+        ] {
+            for (x, l) in x.iter_mut().zip(limits) {
+                *x = x.clamp(l.lo, l.hi);
+            }
+        }
+        for v in p.lambda_p.iter_mut().chain(&mut p.lambda_q) {
+            *v *= scale;
+        }
+        self.shift_to_pins(&mut p.va);
+        // Values and multipliers as they are, not yet positive.
+        let raw = |on: bool, h: f64, mu: f64| {
+            let (z, mu) = (-h, mu.max(0.0));
+            if on {
+                Row { h, z, mu, on }
+            } else {
+                Row::default()
+            }
+        };
+        let branch = self.branch_rows(&p, |l, on, h| {
+            let ([sf, st], angle) = (p.mu_s[l], p.mu_angle[l] * scale);
+            let s = scale / self.weight[l];
+            let mu = [sf * s, st * s, angle, -angle];
+            std::array::from_fn(|k| raw(on[k], h[k], mu[k]))
+        });
+        // What the bus balances and the slope of the Lagrangian in the
+        // voltages come to. A slope is what the variable's limits must cancel.
+        let mut balance = vec![[0.0; 2]; net.buses.len()];
+        let mut slope = vec![0.0; net.buses.len()];
+        for (i, b) in net.buses.iter().enumerate() {
+            let v = p.vm[i];
+            balance[i] = [b.pd + b.gs * v * v, b.qd - b.bs * v * v];
+            slope[i] = 2.0 * v * (b.gs * p.lambda_p[i] - b.bs * p.lambda_q[i]);
+        }
+        for (l, b) in net.branches.iter().enumerate() {
+            let o = b.flows(p.va[b.from] - p.va[b.to], p.vm[b.from], p.vm[b.to]);
+            let t = self.branch_terms(l, &p, &o, &branch[l]);
+            slope[b.from] += t.grad[1];
+            slope[b.to] += t.grad[2];
+            for k in 0..2 {
+                balance[b.from][k] += o[k][0];
+                balance[b.to][k] += o[2 + k][0];
+            }
+        }
+        let pair = |x: f64, slope: f64, l: &Limits| {
+            [
+                raw(l.hi.is_finite(), x - l.hi, -slope),
+                raw(l.lo.is_finite(), l.lo - x, slope),
+            ]
+        };
+        let (mut rows_p, mut rows_q) = (Vec::new(), Vec::new());
+        for (i, g) in net.generators.iter().enumerate() {
+            balance[g.bus][0] -= p.pg[i];
+            balance[g.bus][1] -= p.qg[i];
+            let cost = scale * (g.c1 + 2.0 * g.c2 * p.pg[i]);
+            rows_p.push(pair(p.pg[i], cost - p.lambda_p[g.bus], &self.plim[i]));
+            rows_q.push(pair(p.qg[i], -p.lambda_q[g.bus], &self.qlim[i]));
+        }
         let mut rows = Rows {
             branch,
-            voltage: pairs(&p.vm, &self.vlim),
-            p: pairs(&p.pg, &self.plim),
-            q: pairs(&p.qg, &self.qlim),
+            voltage: (0..net.buses.len())
+                .map(|i| pair(p.vm[i], slope[i], &self.vlim[i]))
+                .collect(),
+            p: rows_p,
+            q: rows_q,
         };
+
+        // The worse the start fits, the further from the limits it has to go:
+        // near them the first steps would be tiny.
+        let sum = |v: &mut dyn Iterator<Item = f64>| v.map(f64::abs).sum::<f64>();
+        let load = sum(&mut net.buses.iter().flat_map(|b| [b.pd, b.qd]));
+        let mismatch = sum(&mut balance.iter().flatten().copied()) / load.max(1e-6);
+        let count = rows.active().count().max(1) as f64;
+        let products = rows.active().map(|r| r.z.abs() * r.mu).sum::<f64>() / count;
+        let barrier = (mismatch / FULL_MISMATCH)
+            .powf(2.5)
+            .max(products)
+            .clamp(100.0 * TOL, 1.0);
+        for r in (rows.branch.iter_mut().flatten()).chain(
+            (rows.voltage.iter_mut())
+                .chain(&mut rows.p)
+                .chain(&mut rows.q)
+                .flatten(),
+        ) {
+            r.back_off(barrier);
+        }
+        (p, rows, barrier)
+    }
+
+    fn run(&mut self, start: Option<Point>) -> Run {
+        let net = self.net;
+        let (n, ng, nl) = (net.buses.len(), net.generators.len(), net.branches.len());
+        let scale = net.cost_scale();
+        let limit = if start.is_some() {
+            MAX_WARM_ITER
+        } else {
+            MAX_ITER
+        };
+        // With the average complementarity.
+        let (mut p, mut rows, mut mean) = match start {
+            Some(p) => self.warm(p),
+            None => {
+                let (p, rows) = self.flat();
+                (p, rows, 1.0)
+            }
+        };
+        let mut flows = self.all_flows(&p.va, &p.vm);
         let active = rows.active().count().max(1) as f64;
 
-        // Average complementarity.
-        let mut mean = 1.0;
         let mut last_shift = 0.0f64;
         let mut diag: Vec<Block<4>> = vec![[[0.0; 4]; 4]; n];
-        for iterations in 0..=MAX_ITER {
+        for iterations in 0..=limit {
             let give_up = |why: &str| Run {
                 iterations,
                 result: Err(why.to_string()),
@@ -659,7 +846,7 @@ impl<'a> Ipm<'a> {
                     result: Ok(p),
                 };
             }
-            if iterations == MAX_ITER {
+            if iterations == limit {
                 return give_up("iteration limit");
             }
 

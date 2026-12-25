@@ -186,3 +186,88 @@ fn hand_built_networks_are_validated() {
     net.branches[0].to = 99;
     assert!(solve(&net, &Options::default()).is_err());
 }
+
+fn from(net: &Network, start: &Report) -> Report {
+    let mut options = Options::default();
+    options.start = Some(start.point.clone());
+    solve(net, &options).unwrap()
+}
+
+fn same_answer(a: &Report, b: &Report) {
+    assert!(a.solved && b.solved, "{:?}\n{:?}", a.attempts, b.attempts);
+    assert!((a.cost - b.cost).abs() < 1e-5 * b.cost, "{a:?}\n{b:?}");
+}
+
+#[test]
+fn a_similar_network_is_solved_faster_from_the_solution() {
+    let mut net = read(CASE118);
+    let first = solve(&net, &Options::default()).unwrap();
+    assert!(!first.attempts[0].warm);
+    for (i, b) in net.buses.iter_mut().enumerate() {
+        let factor = if i % 2 == 0 { 1.01 } else { 0.99 };
+        b.pd *= factor;
+        b.qd *= factor;
+    }
+    let (cold, warm) = (
+        solve(&net, &Options::default()).unwrap(),
+        from(&net, &first),
+    );
+    same_answer(&warm, &cold);
+    assert_eq!(warm.attempts.len(), 1);
+    assert!(warm.attempts[0].warm);
+    let (w, c) = (warm.attempts[0].iterations, cold.attempts[0].iterations);
+    assert!(2 * w <= c, "{w} warm, {c} cold");
+}
+
+#[test]
+fn a_start_with_another_reference_bus_is_shifted() {
+    let mut net = read(CASE118);
+    let first = solve(&net, &Options::default()).unwrap();
+    let old = net.buses.iter().position(|b| b.reference).unwrap();
+    net.buses[old].reference = false;
+    net.buses[0].reference = true;
+    assert!(first.point.va[0].abs() > 0.01);
+    let warm = from(&net, &first);
+    same_answer(&warm, &first);
+    assert!(warm.attempts[0].warm && warm.point.va[0].abs() < 1e-6);
+}
+
+#[test]
+fn a_start_that_leads_nowhere_costs_an_attempt_not_the_answer() {
+    let net = read(CASE118);
+    let mut first = solve(&net, &Options::default()).unwrap();
+    let cost = first.cost;
+    for (i, v) in first.point.va.iter_mut().enumerate() {
+        *v = 1.7 * i as f64;
+    }
+    first.point.lambda_p.iter_mut().for_each(|v| *v = -1e9);
+    first.point.mu_s.iter_mut().for_each(|v| *v = [1e9; 2]);
+    let r = from(&net, &first);
+    let runs: Vec<_> = r.attempts.iter().map(|a| (a.engine, a.warm)).collect();
+    let special = Engine::Specialized;
+    assert_eq!(
+        runs,
+        [(special, true), (special, false)],
+        "{:?}",
+        r.attempts
+    );
+    assert!(r.solved && (r.cost - cost).abs() < 1e-5 * cost);
+}
+
+#[test]
+fn a_start_that_does_not_fit_is_refused() {
+    let net = read(CASE5);
+    let good = solve(&net, &Options::default()).unwrap();
+    let refused = |point| {
+        let mut options = Options::default();
+        options.start = Some(point);
+        matches!(solve(&net, &options), Err(CaseError::Malformed(_)))
+    };
+    assert!(refused(Default::default()));
+    assert!(refused(
+        solve(&read(CASE118), &Options::default()).unwrap().point
+    ));
+    let mut nan = good.point.clone();
+    nan.mu_angle[2] = f64::NAN;
+    assert!(refused(nan));
+}

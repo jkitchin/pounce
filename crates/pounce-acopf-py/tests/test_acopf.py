@@ -145,3 +145,65 @@ def test_bad_arguments(case5, tmp_path):
     (tmp_path / "x.m").write_text("nothing here")
     with pytest.raises(ValueError, match="malformed"):
         acopf.solve(tmp_path / "x.m")
+
+
+def _iterations(sol):
+    return [(a["engine"], a["warm"], a["iterations"]) for a in sol.attempts]
+
+
+def test_start_from_a_solution_of_a_similar_case():
+    case = acopf.read_case(CASE118)
+    first = acopf.solve(case)
+    # Nothing is lost on the way out and back in: units, prices, limits.
+    ((_, warm, again),) = _iterations(acopf.solve(case, start=first))
+    assert warm and again <= 5
+    case["bus"][:, 2:4] *= 0.995
+    case["branch"][0, 10] = 0  # and a line out of service
+    cold, sol = acopf.solve(case), acopf.solve(case, start=first)
+    assert sol.solved and sol.cost == pytest.approx(cold.cost, rel=1e-5)
+    ((_, warm, few),), ((_, _, many),) = _iterations(sol), _iterations(cold)
+    assert warm and few < many
+
+
+def test_equipment_that_was_out_can_come_back(case5):
+    out = {k: np.copy(v) for k, v in case5.items()}
+    out["branch"][0, 10] = 0
+    out["gen"][1, 7] = 0
+    first = acopf.solve(out)
+    assert first.solved
+    sol = acopf.solve(case5, start=first)
+    assert sol.attempts[0]["warm"]
+    assert sol.cost == pytest.approx(acopf.solve(case5).cost, rel=1e-5)
+
+
+def test_an_unsolved_start_is_ignored(case5):
+    bad = {**case5, "bus": case5["bus"].copy()}
+    bad["bus"][:, 2] *= 10
+    sol = acopf.solve(case5, start=acopf.solve(bad))
+    assert sol.solved and not sol.attempts[0]["warm"]
+
+
+def test_starts_that_do_not_fit(case5):
+    with pytest.raises(ValueError, match="start has 118 rows"):
+        acopf.solve(case5, start=acopf.solve(CASE118))
+    with pytest.raises(ValueError, match="must be a Solution"):
+        acopf.solve(case5, start={"vm": [1.0]})
+
+
+def test_price_of_an_angle_limit(case5):
+    free = acopf.solve(case5)
+    np.testing.assert_allclose(free.price_angle, 0, atol=1e-3)
+    ends = case5["branch"][:, :2].astype(int) - 1
+    row = {int(b): i for i, b in enumerate(case5["bus"][:, 0])}
+    f, t = [np.array([row[int(b) + 1] for b in ends[:, k]]) for k in (0, 1)]
+    angle = free.va[f] - free.va[t]
+    k = int(np.argmax(angle))
+    cost = []
+    for limit in (0.9, 0.901, 0.899):
+        case5["branch"][k, 12] = limit * angle[k]
+        sol = acopf.solve(case5)
+        assert sol.solved
+        cost.append((limit * angle[k], sol.cost, sol.price_angle[k]))
+    slope = (cost[2][1] - cost[1][1]) / (cost[1][0] - cost[2][0])
+    assert slope > 0
+    assert cost[0][2] == pytest.approx(slope, rel=0.02)

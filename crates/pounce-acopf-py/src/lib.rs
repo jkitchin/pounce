@@ -5,11 +5,15 @@
 // What the PyO3 0.22 macros expand to; pounce-py does the same.
 #![allow(unsafe_op_in_unsafe_fn, clippy::useless_conversion)]
 
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
-use pounce_acopf::{Case, CaseError, Engine, Network, Options, Report};
+use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use pounce_acopf::{Case, CaseError, Engine, Network, Options, Point, Report};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::collections::HashMap;
+
+/// In a radian.
+const DEGREES: f64 = 180.0 / std::f64::consts::PI;
 
 fn error(e: CaseError) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -62,7 +66,7 @@ fn column(len: usize, rest: f64, at: impl Iterator<Item = (usize, f64)>) -> Vec<
 
 /// Solve the case given as tables. The interpreter lock is released meanwhile.
 #[pyfunction]
-#[pyo3(signature = (base_mva, bus, generator, branch, gencost, dcline, engines, primal_tol, dual_tol))]
+#[pyo3(signature = (base_mva, bus, generator, branch, gencost, dcline, engines, primal_tol, dual_tol, start))]
 #[allow(clippy::too_many_arguments)]
 fn solve<'py>(
     py: Python<'py>,
@@ -75,6 +79,7 @@ fn solve<'py>(
     engines: Vec<String>,
     primal_tol: f64,
     dual_tol: f64,
+    start: Option<Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let case = Case {
         base_mva,
@@ -95,14 +100,104 @@ fn solve<'py>(
         .collect::<PyResult<_>>()?;
     options.primal_tol = primal_tol;
     options.dual_tol = dual_tol;
+    let start = start.map(|s| Start::read(&s, &case)).transpose()?;
     let (net, report) = py
         .allow_threads(|| {
             let net = Network::from_case("", &case)?;
+            options.start = start.map(|s| s.point(&net));
             let report = pounce_acopf::solve(&net, &options)?;
             Ok((net, report))
         })
         .map_err(error)?;
     solution(py, &case, &net, &report)
+}
+
+/// An earlier solution as [`solution`] returned it, columns by name.
+struct Start(HashMap<&'static str, Vec<f64>>);
+
+impl Start {
+    fn read(solution: &Bound<'_, PyDict>, case: &Case) -> PyResult<Self> {
+        let (buses, generators) = (case.bus.len(), case.generator.len());
+        let branches = case.branch.len();
+        let mut columns = HashMap::new();
+        for (names, table, rows) in [
+            (&["vm", "va", "price_p", "price_q"][..], "bus", buses),
+            (&["pg", "qg"], "gen", generators),
+            (
+                &[
+                    "pf",
+                    "qf",
+                    "pt",
+                    "qt",
+                    "price_sf",
+                    "price_st",
+                    "price_angle",
+                ],
+                "branch",
+                branches,
+            ),
+        ] {
+            for &name in names {
+                let value = solution
+                    .get_item(name)?
+                    .ok_or_else(|| PyValueError::new_err(format!("the start has no {name}")))?;
+                let value: PyReadonlyArray1<'_, f64> = value.extract()?;
+                let value = value.as_array().to_vec();
+                if value.len() != rows {
+                    return Err(PyValueError::new_err(format!(
+                        "the start has {} rows for {table:?}, the case has {rows}",
+                        value.len(),
+                    )));
+                }
+                columns.insert(name, value);
+            }
+        }
+        Ok(Self(columns))
+    }
+
+    /// Per unit, for the rows in service. A row that was not in service, or
+    /// has no number, gets what a flat start has.
+    fn point(&self, net: &Network) -> Point {
+        let base = net.base_mva;
+        let at = |name: &str, row: usize, rest: f64| {
+            let v = self.0[name][row];
+            if v.is_finite() { v } else { rest }
+        };
+        let bus = |name: &str, rest: f64, unit: f64| {
+            (net.buses.iter())
+                .map(|b| at(name, b.row, rest / unit) * unit)
+                .collect()
+        };
+        let generator = |name: &str| {
+            (net.generators.iter())
+                .map(|g| at(name, g.row, 0.0) / base)
+                .collect()
+        };
+        Point {
+            vm: bus("vm", 1.0, 1.0),
+            va: bus("va", 0.0, 1.0 / DEGREES),
+            lambda_p: bus("price_p", 0.0, base),
+            lambda_q: bus("price_q", 0.0, base),
+            pg: generator("pg"),
+            qg: generator("qg"),
+            mu_s: (net.branches.iter())
+                .map(|b| {
+                    [("price_sf", "pf", "qf"), ("price_st", "pt", "qt")].map(|(price, p, q)| {
+                        // The reverse of what `solution` does.
+                        let s = at(p, b.row, 0.0).hypot(at(q, b.row, 0.0)) / base;
+                        if s > 0.0 {
+                            at(price, b.row, 0.0) * base / (2.0 * s)
+                        } else {
+                            0.0
+                        }
+                    })
+                })
+                .collect(),
+            mu_angle: (net.branches.iter())
+                .map(|b| at("price_angle", b.row, 0.0) * DEGREES)
+                .collect(),
+        }
+    }
 }
 
 /// The solution in the case's units, one entry per row of its tables. What the
@@ -133,7 +228,7 @@ fn solution<'py>(
         out.set_item(name, c.into_pyarray_bound(py))
     };
     per_bus("vm", &x.vm, 1.0)?;
-    per_bus("va", &x.va, 180.0 / std::f64::consts::PI)?;
+    per_bus("va", &x.va, DEGREES)?;
     per_bus("price_p", &x.lambda_p, 1.0 / base)?;
     per_bus("price_q", &x.lambda_q, 1.0 / base)?;
 
@@ -164,12 +259,17 @@ fn solution<'py>(
         out.set_item(name, c.into_pyarray_bound(py))?;
     }
 
+    let at = (net.branches.iter().zip(&x.mu_angle)).map(|(b, mu)| (b.row, mu / DEGREES));
+    let c = column(case.branch.len(), off, at);
+    out.set_item("price_angle", c.into_pyarray_bound(py))?;
+
     let attempts = report
         .attempts
         .iter()
         .map(|a| {
             let d = PyDict::new_bound(py);
             d.set_item("engine", label(a.engine))?;
+            d.set_item("warm", a.warm)?;
             d.set_item("outcome", &a.outcome)?;
             d.set_item("iterations", a.iterations)?;
             d.set_item("seconds", a.seconds)?;

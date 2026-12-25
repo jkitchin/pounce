@@ -25,6 +25,9 @@
 //! # Ok::<(), pounce_acopf::CaseError>(())
 //! ```
 //!
+//! Many similar networks go faster from each other's solutions: set
+//! [`Options::start`].
+//!
 //! Both engines find local solutions; neither proves infeasibility.
 
 pub mod block_ldl;
@@ -56,6 +59,11 @@ pub struct Options {
     pub primal_tol: f64,
     /// Largest [`Residuals::dual`] accepted.
     pub dual_tol: f64,
+    /// Start the specialized engine here: the solution of a similar network
+    /// with as many buses, generators and branches in the same order. If that
+    /// run fails, the flat start follows. An unsolved report's point is empty
+    /// and is refused.
+    pub start: Option<Point>,
 }
 
 impl Default for Options {
@@ -64,6 +72,7 @@ impl Default for Options {
             engines: vec![Engine::Specialized, Engine::Pounce],
             primal_tol: 1e-5,
             dual_tol: 1e-3,
+            start: None,
         }
     }
 }
@@ -72,6 +81,8 @@ impl Default for Options {
 #[derive(Debug, Clone)]
 pub struct Attempt {
     pub engine: Engine,
+    /// Whether it started from [`Options::start`].
+    pub warm: bool,
     /// What happened, in words.
     pub outcome: String,
     pub iterations: usize,
@@ -103,11 +114,14 @@ fn claims_success(status: ApplicationReturnStatus) -> bool {
 /// Solve `net`. An unsolved network is not an error: see [`Report::solved`].
 pub fn solve(net: &Network, options: &Options) -> Result<Report, CaseError> {
     net.validate()?;
+    if let Some(p) = &options.start {
+        p.validate(net)?;
+    }
     let start = Instant::now();
     let mut attempts = Vec::new();
     let mut accepted = None;
     // Record a run; keep its point if it passes.
-    let mut judge = |engine,
+    let mut judge = |(engine, warm),
                      outcome: String,
                      claims: bool,
                      iterations,
@@ -117,6 +131,7 @@ pub fn solve(net: &Network, options: &Options) -> Result<Report, CaseError> {
         let good = found.is_some_and(|r| r.within(options.primal_tol, options.dual_tol));
         attempts.push(Attempt {
             engine,
+            warm,
             outcome: if claims && !good {
                 format!("{outcome}, but fails the check")
             } else {
@@ -131,17 +146,25 @@ pub fn solve(net: &Network, options: &Options) -> Result<Report, CaseError> {
         }
         good
     };
-    for &engine in &options.engines {
+    let runs = options.engines.iter().flat_map(|&engine| {
+        let start = options.start.as_ref();
+        let warm = start.filter(|_| engine == Engine::Specialized);
+        warm.map(|p| (engine, Some(p)))
+            .into_iter()
+            .chain([(engine, None)])
+    });
+    for (engine, start) in runs {
+        let run = (engine, start.is_some());
         match engine {
             Engine::Specialized => {
                 let clock = Instant::now();
-                let run = ipm::run(net);
-                let claims = run.result.is_ok();
-                let (outcome, point) = match run.result {
+                let ipm::Run { iterations, result } = ipm::run(net, start);
+                let claims = result.is_ok();
+                let (outcome, point) = match result {
                     Ok(p) => ("converged".to_string(), Some(p)),
                     Err(why) => (why, None),
                 };
-                if judge(engine, outcome, claims, run.iterations, clock, point) {
+                if judge(run, outcome, claims, iterations, clock, point) {
                     break;
                 }
             }
@@ -156,7 +179,7 @@ pub fn solve(net: &Network, options: &Options) -> Result<Report, CaseError> {
                     ),
                     Err(why) => (why, false, 0, None),
                 };
-                if judge(engine, outcome, claims, iterations, clock, point) {
+                if judge(run, outcome, claims, iterations, clock, point) {
                     break;
                 }
             }

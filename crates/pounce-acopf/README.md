@@ -18,7 +18,8 @@ let report = solve(&net, &Options::default())?;
 println!("{} {:?}", report.cost, report.engine);
 ```
 
-From Python, see [`pounce-acopf-py`](../pounce-acopf-py).
+To begin from the solution of a similar network, set `options.start`; see
+[Starting from a solution](#starting-from-a-solution). From Python, see [`pounce-acopf-py`](../pounce-acopf-py).
 
 ## How it works
 
@@ -58,13 +59,39 @@ smaller networks with random loads that played no part in that, it solved 84.
 POUNCE solves one of the rest, reports 14 infeasible, and had not finished the
 last after several minutes.
 
+## Starting from a solution
+
+With `Options::start` the specialized engine begins from an earlier solution
+instead of flat. The power balance shows how well the solution fits the new
+network, and that sets how far it is first moved off its limits. If the run
+does not converge in 40 iterations, the flat start follows, then POUNCE.
+
+Speedup over the flat start on four networks of 10480 to 24464 buses, three
+random changes of each kind, counting those the flat start solves. The networks
+played no part in choosing the rules, except for the limit of 40:
+
+| Change | Median | Range |
+| --- | --- | --- |
+| Each load, up to 1% | 3.9 | 2.3 to 15 |
+| Each load, up to 5% | 1.7 | 1.2 to 3.2 |
+| Each load, up to 10% | 1.3 | 0.5 to 1.5 |
+| All loads, -10% | 1.2 | 1.1 to 1.5 |
+| Each cost, up to 1% | 2.6 | 1.6 to 4.3 |
+| Each cost, up to 10% | 1.0 | 0.5 to 1.4 |
+| One generator out | 3.9 | 2.3 to 6.0 |
+| One line out | 2.9 | 1.9 to 4.0 |
+
+The gain is for small changes. When the start leads nowhere, it is a loss: up
+to 40 iterations come on top, as in 5 of the 22 solves with 10% changes to each
+load or cost.
+
 ## Limits
 
 - Costs up to quadratic. Piecewise linear costs, in-service DC lines and
   zero-impedance branches are refused, not approximated.
 - Flow limits are on apparent power, at both ends (rate A).
 - Solutions are local, and no answer proves infeasibility.
-- The specialized engine always starts flat; there is no warm start.
+- POUNCE, the fallback, does not use a start.
 
 ## Other problem families
 
