@@ -116,6 +116,16 @@ changes.
   parameter is chosen. PGLib-OPF `case10000_goc` now solves in 68 iterations
   and `case30000_goc` in 233. Only `mu_oracle=probing` is affected, which
   includes `mehrotra_algorithm=yes`.
+- A solve with `mu_target` above about `1e-3` now terminates when a variable
+  or constraint has only one limit (#1454). It reached the barrier solution
+  and could not stop there: the termination test left out the `kappa_d`
+  damping term that the step includes, so the dual infeasibility stayed at
+  `kappa_d * mu_target`. The solve ended
+  `Search_Direction_Becomes_Too_Small`, or at the acceptable level. The test
+  now includes the term at `mu_target`. Ipopt has the same defect, so this is
+  a deliberate deviation. The reported dual infeasibility still leaves the
+  term out, as Ipopt's does. With `mu_target=0`, the default, nothing
+  changes.
 - `mu_max` now caps the barrier parameter under `mu_strategy=adaptive`. The
   option was accepted and then ignored. Solves that do not set it are
   unchanged.
