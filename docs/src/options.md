@@ -2894,14 +2894,18 @@ predicts its work, which FERAL does. The report gives the ratio as
 
 The restoration phase factors different matrices and decides for itself, each
 time it is entered. So a solve whose main phase declined can still differ from
-`augmented` once it has been in restoration.
+`augmented` once it has been in restoration. Once condensing has been tried and
+given up in restoration, later entries do not try again. The same holds for the
+main phase when the problem is solved again within one run (the
+mu-strategy fallback, the gh#884 retry, the scale audit).
 
 Inequality rows are eliminated exactly. Equality rows need a dual shift of
 1e-8, whose error is removed by iterative refinement against the unshifted
 system; FERAL's own refinement (`feral_refine`) is off for the condensed
 matrix. From 10,000 augmented rows on, so is FERAL's automatic scaling: the
-matrix is scaled by its diagonal instead, in one pass. An explicit
-`feral_scaling` still applies. POUNCE factors the augmented system instead
+matrix is scaled by its diagonal instead, in one pass. A `feral_scaling` other
+than `auto` still applies; `auto` is the default, and setting it explicitly is
+the same as leaving it unset. POUNCE factors the augmented system instead
 
 - for one matrix, when the condensed form cannot be factored or refined to a
   relative residual of 1e-10, when a shifted matrix has the wrong inertia, or
@@ -2917,7 +2921,7 @@ It applies to the interior-point method and its restoration phase with the
 exact Hessian. L-BFGS runs, a declared block or Schur partition, and registered
 linear-solver providers ignore it. `linear_solver.condensed` in the solve report
 says what it did in the main phase, and `linear_solver.restoration.condensed` in
-all restoration phases together.
+all restoration phases together, both for the attempt whose answer is returned.
 
 The method follows MadNLP's condensed KKT system and the papers behind it; see
 [Key references](acknowledgments.md#key-references).

@@ -5839,6 +5839,8 @@ impl IpoptApplication {
         // its own measurement.
         let solution_floor = scope.last_finalize.borrow().clone();
         let certificate_floor = SolutionCertificate::of(&scope.statistics.borrow());
+        // The re-solve adds its factorizations to the same sinks.
+        let linsol_floor = scope.linear_solver_summary_state();
         let trace_floor = *scope.last_iter_stats.borrow();
         // gh#1042 C1: the first attempt's verdict and cost, recorded before
         // the re-solve overwrites the statistics. A promoted re-solve reports
@@ -5900,6 +5902,7 @@ impl IpoptApplication {
                 retry_status);
             self.restore_floor(&floor, &tnlp);
             certificate_floor.restore_into(&mut self.statistics.borrow_mut());
+            self.restore_linear_solver_summary_state(linsol_floor);
             // Third sink: the per-iteration trace. Consumers accumulate that
             // themselves from `intermediate_callback` — the CasADi plugin
             // pushes into its own vectors and clears once per `nlpsol` call —
@@ -6159,6 +6162,8 @@ impl IpoptApplication {
         // last trace row — exactly as the μ fallback does (pounce#870).
         let solution_floor = self.last_finalize.borrow().clone();
         let certificate_floor = SolutionCertificate::of(&self.statistics.borrow());
+        // The re-solve adds its factorizations to the same sinks.
+        let linsol_floor = self.linear_solver_summary_state();
         let trace_floor = *self.last_iter_stats.borrow();
         tracing::debug!(target: "pounce::algorithm",
             "[POUNCE] gh#884: the primal settled while the multipliers ran away \
@@ -6301,6 +6306,7 @@ impl IpoptApplication {
                 retry_status, retry_unscaled_kkt, base_unscaled_kkt);
             self.restore_floor(&floor, &tnlp);
             certificate_floor.restore_into(&mut self.statistics.borrow_mut());
+            self.restore_linear_solver_summary_state(linsol_floor);
             // The signature belongs to the attempt whose numbers are now
             // reported, and `certificate_floor` does not carry it.
             self.statistics.borrow_mut().dual_divergence_signature = true;
@@ -6612,6 +6618,8 @@ impl IpoptApplication {
         let acceptable_tol = self.dual_divergence_retry_accept_tol();
         let solution_floor = self.last_finalize.borrow().clone();
         let certificate_floor = SolutionCertificate::of(&self.statistics.borrow());
+        // The re-solve adds its factorizations to the same sinks.
+        let linsol_floor = self.linear_solver_summary_state();
         let trace_floor = *self.last_iter_stats.borrow();
         let base = self.statistics.borrow().clone();
         let Some(seed) = solution_floor.as_ref().map(|f| f.x.clone()) else {
@@ -6830,6 +6838,7 @@ impl IpoptApplication {
         if let Some(floor) = solution_floor {
             self.restore_floor(&floor, &tnlp);
             certificate_floor.restore_into(&mut self.statistics.borrow_mut());
+            self.restore_linear_solver_summary_state(linsol_floor);
             self.statistics.borrow_mut().dual_divergence_signature |=
                 retry.dual_divergence_signature;
             // The replayed row is the reported answer's last iterate, so a

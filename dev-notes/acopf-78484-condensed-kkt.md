@@ -245,6 +245,16 @@ gperftools at 100 Hz), as shares of the whole run:
   ended in `Restoration_Failed` on 14 of 70 starts (`mu_init` nudged by parts per
   million), against none before and 14 with the augmented system. There is no
   time to gain below 10 000 rows, so it is not used there.
+
+  Measured more widely afterwards, with the floor removed in a test build:
+  `kkt_system=condensed` on the 131 models of the smoke set below 10 000 rows
+  and the 159 CLI fixtures, 290 in all. Total time 230 s with the floor and
+  229 s without. Two statuses changed: `cresc100` went from `SolveSucceeded`
+  in 687 iterations to `InfeasibleProblemDetected` in 251, and `ssebnln` from
+  `Solved_To_Acceptable_Level` to `SolveSucceeded`. Of the rest, 127 moved
+  (iterations down on 17 and up on 10, `gausselm` 1598 to 931, `waterx` 212 to
+  421) and 161 did not. So the floor stays: below it, scaling changes the
+  path and saves no time.
 - **Back-solves.** About five refinement steps per factorization. The first
   step gains two to three digits, later ones often only one. Stopping at 1e-12
   saved about 10 s of 420: the outer refinement makes up for part of it. Not
@@ -273,6 +283,25 @@ total (defaults: 841 s). `robot_c` went from 211 iterations to 117,
 (0.79x) were slower. `condensed` alone took 744 s, with no status changes against
 the defaults. `brainpc1` moved although the main phase had declined, which is
 restoration condensing by itself.
+
+**One decision per solve, once it has failed.** `brainpc1` also showed that
+every new solver decided again: one per restoration entry, and one for each
+re-solve of the whole problem (the gh#983 scale audit, the mu-strategy
+fallback). There were 12 decisions in one solve, and restoration condensed 277
+matrices with 30 fallbacks over 2 entries. A solver that records into a sink
+whose last solver condensed and gave up now does not try again. One that only
+declined does not stop the next, which sees other matrices. On the 59 models
+of the smoke set where `auto` does anything, only `brainpc1` moved: it now
+reaches the 6.6e-7 objective `condensed` reaches, through a promoted
+mu-strategy fallback (43 iterations).
+
+The report had the same gap. A declined re-solve put back the base attempt's
+point and statistics but not the linear-solver summary, so
+`linear_solver.condensed` described the discarded attempt: on `brainpc1`,
+`work_ratio` 2.555 and 5 condensed factors, where the reported attempt's main
+phase had declined at 1.109. That was true of every `linear_solver` counter,
+on the default path too (`meyer3`: 768 factorizations reported, 266 in the
+attempt returned).
 
 The thresholds were fitted to the models above. The check is twelve PGLib cases
 in the flow formulation that were not used for that, one thread, seconds, all

@@ -45,7 +45,9 @@
 //! factorization work is compared with what the symbolic analysis predicts for
 //! `K`, and condensing starts with the next matrix if the ratio is high enough.
 //! It ends there if that matrix falls back. Restoration has a solver of its
-//! own, which decides for itself.
+//! own, which decides for itself. A solver built into a sink whose last
+//! solver condensed and gave up does not try again: later restoration entries,
+//! and the main phase of a re-solve of the whole problem.
 //!
 //! **Fallback.** [`StdAugSystemSolver`] takes over
 //! * permanently, when condensing would fill `K` ([`MAX_FILL`]), when there
@@ -575,6 +577,9 @@ pub struct CondensedAugSystemSolver {
     /// What the sink held when this solver was built: a restoration phase
     /// entered several times builds one each time, for the same report.
     before: CondensedSummary,
+    /// An earlier solver recording into the same sink condensed and then gave
+    /// up. `auto` then does not try again in this solve.
+    gave_up_before: bool,
     summary_sink: Option<Sink>,
     inertia_sink: Option<Sink>,
     timing: Option<Rc<TimingStatistics>>,
@@ -602,6 +607,7 @@ impl CondensedAugSystemSolver {
             last_status: ESymSolverStatus::FatalError,
             stats: CondensedSummary::default(),
             before: CondensedSummary::default(),
+            gave_up_before: false,
             summary_sink: None,
             inertia_sink: None,
             timing: None,
@@ -622,6 +628,9 @@ impl CondensedAugSystemSolver {
     /// Counters already there are added to.
     pub fn with_summary_sink(mut self, sink: Sink) -> Self {
         if let Some(c) = sink.lock().ok().and_then(|g| g.condensed.clone()) {
+            // Declining is not giving up: a later solver may see other
+            // matrices, with another work ratio.
+            self.gave_up_before = c.disabled && c.n_fallbacks > 0;
             self.before = c;
         }
         self.summary_sink = Some(sink);
@@ -674,6 +683,8 @@ impl CondensedAugSystemSolver {
         let full_dim = coeffs.j_c.n_cols() as usize + n_c + 2 * n_d;
         let why = if full_dim < self.min_dim {
             "the model is small"
+        } else if self.gave_up_before {
+            "it gave up earlier in this solve"
         } else if self.last_status == ESymSolverStatus::Singular && n_c > 0 {
             "the equality rows may be dependent"
         } else if self.last_status != ESymSolverStatus::Success {
@@ -1128,6 +1139,12 @@ impl AugSystemSolver for CondensedAugSystemSolver {
         let st = self.full.try_resolve_many_flat(coeffs, packed_rhs, nrhs)?;
         self.last_status = st;
         Some(st)
+    }
+
+    fn multi_solve_matches_single_solve(&self, nrhs: usize) -> bool {
+        // The same condition as `try_resolve_many_flat`, which declines
+        // otherwise: the caller then solves one column at a time.
+        self.active == Active::Full && self.full.multi_solve_matches_single_solve(nrhs)
     }
 }
 
@@ -1766,6 +1783,42 @@ mod tests {
         assert_eq!((s.stats().n_fallbacks, s.stats().disabled), (1, false));
     }
 
+    /// Restoration builds a solver each time it is entered, and the scale
+    /// audit builds another for its re-solve. Once one of them condensed and
+    /// gave up, the next does not try again; one that only declined does not
+    /// stop the next from deciding for itself.
+    #[test]
+    fn auto_does_not_try_again_after_an_earlier_solver_gave_up() {
+        let (good, bad) = (case(4.0), case(-4.0));
+        let sink = Sink::default();
+        let mut first = auto(&good, Some(100.0)).with_summary_sink(Arc::clone(&sink));
+        good.run(&mut first, 1.0, false);
+        bad.run(&mut first, 1.0, false);
+        assert_eq!(
+            (first.stats().n_fallbacks, first.stats().disabled),
+            (1, true)
+        );
+        let mut next = auto(&good, Some(100.0)).with_summary_sink(Arc::clone(&sink));
+        for _ in 0..3 {
+            assert_eq!(good.run(&mut next, 1.0, false).0, ESymSolverStatus::Success);
+        }
+        assert_eq!(next.stats().n_factors, 0);
+        assert!(next.stats().disabled);
+
+        let sink = Sink::default();
+        let mut first = auto(&good, Some(1.0)).with_summary_sink(Arc::clone(&sink));
+        good.run(&mut first, 1.0, false);
+        assert_eq!(
+            (first.stats().n_fallbacks, first.stats().disabled),
+            (0, true)
+        );
+        let mut next = auto(&good, Some(100.0)).with_summary_sink(sink);
+        for _ in 0..2 {
+            good.run(&mut next, 1.0, false);
+        }
+        assert_eq!((next.stats().n_factors, next.stats().disabled), (1, false));
+    }
+
     /// Restoration builds a solver every time it is entered.
     #[test]
     fn a_second_solver_adds_to_the_same_report() {
@@ -1794,12 +1847,19 @@ mod tests {
         assert_eq!(st, Some(ESymSolverStatus::Success));
         std.try_resolve_many_flat(&c.coeffs(), &mut b, 2);
         assert_eq!(a, b);
+        for n in [1, 2, 16] {
+            assert_eq!(
+                off.multi_solve_matches_single_solve(n),
+                std.multi_solve_matches_single_solve(n)
+            );
+        }
 
         let mut on = condensed();
         c.run(&mut on, 1.0, false);
         let mut a = columns.clone();
         assert_eq!(on.try_resolve_many_flat(&c.coeffs(), &mut a, 2), None);
         assert_eq!(a, columns);
+        assert!(!on.multi_solve_matches_single_solve(2));
     }
 
     /// The prediction is the work FERAL then does.
