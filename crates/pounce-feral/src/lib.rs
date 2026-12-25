@@ -1230,9 +1230,15 @@ pub fn parse_early_assembly(s: &str) -> Option<EarlyAssembly> {
 /// The symbolic-phase parameters [`configure_solver`] hands feral, shared
 /// with the pre-analysis (gh#1249) so its prediction is of the analysis the
 /// solver will actually compute.
+///
+/// `merge_zero_fill` is FERAL 0.28's extra amalgamation rule, on by default
+/// there. The factors are as accurate with it, but the pivot order changes and
+/// two fixtures solve less reliably (`pooling_rt2stp`, `eigena2`; feral#275).
+/// Off, the pivots are those of FERAL 0.27.
 pub(crate) fn supernode_params(cfg: &FeralConfig) -> SupernodeParams {
     SupernodeParams {
         preprocess: cfg.ordering_preprocess,
+        merge_zero_fill: false,
         ..SupernodeParams::default()
     }
 }
@@ -2782,19 +2788,20 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
             let ff = &nf.frontal_factors;
             let nelim = ff.nelim;
             let nrow = ff.nrow;
-            // perm[i] = pre-BK supernode row that landed at post-BK
-            // pivot position i. Indices [nelim, nrow) are identity.
-            let perm = &ff.perm;
+            // `pivot_row(i)` is the global row at pivot position i < nelim;
+            // rows [nelim, nrow) are not permuted.
             let l = &ff.l;
             for j in 0..nelim {
                 // Column j of L: global col index in permuted coords.
-                let col_local = perm[j];
-                let col_global = nf.row_indices[col_local];
+                let col_global = nf.pivot_row(j);
                 let col1 = (col_global as Index) + 1;
                 // Strict-lower entries: rows i in (j, nrow).
                 for i in (j + 1)..nrow {
-                    let row_local = if i < nelim { perm[i] } else { i };
-                    let row_global = nf.row_indices[row_local];
+                    let row_global = if i < nelim {
+                        nf.pivot_row(i)
+                    } else {
+                        nf.row_indices[i] as usize
+                    };
                     l_irn.push((row_global as Index) + 1);
                     l_jcn.push(col1);
                     if let Some(vals) = l_vals.as_mut() {
@@ -3661,6 +3668,15 @@ mod tests {
     #[test]
     fn default_scaling_is_auto() {
         assert_eq!(FeralConfig::default().scaling, ScalingStrategy::Auto);
+    }
+
+    /// FERAL 0.28 turned `merge_zero_fill` on by default, and it must stay off
+    /// here (feral#275). The second assertion says when this can be revisited:
+    /// if FERAL's own default goes back to off, the override is redundant.
+    #[test]
+    fn the_zero_fill_merge_rule_stays_off() {
+        assert!(!supernode_params(&FeralConfig::default()).merge_zero_fill);
+        assert!(SupernodeParams::default().merge_zero_fill);
     }
 
     /// Only the automatic choice gives way to a matrix the caller scaled.

@@ -161,11 +161,11 @@ jobs:
   # `rust-version`; raising both is a deliberate change (CONTRIBUTING.md,
   # "Minimum Supported Rust Version").
   msrv:
-    name: MSRV (Rust 1.88)
+    name: MSRV (Rust 1.89)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@1.89
       - name: Key the build cache on the runner image
         # See the `test` job: rust-cache's key has no OS release in it.
         shell: bash

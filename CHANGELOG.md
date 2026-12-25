@@ -33,6 +33,12 @@ changes.
   unimplemented. The default is still `no`, which changes nothing.
 
 ### Changed
+- **FERAL 0.27.0 → 0.28.0: the same results, faster on large models.** On a
+  78,484-bus AC OPF with `kkt_system=auto feral_refine=no` the solve takes
+  about 18% less time. FERAL's new `merge_zero_fill` rule stays off, because
+  two test models solved less reliably with it (feral#275).
+- **The minimum supported Rust version is 1.89** (was 1.88), which FERAL
+  0.28.0 requires. It matters only when building from source.
 - The Lagrangian Hessian of a `.nl` model, or of a model built with
   `build_nl_problem`, evaluates faster: 2.8 times on one thread, 2.6 on two
   and 2 to 3 on four, on a 78,484-bus AC OPF. Up to four Hessian colors now

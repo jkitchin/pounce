@@ -111,19 +111,20 @@ These run on every PR; run them locally before pushing to get fast feedback:
 
 ## Minimum Supported Rust Version
 
-The workspace declares `rust-version = "1.88"` once, in `[workspace.package]`
+The workspace declares `rust-version = "1.89"` once, in `[workspace.package]`
 of the root `Cargo.toml`; every crate inherits it with
 `rust-version.workspace = true`, so it is published with each crate on
-crates.io. 1.88 is measured, not chosen: it is the first release with
+crates.io. 1.89 comes from FERAL, which needs it since 0.28.0 for its AVX-512
+kernels. POUNCE's own code needs 1.88, the first release with
 `if let … && …` chains, which `pounce-nlp` uses, and `home` (via `rustyline`
-in `pounce-cli`) also requires it. Edition 2024 alone would allow 1.85.
+in `pounce-cli`) also requires that. Edition 2024 alone would allow 1.85.
 
 The `msrv` CI job builds every target on exactly that toolchain, because every
 other job uses `stable` and would never notice the floor moving. Locally:
 
 ```sh
-rustup toolchain install 1.88
-cargo +1.88 check --workspace --all-targets --locked
+rustup toolchain install 1.89
+cargo +1.89 check --workspace --all-targets --locked
 ```
 
 Raising the MSRV is allowed, but do it on purpose, in one change: bump
