@@ -207,6 +207,34 @@ Of the 48 smaller cases in those formulations, and the 158 CLI fixtures, 179 of
   rows run from 0.82x to 1.26x;
 - below 1.5: 0.72x to 1.08x, so nothing worth having.
 
+## Where the condensed solve spends its time
+
+Sampling profile of the 78 484-bus solve (`auto feral_refine=no`, one thread,
+gperftools at 100 Hz), as shares of the whole run:
+
+| | share |
+|---|---|
+| triangular solves | 22% |
+| FERAL factorization, without scaling | 20% |
+| Hessian and other function evaluations | 10% |
+| FERAL scaling | 7% |
+| refinement residuals and expansion | 8% |
+| norms in refinement | 3% |
+| forming the condensed matrix | 1% |
+
+- **Scaling.** FERAL's default equilibrates by up to ten passes over the matrix
+  and stops at 1e-8, which it rarely reaches. If `K` is positive definite,
+  `1/sqrt(K_ii)` gets there in one pass: every row's largest entry is then
+  exactly 1. That took FERAL's factorization time from 134-143 s to 106 s.
+- **Small models keep FERAL's scaling.** With the diagonal one the `deb7` fixture
+  ended in `Restoration_Failed` on 14 of 70 starts (`mu_init` nudged by parts per
+  million), against none before and 14 with the augmented system. There is no
+  time to gain below 10 000 rows, so it is not used there.
+- **Back-solves.** About five refinement steps per factorization. The first
+  step gains two to three digits, later ones often only one. Stopping at 1e-12
+  saved about 10 s of 420: the outer refinement makes up for part of it. Not
+  adopted. Conjugate gradients on the same factor is untried.
+
 ## `kkt_system=auto`
 
 The rule: condense when the work ratio is at least 2, or at least 1.5 with no

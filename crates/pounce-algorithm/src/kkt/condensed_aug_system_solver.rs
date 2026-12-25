@@ -107,6 +107,7 @@ const AUTO_RATIO_EXACT: f64 = 1.5;
 const AUTO_RATIO_SHIFTED: f64 = 2.0;
 /// Below this augmented order `auto` does not look: a factorization takes
 /// milliseconds, and a different path through the solve is all there is to get.
+/// The backend's own scaling is kept below it for the same reason.
 pub const AUTO_MIN_DIM: usize = 10_000;
 
 /// Compressed rows with duplicates merged, plus the triplet → entry map.
@@ -255,6 +256,12 @@ struct System {
     /// `J_d` row product.
     w_slot: Vec<u32>,
     diag_slot: Vec<u32>,
+    /// `K` is factored as `T K T` with `t_i = 1/sqrt(K_ii)`. If `K` is
+    /// positive definite every row then has largest entry 1, which is what a
+    /// backend's equilibration iterates towards. Empty on a model small enough
+    /// to leave that to the backend: it costs nothing there, and the `deb7`
+    /// fixture fails in restoration more often without it.
+    t: Vec<Number>,
     product_slot: Vec<u32>,
     k_irn: Arc<Vec<Index>>,
     k_jcn: Arc<Vec<Index>>,
@@ -342,6 +349,7 @@ impl System {
             shifted: false,
             w_slot,
             diag_slot,
+            t: Vec::new(),
             product_slot,
             k_irn: Arc::new(keys.iter().map(|&k| k as u32 as Index + 1).collect()),
             k_jcn: Arc::new(keys.iter().map(|&k| (k >> 32) as Index + 1).collect()),
@@ -401,6 +409,35 @@ impl System {
         let mut slots = self.product_slot.iter();
         self.jc.add_normal(&self.wc, &mut slots, &mut self.k_val);
         self.jd.add_normal(&self.wd, &mut slots, &mut self.k_val);
+
+        if self.t.is_empty() {
+            return;
+        }
+        for (t, &slot) in self.t.iter_mut().zip(&self.diag_slot) {
+            let d = self.k_val[slot as usize].abs();
+            // The bounds keep the products below finite. A zero or a NaN
+            // fails them too, and is the backend's to judge.
+            *t = if d > 1e-100 && d < 1e100 {
+                1.0 / d.sqrt()
+            } else {
+                1.0
+            };
+        }
+        for ((v, &i), &j) in self
+            .k_val
+            .iter_mut()
+            .zip(self.k_irn.iter())
+            .zip(self.k_jcn.iter())
+        {
+            *v *= self.t[i as usize - 1] * self.t[j as usize - 1];
+        }
+    }
+
+    /// `b = T b`: before and after a solve with the scaled matrix.
+    fn scale(&self, b: &mut [Number]) {
+        for (b, t) in b.iter_mut().zip(&self.t) {
+            *b *= t;
+        }
     }
 
     fn dim(&self) -> usize {
@@ -481,15 +518,27 @@ impl System {
     }
 }
 
+/// The largest magnitude, or infinity if there is a NaN: a NaN residual must
+/// read as "not solved", and a comparison drops it. Eight lanes, so that it
+/// vectorizes.
 fn norm_inf(v: &[Number]) -> Number {
-    // `f64::max` drops a NaN; a NaN residual must read as "not solved".
-    v.iter().fold(0.0, |m, x| {
-        if x.is_nan() {
-            Number::INFINITY
-        } else {
-            x.abs().max(m)
+    let (mut max, mut nan) = ([0.0; 8], [0.0; 8]);
+    let mut take = |c: &[Number]| {
+        for ((m, n), x) in max.iter_mut().zip(&mut nan).zip(c) {
+            let a = x.abs();
+            *m = if a > *m { a } else { *m };
+            // Zero for a finite entry, NaN for a NaN or an infinity.
+            *n += x * 0.0;
         }
-    })
+    };
+    let chunks = v.chunks_exact(8);
+    let rest = chunks.remainder();
+    chunks.for_each(&mut take);
+    take(rest);
+    if nan.iter().any(|n| n.is_nan()) {
+        return Number::INFINITY;
+    }
+    max.into_iter().fold(0.0, Number::max)
 }
 
 /// Which factorization the current matrix is held in.
@@ -514,7 +563,7 @@ pub struct CondensedAugSystemSolver {
     /// `kkt_system=auto` chose to condense, and no condensed solve has been
     /// accepted yet. The first failure then ends it.
     on_trial: bool,
-    auto_min_dim: usize,
+    min_dim: usize,
     /// The next matrix goes to `full` (a quality request).
     full_next: bool,
     /// `full` found the current matrix singular after a solve with it was
@@ -546,7 +595,7 @@ impl CondensedAugSystemSolver {
             disabled: false,
             undecided: false,
             on_trial: false,
-            auto_min_dim: AUTO_MIN_DIM,
+            min_dim: AUTO_MIN_DIM,
             full_next: false,
             hidden_singular: false,
             neg_evals: 0,
@@ -623,7 +672,7 @@ impl CondensedAugSystemSolver {
         }
         let (n_c, n_d) = (coeffs.j_c.n_rows() as usize, coeffs.j_d.n_rows() as usize);
         let full_dim = coeffs.j_c.n_cols() as usize + n_c + 2 * n_d;
-        let why = if full_dim < self.auto_min_dim {
+        let why = if full_dim < self.min_dim {
             "the model is small"
         } else if self.last_status == ESymSolverStatus::Singular && n_c > 0 {
             "the equality rows may be dependent"
@@ -695,6 +744,10 @@ impl CondensedAugSystemSolver {
             return false;
         };
         self.sys = sys;
+        if self.sys.dim() >= self.min_dim {
+            self.sys.t = vec![1.0; self.sys.n_x];
+            self.linsol.matrix_arrives_scaled();
+        }
         self.stats.dim = self.sys.n_x;
         self.stats.full_dim = self.sys.dim();
         self.stats.nnz = self.sys.k_val.len();
@@ -712,8 +765,12 @@ impl CondensedAugSystemSolver {
             .timing
             .as_deref()
             .map(|t| t.linear_system_back_solve.guard());
-        self.linsol
-            .multi_solve(&self.sys.k_val, false, 1, b, false, 0)
+        self.sys.scale(b);
+        let st = self
+            .linsol
+            .multi_solve(&self.sys.k_val, false, 1, b, false, 0);
+        self.sys.scale(b);
+        st
     }
 
     /// Expand the condensed solution `dx` and refine it. Returns the best
@@ -805,9 +862,11 @@ impl CondensedAugSystemSolver {
             self.sys.form(shift);
             self.stats.form_secs += t0.elapsed().as_secs_f64();
             dx = self.sys.condense_rhs(&packed);
+            self.sys.scale(&mut dx);
             status = self
                 .linsol
                 .multi_solve(&self.sys.k_val, true, 1, &mut dx, check_neg_evals, 0);
+            self.sys.scale(&mut dx);
             self.stats.n_factors += 1;
             if status != ESymSolverStatus::Singular || self.sys.n_c == 0 {
                 break;
@@ -1249,6 +1308,70 @@ mod tests {
         assert_eq!((cond.stats().n_factors, cond.stats().n_fallbacks), (1, 0));
     }
 
+    /// The scaled matrix has a unit diagonal and, when positive definite,
+    /// nothing larger. A diagonal entry that has no usable root is left alone.
+    #[test]
+    fn the_condensed_matrix_is_equilibrated() {
+        let c = case(4.0);
+        let mut s = condensed();
+        s.min_dim = 0;
+        assert!(s.pin(&c.coeffs()) && s.sys.refill(&c.coeffs()));
+        s.sys.form(1e-8);
+        assert!(s.sys.t.iter().any(|&t| t < 1e-3), "nothing to scale");
+        for &d in &s.sys.diag_slot {
+            assert!((s.sys.k_val[d as usize] - 1.0).abs() < 1e-12);
+        }
+        assert!(norm_inf(&s.sys.k_val) <= 1.0 + 1e-12);
+
+        for (entry, t) in [(0.0, 1.0), (1e-200, 1.0), (1e200, 1.0), (-4.0, 0.5)] {
+            let mut c = inequalities_only();
+            c.w.set_values(&[0.0; 5]);
+            c.j_d = jacobian(2, 4, &[]);
+            c.d_x = vector(&[entry, 1.0, 1.0, 1.0]);
+            let mut s = condensed();
+            s.min_dim = 0;
+            assert!(s.pin(&c.coeffs()) && s.sys.refill(&c.coeffs()));
+            s.sys.form(1e-8);
+            assert_eq!(s.sys.t[0], t, "{entry}");
+        }
+    }
+
+    /// Scaled or not, for a new matrix and for another right-hand side.
+    #[test]
+    fn scaling_starts_at_the_size_floor() {
+        let c = case(4.0);
+        for (min_dim, scaled) in [(10, true), (11, false)] {
+            let (mut cond, mut std) = (condensed(), full());
+            cond.min_dim = min_dim;
+            for (rhs, reuse) in [(1.0, false), (-3.0, true)] {
+                let (st, x) = c.run(&mut cond, rhs, reuse);
+                assert_eq!(st, ESymSolverStatus::Success);
+                assert_close(&x, &c.run(&mut std, rhs, reuse).1);
+            }
+            assert_eq!(cond.sys.t.is_empty(), !scaled);
+            assert_eq!((cond.stats().n_factors, cond.stats().n_fallbacks), (1, 0));
+        }
+    }
+
+    #[test]
+    fn the_norm_sees_every_entry() {
+        for n in [0, 1, 7, 8, 9, 16, 23] {
+            let v = vec![0.5; n];
+            assert_eq!(norm_inf(&v), if n == 0 { 0.0 } else { 0.5 });
+            for i in 0..n {
+                let with = |x: Number| {
+                    let mut v = v.clone();
+                    v[i] = x;
+                    norm_inf(&v)
+                };
+                assert_eq!(with(-3.0), 3.0);
+                for x in [Number::NAN, Number::INFINITY, Number::NEG_INFINITY] {
+                    assert_eq!(with(x), Number::INFINITY);
+                }
+            }
+        }
+    }
+
     /// With every dual diagonal present the elimination is exact.
     #[test]
     fn matches_full_space_with_dual_diagonals() {
@@ -1553,7 +1676,7 @@ mod tests {
         let k = Predicts(FeralSolverInterface::new(), ratio.map(|r| flops / r));
         let k = TSymLinearSolver::new(Box::new(k), None, false);
         let mut s = CondensedAugSystemSolver::new(full(), k).auto();
-        s.auto_min_dim = 0;
+        s.min_dim = 0;
         s
     }
 
@@ -1593,7 +1716,7 @@ mod tests {
     fn auto_leaves_small_models_alone() {
         let c = inequalities_only();
         let mut s = auto(&c, Some(100.0));
-        s.auto_min_dim = AUTO_MIN_DIM;
+        s.min_dim = AUTO_MIN_DIM;
         for _ in 0..2 {
             c.run(&mut s, 1.0, false);
         }
@@ -1614,7 +1737,7 @@ mod tests {
         assert_eq!(s.stats().n_factors, 1);
 
         let mut s = with_singular_full(1).auto();
-        s.auto_min_dim = 0;
+        s.min_dim = 0;
         assert_eq!(good.run(&mut s, 1.0, false).0, ESymSolverStatus::Singular);
         assert!(!s.undecided);
         assert_eq!(good.run(&mut s, 1.0, false).0, ESymSolverStatus::Success);

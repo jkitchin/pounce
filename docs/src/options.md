@@ -2899,7 +2899,9 @@ time it is entered. So a solve whose main phase declined can still differ from
 Inequality rows are eliminated exactly. Equality rows need a dual shift of
 1e-8, whose error is removed by iterative refinement against the unshifted
 system; FERAL's own refinement (`feral_refine`) is off for the condensed
-matrix. POUNCE factors the augmented system instead
+matrix. From 10,000 augmented rows on, so is FERAL's automatic scaling: the
+matrix is scaled by its diagonal instead, in one pass. An explicit
+`feral_scaling` still applies. POUNCE factors the augmented system instead
 
 - for one matrix, when the condensed form cannot be factored or refined to a
   relative residual of 1e-10, when a shifted matrix has the wrong inertia, or

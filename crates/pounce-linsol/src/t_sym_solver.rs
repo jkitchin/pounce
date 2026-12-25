@@ -444,6 +444,12 @@ impl TSymLinearSolver {
     pub fn disable_inner_refinement(&mut self) {
         self.backend.disable_inner_refinement();
     }
+
+    /// Pass-through to
+    /// [`SparseSymLinearSolverInterface::matrix_arrives_scaled`].
+    pub fn matrix_arrives_scaled(&mut self) {
+        self.backend.matrix_arrives_scaled();
+    }
 }
 
 impl SymLinearSolver for TSymLinearSolver {

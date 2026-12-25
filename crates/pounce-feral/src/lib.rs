@@ -2515,6 +2515,13 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
         self.refine = false;
     }
 
+    fn matrix_arrives_scaled(&mut self) {
+        // An explicit strategy is the user's, or a second-opinion rung's.
+        if matches!(self.solver.scaling_strategy(), ScalingStrategy::Auto) {
+            self.solver = std::mem::take(&mut self.solver).with_scaling(ScalingStrategy::Identity);
+        }
+    }
+
     fn initialize_structure(
         &mut self,
         dim: Index,
@@ -3654,6 +3661,26 @@ mod tests {
     #[test]
     fn default_scaling_is_auto() {
         assert_eq!(FeralConfig::default().scaling, ScalingStrategy::Auto);
+    }
+
+    /// Only the automatic choice gives way to a matrix the caller scaled.
+    #[test]
+    fn a_scaled_matrix_replaces_only_automatic_scaling() {
+        for (asked, runs) in [
+            (ScalingStrategy::Auto, ScalingStrategy::Identity),
+            (ScalingStrategy::InfNorm, ScalingStrategy::InfNorm),
+            (
+                ScalingStrategy::Mc64Symmetric,
+                ScalingStrategy::Mc64Symmetric,
+            ),
+        ] {
+            let mut s = FeralSolverInterface::with_config(FeralConfig {
+                scaling: asked,
+                ..FeralConfig::default()
+            });
+            s.matrix_arrives_scaled();
+            assert_eq!(s.solver.scaling_strategy(), &runs);
+        }
     }
 
     /// `with_config` actually propagates the configured scaling strategy

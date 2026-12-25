@@ -237,6 +237,10 @@ pub trait SparseSymLinearSolverInterface {
     /// costs time. Default no-op, for backends that do none.
     fn disable_inner_refinement(&mut self) {}
 
+    /// The caller scales every matrix it hands over, so the backend need not
+    /// pick a scaling of its own. One the user asked for stays. Default no-op.
+    fn matrix_arrives_scaled(&mut self) {}
+
     /// Required matrix layout. Caller marshals data into this format.
     fn matrix_format(&self) -> EMatrixFormat;
 
