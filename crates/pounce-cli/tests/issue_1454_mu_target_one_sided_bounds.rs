@@ -9,6 +9,9 @@
 //! same (same status and iteration counts), so what is asserted here is a
 //! deliberate deviation from it. gh#1291 is the complementarity half.
 //!
+//! The adaptive strategy also missed a positive `mu_target` by letting μ
+//! itself go under it in fixed mode. That is covered below too.
+//!
 //! The model is `min c·(x − a)²` with one limit, on the variable or on a row
 //! `d(x) = x`, whose barrier solution has a closed form. The two-sided cases
 //! have no damping term and solved before; they are here because they take the
@@ -156,6 +159,22 @@ fn one_sided() -> Vec<Model> {
     v
 }
 
+/// Both limits, on `x` and on a slack: no damping term.
+fn two_sided() -> Vec<Model> {
+    [false, true]
+        .into_iter()
+        .map(|on_row| Model {
+            name: "two-sided",
+            a: 1.0,
+            c: 1.0,
+            x0: 0.5,
+            lo: Some(0.0),
+            hi: Some(3.0),
+            on_row,
+        })
+        .collect()
+}
+
 #[test]
 fn one_sided_limits_stop_at_the_barrier_solution() {
     // Below, just above and well above `tol / kappa_d = 1e-3`.
@@ -193,18 +212,26 @@ fn damping_does_not_cost_iterations() {
     }
 }
 
-/// The adaptive strategy left the free mode's μ, held at `mu_target`, once
-/// the test refused the solution, and then drove μ to zero.
+/// Under the adaptive strategy the fixed mode had no `mu_target` floor, so
+/// whichever solve left free mode near the barrier solution went on to the
+/// `mu = 0` optimum and ended `Search_Direction_Becomes_Too_Small` there. Not
+/// a damping defect: two-sided limits and `kappa_d = 0` did it as well.
+/// Ipopt 3.14 does the same, so this too is a deliberate deviation.
 #[test]
 fn adaptive_mu_stops_at_the_barrier_solution() {
-    for m in one_sided()
-        .into_iter()
-        .filter(|m| m.name.ends_with(", active"))
-    {
-        let r = m.solve(&["mu_target=1e-2", "mu_strategy=adaptive"]);
-        assert!(r.optimal(), "{}:\n{}", r.label, r.stdout);
-        let compl = r.value("Complementarity");
-        assert!((compl - 1e-2).abs() < 1e-8, "{}: {compl}", r.label);
+    for mu_target in [1e-6, 1e-4, 1e-3, 1e-2, 0.1, 0.5] {
+        for m in one_sided().into_iter().chain(two_sided()) {
+            for kappa_d in ["kappa_d=1e-5", "kappa_d=0"] {
+                let target = format!("mu_target={mu_target}");
+                let r = m.solve(&[&target, kappa_d, "mu_strategy=adaptive"]);
+                assert!(r.optimal(), "{}:\n{}", r.label, r.stdout);
+                let compl = r.value("Complementarity");
+                assert!((compl - mu_target).abs() < 1e-7, "{}: {compl}", r.label);
+                let x = m.barrier_solution(mu_target);
+                let (f, want) = (r.value("Objective"), m.c * (x - m.a).powi(2));
+                assert!((f - want).abs() < 1e-6, "{}: {f} vs {want}", r.label);
+            }
+        }
     }
 }
 
@@ -266,16 +293,7 @@ fn the_acceptable_level_gate_stops_there_too() {
 /// No damping term, on either of the two branches that have none.
 #[test]
 fn two_sided_limits_and_the_default_target_are_unchanged() {
-    for on_row in [false, true] {
-        let m = Model {
-            name: "two-sided",
-            a: 1.0,
-            c: 1.0,
-            x0: 0.5,
-            lo: Some(0.0),
-            hi: Some(3.0),
-            on_row,
-        };
+    for m in two_sided() {
         let r = m.solve(&["mu_target=1e-2"]);
         assert!(r.optimal(), "{}:\n{}", r.label, r.stdout);
         let want = (m.barrier_solution(1e-2) - m.a).powi(2);

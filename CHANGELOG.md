@@ -126,6 +126,11 @@ changes.
   a deliberate deviation. The reported dual infeasibility still leaves the
   term out, as Ipopt's does. With `mu_target=0`, the default, nothing
   changes.
+- `mu_strategy=adaptive` no longer lets the barrier parameter fall below
+  `mu_target` (#1454). When the strategy left its free mode near the barrier
+  solution, it went on to the optimum of the original problem and ended
+  `Search_Direction_Becomes_Too_Small`. Ipopt does the same, so this is a
+  deliberate deviation.
 - `mu_max` now caps the barrier parameter under `mu_strategy=adaptive`. The
   option was accepted and then ignored. Solves that do not set it are
   unchanged.
