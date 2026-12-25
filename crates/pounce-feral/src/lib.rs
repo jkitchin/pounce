@@ -37,6 +37,9 @@ pub use feral::scaling::ScalingStrategy;
 pub use feral::symbolic::OrderingMethod;
 pub use feral::symbolic::OrderingPreprocess;
 
+pub mod condense;
+use condense::{CondenseParams, Condenser};
+
 pub mod block;
 pub use block::FeralBlockSolver;
 pub mod dependent_rows;
@@ -211,6 +214,15 @@ pub struct FeralSolverInterface {
     /// analysis, from the last factorization that called
     /// `last_factor_stats` (gh#965). See [`Self::record_factor`].
     analysis_record: Option<AnalysisRecord>,
+
+    /// See [`FeralConfig::condense`].
+    condense: bool,
+    /// The condensation in force. `solver` then holds the factor of its
+    /// reduced matrix, not of `matrix`.
+    condenser: Option<Condenser>,
+    /// Condensation removed too little on this pattern; reset by
+    /// `initialize_structure`.
+    condense_declined: bool,
 
     /// How many factorizations [`Self::record_factor`] recorded by
     /// [`reused_analysis_record`], so a test can tell the fast path was
@@ -885,6 +897,11 @@ pub struct FeralConfig {
     /// `POUNCE_FERAL_MAX_FACTOR_BYTES` (scientific notation accepted,
     /// e.g. `3e10`).
     pub max_factor_bytes: Option<u64>,
+    /// EXPERIMENTAL. Eliminate low-degree variables ([`condense`]) before
+    /// the matrix reaches FERAL, which then factors a smaller one. Pivots
+    /// are found in the matrix and re-checked on every factorization.
+    /// Off by default. Environment: `POUNCE_FERAL_CONDENSE`.
+    pub condense: bool,
 }
 
 impl Default for FeralConfig {
@@ -925,6 +942,7 @@ impl Default for FeralConfig {
             static_pivoting: None,
             report_symbolic: false,
             max_factor_bytes: None,
+            condense: false,
         }
     }
 }
@@ -973,6 +991,8 @@ impl FeralConfig {
                 std::env::var("POUNCE_FERAL_CASCADE_BREAK").ok().as_deref(),
             ),
             fma: parse_bool_env(std::env::var("POUNCE_FERAL_FMA").ok().as_deref()).unwrap_or(false),
+            condense: parse_bool_env(std::env::var("POUNCE_FERAL_CONDENSE").ok().as_deref())
+                .unwrap_or(false),
             refine: parse_bool_env(std::env::var("POUNCE_FERAL_REFINE").ok().as_deref())
                 .unwrap_or(true),
             increase_quality: parse_bool_env(
@@ -1516,6 +1536,9 @@ impl FeralSolverInterface {
             preanalysis,
             max_factor_bytes: cfg.max_factor_bytes,
             analysis_record: None,
+            condense: cfg.condense,
+            condenser: None,
+            condense_declined: false,
             #[cfg(test)]
             fast_records: 0,
         }
@@ -1829,6 +1852,116 @@ impl FeralSolverInterface {
         }
     }
 
+    /// Bring the condensation up to date with `matrix`: replay it, or choose
+    /// a new pivot sequence when there is none or a recorded pivot has gone
+    /// bad. Leaves `condenser` at `None` when condensing is off or removes
+    /// less than a quarter of the variables.
+    fn refresh_condenser(&mut self) {
+        let Some(matrix) = self.matrix.as_ref() else {
+            return;
+        };
+        if !self.condense || self.condense_declined {
+            return;
+        }
+        let params = CondenseParams::default();
+        if let Some(c) = self.condenser.as_mut()
+            && c.refactor(matrix, &params)
+        {
+            return;
+        }
+        let replaced = self.condenser.is_some();
+        self.condenser =
+            Condenser::analyze(matrix, &params).filter(|c| c.reduced().n * 4 <= matrix.n * 3);
+        self.condense_declined = self.condenser.is_none();
+        tracing::debug!(
+            target: "pounce::linsol",
+            dim = self.dim, replaced,
+            reduced = self.condenser.as_ref().map_or(matrix.n, |c| c.reduced().n),
+            "condensation analyzed"
+        );
+    }
+
+    /// One solve through the condensation, no refinement.
+    fn condensed_solve(&mut self, b: &mut [Number]) -> Result<(), FeralError> {
+        let c = self.condenser.as_ref().expect("caller checked");
+        let kept = &mut self.x_scratch;
+        c.forward(b, kept);
+        let mut x = vec![0.0; kept.len()];
+        self.solver.solve_into(kept, &mut x)?;
+        c.backward(&x, b);
+        Ok(())
+    }
+
+    /// Back-solve through the condensation, refining against the *original*
+    /// matrix on FERAL's own terms: stop at `eps * sqrt(n)` relative
+    /// residual, after `refine_max_steps`, or after two steps in a row that
+    /// do not halve the residual. The best iterate is returned.
+    fn condensed_backsolve(&mut self, rhs_vals: &mut [Number]) -> ESymSolverStatus {
+        let n = self.dim as usize;
+        let steps = if self.refine {
+            self.refine_max_steps
+        } else {
+            0
+        };
+        let target = self.refine_target.max(f64::EPSILON * (n as f64).sqrt());
+        for b in rhs_vals.chunks_exact_mut(n) {
+            let mut x = b.to_vec();
+            match self.condensed_solve(&mut x) {
+                Ok(()) => {}
+                Err(FeralError::NumericalOverflow(_)) => return non_finite_solution(rhs_vals),
+                Err(_) => return ESymSolverStatus::FatalError,
+            }
+            if steps > 0 {
+                let matrix = self.matrix.take().expect("a factored matrix is retained");
+                self.refine_condensed(&matrix, b, &mut x, steps, target);
+                self.matrix = Some(matrix);
+            }
+            b.copy_from_slice(&x);
+        }
+        ESymSolverStatus::Success
+    }
+
+    fn refine_condensed(
+        &mut self,
+        a: &CscMatrix,
+        b: &[Number],
+        x: &mut [Number],
+        steps: usize,
+        target: f64,
+    ) {
+        let norm = |v: &[f64]| v.iter().map(|t| t * t).sum::<f64>().sqrt();
+        let bnorm = norm(b);
+        let residual = |x: &[f64], r: &mut [f64]| {
+            a.symv(x, r);
+            for (ri, bi) in r.iter_mut().zip(b) {
+                *ri = bi - *ri;
+            }
+            norm(r)
+        };
+        let mut r = vec![0.0; b.len()];
+        let mut best = residual(x, &mut r);
+        let mut cur = x.to_vec();
+        let mut strikes = 0;
+        for _ in 0..steps {
+            // A NaN residual fails this comparison and stops the loop.
+            if !(best > target * bnorm) || self.condensed_solve(&mut r).is_err() {
+                return;
+            }
+            for (c, d) in cur.iter_mut().zip(&r) {
+                *c += d;
+            }
+            let now = residual(&cur, &mut r);
+            strikes = if now <= 0.5 * best { 0 } else { strikes + 1 };
+            if now < best {
+                best = now;
+                x.copy_from_slice(&cur);
+            }
+            if strikes == 2 || !now.is_finite() {
+                return;
+            }
+        }
+    }
+
     /// Build the CSC view, factor it, and stash the
     /// strict-negative-eigenvalue count (IPOPT / MA57 `INFO(24)`
     /// convention). Rank deficiency (zero pivots) is reported as
@@ -1882,9 +2015,13 @@ impl FeralSolverInterface {
             return ESymSolverStatus::FatalError;
         }
         self.solver.set_interrupt(interrupt);
-        let matrix = self.matrix.as_ref().expect("refresh_matrix stored one");
 
         let t0 = std::time::Instant::now();
+        self.refresh_condenser();
+        let matrix = match self.condenser.as_ref() {
+            Some(c) => c.reduced(),
+            None => self.matrix.as_ref().expect("refresh_matrix stored one"),
+        };
         let hits_before = self.solver.mc64_cache_hit_count();
         let calls_before = self.solver.symbolic_call_count();
         let mut status = self.solver.factor(matrix, None);
@@ -1952,6 +2089,8 @@ impl FeralSolverInterface {
                     Some(i) => (i.negative, i.zero),
                     None => (self.solver.num_negative_eigenvalues(), 0),
                 };
+                let condensed_neg = self.condenser.as_ref().map_or(0, Condenser::negative);
+                let neg = neg + condensed_neg;
                 self.negevals = neg as Index;
                 self.last_singular_certified = false;
                 if zero > 0 {
@@ -2095,6 +2234,10 @@ impl FeralSolverInterface {
         // [`non_finite_solution`]).
         if rhs_vals.iter().any(|v| !v.is_finite()) {
             return non_finite_solution(rhs_vals);
+        }
+
+        if self.condenser.is_some() {
+            return self.condensed_backsolve(rhs_vals);
         }
 
         self.x_scratch.resize(n * nrhs, 0.0);
@@ -2536,6 +2679,8 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
         // rebuilds both from scratch. gh#562.
         self.slot = None;
         self.matrix = None;
+        self.condenser = None;
+        self.condense_declined = false;
         if let Some(pre) = self.preanalysis.as_mut() {
             pre.state = PreanalysisState::Pending;
             pre.last = None;
@@ -2719,6 +2864,10 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
     /// Returns `None` before the first successful factor (`factors()`
     /// returns `None`).
     fn factor_pattern(&self, want_values: bool) -> Option<FactorPattern> {
+        // The factor held is the reduced matrix's, not the caller's.
+        if self.condenser.is_some() {
+            return None;
+        }
         let factors = self.solver.factors()?;
 
         // Conservative upper bound on nnz_L (strict-lower): per-supernode
