@@ -68,6 +68,15 @@
 //! another platform, regenerate the reference there
 //! (`common/gen_cinterface_mpcc_python.py`) rather than loosening the check.
 //!
+//! **With AVX-512, `certificate.residual` is held to `1e-14`, not to the bit.**
+//! It comes from an SVD in `faer`, which picks its kernels by CPU. FERAL 0.28
+//! enables AVX-512 in `pulp`, the SIMD crate the two share, so `faer` uses it
+//! too. Five rows then differ from the reference in this one number, by less
+//! than `1e-15`. A second reference would not help: a CI runner and a local
+//! machine, both off the reference, disagreed in the last bit of one row.
+//! Everything else is still compared to the bit, and so is the residual
+//! without AVX-512.
+//!
 //! **Branches reached** (CLAUDE.md, "A test is only evidence about the branch
 //! it reaches"): certificate classes `S` (`qpec_small`, `design_cent_3`,
 //! `opf_vv_lower_knee_held`), `W` (`ralph1`, `mixed_pair`,
@@ -163,6 +172,14 @@ fn reals(v: &Value) -> Vec<f64> {
 
 fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// Whether `faer`'s SVD can run on AVX-512 here (module docs).
+fn svd_may_use_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("avx512f");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 /// One row: the C run, and the CLI's report on the same fixture and options.
@@ -312,11 +329,19 @@ impl Row {
             c["statistics"]["iteration_count"], py["iteration_count"],
             "{key}: iteration_count"
         );
-        assert_eq!(
-            block(c),
-            py["complementarity"],
-            "{key}: complementarity block"
-        );
+        let (mut ours, mut reference) = (block(c), py["complementarity"].clone());
+        if svd_may_use_avx512() {
+            let take = |b: &mut Value| {
+                b.pointer_mut("/certificate/residual")
+                    .and_then(|r| r.take().as_f64())
+            };
+            let (a, b) = (take(&mut ours), take(&mut reference));
+            assert!(
+                a == b || matches!((a, b), (Some(a), Some(b)) if (a - b).abs() <= 1e-14),
+                "{key}: certificate residual {a:?} against {b:?}"
+            );
+        }
+        assert_eq!(ours, reference, "{key}: complementarity block");
         self
     }
 

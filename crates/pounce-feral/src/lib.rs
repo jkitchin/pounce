@@ -1232,9 +1232,9 @@ pub fn parse_early_assembly(s: &str) -> Option<EarlyAssembly> {
 /// solver will actually compute.
 ///
 /// `merge_zero_fill` is FERAL 0.28's extra amalgamation rule, on by default
-/// there. The factors are as accurate with it, but the pivot order changes and
-/// two fixtures solve less reliably (`pooling_rt2stp`, `eigena2`; feral#275).
-/// Off, the pivots are those of FERAL 0.27.
+/// there. The factors are as accurate with it, but the pivot order changes, and
+/// `discs` then takes 907 iterations instead of 177. Off, the pivots are those
+/// of FERAL 0.27.
 pub(crate) fn supernode_params(cfg: &FeralConfig) -> SupernodeParams {
     SupernodeParams {
         preprocess: cfg.ordering_preprocess,
@@ -3756,8 +3756,8 @@ mod tests {
         assert_eq!(FeralConfig::default().scaling, ScalingStrategy::Auto);
     }
 
-    /// FERAL 0.28 turned `merge_zero_fill` on by default, and it must stay off
-    /// here (feral#275). The second assertion says when this can be revisited:
+    /// FERAL 0.28 turned `merge_zero_fill` on by default, and it stays off here
+    /// (see [`supernode_params`]). The second assertion says when this can be revisited:
     /// if FERAL's own default goes back to off, the override is redundant.
     #[test]
     fn the_zero_fill_merge_rule_stays_off() {
