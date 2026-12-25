@@ -106,6 +106,10 @@ pub struct IpoptCalculatedQuantities {
     /// `IpOptErrorConvCheck.cpp:211, 286`), i.e. `max_i |s_i z_i - mu_target|`.
     /// `0` (the default) is the plain unbarriered complementarity, bit for
     /// bit. See [`Self::curr_complementarity_target_max`].
+    ///
+    /// Unlike upstream, the dual part of those measures follows it too: the
+    /// gradient of the Lagrangian carries the `kappa_d` damping term at
+    /// `mu_target` (gh#1454). See [`Self::curr_dual_infeasibility_target_max`].
     pub mu_target: Number,
     /// Damping coefficient for the bound-multiplier complementarity
     /// term (`kappa_d` in upstream's RegisterOptions).
@@ -1238,8 +1242,26 @@ impl IpoptCalculatedQuantities {
     /// `df = obj_scaling_factor`. A zero or unit factor returns the scaled
     /// value unchanged — the common no-scaling path stays division-free.
     pub fn curr_unscaled_dual_infeasibility_max(&self) -> Number {
+        self.unscale_dual_infeasibility(self.curr_dual_infeasibility_max())
+    }
+
+    /// [`Self::curr_dual_infeasibility_target_max`] in the **unscaled**
+    /// space: what the convergence check compares against `dual_inf_tol` /
+    /// `acceptable_dual_inf_tol` (gh#1454). Equal to
+    /// [`Self::curr_unscaled_dual_infeasibility_max`] when `mu_target = 0`.
+    ///
+    /// The damping term carries the objective factor `df` like every other
+    /// term of the gradient: the barrier problem is posed in the scaled
+    /// space, so its `mu_target` is `df` times the user-space one, exactly as
+    /// for [`Self::curr_unscaled_complementarity_target_max`].
+    pub fn curr_unscaled_dual_infeasibility_target_max(&self) -> Number {
+        self.unscale_dual_infeasibility(self.curr_dual_infeasibility_target_max())
+    }
+
+    /// Divide a scaled dual-infeasibility max-norm by `|df|`; see
+    /// [`Self::curr_unscaled_dual_infeasibility_max`].
+    fn unscale_dual_infeasibility(&self, scaled: Number) -> Number {
         let df = self.nlp.borrow().obj_scaling_factor();
-        let scaled = self.curr_dual_infeasibility_max();
         // `df` is SIGNED — `obj_scaling_factor = -1` is the documented way to
         // pose a maximization — while `scaled` is a max-norm. Dividing by the
         // signed factor returned a NEGATIVE "max-norm", which then sailed under
@@ -1985,9 +2007,10 @@ impl IpoptCalculatedQuantities {
     /// certificate (pounce#173).
     ///
     /// Complementarity is measured against `mu_target` (gh#1291), as
-    /// upstream's `unscaled_curr_nlp_error` does.
+    /// upstream's `unscaled_curr_nlp_error` does, and so is the dual
+    /// infeasibility (gh#1454), which upstream leaves undamped.
     pub fn curr_unscaled_nlp_error(&self) -> Number {
-        self.curr_unscaled_dual_infeasibility_max()
+        self.curr_unscaled_dual_infeasibility_target_max()
             .max(self.curr_unscaled_primal_infeasibility_max())
             .max(self.curr_unscaled_complementarity_target_max())
     }
@@ -2367,6 +2390,44 @@ impl IpoptCalculatedQuantities {
         let glx = self.curr_grad_lag_x();
         let gls = self.curr_grad_lag_s();
         glx.amax().max(gls.amax())
+    }
+
+    /// Max-norm dual infeasibility of the barrier problem `mu_target` asks
+    /// for: `∇L` plus the `kappa_d · mu_target` damping term on every
+    /// singly-bounded variable and slack. This is what the termination
+    /// measures read (gh#1454), as
+    /// [`Self::curr_complementarity_target_max`] is for complementarity.
+    ///
+    /// **A deliberate deviation from Ipopt**, whose termination test measures
+    /// the undamped gradient at every `mu_target`. The Newton system solves
+    /// for the damped one ([`Self::curr_grad_lag_with_damping_x`]), so at the
+    /// barrier solution the undamped residual is exactly
+    /// `kappa_d · mu_target` and stays there: above
+    /// `mu_target = tol / kappa_d` (`1e-3` at the defaults) a problem with a
+    /// one-sided bound could not terminate at all.
+    ///
+    /// With `mu_target = 0` (the default) this *is*
+    /// [`Self::curr_dual_infeasibility_max`]. That one stays the undamped
+    /// gradient at any `mu_target`: it is what the `inf_du` column and the
+    /// "Dual infeasibility" report line print, as "Complementarity" stays
+    /// measured against zero.
+    pub fn curr_dual_infeasibility_target_max(&self) -> Number {
+        let (glx, gls) = self.curr_grad_lag_at_mu_target();
+        glx.amax().max(gls.amax())
+    }
+
+    /// `(∇_x L, ∇_s L)` with the damping term at `mu_target`; see
+    /// [`Self::curr_dual_infeasibility_target_max`]. The cached undamped pair
+    /// when the term is zero.
+    fn curr_grad_lag_at_mu_target(&self) -> (Rc<dyn Vector>, Rc<dyn Vector>) {
+        if self.mu_target == 0.0 || self.kappa_d == 0.0 {
+            return (self.curr_grad_lag_x(), self.curr_grad_lag_s());
+        }
+        let di = self.damping_indicators();
+        (
+            self.curr_grad_lag_damped_x(&di, self.mu_target),
+            self.curr_grad_lag_damped_s(&di, self.mu_target),
+        )
     }
 
     /// Magnitude of the largest **term** the Lagrangian gradient is assembled
@@ -2817,8 +2878,10 @@ impl IpoptCalculatedQuantities {
     /// where `s_d` / `s_c` are the asum-based scalings from
     /// `ComputeOptimalityErrorScaling` (see §4 of `MAIN_LOOP.md`).
     /// Complementarity is `||s·z − mu_target||_∞`, upstream's
-    /// `curr_complementarity(mu_target_, NORM_MAX)` (gh#1291); at the
-    /// default `mu_target = 0` that is the unbarriered KKT residual. The
+    /// `curr_complementarity(mu_target_, NORM_MAX)` (gh#1291), and `∇L`
+    /// carries the `kappa_d` damping term at `mu_target`, which upstream's
+    /// does not (gh#1454, [`Self::curr_dual_infeasibility_target_max`]). At
+    /// the default `mu_target = 0` that is the unbarriered KKT residual. The
     /// barriered variant, against the *current* μ, is `curr_barrier_error`.
     pub fn curr_nlp_error(&self) -> Number {
         self.nlp_error(None)
@@ -2859,7 +2922,9 @@ impl IpoptCalculatedQuantities {
 
     /// [`Self::curr_nlp_error`] with the complementarity term supplied by the
     /// caller instead of read off the iterate, keeping the `s_c` normalisation
-    /// and the other two terms exactly as they are.
+    /// and the other two terms exactly as they are. The caller's number is
+    /// measured against zero complementarity, so the dual term is the
+    /// undamped `∇L` whatever `mu_target` is: both describe a `mu = 0` point.
     ///
     /// One caller: the crossover phase (#612). Its returned point sits
     /// *exactly* on the active constraints of the problem **as the user
@@ -2890,7 +2955,8 @@ impl IpoptCalculatedQuantities {
     }
 
     /// `compl_override` replaces the iterate-derived complementarity max-norm
-    /// before the `s_c` divide; see
+    /// before the `s_c` divide, and takes the dual term out of the
+    /// `mu_target` frame with it; see
     /// [`Self::curr_nlp_error_with_complementarity`]. The NaN guard below
     /// still inspects the iterate's own complementarity vectors either way —
     /// an override is a change of *frame*, not a licence to stop looking at
@@ -2903,9 +2969,14 @@ impl IpoptCalculatedQuantities {
         let iv = self.curr_iv();
         let (s_d, s_c) = self.optimality_error_scaling(&iv);
 
-        // dual infeasibility (max-norm of grad_lag_x and grad_lag_s)
-        let glx = self.curr_grad_lag_x();
-        let gls = self.curr_grad_lag_s();
+        // dual infeasibility (max-norm of grad_lag_x and grad_lag_s), with the
+        // damping term at `mu_target` (gh#1454) unless the caller supplied a
+        // complementarity measured against zero
+        let (glx, gls) = if compl_override.is_some() {
+            (self.curr_grad_lag_x(), self.curr_grad_lag_s())
+        } else {
+            self.curr_grad_lag_at_mu_target()
+        };
 
         // primal: max(||c||, ||d-s||)
         let c = self.curr_c();
@@ -3197,17 +3268,7 @@ impl IpoptCalculatedQuantities {
             return self.curr_grad_lag_x();
         }
         let mu = self.data.borrow().curr_mu;
-        let di = self.damping_indicators();
-        let (d_x_l, d_x_u) = (di.x_l, di.x_u);
-        let glx = self.curr_grad_lag_x();
-        let mut tmp = glx.make_new();
-        tmp.copy(&*glx);
-        let nlp = self.nlp.borrow();
-        nlp.px_l()
-            .mult_vector(self.kappa_d * mu, &*d_x_l, 1.0, &mut *tmp);
-        nlp.px_u()
-            .mult_vector(-self.kappa_d * mu, &*d_x_u, 1.0, &mut *tmp);
-        rc_from(tmp)
+        self.curr_grad_lag_damped_x(&self.damping_indicators(), mu)
     }
 
     pub fn curr_grad_lag_with_damping_s(&self) -> Rc<dyn Vector> {
@@ -3215,16 +3276,34 @@ impl IpoptCalculatedQuantities {
             return self.curr_grad_lag_s();
         }
         let mu = self.data.borrow().curr_mu;
-        let di = self.damping_indicators();
-        let (d_s_l, d_s_u) = (di.s_l, di.s_u);
+        self.curr_grad_lag_damped_s(&self.damping_indicators(), mu)
+    }
+
+    /// [`Self::curr_grad_lag_x`] plus the damping term for barrier parameter
+    /// `mu`: the current one for the Newton right-hand side, `mu_target` for
+    /// the termination test.
+    fn curr_grad_lag_damped_x(&self, di: &DampingIndicators, mu: Number) -> Rc<dyn Vector> {
+        let glx = self.curr_grad_lag_x();
+        let mut tmp = glx.make_new();
+        tmp.copy(&*glx);
+        let nlp = self.nlp.borrow();
+        nlp.px_l()
+            .mult_vector(self.kappa_d * mu, &*di.x_l, 1.0, &mut *tmp);
+        nlp.px_u()
+            .mult_vector(-self.kappa_d * mu, &*di.x_u, 1.0, &mut *tmp);
+        rc_from(tmp)
+    }
+
+    /// Slack-space half of [`Self::curr_grad_lag_damped_x`].
+    fn curr_grad_lag_damped_s(&self, di: &DampingIndicators, mu: Number) -> Rc<dyn Vector> {
         let gls = self.curr_grad_lag_s();
         let mut tmp = gls.make_new();
         tmp.copy(&*gls);
         let nlp = self.nlp.borrow();
         nlp.pd_l()
-            .mult_vector(self.kappa_d * mu, &*d_s_l, 1.0, &mut *tmp);
+            .mult_vector(self.kappa_d * mu, &*di.s_l, 1.0, &mut *tmp);
         nlp.pd_u()
-            .mult_vector(-self.kappa_d * mu, &*d_s_u, 1.0, &mut *tmp);
+            .mult_vector(-self.kappa_d * mu, &*di.s_u, 1.0, &mut *tmp);
         rc_from(tmp)
     }
 
@@ -4417,6 +4496,88 @@ mod tests {
             .max(cq.curr_unscaled_primal_infeasibility_max())
             .max(cq.curr_unscaled_complementarity_max());
         assert_eq!(cq.curr_unscaled_nlp_error(), expected);
+    }
+
+    // ---- Dual infeasibility against `mu_target` — gh#1454 --------------
+
+    /// The fixture with damping on and a barrier target. `x[0]` and the `d`
+    /// row have only a lower limit, `x[1]` only an upper one, so all three
+    /// damping blocks that carry a term are reached, with both signs.
+    /// `curr_mu` (0.1) differs from the target on purpose: the termination
+    /// measure is a property of the problem asked for, not of the current μ.
+    fn fixture_with_target(nlp: MockNlp) -> IpoptCalculatedQuantities {
+        let mut cq = fixture_with(nlp);
+        cq.kappa_d = 0.5;
+        cq.mu_target = 0.5;
+        cq
+    }
+
+    #[test]
+    fn dual_infeasibility_target_adds_the_damping_term_at_mu_target() {
+        // ∇_x L = (4+1+1−0.5, 6+1+0.7) = (5.5, 7.7); ∇_s L = −1 − 0.3 = −1.3.
+        // kappa_d · mu_target = 0.25: + on a lower limit, − on an upper one.
+        let cq = fixture_with_target(MockNlp::new());
+        let (glx, gls) = cq.curr_grad_lag_at_mu_target();
+        let (glx, gls) = (dense_vals(&glx), dense_vals(&gls));
+        assert!((glx[0] - 5.75).abs() < 1e-14, "{glx:?}");
+        assert!((glx[1] - 7.45).abs() < 1e-14, "{glx:?}");
+        assert!((gls[0] + 1.05).abs() < 1e-14, "{gls:?}");
+        assert!((cq.curr_dual_infeasibility_target_max() - 7.45).abs() < 1e-14);
+        // The reported one stays the undamped gradient.
+        assert!((cq.curr_dual_infeasibility_max() - 7.7).abs() < 1e-14);
+        // Both KKT errors read it (the dual dominates the fixture: primal 4,
+        // complementarity at most 1.15, `s_d = 1`).
+        assert!((cq.curr_nlp_error() - 7.45).abs() < 1e-14);
+        assert!((cq.curr_unscaled_nlp_error() - 7.45).abs() < 1e-14);
+        // A caller-supplied complementarity describes a `mu = 0` point.
+        assert!((cq.curr_nlp_error_with_complementarity(0.0, 0.0) - 7.7).abs() < 1e-14);
+        // At `curr_mu = mu_target` it is the residual the Newton system solves
+        // for, bit for bit.
+        cq.data.borrow_mut().curr_mu = cq.mu_target;
+        let (tx, ts) = cq.curr_grad_lag_at_mu_target();
+        assert_eq!(
+            dense_vals(&tx),
+            dense_vals(&cq.curr_grad_lag_with_damping_x())
+        );
+        assert_eq!(
+            dense_vals(&ts),
+            dense_vals(&cq.curr_grad_lag_with_damping_s())
+        );
+    }
+
+    #[test]
+    fn dual_infeasibility_target_is_the_plain_one_without_a_damping_term() {
+        // `mu_target = 0` with damping on is the default solve.
+        let mut cq = fixture_with_target(MockNlp::new());
+        cq.mu_target = 0.0;
+        assert_eq!(
+            cq.curr_dual_infeasibility_target_max(),
+            cq.curr_dual_infeasibility_max()
+        );
+        assert_eq!(cq.curr_nlp_error(), cq.curr_dual_infeasibility_max());
+        // ... and `kappa_d = 0` has no term at any target.
+        let mut cq = fixture_with_target(MockNlp::new());
+        cq.kappa_d = 0.0;
+        assert_eq!(
+            cq.curr_dual_infeasibility_target_max(),
+            cq.curr_dual_infeasibility_max()
+        );
+    }
+
+    #[test]
+    fn unscaled_dual_infeasibility_target_is_scaled_over_df_magnitude() {
+        for df in [2.0, -2.0] {
+            let cq = fixture_with_target(MockNlp::new().with_scaling(df, None, None));
+            let unscaled = cq.curr_unscaled_dual_infeasibility_target_max();
+            assert!((unscaled - 7.45 / 2.0).abs() < 1e-14, "{df}: {unscaled}");
+        }
+    }
+
+    /// The gh #292 guard has to see a NaN through the damped copy too.
+    #[test]
+    fn nlp_error_at_mu_target_is_non_finite_when_gradient_has_nan() {
+        let cq = fixture_with_target(MockNlp::new().with_nan_grad());
+        assert!(!cq.curr_nlp_error().is_finite());
     }
 
     /// gh #528. A component at or below its own floor drops out; everything

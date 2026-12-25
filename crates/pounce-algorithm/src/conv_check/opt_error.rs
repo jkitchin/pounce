@@ -1239,7 +1239,7 @@ impl ConvCheck for OptErrorConvCheck {
         // return the scaled values unchanged, so behaviour is identical on
         // the common path.
         let cq_ref = cq.borrow();
-        let dual_inf = cq_ref.curr_unscaled_dual_infeasibility_max();
+        let dual_inf = cq_ref.curr_unscaled_dual_infeasibility_target_max();
         let constr_viol = cq_ref.curr_unscaled_primal_infeasibility_max();
         let compl_inf = cq_ref.curr_unscaled_complementarity_target_max();
         let rel_viol = cq_ref.curr_relative_primal_infeasibility_max();
@@ -1612,7 +1612,7 @@ impl ConvCheck for OptErrorConvCheck {
         // matching that method (the `*_tol` triplet is defined on the
         // user-original residuals).
         let cq_ref = cq.borrow();
-        let dual_inf = cq_ref.curr_unscaled_dual_infeasibility_max();
+        let dual_inf = cq_ref.curr_unscaled_dual_infeasibility_target_max();
         let constr_viol = cq_ref.curr_unscaled_primal_infeasibility_max();
         let compl_inf = cq_ref.curr_unscaled_complementarity_target_max();
         // Same noise-floored aggregate the strict gate uses (gh #528) — this
@@ -1695,7 +1695,7 @@ impl ConvCheck for OptErrorConvCheck {
         // Unscaled per-component residuals — see `check_convergence_with_state`
         // (the `acceptable_*_tol` triplet is likewise defined on the
         // user-original residuals).
-        let dual_inf = cq_ref.curr_unscaled_dual_infeasibility_max();
+        let dual_inf = cq_ref.curr_unscaled_dual_infeasibility_target_max();
         let constr_viol = cq_ref.curr_unscaled_primal_infeasibility_max();
         let compl_inf = cq_ref.curr_unscaled_complementarity_target_max();
         let rel_viol = cq_ref.curr_relative_primal_infeasibility_max();
