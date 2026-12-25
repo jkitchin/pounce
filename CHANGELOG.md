@@ -33,6 +33,11 @@ changes.
   unimplemented. The default is still `no`, which changes nothing.
 
 ### Changed
+- The Minimum Supported Rust Version is now 1.89 (was 1.88). FERAL's
+  AVX-512 kernels need 1.89, which stabilized those target features, and FERAL
+  is raising its own floor to use them; raising POUNCE's first means taking
+  that release needs no other change. Building from source needs Rust 1.89 or
+  newer. POUNCE's own code still compiles on 1.88.
 - The Lagrangian Hessian of a `.nl` model, or of a model built with
   `build_nl_problem`, evaluates faster: 2.8 times on one thread, 2.6 on two
   and 2 to 3 on four, on a 78,484-bus AC OPF. Up to four Hessian colors now
