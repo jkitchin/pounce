@@ -173,6 +173,20 @@ pub trait SparseSymLinearSolverInterface {
         false
     }
 
+    /// Floating-point operations of the last factorization, as the symbolic
+    /// analysis counted them. `None` when the backend does not report it.
+    fn factor_flops(&self) -> Option<f64> {
+        None
+    }
+
+    /// What [`Self::factor_flops`] would be for the values now staged, from a
+    /// symbolic analysis alone: no factorization, and nothing kept from it.
+    /// `None` when the backend cannot say. `kkt_system=auto` compares two
+    /// forms of the KKT system with it.
+    fn predict_factor_flops(&mut self) -> Option<f64> {
+        None
+    }
+
     /// gh#1244: switch static pivoting (force-accepting a failing pivot in
     /// place instead of delaying it) on or off for the factorizations that
     /// follow.
@@ -216,6 +230,16 @@ pub trait SparseSymLinearSolverInterface {
     fn multi_solve_matches_single_solve(&self, _nrhs: usize) -> bool {
         false
     }
+
+    /// Turn off any iterative refinement the backend does inside a solve.
+    /// For a caller that factors a deliberately modified matrix and refines
+    /// against the one it means, refining against the factored matrix only
+    /// costs time. Default no-op, for backends that do none.
+    fn disable_inner_refinement(&mut self) {}
+
+    /// The caller scales every matrix it hands over, so the backend need not
+    /// pick a scaling of its own. One the user asked for stays. Default no-op.
+    fn matrix_arrives_scaled(&mut self) {}
 
     /// Required matrix layout. Caller marshals data into this format.
     fn matrix_format(&self) -> EMatrixFormat;

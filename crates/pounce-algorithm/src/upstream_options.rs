@@ -1993,6 +1993,17 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
         &[("*", "Any acceptable standard file name")],
         "Text file: `n m` on the first line, then n variable block ids and m constraint block ids, whitespace-separated, negative for the shared ones. Blocks must couple only through the shared entries. pounce maps the declaration to KKT indices itself (fixed variables, equality / inequality split) and falls back to the standard solver when it does not fit the problem or the matrix. This is the .nl-file route to the structure a modelling layer would otherwise pass through the API; see IpoptApplication::set_block_structure.",
     )?;
+    r.add_string_option(
+        "kkt_system",
+        "Form of the primal-dual system that is factorized.",
+        "augmented",
+        &[
+            ("augmented", "Factor the full symmetric indefinite system in the variables, slacks and multipliers."),
+            ("condensed", "Eliminate slacks and multipliers first and factor a matrix in the variables only. Experimental."),
+            ("auto", "Start with the augmented system and switch to the condensed one if it cuts the predicted factorization work enough. Experimental."),
+        ],
+        "`condensed` factors a smaller matrix that is positive definite at a good iterate. It is faster mostly on models with only inequality rows and can be slower on others; measure it. Equality rows are eliminated through a dual shift of 1e-8 whose error is removed by iterative refinement against the unshifted system. A matrix that cannot be solved that way is factored in augmented form, and the solver stays with the augmented form when condensing would fill the matrix (a dense constraint row), when the equality rows are linearly dependent, or when it keeps failing. Applies to the interior-point method with the exact Hessian; limited-memory runs, a declared block or Schur partition, and registered linear-solver providers ignore it. linear_solver.condensed in the JSON report records what it did. `auto` factors the first matrix in augmented form and compares its work with the predicted work for the condensed one. It switches at a ratio of 2, or 1.5 when there are no equality rows, and never below 10000 rows in the augmented system. When it does not switch, the steps are the same as with `augmented`; the restoration phase decides separately. It needs a linear solver that predicts its work, which FERAL does.",
+    )?;
     r.add_lower_bounded_integer_option(
         "kkt_block_min_size",
         "Refuse a block partition whose median block is narrower than this.",

@@ -207,6 +207,9 @@ pub struct FeralSolverInterface {
     /// [`budget_refusal`] governs this backend.
     max_factor_bytes: Option<u64>,
 
+    /// What the solver analyses with, for `predict_factor_flops`.
+    snode_params: SupernodeParams,
+
     /// The parts of a factor record that change only with the symbolic
     /// analysis, from the last factorization that called
     /// `last_factor_stats` (gh#965). See [`Self::record_factor`].
@@ -1474,11 +1477,12 @@ impl FeralSolverInterface {
         // refused at the same point as the solver's own analysis — FERAL's
         // `"factor"` check comes before the supernodal finish, whose memory
         // is what a budget most needs to stop (gh#1249's `L1_sixm1000obs`).
+        let snode_params = SupernodeParams {
+            max_factor_bytes: solver_budget(&cfg),
+            ..supernode_params(&cfg)
+        };
         let preanalysis = cfg.report_symbolic.then(|| Preanalysis {
-            params: SupernodeParams {
-                max_factor_bytes: solver_budget(&cfg),
-                ..supernode_params(&cfg)
-            },
+            params: snode_params.clone(),
             state: PreanalysisState::Pending,
             last: None,
         });
@@ -1515,6 +1519,7 @@ impl FeralSolverInterface {
             sink: None,
             preanalysis,
             max_factor_bytes: cfg.max_factor_bytes,
+            snode_params,
             analysis_record: None,
             #[cfg(test)]
             fast_records: 0,
@@ -2506,6 +2511,17 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
         nrhs <= FERAL_BITWISE_MULTI_SOLVE_MAX_NRHS
     }
 
+    fn disable_inner_refinement(&mut self) {
+        self.refine = false;
+    }
+
+    fn matrix_arrives_scaled(&mut self) {
+        // An explicit strategy is the user's, or a second-opinion rung's.
+        if matches!(self.solver.scaling_strategy(), ScalingStrategy::Auto) {
+            self.solver = std::mem::take(&mut self.solver).with_scaling(ScalingStrategy::Identity);
+        }
+    }
+
     fn initialize_structure(
         &mut self,
         dim: Index,
@@ -2673,6 +2689,26 @@ impl SparseSymLinearSolverInterface for FeralSolverInterface {
 
     fn reports_factor_nnz(&self) -> bool {
         true
+    }
+
+    fn factor_flops(&self) -> Option<f64> {
+        self.summary.last_factor_flops
+    }
+
+    fn predict_factor_flops(&mut self) -> Option<f64> {
+        if !self.refresh_staged() {
+            return None;
+        }
+        let matrix = self.matrix.as_ref()?;
+        if has_non_finite(&matrix.values) {
+            return None;
+        }
+        let params = SupernodeParams {
+            interrupt: preanalysis::current_factor_deadline().map(feral::Interrupt::at),
+            ..self.snode_params.clone()
+        };
+        let (report, _) = preanalysis::preanalyze(matrix, &params, &self.ordering, false);
+        report.map(|r| r.work.factor_flops)
     }
 
     fn set_static_pivoting(&mut self, on: bool) {
@@ -3625,6 +3661,26 @@ mod tests {
     #[test]
     fn default_scaling_is_auto() {
         assert_eq!(FeralConfig::default().scaling, ScalingStrategy::Auto);
+    }
+
+    /// Only the automatic choice gives way to a matrix the caller scaled.
+    #[test]
+    fn a_scaled_matrix_replaces_only_automatic_scaling() {
+        for (asked, runs) in [
+            (ScalingStrategy::Auto, ScalingStrategy::Identity),
+            (ScalingStrategy::InfNorm, ScalingStrategy::InfNorm),
+            (
+                ScalingStrategy::Mc64Symmetric,
+                ScalingStrategy::Mc64Symmetric,
+            ),
+        ] {
+            let mut s = FeralSolverInterface::with_config(FeralConfig {
+                scaling: asked,
+                ..FeralConfig::default()
+            });
+            s.matrix_arrives_scaled();
+            assert_eq!(s.solver.scaling_strategy(), &runs);
+        }
     }
 
     /// `with_config` actually propagates the configured scaling strategy

@@ -208,9 +208,22 @@ not record which 17 of the 20 default cases it used or which seeds; treat those
 tables as measured but not yet reproducible from this repo alone. The
 generator side is fully determined by `--seed` and `--angle-spread`.
 
+### The standard formulation, up to 78 484 buses
+
+`flow_nl_export.py` writes the model PowerModels.jl, rosetta-opf and the MadNLP
+benchmarks solve, with the branch flows as variables. Use it to compare against
+published AC-OPF times; it is not part of the ECF/polar comparison.
+
+```bash
+python3 benchmarks/grid_ecf/flow_nl_export.py case78484_epigrids --out-dir <dir>
+```
+
+Measurements: `dev-notes/acopf-78484-condensed-kkt.md`.
+
 ## Contents
 
 - `ecf_nl_export.py` — the generator (tracked)
+- `flow_nl_export.py` — the standard-formulation generator (tracked)
 - `data/` — downloaded pglib `.m` cases (untracked)
 - `pounce.json` — latest per-problem results (untracked)
 - `<bench root>/grid_ecf/nl/`, `<bench root>/grid_polar/nl/` — the `.nl`

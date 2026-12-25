@@ -163,3 +163,27 @@ remaining three are `a10_perm`, `a29_rump` and `hong`.
   (2016). DOI
   [10.1038/sdata.2016.18](https://doi.org/10.1038/sdata.2016.18) — the
   provenance model behind the [JSON solve report](json-output.md).
+- Shin, S., Anitescu, M., Pacaud, F. "Accelerating optimal power flow
+  with GPUs: SIMD abstraction of nonlinear programs and condensed-space
+  interior-point methods." *Electric Power Systems Research* 236, 110651
+  (2024). DOI
+  [10.1016/j.epsr.2024.110651](https://doi.org/10.1016/j.epsr.2024.110651)
+  and Pacaud, F., Shin, S., Montoison, A., Schanen, M., Anitescu, M.
+  "Condensed interior-point methods for scalable nonlinear programming on
+  GPUs." *Mathematical Programming Computation* (2026).
+  [arXiv:2405.14236](https://arxiv.org/abs/2405.14236) — the condensed
+  KKT system behind `kkt_system=condensed`, whose dual shift follows
+  [MadNLP.jl](https://github.com/MadNLP/MadNLP.jl)'s implementation.
+- Golub, G.H., Greif, C. "On Solving Block-Structured Indefinite Linear
+  Systems." *SIAM Journal on Scientific Computing* 24(6), 2076–2092
+  (2003). DOI
+  [10.1137/S1064827500375096](https://doi.org/10.1137/S1064827500375096)
+  — folding equality rows into the leading block of a saddle-point
+  system.
+- Regev, S., Chiang, N.-Y., Darve, E., Petra, C.G., Saunders, M.A.,
+  Świrydowicz, K., Peleš, S. "HyKKT: a hybrid direct-iterative method
+  for solving KKT linear systems." *Optimization Methods and Software*
+  38(2), 332–355 (2023). DOI
+  [10.1080/10556788.2022.2124990](https://doi.org/10.1080/10556788.2022.2124990)
+  — the alternative that keeps the equality rows exact with conjugate
+  gradients.

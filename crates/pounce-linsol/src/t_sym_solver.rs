@@ -411,6 +411,19 @@ impl TSymLinearSolver {
         }
     }
 
+    /// Pass-through to [`SparseSymLinearSolverInterface::factor_flops`].
+    pub fn factor_flops(&self) -> Option<f64> {
+        self.backend.factor_flops()
+    }
+
+    /// Stage `vals` and ask the backend what factoring them would cost. See
+    /// [`SparseSymLinearSolverInterface::predict_factor_flops`].
+    pub fn predict_factor_flops(&mut self, vals: &[Number]) -> Option<f64> {
+        debug_assert!(self.initialized);
+        self.give_matrix_to_solver(true, vals);
+        self.backend.predict_factor_flops()
+    }
+
     /// Pass-through to the backend's diagnostic factor-pattern
     /// accessor. Returns `None` when the backend does not expose its
     /// factor data (e.g. MA57). Consumed by the `--dump kkt:*+L` path.
@@ -424,6 +437,18 @@ impl TSymLinearSolver {
     /// column, identically on both paths.
     pub fn multi_solve_matches_single_solve(&self, nrhs: usize) -> bool {
         self.backend.multi_solve_matches_single_solve(nrhs)
+    }
+
+    /// Pass-through to
+    /// [`SparseSymLinearSolverInterface::disable_inner_refinement`].
+    pub fn disable_inner_refinement(&mut self) {
+        self.backend.disable_inner_refinement();
+    }
+
+    /// Pass-through to
+    /// [`SparseSymLinearSolverInterface::matrix_arrives_scaled`].
+    pub fn matrix_arrives_scaled(&mut self) {
+        self.backend.matrix_arrives_scaled();
     }
 }
 

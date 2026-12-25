@@ -90,6 +90,7 @@
 # stay ignored like every other suite. grid_polar holds only results; its .nl
 # come from the same generator.
 !/benchmarks/grid_ecf/ecf_nl_export.py
+!/benchmarks/grid_ecf/flow_nl_export.py
 # The qp (Maros-Meszaros convex QP) suite is likewise .nl-driven: its
 # problems are downloaded as .mat from the qpsolvers mirror and converted
 # to .nl by a Pyomo generator. Track the generator (and README +

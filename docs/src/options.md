@@ -2869,6 +2869,59 @@ Python's `info["linear_solver"]["blocks"]`) carries `n_blocks`, `border_dim`,
 restoration's appear under `linear_solver.restoration.blocks`. If that object
 is absent, the partition was refused — the log says why.
 
+## Condensed KKT system
+
+`kkt_system=condensed` (experimental; default `augmented`) eliminates the
+slacks and constraint multipliers before factorizing. The matrix left has one
+row per variable and is positive definite at a good iterate.
+
+It pays off mostly on models with only inequality rows, and most when they have
+many more rows than variables: 1.5x to 2.1x on four such models. With equality
+rows the gain is smaller and often absent, and it can be slower. Compare it with
+`feral_refine=no` as well as with the defaults, since that option alone is often
+as fast. Measurements are in
+[`dev-notes/acopf-78484-condensed-kkt.md`](https://github.com/jkitchin/pounce/blob/main/dev-notes/acopf-78484-condensed-kkt.md).
+
+`kkt_system=auto` (experimental) makes that choice for you. It factors the
+first matrix in augmented form and compares the work with what a symbolic
+analysis predicts for the condensed one. It condenses from the next matrix on
+when the augmented form takes at least 2 times the work, or 1.5 times when there
+are no equality rows. Otherwise, and always when the augmented system has fewer
+than 10,000 rows, it takes the same steps as `augmented`. If the first condensed
+matrix falls back (below), it stops condensing. It needs a linear solver that
+predicts its work, which FERAL does. The report gives the ratio as
+`linear_solver.condensed.work_ratio`.
+
+The restoration phase factors different matrices and decides for itself, each
+time it is entered. So a solve whose main phase declined can still differ from
+`augmented` once it has been in restoration.
+
+Inequality rows are eliminated exactly. Equality rows need a dual shift of
+1e-8, whose error is removed by iterative refinement against the unshifted
+system; FERAL's own refinement (`feral_refine`) is off for the condensed
+matrix. From 10,000 augmented rows on, so is FERAL's automatic scaling: the
+matrix is scaled by its diagonal instead, in one pass. An explicit
+`feral_scaling` still applies. POUNCE factors the augmented system instead
+
+- for one matrix, when the condensed form cannot be factored or refined to a
+  relative residual of 1e-10, when a shifted matrix has the wrong inertia, or
+  when better quality is asked for;
+- for the rest of the solve, when a dense constraint row would fill the
+  condensed matrix, when the equality rows turn out to be linearly dependent, or
+  when single-matrix fallbacks keep happening.
+
+The steps are not bit-identical to the default's, so a sensitive nonconvex model
+can take a different path, or reach a different local optimum.
+
+It applies to the interior-point method and its restoration phase with the
+exact Hessian. L-BFGS runs, a declared block or Schur partition, and registered
+linear-solver providers ignore it. `linear_solver.condensed` in the solve report
+says what it did in the main phase, and `linear_solver.restoration.condensed` in
+all restoration phases together.
+
+The method follows MadNLP's condensed KKT system and the papers behind it; see
+[Key references](acknowledgments.md#key-references).
+
 ## Parallel function evaluation
 
 On a large `.nl` model, evaluation — not factorization — is usually where the
