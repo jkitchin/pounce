@@ -11,6 +11,21 @@
 //! every pivot, so a sequence that has gone bad is reported, never used.
 //! Inertia is preserved exactly (Sylvester): the eliminated blocks' signs
 //! plus those of the reduced matrix.
+//!
+//! # Re-analysis
+//!
+//! A pivot that fails its replay test costs a new analysis. Three ways to
+//! avoid that were tried and dropped:
+//!
+//! - Holding a failed pivot back and eliminating it with its parent, as a
+//!   block. Analyses went from 26 to 25 on a lap-time collocation model, 9 to
+//!   6 on `6470_rte` and 5 to 4 on `10192_epigrids`; wall time moved by 6% on
+//!   the second and not measurably elsewhere.
+//! - Keeping failed pivots in the reduced matrix. That changes its pattern,
+//!   so each change costs a symbolic analysis there instead.
+//! - Accepting far smaller pivots (1e-12). Almost no analyses are left, but
+//!   `ssebnln` then ends in `RestorationFailed` and `deb7` takes 835
+//!   iterations instead of 114.
 
 use feral::CscMatrix;
 use std::cmp::Reverse;
