@@ -35,7 +35,12 @@ import numpy as np
 from . import _radau as R
 from ._jacobian import make_dae_jac
 from . import _sparse as _sp
-_ALG_TOL = 1e-9            # column of F_y' below this (relative) => algebraic
+
+# A row or column of F_y' this small beside the largest one counts as zero.
+# Relative only, and no larger than the round-off of assembling the matrix: the
+# entries carry units (a capacitance of 1e-12 F is no algebraic variable), and
+# a variable wrongly taken for algebraic has its initial value thrown away.
+_ALG_TOL = 100 * np.finfo(float).eps
 
 
 class _DaeProblem:
@@ -82,7 +87,7 @@ def _algebraic_mask(Fyp):
     """Boolean ``(n,)``: variable ``j`` is algebraic iff ``F`` is independent of
     ``y'_j`` (column ``j`` of ``F_y'`` is ~0)."""
     col = _sp.abs_max(Fyp, axis=0)
-    return col <= _ALG_TOL * max(1.0, float(col.max()))
+    return col <= _ALG_TOL * float(col.max())
 
 
 def _algebraic_equation_mask(Fyp):
@@ -92,7 +97,7 @@ def _algebraic_equation_mask(Fyp):
     ``M``; for a semi-explicit index-1 DAE it indexes the same slots as
     :func:`_algebraic_mask`."""
     row = _sp.abs_max(Fyp, axis=1)
-    return row <= _ALG_TOL * max(1.0, float(row.max()))
+    return row <= _ALG_TOL * float(row.max())
 
 
 def _algebraic_rows_affine(prob, t, y, alg_eq, *, rtol=1e-6):
@@ -249,8 +254,8 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
     yp = np.asarray(yp0, float).copy()
     n = y0.size
     prob = _DaeProblem(Ffun, n, jac=jac)
-    forward = t1 >= t0
-    s = 1.0 if forward else -1.0
+    s = 1.0 if t1 >= t0 else -1.0
+    span = abs(t1 - t0)
 
     eps = np.finfo(float).eps
     newton_tol = max(10 * eps / rtol, min(0.03, rtol ** 0.5))
@@ -267,7 +272,7 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
         d0 = np.linalg.norm(y0 / scale) / np.sqrt(n)
         d1 = np.linalg.norm(yp / scale) / np.sqrt(n)
         h = 1e-6 if (d0 < 1e-5 or d1 < 1e-5) else 0.01 * d0 / d1
-    h = min(h, abs(t1 - t0), max_step)
+    h = min(h, span, max_step)
 
     records = [] if (dense_output or t_eval is not None) else None
     ts = [t]; ys = [y.copy()]
@@ -289,15 +294,10 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
     h_prev = None
     status, message = 0, R._ODE_MESSAGES[0]
 
-    ev_funcs, ev_dirs, ev_terms = R._normalize_events(events)
-    if ev_funcs is not None:
-        g_prev = np.array([float(e(t, y)) for e in ev_funcs])
-        t_events = [[] for _ in ev_funcs]
-        y_events = [[] for _ in ev_funcs]
-        ev_count = [0 for _ in ev_funcs]
+    tracker = None if events is None else R._EventTracker(events, t, y)
 
-    while (t - t1) * s < -1e-12 and nstep < max_steps:
-        h = min(h, abs(t1 - t))
+    while t != t1 and nstep < max_steps:
+        h, last = R._clip_step(h, t, t1)
         hs = s * h
         if need_factor or h != h_lu:
             try:
@@ -323,7 +323,7 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
                     h *= 0.5
                     rejected = True
                 need_factor = True
-                if h < 1e-13 * max(1.0, abs(t)):
+                if h < R._min_step(t, span):
                     status, message = -1, R._ODE_MESSAGES[-1].format(t=t)
                     break
                 continue
@@ -345,7 +345,7 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
                 h *= 0.5
                 rejected = True
             need_factor = True
-            if h < 1e-13 * max(1.0, abs(t)):
+            if h < R._min_step(t, span):
                 status, message = -1, R._ODE_MESSAGES[-1].format(t=t)
                 break
             continue
@@ -360,6 +360,9 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
             need_factor = True
             nrej += 1
             rejected = True
+            if h < R._min_step(t, span):
+                status, message = -1, R._ODE_MESSAGES[-1].format(t=t)
+                break
             if not jac_current:
                 F0 = prob.F(t, y, yp)
                 Fy, Fyp = prob.jacs(t, y, yp, F0); jac_current = True
@@ -370,26 +373,16 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
             records.append((t, hs, y.copy(), K.copy()))
         K_prev = K.copy(); h_prev = h
 
-        if ev_funcs is not None:
-            t_new = t + hs
-            g_new = np.array([float(e(t_new, y_new)) for e in ev_funcs])
-            found = R._detect_events(ev_funcs, ev_dirs, t, g_prev, t_new, g_new,
-                                     (t, hs, y, K), n)
-            g_prev = g_new
-            term_t = term_y = None
-            for (i, tr, yr) in found:
-                t_events[i].append(tr); y_events[i].append(yr)
-                ev_count[i] += 1
-                if ev_terms[i] and ev_count[i] >= ev_terms[i]:
-                    if term_t is None or abs(tr - t) < abs(term_t - t):
-                        term_t, term_y = tr, yr
-            if term_t is not None:
-                t, y = term_t, term_y
+        t_new = t1 if last else t + hs
+        if tracker is not None:
+            stop = tracker.step(t, t_new, y_new, (t, hs, y, K), n)
+            if stop is not None:
+                t, y = stop
                 ts.append(t); ys.append(y.copy()); nstep += 1
                 status, message = 1, R._ODE_MESSAGES[1]
                 break
 
-        t = t + hs
+        t = t_new
         y = y_new
         yp = K[2].copy()                # stiffly accurate: consistent y' at t
         ts.append(t); ys.append(y.copy())
@@ -411,7 +404,7 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
         else:
             jac_current = False
 
-    if status == 0 and (t - t1) * s < -1e-12:
+    if status == 0 and t != t1:
         status, message = -1, R._ODE_MESSAGES[-2]
 
     ts = np.array(ts)
@@ -419,18 +412,8 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
     out = dict(t=ts, y=ys, nstep=nstep, nrej=nrej, nfev=prob.nfev,
                njev=prob.njev, nlu=prob.nlu, status=status, message=message,
                success=status >= 0)
-    if ev_funcs is not None:
-        out["t_events"] = [np.array(te) for te in t_events]
-        out["y_events"] = [np.array(ye).reshape(-1, n) for ye in y_events]
-    if records is not None and len(records) > 0:
-        sol = R._make_dense(records, n)      # collocation poly of K — reused
-        out["sol"] = sol
-        if t_eval is not None:
-            te = np.asarray(t_eval, dtype=float)
-            out["t"] = te
-            out["y"] = sol(te)
-    elif t_eval is not None:
-        te = np.asarray(t_eval, dtype=float)
-        out["t"] = te
-        out["y"] = np.full((n, te.size), np.nan)
+    if tracker is not None:
+        tracker.output(out, n)
+    if records is not None:                 # collocation poly of K, reused
+        R._interpolated_output(out, records, n, y0, t0, t1, t_eval)
     return out

@@ -242,6 +242,14 @@ place). The last is what makes the large-`n` cost scale sensibly.
 * Event detection (`events=`) is supported, matching SciPy: each event is a
   callable `g(t, y)` with optional `terminal` (`bool` / count) and `direction`
   attributes; crossings are root-found on the dense output and returned in
-  `t_events` / `y_events` (a terminal event stops with `status=1`).
+  `t_events` / `y_events` (a terminal event stops with `status=1`). A zero
+  exactly at `t0` counts, as in SciPy; give the event a `direction` if a
+  trajectory that starts on it should not stop there. Unlike SciPy, a zero that
+  falls on the end of a step is recorded once, not twice.
+* `t_eval` must be sorted and lie inside `t_span`. Only the points the
+  integration reached come back, so after a terminal event `res.t` is shorter
+  than `t_eval`.
+* The state is real. A complex `y0` raises `NotImplementedError`; integrate the
+  real and imaginary parts.
 * The differentiable layer is **fixed-mesh** (the mesh keeps `theta → y`
   smooth); the adaptive solver is the non-differentiable `solve_ivp`.

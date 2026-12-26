@@ -503,3 +503,112 @@ def test_event_direction_filter():
     assert r_up.t_events[0].size == 0
     assert r_dn.t_events[0].size == 1
     assert abs(r_dn.t_events[0][0] - np.log(2)) < 1e-7
+
+
+# --- steps, events and output times against SciPy ----------------------------
+
+@pytest.mark.parametrize("span", [1e3, 1.0, 1e-6, 1e-12, 1e-15])
+def test_time_unit_does_not_matter(span):
+    """The step floor was absolute (1e-12), so an integration over a
+    picosecond stopped after one step, or never took one."""
+    r = po.solve_ivp(lambda t, y: -y / span, (0.0, span), [1.0],
+                     rtol=1e-8, atol=1e-10)
+    assert r.success
+    assert r.t[-1] == span
+    assert r.y[0, -1] == pytest.approx(np.exp(-1), abs=1e-6)
+
+
+def test_last_step_lands_on_the_end_of_an_offset_span():
+    t0, t1 = 1.0, 1.0 + 1e-9
+    r = po.solve_ivp(lambda t, y: [1e9], (t0, t1), [0.0])
+    assert r.success and r.t[-1] == t1
+    assert r.y[0, -1] == pytest.approx((t1 - t0) * 1e9, rel=1e-6)
+
+
+def _clock(t, y):
+    return [1.0]
+
+
+@pytest.mark.parametrize("zero", [0.0, 0.7, 1.0, 2.0])
+def test_event_zero_on_a_step_boundary_is_recorded_once(zero):
+    """At the start (0), inside a step (0.7), between two steps (1) and at
+    the end (2). The first, third and fourth used to be missed."""
+    r = po.solve_ivp(_clock, (0.0, 2.0), [0.0], events=lambda t, y: t - zero,
+                     first_step=0.5, max_step=0.5)
+    np.testing.assert_allclose(r.t_events[0], [zero], atol=1e-12)
+
+
+def test_direction_excludes_a_zero_at_the_start():
+    """How to leave the launch out of "it hit the ground"."""
+    ground = lambda t, y: y[0]
+    ground.direction = -1.0
+    r = po.solve_ivp(lambda t, y: [y[1], -9.81], (0.0, 3.0), [0.0, 9.81],
+                     events=ground, rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(r.t_events[0], [2.0], atol=1e-6)
+
+
+def test_terminal_event_on_a_step_boundary_stops():
+    ev = lambda t, y: y[0] - 1.0
+    ev.terminal = True
+    r = po.solve_ivp(_clock, (0.0, 3.0), [0.0], events=ev,
+                     first_step=0.5, max_step=0.5)
+    assert r.status == 1
+    assert r.t[-1] == pytest.approx(1.0, abs=1e-9)
+
+
+def test_nothing_is_reported_past_a_terminal_event():
+    """Neither output times nor other events of the step that ended it."""
+    sp = pytest.importorskip("scipy.integrate")
+    fall = lambda t, y: np.array([y[1], -9.81])
+    hit = lambda t, y: y[0]
+    hit.terminal = True
+    hit.direction = -1
+    below = lambda t, y: y[0] + 0.5
+    kw = dict(t_eval=np.linspace(0, 5, 51), events=[hit, below])
+    r = po.solve_ivp(fall, (0, 5), [10.0, 0.0], **kw)
+    s = sp.solve_ivp(fall, (0, 5), [10.0, 0.0], method="Radau", **kw)
+    np.testing.assert_allclose(r.t, s.t)
+    assert r.y.shape == s.y.shape and r.y[0].min() >= 0.0
+    assert r.t_events[1].size == 0
+
+
+def test_t_eval_is_truncated_where_the_integration_stopped():
+    """y' = y^2 blows up at t = 1; output beyond it was extrapolated."""
+    r = po.solve_ivp(lambda t, y: y ** 2, (0, 2), [1.0],
+                     t_eval=np.linspace(0, 2, 21))
+    assert not r.success
+    assert r.t.size == r.y.shape[1] < 21
+    assert r.t[-1] <= 1.0 + 1e-6
+
+
+@pytest.mark.parametrize("t_eval", [[0, 1, 9.0], [-1.0, 0, 1], [1, 0.5, 0.2], [[0, 1]]])
+def test_bad_t_eval_raises(t_eval):
+    with pytest.raises(ValueError, match="t_eval"):
+        po.solve_ivp(lambda t, y: -y, (0, 2), [1.0], t_eval=t_eval)
+
+
+def test_complex_state_is_refused():
+    """The imaginary part used to be dropped."""
+    with pytest.raises(NotImplementedError, match="complex"):
+        po.solve_ivp(lambda t, y: 1j * y, (0, 1), np.array([1 + 0j]))
+
+
+def test_zero_length_span_returns_the_start():
+    r = po.solve_ivp(lambda t, y: -y, (1.0, 1.0), [3.0], t_eval=[1.0],
+                     dense_output=True)
+    assert r.success
+    np.testing.assert_array_equal(r.y, [[3.0]])
+    assert r.sol(1.0)[0] == 3.0
+
+
+@pytest.mark.parametrize("cap", [1e-6, 1e-10, 1e-12])
+def test_small_mass_entry_is_not_an_algebraic_row(cap):
+    """C V' = -V/R with C in farads. Below an absolute 1e-9 the row was taken
+    for an algebraic one and V(0) replaced by the solution of V/R = 0. The
+    second row keeps the other class: V_c = V is algebraic."""
+    tau = 1e-6
+    r = po.solve_ivp(lambda t, y: [-y[0] * cap / tau, y[0] - y[1]], (0.0, tau),
+                     [1.0, 1.0], mass=np.diag([cap, 0.0]), rtol=1e-7, atol=1e-9)
+    assert r.success
+    np.testing.assert_allclose(r.y[:, 0], [1.0, 1.0])
+    np.testing.assert_allclose(r.y[:, -1], np.exp(-1), atol=1e-5)
