@@ -67,11 +67,11 @@ res.p           # ≈ [π]
 ### Differences from SciPy
 
 - **Mesh.** `adaptive=True` (default, like SciPy) refines the mesh to meet
-  `tol`. `adaptive=False` solves the mesh you pass as-is — fast and
-  predictable, and the mode the differentiable frontends use internally (a
-  fixed mesh keeps `θ ↦ y` smooth). It stops on the size of the Newton step
-  relative to each state. The adaptive mode stops where SciPy does, and
-  SciPy's criterion has an absolute part, so give it a solution of order one.
+  `tol`, with [another error measure](#adaptive-mesh-refinement): the answer is
+  as accurate for a solution of `1e-9` as for one of order one. `adaptive=False`
+  solves the mesh you pass as-is — fast and predictable, and the mode the
+  differentiable frontends use internally (a fixed mesh keeps `θ ↦ y` smooth).
+  It stops on the size of the Newton step relative to each state.
 - **`verbose`** mirrors SciPy: `1` prints a one-line termination report, `2`
   also prints per-iteration mesh-refinement progress.
 - **Solver (`method`).** `method="newton"` (default) runs a **modified
@@ -123,9 +123,7 @@ J = jax.jacobian(lambda l: pj.solve_bvp(fun, bc, x, y0, theta=l).y[0])(1.0)
 If the collocation system has no solution at `theta`, or Newton cannot reach it
 from the guess `y`, the layer raises an error: past `λ ≈ 3.51` the Bratu problem
 above does. `tol` is relative to the size of each state, so the answer does not
-depend on units. That holds for `method="newton"`; `method="ipm"` compares the
-residual itself with `tol`, so states much smaller than one need a smaller `tol`
-or other units.
+depend on units.
 
 The PyTorch frontend mirrors this exactly:
 
@@ -210,19 +208,31 @@ res = pounce.solve_bvp(fun, bc, x, y0, adaptive=False)            # fixed mesh
 `bc_tol` bounds the boundary residuals and defaults to `tol`. If the mesh meets
 `tol` but the boundary conditions cannot be met to `bc_tol`, `status` is 3.
 
-Each round: solve on the current mesh (to round-off), estimate the relative
-RMS residual of the continuous solution per interval with a 5-point Lobatto
-quadrature at the *superconvergent* Gauss points `x_mid ± ½h√(3/7)`, insert
-nodes where it exceeds `tol` (one node, or two if it's >100× over), and
-re-solve warm-started off the previous solution. This is a faithful port of
-SciPy's estimator and refinement rule, so it reproduces SciPy's mesh
-sequence essentially node-for-node:
+Each round: solve on the current mesh, estimate the relative RMS residual of
+the continuous solution per interval with a 5-point Lobatto quadrature at the
+*superconvergent* Gauss points `x_mid ± ½h√(3/7)`, insert nodes where it exceeds
+`tol` (one node, or two if it's >100× over), and re-solve warm-started off the
+previous solution. If a mesh is too coarse for the discretized equations to have
+a solution, or for Newton to find it, finer ones are tried.
 
-| problem | SciPy nodes | pounce nodes | solution agreement |
-| --- | --- | --- | --- |
-| `y''+y=0` | 6 → 31 | 6 → 31 | 1e-16 |
-| Bratu | 5 → 29 | 5 → 29 | 6e-17 |
-| `y''=-|y|` (kink) | 11 → 58 | 11 → 58 | 9e-16 |
+This is SciPy's estimator and refinement rule with one difference. SciPy divides
+the residual `y' - f` by `1 + |f|`. The `1` is in the units of `y` per unit of
+`x`, so a small solution is accepted on almost any mesh, and a large one is
+refined wherever `f` crosses zero. Here the `1` is replaced, for each state, by
+twice the average of `|f|` or, if smaller, of `|y|` per length of the interval.
+The mesh and the accuracy are then the same in all units. For
+`y'' = 1.5 y² / s`, `y(0) = 4s`, `y(1) = s` with `tol=1e-6`, from 11 nodes:
+
+| size `s` | SciPy nodes | SciPy error | pounce nodes | pounce error |
+| --- | --- | --- | --- | --- |
+| `1e-6` | 11 | 1e-4 | 73 | 7e-9 |
+| `1e-3` | 18 | 2e-6 | 73 | 7e-9 |
+| `1` | 89 | 3e-9 | 73 | 7e-9 |
+| `1e6` | 93 | 2e-9 | 73 | 7e-9 |
+
+(error relative to `max|y|`; both report success in every row). For problems of
+order one the meshes are as large as SciPy's on average, but not the same node
+for node.
 
 Adaptive is **numpy-only** — the differentiable `pounce.jax` /
 `pounce.torch` paths are always fixed-mesh, because a parameter-dependent

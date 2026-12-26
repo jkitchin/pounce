@@ -77,6 +77,30 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- `solve_qp`, `solve_socp`, their batched forms, `QpFactorization` and the CLI's
+  convex solver no longer lose accuracy when the objective is tiny in its units.
+  With `x` in small units the answer was wrong by up to its own size under
+  `optimal`, and with `x` in large units, or an objective of about 1e-12, the
+  solve ended at the iteration limit. A problem whose objective is below about
+  0.1 is now solved in its natural units and converted back. Others are solved
+  as before, bit for bit.
+- `QpFactorization.solve` returns `numerical_failure` for a problem of another
+  shape, as documented. With fewer rows than the captured one it panicked.
+- The adaptive `solve_bvp` is as accurate for a small solution as for one of order
+  one. It used SciPy's error measure, which has an absolute part: at 1e-6 the
+  answer could be right to four digits where six were asked for, and further
+  down to none, with `success=True`. In large units it used more nodes than
+  needed. The mesh and the accuracy are now the same in all units. The meshes
+  are no longer SciPy's node for node, but as large on average.
+- The adaptive `solve_bvp` goes on to finer meshes when the first is too coarse for
+  the discretized equations to be solved. It gave up on problems that SciPy
+  solves.
+- `solve_bvp` shortens a Newton step that overshoots to where the linear solve
+  overflows. It raised a `RuntimeError`.
+- `method="ipm"` in `solve_bvp`, `pounce.jax.solve_bvp` and
+  `pounce.torch.solve_bvp` no longer depends on units. It returned a zero guess as
+  the solution when the solution was small. It also stops after 500 iterations on
+  a problem without a solution, instead of 3000.
 - `solve_bvp_constrained` no longer depends on units. In small units it returned
   the initial guess with status 0, even with bounds that no solution meets, and
   in large ones it ended with status 4 or 5 at the solution. The problem is now
@@ -155,8 +179,8 @@ changes.
   `NotImplementedError` where its imaginary part was dropped.
 - `solve_bvp` ignored `bc_tol` unless `adaptive=False`. It also failed where
   the slopes are large (a thin boundary layer, or `x` in small units), because
-  it asked for a residual below round-off. It now uses SciPy's criterion. One
-  consequence is that a resonant problem with no solution returns status 0, as
+  it asked for a residual below round-off. It now asks for one relative to the
+  size of the terms. One consequence is that a resonant problem with no solution returns status 0, as
   it does in SciPy, where it returned status 4.
 - `minimize`, `find_critical_points` and `trf_minimize` accept an objective
   that returns a one-element array. Under NumPy 2.5 every evaluation failed.

@@ -138,6 +138,27 @@ def _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol):
     return _Newton.apply
 
 
+def _ipm_units(fun, bc, x, n, m, k, uses_p, theta, z0):
+    """``(unit, row)`` of :func:`pounce.bvp._units.predicted_flat_units`."""
+    from ..bvp._units import predicted_flat_units
+
+    nfun, nbc = _core._make_normalized(
+        fun, bc, theta=torch.as_tensor(theta).detach(), uses_p=uses_p
+    )
+
+    def host(fn):
+        def call(*args):
+            with torch.no_grad():
+                out = fn(*(torch.as_tensor(a, dtype=torch.float64) for a in args))
+            return out.detach().cpu().numpy()
+        return call
+
+    units = predicted_flat_units(
+        host(nfun), host(nbc), x.numpy(), n, m, k, z0.detach().cpu().numpy()
+    )
+    return tuple(torch.as_tensor(u, dtype=torch.float64) for u in units)
+
+
 def solve_bvp(
     fun, bc, x, y, p=None, theta=None, *, tol=1e-8, options=None, method="newton",
 ):
@@ -171,8 +192,8 @@ def solve_bvp(
 
     def g(z, th):
         nfun, nbc = _core._make_normalized(fun, bc, theta=th, uses_p=uses_p)
-        Y, pp = _core.unpack_z(z, n, m)
-        return _core.collocation_residual(nfun, nbc, x, Y, pp, _cat)
+        Y, pp = _core.unpack_z(unit * z, n, m)
+        return row * _core.collocation_residual(nfun, nbc, x, Y, pp, _cat)
 
     z0 = _core.pack_z(y, p0, _cat)
     cl = torch.zeros(N, dtype=torch.float64)
@@ -186,8 +207,11 @@ def solve_bvp(
         solve_root = _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol)
         z_star = solve_root(theta)
     elif method == "ipm":
-        z_star = _pounce_solve(
-            theta, f=f, g=g, x0=z0, n=N, m=N, cl=cl, cu=cu, options=opts,
+        # The interior-point method compares residuals with a fixed tolerance,
+        # so it is given a system in units in which they are of order one.
+        unit, row = _ipm_units(fun, bc, x, n, m, k, uses_p, theta, z0)
+        z_star = unit * _pounce_solve(
+            theta, f=f, g=g, x0=z0 / unit, n=N, m=N, cl=cl, cu=cu, options=opts,
         )
     else:
         raise ValueError(f"unknown method {method!r}; use 'newton' or 'ipm'.")

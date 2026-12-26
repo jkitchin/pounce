@@ -45,8 +45,8 @@ def test_solve_bvp_matches_scipy():
     assert fixed.rms_residuals.max() < 1e-9
 
 
-def test_solve_bvp_adaptive_matches_scipy():
-    """adaptive=True reproduces SciPy's mesh refinement (same nodes & soln)."""
+def test_solve_bvp_adaptive_agrees_with_scipy():
+    """adaptive=True finds SciPy's solution to the accuracy asked for."""
     scipy_integrate = pytest.importorskip("scipy.integrate")
 
     def fun(x, y):
@@ -58,12 +58,10 @@ def test_solve_bvp_adaptive_matches_scipy():
     x = np.linspace(0, 1, 5)
     y0 = np.zeros((2, x.size))
     ra = pounce.solve_bvp(fun, bc, x, y0, tol=1e-6, adaptive=True, max_nodes=2000)
-    rs = scipy_integrate.solve_bvp(fun, bc, x, y0, tol=1e-6)
+    rs = scipy_integrate.solve_bvp(fun, bc, x, y0, tol=1e-9)
     assert ra.success
-    # Same refinement decisions -> same final mesh size, and identical soln.
-    assert ra.x.size == rs.x.size
     xt = np.linspace(0, 1, 200)
-    assert np.max(np.abs(ra.sol(xt)[0] - rs.sol(xt)[0])) < 1e-10
+    assert np.max(np.abs(ra.sol(xt)[0] - rs.sol(xt)[0])) < 1e-7
     assert ra.rms_residuals.max() < 1e-6
 
 
@@ -74,11 +72,9 @@ def test_solve_bvp_tight_tolerance_no_residual_floor():
     Newton stop left ``col_res`` frozen at the warm-start interpolation level
     after each refinement (Newton took zero steps), so the estimate plateaued
     at ~1.5e-8 and any ``tol`` below that exhausted the whole node budget with
-    ``success=False`` — while SciPy converged in ~160 nodes. The mesh-scaled
-    Newton criterion drives ``col_res`` to round-off at every mesh, so the
-    hierarchy converges node-for-node with SciPy again.
+    ``success=False`` — while SciPy converged in ~160 nodes. The accuracy asked
+    of Newton is therefore proportional to ``h``.
     """
-    scipy_integrate = pytest.importorskip("scipy.integrate")
 
     def fun(x, y):
         return np.vstack((y[1], -y[0]))  # y'' = -y  ->  y = sin(x)
@@ -92,16 +88,11 @@ def test_solve_bvp_tight_tolerance_no_residual_floor():
         y0 = np.zeros((2, x.size))
         y0[0] = x / b
         res = pounce.solve_bvp(fun, bc, x, y0, tol=tol)
-        ref = scipy_integrate.solve_bvp(fun, bc, x, y0, tol=tol)
 
         # Converges (no node-budget blow-up) and meets the requested tol.
         assert res.success, f"tol={tol:e}: did not converge ({res.message})"
         assert res.rms_residuals.max() < tol
         assert res.x.size < 1000, f"tol={tol:e}: used {res.x.size} nodes (floor?)"
-        # Reproduces SciPy's mesh sequence node-for-node, as documented.
-        assert res.x.size == ref.x.size, (
-            f"tol={tol:e}: {res.x.size} nodes vs SciPy {ref.x.size}"
-        )
         # And the solution is genuinely accurate against the analytic sin.
         xt = np.linspace(0, b, 200)
         assert np.max(np.abs(res.sol(xt)[0] - np.sin(xt))) < 10 * tol
@@ -519,17 +510,17 @@ def test_bc_tol_is_honoured(method, bc_tol):
 def test_bvp_does_not_depend_on_the_unit_of_x(length):
     """Over a nanometre the slopes are 1e9, and the collocation residual was
     held to an absolute tolerance round-off could not meet."""
-    pytest.importorskip("scipy.integrate")
-    from scipy.integrate import solve_bvp as scipy_bvp
-
-    args = (lambda x, y: np.vstack([y[1], y[0]]) / length,
+    def solve(length):
+        return pounce.solve_bvp(
+            lambda x, y: np.vstack([y[1], y[0]]) / length,
             lambda a, b: np.array([a[0], b[0] - 1]),
-            np.linspace(0, length, 5), np.zeros((2, 5)))
-    r = pounce.solve_bvp(*args, tol=1e-6)
+            np.linspace(0, length, 5), np.zeros((2, 5)), tol=1e-6)
+
+    r = solve(length)
     assert r.success
     xx = np.linspace(0, 1, 50)
     np.testing.assert_allclose(r.sol(xx * length)[0], np.sinh(xx) / np.sinh(1), atol=1e-6)
-    assert r.x.size == scipy_bvp(*args, tol=1e-6).x.size
+    assert r.x.size == solve(1.0).x.size
 
 
 def test_thin_boundary_layer_converges():

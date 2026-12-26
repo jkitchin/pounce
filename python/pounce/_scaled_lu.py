@@ -56,9 +56,9 @@ class ScaledLU:
 
     def row_sizes(self, x):
         """``|J| |x|``: the size of the terms each row adds up."""
-        out = np.zeros(self._n)
-        np.add.at(out, self._rows, np.abs(self._vals) * np.abs(x)[self._cols])
-        return out
+        return np.bincount(
+            self._rows, np.abs(self._vals) * np.abs(x)[self._cols], minlength=self._n
+        )
 
     # J^-1 = C (R J C)^-1 R, and the transpose swaps the two scalings.
     def solve(self, b):

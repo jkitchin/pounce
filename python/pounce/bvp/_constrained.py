@@ -31,10 +31,10 @@ from __future__ import annotations
 import numpy as np
 
 from .._pounce import Problem
-from .._scaled_lu import ScaledLU
 from . import _core
 from ._jac import CollocationJacobian, _FD_EPS
 from ._solve import BVPResult, _make_spline, _ipm_status, _TERMINATION_MESSAGES
+from ._units import in_units, off_by, predict, unit
 
 
 def _broadcast_bounds(b, length):
@@ -194,42 +194,6 @@ class _ConstrainedBvpNlp:
 _BOUND_INF = 1e19
 
 
-def _unit(size):
-    """The power of two nearest ``size``; one where it is within a factor of a
-    hundred of one (or not a size at all), so that an ordinary problem is solved
-    as it was written."""
-    size = np.asarray(size, dtype=np.float64)
-    usable = np.isfinite(size) & (size > 0)
-    size = np.where(usable, size, 1.0)
-    return np.where(
-        (size > 1e-2) & (size < 1e2), 1.0, np.exp2(np.round(np.log2(size)))
-    )
-
-
-def _least_norm_step(rows, cols, vals, R, N):
-    """The smallest ``dz`` with ``J dz = -R``, in the units ``J`` suggests.
-
-    ``J`` may have fewer rows than columns. Its equilibration supplies the norm,
-    so the step does not favour a variable for being written in small units.
-    """
-    nr = R.shape[0]
-    k_rows = np.concatenate([rows + N, cols, np.arange(N + nr)])
-    k_cols = np.concatenate([cols, rows + N, np.arange(N + nr)])
-    a = np.abs(vals)
-    r, c = np.ones(nr), np.ones(N)
-    for _ in range(10):
-        b = a * r[rows] * c[cols]
-        big_r, big_c = np.zeros(nr), np.zeros(N)
-        np.maximum.at(big_r, rows, b)
-        np.maximum.at(big_c, cols, b)
-        r /= np.sqrt(np.where(big_r > 0, big_r, 1.0))
-        c /= np.sqrt(np.where(big_c > 0, big_c, 1.0))
-    v = vals * r[rows] * c[cols]
-    lu = ScaledLU(N + nr, k_rows, k_cols)
-    lu.factor(np.concatenate([v, v, np.ones(N), np.full(nr, -1e-12)]))
-    return c * lu.solve(np.concatenate([np.zeros(N), -R * r]))[:N], c
-
-
 class _Scaling:
     """Units for the states, the parameters and the rows of the program.
 
@@ -253,12 +217,7 @@ class _Scaling:
             path = lambda x, Y, p: np.asarray(npath(x, W * Y, wp * p)) * rq[:, None]  # noqa: E731
         if objective is not None:
             obj = lambda Y, p: rf * float(objective(W * Y, wp * p))  # noqa: E731
-        return (
-            lambda x, Y, p: np.asarray(nfun(x, W * Y, wp * p), dtype=np.float64) / W,
-            lambda a, b, p: np.asarray(nbc(w * a, w * b, wp * p), dtype=np.float64) * rb,
-            path,
-            obj,
-        )
+        return (*in_units(nfun, nbc, w, wp, rb), path, obj)
 
 
 def solve_bvp_constrained(
@@ -405,78 +364,24 @@ def solve_bvp_constrained(
             c_, J_, n, m, k, q,
         )
 
-    def sizes(z):
-        a = np.abs(z)
-        return np.concatenate([a[: n * m].reshape(n, m).max(axis=1), a[n * m :]])
-
     def rescale(size, z):
         """Units for variables of the given ``size``, with the rows and the
         objective measured by their derivatives at ``z``."""
-        w, wp = _unit(size[:n]), _unit(size[n:])
+        w, wp = unit(size[:n]), unit(size[n:])
         sc = _Scaling(w, wp, np.ones(bc_len), np.ones(q))
         nlp = build(sc)
         rows, _ = nlp.jacobianstructure()
         zs = z / sc.flat(m)
         big = np.zeros(m_con)
         np.maximum.at(big, rows, np.abs(nlp.jacobian(zs)))
-        sc.rb = 1.0 / _unit(big[n_eq - bc_len : n_eq])
-        sc.rq = 1.0 / _unit(big[n_eq:].reshape(q, m).max(axis=1)) if q else sc.rq
-        sc.rf = 1.0 / float(_unit(np.max(np.abs(nlp.gradient(zs)))))
+        sc.rb = 1.0 / unit(big[n_eq - bc_len : n_eq])
+        sc.rq = 1.0 / unit(big[n_eq:].reshape(q, m).max(axis=1)) if q else sc.rq
+        sc.rf = 1.0 / float(unit(np.max(np.abs(nlp.gradient(zs)))))
         return sc
-
-    def predict(z):
-        """``(size, z + dz)``: how large each state and parameter is where the
-        linearized equations hold.
-
-        A guess need not know: it is often zero, or one in the wrong units.
-        """
-        size = sizes(z)
-        size = np.where(size > 0, size, 1.0)
-        target = z
-        for _ in range(3):
-            for grow in (1.0, 1e4, 1e8, 1e12):
-                # Exact units, not `_unit`: only a derivative is wanted here, and
-                # its difference step has to show against the constants of `bc`.
-                sc = _Scaling(size[:n] * grow, size[n:] * grow, np.ones(bc_len),
-                              np.ones(0))
-                f_, b_, _, _ = sc.callables(nfun, nbc, None, None)
-                jac = CollocationJacobian(f_, b_, x, n, m, k, bc_len=bc_len)
-                flat = sc.flat(m)
-                R = _core.residual_of_z(z / flat, f_, b_, x, n, m, k, np.concatenate)
-                Y_, p_ = _core.unpack_z(z / flat, n, m)
-                vals = jac.values(Y_, p_)
-                rows, cols = jac.structure()
-                big = np.zeros(n_eq)
-                np.maximum.at(big, rows, np.abs(vals))
-                if not np.any((big == 0) & (R != 0)):
-                    break
-            if not (np.all(np.isfinite(R)) and np.all(np.isfinite(vals))):
-                break
-            try:
-                step, unit = _least_norm_step(rows, cols, vals, R, N)
-            except (RuntimeError, ValueError):
-                break
-            target = z + flat * step
-            if not np.all(np.isfinite(target)):
-                target = z
-                break
-            # A variable that comes out zero is given the size its neighbours
-            # imply, through the units the Jacobian relates them by.
-            unit = sizes(flat * unit)
-            new = sizes(target)
-            new = np.maximum(new, 1e-6 * unit * np.max(new / unit))
-            if not np.any(new > 0):
-                break
-            new = np.where(new > 0, new, size)
-            done = np.all(np.abs(np.log(new / size)) < 1.0)
-            size = new
-            if done:
-                break
-        return size, target
 
     z0 = _core.pack_z(y, p0, np.concatenate)
     with np.errstate(all="ignore"):
-        size, target = predict(z0)
+        size, target = predict(nfun, nbc, x, n, m, k, bc_len, z0)
         sc = rescale(size, target)
     z_star, niter = z0, 0
     for _ in range(3):
@@ -498,8 +403,7 @@ def solve_bvp_constrained(
         niter += int(info.get("iter_count", 0))
         # The prediction is a linearization. Where the answer turns out far from
         # it, the tolerances meant something else: go on in the right units.
-        found = sizes(z_star)
-        off = (found > 0) & (np.abs(np.log10(np.where(found > 0, found, 1.0) / size)) > 2)
+        found, off = off_by(size, z_star, n, m)
         if not (np.any(off) and np.all(np.isfinite(z_star))):
             break
         size = np.where(off, found, size)

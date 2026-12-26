@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from pounce import solve_bvp_constrained
-from pounce.bvp import _constrained
+from pounce.bvp import _units
 
 T = np.linspace(0.0, 1.0, 41)
 Z = np.zeros((2, T.size))
@@ -99,8 +99,8 @@ def test_multipliers_come_back_in_the_callers_units(s):
 
 
 def test_an_ordinary_problem_is_solved_as_written():
-    np.testing.assert_array_equal(_constrained._unit([0.0, np.inf, 0.02, 1.0, 50.0]), 1.0)
-    np.testing.assert_array_equal(_constrained._unit([1e-3, 1e3]), [2.0**-10, 2.0**10])
+    np.testing.assert_array_equal(_units.unit([0.0, np.inf, 0.02, 1.0, 50.0]), 1.0)
+    np.testing.assert_array_equal(_units.unit([1e-3, 1e3]), [2.0**-10, 2.0**10])
 
 
 def test_a_guess_the_prediction_cannot_use():
