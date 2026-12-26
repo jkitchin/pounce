@@ -124,8 +124,22 @@ impl BarrierCone for PowerCone {
     }
 
     fn in_primal_cone(&self, point: &[f64], tol: f64) -> bool {
-        let (_, y, z) = (point[0], point[1], point[2]);
-        y > tol && z > tol && self.psi(point) > tol * (1.0 + y.abs() + z.abs())
+        // The margin is measured on the degree-1 slack `y^α z^{1−α} − |x|`, as
+        // the dual test below measures `bound − |u|`, not on the degree-2 `ψ`.
+        // The driver's tolerance is an absolute number (μ-relative, at most
+        // 1e-12), and on a Farkas ray the slack shrinks like τ. `ψ` shrinks
+        // like τ², so it fell below that floor at `s ~ 1e-6`, every trial step
+        // read as leaving the cone, the step length backtracked to zero and an
+        // infeasible model ended `NumericalFailure`, or `OptimalInaccurate`
+        // near the threshold, instead of `PrimalInfeasible`. The exponential
+        // cone's `ψ` is degree 1 and never had the problem. `ψ > 0` is still
+        // required, so the barrier is finite wherever this holds.
+        let (x, y, z) = (point[0], point[1], point[2]);
+        if y <= tol || z <= tol || self.psi(point) <= 0.0 {
+            return false;
+        }
+        let bound = y.powf(self.alpha) * z.powf(1.0 - self.alpha);
+        bound - x.abs() > tol * (1.0 + x.abs())
     }
 
     fn in_dual_cone(&self, point: &[f64], tol: f64) -> bool {

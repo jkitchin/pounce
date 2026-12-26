@@ -10,14 +10,19 @@
 //! off along a direction the matrix does not determine (length 14, right after
 //! one of length 2.5e-7).
 //!
-//! THE RULE HAS TWO BRANCHES and each test reaches one. A noise match is
-//! refused when the step has almost no curvature, which `eigena2` needs, and
-//! accepted otherwise. Refusing every noise match also passes the first test,
-//! but `square_flowsheet_resto` on the L-BFGS leg then needs six attempts and
-//! 14,339 iterations instead of one attempt and 314 on x86_64. The second test
-//! is for that, and counts the rule's verdicts in the debug log, since that
-//! fixture's trajectory differs on arm64. Two narrower mistakes are caught
-//! elsewhere: refusing negative curvature by
+//! THE RULE BRANCHES and each test reaches one branch.
+//!
+//! - A noise match is refused when the step has almost no curvature, which
+//!   `eigena2` needs.
+//! - It is accepted when the step has curvature. Refusing every noise match
+//!   also passes the first test, but `square_flowsheet_resto` on the L-BFGS leg
+//!   then needs six attempts and 14,339 iterations instead of one attempt and
+//!   314 on x86_64. The second test is for that, and counts the rule's verdicts
+//!   in the debug log, since that fixture's trajectory differs on arm64.
+//! - It is accepted when the step is flat but the barrier supplies the
+//!   curvature it has (gh#1462). The third test is for that.
+//!
+//! Two narrower mistakes are caught elsewhere: refusing negative curvature by
 //! `issue884_promotion_gate_reads_the_answer.rs`, and refusing steps in a
 //! linear program by `issue_1183_fallback_keeps_the_better_answer.rs`.
 //!
@@ -201,5 +206,33 @@ fn a_noise_match_with_a_sound_step_is_still_accepted() {
     assert!(
         10 * refused < accepted,
         "{refused} noise matches refused against {accepted} accepted"
+    );
+}
+
+/// gh#1462: MacMPEC's `ex9.1.8` is linear except for its complementarity
+/// pairs, so the Hessian along its flat steps is tiny but not zero, and the
+/// rule refused steps that the barrier determines. Which steps meet a noise
+/// match depends on rounding, so this counts over 40 starts that differ by
+/// 1e-12. On x86_64, 14 of them stopped at the acceptable level when the
+/// barrier was not looked at, 3 without the rule, and none now.
+#[test]
+fn a_flat_step_that_the_barrier_determines_is_accepted() {
+    let dir = scratch("barrier");
+    let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures_mpcc/ex9_1_8.nl");
+    let failures: Vec<String> = (0..40)
+        .filter_map(|k| {
+            let push = format!("bound_push={}", 0.01 * (1.0 + f64::from(k) * 1e-12));
+            let r = solve(&model, &dir, &[&push]);
+            let (s, obj) = (r.solution.status, r.solution.objective);
+            let ok = s == ApplicationReturnStatus::SolveSucceeded && (obj + 3.25).abs() <= 1e-6;
+            (!ok).then(|| format!("{push}: {s:?}, objective {obj}"))
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        failures.len() <= 4,
+        "{} of 40 starts:\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }

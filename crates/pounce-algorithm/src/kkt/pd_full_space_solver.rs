@@ -1978,11 +1978,16 @@ impl PdFullSpaceSolver {
     /// almost no curvature. On eigena2 one had length 14, right after one of
     /// length 2.5e-7.
     ///
-    /// Two kinds of step are left alone:
+    /// Three kinds of step are left alone:
     ///
     /// - One with clearly negative curvature. The right inertia promises
     ///   positive curvature along the constraints, not for a step that also
     ///   moves toward them.
+    /// - One whose curvature comes from the barrier (gh#1462). `Σ` is positive
+    ///   by construction, so where it outweighs the Hessian the curvature is
+    ///   positive whatever the inertia count says, and it determines the length
+    ///   of the step. eigena2 has no such term: all of its curvature is the
+    ///   Hessian's.
     /// - One the Hessian does not act on, as in any linear program. No
     ///   curvature says nothing there, and a long step does no harm where the
     ///   problem is linear.
@@ -2001,9 +2006,17 @@ impl PdFullSpaceSolver {
         if !flat {
             return false;
         }
-        let mut w_x = sol.x.make_new();
-        b.w.mult_vector(1.0, &*sol.x, 0.0, &mut *w_x);
-        w_x.amax() > 0.0
+
+        let mut tmp = sol.x.make_new_copy();
+        tmp.element_wise_multiply(b.sigma_x);
+        let mut barrier = tmp.dot(&*sol.x);
+        let mut s_tmp = sol.s.make_new_copy();
+        s_tmp.element_wise_multiply(b.sigma_s);
+        barrier += s_tmp.dot(&*sol.s);
+
+        b.w.mult_vector(1.0, &*sol.x, 0.0, &mut *tmp);
+        let hessian = tmp.dot(&*sol.x);
+        barrier <= hessian.abs() && tmp.amax() > 0.0
     }
 
     /// Curvature of the computed direction in the primal block —

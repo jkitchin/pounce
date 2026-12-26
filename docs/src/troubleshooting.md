@@ -945,7 +945,8 @@ when the count itself looks unreliable — too few negatives, a pivot feral
 had to floor, or a cluster of tiny pivots isolated from the rest — and
 leaves a surplus negative among graded small pivots to `δ_w`. Since
 [#1460](https://github.com/jkitchin/pounce/issues/1460) a count that is right
-by chance is caught too, if the step it gives has almost no curvature. The
+by chance is caught too, if the step it gives has almost no curvature and the
+bounds do not determine it. The
 recipe below is for what remains — it attacks the same degeneracy higher up, capping
 the null-direction step outright, and on some models that is still
 markedly faster.

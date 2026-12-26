@@ -128,11 +128,22 @@ changes.
   `convex_qp_share1b` under `mu_strategy=adaptive` with
   `expect_infeasible_problem=yes` are solved. No line of the fixture sweep
   moves at default options.
+- Second derivatives through the `pounce.torch` NLP solves (`solve`,
+  `solve_with_warm`, `vmap_solve`, `vmap_solve_parallel` and every solve method
+  of `TorchProblem`) could be wrong, with no error. On a projection onto a disk
+  with both constraints active, `torch.autograd.functional.hessian` was 0.32 off
+  and not symmetric, and 0.50 off on a default `TorchProblem`; `gradgradcheck`
+  failed. The backward now carries the multipliers' dependence on `p` as well as
+  that of `x*`, so derivatives of any order are right: the Hessian matches the
+  closed form to 1e-9. First derivatives are unchanged. A backward run with
+  `create_graph=True` uses the dense KKT solve even with `factor_reuse=True`,
+  because the held factor cannot be differentiated through.
 - A solve no longer takes a runaway step because an inertia count was right
   by chance (gh#1460). When many pivots are at rounding level, the count of
   negative eigenvalues is noise, and it was questioned only when it was wrong.
   Now a step that rests on such a count is refused if it has almost no curvature,
-  unless the problem is linear along it.
+  unless the problem is linear along it or the barrier supplies the curvature it
+  has (gh#1462).
   On `eigena2`, which stopped at the acceptable level for 142 of 1000 orders of
   its constraints, 2 are left. Other models rarely change: 1 of the 332 lines
   of the fixture sweep moves, by four iterations.
@@ -234,6 +245,16 @@ changes.
 - `mu_strategy=monotone` raises the barrier parameter to a `mu_target` above
   `mu_init`, as Ipopt does (#1454). It stayed at `mu_init` (0.1 by default),
   and the solve could not terminate.
+- An infeasible conic program with a power cone (`("pow", α)` in
+  `solve_socp`) is now reported `primal_infeasible`, with a verified
+  certificate. It ended `numerical_failure` even when it was far from
+  feasible. Just past the feasibility threshold it ended
+  `optimal_inaccurate` with `success=True`, at a point that violated the
+  cone by `1e-4`. The interior test of the power cone compared a
+  quantity that shrinks quadratically along the infeasibility ray with a
+  fixed tolerance, so the step length fell to zero before the certificate
+  was tight. Second-order and exponential cones were not affected. Feasible
+  power-cone programs solve as before.
 - `mu_target > 0` is no longer ignored on an LP, convex QP or convex QCQP
   (#1461). The CLI, and Pyomo through it, sent such a model to a convex
   engine, which does not read the option, and reported the optimum of the

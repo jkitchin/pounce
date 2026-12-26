@@ -306,6 +306,45 @@ factorizations.
 
 ---
 
+## MPCC: accepting barrier-determined steps ends MacMPEC `siouxfls` at the acceptable level (gh#1462)
+
+### What is wrong
+
+The gh#1460 rule refuses a flat step whose inertia count is noise. gh#1462
+exempts a step whose curvature comes from the barrier, which `ex9.1.8` and
+`ex9.1.10` need. On `siouxfls` the refusal happened to end in a strict solve,
+and the exemption takes that away.
+
+### How big
+
+x86_64, starts that differ in `bound_push` by a relative 1e-12. The objective is
+208.2579872 in every run.
+
+| start | rule without the exemption (446c64e8) | with it |
+|---|---|---|
+| 0 | Solved, 4915 iterations in all, 2 refusals | Acceptable, 4836 |
+| 1 | Solved, 4901, 2 refusals | Acceptable, 4876 |
+| 2 | Acceptable, 4972, no refusal | the same run |
+
+Three starts are too few to tell a real effect from chance. With the exemption
+no step is refused in any of them, so the runs are those from before gh#1460.
+The sweep in gh#1462 saw no move on `siouxfls` on arm64 when the rule came in.
+
+### What was tried
+
+Nothing specific. The refused step (iteration 972, barrier curvature 5e-12,
+Hessian 9e-13) is of the same kind as the ones on `ex9.1.8`, so the comparison
+that exempts one exempts the other.
+
+### How to tell whether a fix works
+
+`siouxfls` solves strictly from most perturbed starts, about 9 minutes each,
+while `a_flat_step_that_the_barrier_determines_is_accepted` and the `eigena2`
+test in `crates/pounce-cli/tests/issue_1460_noise_inertia_match.rs` stay green.
+Measurements: `dev-notes/issue-1460-noise-inertia-match.md`.
+
+---
+
 ## Convex presolve: dropping implied bounds makes `neos-3555904-turama` 2–2.7× slower (gh#1246)
 
 ### What is wrong
