@@ -78,10 +78,12 @@ def _make_newton_vjp(fun, bc, n, m, k, uses_p, tol, theta_ndim):
     exact zero.
     """
     import numpy as np
-    from ..bvp._jac import CollocationJacobian
-    from ..bvp._newton import newton_solve
+    from ..bvp._jac import CollocationJacobian, ad_blocks
+    from ..bvp._newton import (
+        NO_ROOT_HINT, STATUS_CONVERGED, newton_failure, newton_solve_scaled,
+    )
     from ..bvp._solve import ift_solve_lanes
-    from ._host import host_jit
+    from ._host import host_blocks, host_jit
     from ._ift import make_ift_root
 
     def residual_jax(z, theta, x):
@@ -89,7 +91,7 @@ def _make_newton_vjp(fun, bc, n, m, k, uses_p, tol, theta_ndim):
         Y, pp = _core.unpack_z(z, n, m)
         return _core.collocation_residual(nfun, nbc, x, Y, pp, jnp.concatenate)
 
-    # The host Newton loop and its finite-difference Jacobian evaluate fun /
+    # The host Newton loop and its Jacobian evaluate fun /
     # bc outside any enclosing jit trace; compile them once per solve, with
     # theta an argument rather than a baked-in constant, instead of
     # dispatching op by op (gh#1241).
@@ -101,26 +103,37 @@ def _make_newton_vjp(fun, bc, n, m, k, uses_p, tol, theta_ndim):
 
     fun_host = host_jit(_fun_th)
     bc_host = host_jit(_bc_th)
+    df_host, dbc_host = host_blocks(_fun_th, _bc_th)
 
     def _np_normalized(theta_np):
         nfun = lambda xx, YY, pp: np.asarray(fun_host(xx, YY, pp, theta_np),
                                              dtype=np.float64)
         nbc = lambda ya, yb, pp: np.asarray(bc_host(ya, yb, pp, theta_np),
                                             dtype=np.float64)
-        return nfun, nbc
+        blocks = ad_blocks(
+            nfun, nbc,
+            lambda xx, YY, pp: df_host(xx, YY, pp, theta_np),
+            lambda ya, yb, pp: dbc_host(ya, yb, pp, theta_np),
+        )
+        return nfun, nbc, *blocks
 
     def _host_newton(theta_np, x_np, z0_np):
         x_np = np.asarray(x_np, dtype=np.float64)
         z0_np = np.asarray(z0_np, dtype=np.float64)
-        nfun, nbc = _np_normalized(theta_np)
+        nfun, nbc, *blocks = _np_normalized(theta_np)
 
         def residual_fn(z):
             return _core.residual_of_z(z, nfun, nbc, x_np, n, m, k, np.concatenate)
 
-        jac = CollocationJacobian(nfun, nbc, x_np, n, m, k)
-        z_star, _it, _ok, _rn = newton_solve(
+        jac = CollocationJacobian(nfun, nbc, x_np, n, m, k, *blocks)
+        z_star, _it, status, rnorm = newton_solve_scaled(
             residual_fn, jac, z0_np, n, m, k, tol=float(tol),
         )
+        # The solution object has no status, and both z* and its derivative
+        # mean nothing where R(z*) != 0.
+        if status != STATUS_CONVERGED:
+            raise newton_failure("pounce.jax.solve_bvp", status, rnorm,
+                                 NO_ROOT_HINT)
         return np.asarray(z_star, dtype=np.float64)
 
     def _host_lin(z_star_np, theta_np, x_np, v_np, transpose):
@@ -188,7 +201,10 @@ def solve_bvp(
         is passed as a single callback argument); structured pytree ``theta``
         is only supported on ``method="ipm"``.
     tol : float
-        pounce convergence tolerance.
+        Convergence tolerance. ``method="newton"`` applies it to the last step,
+        relative to the largest magnitude each state takes on the mesh.
+        ``method="ipm"`` applies it to the residual in the units of ``y``, so
+        states much smaller than one need a smaller ``tol`` or other units.
     options : dict or None
         Extra pounce options.
     second_order : bool

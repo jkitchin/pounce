@@ -77,6 +77,33 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- Derivatives of an optimization no longer depend on its units. The active set
+  was read off with a fixed threshold on the multipliers (1e-7 in
+  `QpSensitivity`, 1e-6 in the JAX and PyTorch NLP layers), but an
+  interior-point solve leaves an inactive constraint a multiplier too. With the
+  objective a thousand times larger, 9 of 12 random models gave a wrong gradient
+  with no error. A constraint now counts as active when a Newton step towards
+  complementarity takes it to its bound. This covers `QpSensitivity` with its
+  `ReducedHessian`, and `solve`, `solve_with_warm`, `vmap_solve_parallel`,
+  `JaxProblem` and `TorchProblem`. `active_tol` in `QpSensitivity` is now
+  relative, and the set does not change with `tol`.
+- `QpSensitivity` steps were wrong for `x` in small units, because its
+  regularization of 1e-10 was larger than the curvature. The system is now
+  scaled first. `ill_conditioned` can be read before any step is taken, and
+  `kkt_cond_estimate` describes the scaled system.
+- `odeint`, `daeint` and `solve_bvp` in `pounce.jax` and `pounce.torch` gave wrong
+  values and gradients, with no error, for states of about 1e-6 and below, and
+  failed for states of about 1e9 and above. Convergence is now judged relative to
+  the size of each state, and the Jacobians are exact.
+- `pounce.jax.solve_bvp`, `pounce.torch.solve_bvp` and `daeint` raise an error
+  when Newton does not converge. They returned the last iterate, so a problem
+  with no solution came back as solved.
+- `pounce.solve_bvp` returned a zero guess as the solution when the solution was
+  small. It now takes a step before testing, as SciPy does. With
+  `adaptive=False` it also stops on a relative test, and no longer reports
+  status 4 for a large solution it has found.
+- Gradients of `pounce.jax.daeint` compile about 40 times faster on a mesh of 200
+  nodes (0.3 s instead of 12 s).
 - `curve_fit` no longer depends on the units of the data. Its tolerances were
   absolute, so with `y` in nanovolts the starting point came back with
   `success=True`, and with `x` in nanoseconds the standard error of a well

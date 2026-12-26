@@ -69,7 +69,9 @@ res.p           # ≈ [π]
 - **Mesh.** `adaptive=True` (default, like SciPy) refines the mesh to meet
   `tol`. `adaptive=False` solves the mesh you pass as-is — fast and
   predictable, and the mode the differentiable frontends use internally (a
-  fixed mesh keeps `θ ↦ y` smooth).
+  fixed mesh keeps `θ ↦ y` smooth). It stops on the size of the Newton step
+  relative to each state. The adaptive mode stops where SciPy does, and
+  SciPy's criterion has an absolute part, so give it a solution of order one.
 - **`verbose`** mirrors SciPy: `1` prints a one-line termination report, `2`
   also prints per-iteration mesh-refinement progress.
 - **Solver (`method`).** `method="newton"` (default) runs a **modified
@@ -117,6 +119,13 @@ def y_mid(lam):
 grad = jax.grad(y_mid)(1.0)          # d y(0.5) / d λ
 J = jax.jacobian(lambda l: pj.solve_bvp(fun, bc, x, y0, theta=l).y[0])(1.0)
 ```
+
+If the collocation system has no solution at `theta`, or Newton cannot reach it
+from the guess `y`, the layer raises an error: past `λ ≈ 3.51` the Bratu problem
+above does. `tol` is relative to the size of each state, so the answer does not
+depend on units. That holds for `method="newton"`; `method="ipm"` compares the
+residual itself with `tol`, so states much smaller than one need a smaller `tol`
+or other units.
 
 The PyTorch frontend mirrors this exactly:
 

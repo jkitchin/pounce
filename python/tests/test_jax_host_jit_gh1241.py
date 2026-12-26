@@ -29,9 +29,10 @@ import pounce.jax as pj
 from pounce.jax._host import host_jit
 
 # A compiled solve traces fun once per distinct (shape, dtype) signature plus
-# the JAX-side residual / yp traces (measured 1-7). On the pre-fix code the
+# the JAX-side residual / yp traces and one per shape for the exact Jacobian
+# (measured up to 12, under an outer jit and jacfwd). On the pre-fix code the
 # same tests counted 196 (odeint), 361 (daeint) and 47 (solve_bvp).
-TRACE_BOUND = 10
+TRACE_BOUND = 14
 
 
 def _counted(f):
@@ -72,6 +73,12 @@ def test_odeint_rhs_is_compiled_on_host():
     J = jac(k)
     assert calls2["n"] <= TRACE_BOUND, calls2["n"]
     assert np.all(np.isfinite(np.asarray(J)))
+
+    # The count is one of compilations, so a finer mesh leaves it alone.
+    f3, calls3 = _counted(rhs)
+    t3 = jnp.linspace(0.0, 1.0, 81)
+    jax.jit(jax.jacfwd(lambda kk: pj.odeint(f3, y0, t3, kk).y[:, -1]))(k)
+    assert calls3["n"] == calls2["n"]
 
 
 def test_daeint_residual_is_compiled_on_host():

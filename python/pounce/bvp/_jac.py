@@ -97,6 +97,37 @@ def _fd_dbc(nbc, ya, yb, p, b0):
     return dya, dyb, dp
 
 
+def ad_blocks(nfun, nbc, df_ad, dbc_ad):
+    """``(df_blocks, dbc_block)`` for :class:`CollocationJacobian` from a
+    framework's autodiff.
+
+    A finite-difference step has to know the size of what it perturbs, and
+    ``max(1, |y|)`` is the wrong one for a state of order ``1e-9``; the
+    derivative of the converged solution is only as good as this Jacobian.
+    ``df_ad(xq, Yq, p)`` and ``dbc_ad(ya, yb, p)`` return the same blocks
+    exactly. A callable they cannot differentiate, or whose derivative is not
+    finite there, falls back to differences.
+    """
+    def exact(ad, args):
+        try:
+            blocks = tuple(np.asarray(b, dtype=np.float64) for b in ad(*args))
+        except Exception:
+            return None
+        return blocks if all(np.all(np.isfinite(b)) for b in blocks) else None
+
+    def df_blocks(xq, Yq, p, fq):
+        blocks = exact(df_ad, (xq, Yq, p))
+        if blocks is None:
+            blocks = _fd_df_dy(nfun, xq, Yq, p, fq), _fd_df_dp(nfun, xq, Yq, p, fq)
+        return blocks
+
+    def dbc_block(ya, yb, p, b0):
+        blocks = exact(dbc_ad, (ya, yb, p))
+        return _fd_dbc(nbc, ya, yb, p, b0) if blocks is None else blocks
+
+    return df_blocks, dbc_block
+
+
 class CollocationJacobian:
     """Sparse Jacobian of the collocation residual w.r.t. ``z = [vec(Y); p]``.
 

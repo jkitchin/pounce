@@ -144,10 +144,21 @@ def mesh_initial_guess(fun_np, t_np, y0_np, n, m):
     the converged solution or its gradient, so any reasonable trajectory works
     (it falls back to holding the initial state if the explicit solve fails).
     """
+    # The default ``atol=1e-6`` is no accuracy at all for a state of order 1e-9.
+    # A state's size is taken from its start, or from its first derivative where
+    # it starts at zero, or else from the smallest of the others.
+    span = float(t_np[-1]) - float(t_np[0])
+    size = np.abs(y0_np)
+    with np.errstate(all="ignore"):
+        rate = np.abs(span * np.asarray(fun_np(float(t_np[0]), y0_np)))
+    size = np.where((size == 0) & np.isfinite(rate), rate, size)
+    known = size > 0
+    size = np.where(known, size, np.min(size, where=known, initial=1.0))
     try:
         res = solve_ivp(
             fun_np, (float(t_np[0]), float(t_np[-1])), y0_np,
-            method="Radau", t_eval=t_np, rtol=1e-3, atol=1e-6,
+            method="Radau", t_eval=t_np, rtol=1e-3,
+            atol=1e-6 * np.minimum(1.0, size),
         )
         Y = np.asarray(res.y, dtype=np.float64)
         if Y.shape == (n, m) and np.all(np.isfinite(Y)):

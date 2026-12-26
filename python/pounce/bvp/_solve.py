@@ -27,8 +27,9 @@ from typing import Any, Callable
 
 import numpy as np
 
-from .._pounce import Problem, SparseLU
+from .._pounce import Problem
 from .._result import ResultMixin
+from .._scaled_lu import ScaledLU
 from . import _core
 from ._jac import CollocationJacobian
 
@@ -105,7 +106,7 @@ class BVPResult(ResultMixin):
     info: dict = field(default_factory=dict, repr=False)
 
 
-def ift_solve(nfun, nbc, x_np, n, m, k, z_star, v, *, transpose=False):
+def ift_solve(nfun, nbc, x_np, n, m, k, z_star, v, *, transpose=False, blocks=()):
     """Implicit-function-theorem linear solve, shared by the JAX/Torch rules.
 
     Solves ``R_z w = v`` (``transpose=False``, the JVP direction) or
@@ -119,28 +120,27 @@ def ift_solve(nfun, nbc, x_np, n, m, k, z_star, v, *, transpose=False):
     (e.g. ``jax.jacobian`` / ``jacfwd``); the batch case uses one
     factorization and a multi-RHS solve. The factor is taken at ``z*`` (not
     reused from the forward Newton, whose frozen-Jacobian factor is generally
-    at an earlier iterate) so the sensitivity is exact.
+    at an earlier iterate) so the sensitivity is exact. ``blocks`` is the
+    ``(df_blocks, dbc_block)`` pair of :class:`CollocationJacobian`, when the
+    caller has exact ones.
     """
     v = np.asarray(v, dtype=np.float64)
     z_star = np.asarray(z_star, dtype=np.float64)
     N = n * m + k
-    jac = CollocationJacobian(nfun, nbc, x_np, n, m, k)
-    rows, cols = jac.structure()
-    lu = SparseLU(N, np.asarray(rows, np.int64), np.asarray(cols, np.int64))
+    jac = CollocationJacobian(nfun, nbc, x_np, n, m, k, *blocks)
+    lu = ScaledLU(N, *jac.structure())
     Y = z_star[: n * m].reshape(n, m)
     pp = z_star[n * m :]
     lu.factor(jac.values(Y, pp))
     if v.ndim == 2:
-        B = v.shape[0]
-        many = lu.solve_transpose_many if transpose else lu.solve_many
-        return np.asarray(many(v.reshape(-1), B), np.float64).reshape(B, N)
-    one = lu.solve_transpose if transpose else lu.solve
-    return np.asarray(one(v), np.float64)
+        return (lu.solve_transpose_many if transpose else lu.solve_many)(v)
+    return (lu.solve_transpose if transpose else lu.solve)(v)
 
 
-def ift_solve_transpose(nfun, nbc, x_np, n, m, k, z_star, v):
+def ift_solve_transpose(nfun, nbc, x_np, n, m, k, z_star, v, *, blocks=()):
     """``R_zᵀ u = v`` at ``z*``: :func:`ift_solve` in the VJP direction."""
-    return ift_solve(nfun, nbc, x_np, n, m, k, z_star, v, transpose=True)
+    return ift_solve(nfun, nbc, x_np, n, m, k, z_star, v, transpose=True,
+                     blocks=blocks)
 
 
 def solve_by_primal_lanes(solve_group, v, primals, primal_ndims):
@@ -199,12 +199,14 @@ def ift_solve_lanes(callables_of, x, n, m, k, z_star, theta, v, theta_ndim,
 
     Lanes are grouped by their exact ``(z_star, theta, x)`` (see
     :func:`solve_by_primal_lanes`, gh#1049). ``callables_of(theta_lane)``
-    returns ``(nfun, nbc)`` for one lane; ``x`` is the mesh ``(m,)``,
+    returns ``(nfun, nbc)`` for one lane, or ``(nfun, nbc, df_blocks,
+    dbc_block)`` with exact Jacobian blocks; ``x`` is the mesh ``(m,)``,
     batched like the other operands.
     """
     def group(z_i, th_i, x_i, V):
-        nfun, nbc = callables_of(th_i)
-        return ift_solve(nfun, nbc, x_i, n, m, k, z_i, V, transpose=transpose)
+        nfun, nbc, *blocks = callables_of(th_i)
+        return ift_solve(nfun, nbc, x_i, n, m, k, z_i, V, transpose=transpose,
+                         blocks=blocks)
 
     return solve_by_primal_lanes(group, v, (z_star, theta, x), (1, theta_ndim, 1))
 
@@ -391,7 +393,9 @@ def solve_bvp(
     * ``"ipm"`` — pose the collocation system as a pounce feasibility NLP
       (``min 0`` s.t. ``R(z) = 0``) and solve with the interior-point
       method. Slower (it factors the ``2N`` saddle KKT each iteration),
-      kept as a reference and for the constrained extension.
+      kept as a reference and for the constrained extension. Here ``tol``
+      bounds the residual itself, in the units of ``y``, so a solution much
+      smaller than one needs a smaller ``tol`` or other units.
 
     ``bc_tol`` (default ``tol``) is the absolute tolerance on the boundary
     residuals: an otherwise-converged solve whose ``max|bc|`` exceeds it is
@@ -481,7 +485,7 @@ def solve_bvp(
     z0 = _core.pack_z(y, p0, np.concatenate)
 
     if method == "newton":
-        from ._newton import newton_solve
+        from ._newton import newton_solve, newton_solve_scaled
 
         # Convergence must scale with the mesh when driving the adaptive
         # refinement loop (gh #345). The residual estimator that decides where
@@ -498,10 +502,10 @@ def solve_bvp(
         # We reproduce it. The ``1 + |f_mid|`` is the estimator's own
         # normalization and not optional: where ``|f|`` is large (a boundary
         # layer, or ``x`` in small units) the bare ``tol_r`` lies below the
-        # round-off of ``col_res``, and Newton can never meet it. A *standalone* ``adaptive=False`` solve
-        # has no refinement loop and should instead extract the best solution
-        # the given mesh allows, so it drives the collocation system to
-        # round-off (the fixed absolute stop below).
+        # round-off of ``col_res``, and Newton can never meet it. A
+        # *standalone* ``adaptive=False`` solve has no refinement loop and
+        # should instead extract the best solution the given mesh allows, so
+        # it stops on the relative size of the Newton step.
         if _mesh_scaled_newton:
             h_iv = x[1:] - x[:-1]
             tol_r = (2.0 / 3.0) * h_iv * 5e-2 * float(tol)  # (m-1,), per interval
@@ -514,13 +518,14 @@ def solve_bvp(
                 bc = R[n_col:]
                 col_ok = bool(np.all(np.abs(col) < tol_r * (1.0 + np.abs(last_f["f"]))))
                 return col_ok and bool(np.all(np.abs(bc) <= bc_tol_eff))
+            z_star, niter, status, _rn = newton_solve(
+                residual_fn, jac, z0, n, m, k, converged=_converged,
+            )
         else:
-            _converged = None  # round-off stop (||R||_inf < newton_tol)
-
-        z_star, niter, status, _rn = newton_solve(
-            residual_fn, jac, z0, n, m, k, tol=min(float(tol), 1e-10),
-            converged=_converged,
-        )  # status: 0 converged / 2 singular / 4 not converged
+            z_star, niter, status, _rn = newton_solve_scaled(
+                residual_fn, jac, z0, n, m, k, tol=min(float(tol), 1e-10),
+            )
+        # status: 0 converged / 2 singular / 4 not converged
         if status == 4 and _mesh_scaled_newton and col_ok:
             status = 0      # only bc_tol is unmet: reported as status 3 below
         info = {}

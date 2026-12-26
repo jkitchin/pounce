@@ -57,9 +57,12 @@ def _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol):
     system (no ``2N`` saddle); first-order only. Mirrors the JAX path.
     """
     import numpy as _np
-    from ..bvp._jac import CollocationJacobian
-    from ..bvp._newton import newton_solve
+    from ..bvp._jac import CollocationJacobian, ad_blocks
+    from ..bvp._newton import (
+        NO_ROOT_HINT, STATUS_CONVERGED, newton_failure, newton_solve_scaled,
+    )
     from ..bvp._solve import ift_solve_transpose
+    from ._host import boundary_jacobians, node_jacobians
 
     x_np = _np.asarray(x.detach().cpu().numpy(), dtype=_np.float64)
     z0_np = _np.asarray(z0.detach().cpu().numpy(), dtype=_np.float64)
@@ -78,20 +81,31 @@ def _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol):
                   torch.as_tensor(pp, dtype=torch.float64)).detach().cpu().numpy(),
             dtype=_np.float64,
         )
-        return nfun, nbc
+        blocks = ad_blocks(
+            nfun, nbc,
+            lambda xx, YY, pp: node_jacobians(nfun_t, xx, YY, pp),
+            lambda ya, yb, pp: boundary_jacobians(nbc_t, ya, yb, pp),
+        )
+        return nfun, nbc, blocks
 
     class _Newton(torch.autograd.Function):
         @staticmethod
         def forward(ctx, theta):
-            nfun, nbc = _np_normalized(theta.detach())
+            nfun, nbc, blocks = _np_normalized(theta.detach())
 
             def residual_fn(z):
                 return _core.residual_of_z(z, nfun, nbc, x_np, n, m, k, _np.concatenate)
 
-            jac = CollocationJacobian(nfun, nbc, x_np, n, m, k)
-            z_star, _it, _ok, _rn = newton_solve(
+            jac = CollocationJacobian(nfun, nbc, x_np, n, m, k, *blocks)
+            z_star, _it, status, rnorm = newton_solve_scaled(
                 residual_fn, jac, z0_np, n, m, k, tol=float(tol),
             )
+            # The solution object has no status, and both z* and its derivative
+            # mean nothing where R(z*) != 0.
+            if status != STATUS_CONVERGED:
+                raise newton_failure(
+                    "pounce.torch.solve_bvp", status, rnorm, NO_ROOT_HINT
+                )
             z_star = _np.asarray(z_star, dtype=_np.float64)
             ctx.save_for_backward(theta)
             ctx._z_star = z_star
@@ -101,11 +115,12 @@ def _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol):
         def backward(ctx, grad_out):
             (theta,) = ctx.saved_tensors
             z_star = ctx._z_star
-            nfun, nbc = _np_normalized(theta.detach())
+            nfun, nbc, blocks = _np_normalized(theta.detach())
             # Shared host-side IFT back-solve: R_z^T u = grad_out at z*.
             u = ift_solve_transpose(
                 nfun, nbc, x_np, n, m, k, z_star,
                 _np.asarray(grad_out.detach().cpu().numpy(), _np.float64),
+                blocks=blocks,
             )
             u_t = torch.as_tensor(u, dtype=torch.float64)
             # dL/dtheta = -(dR/dtheta)^T u via torch autograd of the residual.
