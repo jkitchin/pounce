@@ -9,7 +9,7 @@
 //!   evaluator, `NlTnlp`, behind its five callbacks (`common/nl_c_harness.rs`);
 //! * Python's `Problem(..., complementarity=...)` on the same evaluator
 //!   through `pounce.read_nl` (`common/cinterface_mpcc_python.json`, from
-//!   `common/gen_cinterface_mpcc_python.py`).
+//!   `common/gen_cinterface_mpcc_python.py`). `ex9_1_8` has no Python row.
 //!
 //! **What is compared.** `solution.status`, `solution.objective` and
 //! `solution.x` **to the bit**, `statistics.iteration_count`, and the whole
@@ -402,6 +402,15 @@ fn design_cent_3_lifted_at_the_default_maximize() {
     assert!(!minimizes("design_cent_3"), "the objective-sense branch");
     assert_eq!(r.at("/certificate/class"), "S");
     assert!(r.at("/lifted").as_u64().unwrap() > 0, "lifted path");
+}
+
+/// gh#1462's fixture. No Python row: it is here for the CLI's exactness only.
+#[test]
+fn ex9_1_8_linear_but_for_its_pairs() {
+    let r = row("ex9_1_8", &[], false);
+    r.assert_cli_exact();
+    assert_eq!(r.at("/certificate/class"), "S");
+    assert_eq!(r.at("/reported"), "answer");
 }
 
 #[test]

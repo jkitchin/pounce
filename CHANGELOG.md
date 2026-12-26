@@ -81,7 +81,8 @@ changes.
   by chance (gh#1460). When many pivots are at rounding level, the count of
   negative eigenvalues is noise, and it was questioned only when it was wrong.
   Now a step that rests on such a count is refused if it has almost no curvature,
-  unless the problem is linear along it.
+  unless the problem is linear along it or the barrier supplies the curvature it
+  has (gh#1462).
   On `eigena2`, which stopped at the acceptable level for 142 of 1000 orders of
   its constraints, 2 are left. Other models rarely change: 1 of the 332 lines
   of the fixture sweep moves, by four iterations.

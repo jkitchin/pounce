@@ -26,7 +26,9 @@ If its magnitude is below 1e-11, answer as for `Singular`. A step that runs off
 along a direction the matrix does not determine has no curvature, and that is
 the failure to catch. A step the Hessian does not act on (`W dx = 0`) is
 accepted: in a linear program the only curvature comes from the barrier, and a
-long step does no harm because the linear model is exact. The quantity is the
+long step does no harm because the linear model is exact. A flat step is also
+accepted when its barrier curvature `dxᵀ Σ_x dx + dsᵀ Σ_s ds` exceeds
+`|dxᵀ W dx|` (gh #1462, below). The quantity is the
 one `neg_curv_test_tol` tests (Zavala and Chiang 2014), and 1e-11 is the upper
 end of the range recommended there.
 
@@ -58,7 +60,64 @@ Curvature of the steps at noise matches, before the change:
   pivots of the reduced Hessian stay under the floor and need `δ_x`. Same cost
   on `square_flowsheet_resto`.
 
-## Result
+## The barrier exemption (gh #1462)
+
+The rule first shipped without it, and the benchmark sweep on arm64 then showed
+`brainpc2`, `ex9.1.8` and `ex9.1.10` stopping at the acceptable level where they
+had solved. The refused steps are as flat as `eigena2`'s, so no value of the
+tolerance separates them. Where the curvature comes from does:
+
+| step refused (rule without the exemption) | `\|dxᵀWdx\|/‖·‖²` | barrier part |
+|---|---|---|
+| `eigena2`, 200 orders | 1e-15 to 2e-13 | 0 |
+| `ex9.1.8`, first two iterations | 9e-17, 9e-16 | 3e-15, 4e-12 |
+| `tap-09`, before any `δ_x` | 3e-23 to 5e-19 | 4e-16 to 7e-13 |
+| `tap-15`, first iteration | 2e-19 | 5e-16 |
+
+`Σ` is positive by construction. Where it outweighs the Hessian the curvature is
+positive whatever the inertia count says, and it fixes the length of the step.
+That is the argument that already exempted linear programs, which only held for
+`W dx = 0` exactly. The lowered solve of a complementarity model with linear
+rows misses that by the products of its pairs.
+
+Strict solves on x86_64, over starts whose `bound_push` differs by a relative
+1e-12. These are the MacMPEC models that met a refusal and finish in 60 s:
+
+| model (starts) | no rule | rule without the exemption | with it |
+|---|---:|---:|---:|
+| `ex9.1.8` (40) | 37 | 26 | 40 |
+| `ex9.1.10` (40) | 37 | 26 | 40 |
+| `ex9.1.5` (40) | 25 | 25 | 23 |
+| `ex9.2.2` (40) | 28 | 27 | 28 |
+| `monteiro` (20) | 19 | 17 | 19 |
+| `monteiroB` (20) | 16 | 20 | 18 |
+| `tap-09` (12) | 11 | 8 | 11 |
+| `tap-15` (24) | 14 | 14 | 13 |
+| 8 others (320), same count for all three | 315 | 315 | 315 |
+| all (556) | 502 | 478 | 507 |
+
+Only `ex9.1.8` and `ex9.1.10` separate the columns. On the rest a single run says
+nothing about the rule:
+
+- `tap-15` was reported as a gain, from Acceptable in 423 iterations to Solved in
+  76. The 24 starts show none.
+- `siouxfls` is the reverse. It takes about 9 minutes, so it had three starts.
+  Two met a refusal, and those solve without the exemption and stop at the
+  acceptable level with it, at the same objective. The refused step is of the
+  same kind as on `ex9.1.8` (barrier 5e-12, Hessian 9e-13) and comes at iteration
+  972 of 4,900.
+- `brainpc2` was not reproduced. In 13 starts on x86_64, from a Pyomo rewrite of
+  the model, all solve without the exemption and one meets refusals: 21, the count seen on
+  arm64. The barrier outweighs the Hessian in 18 of them, the first included.
+  With the exemption that start stops at the acceptable level, as it does without
+  the rule. The arm64 run still has to be repeated.
+
+`eigena2` keeps its gain: over 1000 further orders all solve, in 27,188
+iterations with and without the exemption. In the fixture sweep `ssebnln` returns
+to 158 iterations, its count before the rule, and no other line of the old corpus
+moves. The sweep described below is from before the exemption.
+
+## Result (without the exemption)
 
 | | before | after |
 |---|---:|---:|

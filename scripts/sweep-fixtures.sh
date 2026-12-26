@@ -154,7 +154,7 @@
 # `complementarity_lift=yes` appended, and measure MacMPEC, where `auto` lifts
 # on 30 models. Pyomo-built models (the data-root suites, `relu_nn`
 # included) are never lifted: `mpec.nl` already writes them that way.
-# This is not the driver's benchmark: six small models cannot measure
+# This is not the driver's benchmark: eight small models cannot measure
 # magnitude, which the declared-pair corpora (MacMPEC, the data-root OPF
 # suites; CLAUDE.md) still must.
 #
