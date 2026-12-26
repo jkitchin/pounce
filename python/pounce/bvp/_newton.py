@@ -62,7 +62,9 @@ def newton_solve(residual_fn, jac, z0, n, m, k, *, tol=1e-8, max_iter=50,
         shrinks with the interval width ``h`` (gh #345): the residual
         estimator divides the collocation residual by ``h``, so a fixed
         absolute stop leaves the estimate floored on fine meshes — Newton
-        must be driven proportionally harder as the mesh refines. When
+        must be driven proportionally harder as the mesh refines. It is
+        called once per iterate, straight after the ``residual_fn`` call that
+        produced ``R``, so the two may share intermediate values. When
         ``None`` (jax/torch layers), the scalar-``tol`` test is used.
 
     Returns
@@ -81,13 +83,14 @@ def newton_solve(residual_fn, jac, z0, n, m, k, *, tol=1e-8, max_iter=50,
     z = np.array(z0, dtype=np.float64)
     R = np.asarray(residual_fn(z), dtype=np.float64)
     rnorm = np.linalg.norm(R, np.inf)
+    ok = _is_ok(R, rnorm)
 
     need_factor = True   # (re)factor the held LU at the top of the next step
     fresh = False        # True iff the held factor was built at the current z
     status = STATUS_NOT_CONVERGED
     it = 0
     for it in range(1, max_iter + 1):
-        if _is_ok(R, rnorm):
+        if ok:
             status = STATUS_CONVERGED
             break
         if need_factor:
@@ -121,10 +124,8 @@ def newton_solve(residual_fn, jac, z0, n, m, k, *, tol=1e-8, max_iter=50,
             if fresh:
                 # A fresh factor still can't reduce the residual: the iterate
                 # has stalled (typically at round-off, but possibly short of
-                # the target). Judge success against the requested criterion
-                # rather than a hardcoded threshold so a loose stall is
-                # reported as non-convergence.
-                status = STATUS_CONVERGED if _is_ok(R, rnorm) else STATUS_NOT_CONVERGED
+                # the target). The requested criterion was tested at the top
+                # of this step and not met, so this is non-convergence.
                 break
             # The frozen factor gave a poor direction; refresh it at the
             # current z and retry this step (no move taken).
@@ -133,6 +134,7 @@ def newton_solve(residual_fn, jac, z0, n, m, k, *, tol=1e-8, max_iter=50,
 
         ratio = rnorm_trial / rnorm
         z, R, rnorm = z_trial, R_trial, rnorm_trial
+        ok = _is_ok(R, rnorm)
         fresh = False
         # Refactor next step if the frozen factor is going stale — slow
         # reduction or a heavily damped step both signal the linearisation
@@ -141,6 +143,6 @@ def newton_solve(residual_fn, jac, z0, n, m, k, *, tol=1e-8, max_iter=50,
             need_factor = True
     else:
         # Loop ran to max_iter without the top-of-loop convergence test firing.
-        status = STATUS_CONVERGED if _is_ok(R, rnorm) else STATUS_NOT_CONVERGED
+        status = STATUS_CONVERGED if ok else STATUS_NOT_CONVERGED
 
     return z, it, status, rnorm
