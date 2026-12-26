@@ -39,9 +39,11 @@ IPM's converged compound KKT factor (the same one ``k_aug`` uses for
 parametric sensitivity) via ``Solver.kkt_solve_many`` — avoiding the
 dense ``(n+m)×(n+m)`` back-solve and dropping the explicit active-set
 masking (the barrier rows on the bound / slack multipliers already encode
-it). ``factor_reuse=False`` falls back to the dense in-framework KKT
-solve (:func:`pounce.torch._diff._kkt_backward`), which stays
-differentiable for higher-order use.
+it). ``factor_reuse=False`` takes the dense in-framework KKT solve
+(:func:`pounce.torch._diff._kkt_backward`) instead. That solve is
+differentiable, and the held factor, which lives in numpy, is not; so a
+backward that is itself being differentiated (``create_graph=True``) takes
+the dense path whatever ``factor_reuse`` says.
 """
 
 from __future__ import annotations
@@ -240,6 +242,20 @@ class _StackedTorchNlp:
 
 
 # ----- held-factor (k_aug-style) back-solve helpers -----
+
+
+def _take_dense_backward(ctx, p, factor_reuse):
+    """Whether this backward of a solve must use the dense KKT.
+
+    It must when it is being differentiated: the held factor is applied in
+    numpy, so its result carries no graph, and a second derivative through it
+    would silently miss the KKT matrix's dependence on ``p``. The choice
+    sticks to the solve, because differentiating re-enters this backward
+    with a cotangent on ``λ*``, which the factor path does not take.
+    """
+    if torch.is_grad_enabled() and p.requires_grad:
+        ctx.differentiated = True
+    return not factor_reuse or getattr(ctx, "differentiated", False)
 
 
 def _factor_backsolve(solver: Solver, v_x: np.ndarray, n_x: int):
@@ -536,8 +552,10 @@ class TorchProblem:
     factor_reuse : bool
         When ``True`` (default), the differentiable backward reuses the
         IPM's converged compound KKT factor (k_aug-style; pounce#76). Set
-        ``False`` for the dense in-framework backward (useful for
-        higher-order differentiation).
+        ``False`` for the dense in-framework backward. Higher-order
+        derivatives (``create_graph=True``) are exact either way: they
+        always use the dense backward, which forms an
+        ``(n + m) x (n + m)`` matrix.
     sparse : bool
         Colored/compressed forward Jacobian & Hessian (issue #83).
     n_probes : int or None
@@ -918,21 +936,24 @@ class TorchProblem:
                 mxU = torch.as_tensor(np.asarray(info["mult_x_U"]), dtype=_DT)
                 ctx.save_for_backward(p, x_star, lam, mxL, mxU)
                 ctx.solver = solver
-                return x_star
+                # ``lam`` is an output so that the backward can be
+                # differentiated through it (see ``_kkt_backward``).
+                return x_star, lam
 
             @staticmethod
-            def backward(ctx, v):
+            def backward(ctx, v, w):
                 p, x_star, lam, mxL, mxU = ctx.saved_tensors
-                if factor_reuse:
-                    dL_dp = _bwd_factor_reuse_single(tp, ctx.solver, p, x_star, lam, v)
-                else:
+                if _take_dense_backward(ctx, p, factor_reuse):
                     dL_dp = _kkt_backward(
                         tp._f, tp._g, tp._n, tp._m, tp._cl, tp._cu,
-                        p, x_star, lam, mxL, mxU, v,
+                        p, x_star, lam, mxL, mxU, v, w,
                     )
+                else:
+                    dL_dp = _bwd_factor_reuse_single(tp, ctx.solver, p, x_star, lam, v)
                 return dL_dp, None
 
-        return _SolveFn.apply(p, x0)
+        x_star, _lam = _SolveFn.apply(p, x0)
+        return x_star
 
     def solve_with_warm(self, p, x0, warm_start: tuple | None = None):
         """Differentiable forward solve with dual warm-start.
@@ -961,30 +982,32 @@ class TorchProblem:
                 mxU = torch.as_tensor(np.asarray(info["mult_x_U"]), dtype=_DT)
                 ctx.save_for_backward(p, x_star, lam, mxL, mxU)
                 ctx.solver = solver
-                # Dual outputs ride out of the same forward but are not
-                # differentiated (they're consequences of the active set /
-                # barrier homotopy, not inputs to dx*/dp) — same convention
-                # as pounce.torch._diff.solve_with_warm.
-                ctx.mark_non_differentiable(lam, mxL, mxU)
+                # Dual outputs ride out of the same forward but the caller's
+                # are not differentiable (they're consequences of the active
+                # set / barrier homotopy, not inputs to dx*/dp), the same
+                # convention as pounce.torch._diff.solve_with_warm. ``lam``
+                # stays differentiable in here, for a differentiated
+                # backward, and is detached below.
+                ctx.mark_non_differentiable(mxL, mxU)
                 return x_star, lam, mxL, mxU
 
             @staticmethod
-            def backward(ctx, v, *_drop):
+            def backward(ctx, v, w, *_drop):
                 p, x_star, lam, mxL, mxU = ctx.saved_tensors
-                if factor_reuse:
-                    dL_dp = _bwd_factor_reuse_single(tp, ctx.solver, p, x_star, lam, v)
-                else:
+                if _take_dense_backward(ctx, p, factor_reuse):
                     dL_dp = _kkt_backward(
                         tp._f, tp._g, n, m, tp._cl, tp._cu,
-                        p, x_star, lam, mxL, mxU, v,
+                        p, x_star, lam, mxL, mxU, v, w,
                     )
+                else:
+                    dL_dp = _bwd_factor_reuse_single(tp, ctx.solver, p, x_star, lam, v)
                 return dL_dp, None
 
         # Single solve: x* stays differentiable w.r.t. p while the dual
         # outputs are threaded out of the same forward as non-differentiable
         # tensors.
         x_star, lam_out, zL_out, zU_out = _WarmFn.apply(p, x0)
-        return x_star, (lam_out, zL_out, zU_out)
+        return x_star, (lam_out.detach(), zL_out, zU_out)
 
     def vmap_solve(self, p_batch, x0):
         """Sequential batched solve. Differentiable via per-element
@@ -1025,26 +1048,29 @@ class TorchProblem:
                     tp._options, workers,
                 )
                 x_star = torch.as_tensor(x_out, dtype=_DT)
+                lam = torch.as_tensor(lam_out, dtype=_DT)
                 ctx.save_for_backward(
-                    p_batch, x_star, torch.as_tensor(lam_out, dtype=_DT),
+                    p_batch, x_star, lam,
                     torch.as_tensor(zL_out, dtype=_DT),
                     torch.as_tensor(zU_out, dtype=_DT),
                 )
-                return x_star
+                return x_star, lam  # ``lam`` as in :meth:`solve`
 
             @staticmethod
-            def backward(ctx, v_batch):
+            def backward(ctx, v_batch, w_batch):
                 p_b, x_star, lam, mxL, mxU = ctx.saved_tensors
                 grads = [
                     _kkt_backward(
                         f, g, n, m, tp._cl, tp._cu, p_b[i], x_star[i],
-                        lam[i] if m > 0 else lam, mxL[i], mxU[i], v_batch[i],
+                        lam[i] if m > 0 else lam, mxL[i], mxU[i],
+                        v_batch[i], w_batch[i],
                     )
                     for i in range(p_b.shape[0])
                 ]
                 return torch.stack(grads, dim=0), None
 
-        return _ParFn.apply(p_batch, x0_arr)
+        x_star, _lam = _ParFn.apply(p_batch, x0_arr)
+        return x_star
 
     def batched_solve(self, p_batch, x0):
         """Stacked block-diagonal batched solve (pounce#76 (A)). Returns
@@ -1067,31 +1093,34 @@ class TorchProblem:
                     p_batch, x0_batch,
                 )
                 x_star = torch.as_tensor(x_b, dtype=_DT)
+                lam = torch.as_tensor(lam_b, dtype=_DT)
                 ctx.save_for_backward(
-                    p_batch, x_star, torch.as_tensor(lam_b, dtype=_DT),
+                    p_batch, x_star, lam,
                     torch.as_tensor(mxL, dtype=_DT), torch.as_tensor(mxU, dtype=_DT),
                 )
                 ctx.solver = solver
-                return x_star
+                return x_star, lam  # ``lam`` as in :meth:`solve`
 
             @staticmethod
-            def backward(ctx, v_batch):
+            def backward(ctx, v_batch, w_batch):
                 p_b, x_star, lam_b, mxL, mxU = ctx.saved_tensors
-                if factor_reuse:
-                    dL = _bwd_factor_reuse_batched(
-                        tp, ctx.solver, p_b.shape[0], p_b, x_star, lam_b, v_batch,
-                    )
-                else:
+                if _take_dense_backward(ctx, p_b, factor_reuse):
                     dL = torch.stack([
                         _kkt_backward(
                             tp._f, tp._g, n, m, tp._cl, tp._cu, p_b[i], x_star[i],
-                            lam_b[i] if m > 0 else lam_b, mxL[i], mxU[i], v_batch[i],
+                            lam_b[i] if m > 0 else lam_b, mxL[i], mxU[i],
+                            v_batch[i], w_batch[i],
                         )
                         for i in range(p_b.shape[0])
                     ], dim=0)
+                else:
+                    dL = _bwd_factor_reuse_batched(
+                        tp, ctx.solver, p_b.shape[0], p_b, x_star, lam_b, v_batch,
+                    )
                 return dL, None
 
-        return _BatchedFn.apply(p_batch, x0_arr)
+        x_star, _lam = _BatchedFn.apply(p_batch, x0_arr)
+        return x_star
 
     def batched_solve_with_warm(self, p_batch, x0, warm_start: tuple | None = None):
         """Warm-started stacked batched solve (pounce#78). Returns
@@ -1123,32 +1152,34 @@ class TorchProblem:
                 mxU_t = torch.as_tensor(mxu, dtype=_DT)
                 ctx.save_for_backward(p_batch, x_star, lam_t, mxL_t, mxU_t)
                 ctx.solver = solver
-                # Dual outputs threaded out but not differentiated (same
-                # convention as solve_with_warm).
-                ctx.mark_non_differentiable(lam_t, mxL_t, mxU_t)
+                # Dual outputs threaded out but the caller's are not
+                # differentiable (same convention as solve_with_warm, which
+                # also says why ``lam_t`` is left unmarked).
+                ctx.mark_non_differentiable(mxL_t, mxU_t)
                 return x_star, lam_t, mxL_t, mxU_t
 
             @staticmethod
-            def backward(ctx, v_batch, *_drop):
+            def backward(ctx, v_batch, w_batch, *_drop):
                 p_b, x_star, lam_b, mxl, mxu = ctx.saved_tensors
-                if factor_reuse:
-                    dL = _bwd_factor_reuse_batched(
-                        tp, ctx.solver, p_b.shape[0], p_b, x_star, lam_b, v_batch,
-                    )
-                else:
+                if _take_dense_backward(ctx, p_b, factor_reuse):
                     dL = torch.stack([
                         _kkt_backward(
                             tp._f, tp._g, n, m, tp._cl, tp._cu, p_b[i], x_star[i],
-                            lam_b[i] if m > 0 else lam_b, mxl[i], mxu[i], v_batch[i],
+                            lam_b[i] if m > 0 else lam_b, mxl[i], mxu[i],
+                            v_batch[i], w_batch[i],
                         )
                         for i in range(p_b.shape[0])
                     ], dim=0)
+                else:
+                    dL = _bwd_factor_reuse_batched(
+                        tp, ctx.solver, p_b.shape[0], p_b, x_star, lam_b, v_batch,
+                    )
                 return dL, None
 
         # Single solve: x* differentiable w.r.t. p_batch; dual outputs ride
         # out of the same forward as non-differentiable tensors.
         x_star, lam_out, zL_out, zU_out = _BatchedWarmFn.apply(p_batch, x0_arr)
-        return x_star, (lam_out, zL_out, zU_out)
+        return x_star, (lam_out.detach(), zL_out, zU_out)
 
     # ----- post-solve sensitivity API (pounce#82) -----
 

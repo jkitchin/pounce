@@ -97,14 +97,35 @@ def _solve_once(
     return np.asarray(x_np, dtype=np.float64), info
 
 
-def _kkt_system(f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU):
-    """The active-set-reduced KKT matrix at ``(p, x*, λ*)`` and its ``p``-columns.
+def _kkt_backward(
+    f: Callable,
+    g: Callable | None,
+    n: int,
+    m: int,
+    cl,
+    cu,
+    p: torch.Tensor,
+    x_star: torch.Tensor,
+    lam: torch.Tensor,
+    mult_xL: torch.Tensor,
+    mult_xU: torch.Tensor,
+    v: torch.Tensor,
+    w: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Implicit-function-theorem VJP at a single ``(p, x*, λ*)``.
 
-    Returns ``(K, active, dgradL_dp, dg_dp)``. ``K`` is ``H`` with the rows and
-    columns of bound-active variables replaced by the identity, bordered by the
-    Jacobian of the active rows; an inactive row carries the identity in its
-    multiplier block, so its multiplier is pinned. Differentiable in whatever
-    of ``(p, x*, λ*)`` carries a graph.
+    Mirror of :func:`pounce.jax._diff` / ``_bwd_single_kkt`` — one shared
+    source of truth for the active-set handling (pounce#73 fix), in the
+    ``torch`` array namespace. Returns ``dL/dp`` with the shape of ``p``.
+
+    ``v`` is the cotangent on ``x*`` and ``w`` the one on ``λ*`` (``None``
+    is zero). The solves hand their caller a detached ``λ*``, so ``w`` is zero
+    in a first-order backward. It is what makes a second one right: this VJP
+    depends on ``p`` through ``x*(p)`` and ``λ*(p)`` too, so each solve's
+    ``autograd.Function`` returns both as differentiable outputs and passes
+    them back in here with their graphs. Differentiating this function then
+    re-enters the same backward with the cotangents on ``x*`` and ``λ*``,
+    to any order. Detaching either one drops that dependence silently.
     """
     active = (mult_xL > _ACTIVE_TOL) | (mult_xU > _ACTIVE_TOL)
 
@@ -139,90 +160,30 @@ def _kkt_system(f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU):
         active[:, None] | active[None, :],
         torch.zeros((), dtype=H.dtype), H,
     ) + active_mat
+    J_eff = torch.where(
+        cons_inactive[:, None] | active[None, :],
+        torch.zeros((), dtype=H.dtype), J,
+    )
+    v_eff = torch.where(active, torch.zeros((), dtype=H.dtype), v)
+
     if m > 0:
-        J_eff = torch.where(
-            cons_inactive[:, None] | active[None, :],
-            torch.zeros((), dtype=H.dtype), J,
-        )
         cons_inactive_diag = torch.diag(cons_inactive.to(H.dtype))
         top = torch.cat([H_eff, J_eff.T], dim=1)
         bot = torch.cat([J_eff, cons_inactive_diag], dim=1)
         K = torch.cat([top, bot], dim=0)
-    else:
-        K = H_eff
-    return K, active, cons_inactive, dgradL_dp, dg_dp
-
-
-def _live_solution(f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU):
-    """``(x*, λ*)`` as first-order functions of ``p`` at the solved point.
-
-    The values are the saved ``x*`` and ``λ*``; the gradients are the
-    implicit-function sensitivities ``d(x*, λ*)/dp`` from the same reduced KKT
-    system the VJP uses. A backward that is itself
-    differentiated (``create_graph=True``: a Hessian, ``gradgradcheck``) needs
-    them, because the VJP depends on ``x*`` and ``λ*`` as well as on ``p``;
-    with the saved constants it saw only ``p``'s explicit appearance. Exact for
-    second derivatives; the sensitivities are held fixed, so orders above two
-    are not.
-    """
-    pd, xd, ld = p.detach(), x_star.detach(), lam.detach()
-    K, active, cons_inactive, dgradL_dp, dg_dp = _kkt_system(
-        f, g, n, m, cl, cu, pd, xd, ld, mult_xL.detach(), mult_xU.detach(),
-    )
-    P = pd.numel()
-    B_x = torch.where(active[:, None], torch.zeros((), dtype=K.dtype), dgradL_dp.reshape(n, P))
-    if m > 0:
-        B_g = torch.where(cons_inactive[:, None], torch.zeros((), dtype=K.dtype), dg_dp.reshape(m, P))
-        S = torch.linalg.solve(K, -torch.cat([B_x, B_g], dim=0))
-    else:
-        S = torch.linalg.solve(K, -B_x)
-    dp = (p - pd).reshape(P)
-    x_live = xd + S[:n] @ dp
-    lam_live = ld + S[n:] @ dp if m > 0 else ld
-    return x_live, lam_live
-
-
-def _kkt_backward(
-    f: Callable,
-    g: Callable | None,
-    n: int,
-    m: int,
-    cl,
-    cu,
-    p: torch.Tensor,
-    x_star: torch.Tensor,
-    lam: torch.Tensor,
-    mult_xL: torch.Tensor,
-    mult_xU: torch.Tensor,
-    v: torch.Tensor,
-) -> torch.Tensor:
-    """Implicit-function-theorem VJP at a single ``(p, x*, λ*)``.
-
-    Mirror of :func:`pounce.jax._diff` / ``_bwd_single_kkt`` — one shared
-    source of truth for the active-set handling (pounce#73 fix), in the
-    ``torch`` array namespace. Returns ``dL/dp`` with the shape of ``p``.
-
-    When the backward is itself being differentiated (grad mode on and ``p``
-    requiring grad), ``x*`` and ``λ*`` enter as live functions of ``p``
-    (:func:`_live_solution`), so second derivatives are exact.
-    """
-    # ``x_star`` is the Function's own saved output: it carries the graph back
-    # into this backward, so a second differentiation would re-enter it and
-    # count the dependence through ``x*`` twice. Only its value is used here.
-    x_star, lam = x_star.detach(), lam.detach()
-    if torch.is_grad_enabled() and p.requires_grad:
-        x_star, lam = _live_solution(f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU)
-    K, active, _cons_inactive, dgradL_dp, dg_dp = _kkt_system(
-        f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU,
-    )
-    v_eff = torch.where(active, torch.zeros((), dtype=K.dtype), v)
-    if m > 0:
-        rhs = torch.cat([v_eff, torch.zeros(m, dtype=K.dtype)])
+        # A slack row's multiplier is pinned at zero, so its cotangent drops
+        # out like an active variable's does in ``v_eff``.
+        zero = torch.zeros((), dtype=H.dtype)
+        w_eff = (
+            torch.zeros(m, dtype=H.dtype) if w is None
+            else torch.where(cons_inactive, zero, w)
+        )
+        rhs = torch.cat([v_eff, w_eff])
         u = torch.linalg.solve(K, rhs)
         u_x, u_lam = u[:n], u[n:]
     else:
-        u_x = torch.linalg.solve(K, v_eff)
-        u_lam = torch.zeros(0, dtype=K.dtype)
+        u_x = torch.linalg.solve(H_eff, v_eff)
+        u_lam = torch.zeros(0, dtype=H.dtype)
 
     dL_dp = -torch.tensordot(u_x, dgradL_dp, dims=1)
     if m > 0:
@@ -249,13 +210,15 @@ def _make_solve_fn(f, g, n, m, lb, ub, cl, cu, options):
             # Save the live ``p`` (not detached) so the in-framework
             # backward stays a function of it.
             ctx.save_for_backward(p, x_star, lam, mult_xL, mult_xU)
-            return x_star
+            # ``lam`` is an output so that the backward can be differentiated
+            # through it (see ``_kkt_backward``); ``solve`` drops it.
+            return x_star, lam
 
         @staticmethod
-        def backward(ctx, v):
+        def backward(ctx, v, w):
             p, x_star, lam, mult_xL, mult_xU = ctx.saved_tensors
             dL_dp = _kkt_backward(
-                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v,
+                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v, w,
             )
             # x0 input has no sensitivity through x* at the optimum.
             return dL_dp, None
@@ -289,7 +252,8 @@ def solve(
     _require_f64("p", p)
     x0 = torch.as_tensor(x0, dtype=_DT) if not isinstance(x0, torch.Tensor) else x0
     fn = _make_solve_fn(f, g, n, m, lb, ub, cl, cu, options)
-    return fn.apply(p, x0)
+    x_star, _lam = fn.apply(p, x0)
+    return x_star
 
 
 # ----- warm-started solve (dual + barrier-μ threading, pounce#86) -----
@@ -354,19 +318,22 @@ def _make_solve_with_warm_fn(f, g, n, m, lb, ub, cl, cu, options):
             zU_t = torch.as_tensor(zU_out, dtype=_DT)
             mu_t = torch.as_tensor(mu_out, dtype=_DT)
             ctx.save_for_backward(p, x_star, lam_t, zL_t, zU_t)
-            # Warm/dual/μ outputs are not differentiable — mark so.
-            ctx.mark_non_differentiable(lam_t, zL_t, zU_t, mu_t)
+            # The bound-dual and μ outputs are not differentiable; mark so.
+            # ``lam_t`` stays differentiable for the backward's own sake (see
+            # ``_kkt_backward``); ``solve_with_warm`` detaches the caller's.
+            ctx.mark_non_differentiable(zL_t, zU_t, mu_t)
             return x_star, lam_t, zL_t, zU_t, mu_t
 
         @staticmethod
-        def backward(ctx, v, *_drop):
-            # Only the x* cotangent carries gradient w.r.t. p; cotangents
-            # on (lam, zL, zU, mu) are dropped — same convention the JAX
-            # warm path uses (they're consequences of the active set and
-            # the barrier homotopy, not inputs to dx*/dp).
+        def backward(ctx, v, w, *_drop):
+            # For the caller only the x* cotangent carries gradient w.r.t.
+            # p; the duals it gets back are non-differentiable — same
+            # convention the JAX warm path uses (they're consequences of the
+            # active set and the barrier homotopy, not inputs to dx*/dp).
+            # ``w`` is nonzero only when this backward is differentiated.
             p, x_star, lam, mult_xL, mult_xU = ctx.saved_tensors
             dL_dp = _kkt_backward(
-                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v,
+                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v, w,
             )
             return dL_dp, None, None, None, None, None
 
@@ -431,6 +398,7 @@ def solve_with_warm(
     x_star, lam_out, zL_out, zU_out, mu_out = fn.apply(
         p, x0, lam_warm, zL_warm, zU_warm, mu_warm,
     )
+    lam_out = lam_out.detach()
     if want_mu:
         return x_star, (lam_out, zL_out, zU_out, mu_out)
     return x_star, (lam_out, zL_out, zU_out)
@@ -535,10 +503,10 @@ def _make_vmap_solve_parallel_fn(f, g, n, m, lb, ub, cl, cu, options, workers):
             mxL = torch.as_tensor(zL_out, dtype=_DT)
             mxU = torch.as_tensor(zU_out, dtype=_DT)
             ctx.save_for_backward(p_batch, x_star, lam, mxL, mxU)
-            return x_star
+            return x_star, lam  # ``lam`` as in ``_make_solve_fn``
 
         @staticmethod
-        def backward(ctx, v_batch):
+        def backward(ctx, v_batch, w_batch):
             p_batch, x_star, lam, mxL, mxU = ctx.saved_tensors
             B = p_batch.shape[0]
             grads = [
@@ -546,7 +514,7 @@ def _make_vmap_solve_parallel_fn(f, g, n, m, lb, ub, cl, cu, options, workers):
                     f, g, n, m, cl, cu,
                     p_batch[i], x_star[i],
                     lam[i] if m > 0 else lam,
-                    mxL[i], mxU[i], v_batch[i],
+                    mxL[i], mxU[i], v_batch[i], w_batch[i],
                 )
                 for i in range(B)
             ]
@@ -589,4 +557,5 @@ def vmap_solve_parallel(
     if x0_arr.ndim == 1:
         x0_arr = x0_arr.expand(B, n).contiguous()
     fn = _make_vmap_solve_parallel_fn(f, g, n, m, lb, ub, cl, cu, options, workers)
-    return fn.apply(p_batch, x0_arr)
+    x_star, _lam = fn.apply(p_batch, x0_arr)
+    return x_star

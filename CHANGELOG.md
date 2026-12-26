@@ -77,14 +77,16 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
-- Second derivatives through `pounce.torch.solve` (and `solve_with_warm`,
-  `vmap_solve_parallel` and `TorchProblem`, which share its backward) were
-  wrong. `torch.autograd.functional.hessian` returned a matrix that was not
-  even symmetric, 0.32 off on a projection onto a disk with both constraints
-  active, and `gradgradcheck` failed. The backward now treats `x*` and `λ*` as
-  functions of `p` when it is itself differentiated, so the Hessian matches the
-  closed form to 1e-9. First derivatives are unchanged. `pounce.jax` was already
-  right.
+- Second derivatives through the `pounce.torch` NLP solves (`solve`,
+  `solve_with_warm`, `vmap_solve`, `vmap_solve_parallel` and every solve method
+  of `TorchProblem`) could be wrong, with no error. On a projection onto a disk
+  with both constraints active, `torch.autograd.functional.hessian` was 0.32 off
+  and not symmetric, and 0.50 off on a default `TorchProblem`; `gradgradcheck`
+  failed. The backward now carries the multipliers' dependence on `p` as well as
+  that of `x*`, so derivatives of any order are right: the Hessian matches the
+  closed form to 1e-9. First derivatives are unchanged. A backward run with
+  `create_graph=True` uses the dense KKT solve even with `factor_reuse=True`,
+  because the held factor cannot be differentiated through.
 - A solve no longer takes a runaway step because an inertia count was right
   by chance (gh#1460). When many pivots are at rounding level, the count of
   negative eigenvalues is noise, and it was questioned only when it was wrong.

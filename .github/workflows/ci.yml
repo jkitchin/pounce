@@ -465,6 +465,7 @@ jobs:
             python/tests/test_qp_torch.py \
             python/tests/test_socp_torch.py \
             python/tests/test_parity_jax_torch.py \
+            python/tests/test_torch_second_order.py \
             python/tests/test_issue874_ad_frontends_p_shape.py \
             python/tests/test_issue932_ad_frontends_nonfinite_p.py -q
 
