@@ -1754,11 +1754,12 @@ frontends agree on `x*` and `dL/dp` to tolerance on shared fixtures
 > layer stack and are not thread-safe; `vmap_solve_parallel` therefore
 > serializes the (already GIL-bound) Python derivative callbacks with a
 > lock while the Rust IPM linear algebra still runs concurrently
-> (GIL released). Double-backward is supported on the conic layers but
-> not guaranteed on the NLP implicit-diff path (the parameter
-> sensitivities are taken with `torch.func`, outside the autograd graph)
-> — set `factor_reuse=False` on `TorchProblem` for the in-framework dense
-> backward if you need higher-order behaviour.
+> (GIL released). Double-backward is supported on the conic layers. On
+> the NLP implicit-diff path, `TorchProblem` included, derivatives of any
+> order are exact. A `create_graph=True` backward there uses the
+> in-framework dense KKT solve even with `factor_reuse=True`, since the
+> held factor carries no autograd graph; an ordinary backward still
+> reuses the factor.
 
 ## Notebooks
 
