@@ -1124,12 +1124,30 @@ fn real_main() -> ExitCode {
                 .unwrap_or(false);
         let decline_convex_for_warm_start =
             wants_warm_start && matches!(selection, SolverSelection::Auto);
+        // gh#1461: `mu_target > 0` asks for the solution of the barrier problem
+        // at that mu, which is a different point from the optimum the convex
+        // engines return (`f = 0.886` against `0.5` on a six-variable LP). So
+        // it is treated as a negative `obj_scaling_factor` is, not as a
+        // skipped extra: `auto` declines, a forced engine is refused below.
+        //
+        // Not under `algorithm=active-set-sqp`: the general route would then
+        // run the SQP, which has no barrier parameter either, so the reroute
+        // would change the engine and still return the optimum. That case
+        // keeps its route and is warned about.
+        let wants_mu_target = app
+            .options()
+            .get_numeric_value("mu_target", "")
+            .is_ok_and(|(v, _)| v > 0.0);
+        let decline_convex_for_mu_target = wants_mu_target
+            && matches!(selection, SolverSelection::Auto)
+            && !app.is_sqp_algorithm_selected();
         // Any of these declines the fast path; the messages below say which.
         let decline_convex = decline_convex_for_postopt
             || decline_convex_for_user_scaling
             || decline_convex_for_curvature_scaling
             || decline_convex_for_obj_scaling
-            || decline_convex_for_warm_start;
+            || decline_convex_for_warm_start
+            || decline_convex_for_mu_target;
 
         // Same bargain for a conic solve that finishes without a verified KKT
         // point: under `auto` the class was our inference, not the user's
@@ -1264,6 +1282,19 @@ fn real_main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             }
+            // gh#1461: the same refusal for `mu_target`.
+            if wants_mu_target && !matches!(selection, SolverSelection::Auto) {
+                eprintln!(
+                    "pounce: mu_target is positive, which asks for the solution \
+                     of the barrier problem at that value, but \
+                     solver_selection={sel_str} forces the convex solver \
+                     (pounce-convex), which does not read that option - it \
+                     would report the optimum of the original problem instead. \
+                     Use solver_selection=nlp or auto (which routes there \
+                     automatically), or drop mu_target."
+                );
+                return ExitCode::from(2);
+            }
             // issue #196: if the .nl requested a sensitivity / reduced-Hessian
             // step, either reroute (auto) or warn (explicit convex force) so
             // the fast path never silently drops it.
@@ -1390,6 +1421,26 @@ fn real_main() -> ExitCode {
                      the general NLP interior-point path so the objective \
                      sense is honored.",
                     class.name()
+                );
+            }
+            // gh#1461: the other two `mu_target` cases (a forced engine exited
+            // above).
+            if decline_convex_for_mu_target {
+                eprintln!(
+                    "pounce: note: this problem classifies as {} but mu_target \
+                     is positive, which asks for the solution of the barrier \
+                     problem at that value, and the convex solver \
+                     (pounce-convex) does not compute it; routing to the \
+                     general NLP interior-point path so mu_target is honored.",
+                    class.name()
+                );
+            } else if wants_mu_target {
+                eprintln!(
+                    "pounce: warning: mu_target is positive, which asks for the \
+                     solution of the barrier problem at that value, but \
+                     algorithm=active-set-sqp has no barrier parameter; \
+                     mu_target will be ignored and the optimum of the original \
+                     problem reported. Use algorithm=interior-point to honor it."
                 );
             }
             // The convex solvers need the parsed `NlProblem`. The initial

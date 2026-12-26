@@ -183,6 +183,14 @@ changes.
 - `mu_strategy=monotone` raises the barrier parameter to a `mu_target` above
   `mu_init`, as Ipopt does (#1454). It stayed at `mu_init` (0.1 by default),
   and the solve could not terminate.
+- `mu_target > 0` is no longer ignored on an LP, convex QP or convex QCQP
+  (#1461). The CLI, and Pyomo through it, sent such a model to a convex
+  engine, which does not read the option, and reported the optimum of the
+  original problem as a success. Under `solver_selection=auto` the model now
+  goes to the NLP interior point, with a note, and the answer is the barrier
+  solution. An explicit convex `solver_selection` is refused (exit 2).
+  `algorithm=active-set-sqp`, which has no barrier parameter, still ignores
+  the option and now warns on these models.
 - `mu_max` now caps the barrier parameter under `mu_strategy=adaptive`. The
   option was accepted and then ignored. Solves that do not set it are
   unchanged.
