@@ -38,6 +38,14 @@ re-derives it under its own tolerance:
 | `active_constraints` | `bool[m]` | Constraint row `i` is active: an equality (`g_l[i] == g_u[i]`) or a binding inequality (`abs(mult_g[i]) > active_tol`). |
 | `active_tol` | `float` | The activity threshold used to derive the two masks above (default `1e-6`). |
 
+`active_tol` is a fixed number and multipliers have units, so the masks can be
+wrong for a badly scaled problem. An interior-point solution leaves an inactive
+constraint the multiplier `mu / slack`, and with an objective of order `1e3` that
+is above `1e-6` for slacks of order one. The JAX and PyTorch layers therefore do
+not use the masks. They decide from a step that depends on no units: the Newton
+step that aims every `slack * multiplier` at zero takes an active constraint all
+the way to its bound and leaves an inactive one where it is.
+
 `pinned_vars` is the seam used for mixed-integer problems: a
 branch-and-bound leaf fixes integer variables at their optimal values,
 and those variables differentiate exactly like an active bound
@@ -98,16 +106,14 @@ x, info = problem.solve(x0=...)
 lam   = info["mult_g"]      # general-constraint multipliers (the canonical λ)
 z_L   = info["mult_x_L"]
 z_U   = info["mult_x_U"]
-# precomputed active set — do NOT re-derive |mult| > tol yourself
+# precomputed active set (|mult| > active_tol)
 pinned = info["pinned_vars"]          # bool[n]: dx/dp = 0 on these
 active = info["active_constraints"]   # bool[m]: rows in the KKT block
 tol    = info["active_tol"]
 ```
 
-Because the active set is computed once in the producer, every consumer
-sees the *same* masks under the *same* tolerance — which is what makes a
-gradient assembled on one side of the boundary agree with one assembled
-on the other.
+Because the masks are computed once in the producer, every consumer that reads
+them sees the *same* masks under the *same* tolerance.
 
 ## Verification
 

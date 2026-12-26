@@ -36,19 +36,21 @@ sensitivity-solve via ``pounce-sensitivity``; that lands as a follow-up
 once the JAX prototype is exercising the surface.
 
 Bounds. Active variable bounds reduce dx/dp to zero on the active
-coordinates. We detect activity from the optimizer's bound multipliers
-``info['mult_x_L']`` / ``info['mult_x_U']`` (above
-``active_tol``) and project the cotangent / right-hand-side onto the
+coordinates. We project the cotangent / right-hand-side onto the
 inactive set before the KKT solve, then scatter back.
 
 General inequalities. A two-sided constraint row ``cl[i] <= g_i(x)
 <= cu[i]`` is *active* at the optimum iff (a) it is an equality
-(``cl[i] == cu[i]``) or (b) ``|mult_g_i| > active_tol`` (binding at
-one side). Slack inequality rows are dropped from the KKT block
+(``cl[i] == cu[i]``) or (b) it binds at one side. Slack inequality rows are dropped from the KKT block
 (zeroed and identity-augmented on the multiplier diagonal) so the
 sensitivity is taken over the active manifold only — including a
 slack row as if it were ``g_i(x) = 0`` over-constrains ``dx*/dp``
 and silently returns the wrong gradient (pounce#73).
+
+Which bounds and rows are active is decided by
+:func:`pounce._ad_common.active_set`, from a step rather than from the size
+of the multipliers, so the gradient does not depend on the units of ``x``,
+``g`` or ``f``.
 """
 
 from __future__ import annotations
@@ -64,7 +66,7 @@ import numpy as np
 from ._build import _JaxProblem
 from .._pounce import Problem
 
-from .._ad_common import ACTIVE_TOL as _ACTIVE_TOL  # single source of truth (DiffHandoff contract)
+from .._ad_common import active_set, bound_array
 
 
 _BOUND_NAMES = ("lb", "ub", "cl", "cu")
@@ -126,35 +128,76 @@ def _trip(b, mask):
     return jnp.where(mask, jnp.nan, zeros)
 
 
-def _active_bound_masks(need, g, m, cl, cu, p, x_star, lam, mult_xL, mult_xU):
+def _lagrangian(f, g, m, lam):
+    """``(x, p) -> f + λᵀ g`` for a constant ``λ``."""
+    def lagrangian(x, p_):
+        base = f(x, p_)
+        if g is not None and m > 0:
+            base = base + jnp.dot(lam, g(x, p_))
+        return base
+
+    return lagrangian
+
+
+def _full_bounds(n, m, lb, ub, cl, cu):
+    """The four bounds as full arrays, ``±inf`` where absent."""
+    return (
+        bound_array(lb, n, -np.inf, jnp), bound_array(ub, n, np.inf, jnp),
+        bound_array(cl, m, -np.inf, jnp), bound_array(cu, m, np.inf, jnp),
+    )
+
+
+def _kkt_blocks(f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU):
+    """``(H, J, lower, upper, rows)`` at ``(x*, λ*)``: the Hessian of the
+    Lagrangian, the constraint Jacobian, and which lower bounds, upper bounds
+    and constraint rows are active (:func:`pounce._ad_common.active_set`).
+
+    The active set is locally constant, so it carries no derivative.
+    """
+    H = jax.hessian(_lagrangian(f, g, m, lam), argnums=0)(x_star, p)
+    if g is not None and m > 0:
+        J = jax.jacrev(g, argnums=0)(x_star, p)
+        gx = g(x_star, p)
+    else:
+        J = jnp.zeros((m, n))
+        gx = jnp.zeros((m,))
+    lower, upper, rows = active_set(
+        *(
+            jax.lax.stop_gradient(a)
+            for a in (
+                H, J, x_star, gx, *_full_bounds(n, m, lb, ub, cl, cu),
+                lam, mult_xL, mult_xU,
+            )
+        ),
+        xp=jnp,
+    )
+    return H, J, lower, upper, rows
+
+
+def _active_bound_masks(need, f, g, n, m, lb, ub, cl, cu, p, x_star, lam,
+                        mult_xL, mult_xU):
     """Per-bound mask: "the term we are dropping is nonzero here".
 
-    A variable bound's side is read straight off its multiplier — the
-    same ``_ACTIVE_TOL`` rule :func:`_kkt_implicit_backward` uses,
-    except split by side, since ``dx*/dlb`` is nonzero only where the
-    *lower* bound binds.
+    The active set is the one :func:`_kkt_implicit_backward` uses, except
+    split by side, since ``dx*/dlb`` is nonzero only where the *lower*
+    bound binds.
 
-    A constraint row needs its side too, and the multiplier's magnitude
-    does not carry it, so we evaluate ``g(x*, p)`` and ask which bound
-    it is sitting on. An equality row (``cl == cu``) reads as both,
-    which is right: it pins ``x*`` from either side. ``need`` holds the
-    bounds actually being asked about, so that extra ``g`` evaluation
-    only happens when a *constraint* bound was traced.
+    A constraint row needs its side too, so we ask which bound ``g(x*, p)``
+    is sitting on. An equality row (``cl == cu``) reads as both, which is
+    right: it pins ``x*`` from either side. ``need`` holds the bounds
+    actually being asked about; nothing is evaluated when it is empty.
     """
-    masks = {
-        "lb": mult_xL > _ACTIVE_TOL,
-        "ub": mult_xU > _ACTIVE_TOL,
-    }
+    if not need:
+        return {}
+    _H, _J, lower, upper, rows = _kkt_blocks(
+        f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU
+    )
+    masks = {"lb": lower, "ub": upper, "cl": rows, "cu": rows}
     if g is not None and m > 0 and ("cl" in need or "cu" in need):
         gx = g(x_star, p)
-        cl_v = jnp.asarray(cl, dtype=jnp.float64)
-        cu_v = jnp.asarray(cu, dtype=jnp.float64)
-        active = (cl_v == cu_v) | (jnp.abs(lam) > _ACTIVE_TOL)
-        masks["cl"] = active & ((gx - cl_v) <= (cu_v - gx))
-        masks["cu"] = active & ((cu_v - gx) <= (gx - cl_v))
-    else:
-        masks["cl"] = jnp.zeros((m,), dtype=bool)
-        masks["cu"] = jnp.zeros((m,), dtype=bool)
+        _lb, _ub, cl_v, cu_v = _full_bounds(n, m, lb, ub, cl, cu)
+        masks["cl"] = rows & ((gx - cl_v) <= (cu_v - gx))
+        masks["cu"] = rows & ((cu_v - gx) <= (gx - cl_v))
     return masks
 
 
@@ -179,12 +222,13 @@ def _bound_cotangents(dyn_bounds, masks):
     return {k: _trip(v, masks[k]) for k, v in dyn_bounds.items()}
 
 
-def _kkt_implicit_backward(f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v):
+def _kkt_implicit_backward(
+    f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU, v,
+):
     """Shared implicit-function-theorem backward for the NLP custom_vjp.
 
-    This is the single, solver-agnostic core that every NLP backward in
-    this module routes through (the plain ``solve``, ``solve_with_warm``,
-    and the per-element ``vmap`` of ``vmap_solve_parallel``). It is the
+    This is the single, solver-agnostic core that every dense NLP backward
+    routes through (here and in :class:`pounce.jax.JaxProblem`). It is the
     Python embodiment of the ``solve → DiffHandoff`` contract's backward
     (see ``dev-notes/diff-handoff-contract.md``): the active set is
     derived in exactly one place, and the KKT block is assembled and
@@ -195,39 +239,22 @@ def _kkt_implicit_backward(f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU,
     duals), and the output cotangent ``v`` (w.r.t. ``x*``), returns the
     cotangent ``dL_dp`` w.r.t. the parameter ``p``.
 
-    Active set (the rule lives *here*, not in each caller):
-      * a variable bound is active when ``mult_xL`` or ``mult_xU`` exceeds
-        ``_ACTIVE_TOL`` → that variable is pinned (``dx/dp = 0``);
-      * a constraint row is active when it is an equality
-        (``cl[i] == cu[i]``) or its multiplier exceeds ``_ACTIVE_TOL``;
-        inactive (slack) rows drop out of the KKT block via the
-        identity-augment trick (pounce#73).
+    A variable held by a bound is pinned (``dx/dp = 0``) and a slack
+    constraint row drops out of the KKT block via the identity-augment
+    trick (pounce#73). :func:`pounce._ad_common.active_set` decides which
+    are which.
     """
-    active = (mult_xL > _ACTIVE_TOL) | (mult_xU > _ACTIVE_TOL)
-
-    def lagrangian(x, p_):
-        base = f(x, p_)
-        if g is not None and m > 0:
-            base = base + jnp.dot(lam, g(x, p_))
-        return base
-
-    H = jax.hessian(lagrangian, argnums=0)(x_star, p)
+    H, J, lower, upper, rows = _kkt_blocks(
+        f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU
+    )
+    active, cons_inactive = lower | upper, ~rows
     # ∂_p ∇_x L — partial Jacobian of grad-L w.r.t. p.
-    grad_L_of_p = lambda p_: jax.grad(lagrangian, argnums=0)(x_star, p_)
-    dgradL_dp = jax.jacrev(grad_L_of_p)(p)
-
+    grad_L = jax.grad(_lagrangian(f, g, m, lam), argnums=0)
+    dgradL_dp = jax.jacrev(lambda p_: grad_L(x_star, p_))(p)
     if g is not None and m > 0:
-        J = jax.jacrev(g, argnums=0)(x_star, p)
         dg_dp = jax.jacrev(lambda p_: g(x_star, p_))(p)
-        cl_arr = jnp.asarray(cl, dtype=H.dtype)
-        cu_arr = jnp.asarray(cu, dtype=H.dtype)
-        is_equality = cl_arr == cu_arr
-        cons_active = is_equality | (jnp.abs(lam) > _ACTIVE_TOL)
-        cons_inactive = ~cons_active
     else:
-        J = jnp.zeros((0, n))
         dg_dp = jnp.zeros((0,) + jnp.shape(p))
-        cons_inactive = jnp.zeros((0,), dtype=bool)
 
     # Augment with identity on the active set: zero rows/cols belonging to
     # active vars, put 1 on their diagonal, zero the matching RHS rows.
@@ -258,22 +285,6 @@ def _kkt_implicit_backward(f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU,
     return dL_dp
 
 
-def _kkt_active_sets(m, cl, cu, lam, mult_xL, mult_xU):
-    """``(active_vars (n,), inactive_rows (m,))`` — the same rule as
-    :func:`_kkt_implicit_backward`: a variable is pinned when either bound
-    multiplier exceeds ``_ACTIVE_TOL``; a row drops out unless it is an
-    equality or its multiplier exceeds ``_ACTIVE_TOL``."""
-    active = (mult_xL > _ACTIVE_TOL) | (mult_xU > _ACTIVE_TOL)
-    if m > 0:
-        cl_arr = jnp.asarray(cl, dtype=jnp.float64)
-        cu_arr = jnp.asarray(cu, dtype=jnp.float64)
-        cons_inactive = ~((cl_arr == cu_arr) | (jnp.abs(lam) > _ACTIVE_TOL))
-        cons_inactive = jnp.broadcast_to(cons_inactive, (m,))
-    else:
-        cons_inactive = jnp.zeros((0,), dtype=bool)
-    return active, cons_inactive
-
-
 def _kkt_param_rhs(f, g, m, p, x_star, lam, p_dot):
     """``(∂_p ∇_x L · ṗ, ∂_p g · ṗ)`` at ``(x*, λ*)`` — one JVP each.
 
@@ -282,14 +293,10 @@ def _kkt_param_rhs(f, g, m, p, x_star, lam, p_dot):
     (second order: ``x*`` and ``λ*`` are themselves outputs of the
     ``custom_jvp`` solve, so their tangents flow).
     """
-    def lagrangian(x, p_):
-        base = f(x, p_)
-        if g is not None and m > 0:
-            base = base + jnp.dot(lam, g(x, p_))
-        return base
+    grad_L = jax.grad(_lagrangian(f, g, m, lam), argnums=0)
 
     def grad_L_of_p(p_):
-        return jax.grad(lagrangian, argnums=0)(x_star, p_)
+        return grad_L(x_star, p_)
 
     r_x = jax.jvp(grad_L_of_p, (p,), (p_dot,))[1]
     if g is not None and m > 0:
@@ -300,7 +307,7 @@ def _kkt_param_rhs(f, g, m, p, x_star, lam, p_dot):
 
 
 def _kkt_implicit_tangent(
-    f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, p_dot,
+    f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU, p_dot,
 ):
     """Forward-mode twin of :func:`_kkt_implicit_backward` (gh#1010).
 
@@ -319,22 +326,16 @@ def _kkt_implicit_tangent(
     ``grad`` / ``jacrev`` (by transposition) and ``hessian`` (by
     differentiating the rule) from one definition.
     """
-    active, cons_inactive = _kkt_active_sets(m, cl, cu, lam, mult_xL, mult_xU)
-
-    def lagrangian(x, p_):
-        base = f(x, p_)
-        if g is not None and m > 0:
-            base = base + jnp.dot(lam, g(x, p_))
-        return base
-
-    H = jax.hessian(lagrangian, argnums=0)(x_star, p)
+    H, J, lower, upper, rows = _kkt_blocks(
+        f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU
+    )
+    active, cons_inactive = lower | upper, ~rows
     r_x, r_g = _kkt_param_rhs(f, g, m, p, x_star, lam, p_dot)
 
     H_eff = (jnp.where(active[:, None] | active[None, :], 0.0, H)
              + jnp.diag(active.astype(H.dtype)))
     r_x = jnp.where(active, 0.0, r_x)
     if m > 0:
-        J = jax.jacrev(g, argnums=0)(x_star, p)
         J_eff = jnp.where(cons_inactive[:, None] | active[None, :], 0.0, J)
         top = jnp.concatenate([H_eff, J_eff.T], axis=1)
         bot = jnp.concatenate(
@@ -347,8 +348,8 @@ def _kkt_implicit_tangent(
     return jnp.linalg.solve(H_eff, -r_x), jnp.zeros((0,), dtype=H.dtype)
 
 
-def _bound_tangent_poison(dyn_bounds, bounds_dot, g, m, cl, cu, p,
-                          x_star, lam, mult_xL, mult_xU):
+def _bound_tangent_poison(dyn_bounds, bounds_dot, f, g, n, m, lb, ub, cl, cu,
+                          p, x_star, lam, mult_xL, mult_xU):
     """Forward-mode form of :func:`_bound_cotangents` (gh#1010).
 
     Returns a scalar that is NaN when a *perturbed* traced bound is
@@ -366,7 +367,7 @@ def _bound_tangent_poison(dyn_bounds, bounds_dot, g, m, cl, cu, p,
     if not live:
         return None
     masks = _active_bound_masks(
-        live, g, m, cl, cu, p, x_star, lam, mult_xL, mult_xU
+        live, f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU
     )
     trips = _bound_cotangents({k: dyn_bounds[k] for k in live}, masks)
     return sum(jnp.sum(live[k] * trips[k]) for k in live)
@@ -544,7 +545,7 @@ def _make_solve_custom_jvp(
         p_dot, _x0_dot, bounds_dot = tangents
         out = solve_full(p, x0, dyn_bounds)
         x_star, lam, mult_xL, mult_xU = out
-        _lb, _ub, cl, cu = _merge_bounds(static_bounds, dyn_bounds)
+        lb, ub, cl, cu = _merge_bounds(static_bounds, dyn_bounds)
         # x0 has no sensitivity through x* (the solver is deterministic
         # at the optimum), so its tangent is dropped.
         if isinstance(p_dot, SymbolicZero):
@@ -552,11 +553,12 @@ def _make_solve_custom_jvp(
             dlam = jnp.zeros((m,), dtype=jnp.float64)
         else:
             dx, dlam = _kkt_implicit_tangent(
-                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, p_dot,
+                f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU,
+                p_dot,
             )
         # The bounds are held constant — see :func:`_bound_cotangents`.
         poison = _bound_tangent_poison(
-            dyn_bounds, bounds_dot, g, m, cl, cu, p, x_star, lam,
+            dyn_bounds, bounds_dot, f, g, n, m, lb, ub, cl, cu, p, x_star, lam,
             mult_xL, mult_xU,
         )
         if poison is not None:
@@ -861,7 +863,7 @@ def _make_solve_with_warm_custom_vjp(
 
     def bwd(residuals, cotangents):
         p, x_star, lam, mult_xL, mult_xU, dyn_bounds = residuals
-        _lb, _ub, cl, cu = _merge_bounds(static_bounds, dyn_bounds)
+        lb, ub, cl, cu = _merge_bounds(static_bounds, dyn_bounds)
         # Only the x* cotangent contributes a gradient w.r.t. p.
         # Cotangents on (lam_out, zL_out, zU_out, mu_out) are dropped —
         # same pattern existing `solve` uses for x0: warm dual / barrier
@@ -871,7 +873,7 @@ def _make_solve_with_warm_custom_vjp(
         v = cotangents[0]
 
         dL_dp = _kkt_implicit_backward(
-            f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v
+            f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU, v
         )
 
         return (
@@ -884,7 +886,8 @@ def _make_solve_with_warm_custom_vjp(
             _bound_cotangents(
                 dyn_bounds,
                 _active_bound_masks(
-                    dyn_bounds, g, m, cl, cu, p, x_star, lam, mult_xL, mult_xU
+                    dyn_bounds, f, g, n, m, lb, ub, cl, cu, p, x_star, lam,
+                    mult_xL, mult_xU,
                 ),
             ),
         )
@@ -1120,11 +1123,11 @@ def _make_vmap_solve_parallel_custom_vjp(
          dyn_bounds) = residuals
         # The bounds are per-problem, not per-batch-element, so they stay
         # in ``bwd_single``'s closure rather than joining the vmap.
-        _lb, _ub, cl, cu = _merge_bounds(static_bounds, dyn_bounds)
+        lb, ub, cl, cu = _merge_bounds(static_bounds, dyn_bounds)
 
         def bwd_single(p, x_star, lam, mult_xL, mult_xU, v):
             return _kkt_implicit_backward(
-                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v
+                f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU, v
             )
 
         dL_dp_batch = jax.vmap(bwd_single)(
@@ -1136,7 +1139,8 @@ def _make_vmap_solve_parallel_custom_vjp(
         # in *any* element — that element's dropped term is nonzero.
         masks_batch = jax.vmap(
             lambda p_i, x_i, lam_i, zL_i, zU_i: _active_bound_masks(
-                dyn_bounds, g, m, cl, cu, p_i, x_i, lam_i, zL_i, zU_i
+                dyn_bounds, f, g, n, m, lb, ub, cl, cu, p_i, x_i, lam_i, zL_i,
+                zU_i,
             )
         )(p_batch, x_star_batch, lam_batch, mult_xL_batch, mult_xU_batch)
         masks = {k: jnp.any(v, axis=0) for k, v in masks_batch.items()}

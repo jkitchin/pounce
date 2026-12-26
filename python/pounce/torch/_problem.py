@@ -63,7 +63,7 @@ from .._ad_common import (
 from ._build import _DT, _basis_block, _seed_matrix, _t, _to_np
 from ._diff import _kkt_backward, _require_f64
 
-from .._ad_common import ACTIVE_TOL as _ACTIVE_TOL  # single source of truth (DiffHandoff contract)
+from .._ad_common import ACTIVE_TOL as _ACTIVE_TOL
 
 
 def _coerce_param(p, name="p"):
@@ -945,7 +945,7 @@ class TorchProblem:
                 p, x_star, lam, mxL, mxU = ctx.saved_tensors
                 if _take_dense_backward(ctx, p, factor_reuse):
                     dL_dp = _kkt_backward(
-                        tp._f, tp._g, tp._n, tp._m, tp._cl, tp._cu,
+                        tp._f, tp._g, tp._n, tp._m, tp._lb, tp._ub, tp._cl, tp._cu,
                         p, x_star, lam, mxL, mxU, v, w,
                     )
                 else:
@@ -996,7 +996,7 @@ class TorchProblem:
                 p, x_star, lam, mxL, mxU = ctx.saved_tensors
                 if _take_dense_backward(ctx, p, factor_reuse):
                     dL_dp = _kkt_backward(
-                        tp._f, tp._g, n, m, tp._cl, tp._cu,
+                        tp._f, tp._g, n, m, tp._lb, tp._ub, tp._cl, tp._cu,
                         p, x_star, lam, mxL, mxU, v, w,
                     )
                 else:
@@ -1061,7 +1061,7 @@ class TorchProblem:
                 p_b, x_star, lam, mxL, mxU = ctx.saved_tensors
                 grads = [
                     _kkt_backward(
-                        f, g, n, m, tp._cl, tp._cu, p_b[i], x_star[i],
+                        f, g, n, m, tp._lb, tp._ub, tp._cl, tp._cu, p_b[i], x_star[i],
                         lam[i] if m > 0 else lam, mxL[i], mxU[i],
                         v_batch[i], w_batch[i],
                     )
@@ -1107,7 +1107,8 @@ class TorchProblem:
                 if _take_dense_backward(ctx, p_b, factor_reuse):
                     dL = torch.stack([
                         _kkt_backward(
-                            tp._f, tp._g, n, m, tp._cl, tp._cu, p_b[i], x_star[i],
+                            tp._f, tp._g, n, m, tp._lb, tp._ub, tp._cl, tp._cu,
+                            p_b[i], x_star[i],
                             lam_b[i] if m > 0 else lam_b, mxL[i], mxU[i],
                             v_batch[i], w_batch[i],
                         )
@@ -1164,7 +1165,8 @@ class TorchProblem:
                 if _take_dense_backward(ctx, p_b, factor_reuse):
                     dL = torch.stack([
                         _kkt_backward(
-                            tp._f, tp._g, n, m, tp._cl, tp._cu, p_b[i], x_star[i],
+                            tp._f, tp._g, n, m, tp._lb, tp._ub, tp._cl, tp._cu,
+                            p_b[i], x_star[i],
                             lam_b[i] if m > 0 else lam_b, mxl[i], mxu[i],
                             v_batch[i], w_batch[i],
                         )
@@ -1372,14 +1374,14 @@ class TorchProblem:
         and solving the dense KKT there (pounce#87) — no IPM re-solve. Stays
         in-framework (differentiable)."""
         f, g, n, m = self._f, self._g, self._n, self._m
-        cl, cu = self._cl, self._cu
+        lb, ub, cl, cu = self._lb, self._ub, self._cl, self._cu
         cols = self._normalize_cols(wrt_cols)
         x_star = _t(x_star)
         theta = _t(theta)
         lam, zL, zU = (_t(d) for d in duals)
         basis = torch.eye(n, dtype=_DT)
         J_rows = [
-            _kkt_backward(f, g, n, m, cl, cu, theta, x_star, lam, zL, zU, basis[i])
+            _kkt_backward(f, g, n, m, lb, ub, cl, cu, theta, x_star, lam, zL, zU, basis[i])
             for i in range(n)
         ]
         J = torch.stack(J_rows, dim=0)  # (n,) + p_shape

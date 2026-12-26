@@ -22,13 +22,12 @@ cotangent ``v`` on ``x*``,
     then    dL/dp = - u_xᵀ (∂_p ∇_x L) - u_λᵀ (∂_p g).
 
 Active variable bounds reduce ``dx/dp`` to zero on the active
-coordinates: we detect activity from the optimizer's bound multipliers
-``mult_x_L`` / ``mult_x_U`` and identity-augment the KKT block on the
-active set. Slack inequality rows (``cl[i] < cu[i]`` and ``|λ_i|`` below
-``active_tol``) are dropped from the block via the same trick — including
+coordinates: we identity-augment the KKT block on the active set. Slack
+inequality rows are dropped from the block via the same trick — including
 a slack row as if it were ``g_i(x) = 0`` over-constrains ``dx*/dp`` and
-silently returns the wrong gradient (pounce#73). This is the same
-active-set logic as the JAX path, ported line-for-line.
+silently returns the wrong gradient (pounce#73). Which bounds and rows are
+active is decided by :func:`pounce._ad_common.active_set`, shared with the
+JAX path, from a step rather than from the size of the multipliers.
 
 dtype. Inputs must be float64 (the Newton + KKT solves stall in float32);
 :func:`solve` validates this and raises a clear error rather than
@@ -52,7 +51,7 @@ from torch.func import grad, hessian, jacrev
 from ._build import _TorchProblem, _DT
 from .._pounce import Problem
 
-from .._ad_common import ACTIVE_TOL as _ACTIVE_TOL  # single source of truth (DiffHandoff contract)
+from .._ad_common import active_set, bound_array
 
 
 def _require_f64(name, t):
@@ -102,6 +101,8 @@ def _kkt_backward(
     g: Callable | None,
     n: int,
     m: int,
+    lb,
+    ub,
     cl,
     cu,
     p: torch.Tensor,
@@ -114,9 +115,9 @@ def _kkt_backward(
 ) -> torch.Tensor:
     """Implicit-function-theorem VJP at a single ``(p, x*, λ*)``.
 
-    Mirror of :func:`pounce.jax._diff` / ``_bwd_single_kkt`` — one shared
-    source of truth for the active-set handling (pounce#73 fix), in the
-    ``torch`` array namespace. Returns ``dL/dp`` with the shape of ``p``.
+    Mirror of ``pounce.jax._diff._kkt_implicit_backward``, with the same
+    active set (:func:`pounce._ad_common.active_set`), in the ``torch``
+    array namespace. Returns ``dL/dp`` with the shape of ``p``.
 
     ``v`` is the cotangent on ``x*`` and ``w`` the one on ``λ*`` (``None``
     is zero). The solves hand their caller a detached ``λ*``, so ``w`` is zero
@@ -127,8 +128,6 @@ def _kkt_backward(
     re-enters the same backward with the cotangents on ``x*`` and ``λ*``,
     to any order. Detaching either one drops that dependence silently.
     """
-    active = (mult_xL > _ACTIVE_TOL) | (mult_xU > _ACTIVE_TOL)
-
     def lagrangian(x, p_):
         base = f(x, p_)
         if g is not None and m > 0:
@@ -142,15 +141,24 @@ def _kkt_backward(
     if g is not None and m > 0:
         J = jacrev(g, argnums=0)(x_star, p)
         dg_dp = jacrev(lambda p_: g(x_star, p_))(p)  # (m, *p_shape)
-        cl_arr = torch.as_tensor(np.asarray(cl, dtype=np.float64), dtype=H.dtype)
-        cu_arr = torch.as_tensor(np.asarray(cu, dtype=np.float64), dtype=H.dtype)
-        is_equality = cl_arr == cu_arr
-        cons_active = is_equality | (torch.abs(lam) > _ACTIVE_TOL)
-        cons_inactive = ~cons_active
+        gx = g(x_star, p)
     else:
         J = torch.zeros((0, n), dtype=H.dtype)
         dg_dp = torch.zeros((0,) + tuple(p.shape), dtype=H.dtype)
-        cons_inactive = torch.zeros((0,), dtype=torch.bool)
+        gx = torch.zeros((0,), dtype=H.dtype)
+
+    # Locally constant, so read off outside the graph.
+    H_, J_, x_, gx_, lam_, zL_, zU_ = (
+        t.detach().cpu().numpy() for t in (H, J, x_star, gx, lam, mult_xL, mult_xU)
+    )
+    lower, upper, rows = active_set(
+        H_, J_, x_, gx_,
+        bound_array(lb, n, -np.inf), bound_array(ub, n, np.inf),
+        bound_array(cl, m, -np.inf), bound_array(cu, m, np.inf),
+        lam_, zL_, zU_,
+    )
+    active = torch.as_tensor(lower | upper)
+    cons_inactive = torch.as_tensor(~rows)
 
     # Identity-augment on the active set: zero rows/cols of active vars,
     # put 1 on their diagonal so the system stays invertible, zero the
@@ -218,7 +226,7 @@ def _make_solve_fn(f, g, n, m, lb, ub, cl, cu, options):
         def backward(ctx, v, w):
             p, x_star, lam, mult_xL, mult_xU = ctx.saved_tensors
             dL_dp = _kkt_backward(
-                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v, w,
+                f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU, v, w,
             )
             # x0 input has no sensitivity through x* at the optimum.
             return dL_dp, None
@@ -333,7 +341,7 @@ def _make_solve_with_warm_fn(f, g, n, m, lb, ub, cl, cu, options):
             # ``w`` is nonzero only when this backward is differentiated.
             p, x_star, lam, mult_xL, mult_xU = ctx.saved_tensors
             dL_dp = _kkt_backward(
-                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v, w,
+                f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU, v, w,
             )
             return dL_dp, None, None, None, None, None
 
@@ -511,10 +519,9 @@ def _make_vmap_solve_parallel_fn(f, g, n, m, lb, ub, cl, cu, options, workers):
             B = p_batch.shape[0]
             grads = [
                 _kkt_backward(
-                    f, g, n, m, cl, cu,
+                    f, g, n, m, lb, ub, cl, cu,
                     p_batch[i], x_star[i],
-                    lam[i] if m > 0 else lam,
-                    mxL[i], mxU[i], v_batch[i], w_batch[i],
+                    lam[i], mxL[i], mxU[i], v_batch[i], w_batch[i],
                 )
                 for i in range(B)
             ]

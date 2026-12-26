@@ -32,14 +32,22 @@ import numpy as np
 
 from ._pounce import DEFAULT_ACTIVE_TOL
 
-# Single source of truth for the differentiable-solve active-set
-# tolerance, re-exported from the Rust producer (the `DiffHandoff`
-# contract: see ``dev-notes/diff-handoff-contract.md``). A bound or
-# constraint multiplier above this is treated as active. Every JAX /
-# torch backward imports ``ACTIVE_TOL`` from here rather than hardcoding
-# ``1e-6``, so the producer's ``info["active_tol"]`` and every consumer's
-# threshold are guaranteed to agree.
+# The multiplier threshold behind ``info["pinned_vars"]`` /
+# ``info["active_constraints"]``, re-exported from the Rust producer (the
+# `DiffHandoff` contract: see ``dev-notes/diff-handoff-contract.md``), and the
+# default of the active-set monitors (``active_set_margin``). The backward
+# passes do not compare multipliers with it, because no fixed number separates
+# active from inactive constraints: see :func:`active_set`, which they use.
 ACTIVE_TOL: float = DEFAULT_ACTIVE_TOL
+
+# A constraint is active when the step in :func:`active_set` attributes more
+# than this share of its complementarity pair to the slack. ``1/2`` is a kink,
+# so a weakly active constraint counts as active.
+_HELD_MIN = 0.1
+
+# Bounds at or beyond this magnitude are absent (``nlp_lower_bound_inf`` /
+# ``nlp_upper_bound_inf``).
+_BOUND_INF = 1e19
 
 # Threshold below which a Jacobian/Hessian entry is treated as
 # structurally zero during the pattern probe. Tight enough to reject
@@ -302,3 +310,150 @@ def _ragged_arange(starts: np.ndarray, counts: np.ndarray) -> np.ndarray:
         return np.zeros(0, dtype=np.int64)
     offsets = np.repeat(starts - np.concatenate(([0], np.cumsum(counts)[:-1])), counts)
     return offsets + np.arange(total, dtype=np.int64)
+
+
+def bound_array(bound, size: int, fill: float, xp=np):
+    """``bound`` as a float ``(size,)`` array; ``None`` is ``fill`` throughout."""
+    if bound is None:
+        return xp.full((size,), fill, dtype=np.float64)
+    return xp.broadcast_to(xp.asarray(bound, dtype=np.float64), (size,))
+
+
+def _equilibrated_solve(K, rhs, n: int, xp):
+    """Solve ``K u = rhs`` for a symmetric ``K = [[H, J'], [J, D]]`` after
+    scaling it so that neither units nor the spread of its entries matter.
+    Non-finite where the system is singular."""
+    scale = xp.ones(K.shape[0])
+    for _ in range(8):
+        big = xp.max(xp.abs(K), axis=1)
+        step = xp.where(big > 0, 1.0 / xp.sqrt(xp.where(big > 0, big, 1.0)), 1.0)
+        K = K * step[:, None] * step[None, :]
+        scale = scale * step
+    # The largest entry of every row is one now, which says nothing about how
+    # the objective block compares with the constraint block.
+    curv = xp.max(xp.abs(K[:n, :n]))
+    bal = xp.where(curv > 0, 1.0 / xp.sqrt(xp.where(curv > 0, curv, 1.0)), 1.0)
+    primal = xp.arange(K.shape[0]) < n
+    step = xp.where(primal, bal, 1.0 / bal)
+    K = K * step[:, None] * step[None, :]
+    scale = scale * step
+    K = K + xp.diag(xp.where(primal, 1e-13, -1e-13))
+    if xp is np:
+        try:
+            return np.linalg.solve(K, scale * rhs) * scale
+        except np.linalg.LinAlgError:
+            return np.full(K.shape[0], np.nan)
+    return xp.linalg.solve(K, scale * rhs) * scale
+
+
+def _parts(x, gx, lb, ub, cl, cu, lam, zL, zU, xp):
+    """``(s_lo, s_up, s_g, has_lo, has_up, live, is_eq)``: the distances to the
+    lower bound, the upper bound and the side of the row ``lam`` pushes on, and
+    where each of them carries a multiplier.
+
+    Distances rather than signed slacks: the solver relaxes its bounds a little,
+    so an active constraint can sit slightly past the one the caller gave.
+    """
+    is_eq = cl == cu
+    has_lo = (zL > 0) & (lb > -_BOUND_INF)
+    has_up = (zU > 0) & (ub < _BOUND_INF)
+    s_g = xp.abs(xp.where(lam > 0, cu - gx, gx - cl))
+    live = ~is_eq & (lam != 0) & (s_g < _BOUND_INF)
+    return xp.abs(x - lb), xp.abs(ub - x), s_g, has_lo, has_up, live, is_eq
+
+
+def active_set_rhs(x, gx, lb, ub, cl, cu, lam, zL, zU, xp=np):
+    """Right-hand side ``(r_x, r_g)`` of the step :func:`active_set` takes, for
+    a caller that already holds a factor of the interior-point KKT matrix.
+    See :func:`active_set_from_step`."""
+    _, _, s_g, has_lo, has_up, live, _ = _parts(
+        x, gx, lb, ub, cl, cu, lam, zL, zU, xp
+    )
+    r_x = xp.where(has_up, zU, 0.0) - xp.where(has_lo, zL, 0.0)
+    return r_x, xp.where(live, xp.sign(lam) * s_g, 0.0)
+
+
+def active_set_from_step(force, dlam, dg, x, gx, lb, ub, cl, cu, lam, zL, zU,
+                         active_tol: float = ACTIVE_TOL, xp=np):
+    """Read ``(lower, upper, rows)`` off the step; see :func:`active_set`.
+
+    ``force`` is what the bounds push with after the step,
+    ``r_x - (H dx + J' dlam)``, and ``dg = J dx``. Shares are read from the
+    multipliers rather than the slacks because the slacks inside a held factor
+    are those of the solver's relaxed bounds, not the ones given here.
+    """
+    s_lo, s_up, s_g, has_lo, has_up, live, is_eq = _parts(
+        x, gx, lb, ub, cl, cu, lam, zL, zU, xp
+    )
+    lower = has_lo & ((s_lo == 0) | (-force > _HELD_MIN * zL))
+    upper = has_up & ((s_up == 0) | (force > _HELD_MIN * zU))
+    rows = live & (1.0 + dlam / xp.where(live, lam, 1.0) > _HELD_MIN)
+    # A row between two slack sides carries the difference of their two
+    # multipliers, which can cancel and leave that ratio meaningless. Such a row
+    # is far from its bound and the step does not take it there.
+    near = 1e-6 * xp.maximum(1.0, xp.abs(gx))
+    rows = rows & ((s_g <= near) | (xp.sign(lam) * dg > _HELD_MIN * s_g))
+    # A step that could not be computed is evidence of nothing: fall back to the
+    # size of the multiplier.
+    ok = xp.all(xp.isfinite(force)) & xp.all(xp.isfinite(dlam))
+    lower = xp.where(ok, lower, zL > active_tol)
+    upper = xp.where(ok, upper, zU > active_tol)
+    rows = xp.where(ok, rows, xp.abs(lam) > active_tol)
+    fixed = lb == ub
+    return lower | fixed, upper | fixed, rows | is_eq
+
+
+def active_set(H, J, x, gx, lb, ub, cl, cu, lam, zL, zU,
+               active_tol: float = ACTIVE_TOL, xp=np):
+    """Which bounds and constraints hold ``x`` in place.
+
+    Returns boolean arrays ``(lower, upper, rows)``: the variables held by their
+    lower and by their upper bound, and the active constraint rows. Equalities
+    and fixed variables are always active.
+
+    An interior-point solution leaves an *inactive* constraint the multiplier
+    ``mu / slack``, so the size of a multiplier does not say whether its
+    constraint is active: with the objective in units a thousand times smaller,
+    slacks of order one read ``1e-6`` and above. Instead, take the Newton step
+    that aims every product ``slack * multiplier`` at zero. Its linearized
+    complementarity is ``ds/s + dz/z = -1``, and the share ``-ds/s = 1 + dz/z``
+    goes to one for an active constraint and to zero for an inactive one
+    (Tapia's indicator); at a kink it is about one half. It is a ratio, so it
+    does not depend on the units of ``x``, of the constraints or of the
+    objective.
+
+    ``H`` is the Hessian of the Lagrangian and ``J`` the constraint Jacobian at
+    ``x``; ``lam`` is the net constraint multiplier (positive at ``cu``). All
+    bounds are full arrays (see :func:`bound_array`). ``xp`` is ``numpy`` or
+    ``jax.numpy``; under JAX the result is traced and must be treated as locally
+    constant.
+    """
+    n = x.shape[0]
+    s_lo, s_up, s_g, has_lo, has_up, live, is_eq = _parts(
+        x, gx, lb, ub, cl, cu, lam, zL, zU, xp
+    )
+    in_lo, in_up = has_lo & (s_lo > 0), has_up & (s_up > 0)
+    pinned = (has_lo & ~in_lo) | (has_up & ~in_up) | (lb == ub)
+    sigma = (
+        xp.where(in_lo, zL / xp.where(in_lo, s_lo, 1.0), 0.0)
+        + xp.where(in_up, zU / xp.where(in_up, s_up, 1.0), 0.0)
+    )
+    r_x, r_g = active_set_rhs(x, gx, lb, ub, cl, cu, lam, zL, zU, xp)
+    J_eff = xp.where((is_eq | live)[:, None] & ~pinned[None, :], J, 0.0)
+    H_eff = (
+        xp.where(pinned[:, None] | pinned[None, :], 0.0, H)
+        + xp.diag(xp.where(pinned, 1.0, sigma))
+    )
+    D = xp.where(live, -s_g / xp.where(live, xp.abs(lam), 1.0),
+                 xp.where(is_eq, 0.0, 1.0))
+    K = xp.concatenate([
+        xp.concatenate([H_eff, J_eff.T], axis=1),
+        xp.concatenate([J_eff, xp.diag(D)], axis=1),
+    ])
+    rhs = xp.concatenate([xp.where(pinned, 0.0, r_x), r_g])
+    step = _equilibrated_solve(K, rhs, n, xp)
+    dx, dlam = step[:n], step[n:]
+    return active_set_from_step(
+        sigma * dx, dlam, J_eff @ dx,
+        x, gx, lb, ub, cl, cu, lam, zL, zU, active_tol, xp,
+    )
