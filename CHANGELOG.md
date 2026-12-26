@@ -189,8 +189,10 @@ changes.
   original problem as a success. Under `solver_selection=auto` the model now
   goes to the NLP interior point, with a note, and the answer is the barrier
   solution. An explicit convex `solver_selection` is refused (exit 2).
-  `algorithm=active-set-sqp`, which has no barrier parameter, still ignores
-  the option and now warns on these models.
+- The CLI warns when `mu_target > 0` is set but an active-set method gives the
+  answer (#1461). `algorithm=active-set-sqp` has no barrier parameter and
+  reports the optimum of the original problem, on any model, and so do
+  `crossover=yes` and `ipm_sqp_handover=yes` when their step is accepted.
 - `mu_max` now caps the barrier parameter under `mu_strategy=adaptive`. The
   option was accepted and then ignored. Solves that do not set it are
   unchanged.

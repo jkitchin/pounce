@@ -12,6 +12,12 @@
 //! QCQP. Each has a barrier solution that bisection gives independently of
 //! the solver, `kappa_d` damping included, and `mu = 0.1` puts it far enough
 //! from the optimum that the two cannot be confused.
+//!
+//! The option was also dropped in silence wherever an active-set method gives
+//! the answer, on any class of model: `algorithm=active-set-sqp`, and the
+//! `crossover` and `ipm_sqp_handover` steps that replace the interior point's
+//! iterate. Those runs still report the optimum and now say so. The fourth
+//! model classifies NLP, which the convex ones cannot stand in for.
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const KAPPA_D: f64 = 1e-5;
 const MU: f64 = 0.1;
 
-/// Costs of the LP `min c·x  s.t.  sum(x) = 1, x >= 0` (the issue's model).
+/// Costs of the issue's LP.
 const C: [f64; 6] = [1.0, 2.0, 0.5, 3.0, 1.5, 0.75];
 
 struct Model {
@@ -40,31 +46,58 @@ fn root(mut lo: f64, mut hi: f64, g: impl Fn(f64) -> f64) -> f64 {
     0.5 * (lo + hi)
 }
 
-/// The issue's LP. Barrier solution `x_i = mu / (c_i + kappa_d mu + lam)`,
-/// with `lam` the root of `sum(x) = 1`.
-fn lp() -> Model {
-    let n = C.len();
+/// `min c·x  s.t.  sum(x) = 1, x >= 0`, with `0.01·sin(x_0)` added to the
+/// objective when `sin`, which makes the model classify NLP.
+fn simplex_nl(c: &[f64], sin: bool) -> String {
+    let n = c.len();
     let lines = |f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
-    let nl = format!(
-        "g3 1 1 0\n {n} 1 1 0 1\n 0 0\n 0 0\n 0 0 0\n 0 0 0 1\n 0 0 0 0 0\n {n} {n}\n 0 0\n \
-         0 0 0 0 0\nC0\nn0\nO0 0\nn0\nx{n}\n{}r\n4 1\nb\n{}k{}\n{}J0 {n}\n{}G0 {n}\n{}",
+    let (k, obj) = if sin {
+        (1, "o2\nn0.01\no41\nv0\n")
+    } else {
+        (0, "n0\n")
+    };
+    format!(
+        "g3 1 1 0\n {n} 1 1 0 1\n 0 {k}\n 0 0\n 0 {k} 0\n 0 0 0 1\n 0 0 0 0 0\n {n} {n}\n \
+         0 0\n 0 0 0 0 0\nC0\nn0\nO0 0\n{obj}x{n}\n{}r\n4 1\nb\n{}k{}\n{}J0 {n}\n{}G0 {n}\n{}",
         lines(&|i| format!("{i} 0.2\n")),
         lines(&|_| "2 0\n".to_string()),
         n - 1,
         (1..n).map(|i| format!("{i}\n")).collect::<String>(),
         lines(&|i| format!("{i} 1\n")),
-        lines(&|i| format!("{i} {}\n", C[i])),
-    );
-    let x_of = |lam: f64| C.map(|c| MU / (c + KAPPA_D * MU + lam));
-    let lam = root(-0.5, 1e3, |lam| 1.0 - x_of(lam).iter().sum::<f64>());
-    let mut optimum = vec![0.0; n];
+        lines(&|i| format!("{i} {}\n", c[i])),
+    )
+}
+
+/// The issue's LP, or that LP plus `0.01·sin(x_0)`. The barrier solution is
+/// `x_i = mu / (c_i + kappa_d mu + lam)`, `c_0` gaining `0.01·cos(x_0)` in the
+/// second, with `lam` the root of `sum(x) = 1`. The optimum is `e_3` in both.
+fn simplex(name: &'static str, sin: bool) -> Model {
+    let x_of = |lam: f64| {
+        let mut x = C.map(|c| MU / (c + KAPPA_D * MU + lam));
+        if sin {
+            x[0] = root(0.0, 1.0, |x| {
+                x * (C[0] + 0.01 * x.cos() + KAPPA_D * MU + lam) - MU
+            });
+        }
+        x
+    };
+    let lam = root(-0.45, 1e3, |lam| 1.0 - x_of(lam).iter().sum::<f64>());
+    let mut optimum = vec![0.0; C.len()];
     optimum[2] = 1.0;
     Model {
-        name: "lp",
-        nl,
+        name,
+        nl: simplex_nl(&C, sin),
         optimum,
         barrier: x_of(lam).to_vec(),
     }
+}
+
+fn lp() -> Model {
+    simplex("lp", false)
+}
+
+fn nlp() -> Model {
+    simplex("nlp", true)
 }
 
 /// `min (x + 1)^2  s.t.  x >= 0`.
@@ -173,7 +206,8 @@ fn auto_returns_the_barrier_solution() {
             r.assert_solved_at(&m.barrier, 1e-6, &what);
             assert_eq!(r.engine(), "nlp", "{what}");
             assert!(
-                r.stderr.contains("so mu_target is honored"),
+                r.stderr
+                    .contains("routing to the general NLP interior-point path"),
                 "{what}: the reroute must say why: {}",
                 r.stderr
             );
@@ -181,13 +215,29 @@ fn auto_returns_the_barrier_solution() {
     }
 }
 
+/// The interior point reads the option on a model that was never convex, and
+/// there is nothing to say about it.
+#[test]
+fn the_nlp_class_model_is_solved_at_the_barrier_solution() {
+    let m = nlp();
+    let r = run(&m, &["mu_target=0.1"]);
+    r.assert_solved_at(&m.barrier, 1e-6, m.name);
+    assert_eq!(r.engine(), "nlp");
+    assert!(!r.stderr.contains("mu_target"), "{}", r.stderr);
+}
+
 /// The control: `mu_target=0`, the default, spelled out or not, keeps the
-/// convex engine and the optimum. It also shows that these models do classify
-/// convex, without which the test above would pass on the unfixed code.
+/// convex engine and the optimum, and is never warned about. It also shows
+/// that these models do classify convex, without which the first test would
+/// pass on the unfixed code.
 #[test]
 fn a_zero_mu_target_keeps_the_convex_engine() {
     for (m, engine) in models() {
-        for opts in [&[][..], &["mu_target=0"][..]] {
+        for opts in [
+            &[][..],
+            &["mu_target=0"][..],
+            &["mu_target=0", "algorithm=active-set-sqp"][..],
+        ] {
             let what = format!("{} {opts:?}", m.name);
             let r = run(&m, opts);
             r.assert_solved_at(&m.optimum, 1e-4, &what);
@@ -215,20 +265,90 @@ fn a_forced_convex_engine_is_refused() {
     }
 }
 
-/// Under `algorithm=active-set-sqp` the general route has no barrier
-/// parameter either, so rerouting would change the engine and still return
-/// the optimum. The model keeps its route, and the run says what it ignored.
+/// The active-set SQP has no barrier parameter, so it answers with the
+/// optimum on every route. On a convex model under `auto` a reroute would only
+/// change the engine, so the convex one is kept. The warning first covered
+/// that route alone, and the NLP-class model is on none of the convex ones.
 #[test]
-fn the_active_set_sqp_warns_instead_of_claiming_to_honor_it() {
-    for (m, engine) in models() {
-        let r = run(&m, &["mu_target=0.1", "algorithm=active-set-sqp"]);
-        r.assert_solved_at(&m.optimum, 1e-4, m.name);
-        assert_eq!(r.engine(), engine, "{}", m.name);
+fn the_active_set_sqp_warns_on_every_route() {
+    let convex = models().map(|(m, engine)| (m, engine, "auto"));
+    let forced = models().map(|(m, _)| (m, "sqp-active-set", "nlp"));
+    let general = [(nlp(), "sqp-active-set", "auto")];
+    for (m, engine, sel) in convex.into_iter().chain(forced).chain(general) {
+        let what = format!("{} solver_selection={sel}", m.name);
+        let selection = format!("solver_selection={sel}");
+        let r = run(
+            &m,
+            &["mu_target=0.1", "algorithm=active-set-sqp", &selection],
+        );
+        r.assert_solved_at(&m.optimum, 1e-4, &what);
+        assert_eq!(r.engine(), engine, "{what}");
         assert!(
-            r.stderr.contains("mu_target will be ignored"),
-            "{}: {}",
-            m.name,
+            r.stderr
+                .contains("algorithm=active-set-sqp asks for the optimum"),
+            "{what}: {}",
             r.stderr
         );
+        assert!(!r.stderr.contains("unless"), "{what}: {}", r.stderr);
+        assert!(!r.stderr.contains("routing to"), "{what}: {}", r.stderr);
     }
+}
+
+/// `crossover` and `ipm_sqp_handover` replace the barrier solution with an
+/// active-set point when they accept one, so the warning is conditional. Both
+/// accept here. (The handover declines at `mu_target=2`, which is not pinned:
+/// it is a matter of tolerances.)
+#[test]
+fn a_step_that_replaces_the_barrier_solution_warns() {
+    for m in [lp(), nlp()] {
+        for opt in ["crossover=yes", "ipm_sqp_handover=yes"] {
+            let what = format!("{} {opt}", m.name);
+            let r = run(&m, &["mu_target=0.1", opt]);
+            r.assert_solved_at(&m.optimum, 1e-4, &what);
+            assert!(
+                r.stderr.contains(&format!("{opt} asks for the optimum"))
+                    && r.stderr.contains("unless the active-set step is declined"),
+                "{what}: {}",
+                r.stderr
+            );
+        }
+    }
+}
+
+/// From `n + m = 5000` an SQP request starts from the interior point and hands
+/// over, so its warning is conditional too. One iteration is enough to see it.
+#[test]
+fn a_large_sqp_request_warns_conditionally() {
+    let c: Vec<f64> = (0..5000).map(|i| 1.0 + f64::from(i % 7)).collect();
+    let m = Model {
+        name: "large nlp",
+        nl: simplex_nl(&c, true),
+        optimum: Vec::new(),
+        barrier: Vec::new(),
+    };
+    let r = run(
+        &m,
+        &["mu_target=0.1", "algorithm=active-set-sqp", "max_iter=1"],
+    );
+    assert!(
+        r.stderr
+            .contains("algorithm=active-set-sqp asks for the optimum")
+            && r.stderr.contains("unless the active-set step is declined"),
+        "{}",
+        r.stderr
+    );
+}
+
+/// `--minima` returns before the solver routing, so it warns on its own.
+#[test]
+fn a_minima_search_with_the_sqp_warns() {
+    let sqp = "algorithm=active-set-sqp";
+    let r = run(&nlp(), &["--minima", "multistart", "mu_target=0.1", sqp]);
+    assert!(
+        r.stderr.contains(&format!("{sqp} asks for the optimum")),
+        "{}",
+        r.stderr
+    );
+    let r = run(&nlp(), &["--minima", "multistart", sqp]);
+    assert!(!r.stderr.contains("mu_target"), "{}", r.stderr);
 }

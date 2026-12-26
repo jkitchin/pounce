@@ -389,7 +389,7 @@ question:
 | Request | Under `auto` | Under an explicit `solver_selection` |
 |---|---|---|
 | `obj_scaling_factor < 0` (maximize) | re-routes to the NLP path | **refused** (exit 2) — running would report the minimizer |
-| `mu_target > 0` (solve the barrier problem at that μ) | re-routes to the NLP path, unless `algorithm=active-set-sqp`, which ignores `mu_target` and gets a warning | **refused** (exit 2): running would report the optimum of the original problem |
+| `mu_target > 0` (solve the barrier problem at that μ) | re-routes to the NLP path, except under `algorithm=active-set-sqp`, which has no barrier parameter: the optimum is reported, with a warning | **refused** (exit 2): running would report the optimum of the original problem |
 | `nlp_scaling_method=user-scaling` with `scaling_factor` suffixes | re-routes to the NLP path | warns; the scaling is skipped |
 | `--compute-red-hessian` (or `compute_red_hessian=yes`) | re-routes to the NLP path | warns; the step is skipped |
 | sIPOPT `sens_*` suffixes whose pin is **not** a unit equality row | re-routes to the NLP path | warns; the step is skipped |
