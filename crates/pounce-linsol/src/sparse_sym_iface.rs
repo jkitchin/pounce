@@ -141,6 +141,15 @@ pub trait SparseSymLinearSolverInterface {
         false
     }
 
+    /// gh#1460: whether the last factorization reported the number of
+    /// negative eigenvalues it was asked for although that count is noise,
+    /// by the same test that turns a *wrong* count into `Singular`
+    /// (gh#540). The status is `Success` all the same. Only set when the
+    /// factorization was asked to check the count. Defaults to `false`.
+    fn inertia_match_is_noise(&self) -> bool {
+        false
+    }
+
     /// gh#1076: whether a zero pivot read under a *reused* scaling is
     /// confirmed by refactoring under a fresh one before it is reported.
     ///

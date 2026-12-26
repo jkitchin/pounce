@@ -476,6 +476,10 @@ impl SymLinearSolver for TSymLinearSolver {
     fn singularity_certified(&self) -> bool {
         self.backend.singularity_certified()
     }
+
+    fn inertia_match_is_noise(&self) -> bool {
+        self.backend.inertia_match_is_noise()
+    }
 }
 
 /// Gate the deprecated one-shot `POUNCE_DBG_KKT_DUMP` dump

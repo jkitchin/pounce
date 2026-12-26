@@ -4578,6 +4578,9 @@ impl pounce_linsol::SparseSymLinearSolverInterface for Counting {
     fn singularity_certified(&self) -> bool {
         self.0.singularity_certified()
     }
+    fn inertia_match_is_noise(&self) -> bool {
+        self.0.inertia_match_is_noise()
+    }
     fn set_reused_scaling_zero_pivot_recheck(&mut self, on: bool) {
         self.0.set_reused_scaling_zero_pivot_recheck(on)
     }

@@ -29,4 +29,9 @@ pub trait SymLinearSolver {
     fn singularity_certified(&self) -> bool {
         false
     }
+
+    /// gh#1460: see `SparseSymLinearSolverInterface::inertia_match_is_noise`.
+    fn inertia_match_is_noise(&self) -> bool {
+        false
+    }
 }

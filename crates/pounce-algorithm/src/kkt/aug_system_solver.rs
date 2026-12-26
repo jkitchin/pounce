@@ -82,6 +82,13 @@ pub trait AugSystemSolver {
         false
     }
 
+    /// gh#1460: whether the factorization behind the most recent `Success`
+    /// matched the requested number of negative eigenvalues with a count
+    /// that is noise. Defaults to `false`.
+    fn inertia_match_is_noise(&self) -> bool {
+        false
+    }
+
     /// Number of negative eigenvalues observed in the most recent
     /// factorization. Caller checks `provides_inertia()` first.
     fn number_of_neg_evals(&self) -> Index;

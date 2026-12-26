@@ -37,14 +37,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use feral::symbolic::{SupernodeParams, SymbolicFactorization, symbolic_factorize_with_schur};
+use feral::symbolic::{SymbolicFactorization, symbolic_factorize_with_schur};
 use feral::{CscMatrix, FactorStatus, NumericParams, Solver, factorize_multifrontal_with_schur};
 use pounce_common::types::{Index, Number};
 use pounce_linsol::ESymSolverStatus;
 use pounce_linsol::summary::{BlockSummary, LinearSolverSummary};
 use rayon::prelude::*;
 
-use crate::{FeralConfig, configure_solver, factor_record};
+use crate::{FeralConfig, configure_solver, factor_record, supernode_params};
 
 /// One block's pattern, symbolic analysis and reusable buffers.
 struct Block {
@@ -228,10 +228,7 @@ impl FeralBlockSolver {
                     Some(m) => m,
                     None => return false,
                 };
-                let sn = SupernodeParams {
-                    preprocess: cfg.ordering_preprocess,
-                    ..SupernodeParams::default()
-                };
+                let sn = supernode_params(&cfg);
                 let idx: Vec<usize> = (blk.n..blk.n + nb).collect();
                 match symbolic_factorize_with_schur(&m, &sn, &idx) {
                     Ok(s) => {

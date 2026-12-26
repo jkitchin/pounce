@@ -126,6 +126,11 @@ pub struct PdFullSpaceSolver {
 /// whole budget" regime the issue is about.
 const FACTOR_OVERSHOOT_BUDGET_FRACTION: Number = 0.5;
 
+/// Curvature per unit length, in magnitude, below which a step is refused
+/// when the inertia count that should vouch for it is noise (gh#1460). The
+/// upper end of the range recommended for `neg_curv_test_tol`.
+const NOISE_MATCH_CURV_TOL: Number = 1e-11;
+
 impl PdFullSpaceSolver {
     /// The inertia-correction handler this solver escalates through.
     ///
@@ -1838,6 +1843,23 @@ impl PdFullSpaceSolver {
                 return false;
             }
 
+            // gh#1460: the negative-eigenvalue count is right, but read from
+            // pivots at rounding level, so it can be right by chance. Both
+            // outcomes are logged, and `issue_1460_noise_inertia_match.rs`
+            // counts them.
+            if retval == ESymSolverStatus::Success && self.aug_solver.inertia_match_is_noise() {
+                if Self::step_runs_off(b, &sol, d.delta_x, d.delta_s) {
+                    tracing::debug!(target: "pounce::kkt",
+                        "the inertia match is noise and the step has no curvature: \
+                         taking the matrix as singular");
+                    retval = ESymSolverStatus::Singular;
+                } else {
+                    tracing::debug!(target: "pounce::kkt",
+                        "the inertia match is noise but the step has curvature: \
+                         accepting it");
+                }
+            }
+
             if retval == ESymSolverStatus::Singular && (rhs.y_c.dim() + rhs.y_d.dim() > 0) {
                 let curr_mu = data.borrow().curr_mu;
                 // gh#981: tell the handler whether this `Singular` is a
@@ -1949,6 +1971,39 @@ impl PdFullSpaceSolver {
         let frozen_sol = sol.freeze();
         res.add_one_vector(alpha, &frozen_sol, beta);
         true
+    }
+
+    /// Whether a step from a factor whose inertia is noise runs off along a
+    /// direction the matrix does not determine (gh#1460). Such a step has
+    /// almost no curvature. On eigena2 one had length 14, right after one of
+    /// length 2.5e-7.
+    ///
+    /// Two kinds of step are left alone:
+    ///
+    /// - One with clearly negative curvature. The right inertia promises
+    ///   positive curvature along the constraints, not for a step that also
+    ///   moves toward them.
+    /// - One the Hessian does not act on, as in any linear program. No
+    ///   curvature says nothing there, and a long step does no harm where the
+    ///   problem is linear.
+    ///
+    /// Refusing those, or every noise match, breaks models that solve today;
+    /// see `dev-notes/issue-1460-noise-inertia-match.md`.
+    fn step_runs_off(
+        b: &SolveBlocks<'_>,
+        sol: &IteratesVectorMut,
+        delta_x: Number,
+        delta_s: Number,
+    ) -> bool {
+        let x_w_x = Self::curvature_measure(b, sol, true, delta_x, delta_s);
+        let xs_nrmsq = sol.x.nrm2().powi(2) + sol.s.nrm2().powi(2);
+        let flat = x_w_x.abs() < NOISE_MATCH_CURV_TOL * xs_nrmsq;
+        if !flat {
+            return false;
+        }
+        let mut w_x = sol.x.make_new();
+        b.w.mult_vector(1.0, &*sol.x, 0.0, &mut *w_x);
+        w_x.amax() > 0.0
     }
 
     /// Curvature of the computed direction in the primal block —

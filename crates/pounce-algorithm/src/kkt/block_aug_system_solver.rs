@@ -543,6 +543,11 @@ impl AugSystemSolver for BlockAugSystemSolver {
         }
     }
 
+    fn inertia_match_is_noise(&self) -> bool {
+        // Not classified on the block path either.
+        !self.use_blocks && self.inner.inertia_match_is_noise()
+    }
+
     fn number_of_neg_evals(&self) -> Index {
         if self.use_blocks {
             self.negevals

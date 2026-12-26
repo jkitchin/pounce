@@ -400,6 +400,11 @@ impl SparseSymLinearSolverInterface for PooledFeralBackend {
             .as_ref()
             .is_some_and(|s| s.singularity_certified())
     }
+    fn inertia_match_is_noise(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|s| s.inertia_match_is_noise())
+    }
     fn multi_solve_matches_single_solve(&self, nrhs: usize) -> bool {
         self.inner
             .as_ref()
@@ -1202,6 +1207,35 @@ mod tests {
             pooled.multi_solve_matches_single_solve(1),
             fresh.multi_solve_matches_single_solve(1)
         );
+    }
+
+    /// gh#1460: the same for `inertia_match_is_noise`, whose default is
+    /// `false` as well.
+    #[test]
+    fn pooled_backend_forwards_inertia_match_is_noise() {
+        use pounce_linsol::sparse_sym_iface::SparseSymLinearSolverInterface;
+        // Positive definite by a hair, so "no negatives" is right by chance.
+        let (ia, ja): ([Index; 3], [Index; 3]) = ([1, 2, 2], [1, 1, 2]);
+        let cfg = pounce_feral::FeralConfig {
+            parallel: Some(false),
+            inertia_pivot_floor: Some(1e-12),
+            ..pounce_feral::FeralConfig::default()
+        };
+        let pool = FeralBackendPool::serial(cfg);
+        let mut pooled = pool.acquire();
+        assert_eq!(
+            pooled.initialize_structure(2, 3, &ia, &ja),
+            pounce_linsol::ESymSolverStatus::Success
+        );
+        pooled
+            .values_array_mut()
+            .copy_from_slice(&[1.0, 1.0, 1.0 + f64::powi(2.0, -50)]);
+        let mut rhs = [1.0, 1.0];
+        assert_eq!(
+            pooled.multi_solve(true, &ia, &ja, 1, &mut rhs, true, 0),
+            pounce_linsol::ESymSolverStatus::Success
+        );
+        assert!(pooled.inertia_match_is_noise());
     }
 
     /// A dimension-mismatched warm entry falls back to that instance's

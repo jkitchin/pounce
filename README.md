@@ -195,7 +195,7 @@ details, including a Slurm example: [Docker & Containers](docs/src/docker.md).
 
 ### From source
 
-Prerequisites: Rust 1.88 or newer (the workspace's declared
+Prerequisites: Rust 1.89 or newer (the workspace's declared
 `rust-version`, its Minimum Supported Rust Version). Nothing else for the
 default build — no Fortran, no HSL, no system BLAS.
 

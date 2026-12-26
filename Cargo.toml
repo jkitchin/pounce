@@ -62,7 +62,7 @@ default-members = [
 [workspace.package]
 version = "0.24.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "EPL-2.0"
 authors = ["John Kitchin <jkitchin@andrew.cmu.edu>"]
 repository = "https://github.com/jkitchin/pounce"
@@ -406,13 +406,27 @@ pounce-cinterface = { path = "crates/pounce-cinterface", version = "0.24.1" }
 # which `pounce-qp/tests/issue1295_unbounded_past_drift_cap.rs` and
 # pounce-feral's unit tests reach.
 #
-# 0.27.0 is the current pin. If you ever need to develop against an unreleased
+# 0.28.0 factors and solves large sparse systems faster (feral#271), with
+# AVX-512 kernels that raise its minimum Rust version, and ours, to 1.89. It
+# is breaking: row indices in a factor are `u32`, read here through
+# `NodeFactors::pivot_row`. Its new amalgamation rule
+# (`SupernodeParams::merge_zero_fill`, feral#266) stays OFF. In 0.28.0 it broke
+# other merges, and 24 of 150 `pooling_rt2stp` solves hit the iteration limit
+# (feral#275); 0.28.1 fixes that. The rule still changes the pivot order, for no
+# time saved on the AC OPF below, and `discs` then takes 907 iterations instead
+# of 177. Off, 0.28.1 factors exactly as 0.28.0.
+# Measured against 0.27.0 on x86 with AVX-512: the sweep moves 0 of 332 lines,
+# both legs, by default and with `kkt_system=condensed`; the 78,484-bus AC OPF
+# (`kkt_system=auto feral_refine=no`, one thread) goes from 326 and 305 s to
+# 252 and 263 s with the same iterations and objective.
+#
+# 0.28.1 is the current pin. If you ever need to develop against an unreleased
 # feral again, add an UNCOMMITTED `[patch.crates-io]` redirecting feral to the
 # git rev — e.g.
 #   [patch.crates-io]
 #   feral = { git = "https://github.com/jkitchin/feral.git", rev = "<sha>" }
 # Do NOT commit that patch (it re-introduces the publish blocker).
-feral = { version = "0.27.0" }
+feral = { version = "0.28.1" }
 # Dense linear algebra for the debugger's numerical rank diagnosis
 # (SVD of the active-constraint Jacobian). Pure-Rust, MIT; we pull only
 # the dense `std` core — no rayon/sparse/rand/npy.

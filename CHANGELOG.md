@@ -33,6 +33,14 @@ changes.
   unimplemented. The default is still `no`, which changes nothing.
 
 ### Changed
+- **FERAL 0.27.0 → 0.28.1: the same results, faster on large models.** On a
+  78,484-bus AC OPF with `kkt_system=auto feral_refine=no` the solve takes
+  about 18% less time. FERAL's new `merge_zero_fill` rule stays off, because
+  it changes the iterates and saved no time on that model. On CPUs with
+  AVX-512, small dense factorizations (complementarity certificates, the
+  debugger's rank report) now use it and can differ in the last digits.
+- **The minimum supported Rust version is 1.89** (was 1.88), which FERAL
+  0.28 requires. It matters only when building from source.
 - The Lagrangian Hessian of a `.nl` model, or of a model built with
   `build_nl_problem`, evaluates faster: 2.8 times on one thread, 2.6 on two
   and 2 to 3 on four, on a 78,484-bus AC OPF. Up to four Hessian colors now
@@ -69,6 +77,14 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- A solve no longer takes a runaway step because an inertia count was right
+  by chance (gh#1460). When many pivots are at rounding level, the count of
+  negative eigenvalues is noise, and it was questioned only when it was wrong.
+  Now a step that rests on such a count is refused if it has almost no curvature,
+  unless the problem is linear along it.
+  On `eigena2`, which stopped at the acceptable level for 142 of 1000 orders of
+  its constraints, 2 are left. Other models rarely change: 1 of the 332 lines
+  of the fixture sweep moves, by four iterations.
 - The solve report's `linear_solver` block now describes the attempt whose
   answer is returned. A declined mu-strategy fallback, gh#884 retry or gh#983
   scale audit put back the first attempt's point and statistics but left the
