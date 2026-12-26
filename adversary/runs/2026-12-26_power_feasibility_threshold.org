@@ -1,0 +1,50 @@
+#+TITLE: Adversary Run: Power-cone verdicts across an exact feasibility threshold (weighted geometric mean target)
+#+DATE: 2026-12-26
+
+* Problem
+:PROPERTIES:
+:FAMILY: power
+:CLASS: feasibility boundary: optimal vs primal infeasible
+:SOURCE: closed form: max y^a z^(1-a) over y + z = 1 is theta = a^a (1-a)^(1-a); min y + z = t/theta
+:KNOWN_OPTIMAL: feasible iff t <= theta; optimum t/theta
+:N_VARIABLES: 3
+:N_CONSTRAINTS: 1 pow cone, 1 nonneg row, 1 equality
+:SELECTED_BY: log-rotation (power); 19 prior probes, all feasible
+:COVERAGE_TARGET: -
+:END:
+
+$\min y + z$ s.t. $(w, y, z) \in K_\alpha = \{|w| \le y^\alpha z^{1-\alpha}\}$, $w = t$, $y + z \le 1$,
+$t = \theta(1+\delta)$, $\alpha \in \{0.1, 0.3, 0.5, 0.9\}$, $\delta \in \pm\{10^{-1}, 10^{-2}, 10^{-3}, 10^{-4}, 10^{-6}\}$.
+Via pounce.solve_socp(cones=[("pow", a), ("nonneg", 1)]).
+
+Script: [[file:2026-12-26_power_feasibility_threshold.py]]. Binary: CLI and extension built from main 446c64e8.
+
+* Results
+:PROPERTIES:
+:STATUS: FAIL
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| pounce, delta < 0 (20 cells) | optimal | t/theta | <= 1e-6 | - | |
+| pounce, delta = +1e-6, +1e-4 (8 cells) | **optimal_inaccurate, success=True** | ~0.9999 | viol up to 1e-4, kkt 2e-4 | 24 | |
+| pounce, delta = +1e-3 .. +1e-1 (12 cells) | **numerical_failure** | - | kkt up to 9e-2 | 18 | |
+| same geometry as an SOC (a = 0.5) | primal_infeasible, verified certificate | - | - | - | |
+| cvxpy Clarabel (40 cells) | optimal / infeasible, all correct | t/theta | - | - | 0.05 s |
+
+Known optimal: feasible iff t <= theta; optimum t/theta
+
+The feasible side is exact. The infeasible side never gets an infeasibility verdict on the power cone:
+at 1e-4 and 1e-6 above the threshold pounce reports optimal_inaccurate with success=True at a point that violates
+the cone by up to 1e-4 (kkt_error 2e-4 at the default tol 1e-8, after 24 iterations, so not an iteration-limit exit);
+from 1e-3 to 10% above, and at 100% above (t = 2 theta), it returns numerical_failure with no certificate.
+The same geometry at a = 0.5 written as a second-order cone gets a verified primal_infeasible certificate at every
+delta, and the exponential cone, on the same non-symmetric driver, certifies an analogous infeasible model at every
+step tested (1e-4 to 1). So the gap is specific to the power cone. Reproduces on the 0.24.0 build.
+Distinct from #1428 (iteration-limit exits at tol >= 1e-2 and max_iter 1-2) and #1430 (polish).
+
+* Cross-check / Verification
+Closed form; cvxpy/Clarabel on all 40 cells; SOC reformulation and an exp-cone analogue solved by pounce itself.
+
+* Verdict
+SOLVER_BUG - an infeasible power-cone program is reported success=True (optimal_inaccurate) near the threshold, and never certified infeasible beyond it (numerical_failure). Pre-existing (0.24.0).

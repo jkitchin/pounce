@@ -13,17 +13,17 @@ Counts update as runs land. The agent picks the LEAST-tested family each run.
 | nlp             |     26 | 2026-12-25 | #1461 OPEN 2026-12-25 (mu_target dropped silently on the auto convex route: LP optimum returned as SolveSucceeded; ROUTING_ERROR, pre-existing in 0.24.0); #1426 OPEN 2026-12-22 (find_minima saddle check reads the objective Hessian only: bound/constraint-held minima rejected, 0 minima, silent); #1084 OPEN 2026-10-27 (tol=1e-10 on square_flowsheet_resto -> Restoration_Failed 500, a 3e-10-feasible point discarded; Ipopt succeeds); #1086 OPEN 2026-10-27 (console-script shim ~175 ms package import, Pyomo solves ~30x Ipopt); #348 (sqp_hessian=exact Internal_Error); #349 (SQP filter no-SOC Maratos/HS6); #495 (Phase 6 reports no bound multiplier for an eliminated column whose bound is active — pre-existing, off-by-default option); #496 FIXED 2026-08-06 (LP IPM false primal-infeasible on rank-deficient equalities inconsistent by 1 ULP; the row-constant-fold probe's baseline-skip count goes 1 -> 0 at seed 987654321); #508 FIXED 2026-08-06 (infeasible models returned solve_result_num=500 because the ipopt_alg.rs cycle-exit threshold was built from tol, not constr_viol_tol; probe re-run on the fix: 20 failing cells -> 0) |
 | lp              |     18 | 2026-12-22 | —             |
 | qp              |     15 | 2026-12-23 | #1429 OPEN 2026-12-23 (qp_hsde=False: numerical_failure at a KKT-exact point when tol >= 1e-6, iteration-cap optimal_inaccurate at kkt 0 with equilibrate off; cond-1e10 equality QP; pre-existing) |
-| qp-active-set   |     15 | 2026-10-27 | #1425 OPEN 2026-12-22 (infeasible 3-var QP with a recession direction reported dual_infeasible; IPM right; pre-existing); both probes now CLEAN. Fixed this run: false-Infeasible (14 -> 0), `Optimal` at violating points, rank-deficiency hard errors, unvalidated working-set status codes, and IpoptGet/SetWorkingSet reporting the SQP's internal row order instead of the caller's. Nothing open. |
+| qp-active-set   |     16 | 2026-12-26 | #1425 OPEN 2026-12-22 (infeasible 3-var QP with a recession direction reported dual_infeasible; IPM right; pre-existing); both probes now CLEAN. Fixed this run: false-Infeasible (14 -> 0), `Optimal` at violating points, rank-deficiency hard errors, unvalidated working-set status codes, and IpoptGet/SetWorkingSet reporting the SQP's internal row order instead of the caller's. Nothing open. |
 | socp            |     15 | 2026-12-23 | #1428 OPEN 2026-12-23 (HSDE iteration-limit exit promoted to optimal_inaccurate within uncapped 1e3*tol: infeasible LP/SOCP success=True at tol>=1e-2, max_iter 1-2; pre-existing) |
 | exp             |     15 | 2026-12-23 | #1430 OPEN 2026-12-23 (#1090 polish abandoned for the whole problem when one block is on/near a face: accuracy back to ~1e-5 at optimal); #1085 OPEN 2026-10-27 (Poisson GLM: beta accurate to ~1e-4 at status optimal on a cond-18 problem; tightening stalls at 1.5e-5); #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS) |
-| power           |     15 | 2026-12-23 | #1430 OPEN 2026-12-23 (#1090 polish abandoned for the whole problem when one block is on/near a face: accuracy back to ~1e-5 at optimal); #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS); constant-coordinate x-precision gap noted 2026-08-02, reconfirmed 2026-08-04 in the opposite (concave) cone orientation (not filed, see reports) |
+| power           |     16 | 2026-12-26 | infeasible pow-cone program reported optimal_inaccurate success=True near the threshold and numerical_failure beyond it, never certified (SOLVER_BUG, pre-existing in 0.24.0; FIXED by PR #1465, merged 2026-12-26); #1430 OPEN 2026-12-23 (#1090 polish abandoned for the whole problem when one block is on/near a face: accuracy back to ~1e-5 at optimal); #336 FIXED 2026-07-23; regression-confirmed 2026-07-29 (benign-scale PASS); constant-coordinate x-precision gap noted 2026-08-02, reconfirmed 2026-08-04 in the opposite (concave) cone orientation (not filed, see reports) |
 | sdp             |     16 | 2026-12-23 | — |
-| sos             |     15 | 2026-12-23 | extraction bug FIXED (regression-confirmed); #124 improved (no NaN/iter-limit at tested orders); certified-bound tol/order sweep (2026-08-09) confirms `certified` contract holds, and independently reproduces the documented uncertified-bound-can-exceed-true-min failure mode on an unconstrained non-SOS polynomial (expected per sos.py docstring, not filed) |
+| sos             |     16 | 2026-12-26 | extraction bug FIXED (regression-confirmed); #124 improved (no NaN/iter-limit at tested orders); certified-bound tol/order sweep (2026-08-09) confirms `certified` contract holds, and independently reproduces the documented uncertified-bound-can-exceed-true-min failure mode on an unconstrained non-SOS polynomial (expected per sos.py docstring, not filed) |
 | autoroute       |     15 | 2026-12-23 | — (nonconvex misrouting-resistance confirmed; routing-transparency reconfirmed on boxed QP, quadratic-objective ball QCQP, transportation LP, bounds-only diagonal QP, an equality+inactive-inequality non-box QP, linear-objective ball SOCP (dual-norm), and the warm_start+auto routing-decision contract) |
 | batch           |     15 | 2026-12-23 | #1427 OPEN 2026-12-23 (warm_starts from an infeasible item's own result -> dual_infeasible on 52/272 infeasible items; single solve_qp(warm_start=) too; cold clean; pre-existing) |
-| diff            |     15 | 2026-10-27 |  torch side probed 2026-10-27 (simplex projection, gradcheck + JAX parity) PASS; — (all PASS; near-LICQ degradation expected, not filed; two independent same-day probes: QP layer dx/dc (closed-form+FD 3-way agreement) and SOCP layer dx/dh; torch CPU wheel still untested) |
+| diff            |     16 | 2026-12-26 | torch double backward through pounce.torch.solve returns a wrong, non-symmetric Hessian silently (GRADIENT_ERROR, pre-existing in 0.24.0; FIXED by PR #1464, merged 2026-12-26); torch side probed 2026-10-27 (simplex projection, gradcheck + JAX parity) PASS; — (all PASS; near-LICQ degradation expected, not filed; two independent same-day probes: QP layer dx/dc (closed-form+FD 3-way agreement) and SOCP layer dx/dh; torch CPU wheel still untested) |
 | sensitivity     |     15 | 2026-12-25 | — (weakly-active one-sided dx/db intrinsic/known; no barrier inflation confirmed; reduced_hessian() cross-checked clean; envelope-theorem dObj/db=-y* confirmed 2026-08-08; kkt_cond_estimate/ill_conditioned two-clause #328 contract reproduced clean 2026-08-12) |
-| mpcc            |      2 | 2026-12-25 | — |
+| mpcc            |      3 | 2026-12-26 | — |
 
 * Problem Index
 ** [2026-08-09] Motzkin Polynomial + Certified-Bound Contract Sweep (sos/non-SOS nonnegative polynomial, option-space) - PASS
@@ -6397,5 +6397,80 @@ the documented design). No defect -- positive confirmation of #328's fix.
 :ORACLE_TIME: ~0.05 total
 :VERDICT: PASS
 :REPORT: [[file:runs/2026-12-25_mpcc_bard_falk_bilevel.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-26] Bilevel QPCCs (MacMPEC bard1 + 40 perturbations) by convex-branch enumeration, and dempe's unattained infimum (mpcc/QPCC from a bilevel KKT reformulation; unattained infimum) - PASS
+:PROPERTIES:
+:FAMILY: mpcc
+:SOURCE: MacMPEC bard1.mod (Bard 1988) and dempe.mod (Dempe 1992; Luo, Pang & Ralph 1997, p. 354), AMPL by S. Leyffer
+:KNOWN_OPTIMAL: bard1 17 (global, confirmed by enumeration); family: per-instance global by 8 branch QPs; dempe infimum 28.25, not attained
+:POUNCE_OBJECTIVE: bard1 17.0000000010
+:POUNCE_STATUS: 39 SolveSucceeded + 2 Acceptable; dempe SolveSucceeded
+:POUNCE_TIME: ~0.026 per solve
+:ORACLE: convex branch enumeration (cvxpy Clarabel)
+:ORACLE_OBJECTIVE: bard1 17.0000000109
+:ORACLE_TIME: ~0.026 per instance
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-26_mpcc_bard1_family_dempe.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-26] General-NLP differentiable layer (pounce.torch.solve / pounce.jax.solve): first and second derivatives vs closed form (diff/parametric NLP, nonlinear active inequality; first and second order) - FAIL
+:PROPERTIES:
+:FAMILY: diff
+:SOURCE: closed form: projection onto a disk of radius r plus a parametric lower row on x3
+:KNOWN_OPTIMAL: x* = (r a/|a| or a, max(0.5, c)); Jacobian and Hessian in closed form
+:POUNCE_OBJECTIVE: J err <= 2.2e-8; torch H err 0.32
+:POUNCE_STATUS: first order 34/34 correct; torch second order wrong on 1 of 3 cases
+:POUNCE_TIME: 0.06 per solve+Jacobian (torch)
+:ORACLE: closed form + FD + gradcheck + JAX parity
+:ORACLE_OBJECTIVE: closed form
+:ORACLE_TIME: -
+:VERDICT: GRADIENT_ERROR (pre-existing in 0.24.0; fixed by PR #1464, merged 2026-12-26)
+:REPORT: [[file:runs/2026-12-26_diff_nlp_layer_disk_projection.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-26] Nonconvex box QPs on the active-set engine vs exact face enumeration (qp-active-set/nonconvex (indefinite) box-constrained QP) - PASS
+:PROPERTIES:
+:FAMILY: qp-active-set
+:SOURCE: constructed: P = Q diag(U[-2,2]) Q', c ~ U[-1,1], -1 <= x <= 1, n = 6 (seeded)
+:KNOWN_OPTIMAL: all KKT points by enumerating 3^6 = 729 faces; global = least KKT value
+:POUNCE_OBJECTIVE: 29/40 (active set) and 31/40 (IPM) at the global min
+:POUNCE_STATUS: 120/120 SolveSucceeded
+:POUNCE_TIME: ~0.005 per solve
+:ORACLE: exact face enumeration
+:ORACLE_OBJECTIVE: global per instance
+:ORACLE_TIME: ~0.007 per instance
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-26_qp-active-set_nonconvex_box_faces.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-26] Lasserre hierarchy on the sphere and on {-1,1}^5 (eigenvalue, sphere quartic, max-cut forms) (sos/equality-constrained polynomial programs) - PASS
+:PROPERTIES:
+:FAMILY: sos
+:SOURCE: min x'Ax on the unit sphere = lambda_min(A); min sum x^4 on the sphere = 1/n; min x'Wx on {-1,1}^5 by enumerating 32 sign vectors
+:KNOWN_OPTIMAL: per instance (numpy eigvalsh / 1/3 / enumeration)
+:POUNCE_OBJECTIVE: E/Q to 6e-9; M exact at orders 2-3
+:POUNCE_STATUS: 27/27 optimal
+:POUNCE_TIME: 0.003-8.1 per cell (30.6 total)
+:ORACLE: eigvalsh / closed form / enumeration
+:ORACLE_OBJECTIVE: see known
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-26_sos_sphere_and_pm1.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-26] Power-cone verdicts across an exact feasibility threshold (weighted geometric mean target) (power/feasibility boundary: optimal vs primal infeasible) - FAIL
+:PROPERTIES:
+:FAMILY: power
+:SOURCE: closed form: max y^a z^(1-a) over y + z = 1 is theta = a^a (1-a)^(1-a); min y + z = t/theta
+:KNOWN_OPTIMAL: feasible iff t <= theta; optimum t/theta
+:POUNCE_OBJECTIVE: delta=+1e-4: 0.99987 (success=True)
+:POUNCE_STATUS: 20/20 feasible correct; 8 infeasible as optimal_inaccurate success; 12 numerical_failure
+:POUNCE_TIME: ~0.003 per solve
+:ORACLE: closed form + cvxpy Clarabel
+:ORACLE_OBJECTIVE: infeasible
+:ORACLE_TIME: ~0.001 per solve
+:VERDICT: SOLVER_BUG (pre-existing in 0.24.0; fixed by PR #1465, merged 2026-12-26)
+:REPORT: [[file:runs/2026-12-26_power_feasibility_threshold.org]]
 :COVERAGE_TARGET: -
 :END:

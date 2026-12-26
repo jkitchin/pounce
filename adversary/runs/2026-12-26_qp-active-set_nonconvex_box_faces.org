@@ -1,0 +1,48 @@
+#+TITLE: Adversary Run: Nonconvex box QPs on the active-set engine vs exact face enumeration
+#+DATE: 2026-12-26
+
+* Problem
+:PROPERTIES:
+:FAMILY: qp-active-set
+:CLASS: nonconvex (indefinite) box-constrained QP
+:SOURCE: constructed: P = Q diag(U[-2,2]) Q', c ~ U[-1,1], -1 <= x <= 1, n = 6 (seeded)
+:KNOWN_OPTIMAL: all KKT points by enumerating 3^6 = 729 faces; global = least KKT value
+:N_VARIABLES: 6
+:N_CONSTRAINTS: 12 bounds
+:SELECTED_BY: log-rotation (qp-active-set last run 2026-10-27; no nonconvex probe of this engine in the log)
+:COVERAGE_TARGET: -
+:END:
+
+$\min \tfrac12 x^\top P x + c^\top x$, $-1 \le x \le 1$, 40 instances, every $P$ indefinite.
+Each face fixes $x_i \in \{-1, +1\}$ or frees it; free coordinates solve $P_{FF} x_F = -(c_F + P_{FB} x_B)$; KKT if
+inside the box with correctly signed bound multipliers (1 to 123 KKT points per instance). On pounce's point the
+probe checks stationarity, multiplier signs, and $P$ restricted to the critical cone (free plus weakly active
+coordinates) for nonnegative curvature: a saddle reported optimal would be a SOLVER_BUG.
+Run through the CLI on .nl with solver_selection = qp-active-set, auto and nlp.
+
+Script: [[file:2026-12-26_qp-active-set_nonconvex_box_faces.py]]. Binary: CLI and extension built from main 446c64e8.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| pounce qp-active-set | SolveSucceeded 40/40 | 29 global, 11 local | 0 saddles | - | 0.19 s total |
+| pounce auto (-> nlp) | SolveSucceeded 40/40 | 31 global, 9 local  | 0 saddles | - | 0.18 s total |
+| pounce nlp           | SolveSucceeded 40/40 | 31 global, 9 local  | 0 saddles | - | 0.19 s total |
+| face enumeration     | - | global | - | - | 0.26 s total |
+
+Known optimal: all KKT points by enumerating 3^6 = 729 faces; global = least KKT value
+
+Every reported optimum on every engine is a second-order local minimizer; none is a saddle. auto routes
+indefinite QPs to the NLP interior point, as resolve_solver says. The local-but-not-global cases are a local
+solver's legitimate outcome. The first scoring flagged all 80 NLP-arm results: they sit 1e-8 outside the box
+(bound_relax_factor), above a 1e-9 check; the check is now 1e-7.
+
+* Cross-check / Verification
+Exact enumeration of all KKT points (no solver). Second-order test on the critical cone.
+
+* Verdict
+PASS - no saddle or infeasible point reported optimal on 120 solves.

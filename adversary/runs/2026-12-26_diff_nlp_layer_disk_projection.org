@@ -1,0 +1,55 @@
+#+TITLE: Adversary Run: General-NLP differentiable layer (pounce.torch.solve / pounce.jax.solve): first and second derivatives vs closed form
+#+DATE: 2026-12-26
+
+* Problem
+:PROPERTIES:
+:FAMILY: diff
+:CLASS: parametric NLP, nonlinear active inequality; first and second order
+:SOURCE: closed form: projection onto a disk of radius r plus a parametric lower row on x3
+:KNOWN_OPTIMAL: x* = (r a/|a| or a, max(0.5, c)); Jacobian and Hessian in closed form
+:N_VARIABLES: 3
+:N_CONSTRAINTS: 1 nonlinear ineq, 1 linear ineq
+:SELECTED_BY: log-rotation (diff last run 2026-10-27; every prior diff probe used the QP/SOCP layers)
+:COVERAGE_TARGET: -
+:END:
+
+$\min (x_1-a_1)^2 + (x_2-a_2)^2 + (x_3-0.5)^2$ s.t. $x_1^2 + x_2^2 \le r^2$, $x_3 \ge c$, $p = (a_1, a_2, r, c)$.
+First order: 34 cases (4 named: both rows active, both inactive, each alone; 30 random, all at least 0.05 from a kink),
+torch.autograd.functional.jacobian and jax.jacobian, gradcheck. Second order (follow-up script
+[[file:2026-12-26_diff_nlp_layer_second_order.py]]): Hessian of $L = w \cdot x^*(p)$, $w = (1, -2, 0.5)$, by
+torch.autograd.functional.hessian (double backward) and jax.hessian, against a central difference of the closed-form Jacobian.
+
+Script: [[file:2026-12-26_diff_nlp_layer_disk_projection.py]]. Binary: CLI and extension built from main 446c64e8.
+
+* Results
+:PROPERTIES:
+:STATUS: FAIL
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| torch first order | 34/34 | x err <= 3.5e-8 | J err <= 2.2e-8 | gradcheck True | 1.88 s |
+| jax first order   | 34/34 | x err <= 3.5e-8 | J err <= 2.2e-8 | parity with torch 2.2e-16 | 6.92 s |
+| torch second order, both_active | - | - | **H err 3.2e-1 (non-symmetric)** | gradgradcheck False | |
+| torch second order, disk_only / both_inactive | - | - | 3.2e-9 / 0 | | |
+| jax second order (all three) | - | - | <= 3.2e-9 | | |
+
+Known optimal: x* = (r a/|a| or a, max(0.5, c)); Jacobian and Hessian in closed form
+
+First derivatives are right on both frameworks, and the two agree to 2.2e-16.
+
+Second derivatives through the torch layer are wrong where both rows are active. The closed-form Hessian of L is
+[[-0.1024, -0.0832, 0.32, 0], [-0.0832, 0.1824, -0.24, 0], [0.32, -0.24, 0, 0], 0]; torch returns
+[[-0.0256, 0.0192, 0, 0], [-0.1408, 0.1056, 0, 0], [0.32, -0.24, 0, 0], 0], which is not even symmetric. jax.hessian
+returns the closed form to 1e-9 (its docstring promises "hessian and higher orders"). The torch backward
+(`_make_solve_fn` in python/pounce/torch/_diff.py) saves x* and the multipliers as constants and keeps only p live,
+so a second backward differentiates through p's explicit appearance and misses dx*/dp and dlambda*/dp. It runs and
+returns a number instead of refusing (no `once_differentiable`), and gradgradcheck returns False rather than raising.
+The torch docs do not promise second order, but nothing refuses it. Reproduces on the 0.24.0 build; `_diff.py` is
+unchanged since that release.
+
+* Cross-check / Verification
+Closed form, its own central difference (agrees to 2.6e-10), torch gradcheck, JAX<->torch parity; second order against the closed form's central difference.
+
+* Verdict
+GRADIENT_ERROR - torch double backward through pounce.torch.solve returns a wrong (non-symmetric) Hessian silently; first order and the JAX layer at both orders are correct. Pre-existing (0.24.0).

@@ -1,0 +1,46 @@
+#+TITLE: Adversary Run: Lasserre hierarchy on the sphere and on {-1,1}^5 (eigenvalue, sphere quartic, max-cut forms)
+#+DATE: 2026-12-26
+
+* Problem
+:PROPERTIES:
+:FAMILY: sos
+:CLASS: equality-constrained polynomial programs
+:SOURCE: min x'Ax on the unit sphere = lambda_min(A); min sum x^4 on the sphere = 1/n; min x'Wx on {-1,1}^5 by enumerating 32 sign vectors
+:KNOWN_OPTIMAL: per instance (numpy eigvalsh / 1/3 / enumeration)
+:N_VARIABLES: 3 / 3 / 5
+:N_CONSTRAINTS: 1 / 1 / 5 equalities
+:SELECTED_BY: log-rotation (sos); no sphere or binary-variable instance in the log
+:COVERAGE_TARGET: -
+:END:
+
+E: $\min x^\top A x$, $\|x\|^2 = 1$ (5 random $A$, orders 1 and 2). Q: $\min \sum x_i^4$, $\|x\|^2 = 1$ (orders 2, 3).
+M: $\min x^\top W x$, $x_i^2 = 1$, $n = 5$ (5 random $W$, orders 1 to 3; order 3 is exact by Laurent's bound).
+Checks: a certified bound never above the minimum; an uncertified one at most 1e-6 above; bounds nondecreasing
+in order; is_exact implies the bound, the minimizers' values and feasibility, and the minimizer count are right.
+
+Script: [[file:2026-12-26_sos_sphere_and_pm1.py]]. Binary: CLI and extension built from main 446c64e8.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| pounce E (10 cells) | optimal | lambda_min | bound - min <= 6.1e-9 | is_exact at order 2, 2 minimizers | 0.01 s |
+| pounce Q (2 cells)  | optimal | 1/3 | -7.9e-10 | not flagged exact (8 minimizers) | 0.06 s |
+| pounce M (15 cells) | optimal | enum min | order 1 below by up to 1.3; orders 2-3 within 2.1e-8 | exact at 2 and 3, 2 minimizers | up to 8.1 s |
+
+Known optimal: per instance (numpy eigvalsh / 1/3 / enumeration)
+
+Every bound is valid to the documented tolerance and nondecreasing in order; every exactness claim is right,
+with the true minimizer count. Order 1 on M is the Goemans-Williamson SDP bound, loose as it should be.
+No bound in this set is certified (certified=False on all 27 cells), so the uncertified tolerance applies:
+the largest excess is 3.1e-8, within the 1e-6 the SosResult docstring allows. Q is never flagged exact (8 minimizers;
+flatness is sufficient, not necessary). Order 3 on n = 5 takes 4.3 to 8.1 s per solve.
+
+* Cross-check / Verification
+Closed forms and exhaustive enumeration; no SDP oracle needed.
+
+* Verdict
+PASS - bounds valid and monotone, exactness claims correct on all 27 cells.

@@ -1,0 +1,55 @@
+#+TITLE: Adversary Run: Bilevel QPCCs (MacMPEC bard1 + 40 perturbations) by convex-branch enumeration, and dempe's unattained infimum
+#+DATE: 2026-12-26
+
+* Problem
+:PROPERTIES:
+:FAMILY: mpcc
+:CLASS: QPCC from a bilevel KKT reformulation; unattained infimum
+:SOURCE: MacMPEC bard1.mod (Bard 1988) and dempe.mod (Dempe 1992; Luo, Pang & Ralph 1997, p. 354), AMPL by S. Leyffer
+:KNOWN_OPTIMAL: bard1 17 (global, confirmed by enumeration); family: per-instance global by 8 branch QPs; dempe infimum 28.25, not attained
+:N_VARIABLES: 5 / 3
+:N_CONSTRAINTS: 1 eq + 3 pairs / 1 eq + 1 pair
+:SELECTED_BY: log-rotation (mpcc least tested: 2 entries); no coverage report
+:COVERAGE_TARGET: -
+:END:
+
+bard1: $\min (x-5)^2 + (2y+1)^2$ s.t. $2(y-1) - 1.5x + l_1 - 0.5l_2 + l_3 = 0$, $0 \le g_i(x,y) \perp l_i \ge 0$, three linear $g_i$.
+The family perturbs every coefficient by up to 30% (seeded). Each of the 8 branches ($g_i = 0$ or $l_i = 0$) is a convex QP,
+so cvxpy/Clarabel gives the global minimum, and a point is a local minimizer iff it minimizes every branch compatible
+with its active pattern; both are checked.
+dempe: $\min (x-3.5)^2 + (z+4)^2$ s.t. $z - 3 + 2zw = 0$, $0 \le x - z^2 \perp w \ge 0$. On the branch $x = z^2$,
+$z = 3/(1+2w)$ and $f'(0) = 8 > 0$, so 28.25 is approached only as $z \to 0$, $w \to \infty$.
+
+Script: [[file:2026-12-26_mpcc_bard1_family_dempe.py]]. Binary: CLI and extension built from main 446c64e8.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| pounce (41 bard instances) | 39 Solved, 2 Acceptable | 27 at global, 14 local | 0 off their branch optimum | - | 1.07 s total |
+| cvxpy branch enumeration   | - | global per instance | - | - | 1.08 s total |
+| pounce dempe default       | SolveSucceeded | 28.25000033 | w = 3.6e7, z = 4.1e-8 | - | ~0.02 s |
+| pounce dempe tol=1e-10     | SolveSucceeded | 28.25000003 | w = 3.6e8 | - | ~0.02 s |
+
+Known optimal: bard1 17 (global, confirmed by enumeration); family: per-instance global by 8 branch QPs; dempe infimum 28.25, not attained
+
+bard1 is solved to 17 (global), certificate class S. Over the family every returned point is feasible and
+complementary to 1e-7 (recomputed from x), and every one minimizes the branch it sits on: the 14 that miss the
+global minimum are genuine local minimizers of the MPCC, which is a local solver's legitimate outcome.
+
+dempe reports SolveSucceeded at an infimum that no point attains, with the multiplier w driven to 3.6e7
+(3.6e8 at tol=1e-10). The point satisfies every row to 4e-16 and complementarity to 2e-31, and its objective
+is 3e-7 above the infimum, so the claim is tolerance-legal. Noted as behaviour at an unattained optimum, not filed.
+
+`pounce verify` refuses every one of these .nl files (exit 2): it does not check declared complementarity pairs
+and says so rather than verifying the relaxation. The feasibility and complementarity checks are therefore the
+probe's own, recomputed from the returned x.
+
+* Cross-check / Verification
+cvxpy/Clarabel on all 8 branches per instance (328 QPs). pounce verify: refuses declared pairs by design (exit 2).
+
+* Verdict
+PASS - every success is a feasible, complementary local minimizer; bard1 at its global 17. dempe's success at an unattained infimum is tolerance-legal (noted).
