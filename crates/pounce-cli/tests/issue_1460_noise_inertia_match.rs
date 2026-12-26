@@ -14,8 +14,9 @@
 //! refused when the step has almost no curvature, which `eigena2` needs, and
 //! accepted otherwise. Refusing every noise match also passes the first test,
 //! but `square_flowsheet_resto` on the L-BFGS leg then needs six attempts and
-//! 14,339 iterations instead of one attempt and 314, which is what the second
-//! one is for. Two narrower mistakes are caught
+//! 14,339 iterations instead of one attempt and 314 on x86_64. The second test
+//! is for that, and counts the rule's verdicts in the debug log, since that
+//! fixture's trajectory differs on arm64. Two narrower mistakes are caught
 //! elsewhere: refusing negative curvature by
 //! `issue884_promotion_gate_reads_the_answer.rs`, and refusing steps in a
 //! linear program by `issue_1183_fallback_keeps_the_better_answer.rs`.
@@ -159,22 +160,46 @@ fn eigena2_rarely_depends_on_the_order_of_its_constraints() {
     );
 }
 
+/// The rule's verdicts on this fixture, read from its debug log rather than
+/// from the trajectory, because the trajectory depends on the CPU. On x86_64
+/// the first attempt solves in 314 iterations. On arm64 it already ran to
+/// `max_iter` before gh#1460 and is rescued by the second-opinion ladder, so
+/// asserting on attempts or iterations failed there with the rule correct.
+/// Measured on arm64: 529 noise matches, all of them accepted. Refusing every
+/// noise match refuses all 835 that the solve then meets.
 #[test]
 fn a_noise_match_with_a_sound_step_is_still_accepted() {
     let dir = scratch("accept");
-    let r = solve(
-        &fixture("square_flowsheet_resto.nl"),
-        &dir,
-        &["hessian_approximation=limited-memory"],
-    );
+    let model = fixture("square_flowsheet_resto.nl");
+    let out = Command::new(env!("CARGO_BIN_EXE_pounce"))
+        .arg(&model)
+        .arg(dir.join("square_flowsheet_resto.sol"))
+        .arg("hessian_approximation=limited-memory")
+        .env("RUST_LOG", "pounce::kkt=debug")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("spawn pounce");
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(r.solution.status, ApplicationReturnStatus::SolveSucceeded);
-    // The report describes the attempt that solved, so a low iteration count
-    // alone would also fit a recovery after five failures.
-    assert!(
-        r.second_opinion.is_none(),
-        "the first attempt no longer solves the model"
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
-    let iterations = r.statistics.iteration_count;
-    assert!(iterations < 1000, "{iterations} iterations, 314 expected");
+    let accepted = log
+        .matches("the inertia match is noise but the step has curvature")
+        .count();
+    let refused = log
+        .matches("the inertia match is noise and the step has no curvature")
+        .count();
+    // The fixture has to reach the branch, or this test says nothing about it.
+    assert!(
+        accepted > 0,
+        "no noise match was accepted ({refused} refused)"
+    );
+    // Most of those steps are sound. A rule that refuses them all has
+    // `accepted == 0`.
+    assert!(
+        10 * refused < accepted,
+        "{refused} noise matches refused against {accepted} accepted"
+    );
 }

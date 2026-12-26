@@ -1844,15 +1844,20 @@ impl PdFullSpaceSolver {
             }
 
             // gh#1460: the negative-eigenvalue count is right, but read from
-            // pivots at rounding level, so it can be right by chance.
-            if retval == ESymSolverStatus::Success
-                && self.aug_solver.inertia_match_is_noise()
-                && Self::step_runs_off(b, &sol, d.delta_x, d.delta_s)
-            {
-                tracing::debug!(target: "pounce::kkt",
-                    "the inertia match is noise and the step has no curvature: \
-                     taking the matrix as singular");
-                retval = ESymSolverStatus::Singular;
+            // pivots at rounding level, so it can be right by chance. Both
+            // outcomes are logged, and `issue_1460_noise_inertia_match.rs`
+            // counts them.
+            if retval == ESymSolverStatus::Success && self.aug_solver.inertia_match_is_noise() {
+                if Self::step_runs_off(b, &sol, d.delta_x, d.delta_s) {
+                    tracing::debug!(target: "pounce::kkt",
+                        "the inertia match is noise and the step has no curvature: \
+                         taking the matrix as singular");
+                    retval = ESymSolverStatus::Singular;
+                } else {
+                    tracing::debug!(target: "pounce::kkt",
+                        "the inertia match is noise but the step has curvature: \
+                         accepting it");
+                }
             }
 
             if retval == ESymSolverStatus::Singular && (rhs.y_c.dim() + rhs.y_d.dim() > 0) {
