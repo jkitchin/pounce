@@ -361,7 +361,12 @@ class CurveFitResult:
                 )
             return s2 * sig ** 2 * np.ones(x.shape)
         if self._sigma is not None:
-            if x.shape == self._sigma.shape and np.allclose(x, self._xdata):
+            # Relative to the data's own size: with x in seconds and data in
+            # nanoseconds every x would match an absolute tolerance.
+            close = 1e-9 * float(np.max(np.abs(self._xdata), initial=0.0))
+            if x.shape == self._sigma.shape and np.allclose(
+                x, self._xdata, rtol=0.0, atol=close
+            ):
                 return s2 * self._sigma ** 2
             # unknown noise at new points: use the mean fitted noise level
             return s2 * float(np.mean(self._sigma ** 2)) * np.ones(x.shape)
@@ -431,17 +436,45 @@ def _derivatives_finite(grad, H) -> bool:
     return bool(np.all(np.isfinite(grad)) and np.all(np.isfinite(H)))
 
 
+# A finite-difference change this many times the round-off of the model values
+# is resolved: what a step of sqrt(eps) gives a parameter of ordinary size,
+# less an order of magnitude.
+_FD_RESOLVED = 1e7
+
+
 def _model_jac_fd(model: Callable, x: np.ndarray, p: np.ndarray) -> np.ndarray:
-    """Forward finite-difference df/dp -> (m, n)."""
+    """Forward finite-difference ``df/dp -> (m, n)``.
+
+    The step follows the parameter's own size, ``sqrt(eps)*|p_j|``, because a
+    rate of 1e-6 differenced with a step meant for a value of 1 is differenced
+    over a hundredth of itself. A parameter can also be small because it is
+    nearly zero (an offset), and then that step drowns in the round-off of the
+    model, so it grows, no further than ``sqrt(eps)*max(1, |p_j|)``, until the
+    change is resolved.
+    """
+    eps = np.finfo(float).eps
     f0 = _to_array(model(x, p))
-    m = f0.size
-    n = p.size
-    J = np.empty((m, n))
-    for j in range(n):
-        h = _EPS * max(1.0, abs(p[j]))
-        pp = p.copy()
-        pp[j] += h
-        J[:, j] = (_to_array(model(x, pp)) - f0) / h
+    J = np.empty((f0.size, p.size))
+    for j in range(p.size):
+        largest = max(1.0, abs(p[j]))
+        size = abs(p[j]) or largest
+        growth = max(10.0, (largest / size) ** 0.25)       # five tries at most
+        while True:
+            size = min(size, largest)
+            h = _EPS * size
+            pp = p.copy()
+            pp[j] += h
+            f1 = _to_array(model(x, pp))
+            change = f1 - f0
+            round_off = eps * (np.abs(f0) + np.abs(f1))
+            if size == largest or not (
+                np.linalg.norm(change) < _FD_RESOLVED * np.linalg.norm(round_off)
+            ):
+                break
+            size *= growth
+        # A change no row can tell from round-off is no dependence at all;
+        # divided by h it would pass for one.
+        J[:, j] = 0.0 if np.all(np.abs(change) <= round_off) else change / h
     return J
 
 
@@ -560,6 +593,14 @@ class _FitProblem:
     streaming: bool = False
     data_source: Callable | None = None
     closures: Any = None
+
+    def data_size(self, p):
+        """``(number of points, sum of squared weighted data)``."""
+        if self.streaming:
+            sp = self.closures._ensure(p)
+            return sp.n_data, sp.sum_wy2
+        wy = self.w * self.ydata
+        return self.m_data, float(wy @ wy)
 
 
 def _build_fit_problem(
@@ -709,10 +750,8 @@ def _build_fit_problem(
 
     # Probe constraints at the starting seed, not the origin, so a constraint
     # undefined at 0 but defined at p0 does not fail at build time (L47 —
-    # mirrors _minimize.py passing x0). ``_wrap_constraints`` returns the COO
-    # sparsity (rows, cols) as the last two entries; the fit path is dense and
-    # ignores them.
-    m_con, g_combined, jac_combined, cl, cu, _, _ = _wrap_constraints(
+    # mirrors _minimize.py passing x0).
+    m_con, g_combined, jac_combined, cl, cu = _dense_constraints(
         constraints, n, np.asarray(p0, dtype=float)
     )
 
@@ -753,8 +792,9 @@ def _solve_least_squares(pr: _FitProblem, p0, method, options):
 
     Returns ``(popt, info, status, message, nit, success, active_mask)``.
     ``status`` is mapped to the pounce/Ipopt return codes the ``ipm`` path
-    reports (0 converged, -1 evaluation limit, -12 invalid input), so code
-    that branches on ``status`` keeps working; the scipy result is ``info``.
+    reports (0 converged, 3 stopped away from a minimum, -1 evaluation limit,
+    -12 invalid input), so code that branches on ``status`` keeps working; the
+    scipy result is ``info``.
     """
     from scipy.optimize import least_squares
 
@@ -810,26 +850,58 @@ def _solve_least_squares(pr: _FitProblem, p0, method, options):
 
     kw = dict(options or {})
     x0 = np.asarray(p0, dtype=float)
-    # Overflow at a rejected trial point is expected here, as on the ipm path.
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        res = least_squares(
-            lambda p: _evaluate(p)[0],
-            x0,
-            jac=lambda p: _evaluate(p)[1],
-            bounds=(lb, ub) if bounded else (-np.inf, np.inf),
-            method=method,
-            loss=ls_loss,
-            f_scale=math.sqrt(pr.fs2),
-            **kw,
-        )
+
+    def run(x0, kw):
+        # Overflow at a rejected trial point is expected here, as on the ipm
+        # path.
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            return least_squares(
+                lambda p: _evaluate(p)[0],
+                x0,
+                jac=lambda p: _evaluate(p)[1],
+                bounds=(lb, ub) if bounded else (-np.inf, np.inf),
+                method=method,
+                loss=ls_loss,
+                f_scale=math.sqrt(pr.fs2),
+                **kw,
+            )
+
+    res = run(x0, kw)
+    message = f"least_squares({method}): {{}}"
+    if res.success and not {"ftol", "xtol", "gtol"} & kw.keys():
+        # "trf" and "dogbox" compare the gradient with an absolute 1e-8, which
+        # any point passes in small units, and take steps in the parameters as
+        # they are given, so one of 1e9 hides the others. Where that ended a
+        # fit early, go on with the relative tests, in scaled parameters.
+        def verdict():
+            left, fraction = _objective_left(pr, res.x, {}, 1e-8) or (0.0, 0.0)
+            return left > 1.0, fraction > 1e-2
+
+        early, far = verdict()
+        limit = kw.get("max_nfev")
+        if method != "lm" and (far or (early and res.status == 1)) and (
+                limit is None or limit > res.nfev):
+            first = res.nfev
+            more = {"x_scale": "jac", **kw, "gtol": None}
+            if limit is not None:
+                more["max_nfev"] = limit - first
+            res = run(res.x, more)
+            res.nfev += first
+            far = verdict()[1]
+        if res.success and far:
+            res.success = False
+            message += (" (but not a minimum: the fit still improves along the "
+                        "Gauss-Newton direction)")
     success = bool(res.success)
     if success:
         status = 0
     elif res.status == 0:
         status = -1  # Maximum_Iterations_Exceeded (max_nfev)
+    elif res.status > 0:
+        status = 3  # Search_Direction_Becomes_Too_Small: no minimum here
     else:
         status = -12  # Invalid_Option (MINPACK improper input)
-    message = f"least_squares({method}): {res.message}"
+    message = message.format(res.message)
     active = np.asarray(res.active_mask) != 0 if bounded else np.zeros(n, bool)
     return np.asarray(res.x, dtype=float), res, status, message, int(res.nfev), success, active
 
@@ -865,19 +937,199 @@ def _solve_fit(
     )
 
 
+# How far from the minimum a fit may stop, as a fraction of the standard error
+# of its parameters (Bates & Watts' relative offset; they accept 1e-3).
+_OFFSET_TOL = 1e-4
+# The same where there is no residual to measure against: relative to the data.
+_EXACT_TOL = 1e-7
+# Statuses that report a limit, and the option that sets it.
+_LIMIT_STATUS = {-1: "max_iter", -4: "max_cpu_time", -5: "max_wall_time"}
+# Restarts in the fit's own units before the solver's verdict is let stand.
+_MAX_RESTARTS = 3
+
+
+def _objective_left(pr: _FitProblem, p, info, tol):
+    """How much lower the objective still goes from ``p``, over what matters.
+
+    At most 1 means ``p`` is a minimum for every statistical purpose: the
+    decrease a Gauss-Newton step predicts is worth less than ``_OFFSET_TOL``
+    standard errors, or than ``_EXACT_TOL`` of the data when the model fits
+    exactly. Unlike the solver's own test, which compares a gradient with an
+    absolute tolerance, this does not depend on the units of ``y``, ``sigma``
+    or the parameters. ``tol`` is the tolerance the solve ended at; one looser
+    than the default of 1e-8 loosens this in proportion. A point off the
+    constraints by a hundredth of a standard error is over 1 too.
+
+    Also returns the decrease as a fraction of the objective. ``None`` when it
+    cannot be evaluated.
+    """
+    obj = pr.objective(p)
+    g, H = np.asarray(pr.gradient(p), float), np.atleast_2d(pr.gn_hessian(p))
+    if not (np.isfinite(obj) and np.all(np.isfinite(g)) and np.all(np.isfinite(H))):
+        return None
+    n_data, data = pr.data_size(p)
+    variance = obj / (n_data - pr.n) if n_data > pr.n else 0.0
+    looser = max(1.0, tol / 1e-8) ** 2
+    enough = looser * 0.5 * (pr.n * _OFFSET_TOL ** 2 * variance
+                             + _EXACT_TOL ** 2 * data)
+    A_gen = _active_constraint_jac(pr, p, info, H)
+    scale = _column_scale(np.sqrt(np.abs(np.diag(H))))
+    # A hundredth of a standard error, in parameters multiplied by ``scale``.
+    small = 1e2 * _OFFSET_TOL * math.sqrt(
+        looser * 2.0 * (variance + _EXACT_TOL ** 2 / _OFFSET_TOL ** 2 * data))
+    off = 0.0
+    if pr.m_con > 0:
+        con = _to_array(pr.g_combined(p)).ravel()
+        rows = np.linalg.norm(
+            np.atleast_2d(_to_array(pr.jac_combined(p))) / scale, axis=1)
+        past = np.maximum(np.maximum(pr.cl - con, con - pr.cu), 0.0)
+        off = float(np.max(past / _column_scale(rows))) / max(small, 1e-300)
+    # A bound holds a parameter when the gradient pushes against it and the
+    # gap the barrier leaves is small.
+    held = np.zeros(pr.n, dtype=bool)
+    for bound, sign in ((pr.lb, 1.0), (pr.ub, -1.0)):
+        if bound is not None:
+            gap = scale * np.abs(p - np.asarray(bound, float))
+            held |= (sign * g >= 0.0) & (gap <= small)
+    Z = _free_basis(scale, held, A_gen)
+    if Z is not None and Z.shape[1] == 0:
+        return off, 0.0
+    left = 0.5 * float(g @ _inverse(gram=H, Z=Z, scale=scale, truncate=True) @ g)
+    if left <= enough:
+        return max(off, left / enough if enough > 0.0 else 0.0), 0.0
+    return max(off, left / max(enough, 1e-300)), left / max(obj, 1e-300)
+
+
+def _fit_units(pr: _FitProblem, p):
+    """``(c, L, R)``: units in which the fit has an objective of order one, a
+    curvature of one along every parameter at ``p``, and constraint rows no
+    shorter than one. Rows are only ever lengthened: ``1e-12*a = b`` is met by
+    anything to an absolute tolerance, while shortening a row would loosen the
+    one the user set. Powers of two, so that changing units and back is
+    exact."""
+    obj = pr.objective(p)
+    _, data = pr.data_size(p)
+    c = 1.0 / max(obj, 1e-12 * data)
+    curvature = c * np.diag(np.atleast_2d(pr.gn_hessian(p)))
+    reach = np.maximum(np.abs(p), np.abs(pr.x0))
+    if pr.lb is not None and pr.ub is not None:
+        width = np.asarray(pr.ub, float) - np.asarray(pr.lb, float)
+        reach = np.maximum(reach, np.where(np.isfinite(width), width, 0.0))
+    reach = _column_scale(reach)
+    with np.errstate(divide="ignore", over="ignore"):
+        L = 1.0 / np.sqrt(curvature)
+    L = np.where(np.isfinite(L), np.minimum(L, 1e3 * reach), reach)
+    L = 2.0 ** np.round(np.log2(L))
+    R = np.ones(pr.m_con)
+    if pr.m_con > 0:
+        rows = np.linalg.norm(np.atleast_2d(pr.jac_combined(p)) * L, axis=1)
+        R = 2.0 ** np.round(np.log2(1.0 / np.minimum(_column_scale(rows), 1.0)))
+    return 2.0 ** np.round(np.log2(c)), L, R
+
+
 def _solve_fit_ipm(pr: _FitProblem, p0, options):
     """The interior-point solve. Returns
-    ``(popt, info, status, message, nit, success, solver, factor_ok)``."""
+    ``(popt, info, status, message, nit, success, solver, factor_ok)``.
+
+    The solver's tolerances are absolute, so in small units (volts recorded in
+    microvolts, picomoles) it accepts the starting point, and in large ones it
+    reports a failure at the answer. Its verdict is therefore checked by
+    :func:`_objective_left`. A minimum is a success whatever the solver called
+    it, and where the solver claims one that is not there the fit is solved
+    again in units of its own (:func:`_fit_units`). A fit the solver gets
+    right the first time is returned untouched. A solve that failed gets one
+    try in the fit's units, unless it stopped at a limit the user set.
+    """
+    p0 = np.asarray(p0, dtype=float)
+    options = dict(options or {})
+    best, spent = None, 0
+    start, units = p0, None
+    final = {*_NO_KKT_FALLBACK_STATUS, *(
+        code for code, limit in _LIMIT_STATUS.items() if limit in options)}
+    for restarts_left in range(_MAX_RESTARTS, -1, -1):
+        (popt, info, status, message, nit, solved, solver,
+         factor_ok) = _run_ipm(pr, start, options, units)
+        spent += nit
+        tol = float(options.get("tol", 1e-8))
+        if status == 1:
+            # An acceptable level counts as asked for only where it was.
+            tol = max(tol, float(options.get("acceptable_tol", 0.0)))
+        verdict = _objective_left(pr, popt, info, tol)
+        success, at_minimum, fraction = solved, False, 0.0
+        if verdict is not None and status not in _NO_KKT_FALLBACK_STATUS:
+            left, fraction = verdict
+            at_minimum = left <= 1.0
+            if at_minimum:
+                success = True
+            elif solved and fraction > 1e-2:
+                success = False
+                message += (" (but not a minimum: the fit still improves along "
+                            "the Gauss-Newton direction)")
+        # Not by the objective alone: a point past a bound, by the slack the
+        # solver allows itself, has the lower one.
+        if best is None or at_minimum or not pr.objective(popt) > pr.objective(best[0]):
+            best = (popt, info, status, message, 0, success, solver, factor_ok)
+        if restarts_left == 0 or status in final:
+            break
+        if not solved and not at_minimum and units is not None:
+            break
+        # The solver can also leave the region where the data say anything
+        # about some parameter (exp(-b*x) with b*x >> 1), and there a flat
+        # objective is a minimum. A long first step does that, and in the
+        # fit's own units that step is not long.
+        lost = _undetermined(pr, popt) and not _undetermined(pr, p0)
+        if at_minimum and not (lost and units is None):
+            break
+        better = pr.objective(popt) < pr.objective(p0)
+        start = popt if solved and better and not lost else p0
+        try:
+            units = _fit_units(pr, start)
+        except (np.linalg.LinAlgError, FloatingPointError):
+            break
+    return best[:4] + (spent,) + best[5:]
+
+
+def _undetermined(pr: _FitProblem, p) -> bool:
+    """Whether the fit at ``p`` leaves some parameter undetermined."""
+    try:
+        _inverse(gram=np.atleast_2d(pr.gn_hessian(p)))
+    except np.linalg.LinAlgError:
+        return True
+    return False
+
+
+def _run_ipm(pr: _FitProblem, p0, options, units=None):
+    """One interior-point solve, in the fit's natural units or, given
+    ``units = (c, L, R)``, for ``c*objective`` as a function of ``p/L`` under
+    the constraints times ``R``. ``popt``, the objective, the constraints and
+    the multipliers come back in natural units; the residual norms in ``info``
+    are those of the problem solved. No factor is handed on from a solve in
+    other units."""
+    objective, gradient, gn_hessian = pr.objective, pr.gradient, pr.gn_hessian
+    g_combined, jac_combined, lb, ub = pr.g_combined, pr.jac_combined, pr.lb, pr.ub
+    cl, cu = pr.cl, pr.cu
+    if units is not None:
+        c, L, R = units
+        objective = lambda z: c * pr.objective(L * z)
+        gradient = lambda z: c * L * pr.gradient(L * z)
+        gn_hessian = lambda z: c * np.outer(L, L) * pr.gn_hessian(L * z)
+        if pr.m_con > 0:
+            g_combined = lambda z: R * _to_array(pr.g_combined(L * z)).ravel()
+            jac_combined = lambda z: (
+                R[:, None] * np.atleast_2d(_to_array(pr.jac_combined(L * z))) * L)
+            cl, cu = R * np.asarray(cl, float), R * np.asarray(cu, float)
+        lb = None if lb is None else np.asarray(lb, float) / L
+        ub = None if ub is None else np.asarray(ub, float) / L
+        p0 = p0 / L
     problem_obj = _make_problem_obj(
-        pr.objective, pr.gradient, pr.gn_hessian, pr.n, pr.m_con,
-        pr.g_combined, pr.jac_combined,
+        objective, gradient, gn_hessian, pr.n, pr.m_con, g_combined, jac_combined,
     )
 
     from ._pounce import Problem
 
     problem = Problem(
         n=pr.n, m=pr.m_con, problem_obj=problem_obj,
-        lb=pr.lb, ub=pr.ub, cl=pr.cl, cu=pr.cu,
+        lb=lb, ub=ub, cl=cl, cu=cu,
     )
     problem.add_option("print_level", 0)
     problem.add_option("sb", "yes")
@@ -888,14 +1140,27 @@ def _solve_fit_ipm(pr: _FitProblem, p0, options):
     # undo any active NLP scaling, so a user who explicitly turns scaling on
     # still gets natural-units covariance from the factor path.
     user_opts = dict(options or {})
-    if pr.jac_exact and "nlp_scaling_method" not in user_opts:
+    if (pr.jac_exact or units is not None) and "nlp_scaling_method" not in user_opts:
         problem.add_option("nlp_scaling_method", "none")
+    if units is not None and "mu_init" not in user_opts:
+        # The default of 0.1 is meant for an objective well above one. Against
+        # one that ends far below, the barrier decides where the first
+        # iterations go, which is away from every bound.
+        problem.add_option("mu_init", 1e-4)
     for k, v in user_opts.items():
         problem.add_option(k, v)
 
     solver = Solver(problem)
     popt, info = solver.solve(x0=np.asarray(p0, dtype=float))
     popt = np.asarray(popt)
+    if units is not None:
+        popt = L * popt
+        info["obj_val"] = info["obj_val"] / c
+        info["g"] = np.asarray(info["g"]) / R
+        info["mult_g"] = np.asarray(info["mult_g"]) * R / c
+        for key in ("mult_x_L", "mult_x_U"):
+            info[key] = np.asarray(info[key]) / (c * L)
+        info["fit_units"] = {"objective": c, "parameters": L, "constraints": R}
     # Judge success exactly as the NLP `minimize` path does (gh #119 / #123).
     # `Solved_To_Acceptable_Level` (status 1) is a converged solve — the iterate
     # met the *acceptable* tolerance after the tight one stalled — so counting
@@ -919,7 +1184,7 @@ def _solve_fit_ipm(pr: _FitProblem, p0, options):
     # The converged factor is trustworthy when the derivatives that built it
     # were exact and the solve actually held a factor. (Scaling state no
     # longer enters: factor back-solves are scaling-corrected, pounce#128.)
-    factor_ok = bool(pr.jac_exact and solver.converged)
+    factor_ok = bool(pr.jac_exact and solver.converged and units is None)
     return (
         popt, info, status_code, str(info["status_msg"]),
         int(info["iter_count"]), success, solver, factor_ok,
@@ -1005,13 +1270,15 @@ def _assemble_fit_result(
 
     # --- covariance ----------------------------------------------------
     try:
-        hess_diag = np.diag(np.atleast_2d(_to_array(pr.gn_hessian(popt))))
+        gn_hess = np.atleast_2d(_to_array(pr.gn_hessian(popt)))
+        hess_diag = np.diag(gn_hess)
     except Exception:  # noqa: BLE001 -- the verdict falls back to the window
-        hess_diag = None
+        gn_hess = hess_diag = None
     if ls_active is not None:
         active_mask = ls_active
     else:
         active_mask = _active_bounds(popt, pr.lb, pr.ub, info, hess_diag)
+    A_gen = _active_constraint_jac(pr, popt, info, gn_hess)
     # A failed solve can stop where the model Jacobian is not finite, and the
     # covariance algebra then raises (``pinv`` -> "SVD did not converge"),
     # which used to replace the solve's status with a LinAlgError (gh#1369).
@@ -1021,22 +1288,29 @@ def _assemble_fit_result(
             pcov, cov_source = _stream_covariance(
                 solver, popt, pr.data_source, pr.model, pr.model_jac, pr.loss_fn,
                 pr.fs2, s2, pr.is_robust, active_mask, pr.n, pr.m_con, factor_ok,
-                jac_combined=pr.jac_combined, g_combined=pr.g_combined,
-                cl=pr.cl, cu=pr.cu,
+                pr.gn_hessian, A_gen,
             )
         else:
             pcov, cov_source = _covariance(
                 solver, popt, pr.model_jac, pr.xdata, pr.w, s2, pr.is_robust,
                 pr.residual, pr.loss_fn, pr.fs2, active_mask, pr.n, pr.m_con, factor_ok,
-                jac_combined=pr.jac_combined, g_combined=pr.g_combined,
-                cl=pr.cl, cu=pr.cu,
+                pr.jac_exact, A_gen,
             )
     except (np.linalg.LinAlgError, FloatingPointError) as exc:
         pcov = np.full((pr.n, pr.n), np.inf)
         cov_source = "unavailable"
+        if isinstance(exc, _Unidentifiable):
+            names = ", ".join(
+                str(pr.param_names[i]) if pr.param_names is not None else f"p{i}"
+                for i in exc.params
+            )
+            why = (f"the data do not determine parameter(s) {names}: a change in "
+                   f"them, alone or together, leaves the fit unchanged")
+        else:
+            why = (f"the covariance could not be computed at popt "
+                   f"({type(exc).__name__}: {exc})")
         warnings.warn(
-            f"pounce.curve_fit: the covariance could not be computed at popt "
-            f"({type(exc).__name__}: {exc}); pcov, perr and ci are inf.",
+            f"pounce.curve_fit: {why}; pcov, perr and ci are inf.",
             CurveFitWarning,
             stacklevel=4,
         )
@@ -1106,12 +1380,14 @@ def _assemble_fit_result(
                     "JAX-traceable model.",
                     stacklevel=2,
                 )
-            hess = _exact_objective_hessian(pr.gradient, popt)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                reach = np.linalg.norm(pr.w * pr.ydata) / np.linalg.norm(
+                    pr.model_jac(pr.xdata, popt) * pr.w[:, None], axis=0)
+            hess = _exact_objective_hessian(pr.gradient, popt, reach)
         try:
             dpopt = _data_sensitivity(
                 solver, pr.model_jac, pr.xdata, pr.w, pr.m_con, popt, factor_ok,
-                active_mask=active_mask, jac_combined=pr.jac_combined,
-                g_combined=pr.g_combined, cl=pr.cl, cu=pr.cu,
+                active_mask=active_mask, A_gen=A_gen,
                 residual=pr.residual, loss_fn=pr.loss_fn, fs2=pr.fs2, hess=hess,
             )
         except (np.linalg.LinAlgError, FloatingPointError) as exc:
@@ -1291,7 +1567,8 @@ def curve_fit(
         ``options`` are passed to ``least_squares`` (``max_nfev``,
         ``x_scale``, ``ftol``, ...) instead of to pounce, ``nit`` counts
         function evaluations, and ``optimize_result`` is scipy's result.
-        ``status`` uses the ``ipm`` codes: 0 converged, -1 out of evaluations.
+        ``status`` uses the ``ipm`` codes: 0 converged, -1 out of evaluations,
+        3 stopped where it is not a minimum.
 
     On either path a trial point where the objective gradient or Gauss-Newton
     Hessian is not finite (Jacobian entries large enough that ``J^T J``
@@ -1375,6 +1652,7 @@ class _StreamPass:
     abs_sum: float    # sum of |unweighted residual| (for MAE)
     sum_y: float      # sum y  (for R^2 total sum of squares)
     sum_y2: float     # sum y^2
+    sum_wy2: float    # sum (w y)^2
 
 
 def _stream_pass(p, data_source, model, model_jac, loss_fn, fs2, n) -> _StreamPass:
@@ -1393,7 +1671,7 @@ def _stream_pass(p, data_source, model, model_jac, loss_fn, fs2, n) -> _StreamPa
     grad = np.zeros(n)
     H = np.zeros((n, n))
     n_data = 0
-    sse = chi2 = abs_sum = sum_y = sum_y2 = 0.0
+    sse = chi2 = abs_sum = sum_y = sum_y2 = sum_wy2 = 0.0
     any_batch = False
     # Transient overflow at line-search trial points is normal and benign.
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
@@ -1420,6 +1698,7 @@ def _stream_pass(p, data_source, model, model_jac, loss_fn, fs2, n) -> _StreamPa
             abs_sum += float(np.sum(np.abs(ru)))
             sum_y += float(yb.sum())
             sum_y2 += float(yb @ yb)
+            sum_wy2 += float((yb * wb) @ (yb * wb))
     if not any_batch:
         raise ValueError(
             "data_source yielded no data; need at least one non-empty batch"
@@ -1429,7 +1708,8 @@ def _stream_pass(p, data_source, model, model_jac, loss_fn, fs2, n) -> _StreamPa
     # backtracks. ``objective`` is the only closure this changes.
     if not _derivatives_finite(grad, H):
         obj = float("nan")
-    return _StreamPass(obj, grad, H, n_data, sse, chi2, abs_sum, sum_y, sum_y2)
+    return _StreamPass(
+        obj, grad, H, n_data, sse, chi2, abs_sum, sum_y, sum_y2, sum_wy2)
 
 
 class _StreamingClosures:
@@ -1476,8 +1756,8 @@ class _StreamingClosures:
 
 def _stream_covariance(
     solver, popt, data_source, model, model_jac, loss_fn, fs2,
-    s2, is_robust, active_mask, n, m_con, factor_ok,
-    jac_combined=None, g_combined=None, cl=None, cu=None,
+    s2, is_robust, active_mask, n, m_con, factor_ok, gn_hessian,
+    A_gen=None,
 ):
     """Streaming counterpart of :func:`_covariance`.
 
@@ -1493,6 +1773,7 @@ def _stream_covariance(
     if not is_robust and not has_active and factor_ok:
         inv_hs = _inv_hessian_from_factor(solver, n, m_con)
         if inv_hs is not None:
+            _inverse(gram=gn_hessian(popt))     # raises if undetermined
             return 2.0 * s2 * inv_hs, "reduced_hessian"
 
     M = np.zeros((n, n))
@@ -1515,15 +1796,14 @@ def _stream_covariance(
                 B += score.T @ score
 
     if is_robust:
-        Ainv = np.linalg.pinv(A)
+        Ainv = _inverse(gram=A)
         return s2 * (Ainv @ B @ Ainv), "sandwich"
     if has_active:
-        A_gen = _active_constraint_jac(popt, jac_combined, g_combined, cl, cu)
-        cov = _projected_covariance(M, s2, active_mask, A_gen, n)
+        cov = _projected_covariance(s2, active_mask, A_gen, gram=M)
         if _n_active(active_mask, A_gen) == 0:
             return cov, "jacobian"
         return cov, "reduced_hessian(projected)"
-    return s2 * np.linalg.pinv(M), "jacobian"
+    return s2 * _inverse(gram=M), "jacobian"
 
 
 def _build_streaming_fit_problem(
@@ -1604,9 +1884,8 @@ def _build_streaming_fit_problem(
 
     closures = _StreamingClosures(data_source, model, model_jac, loss_fn, fs2, n)
     # Probe constraints at the starting seed, not the origin (L47 — mirrors
-    # _minimize.py passing x0). Last two return values are COO sparsity, unused
-    # on the dense fit path.
-    m_con, g_combined, jac_combined, cl, cu, _, _ = _wrap_constraints(
+    # _minimize.py passing x0).
+    m_con, g_combined, jac_combined, cl, cu = _dense_constraints(
         constraints, n, np.asarray(p0, dtype=float)
     )
 
@@ -1973,6 +2252,24 @@ def _normalize_bound_arg(bounds, n):
     return bounds  # already a per-parameter list of pairs (validated downstream)
 
 
+def _dense_constraints(constraints, n, x0):
+    """``(m, g, jac, cl, cu)`` with ``jac(p)`` an ``(m, n)`` array.
+
+    :func:`_wrap_constraints` gives the Jacobian as the values of a sparse
+    matrix. Read as a dense one, those fit only a single full row.
+    """
+    m, g, values, cl, cu, rows, cols = _wrap_constraints(constraints, n, x0)
+    if m == 0:
+        return m, g, values, cl, cu
+
+    def jac(p):
+        out = np.zeros((m, n))
+        np.add.at(out, (rows, cols), _to_array(values(p)).ravel())
+        return out
+
+    return m, g, jac, cl, cu
+
+
 def _make_problem_obj(objective, gradient, hess, n, m, g, jac_g):
     members: dict[str, Any] = {
         "objective": lambda self, x: objective(x),
@@ -2099,56 +2396,148 @@ def _inv_hessian_from_factor(solver, n, m_con):
     return 0.5 * (cols + cols.T)
 
 
-def _active_constraint_jac(popt, jac_combined, g_combined, cl, cu, tol=1e-6):
-    """Rows of the general-constraint Jacobian active at ``popt``.
+def _active_constraint_jac(pr, p, info, hess, tol=1e-6):
+    """Rows of the general-constraint Jacobian active at ``p``.
 
-    A constraint row is active when it binds: an equality (``cl == cu``) is
-    always active; an inequality is active when its value sits on either bound
-    within ``tol``. Returns the ``(n_active, n)`` active Jacobian (possibly
-    zero rows), or ``None`` when there are no general constraints. This is the
-    linearization of the (possibly nonlinear) constraints at ``popt`` — the
-    first-order set whose nullspace the asymptotic covariance lives in.
+    A constraint row is active when it binds. An equality (``cl == cu``)
+    always does. An inequality is judged as a bound is in
+    :func:`_active_bounds`: its multiplier times ``a^T H^-1 a`` is the distance
+    the fit would carry the row past its limit if the limit were removed, and
+    it binds when that exceeds the slack. A fixed window in the row's own units
+    would call every inequality among parameters of 1e-9 active. The window,
+    ``tol`` relative to the limit, serves only where there is no multiplier or
+    no usable curvature.
+
+    Returns the ``(n_active, n)`` active Jacobian (possibly zero rows), or
+    ``None`` when there are no general constraints. This is the linearization
+    of the (possibly nonlinear) constraints at ``p`` — the first-order set
+    whose nullspace the asymptotic covariance lives in.
     """
-    if jac_combined is None or cl is None or cu is None:
+    if pr.jac_combined is None or pr.cl is None or pr.cu is None:
         return None
-    Jc = np.atleast_2d(_to_array(jac_combined(popt)))
-    g = _to_array(g_combined(popt)).ravel()
-    keep = np.zeros(Jc.shape[0], dtype=bool)
-    for i in range(Jc.shape[0]):
-        lo, hi = float(cl[i]), float(cu[i])
-        if lo == hi:                                   # equality: always binds
-            keep[i] = True
-        elif np.isfinite(lo) and abs(g[i] - lo) <= tol * max(1.0, abs(lo)):
-            keep[i] = True
-        elif np.isfinite(hi) and abs(hi - g[i]) <= tol * max(1.0, abs(hi)):
-            keep[i] = True
-    return Jc[keep]
+    Jc = np.atleast_2d(_to_array(pr.jac_combined(p)))
+    g = _to_array(pr.g_combined(p)).ravel()
+    cl, cu = np.asarray(pr.cl, dtype=float), np.asarray(pr.cu, dtype=float)
+    keep = cl == cu                                    # equality: always binds
+    if keep.all():
+        return Jc
+    slack = np.full(g.size, np.inf)
+    window = np.zeros(g.size, dtype=bool)
+    for limit in (cl, cu):
+        fin = np.isfinite(limit)
+        gap = np.where(fin, np.abs(g - np.where(fin, limit, 0.0)), np.inf)
+        slack = np.minimum(slack, gap)
+        window |= gap <= tol * np.maximum(1.0, np.abs(limit))
+    mult = info.get("mult_g") if isinstance(info, dict) else None
+    mult = np.full(g.size, np.nan) if mult is None else np.asarray(mult, float).ravel()
+    try:
+        inv_h = _inverse(gram=np.atleast_2d(hess))
+        past = np.abs(mult) * np.einsum("ij,jk,ik->i", Jc, inv_h, Jc)
+    except (np.linalg.LinAlgError, FloatingPointError, TypeError, ValueError):
+        past = np.full(g.size, np.nan)
+    return Jc[keep | np.where(np.isfinite(past), past > slack, window)]
 
 
-def _projected_covariance(M, s2, active_mask, A_gen, n):
-    """``s2`` times the inverse reduced Hessian projected onto the joint
-    active-constraint nullspace.
+class _Unidentifiable(np.linalg.LinAlgError):
+    """The data do not determine every parameter at this point."""
+
+    def __init__(self, params):
+        super().__init__(params)
+        self.params = params
+
+
+def _column_scale(d):
+    """``d`` with entries that cannot serve as a scale replaced by one."""
+    d = np.asarray(d, dtype=float)
+    return np.where(np.isfinite(d) & (d > 0.0), d, 1.0)
+
+
+def _free_basis(scale, active_mask, A_gen):
+    """Basis ``Z`` of the directions the active set leaves free, in parameters
+    multiplied by ``scale``. ``None`` when nothing is active.
 
     The active set is the union of active variable bounds (unit rows ``e_j``
     for ``active_mask[j]``) and the active general-constraint rows ``A_gen``.
-    With ``Z`` an orthonormal basis of ``null(A)``, the constrained covariance
-    is ``s2 Z (Z^T M Z)^-1 Z^T`` — zero variance along constrained directions
-    plus the induced cross-parameter correlations. For a bounds-only active
-    set ``Z`` is the free coordinate subspace and this reduces *exactly* to
-    zeroing the bound rows/cols of ``s2 pinv(M)`` (the prior behavior).
     """
+    n = scale.size
     rows = []
     if active_mask is not None and active_mask.any():
         rows.append(np.eye(n)[active_mask])
     if A_gen is not None and A_gen.shape[0] > 0:
-        rows.append(np.atleast_2d(A_gen))
-    if not rows:                                        # nothing binds
-        return s2 * np.linalg.pinv(M)
-    A = np.vstack(rows)
-    Z = _nullspace(A)                                   # (n, n - rank)
-    if Z.shape[1] == 0:                                 # active set pins x fully
-        return np.zeros((n, n))
-    return s2 * Z @ np.linalg.pinv(Z.T @ M @ Z) @ Z.T
+        A = np.atleast_2d(A_gen) / scale
+        rows.append(A / _column_scale(np.linalg.norm(A, axis=1))[:, None])
+    return _nullspace(np.vstack(rows)) if rows else None
+
+
+def _inverse(gram=None, factor=None, *, Z=None, scale=None, exact=True,
+             truncate=False):
+    """``Z (Z^T M Z)^-1 Z^T`` for ``M = factor^T factor``, or for ``M = gram``.
+
+    Parameters carry units, so ``M`` can have a condition number of 1e30
+    although every parameter is well determined. ``pinv(M)`` cuts singular
+    values at 1e-15 of the largest and returns zero there, which reads as a
+    parameter known exactly. Here the columns are first brought to unit length
+    (``scale``; ``Z`` is expressed in the scaled parameters), and what is
+    singular after that really is undetermined: that raises
+    :class:`_Unidentifiable`, unless ``truncate`` asks for the pseudo-inverse.
+
+    ``factor`` resolves squarely more than ``gram`` does. ``exact`` says it is
+    not a finite-difference Jacobian, whose columns are good to ``sqrt(eps)``.
+    """
+    eps = np.finfo(float).eps
+    if not np.all(np.isfinite(gram if factor is None else factor)):
+        raise np.linalg.LinAlgError("the model Jacobian is not finite")
+    if factor is not None:
+        n = factor.shape[1]
+        if scale is None:
+            scale = _column_scale(np.linalg.norm(factor, axis=0))
+        F = factor / scale
+        if Z is not None:
+            F = F @ Z
+        k = F.shape[1]
+        if F.shape[0] < k:
+            F = np.vstack([F, np.zeros((k - F.shape[0], k))])
+        _, sv, Vt = np.linalg.svd(F, full_matrices=False)
+        cut = max(F.shape) * eps if exact else 2.0 * math.sqrt(eps * n)
+        lam, V = sv ** 2, Vt.T
+        bad = sv <= cut * (sv[0] if k else 0.0)
+    else:
+        n = gram.shape[0]
+        if scale is None:
+            scale = _column_scale(np.sqrt(np.abs(np.diag(gram))))
+        G = gram / np.outer(scale, scale)
+        if Z is not None:
+            G = Z.T @ G @ Z
+        k = G.shape[0]
+        lam, V = np.linalg.eigh(0.5 * (G + G.T))
+        bad = np.abs(lam) <= 10.0 * n * eps * (np.max(np.abs(lam)) if k else 0.0)
+    if Z is not None:
+        V = Z @ V
+    if bad.any() and not truncate:
+        raise _Unidentifiable(np.nonzero(np.any(np.abs(V[:, bad]) > 1e-3, axis=1))[0])
+    V = V[:, ~bad] / scale[:, None]
+    return (V / lam[~bad]) @ V.T
+
+
+def _projected_covariance(s2, active_mask, A_gen, *, gram=None, factor=None,
+                          exact=True):
+    """``s2`` times the inverse reduced Hessian projected onto the joint
+    active-constraint nullspace.
+
+    With ``Z`` a basis of the nullspace of the active constraint normals (see
+    :func:`_free_basis`), the constrained covariance is
+    ``s2 Z (Z^T M Z)^-1 Z^T`` — zero variance along constrained directions
+    plus the induced cross-parameter correlations. For a bounds-only active
+    set ``Z`` is the free coordinate subspace and this reduces *exactly* to
+    the covariance of the free parameters, with zero rows and columns for the
+    pinned ones.
+    """
+    d = np.linalg.norm(factor, axis=0) if factor is not None else np.sqrt(np.diag(gram))
+    scale = _column_scale(d)
+    Z = _free_basis(scale, active_mask, A_gen)
+    if Z is not None and Z.shape[1] == 0:               # active set pins x fully
+        return np.zeros((scale.size, scale.size))
+    return s2 * _inverse(gram, factor, Z=Z, scale=scale, exact=exact)
 
 
 def _n_active(active_mask, A_gen):
@@ -2160,10 +2549,11 @@ def _n_active(active_mask, A_gen):
 
 def _covariance(
     solver, popt, model_jac, xdata, w, s2, is_robust,
-    residual, loss_fn, fs2, active_mask, n, m_con, factor_ok,
-    jac_combined=None, g_combined=None, cl=None, cu=None,
+    residual, loss_fn, fs2, active_mask, n, m_con, factor_ok, jac_exact,
+    A_gen=None,
 ):
-    """Parameter covariance.
+    """Parameter covariance. Raises :class:`_Unidentifiable` when the data do
+    not determine it.
 
     For least squares ``pcov = s^2 (J_w^T J_w)^-1`` (the inverse reduced
     Hessian of the sum-of-squares objective). When the converged factor is
@@ -2183,8 +2573,7 @@ def _covariance(
     which vanishes for linear constraints and is higher-order otherwise.
     """
     J = model_jac(xdata, popt)              # (m, n) dmodel/dp
-    Jw = J * w[:, None]                      # weighted Jacobian
-    M = Jw.T @ Jw                            # = H_S / 2 for squared loss
+    Jw = J * w[:, None]                      # weighted; Jw^T Jw = H_S / 2 (sse)
 
     if is_robust:
         # sandwich: A^-1 B A^-1, A = GN Hessian/2, B = score outer product.
@@ -2194,27 +2583,30 @@ def _covariance(
         A = (Jw.T * (rho1 + 2.0 * z * rho2)) @ Jw
         score = (rho1 * r)[:, None] * Jw
         B = score.T @ score
-        Ainv = np.linalg.pinv(A)
+        Ainv = _inverse(gram=A)
         return s2 * (Ainv @ B @ Ainv), "sandwich"
 
     # active bounds and/or active general constraints: project the inverse
     # reduced Hessian onto the joint active-constraint nullspace.
     if m_con > 0 or (active_mask is not None and active_mask.any()):
-        A_gen = _active_constraint_jac(popt, jac_combined, g_combined, cl, cu)
-        cov = _projected_covariance(M, s2, active_mask, A_gen, n)
+        cov = _projected_covariance(
+            s2, active_mask, A_gen, factor=Jw, exact=jac_exact)
         if _n_active(active_mask, A_gen) == 0:
             # m_con > 0 but every inequality is slack and no bound binds: the
             # covariance is the plain unconstrained one (nothing to project).
             return cov, "jacobian"
         return cov, "reduced_hessian(projected)"
 
-    # interior least-squares optimum.
+    # interior least-squares optimum. A held factor answers for a singular
+    # Hessian too, with whatever regularization the solver added to it, so
+    # identifiability is settled first.
+    inv_m = _inverse(factor=Jw, exact=jac_exact)
     if factor_ok:
         inv_hs = _inv_hessian_from_factor(solver, n, m_con)
         if inv_hs is not None:
             # inv(H_S) read directly from pounce's converged factor.
             return 2.0 * s2 * inv_hs, "reduced_hessian"
-    return s2 * np.linalg.pinv(M), "jacobian"
+    return s2 * inv_m, "jacobian"
 
 
 _SENS_MODES = {"gn", "exact"}
@@ -2234,7 +2626,7 @@ def _resolve_sensitivity(sensitivity):
     return mode
 
 
-def _exact_objective_hessian(gradient, popt):
+def _exact_objective_hessian(gradient, popt, reach=None):
     """Central-difference the objective gradient into the **exact** Hessian.
 
     ``curve_fit`` hands the solver the *Gauss-Newton* matrix as its search
@@ -2245,8 +2637,10 @@ def _exact_objective_hessian(gradient, popt):
     The step ``eps**(1/3)`` is the optimum for a central difference of a
     quantity that is itself computed to machine precision (truncation
     ``O(h^2)`` against round-off ``O(eps/h)``); it is scaled per coordinate so
-    a large parameter is not differenced with a step below its own ulp. The
-    result is symmetrized because finite differences do not preserve symmetry
+    a large parameter is not differenced with a step below its own ulp, and no
+    further than ``reach[j]``, the change of parameter ``j`` that would move
+    the fitted curve by its own size: a rate of 1e-6 is not stepped by 6e-6.
+    The result is symmetrized because finite differences do not preserve symmetry
     exactly, and the caller inverts it (pounce#923).
     """
     p = np.asarray(popt, dtype=float)
@@ -2254,7 +2648,10 @@ def _exact_objective_hessian(gradient, popt):
     H = np.empty((n, n))
     step = np.finfo(float).eps ** (1.0 / 3.0)
     for j in range(n):
-        h = step * max(1.0, abs(p[j]))
+        size = max(1.0, abs(p[j]))
+        if reach is not None and np.isfinite(reach[j]) and reach[j] > 0.0:
+            size = min(size, reach[j])
+        h = step * size
         e = np.zeros(n)
         e[j] = h
         H[:, j] = (
@@ -2266,7 +2663,7 @@ def _exact_objective_hessian(gradient, popt):
 
 def _data_sensitivity(
     solver, model_jac, xdata, w, m_con, popt, factor_ok,
-    active_mask=None, jac_combined=None, g_combined=None, cl=None, cu=None,
+    active_mask=None, A_gen=None,
     residual=None, loss_fn=None, fs2=1.0, hess=None,
 ):
     """``dpopt/ddata`` (n_params x n_data).
@@ -2325,21 +2722,16 @@ def _data_sensitivity(
     rhs_w = 2.0 * (w ** 2) * lw
 
     def _dense(H):
-        return rhs_w[None, :] * (np.linalg.pinv(H) @ J.T)
+        return rhs_w[None, :] * (_inverse(gram=H, truncate=True) @ J.T)
 
     # --- anything binding? project onto its nullspace ------------------
-    A_gen = _active_constraint_jac(popt, jac_combined, g_combined, cl, cu)
     if _n_active(active_mask, A_gen) > 0:
-        rows = []
-        if active_mask is not None and active_mask.any():
-            rows.append(np.eye(n)[active_mask])       # unit row per pinned bound
-        if A_gen is not None and A_gen.shape[0] > 0:
-            rows.append(np.atleast_2d(A_gen))
-        Z = _nullspace(np.vstack(rows))               # (n, n - rank)
+        H = hess if hess is not None else 2.0 * ((J * w[:, None]).T @ (J * w[:, None]))
+        scale = _column_scale(np.sqrt(np.abs(np.diag(H))))
+        Z = _free_basis(scale, active_mask, A_gen)
         if Z.shape[1] == 0:                           # active set pins popt fully
             return np.zeros((n, m))
-        H = hess if hess is not None else 2.0 * ((J * w[:, None]).T @ (J * w[:, None]))
-        reduced = Z @ np.linalg.pinv(Z.T @ H @ Z) @ Z.T
+        reduced = _inverse(gram=H, Z=Z, scale=scale, truncate=True)
         return rhs_w[None, :] * (reduced @ J.T)
 
     # An explicit ``hess`` is not the matrix the held factor was built from,

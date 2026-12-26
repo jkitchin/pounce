@@ -46,6 +46,18 @@ The statistics follow the same conventions as scipy and
 `absolute_sigma=True`, and confidence intervals use the Student-t quantile
 `popt ± t_{dof,1−α/2} · perr`.
 
+The result does not depend on the units of `x`, `y` or `sigma`: a fit in
+nanovolts and nanoseconds gives the same parameters and standard errors as one
+in volts and seconds. `success=True` means that the remaining improvement is
+worth less than 1e-4 of a standard error (or, for data the model fits exactly,
+1e-7 of the data), in proportion looser if you set a looser `tol`.
+
+If the data do not determine some parameter (`a` and `b` in `(a + b)*x`), there
+is no standard error to give. `pcov`, `perr` and `ci` are then `inf`, as in
+scipy, `cov_source` is `"unavailable"`, and a `CurveFitWarning` names the
+parameters. A bound or a constraint that settles the parameter also settles its
+covariance.
+
 > **Already modelling in Pyomo?** `pyomo_pounce.sens_covariance` computes the
 > parameter covariance for an estimation model written directly in Pyomo —
 > residuals as constraints, arbitrary surrounding structure — instead of a
@@ -209,10 +221,12 @@ res = pounce.curve_fit(model, x, y, p0=p0, jac=jac, bounds=bounds, method="trf")
 `method="trf"` does not check that the Jacobian is reasonable, only that it is
 finite. If the Jacobian at `p0` is huge but finite, as it can be where a
 black-box model has broken down, the trust region can shrink onto `p0` and the
-solve stops on the step-size (`xtol`) test with `success=True` and `popt`
-equal to `p0`: a fit that never moved. This is `least_squares` behaviour, not
-specific to pounce. If `popt` comes back equal to `p0`, do not trust it: start
-from a point where the model is well behaved, or use the default `ipm` path.
+solve stops on the step-size (`xtol`) test without having moved. pounce asks
+whether the Jacobian there still predicts a decrease, and if it does, reports
+`success=False` with `status` 3. It does not ask when you set `ftol`, `xtol` or
+`gtol` yourself. A wrong Jacobian can also predict no decrease, so if `popt`
+comes back equal to `p0`, do not trust it: start from a point where the model
+is well behaved, or use the default `ipm` path.
 From a start inside such a region `ipm` may not converge either, but it
 reports `success=False` and warns instead of claiming a fit.
 
