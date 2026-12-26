@@ -191,3 +191,23 @@ def test_daeint_bdf2_is_order_2():
     r2 = np.log2(err(2, 81) / err(2, 161))
     assert 0.8 < r1 < 1.3                              # backward Euler ~ order 1
     assert 1.7 < r2 < 2.3                              # BDF2 ~ order 2
+
+
+@pytest.mark.parametrize("rate", [1.0, 1e6, 1e10, 1e13])
+def test_fast_rates_do_not_turn_a_state_algebraic(rate):
+    """y0' + k*y0 = 0, y0 = y1. At k >= 1e9 the finite-difference dF/dy' was
+    all round-off of k*y0, y0 passed for algebraic, and its initial value was
+    replaced by 0 with success=True."""
+    r = solve_dae(lambda t, y, yp: np.array([yp[0] + rate * y[0], y[0] - y[1]]),
+                  (0.0, 1.0 / rate), [1.0, 1.0], rtol=1e-7, atol=1e-9)
+    assert r.success
+    np.testing.assert_allclose(r.y[:, 0], [1.0, 1.0])
+    np.testing.assert_allclose(r.y[:, -1], np.exp(-1), atol=1e-5)
+
+
+def test_small_capacitance_in_the_residual():
+    cap, tau = 1e-12, 1e-6
+    r = solve_dae(lambda t, y, yp: cap * yp + y * cap / tau, (0.0, tau), [1.0],
+                  rtol=1e-7, atol=1e-9)
+    assert r.success
+    np.testing.assert_allclose(r.y[0, [0, -1]], [1.0, np.exp(-1)], atol=1e-5)

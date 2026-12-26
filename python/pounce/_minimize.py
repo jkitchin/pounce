@@ -268,6 +268,26 @@ def _to_array(x, dtype=np.float64) -> np.ndarray:
     return np.asarray(x, dtype=dtype)
 
 
+def _scalar_value(f) -> float:
+    """An objective value as a ``float``, one-element arrays included.
+
+    An objective written with matrix products returns shape ``(1,)`` or
+    ``(1, 1)``. SciPy accepts that; ``float()`` refuses any array that is not
+    0-dimensional as of NumPy 2.5.
+    """
+    try:
+        return float(f)
+    except TypeError:
+        arr = np.asarray(f)
+        if arr.ndim == 0:
+            raise
+        if arr.size != 1:
+            raise TypeError(
+                f"the objective must return a scalar, got an array of shape {arr.shape}"
+            ) from None
+        return float(arr.reshape(-1)[0])
+
+
 def _finite_diff_grad(fun: Callable, x: np.ndarray) -> np.ndarray:
     """Central-difference gradient of a scalar ``fun`` at ``x``.
 
@@ -283,7 +303,7 @@ def _finite_diff_grad(fun: Callable, x: np.ndarray) -> np.ndarray:
         xp[i] += h
         xm = x.copy()
         xm[i] -= h
-        g[i] = (float(fun(xp)) - float(fun(xm))) / (2.0 * h)
+        g[i] = (_scalar_value(fun(xp)) - _scalar_value(fun(xm))) / (2.0 * h)
     return g
 
 
@@ -311,7 +331,7 @@ class _FunAndGradCache:
         ):
             f, g = self._fun(x, *self._args)
             self._x = x.copy()
-            self._f = float(f)
+            self._f = _scalar_value(f)
             self._g = _to_array(g).ravel()
 
     def f(self, x: np.ndarray) -> float:
@@ -963,7 +983,7 @@ def _build_problem_obj(
         def objective(self, x, _xc=xcache, _ctr=counters):
             _xc.remember(x)
             _ctr["nfev"] += 1
-            return float(fun(x, *args))
+            return _scalar_value(fun(x, *args))
 
         def gradient(self, x, _ctr=counters):
             _ctr["njev"] += 1
@@ -1492,7 +1512,7 @@ def minimize(
                 # Copy the gradient: a `fun` that reuses one output buffer
                 # across calls would otherwise mutate earlier cache entries in
                 # place (same hazard `_point_cache` guards against).
-                hit = (float(f), _to_array(g).ravel().copy())
+                hit = (_scalar_value(f), _to_array(g).ravel().copy())
                 pair_cache[key] = hit
             return hit
 
@@ -1501,7 +1521,8 @@ def minimize(
     if jac is True:
         route_fun, route_jac = _split_fun_and_grad()
     else:
-        route_fun = _bind_args(fun)
+        def route_fun(x):
+            return _scalar_value(fun(x, *args))
         # `jac=False`/`None` both mean "no analytic gradient"; the routers
         # finite-difference `fun` when `jac is None`.
         route_jac = _bind_args(jac) if callable(jac) else None

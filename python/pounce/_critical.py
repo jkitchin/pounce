@@ -36,7 +36,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from ._minima import find_minima, _scale_from_bounds
-from ._minimize import _validate_bounds_length
+from ._minimize import _scalar_value, _validate_bounds_length
 
 __all__ = [
     "find_critical_points", "find_saddles", "reaction_network",
@@ -105,7 +105,7 @@ def _critical_point(fun, grad, hess, x, eig_tol):
     x = np.asarray(x, float)
     gn = float(np.linalg.norm(np.asarray(grad(x), float).ravel()))
     index, eig, degen = _morse_index(np.asarray(hess(x), float), eig_tol)
-    return CriticalPoint(x, float(fun(x)), index, eig, gn, degen)
+    return CriticalPoint(x, _scalar_value(fun(x)), index, eig, gn, degen)
 
 
 # --------------------------------------------------------------------------
@@ -168,7 +168,7 @@ def find_critical_points(
         if not np.all(np.isfinite(H)):
             continue                      # guard the eigendecomposition
         index, eig, degen = _morse_index(H, eig_tol)
-        points.append(CriticalPoint(x, float(fun(x)), index, eig, gn, degen))
+        points.append(CriticalPoint(x, _scalar_value(fun(x)), index, eig, gn, degen))
 
     points.sort(key=lambda p: (p.index, p.f))
     return CriticalPointResult(points, r.status, r.n_solves, r.trace)
@@ -301,7 +301,7 @@ def find_saddles(
             ok = idx == index and not known
         trace.append({"x": x, "grad_norm": gn, "index": idx, "accepted": ok})
         if ok:
-            found.append(CriticalPoint(x, float(fun(x)), idx, eig, gn, degen))
+            found.append(CriticalPoint(x, _scalar_value(fun(x)), idx, eig, gn, degen))
             stagnant = 0
         else:
             stagnant += 1

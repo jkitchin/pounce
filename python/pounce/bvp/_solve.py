@@ -433,7 +433,8 @@ def solve_bvp(
     if adaptive:
         return _solve_bvp_adaptive(
             fun, bc, x, y, p=p, fun_jac=fun_jac, bc_jac=bc_jac,
-            tol=tol, max_nodes=max_nodes, verbose=verbose, method=method,
+            tol=tol, bc_tol=bc_tol, max_nodes=max_nodes, verbose=verbose,
+            method=method,
         )
 
     x = np.asarray(x, dtype=np.float64)
@@ -461,9 +462,17 @@ def solve_bvp(
         )
 
     N = _core.num_unknowns(n, m, k)
+    bc_tol_eff = float(tol) if bc_tol is None else float(bc_tol)
+    last_f = {}
+
+    def recorded_fun(xq, Yq, p):
+        last_f["f"] = f = nfun(xq, Yq, p)
+        return f
 
     def residual_fn(z):
-        return _core.residual_of_z(z, nfun, nbc, x, n, m, k, np.concatenate)
+        # The midpoint slopes are the last thing the residual evaluates, so
+        # they are what ``last_f`` holds when this returns.
+        return _core.residual_of_z(z, recorded_fun, nbc, x, n, m, k, np.concatenate)
 
     df_blocks, dbc_block = _make_jac_adapters(fun_jac, bc_jac, uses_p, k)
     jac = CollocationJacobian(
@@ -483,25 +492,28 @@ def solve_bvp(
         # takes zero steps, ``col_res`` stays at the interpolation level rather
         # than round-off, and the estimate plateaus — so the solve fails
         # tolerances it should meet. SciPy avoids this with an ``h``-scaled
-        # collocation criterion ``|col_res| < tol_r``,
+        # collocation criterion ``|col_res| < tol_r * (1 + |f_mid|)``,
         # ``tol_r = 2/3 * h * 5e-2 * tol`` (per interval), which keeps the
         # estimate proportional to the true discretization error at every mesh.
-        # We reproduce it (dropping SciPy's ``1 + |f_mid|`` slackening, i.e.
-        # solving marginally tighter). A *standalone* ``adaptive=False`` solve
+        # We reproduce it. The ``1 + |f_mid|`` is the estimator's own
+        # normalization and not optional: where ``|f|`` is large (a boundary
+        # layer, or ``x`` in small units) the bare ``tol_r`` lies below the
+        # round-off of ``col_res``, and Newton can never meet it. A *standalone* ``adaptive=False`` solve
         # has no refinement loop and should instead extract the best solution
         # the given mesh allows, so it drives the collocation system to
         # round-off (the fixed absolute stop below).
         if _mesh_scaled_newton:
             h_iv = x[1:] - x[:-1]
             tol_r = (2.0 / 3.0) * h_iv * 5e-2 * float(tol)  # (m-1,), per interval
-            bc_tol_eff = float(tol) if bc_tol is None else float(bc_tol)
             n_col = n * (m - 1)
+            col_ok = False
 
             def _converged(R):
+                nonlocal col_ok
                 col = R[:n_col].reshape(n, m - 1)
                 bc = R[n_col:]
-                return bool(np.all(np.abs(col) < tol_r)
-                            and np.all(np.abs(bc) < bc_tol_eff))
+                col_ok = bool(np.all(np.abs(col) < tol_r * (1.0 + np.abs(last_f["f"]))))
+                return col_ok and bool(np.all(np.abs(bc) <= bc_tol_eff))
         else:
             _converged = None  # round-off stop (||R||_inf < newton_tol)
 
@@ -509,6 +521,8 @@ def solve_bvp(
             residual_fn, jac, z0, n, m, k, tol=min(float(tol), 1e-10),
             converged=_converged,
         )  # status: 0 converged / 2 singular / 4 not converged
+        if status == 4 and _mesh_scaled_newton and col_ok:
+            status = 0      # only bc_tol is unmet: reported as status 3 below
         info = {}
     elif method == "ipm":
         obj = _BvpNlp(residual_fn, jac, n, m, k)
@@ -516,6 +530,8 @@ def solve_bvp(
         cu = np.zeros(N, dtype=np.float64)
         problem = Problem(n=N, m=N, problem_obj=obj, cl=cl, cu=cu)
         problem.add_option("tol", float(tol))
+        # The boundary rows are ordinary constraints of the NLP.
+        problem.add_option("constr_viol_tol", min(float(tol), bc_tol_eff))
         # Collocation residuals are naturally well-scaled; skip the scaling
         # pass (its setup cost buys nothing here).
         problem.add_option("nlp_scaling_method", "none")
@@ -542,7 +558,7 @@ def solve_bvp(
     max_bc = float(np.max(np.abs(np.asarray(nbc(Y[:, 0], Y[:, -1], p_star)))))
     # Boundary-condition tolerance (SciPy status 3): only downgrade an
     # otherwise-converged solve.
-    if status == 0 and max_bc > (float(tol) if bc_tol is None else float(bc_tol)):
+    if status == 0 and max_bc > bc_tol_eff:
         status = 3
 
     message = _TERMINATION_MESSAGES.get(status, "unknown status")
@@ -643,7 +659,8 @@ def _refine_mesh(x, rms, tol, max_nodes):
 
 def _solve_bvp_adaptive(
     fun, bc, x, y, p=None, fun_jac=None, bc_jac=None,
-    tol=1e-3, max_nodes=1000, verbose=0, method="newton", max_rounds=30,
+    tol=1e-3, bc_tol=None, max_nodes=1000, verbose=0, method="newton",
+    max_rounds=30,
 ):
     """SciPy-style refine loop around the fixed-mesh :func:`solve_bvp`.
 
@@ -667,8 +684,8 @@ def _solve_bvp_adaptive(
         # Inner solve is silent (verbose=0); this loop owns the reporting.
         res = solve_bvp(
             fun, bc, x, y, p=(p_cur if uses_p else None),
-            fun_jac=fun_jac, bc_jac=bc_jac, tol=tol, max_nodes=max_nodes,
-            verbose=0, method=method, adaptive=False,
+            fun_jac=fun_jac, bc_jac=bc_jac, tol=tol, bc_tol=bc_tol,
+            max_nodes=max_nodes, verbose=0, method=method, adaptive=False,
             _mesh_scaled_newton=True,
         )
         p_eval = res.p if uses_p else np.zeros(0)

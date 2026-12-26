@@ -6,7 +6,9 @@ QpFactorization handle, batched solving, and status reporting
 """
 
 import numpy as np
+import pytest
 
+import pounce
 from pounce import _pounce as p
 
 
@@ -220,3 +222,29 @@ def test_qp_problem_validation():
     # P strict-upper entry rejected (lower triangle only).
     with pytest.raises(ValueError):
         p.QpProblem(n=2, c=[0.0, 0.0], p_rows=[0], p_cols=[1], p_vals=[1.0])
+
+
+# --- a right-hand side without its matrix --------------------------------------
+
+
+@pytest.mark.parametrize("given, missing", [("h", "G"), ("b", "A")])
+def test_right_hand_side_without_its_matrix_is_refused(given, missing):
+    """``solve_qp(P, c, A=A, h=h)`` dropped ``h`` and answered another problem."""
+    P, c, rhs = np.eye(2), [1.0, 1.0], {given: [1.0]}
+    message = f"`{given}` has length 1 but `{missing}` was not given"
+    for call in (
+        lambda: pounce.solve_qp(P=P, c=c, **rhs),
+        lambda: pounce.solve_socp(P=P, c=c, cones=[("nonneg", 1)], **rhs),
+        lambda: pounce.solve_qp_batch([dict(P=P, c=c, **rhs)]),
+        lambda: pounce.solve_qp_multi_rhs(P=P, cs=[c], **rhs),
+        lambda: pounce.QpFactorization(P=P, c=c, **rhs),
+        lambda: pounce.QpSensitivity(P=P, c=c, **rhs),
+    ):
+        with pytest.raises(ValueError, match=message):
+            call()
+
+
+def test_an_empty_right_hand_side_needs_no_matrix():
+    r = pounce.solve_qp(P=np.eye(2), c=[1.0, 1.0], b=[], h=np.zeros(0))
+    assert r.status == "optimal"
+    np.testing.assert_allclose(r.x, [-1.0, -1.0], atol=1e-6)

@@ -493,3 +493,59 @@ def test_torch_solve_bvp_gradient_ode_param():
         fm = float(loss_val(torch.tensor(2.0 - eps, dtype=torch.float64)))
     fd = (fp - fm) / (2 * eps)
     assert abs(g - fd) / abs(fd) < 1e-6
+
+
+# --- tolerances against SciPy --------------------------------------------------
+
+def _bratu(x, y):
+    return np.vstack([y[1], -np.exp(y[0])])
+
+
+def _steep_bc(ya, yb):
+    return np.array([np.exp(5 * ya[0]) - 2, yb[0] ** 3 - 0.5])
+
+
+@pytest.mark.parametrize("method", ["newton", "ipm"])
+@pytest.mark.parametrize("bc_tol", [1e-12, 1e-6])
+def test_bc_tol_is_honoured(method, bc_tol):
+    """The adaptive solver ignored it: the boundary residual only met tol."""
+    r = pounce.solve_bvp(_bratu, _steep_bc, np.linspace(0, 1, 5),
+                         np.full((2, 5), 0.5), tol=1e-1, bc_tol=bc_tol, method=method)
+    assert r.success
+    assert np.abs(_steep_bc(r.y[:, 0], r.y[:, -1])).max() <= bc_tol
+
+
+@pytest.mark.parametrize("length", [1.0, 1e-9])
+def test_bvp_does_not_depend_on_the_unit_of_x(length):
+    """Over a nanometre the slopes are 1e9, and the collocation residual was
+    held to an absolute tolerance round-off could not meet."""
+    pytest.importorskip("scipy.integrate")
+    from scipy.integrate import solve_bvp as scipy_bvp
+
+    args = (lambda x, y: np.vstack([y[1], y[0]]) / length,
+            lambda a, b: np.array([a[0], b[0] - 1]),
+            np.linspace(0, length, 5), np.zeros((2, 5)))
+    r = pounce.solve_bvp(*args, tol=1e-6)
+    assert r.success
+    xx = np.linspace(0, 1, 50)
+    np.testing.assert_allclose(r.sol(xx * length)[0], np.sinh(xx) / np.sinh(1), atol=1e-6)
+    assert r.x.size == scipy_bvp(*args, tol=1e-6).x.size
+
+
+def test_thin_boundary_layer_converges():
+    """y'' = y'/eps with eps = 1e-4, which SciPy solves."""
+    eps = 1e-4
+    r = pounce.solve_bvp(lambda x, y: np.vstack([y[1], y[1] / eps]),
+                         lambda a, b: np.array([a[0], b[0] - 1]),
+                         np.linspace(0, 1, 11), np.zeros((2, 11)),
+                         tol=1e-4, max_nodes=20000)
+    assert r.success
+    xx = np.linspace(0, 1, 101)
+    np.testing.assert_allclose(r.sol(xx)[0], np.exp((xx - 1) / eps), atol=1e-3)
+
+
+def test_unreachable_bc_tol_is_reported_as_such():
+    """Status 3: the mesh is good, the boundary residual is not."""
+    r = pounce.solve_bvp(_bratu, _steep_bc, np.linspace(0, 1, 5),
+                         np.full((2, 5), 0.5), tol=1e-3, bc_tol=1e-30)
+    assert not r.success and r.status == 3

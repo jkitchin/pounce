@@ -44,12 +44,14 @@ Pedrozo et al. Comput. Chem. Eng. 200, 109199 (2025).  [Figs. 2-3, pseudocode]
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 import numpy as np
+from scipy.optimize import LinearConstraint, NonlinearConstraint
 
-from .._minimize import minimize
+from .._minimize import _scalar_value, minimize
 from ._filter import FilterPoint, TRFilter
 from ._surrogate import (
     Basis,
@@ -354,7 +356,7 @@ def trf_minimize(
     assume in this study that noise is negligible"), so it is not appropriate
     for optimization against physical measurements.
     """
-    cfg = config or TRFConfig()
+    cfg = TRFConfig() if config is None else copy.copy(config)
     for key, val in kwargs.items():
         if not hasattr(cfg, key):
             raise TypeError(f"unknown option {key!r}")
@@ -397,12 +399,17 @@ def trf_minimize(
     sigma = float(
         cfg.sampling_radius if cfg.sampling_radius is not None else 0.1 * delta
     )
-    user_cons = list(constraints) if constraints is not None else []
+    if constraints is None:
+        user_cons = []
+    elif isinstance(constraints, (dict, LinearConstraint, NonlinearConstraint)):
+        user_cons = [constraints]
+    else:
+        user_cons = list(constraints)
 
     def theta_of(xv: np.ndarray) -> float:
         return float(np.linalg.norm(xv[y_index] - truth(xv[w_index])))
 
-    f_cur = float(fun(x))
+    f_cur = _scalar_value(fun(x))
     theta_cur = theta_of(x)
     history: list[TRFIterate] = []
     message = "Maximum iterations reached"
@@ -410,6 +417,7 @@ def trf_minimize(
 
     for k in range(int(cfg.max_iterations)):
         w_k = x[w_index]
+        x_k, delta_k = x, delta
 
         # ---- 1. build the surrogate -------------------------------------
         needs_samples = refit and not isinstance(basis_obj, ZeroBasis)
@@ -551,7 +559,7 @@ def trf_minimize(
             step_norm = float(np.max(np.abs(step[dof]))) if dof.size else 0.0
 
         # ---- 3. evaluate the truth model at the trial point --------------
-        f_trial = float(fun(x_trial))
+        f_trial = _scalar_value(fun(x_trial))
         theta_trial = theta_of(x_trial)
         trial_pt = FilterPoint(theta_trial, f_trial)
 
@@ -623,7 +631,7 @@ def trf_minimize(
 
         # ---- 5. convergence ----------------------------------------------
         #
-        # Two conditions, and both are load-bearing.
+        # Three conditions, and all are load-bearing.
         #
         # (a) theta <= feasibility_tol -- the surrogate agrees with the truth
         #     model at the accepted point, so the point is feasible for the
@@ -639,6 +647,10 @@ def trf_minimize(
         #     alone will happily report convergence at a feasible point whose
         #     true gradient is nowhere near zero.
         #
+        # (c) the step was not cut short by the trust region. (b) is relative
+        #     to |w|, so with w in pascals the default radius of 0.1 is itself
+        #     a small step, and the first one passed for convergence.
+        #
         # Note that testing `step_norm <= step_tol` as the *only* second
         # condition does not work either: without a restoration phase the
         # algorithm can settle into a stable f-step / theta-step / rejected
@@ -648,10 +660,17 @@ def trf_minimize(
         # reports it rather than silently spinning.
         w_step = float(np.linalg.norm(x_trial[w_index] - w_k))
         w_scale = max(1.0, float(np.linalg.norm(w_k)))
+        step_dof = x_trial[dof] - x_k[dof]
+        at_radius = np.abs(step_dof) >= 0.99 * delta_k
+        at_bound = np.where(
+            step_dof > 0, x_k[dof] + delta_k >= hi[dof], x_k[dof] - delta_k <= lo[dof]
+        )
+        held_back = bool(np.any(at_radius & ~at_bound))
         if (
             theta_cur <= cfg.feasibility_tol
             and kind != "rejected"
             and w_step <= cfg.criticality_tol * w_scale
+            and not held_back
         ):
             success = True
             message = "Converged: feasible to tolerance at a first-order critical point"

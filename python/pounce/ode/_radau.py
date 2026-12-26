@@ -106,13 +106,25 @@ def _normalize_events(events):
     return funcs, dirs, terms
 
 
-def _bisect_root(g, p, q, gp, gq, xtol=1e-12, maxiter=100):
-    """Root of ``g`` bracketed by ``[p, q]`` with ``g(p)=gp``, ``g(q)=gq`` of
-    opposite sign (order-agnostic in ``p``/``q``)."""
+def _bisect_root(g, p, q, gp, gq, maxiter=200):
+    """Root of ``g`` on ``[p, q]`` with ``g(p)=gp``, ``g(q)=gq`` of opposite
+    sign or zero (order-agnostic in ``p``/``q``).
+
+    A zero at an end is the root there, the start first. The bracket is closed
+    to a few ulp of ``t`` itself: an absolute tolerance would be coarser than
+    the whole step on a short time scale.
+    """
+    if gp == 0.0:
+        return p
+    if gq == 0.0:
+        return q
+    rtol = 4 * np.finfo(float).eps
     for _ in range(maxiter):
+        if abs(q - p) <= rtol * max(abs(p), abs(q)):
+            break
         c = 0.5 * (p + q)
         gc = g(c)
-        if gc == 0.0 or abs(q - p) <= xtol * (1.0 + abs(c)):
+        if gc == 0.0:
             return c
         if (gp < 0.0) != (gc < 0.0):
             q, gq = c, gc
@@ -121,27 +133,109 @@ def _bisect_root(g, p, q, gp, gq, xtol=1e-12, maxiter=100):
     return 0.5 * (p + q)
 
 
-def _detect_events(events, dirs, t0, g0, t1, g1, step_data, n):
-    """Crossings of each event on the just-accepted step ``[t0, t1]``.
+class _EventTracker:
+    """SciPy's event semantics over the accepted steps of one integration.
 
-    ``step_data = (t_k, h_signed, y_k, K)`` builds the step's collocation
-    polynomial for the root-find. Returns ``[(idx, t_root, y_root), ...]``,
-    direction-filtered, ordered by event index.
+    An event fires on a step when its value goes from ``<= 0`` to ``>= 0`` or
+    back, both ends included, so a zero that falls exactly on a step end, on
+    ``t0`` or on ``t1`` is found. The one departure from SciPy: a zero that is
+    the end of one step and the start of the next is recorded once, not twice.
     """
-    sol = _make_dense([step_data], n)
-    found = []
-    for i, ev in enumerate(events):
-        a, b = g0[i], g1[i]
-        cross = (a < 0.0 < b) or (a > 0.0 > b)
-        if not cross:
-            continue
-        d = dirs[i]
-        if d != 0.0 and not ((d > 0.0 and a < 0.0) or (d < 0.0 and a > 0.0)):
-            continue
-        gfun = lambda tt: float(ev(tt, sol(tt)[:, 0]))
-        tr = _bisect_root(gfun, t0, t1, a, b)
-        found.append((i, tr, sol(tr)[:, 0]))
-    return found
+
+    def __init__(self, events, t0, y0):
+        self.funcs, self.dirs, self.terms = _normalize_events(events)
+        self.g = np.array([float(e(t0, y0)) for e in self.funcs])
+        self.t = [[] for _ in self.funcs]
+        self.y = [[] for _ in self.funcs]
+        self.count = [0 for _ in self.funcs]
+
+    def step(self, t0, t1, y1, step_data, n):
+        """Record the events on the accepted step ``[t0, t1]``.
+
+        ``step_data = (t_k, h_signed, y_k, K)`` builds the step's collocation
+        polynomial for the root-find. Returns the ``(t, y)`` of the terminal
+        event that ends the integration, or ``None``; events of the same step
+        that come after it did not happen, and are not recorded.
+        """
+        g0 = self.g
+        self.g = np.array([float(e(t1, y1)) for e in self.funcs])
+        sol = None
+        found = []
+        for i, ev in enumerate(self.funcs):
+            a, b, d = g0[i], self.g[i], self.dirs[i]
+            up, down = a <= 0.0 <= b, a >= 0.0 >= b
+            if not ((up and d >= 0.0) or (down and d <= 0.0)):
+                continue
+            if sol is None:
+                sol = _make_dense([step_data], n)
+            if a == 0.0 and self.t[i] and self.t[i][-1] == t0:
+                if b != 0.0:
+                    continue            # already recorded at the last step's end
+                tr = t1
+            else:
+                tr = _bisect_root(
+                    lambda tt: float(ev(tt, sol(tt)[:, 0])), t0, t1, a, b)
+            found.append((abs(tr - t0), i, tr))
+        for _, i, tr in sorted(found):
+            yr = sol(tr)[:, 0]
+            self.t[i].append(tr)
+            self.y[i].append(yr)
+            self.count[i] += 1
+            if self.terms[i] and self.count[i] >= self.terms[i]:
+                return tr, yr
+        return None
+
+    def output(self, out, n):
+        out["t_events"] = [np.array(te) for te in self.t]
+        out["y_events"] = [np.array(ye).reshape(-1, n) for ye in self.y]
+
+
+def _clip_step(h, t, t1):
+    """``(h, last)``: the step to take from ``t``, and whether it ends at ``t1``.
+
+    A remainder too small to be worth a step of its own is folded into this
+    one, so accumulated round-off in ``t`` never leaves a sliver to integrate.
+    """
+    left = abs(t1 - t)
+    if left <= h + max(1e-10 * h, 10 * np.spacing(abs(t))):
+        return left, True
+    return h, False
+
+
+def _min_step(t, span):
+    """Smallest step worth trying at ``t``: a few ulp of ``t``, as SciPy has
+    it, and near ``t = 0``, where an ulp is no bound at all, a fraction of the
+    span. Not a fixed number: the problem's time unit may be 1e-15 s."""
+    return max(10 * np.spacing(abs(t)), 1e-16 * min(1.0, span))
+
+
+def _interpolated_output(out, records, n, y0, t0, t1, t_eval):
+    """Attach the dense output, and ``t``/``y`` at ``t_eval``, to ``out``.
+
+    As in SciPy, only the ``t_eval`` points the integration reached are
+    returned: past a terminal event or a failure there is no solution, only
+    the last step's polynomial extrapolated.
+    """
+    te = None if t_eval is None else np.asarray(t_eval, dtype=float)
+    if len(records) > 0:
+        sol = _make_dense(records, n)
+    elif t0 == t1:                               # nothing to integrate
+        def sol(tq):
+            return np.repeat(y0[:, None], np.atleast_1d(tq).size, axis=1)
+    else:
+        # No step was accepted (e.g. the first one underflowed) yet output
+        # points were requested: return NaNs, so a caller that ignores
+        # success=False sees an obvious failure.
+        if te is not None:
+            out["t"] = te
+            out["y"] = np.full((n, te.size), np.nan)
+        return
+    if te is not None:
+        t_end = out["t"][-1]
+        te = te[te <= t_end] if t1 >= t0 else te[te >= t_end]
+        out["t"] = te
+        out["y"] = sol(te)
+    out["sol"] = sol
 
 
 def _dense_lu_pattern(N):
@@ -305,13 +399,17 @@ def _error_estimate(prob, t, y, h, K, lu_real, refine_from=None):
     return lu_real.solve(rhs)
 
 
-def _select_initial_step(prob, t0, y0, f0, s, rtol, atol):
-    """Hairer-Wanner / SciPy initial step heuristic (error-estimator order 3)."""
+def _select_initial_step(prob, t0, y0, f0, s, rtol, atol, span):
+    """Hairer-Wanner / SciPy initial step heuristic (error-estimator order 3).
+    The trial point stays inside the span, where ``f`` is defined."""
     n = y0.size
     scale = atol + np.abs(y0) * rtol
     d0 = np.linalg.norm(y0 / scale) / np.sqrt(n)
     d1 = np.linalg.norm(f0 / scale) / np.sqrt(n)
     h0 = 1e-6 if (d0 < 1e-5 or d1 < 1e-5) else 0.01 * d0 / d1
+    h0 = min(h0, span)
+    if h0 == 0.0:
+        return 0.0
     y1 = y0 + s * h0 * f0
     f1 = prob.f(t0 + s * h0, y1)
     d2 = np.linalg.norm((f1 - f0) / scale) / np.sqrt(n) / h0
@@ -334,8 +432,8 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
     y0 = np.asarray(y0, dtype=float)
     n = y0.size
     prob = _RadauProblem(fun, n, mass=mass, jac=jac)
-    forward = t1 >= t0
-    s = 1.0 if forward else -1.0
+    s = 1.0 if t1 >= t0 else -1.0
+    span = abs(t1 - t0)
 
     # Newton stage-solve tolerance, tied to the integration tolerance
     # (Hairer-Wanner): no point solving stages tighter than the step error.
@@ -350,8 +448,8 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
     if first_step is not None:
         h = abs(first_step)
     else:
-        h = _select_initial_step(prob, t, y, f0, s, rtol, atol)
-    h = min(h, abs(t1 - t0), max_step)
+        h = _select_initial_step(prob, t, y, f0, s, rtol, atol, span)
+    h = min(h, span, max_step)
 
     # Step records for dense output: (t_start, h, y_start, K).
     records = [] if (dense_output or t_eval is not None) else None
@@ -387,17 +485,10 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
 
     status, message = 0, _ODE_MESSAGES[0]
 
-    # Event detection (SciPy-style): track each event function's value at the
-    # last accepted point and root-find a crossing on each step's dense poly.
-    ev_funcs, ev_dirs, ev_terms = _normalize_events(events)
-    if ev_funcs is not None:
-        g_prev = np.array([float(e(t, y)) for e in ev_funcs])
-        t_events = [[] for _ in ev_funcs]
-        y_events = [[] for _ in ev_funcs]
-        ev_count = [0 for _ in ev_funcs]
+    tracker = None if events is None else _EventTracker(events, t, y)
 
-    while (t - t1) * s < -1e-12 and nstep < max_steps:
-        h = min(h, abs(t1 - t))
+    while t != t1 and nstep < max_steps:
+        h, last = _clip_step(h, t, t1)
         hs = s * h
         if need_factor or h != h_lu:
             # Shifted RADAU5 operators (eigenbasis of the Butcher matrix): the
@@ -428,7 +519,7 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
                     h *= 0.5
                     rejected = True
                 need_factor = True
-                if h < 1e-13 * max(1.0, abs(t)):
+                if h < _min_step(t, span):
                     status, message = -1, _ODE_MESSAGES[-1].format(t=t)
                     break
                 continue
@@ -455,7 +546,7 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
                 h *= 0.5            # J is fresh; the step really is too big
                 rejected = True
             need_factor = True      # J or h changed -> refactor next pass
-            if h < 1e-13 * max(1.0, abs(t)):
+            if h < _min_step(t, span):
                 status, message = -1, _ODE_MESSAGES[-1].format(t=t)
                 break
             continue
@@ -476,6 +567,9 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
             need_factor = True      # h shrank -> refactor
             nrej += 1
             rejected = True
+            if h < _min_step(t, span):
+                status, message = -1, _ODE_MESSAGES[-1].format(t=t)
+                break
             if not jac_current:
                 J = prob.jac(t, y, prob.f(t, y)); jac_current = True
             continue
@@ -486,27 +580,16 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
         K_prev = K.copy()           # warm-start seed for the next step
         h_prev = h
 
-        if ev_funcs is not None:
-            t_new = t + hs
-            g_new = np.array([float(e(t_new, y_new)) for e in ev_funcs])
-            found = _detect_events(ev_funcs, ev_dirs, t, g_prev, t_new, g_new,
-                                   (t, hs, y, K), n)
-            g_prev = g_new
-            term_t = term_y = None
-            for (i, tr, yr) in found:
-                t_events[i].append(tr)
-                y_events[i].append(yr)
-                ev_count[i] += 1
-                if ev_terms[i] and ev_count[i] >= ev_terms[i]:
-                    if term_t is None or abs(tr - t) < abs(term_t - t):
-                        term_t, term_y = tr, yr
-            if term_t is not None:          # stop at the earliest terminal event
-                t, y = term_t, term_y
+        t_new = t1 if last else t + hs
+        if tracker is not None:
+            stop = tracker.step(t, t_new, y_new, (t, hs, y, K), n)
+            if stop is not None:
+                t, y = stop
                 ts.append(t); ys.append(y.copy()); nstep += 1
                 status, message = 1, _ODE_MESSAGES[1]
                 break
 
-        t = t + hs
+        t = t_new
         y = y_new
         ts.append(t)
         ys.append(y.copy())
@@ -545,7 +628,7 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
 
     # Reached the cap without arriving at t1 -> a (partial) failure, not
     # success. SciPy likewise returns status<0 rather than raising.
-    if status == 0 and (t - t1) * s < -1e-12:
+    if status == 0 and t != t1:
         status, message = -1, _ODE_MESSAGES[-2]
 
     ts = np.array(ts)
@@ -554,26 +637,10 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
     out = dict(t=ts, y=ys, nstep=nstep, nrej=nrej,
                nfev=prob.nfev, njev=prob.njev, nlu=prob.nlu,
                status=status, message=message, success=status >= 0)
-    if ev_funcs is not None:
-        out["t_events"] = [np.array(te) for te in t_events]
-        out["y_events"] = [np.array(ye).reshape(-1, n) for ye in y_events]
-
-    if records is not None and len(records) > 0:
-        sol = _make_dense(records, n)
-        out["sol"] = sol
-        if t_eval is not None:
-            te = np.asarray(t_eval, dtype=float)
-            # Only evaluate t_eval points covered by the (possibly partial)
-            # trajectory; clip keeps a failed solve from extrapolating wildly.
-            out["t"] = te
-            out["y"] = sol(te)
-    elif t_eval is not None:
-        # No steps were recorded (e.g. the first step underflowed) yet output
-        # points were requested: return NaNs, not uninitialized memory, so a
-        # caller that ignores success=False sees an obvious failure.
-        te = np.asarray(t_eval, dtype=float)
-        out["t"] = te
-        out["y"] = np.full((n, te.size), np.nan)
+    if tracker is not None:
+        tracker.output(out, n)
+    if records is not None:
+        _interpolated_output(out, records, n, y0, t0, t1, t_eval)
     return out
 
 

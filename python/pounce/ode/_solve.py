@@ -90,7 +90,36 @@ def _project_output_points(res, prob, t0, y0, t_eval):
     psol = _dae.project_output(sol, prob, alg_eq, alg_var)
     res["sol"] = psol
     if t_eval is not None:
-        res["y"] = psol(np.asarray(t_eval, dtype=float))
+        res["y"] = psol(res["t"])       # the t_eval points actually reached
+
+
+def _initial_state(y0):
+    """``y0`` as a real ``(n,)`` array. A complex one asks SciPy for a complex
+    integration, which this solver does not do; casting it would drop the
+    imaginary part and return the solution of another problem."""
+    y0 = np.asarray(y0)
+    if np.iscomplexobj(y0):
+        raise NotImplementedError(
+            "pounce.ode integrates real systems only, and y0 is complex. "
+            "Integrate the real and imaginary parts as separate components, or "
+            "use scipy.integrate.solve_ivp."
+        )
+    return y0.astype(float).ravel()
+
+
+def _check_t_eval(t_eval, t0, t1):
+    """Validate ``t_eval`` against the span, as SciPy does."""
+    if t_eval is None:
+        return None
+    t_eval = np.asarray(t_eval, dtype=float)
+    if t_eval.ndim != 1:
+        raise ValueError("`t_eval` must be 1-dimensional.")
+    if not np.all((t_eval >= min(t0, t1)) & (t_eval <= max(t0, t1))):
+        raise ValueError("Values in `t_eval` are not within `t_span`.")
+    d = np.diff(t_eval)
+    if (t1 > t0 and np.any(d <= 0)) or (t1 < t0 and np.any(d >= 0)):
+        raise ValueError("Values in `t_eval` are not properly sorted.")
+    return t_eval
 
 
 def _wrap_events_args(events, args):
@@ -166,7 +195,10 @@ def solve_ivp(
         Only ``"Radau"`` (implicit, stiff/DAE-capable) is supported.
     t_eval : array or None
         Times at which to store the solution (interpolated from the dense
-        output). If ``None``, the solver's own steps are returned.
+        output), sorted in the direction of integration and within
+        ``t_span``. If ``None``, the solver's own steps are returned. As in
+        SciPy, points past a terminal event or a failure are left out, so
+        ``res.t`` can be shorter than ``t_eval``.
     dense_output : bool
         If ``True``, attach a continuous solution ``res.sol(t)``.
     events : callable, list of callables, or None
@@ -175,7 +207,8 @@ def solve_ivp(
         ``res.t_events`` / ``res.y_events``. Each may carry ``terminal``
         (``bool`` or a positive ``int`` count — stops the integration with
         ``status=1``) and ``direction`` (``>0`` rising, ``<0`` falling, ``0``
-        either) attributes.
+        either) attributes. As in SciPy, a value that is zero at ``t0`` is an
+        occurrence too; give ``direction`` to an event the solution starts on.
     args : tuple or None
         Extra arguments passed to ``fun`` / ``jac`` / ``events``.
     mass : array (n, n), sparse matrix, callable, or None
@@ -245,7 +278,8 @@ def solve_ivp(
         )
 
     t0, t1 = float(t_span[0]), float(t_span[1])
-    y0 = np.asarray(y0, dtype=float).ravel()
+    y0 = _initial_state(y0)
+    t_eval = _check_t_eval(t_eval, t0, t1)
 
     if args is not None:
         _fun = fun
@@ -391,7 +425,8 @@ def solve_dae(
     from . import _dae
 
     t0, t1 = float(t_span[0]), float(t_span[1])
-    y0 = np.asarray(y0, dtype=float).ravel()
+    y0 = _initial_state(y0)
+    t_eval = _check_t_eval(t_eval, t0, t1)
     if yp0 is not None:
         yp0 = np.asarray(yp0, dtype=float).ravel()
 

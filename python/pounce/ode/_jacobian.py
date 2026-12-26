@@ -49,6 +49,61 @@ def _central(evalfn, x):
     return np.stack(cols, axis=1)
 
 
+class _DerivativeColumns:
+    """Central-difference ``dF/dy'``, with the step fitted to each ``y'_j``.
+
+    ``y'`` has no natural size to step by: it is ``y`` over a time scale that
+    may be 1e-12 s, and it is zero when the initial state is projected. With
+    the step of :func:`_central`, ``y'_j + 1e9*y_j`` does not change in its
+    last digit, nor does ``1e-12*y'_j + y_j/R``; the column reads zero and a
+    differential variable is taken for an algebraic one. So a column is
+    accepted only when the round-off of ``F`` is small beside it, and the step
+    grows until that holds. A column that is zero at every step is a variable
+    ``F`` does not depend on, and is not searched again.
+    """
+
+    _RESOLVED = 1e-4
+    _SCALES = tuple(10.0 ** k for k in range(3, 19, 3))
+
+    def __init__(self, n):
+        self.scale = np.ones(n)
+        self.absent = np.zeros(n, dtype=bool)
+
+    @staticmethod
+    def _column(evalfn, x, j, scale):
+        """``(column, round-off over largest entry)`` at one step size."""
+        d = _SQRT_EPS * max(scale, abs(x[j]))
+        xp = x.copy(); xp[j] += d
+        xm = x.copy(); xm[j] -= d
+        fp, fm = np.asarray(evalfn(xp), float), np.asarray(evalfn(xm), float)
+        col = (fp - fm) / (2.0 * d)
+        largest = np.max(np.abs(col))
+        noise = np.finfo(float).eps * max(np.max(np.abs(fp)), np.max(np.abs(fm)))
+        return col, noise / (2.0 * d * largest) if largest > 0.0 else np.inf
+
+    def __call__(self, evalfn, x):
+        cols = []
+        for j in range(x.size):
+            col, noise = self._column(evalfn, x, j, self.scale[j])
+            if np.any(col):
+                self.absent[j] = False
+            if not (noise <= self._RESOLVED or self.absent[j]):
+                for scale in self._SCALES:
+                    if scale <= max(self.scale[j], abs(x[j])):
+                        continue
+                    with np.errstate(all="ignore"):
+                        c, m = self._column(evalfn, x, j, scale)
+                    if not np.all(np.isfinite(c)):
+                        break
+                    if m < noise:
+                        col, noise, self.scale[j] = c, m, scale
+                    if noise <= self._RESOLVED:
+                        break
+                self.absent[j] = not np.any(col)
+            cols.append(col)
+        return np.stack(cols, axis=1)
+
+
 def _try_jax_jacfwd(argnums):
     """Return ``jax.jit(jax.jacfwd(g, argnums))`` builder, or ``None`` if JAX
     is unavailable. ``g`` wraps the callable so list/tuple RHS outputs are
@@ -112,7 +167,7 @@ def make_dae_jac(F_raw, F_counting=None):
     ``F(t, y, y') = 0``. JAX differentiates w.r.t. ``y`` (argnums 1) and ``y'``
     (argnums 2); the fallback central-differences each separately."""
     F_cd = F_counting if F_counting is not None else F_raw
-    state = {"mode": None, "jfy": None, "jfp": None}
+    state = {"mode": None, "jfy": None, "jfp": None, "columns": None}
 
     def jacs(t, y, yp, F0):
         if state["mode"] is None:
@@ -122,7 +177,9 @@ def make_dae_jac(F_raw, F_counting=None):
             Fyp = np.asarray(state["jfp"](t, y, yp), dtype=float)
             return Fy, Fyp
         Fy = _central(lambda yy: F_cd(t, yy, yp), y)
-        Fyp = _central(lambda pp: F_cd(t, y, pp), yp)
+        if state["columns"] is None:
+            state["columns"] = _DerivativeColumns(yp.size)
+        Fyp = state["columns"](lambda pp: F_cd(t, y, pp), yp)
         return Fy, Fyp
 
     return jacs

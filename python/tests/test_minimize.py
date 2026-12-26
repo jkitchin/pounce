@@ -2219,3 +2219,40 @@ def test_minimize_extreme_objective_scale_monotone_reaches_bound_not_false_succe
     assert r.x[0] > 5.0, (
         f"regressed to the gh #327 interior false optimum: x={r.x[0]}, f={r.fun}"
     )
+
+
+# --- an objective that returns a one-element array ----------------------------
+
+
+@pytest.mark.parametrize("shape", [(1,), (1, 1)])
+@pytest.mark.parametrize("jac", [None, False, "callable", True])
+def test_objective_may_return_a_one_element_array(shape, jac):
+    """As from matrix products, and as SciPy accepts. NumPy 2.5 made
+    ``float()`` of such an array an error, and every evaluation then failed."""
+    goal = np.array([1.0, -2.0])
+
+    def f(x, a):
+        return np.reshape((x - a) @ (x - a), shape)
+
+    def g(x, a):
+        return 2 * (x - a)
+
+    fun = (lambda x, a: (f(x, a), g(x, a))) if jac is True else f
+    for selection in ("auto", "nlp"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = pounce.minimize(fun, [0.0, 0.0], args=(goal,),
+                                  jac=g if jac == "callable" else jac,
+                                  solver_selection=selection)
+        assert res.success, res.message
+        np.testing.assert_allclose(res.x, goal, atol=1e-6)
+        assert np.ndim(res.fun) == 0
+
+
+def test_objective_of_several_values_is_refused():
+    from pounce._minimize import _scalar_value
+
+    with pytest.raises(TypeError, match=r"must return a scalar.*\(2,\)"):
+        _scalar_value(np.zeros(2))
+    with pytest.raises(TypeError):
+        _scalar_value(None)

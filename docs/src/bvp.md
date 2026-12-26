@@ -198,6 +198,9 @@ res = pounce.solve_bvp(fun, bc, x, y0, tol=1e-6, max_nodes=2000)  # adaptive
 res = pounce.solve_bvp(fun, bc, x, y0, adaptive=False)            # fixed mesh
 ```
 
+`bc_tol` bounds the boundary residuals and defaults to `tol`. If the mesh meets
+`tol` but the boundary conditions cannot be met to `bc_tol`, `status` is 3.
+
 Each round: solve on the current mesh (to round-off), estimate the relative
 RMS residual of the continuous solution per interval with a 5-point Lobatto
 quadrature at the *superconvergent* Gauss points `x_mid ± ½h√(3/7)`, insert

@@ -32,7 +32,8 @@ print(res.y[:, -1], res.y[:, -1].sum())     # constraint held to round-off
 A DAE solve needs `(y0, y'0)` with `F(t0, y0, y'0) = 0`. By default
 (`consistent="project"`) `solve_dae` computes them for you: it detects which
 variables are **algebraic** (those that `F` does not depend on `y'` for — a
-structurally-zero column of `∂F/∂y'`) and Newton-projects onto the constraint
+zero column of `∂F/∂y'`, to round-off beside its largest entry, so a
+capacitance of 1e-12 still makes a differential variable) and Newton-projects onto the constraint
 manifold, holding the differential `y` and algebraic `y'` fixed and solving for
 the differential `y'` and algebraic `y` (the IDA `IDA_YA_YDP_INIT` computation).
 So a rough `y0` (even one off the constraint) and `yp0=None` are fine:
