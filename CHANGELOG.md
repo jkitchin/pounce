@@ -77,6 +77,23 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- `solve_bvp_constrained` no longer depends on units. In small units it returned
+  the initial guess with status 0, even with bounds that no solution meets, and
+  in large ones it ended with status 4 or 5 at the solution. The problem is now
+  solved in units estimated from the equations.
+- The callbacks of `Problem` may return arrays of any shape, as with cyipopt. A
+  gradient or constraint vector of shape `(n, 1)`, a dense Jacobian of shape
+  `(m, n)` and, under NumPy 2.5, an objective of shape `(1,)` ended in
+  `Invalid_Number_Detected` or `Restoration_Failed`. A callback that returns the
+  wrong number of values is now logged.
+- `preflight` raised for an objective of shape `(1,)`, and reported nothing for a
+  callback that returned `None` or the wrong number of values.
+- `generate_starts` returned NaN for infinite bounds, samples of 1e19 for the
+  solver's infinity, and points outside a bound given on one side only. A
+  component with both bounds is now sampled over its range whatever the others
+  have. `x0` is first moved inside the bounds.
+- `project_to_feasible` ignored `cu` when `cl` was not given, and depended on the
+  units of the variables and the constraints.
 - Derivatives of an optimization no longer depend on its units. The active set
   was read off with a fixed threshold on the multipliers (1e-7 in
   `QpSensitivity`, 1e-6 in the JAX and PyTorch NLP layers), but an

@@ -37,7 +37,7 @@ use std::rc::Rc;
 
 use crate::nl_problem::PyNlProblem;
 use crate::option_values;
-use crate::tnlp_bridge::{PyTnlp, PyTnlpInit, call0, decode_structure};
+use crate::tnlp_bridge::{PyTnlp, PyTnlpInit, call0, decode_structure, flat_array};
 use pounce_nlp::tnlp::SparsityRequest;
 
 /// One pounce problem instance. Holds the user object and bound
@@ -2323,7 +2323,11 @@ fn check_dense_jacobian_length(obj: &Py<PyAny>, x0: &[Number], m: usize, n: usiz
     Python::with_gil(|py| {
         let bound = obj.bind(py);
         let x = PyArray1::<Number>::from_slice_bound(py, x0);
-        let Ok(len) = bound.call_method1("jacobian", (x,)).and_then(|v| v.len()) else {
+        let entries = |v: Bound<'_, PyAny>| match flat_array(&v) {
+            Some(flat) => Ok(flat.len()),
+            None => v.len(),
+        };
+        let Ok(len) = bound.call_method1("jacobian", (x,)).and_then(entries) else {
             return Ok(());
         };
         if len == m * n {

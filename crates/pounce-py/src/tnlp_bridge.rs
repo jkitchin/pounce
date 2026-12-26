@@ -197,13 +197,49 @@ fn call1(obj: &Py<PyAny>, method: &str, x: &[Number]) -> PyResult<Py<PyAny>> {
     })
 }
 
-/// Copy a 1-D float NumPy / sequence return value into `out`. Errors
-/// when the length does not match.
+/// An array of any shape and dtype as a flat (row-major) float array, which is
+/// how cyipopt reads what a callback returns. `None` for anything that is not an
+/// array, or that NumPy cannot convert.
+pub(crate) fn flat_array<'py>(val: &Bound<'py, PyAny>) -> Option<Bound<'py, PyArray1<Number>>> {
+    if !val.hasattr("ndim").ok()? {
+        return None;
+    }
+    let np = val.py().import_bound("numpy").ok()?;
+    let flat = np
+        .call_method1("asarray", (val, "float64"))
+        .ok()?
+        .call_method0("ravel")
+        .ok()?;
+    flat.downcast_into::<PyArray1<Number>>().ok()
+}
+
+/// An objective value, one-element arrays included: an objective written with
+/// matrix products returns shape `(1,)` or `(1, 1)`, and `float()` refuses those
+/// as of NumPy 2.5.
+fn scalar_value(val: &Bound<'_, PyAny>) -> PyResult<Number> {
+    val.extract::<Number>().or_else(|e| {
+        let flat = flat_array(val).ok_or(e)?;
+        match flat.readonly().as_array().as_slice() {
+            Some([v]) => Ok(*v),
+            _ => Err(PyValueError::new_err(format!(
+                "must return a scalar, got an array with {} entries",
+                flat.len()
+            ))),
+        }
+    })
+}
+
+/// Copy a float array or sequence into `out`. Errors when the number of
+/// entries does not match.
 fn copy_pyarray_into(val: &Py<PyAny>, out: &mut [Number], what: &str) -> PyResult<()> {
     Python::with_gil(|py| {
         let bound = val.bind(py);
-        // Fast path: f64 NumPy array.
-        if let Ok(arr) = bound.downcast::<PyArray1<Number>>() {
+        // Fast path: f64 NumPy array. Another array is made into one.
+        let array = match bound.downcast::<PyArray1<Number>>() {
+            Ok(arr) => Some(arr.clone()),
+            Err(_) => flat_array(bound),
+        };
+        if let Some(arr) = array {
             let len = arr.len();
             if len != out.len() {
                 return Err(PyValueError::new_err(format!(
@@ -224,6 +260,11 @@ fn copy_pyarray_into(val: &Py<PyAny>, out: &mut [Number], what: &str) -> PyResul
                     }
                 }
             }
+            return Ok(());
+        }
+        // A plain number where one value is expected.
+        if let ([slot], Ok(v)) = (&mut *out, bound.extract::<Number>()) {
+            *slot = v;
             return Ok(());
         }
         // Generic fallback: iterate the sequence, expect floats.
@@ -249,6 +290,22 @@ fn copy_pyarray_into(val: &Py<PyAny>, out: &mut [Number], what: &str) -> PyResul
         }
         Ok(())
     })
+}
+
+/// [`copy_pyarray_into`], logging a failure rather than dropping it. The usual
+/// way to get one is a callback that returns the wrong number of entries, and for
+/// `jacobian(x)` that is a realistic mistake since gh#765: an object with no
+/// `jacobianstructure` declares a dense `(m, n)` Jacobian, so returning only the
+/// structural nonzeros mismatches. Without the log the solve just ends in
+/// `Invalid_Number_Detected` with nothing said about why.
+fn copy_or_log(val: &Py<PyAny>, out: &mut [Number], what: &str) -> bool {
+    match copy_pyarray_into(val, out, what) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(target: "pounce::py", "pounce-py: {what}(): {e}");
+            false
+        }
+    }
 }
 
 impl TNLP for PyTnlp {
@@ -335,7 +392,13 @@ impl TNLP for PyTnlp {
             return nt.tnlp.eval_f(x, new_x);
         }
         match call1(&self.state.py_obj, "objective", x) {
-            Ok(v) => Python::with_gil(|py| v.bind(py).extract::<Number>().ok()),
+            Ok(v) => Python::with_gil(|py| match scalar_value(v.bind(py)) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    tracing::error!(target: "pounce::py", "pounce-py: objective(): {e}");
+                    None
+                }
+            }),
             Err(e) => {
                 tracing::error!(target: "pounce::py", "pounce-py: objective(): {e}");
                 None
@@ -354,7 +417,7 @@ impl TNLP for PyTnlp {
                 return false;
             }
         };
-        copy_pyarray_into(&res, grad_f, "gradient").is_ok()
+        copy_or_log(&res, grad_f, "gradient")
     }
 
     fn eval_g(&mut self, x: &[Number], new_x: bool, g: &mut [Number]) -> bool {
@@ -371,7 +434,7 @@ impl TNLP for PyTnlp {
                 return false;
             }
         };
-        copy_pyarray_into(&res, g, "constraints").is_ok()
+        copy_or_log(&res, g, "constraints")
     }
 
     fn eval_jac_g(&mut self, x: Option<&[Number]>, new_x: bool, mode: SparsityRequest<'_>) -> bool {
@@ -401,20 +464,7 @@ impl TNLP for PyTnlp {
                         return false;
                     }
                 };
-                // Log the copy failure rather than dropping it. The only
-                // way to get here is a `jacobian(x)` whose length is not
-                // `nele_jac`, and since gh#765 that is a realistic user
-                // error: an object with no `jacobianstructure` declares a
-                // dense `(m, n)` Jacobian, so returning only the structural
-                // nonzeros mismatches. Without this line the solve just ends
-                // in `Invalid_Number_Detected` with nothing said about why.
-                match copy_pyarray_into(&res, values, "jacobian") {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::error!(target: "pounce::py", "pounce-py: jacobian(): {e}");
-                        false
-                    }
-                }
+                copy_or_log(&res, values, "jacobian")
             }
         }
     }
@@ -469,7 +519,7 @@ impl TNLP for PyTnlp {
                         return false;
                     }
                 };
-                copy_pyarray_into(&res, values, "hessian").is_ok()
+                copy_or_log(&res, values, "hessian")
             }
         }
     }
