@@ -183,6 +183,16 @@ changes.
 - `mu_strategy=monotone` raises the barrier parameter to a `mu_target` above
   `mu_init`, as Ipopt does (#1454). It stayed at `mu_init` (0.1 by default),
   and the solve could not terminate.
+- An infeasible conic program with a power cone (`("pow", α)` in
+  `solve_socp`) is now reported `primal_infeasible`, with a verified
+  certificate. It ended `numerical_failure` even when it was far from
+  feasible. Just past the feasibility threshold it ended
+  `optimal_inaccurate` with `success=True`, at a point that violated the
+  cone by `1e-4`. The interior test of the power cone compared a
+  quantity that shrinks quadratically along the infeasibility ray with a
+  fixed tolerance, so the step length fell to zero before the certificate
+  was tight. Second-order and exponential cones were not affected. Feasible
+  power-cone programs solve as before.
 - `mu_max` now caps the barrier parameter under `mu_strategy=adaptive`. The
   option was accepted and then ignored. Solves that do not set it are
   unchanged.
