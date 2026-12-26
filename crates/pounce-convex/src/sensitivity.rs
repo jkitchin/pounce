@@ -1555,7 +1555,7 @@ struct Activity {
 /// * the step splits its complementarity pair between slack and multiplier,
 ///   which is a kink at the resolution the solve reached; or
 /// * it binds, and its multiplier is at most [`WEAK_ACTIVE_REL`] of the forces
-///   at the columns it touches ([`weak_force_scales`]).
+///   at the columns it touches ([`weak_scales`]).
 ///
 /// The yardstick in the second is local, not a global max: the first gh#989
 /// fix took the max of every inequality-side multiplier, so one large `z` (a
@@ -1564,7 +1564,7 @@ struct Activity {
 /// cone-block duals set the orthant threshold. Both tests are invariant to the
 /// units of the variables, the rows and the objective. Only where the step has
 /// nothing to say (a multiplier that is exactly zero, as an active-set solve
-/// returns) is the slack compared with the size of the data instead.
+/// returns) is the slack compared with the lengths of its own columns instead.
 #[allow(clippy::too_many_arguments)]
 fn read_activity(
     prob: &QpProblem,
@@ -1594,7 +1594,7 @@ fn read_activity(
     // The forces a multiplier is measured against. Only orthant rows feed the
     // `Gᵀz` term, so a cone block's duals never set an orthant threshold.
     let forces = column_forces(prob, sol, Some(&is_orthant));
-    let weak_forces = weak_force_scales(prob, sol, &forces);
+    let (weak_forces, lengths) = weak_scales(prob, sol, &forces);
 
     let fixed = |j: usize| prob.lb_of(j) == prob.ub_of(j);
     let active_ineq: Vec<usize> = orthant_rows
@@ -1621,14 +1621,12 @@ fn read_activity(
         .map(|j| (j, sol.z_lb[j] >= sol.z_ub[j]))
         .collect();
 
-    let inf_norm = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    let row_zero = WEAK_ACTIVE_REL * inf_norm(&prob.h).max(inf_norm(gx)).max(1.0);
-    let bound_zero = WEAK_ACTIVE_REL * inf_norm(&sol.x).max(1.0);
     // A share that reads neither slack nor kink says the constraint binds. With
     // no share to read, the slack has to.
-    let weak = |share: Option<f64>, slack: f64, zero: f64, negligible: bool| {
+    let weak = |share: Option<f64>, slack: f64, extent: f64, negligible: bool| {
         weak_by_share(share).unwrap_or_else(|| {
-            let binding = share.is_some_and(|t| !t.is_nan()) || slack.abs() <= zero;
+            let binding =
+                share.is_some_and(|t| !t.is_nan()) || slack.abs() <= WEAK_ACTIVE_REL * extent;
             binding && negligible
         })
     };
@@ -1639,7 +1637,7 @@ fn read_activity(
             weak(
                 shares.as_ref().map(|s| s.rows[i]),
                 prob.h[i] - gx[i],
-                row_zero,
+                row_extent(&g_rows[i], prob.h[i], &lengths),
                 row_dual_is_negligible(g_rows, &weak_forces, &sol.z, i),
             )
         })
@@ -1653,9 +1651,10 @@ fn read_activity(
             let dual_zero = WEAK_ACTIVE_REL * weak_forces[j];
             let lower = shares.as_ref().map(|s| s.lower[j]);
             let upper = shares.as_ref().map(|s| s.upper[j]);
-            (lb > -BOUND_INF && weak(lower, sol.x[j] - lb, bound_zero, sol.z_lb[j] <= dual_zero))
+            let extent = |bound: f64| lengths[j].max(bound.abs());
+            (lb > -BOUND_INF && weak(lower, sol.x[j] - lb, extent(lb), sol.z_lb[j] <= dual_zero))
                 || (ub < BOUND_INF
-                    && weak(upper, ub - sol.x[j], bound_zero, sol.z_ub[j] <= dual_zero))
+                    && weak(upper, ub - sol.x[j], extent(ub), sol.z_ub[j] <= dual_zero))
         })
         .collect();
 
@@ -1667,18 +1666,21 @@ fn read_activity(
     }
 }
 
-/// The yardstick a multiplier is negligible against (gh#989): for column `j`
+/// The yardsticks a multiplier and a slack are negligible against (gh#989): for
+/// column `j`
 ///
 /// ```text
-/// T_j = max( forces_j, √(P_jj·E) ),   E = Σ |P_jk x_j x_k| + Σ |c_j x_j|
+/// T_j = max( forces_j, √(P_jj·E) ),   L_j = max( |x_j|, √(E/P_jj) ),
+/// E = Σ |P_jk x_j x_k| + Σ |c_j x_j|
 /// ```
 ///
 /// `forces` is [`column_forces`], every term of the stationarity equation at
 /// that column. The second term is the force the objective's curvature exerts
 /// over the distance that costs `E`, the size of the objective's own terms, so
-/// that a column whose forces cancel still has a yardstick. Both transform like
-/// a force on `x_j` under any change of units.
-fn weak_force_scales(prob: &QpProblem, sol: &QpSolution, forces: &[f64]) -> Vec<f64> {
+/// that a column whose forces cancel still has a yardstick, and `L_j` counts that
+/// distance, for a column whose value is zero. `T_j` transforms like a force on
+/// `x_j` under any change of units, and `L_j` like `x_j`.
+fn weak_scales(prob: &QpProblem, sol: &QpSolution, forces: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let mut energy: f64 = prob.c.iter().zip(&sol.x).map(|(c, x)| (c * x).abs()).sum();
     let mut diag = vec![0.0_f64; prob.n];
     for t in &prob.p_lower {
@@ -1687,15 +1689,25 @@ fn weak_force_scales(prob: &QpProblem, sol: &QpSolution, forces: &[f64]) -> Vec<
             diag[t.row] += t.val;
         }
     }
-    forces
+    let force = forces
         .iter()
         .zip(&diag)
         .map(|(&f, &d)| f.max((d.max(0.0) * energy).sqrt()))
-        .collect()
+        .collect();
+    let length = sol
+        .x
+        .iter()
+        .zip(&diag)
+        .map(|(&x, &d)| {
+            let reach = if d > 0.0 { (energy / d).sqrt() } else { 0.0 };
+            x.abs().max(reach)
+        })
+        .collect();
+    (force, length)
 }
 
 /// Whether inequality row `i`'s multiplier is negligible against the force
-/// scale at its own columns (see [`weak_force_scales`]).
+/// scale at its own columns (see [`weak_scales`]).
 fn row_dual_is_negligible(rows: &[Vec<(usize, f64)>], t: &[f64], z: &[f64], i: usize) -> bool {
     relative_row_force(&rows[i], t, z[i]) <= WEAK_ACTIVE_REL
 }
@@ -3339,7 +3351,7 @@ impl QpSensitivity {
     ///
     /// The multiplier test is **per row** (gh#989): row `i` counts as
     /// negligible when `z_i·‖G_i‖∞ ≤ 1e-3 · max_{j∈supp(G_i)} T_j`, `T_j` being
-    /// the largest stationarity term at column `j` (see `weak_force_scales`),
+    /// the largest stationarity term at column `j` (see `weak_scales`),
     /// so a large multiplier elsewhere never lifts an unrelated row's
     /// threshold, and the screen is invariant to rescaling the objective.
     ///

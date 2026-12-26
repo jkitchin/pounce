@@ -240,6 +240,43 @@ fn a_kink_is_held_and_reported() {
     }
 }
 
+/// The same two situations at a point whose multipliers are exactly zero, as an
+/// active-set solve returns them. There is no pair to step on, so the slack
+/// decides, against the lengths of its own columns and not against one.
+#[test]
+fn an_exact_zero_multiplier_is_read_from_the_slack() {
+    for (gap, weak) in [(0.0, true), (0.5, false)] {
+        for at_zero in [false, true] {
+            let mut p = slack_fixture(gap);
+            let mut s = solved(&slack_fixture(0.5));
+            s.x = vec![1.0; 3];
+            s.z = vec![0.0; 2];
+            s.z_lb = vec![0.0; 3];
+            if at_zero {
+                // Shift `x₀` so that its bound, and with `gap = 0` its value, is
+                // zero: it has no size of its own to measure a slack with.
+                p.lb[0] -= 1.0;
+                p.c[0] = 1.0;
+                p.b[0] = 2.0;
+                s.x[0] = 0.0;
+            }
+            for (k, u) in unit_systems(3, 2).iter().enumerate() {
+                let (sens, dx) = slope(&p, &s, u);
+                let case = format!("gap {gap}, at zero {at_zero}, units {k}");
+                assert!(sens.active_ineq().is_empty(), "{case}");
+                assert!(sens.active_bound_vars().is_empty(), "{case}");
+                let (rows, bounds): (&[usize], &[usize]) =
+                    if weak { (&[0, 1], &[0]) } else { (&[], &[]) };
+                assert_eq!(sens.weakly_active_ineq(), rows, "{case}");
+                assert_eq!(sens.weakly_active_bound_vars(), bounds, "{case}");
+                for (d, e) in dx.iter().zip([4.0, 2.0, 1.0]) {
+                    assert!((d - e / 7.0).abs() < 1e-7, "{case}: {dx:?}");
+                }
+            }
+        }
+    }
+}
+
 /// `x₀ + x₁ = 1` written again as `x₀ + x₁ ≤ 1`, with an objective that pushes
 /// into it. No step moves that slack, so a step alone would call the row slack.
 #[test]
