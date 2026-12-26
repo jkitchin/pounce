@@ -311,3 +311,125 @@ def test_report_diagnostics_are_populated():
     assert rep.n_jacobian_evals >= 1
     assert rep.termination
     assert rep.accepted
+
+
+# --- absent bounds, per component --------------------------------------------
+
+_INF_BOXES = {
+    "one-sided": [(0, None), (None, 1)],
+    "infinite": [(0, np.inf), (-np.inf, 1)],
+    "sentinels": [(-1e19, 1e19), (0, 1e20)],
+    "no entry": [None, (0, 1)],
+    "far from x0": [(None, -1e3), (5, None)],
+}
+
+
+@pytest.mark.parametrize("strategy", ["sobol", "uniform", "jitter", "midpoint"])
+@pytest.mark.parametrize("kind", _INF_BOXES)
+def test_generate_starts_with_absent_bounds(kind, strategy):
+    # Infinite bounds gave NaN, the solver's 1e19 sentinels gave samples of
+    # 9e18, and a component with one bound was not clipped to it.
+    bounds = _INF_BOXES[kind]
+    X = pounce.generate_starts(
+        16, bounds=bounds, x0=[0.05, 0.9], strategy=strategy, jitter=2.0, seed=0
+    )
+    assert np.all(np.isfinite(X)) and np.max(np.abs(X)) <= 1010
+    assert len(np.unique(X, axis=0)) >= 12
+    for x, b in zip(X.T, bounds):
+        lo, hi = b if b is not None else (None, None)
+        assert lo is None or np.all(x >= lo)
+        assert hi is None or np.all(x <= hi)
+
+
+def test_generate_starts_covers_the_box_of_a_boxed_component():
+    # The free neighbour used to turn a boxed component into jitter around x0.
+    X = pounce.generate_starts(64, bounds=[(0, 100), (0, None)], x0=[50.0, 1.0], seed=0)
+    assert X[:, 0].min() < 10 and X[:, 0].max() > 90
+    assert np.std(X[:, 1]) < 0.5
+    with pytest.raises(ValueError, match="pass x0"):
+        pounce.generate_starts(4, bounds=[(0, 1), (0, np.inf)])
+
+
+# --- project_to_feasible does not depend on units -----------------------------
+
+class _Plane:
+    a = np.array([1.0, 2.0, -1.0])
+
+    def __init__(self, row):
+        self.row = row
+
+    def constraints(self, x):
+        return np.array([self.row * (self.a @ x)])
+
+    def jacobian(self, x):
+        return self.row * self.a
+
+
+@pytest.mark.parametrize("row", [1e-9, 1.0, 1e9])
+@pytest.mark.parametrize("s", [1e-12, 1e-6, 1.0, 1e6])
+def test_projection_onto_a_plane_in_any_units(s, row):
+    x0 = np.array([0.3, -0.4, 0.7]) * s
+    b = 2.0 * s * row
+    up = x0 + _Plane.a * (2 * s - _Plane.a @ x0) / 6
+    down = x0 + _Plane.a * (-2 * s - _Plane.a @ x0) / 6
+    for kw, want in [
+        (dict(cl=[b], cu=[b]), up),
+        (dict(cl=[b]), up),
+        (dict(cl=[b], cu=[2e19]), up),
+        (dict(cu=[-b]), down),  # was ignored without cl
+        (dict(cl=[-3 * b], cu=[b]), x0),
+    ]:
+        x, rep = pounce.project_to_feasible(_Plane(row), x0, return_report=True, **kw)
+        np.testing.assert_allclose(x, want, atol=1e-7 * s)
+        assert rep.accepted
+
+
+@pytest.mark.parametrize("R", [1e-6, 1.0, 1e3, 1e6])
+def test_projection_onto_a_circle_of_any_size(R):
+    class Circle:
+        def constraints(self, x):
+            return np.array([x @ x])
+
+        def jacobian(self, x):
+            return 2 * x
+
+    x, rep = pounce.project_to_feasible(
+        Circle(), np.array([3.0, 4.0]) * R, cl=[R * R], cu=[R * R],
+        max_iter=20, return_report=True,
+    )
+    np.testing.assert_allclose(np.linalg.norm(x), R, rtol=1e-9)
+    assert rep.termination == "violation below tolerance"
+
+
+def test_projection_from_where_the_jacobian_almost_vanishes():
+    # The linearization asks for a step of 500 where one of about 1 is needed.
+    class Square:
+        def constraints(self, x):
+            return x * x
+
+        def jacobian(self, x):
+            return 2 * x
+
+    x, rep = pounce.project_to_feasible(
+        Square(), [1e-3], cl=[1.0], cu=[1.0], max_iter=20, return_report=True
+    )
+    assert rep.rejected_trials > 0
+    np.testing.assert_allclose(x, [1.0], rtol=1e-6)
+
+
+def test_projection_rejects_bounds_of_different_lengths():
+    with pytest.raises(ValueError, match="differ in length"):
+        pounce.project_to_feasible(_Plane(1.0), np.zeros(3), cl=[1.0], cu=[1.0, 2.0])
+
+
+def test_projection_leaves_a_row_that_cannot_move():
+    class Constant:
+        def constraints(self, x):
+            return np.array([3.0])
+
+        def jacobian(self, x):
+            return np.zeros(2)
+
+    x, rep = pounce.project_to_feasible(Constant(), [1.0, 2.0], cl=[4.0], return_report=True)
+    np.testing.assert_array_equal(x, [1.0, 2.0])
+    assert not rep.accepted
