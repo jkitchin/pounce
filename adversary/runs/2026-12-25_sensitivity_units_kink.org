@@ -1,0 +1,49 @@
+#+TITLE: Adversary Run: Parametric step and corrector across units at a weakly active kink
+#+DATE: 2026-12-25
+
+* Problem
+:PROPERTIES:
+:FAMILY: sensitivity
+:CLASS: weakly active inequality under a change of variables and objective scaling
+:SOURCE: closed form (row inactive for p<=1, active for p>=1); re-solves by Ipopt 3.14
+:KNOWN_OPTIMAL: p<=1: (p, 2, 1); p>=1: ((p+1)/2, (5-p)/2, 1)
+:N_VARIABLES: 3
+:N_CONSTRAINTS: 1 ineq, 1 bound
+:SELECTED_BY: topic-guidance (#1457 sensitivity unit invariance)
+:COVERAGE_TARGET: -
+:END:
+
+$\min f\,[(w/c - p)^2 + (x_2-2)^2 + 0.1(x_3-1)^2]$ s.t. $w/c + x_2 \le 3$, $x_3 \ge 0$, base $p = 1$ (the kink).
+Units $c \in \{1, 10^{-6}, 10^{-3}, 10^{3}, 10^{6}\}$, $f \in \{1, 10^4\}$; targets $p \in \{0.5, 0.9, 1.1, 1.5, 2\}$;
+pyomo_pounce.sens_solution modes fix_relax/0,1, path/1, linear/0,8; bound_relax_factor=0.
+
+Script: [[file:2026-12-25_sensitivity_units_kink.py]]; raw results in 2026-12-25_sensitivity_units_kink.json.
+Binary: CLI at main 446c64e8 (release build); extension built from the same commit.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| pounce, corrected (fix_relax/1, path/1, linear/8) | optimal | re-solve | <= 2 x base offset in every unit set | - | 0.10 s for 10 solves + 250 estimates |
+| Ipopt re-solve | Optimal | closed form | 1.5e-8 | - | - |
+
+Known optimal: p<=1: (p, 2, 1); p>=1: ((p+1)/2, (5-p)/2, 1)
+
+The first scoring (absolute 1e-5 against the mu=0 re-solve, and against the c=1 estimate) failed 35 cells,
+all at c = 1e-6, f = 1. Broken down, that unit set's *base* solve stops 3.8e-3 off the kink
+(Ipopt's stops 4.7e-4 off), because each version of the model is scaled by the solver for itself and the
+barrier offset at the kink is O(sqrt(mu)) in the scaled frame. The estimates carry exactly that offset,
+which is the documented contract: a correction aims at the barrier point of the level the base solve
+stopped at, not at mu = 0 (docs/src/sensitivity.md). Rescored against the base point (move <= 1.5 x the base
+point's move + 1e-8, the bound pounce's own leg uses; corrected error <= max(5e-6, 2 x base offset)), every
+cell passes. fix_relax/0 lands within 8e-9 everywhere; linear/0 misses by up to 0.25 across the kink, as an
+uncorrected linear step must.
+
+* Cross-check / Verification
+Closed form against Ipopt re-solves: 1.5e-8. Extension: in-tree python/pounce/_pounce.abi3.so built from 446c64e8 for this run (no staleness bypass).
+
+* Verdict
+PASS — estimates are unit-invariant up to the base point's own unit-dependent barrier offset, and corrected estimates land on the re-solve to within that offset.

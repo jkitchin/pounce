@@ -1,0 +1,54 @@
+#+TITLE: Adversary Run: Linear bilevel LPCCs (MacMPEC ex9.1.8 / ex9.1.10) by branch enumeration
+#+DATE: 2026-12-25
+
+* Problem
+:PROPERTIES:
+:FAMILY: mpcc
+:CLASS: LPCC from a bilevel KKT reformulation, declared pairs (Pyomo mpec)
+:SOURCE: MacMPEC ex9.1.8 (Bard & Falk 1982) and ex9.1.10 (Tuy et al. 1993); Floudas et al., Handbook of Test Problems in Local and Global Optimization (1999), 9.2.8 / 9.2.10
+:KNOWN_OPTIMAL: -3.25 at (x1, x2, y1, y2) = (2, 0, 1.5, 0) (global; 2^5 branch LPs)
+:N_VARIABLES: 14 / 15
+:N_CONSTRAINTS: 7 linear rows, 5 complementarity pairs
+:SELECTED_BY: topic-guidance (mpcc, under-tested; benchmark sweep moved these two models)
+:COVERAGE_TARGET: -
+:END:
+
+$\min -2x_1 + x_2 + 0.5y_1$ s.t. $x_1 + x_2 \le 2$, four inner rows with slacks $s$, two KKT rows in $l$,
+$0 \le l_i \perp s_i \ge 0$, $i = 1..5$. ex9.1.10 adds an unused $y_3 \ge 0$.
+Oracle: all 32 branches ($l_i = 0$ or $s_i = 0$) as LPs (scipy linprog/HiGHS); 6 feasible, minimum -3.25.
+Grid: model x binary {main 446c64e8, main without the #1460 rule} x tol {1e-6, 1e-8, 1e-10}.
+
+Script: [[file:2026-12-25_mpcc_bard_falk_bilevel.py]]; raw results in 2026-12-25_mpcc_bard_falk_bilevel.json.
+Binary: CLI at main 446c64e8 (release build); extension built from the same commit.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| pounce main tol=1e-6   | SolvedToAcceptableLevel | -3.2499999912 | 8.8e-9 | 700 | ~0.05 s |
+| pounce main tol=1e-8   | SolveSucceeded | -3.2500000000 | 9e-13 | 704 | |
+| pounce main tol=1e-10  | SolveSucceeded | -3.2500000000 | 4e-16 | 347 | |
+| pounce norule tol=1e-6 | SolveSucceeded | -3.2499999955 | 4.5e-9 | 430 | |
+| branch enumeration     | 6/32 LPs feasible | -3.25 | - | - | |
+
+Known optimal: -3.25 at (x1, x2, y1, y2) = (2, 0, 1.5, 0) (global; 2^5 branch LPs)
+
+Every cell returns the global minimum, with complementarity min(l, s) <= 1e-8 and rows to 1.3e-11
+recomputed from x; certificate class S in all. Both models behave identically (y3 is in no row).
+
+The only difference between the binaries is the status at the default tol=1e-6: main reports
+SolvedToAcceptableLevel where main without the #1460 rule reports SolveSucceeded, matching the benchmark
+sweep at 446c64e8 on the MacMPEC .nl files (Solved/9 -> Acceptable/25). Here it costs 700 lowered-solve
+iterations against 430. Not a wrong answer; it is the strict-solve regression already measured.
+
+Formulation note: Pyomo's NL writer drops s5 and l5 (they are in no row, as in the .mod) and then fails on
+their pair, so a redundant row s5 + l5 >= -1 keeps them in; and its linear presolve is off.
+
+* Cross-check / Verification
+Branch enumeration (independent of pounce), and the point's rows, bounds and complementarity recomputed from the returned x. Not Ipopt, per the family's oracle rule.
+
+* Verdict
+PASS — global optimum on every cell, complementary and feasible. Status downgrade at tol=1e-6 attributable to #1460, as in the benchmark sweep.

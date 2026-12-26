@@ -1,0 +1,56 @@
+#+TITLE: Adversary Run: Degenerate NLPs under permuted and duplicated rows (HS39 doubled, HS6 + free var doubled, touching discs)
+#+DATE: 2026-12-25
+
+* Problem
+:PROPERTIES:
+:FAMILY: nlp
+:CLASS: degenerate (rank-deficient Jacobian; MFCQ failure)
+:SOURCE: Hock & Schittkowski 1981, problems 39 and 6; touching-discs MFCQ counterexample (feasible set {(0,0)})
+:KNOWN_OPTIMAL: A: -1 at (1,1,0,0); B: 0 at (1,1,2); C: 0 at (0,0)
+:N_VARIABLES: 4 / 3 / 2
+:N_CONSTRAINTS: 4 eq / 2 eq / 2 ineq
+:SELECTED_BY: topic-guidance (#1460 noise-match inertia rule)
+:COVERAGE_TARGET: -
+:END:
+
+A: $\min -x_1$ s.t. $x_2 - x_1^3 - x_3^2 = 0$, $x_1^2 - x_2 - x_4^2 = 0$, each row written twice.
+B: $\min (1-x_1)^2 + (x_3-2)^2$ s.t. $a\cdot 10(x_2 - x_1^2) = 0$ for $a \in \{1, -0.5\}$, from $(-1.2, 1, 0)$.
+C: $\min x_1 + x_2$ s.t. $(x_1 \mp 1)^2 + x_2^2 \le 1$.
+Each model in 40 random row orders, written through Pyomo to .nl, solved by the CLI.
+
+Script: [[file:2026-12-25_nlp_degenerate_row_order.py]]; raw results in 2026-12-25_nlp_degenerate_row_order.json.
+Binary: CLI at main 446c64e8 (release build); extension built from the same commit.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| pounce A | SolveSucceeded 40/40 | -1 | 3.0e-12 | 17 | 0.26 s total |
+| Ipopt A  | Optimal 40/40        | -1 | -       | -  | 0.39 s total |
+| pounce B | SolveSucceeded 40/40 | 0  | 0       | -  | 0.21 s total |
+| Ipopt B  | Optimal 40/40        | 0  | -       | -  | 0.31 s total |
+| pounce C | SolvedToAcceptableLevel 40/40 | 5e-8 | 5.2e-8 | 39 | 0.30 s total |
+| Ipopt C  | Optimal 40/40        | ~0 | -       | -  | 0.48 s total |
+
+Known optimal: A: -1 at (1,1,0,0); B: 0 at (1,1,2); C: 0 at (0,0)
+
+Every row order gives the same status and iteration count, at the known optimum.
+C ends Acceptable rather than Optimal (no multipliers exist at the only feasible point); that is the same on
+main with the #1460 rule disabled and on 0.24.0, so it is not caused by the rule.
+
+The first version of B (one variable fewer, three copies of the row) has fewer degrees of freedom than
+equality rows as written: pounce writes no JSON and Ipopt exits "too few degrees of freedom". That was a
+formulation error and was replaced by the version above.
+
+Engagement: with RUST_LOG=pounce::kkt=debug, the noise-match rule fired 0 times on all three models
+(neither the accept message nor the refuse message appears). So this probe does not exercise #1460's
+branch; it is evidence that the rule causes no collateral damage on rank-deficient Jacobians, nothing more.
+
+* Cross-check / Verification
+pounce verify exit 0 on every point. Ipopt Optimal on every order. The same probe was run with pounce-norule (main with the #1460 rule disabled) and with the 0.24.0 binary: identical status counts.
+
+* Verdict
+PASS — order-invariant at the known optima. The #1460 rule never engaged here, so this is no-collateral evidence only.

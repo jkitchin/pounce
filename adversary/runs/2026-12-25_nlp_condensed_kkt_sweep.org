@@ -1,0 +1,49 @@
+#+TITLE: Adversary Run: kkt_system sweep (augmented / condensed / auto) on HS13, HS14, HS15, HS100
+#+DATE: 2026-12-25
+
+* Problem
+:PROPERTIES:
+:FAMILY: nlp
+:CLASS: option sweep (kkt_system x feral_refine x hessian_approximation x tol)
+:SOURCE: Hock & Schittkowski 1981, problems 13, 14, 15, 100 (previous PASS entries 2026-06-15, 2026-07-19)
+:KNOWN_OPTIMAL: HS13 0.9945785393 at default bound_relax_factor (1 exact); HS14 9-2.875 sqrt7; HS15 306.5; HS100 680.6300573
+:N_VARIABLES: 2 / 2 / 2 / 7
+:N_CONSTRAINTS: 1 / 2 / 2+ub / 4
+:SELECTED_BY: topic-guidance (condensed KKT, #1449/#1455)
+:COVERAGE_TARGET: -
+:END:
+
+144 cells: 4 models x kkt_system {augmented, condensed, auto} x feral_refine {yes, no} x hessian_approximation {exact, limited-memory} x tol {1e-6, 1e-8, 1e-10}.
+
+Script: [[file:2026-12-25_nlp_condensed_kkt_sweep.py]]; raw results in 2026-12-25_nlp_condensed_kkt_sweep.json.
+Binary: CLI at main 446c64e8 (release build); extension built from the same commit.
+
+* Results
+:PROPERTIES:
+:STATUS: PASS
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| pounce augmented | SolveSucceeded 48/48 | known | <= 3.4e-6 (HS13), <= 8e-8 others | 920 total | |
+| pounce condensed | SolveSucceeded 48/48 | known | identical to augmented | 920 total | |
+| pounce auto      | SolveSucceeded 48/48 | known | bit-identical to augmented | 920 total | 0.9 s for 144 cells |
+
+Known optimal: HS13 0.9945785393 at default bound_relax_factor (1 exact); HS14 9-2.875 sqrt7; HS15 306.5; HS100 680.6300573
+
+auto equals augmented exactly in every cell (status, iterations, objective), as it must below the
+10000-row threshold. Forced condensed reaches the same status and iteration count in every cell, with
+objectives equal to ~1e-14. With the exact Hessian the condensed solver engaged in all 24 cells
+(linear_solver.condensed: dim 2 or 7, n_fallbacks 0); under limited-memory it records nothing, which
+matches docs/src/options.md ("L-BFGS runs ... ignore it").
+
+Two scoring corrections, both on HS13: the reference is Ipopt's 0.9945785393 at the default
+bound_relax_factor=1e-8 (the cube turns x2 >= -1e-8 into x1 = 1 + 2.7e-3; with bound_relax_factor=0 pounce
+gives 0.99976 and verify passes), and HS13's degeneracy leaves 3.4e-6 objective error at tol=1e-6 on
+every KKT system alike, so its check is 1e-5.
+
+* Cross-check / Verification
+Ipopt on HS13: 0.99457853931, identical to pounce's. Previous PASS entries supply the other references.
+
+* Verdict
+PASS — kkt_system is verdict-invariant on all 144 cells, auto is bit-identical to augmented, and condensed demonstrably engaged on the exact-Hessian cells.

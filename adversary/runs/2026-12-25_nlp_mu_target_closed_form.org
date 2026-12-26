@@ -1,0 +1,52 @@
+#+TITLE: Adversary Run: mu_target against a closed-form barrier solution (simplex LP, one- and two-sided bounds)
+#+DATE: 2026-12-25
+
+* Problem
+:PROPERTIES:
+:FAMILY: nlp
+:CLASS: option sweep (mu_target x mu_strategy x solver_selection)
+:SOURCE: closed form: x_i = mu/(c_i + kappa_d mu + lam), sum x_i = 1 (one-sided); per-coordinate bisection for two-sided
+:KNOWN_OPTIMAL: barrier solution at mu = mu_target (computed by bisection in float64)
+:N_VARIABLES: 6
+:N_CONSTRAINTS: 1 eq, 6 lower (+6 upper)
+:SELECTED_BY: topic-guidance (#1458 mu_target termination)
+:COVERAGE_TARGET: -
+:END:
+
+$\min c^\top x$ s.t. $\sum x_i = 1$, $0 \le x_i\ (\le u_i)$, $c = (1, 2, 0.5, 3, 1.5, 0.75)$, $u = (0.6, 0.5, 0.4, 0.9, 0.7, 0.3)$.
+The barrier problem at $\mu$ has stationarity $c_i + \kappa_d\mu - \mu/x_i + \lambda = 0$ (one-sided, $\kappa_d = 10^{-5}$).
+Grid: mu_target in {1e-4, 1e-3, 1e-2, 0.1, 0.5, 2} x mu_strategy {monotone, adaptive} x solver_selection {auto, nlp}, bound_relax_factor=0.
+
+Script: [[file:2026-12-25_nlp_mu_target_closed_form.py]]; raw results in 2026-12-25_nlp_mu_target_closed_form.json.
+Binary: CLI at main 446c64e8 (release build); extension built from the same commit.
+
+* Results
+:PROPERTIES:
+:STATUS: FAIL
+:END:
+
+| Solver | Status | Objective | Rel Err | Iters | Wall Time |
+|--------+--------+-----------+---------+-------+-----------|
+| pounce, solver_selection=nlp  | SolveSucceeded 24/24 | barrier solution | x err <= 1.5e-8 | 3-7 | ~0.005 s |
+| pounce, solver_selection=auto | SolveSucceeded 24/24 | LP optimum (0.5) | x err up to 0.82 | 0 / 8 | ~0.005 s |
+| closed form | - | barrier solution | - | - | - |
+
+Known optimal: barrier solution at mu = mu_target (computed by bisection in float64)
+
+The #1458 fix holds: on the NLP arm every cell, both strategies, both bound shapes, lands on the barrier
+solution at mu_target to 1.5e-8 or better, including mu_target = 2 where kappa_d*mu_target > tol.
+
+With solver_selection=auto the model is classified LP and routed to the convex QP interior point
+(`engine = cvx-qp`). That engine ignores mu_target: it returns the LP optimum (objective 0.5, x = e_3)
+and reports SolveSucceeded, with no warning on the console or in the JSON report. At mu_target = 0.1 the
+answer the user asked for has objective 0.8859 (forced nlp: 0.885856); auto returns 0.5. The same happens
+through Pyomo's SolverFactory('pounce') with options={'mu_target': 0.1}, and on the 0.24.0 binary,
+so it predates #1458. `resolve_solver` (crates/pounce-cli/src/dispatch.rs) consults only the problem class
+and solver_selection; no option keeps a model on the NLP arm. docs/src/options.md's mu_target row
+does not say the option is NLP-only.
+
+* Cross-check / Verification
+Closed form computed independently (bisection). Forced nlp agrees with it to 1.5e-8 in all 24 cells, so the oracle and the formulation are confirmed; the 24 auto cells disagree with both.
+
+* Verdict
+ROUTING_ERROR — auto and forced nlp return different answers whenever mu_target > 0 on an LP/convex QP; the convex route drops an option that changes the solution and reports success silently. Pre-existing (0.24.0). Filed as #1461.

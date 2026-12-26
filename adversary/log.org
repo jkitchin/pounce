@@ -10,7 +10,7 @@ Counts update as runs land. The agent picks the LEAST-tested family each run.
 
 | Family          | Tested | Last run   | Open findings |
 |-----------------+--------+------------+---------------|
-| nlp             |     23 | 2026-12-22 | #1426 OPEN 2026-12-22 (find_minima saddle check reads the objective Hessian only: bound/constraint-held minima rejected, 0 minima, silent); #1084 OPEN 2026-10-27 (tol=1e-10 on square_flowsheet_resto -> Restoration_Failed 500, a 3e-10-feasible point discarded; Ipopt succeeds); #1086 OPEN 2026-10-27 (console-script shim ~175 ms package import, Pyomo solves ~30x Ipopt); #348 (sqp_hessian=exact Internal_Error); #349 (SQP filter no-SOC Maratos/HS6); #495 (Phase 6 reports no bound multiplier for an eliminated column whose bound is active — pre-existing, off-by-default option); #496 FIXED 2026-08-06 (LP IPM false primal-infeasible on rank-deficient equalities inconsistent by 1 ULP; the row-constant-fold probe's baseline-skip count goes 1 -> 0 at seed 987654321); #508 FIXED 2026-08-06 (infeasible models returned solve_result_num=500 because the ipopt_alg.rs cycle-exit threshold was built from tol, not constr_viol_tol; probe re-run on the fix: 20 failing cells -> 0) |
+| nlp             |     26 | 2026-12-25 | #1461 OPEN 2026-12-25 (mu_target dropped silently on the auto convex route: LP optimum returned as SolveSucceeded; ROUTING_ERROR, pre-existing in 0.24.0); #1426 OPEN 2026-12-22 (find_minima saddle check reads the objective Hessian only: bound/constraint-held minima rejected, 0 minima, silent); #1084 OPEN 2026-10-27 (tol=1e-10 on square_flowsheet_resto -> Restoration_Failed 500, a 3e-10-feasible point discarded; Ipopt succeeds); #1086 OPEN 2026-10-27 (console-script shim ~175 ms package import, Pyomo solves ~30x Ipopt); #348 (sqp_hessian=exact Internal_Error); #349 (SQP filter no-SOC Maratos/HS6); #495 (Phase 6 reports no bound multiplier for an eliminated column whose bound is active — pre-existing, off-by-default option); #496 FIXED 2026-08-06 (LP IPM false primal-infeasible on rank-deficient equalities inconsistent by 1 ULP; the row-constant-fold probe's baseline-skip count goes 1 -> 0 at seed 987654321); #508 FIXED 2026-08-06 (infeasible models returned solve_result_num=500 because the ipopt_alg.rs cycle-exit threshold was built from tol, not constr_viol_tol; probe re-run on the fix: 20 failing cells -> 0) |
 | lp              |     18 | 2026-12-22 | —             |
 | qp              |     15 | 2026-12-23 | #1429 OPEN 2026-12-23 (qp_hsde=False: numerical_failure at a KKT-exact point when tol >= 1e-6, iteration-cap optimal_inaccurate at kkt 0 with equilibrate off; cond-1e10 equality QP; pre-existing) |
 | qp-active-set   |     15 | 2026-10-27 | #1425 OPEN 2026-12-22 (infeasible 3-var QP with a recession direction reported dual_infeasible; IPM right; pre-existing); both probes now CLEAN. Fixed this run: false-Infeasible (14 -> 0), `Optimal` at violating points, rank-deficiency hard errors, unvalidated working-set status codes, and IpoptGet/SetWorkingSet reporting the SQP's internal row order instead of the caller's. Nothing open. |
@@ -22,8 +22,8 @@ Counts update as runs land. The agent picks the LEAST-tested family each run.
 | autoroute       |     15 | 2026-12-23 | — (nonconvex misrouting-resistance confirmed; routing-transparency reconfirmed on boxed QP, quadratic-objective ball QCQP, transportation LP, bounds-only diagonal QP, an equality+inactive-inequality non-box QP, linear-objective ball SOCP (dual-norm), and the warm_start+auto routing-decision contract) |
 | batch           |     15 | 2026-12-23 | #1427 OPEN 2026-12-23 (warm_starts from an infeasible item's own result -> dual_infeasible on 52/272 infeasible items; single solve_qp(warm_start=) too; cold clean; pre-existing) |
 | diff            |     15 | 2026-10-27 |  torch side probed 2026-10-27 (simplex projection, gradcheck + JAX parity) PASS; — (all PASS; near-LICQ degradation expected, not filed; two independent same-day probes: QP layer dx/dc (closed-form+FD 3-way agreement) and SOCP layer dx/dh; torch CPU wheel still untested) |
-| sensitivity     |     14 | 2026-12-23 | — (weakly-active one-sided dx/db intrinsic/known; no barrier inflation confirmed; reduced_hessian() cross-checked clean; envelope-theorem dObj/db=-y* confirmed 2026-08-08; kkt_cond_estimate/ill_conditioned two-clause #328 contract reproduced clean 2026-08-12) |
-| mpcc            |      1 | 2026-12-23 | — |
+| sensitivity     |     15 | 2026-12-25 | — (weakly-active one-sided dx/db intrinsic/known; no barrier inflation confirmed; reduced_hessian() cross-checked clean; envelope-theorem dObj/db=-y* confirmed 2026-08-08; kkt_cond_estimate/ill_conditioned two-clause #328 contract reproduced clean 2026-08-12) |
+| mpcc            |      2 | 2026-12-25 | — |
 
 * Problem Index
 ** [2026-08-09] Motzkin Polynomial + Certified-Bound Contract Sweep (sos/non-SOS nonnegative polynomial, option-space) - PASS
@@ -6322,5 +6322,80 @@ the documented design). No defect -- positive confirmation of #328's fix.
 :ORACLE_TIME: 0.011-0.015
 :VERDICT: PASS
 :REPORT: [[file:runs/2026-12-23_autoroute_nl-route-transparency.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-25] Degenerate NLPs under permuted and duplicated rows (HS39 doubled, HS6 + free var doubled, touching discs) (nlp/degenerate (rank-deficient Jacobian; MFCQ failure)) - PASS
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: Hock & Schittkowski 1981, problems 39 and 6; touching-discs MFCQ counterexample (feasible set {(0,0)})
+:KNOWN_OPTIMAL: A: -1 at (1,1,0,0); B: 0 at (1,1,2); C: 0 at (0,0)
+:POUNCE_OBJECTIVE: A -1 (err 3e-12); B 0; C 5.2e-8
+:POUNCE_STATUS: A 40/40 SolveSucceeded; B 40/40 SolveSucceeded; C 40/40 SolvedToAcceptableLevel
+:POUNCE_TIME: 0.005-0.007 per solve
+:ORACLE: known optimum + Ipopt 3.14 + pounce verify
+:ORACLE_OBJECTIVE: Ipopt Optimal 40/40 on each
+:ORACLE_TIME: 0.008-0.012 per solve
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-25_nlp_degenerate_row_order.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-25] mu_target against a closed-form barrier solution (simplex LP, one- and two-sided bounds) (nlp/option sweep (mu_target x mu_strategy x solver_selection)) - FAIL
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: closed form: x_i = mu/(c_i + kappa_d mu + lam), sum x_i = 1 (one-sided); per-coordinate bisection for two-sided
+:KNOWN_OPTIMAL: barrier solution at mu = mu_target (computed by bisection in float64)
+:POUNCE_OBJECTIVE: mu_target=0.1 one-sided: nlp 0.885856, auto 0.5
+:POUNCE_STATUS: nlp 24/24 SolveSucceeded at the barrier point; auto 24/24 SolveSucceeded at the LP optimum
+:POUNCE_TIME: ~0.005 per solve
+:ORACLE: closed-form barrier solution
+:ORACLE_OBJECTIVE: mu_target=0.1 one-sided: 0.885856
+:ORACLE_TIME: -
+:VERDICT: ROUTING_ERROR (#1461; pre-existing in 0.24.0)
+:REPORT: [[file:runs/2026-12-25_nlp_mu_target_closed_form.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-25] Parametric step and corrector across units at a weakly active kink (sensitivity/weakly active inequality under a change of variables and objective scaling) - PASS
+:PROPERTIES:
+:FAMILY: sensitivity
+:SOURCE: closed form (row inactive for p<=1, active for p>=1); re-solves by Ipopt 3.14
+:KNOWN_OPTIMAL: p<=1: (p, 2, 1); p>=1: ((p+1)/2, (5-p)/2, 1)
+:POUNCE_OBJECTIVE: corrected error <= 4.9e-5 (c=1e-6,f=1), <= 4.5e-9 elsewhere
+:POUNCE_STATUS: 10/10 base solves optimal; 250 estimates
+:POUNCE_TIME: 0.10 total
+:ORACLE: closed form + Ipopt re-solves
+:ORACLE_OBJECTIVE: closed form vs Ipopt 1.5e-8
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-25_sensitivity_units_kink.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-25] kkt_system sweep (augmented / condensed / auto) on HS13, HS14, HS15, HS100 (nlp/option sweep (kkt_system x feral_refine x hessian_approximation x tol)) - PASS
+:PROPERTIES:
+:FAMILY: nlp
+:SOURCE: Hock & Schittkowski 1981, problems 13, 14, 15, 100 (previous PASS entries 2026-06-15, 2026-07-19)
+:KNOWN_OPTIMAL: HS13 0.9945785393 at default bound_relax_factor (1 exact); HS14 9-2.875 sqrt7; HS15 306.5; HS100 680.6300573
+:POUNCE_OBJECTIVE: HS100 680.6300573 (2e-9)
+:POUNCE_STATUS: 144/144 SolveSucceeded
+:POUNCE_TIME: 0.9 total (144 cells)
+:ORACLE: published optima + Ipopt (HS13)
+:ORACLE_OBJECTIVE: see known
+:ORACLE_TIME: -
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-25_nlp_condensed_kkt_sweep.org]]
+:COVERAGE_TARGET: -
+:END:
+** [2026-12-25] Linear bilevel LPCCs (MacMPEC ex9.1.8 / ex9.1.10) by branch enumeration (mpcc/LPCC from a bilevel KKT reformulation, declared pairs (Pyomo mpec)) - PASS
+:PROPERTIES:
+:FAMILY: mpcc
+:SOURCE: MacMPEC ex9.1.8 (Bard & Falk 1982) and ex9.1.10 (Tuy et al. 1993); Floudas et al., Handbook of Test Problems in Local and Global Optimization (1999), 9.2.8 / 9.2.10
+:KNOWN_OPTIMAL: -3.25 at (x1, x2, y1, y2) = (2, 0, 1.5, 0) (global; 2^5 branch LPs)
+:POUNCE_OBJECTIVE: -3.25 (gap <= 8.8e-9)
+:POUNCE_STATUS: main: 2 Acceptable (tol 1e-6), 4 Solved; norule: 6 Solved
+:POUNCE_TIME: ~0.05 per solve
+:ORACLE: branch enumeration (32 LPs, HiGHS)
+:ORACLE_OBJECTIVE: -3.25
+:ORACLE_TIME: ~0.05 total
+:VERDICT: PASS
+:REPORT: [[file:runs/2026-12-25_mpcc_bard_falk_bilevel.org]]
 :COVERAGE_TARGET: -
 :END:
