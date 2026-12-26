@@ -77,6 +77,13 @@ torch equivalents) and call `jax.grad` / `.backward()` as usual. For
 batched and repeated solves, `JaxProblem` reuses the converged KKT factor
 in the backward (`factor_reuse=True`, default) — see [Sessions](sessions.md).
 
+Second derivatives work on both: `jax.hessian` through `pounce.jax.solve`
+(any order, through its `custom_jvp`), and `torch.autograd.functional.hessian`
+or `gradgradcheck` through `pounce.torch.solve`. The torch backward rebuilds
+`x*` and `λ*` as first-order functions of `p` when it is itself being
+differentiated, which makes second derivatives exact; orders above two are not
+supported on the torch side.
+
 ### Across a language / tool boundary (e.g. discopt)
 
 A downstream tool that drives POUNCE as its NLP backend and composes its
