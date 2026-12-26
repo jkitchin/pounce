@@ -50,6 +50,7 @@ pub(crate) mod debug;
 mod debug_stop;
 pub(crate) mod equilibrate;
 pub(crate) mod fold;
+mod held;
 pub mod hsde;
 pub mod hsde_nonsym;
 pub mod hsde_scalars;

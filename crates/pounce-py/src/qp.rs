@@ -1125,7 +1125,8 @@ pub struct PyQpSensitivity {
 #[pymethods]
 impl PyQpSensitivity {
     /// Solve `prob` and build its sensitivity. `active_tol` (default `1e-7`)
-    /// is the multiplier threshold used to read the active set. Raises
+    /// is a floor on a multiplier relative to the forces it balances, below
+    /// which its constraint is inactive (see `QpSensitivity::build`). Raises
     /// `ValueError` if the QP does not solve to optimality, or if the
     /// active-set KKT is singular (the parametric step is not unique).
     #[new]

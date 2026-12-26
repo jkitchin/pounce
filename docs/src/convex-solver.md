@@ -220,6 +220,16 @@ the weakly-active set, a reduced Hessian, and two conditioning diagnostics
 (`ill_conditioned`, `last_step_residual`) that let a caller detect a step it
 should not trust.
 
+The active set is read from the solution without a threshold on the
+multipliers. An interior-point solution leaves an *inactive* constraint the
+multiplier `μ/slack`, so no fixed number separates the two groups: which side a
+constraint falls on would depend on its slack and on the units of the objective.
+Instead, a constraint that binds with an appreciable multiplier is active, and
+where that does not settle it, one full step towards complementarity does: it
+closes the slack of an active constraint and the multiplier of an inactive one.
+The answer is the same in any units. `active_tol` is only a floor, relative to
+the forces the multiplier balances, below which a constraint is inactive.
+
 ### Holding the step inside the bounds
 
 The plain step is a linear predictor, so a large enough perturbation can point
@@ -467,12 +477,13 @@ wrong call on the second, which is why they are not one variant.
   exclusion above deliberately serves — and the perturbed problem is simply
   infeasible: there is no derivative, and what comes back is a least-squares
   answer to an unanswerable question. `ill_conditioned()` is what tells you,
-  **after the step and never at build time.** It is the *residual* clause that
-  fires, never the condition estimate: the regularized KKT is perfectly well
-  conditioned on these models (`3.0e10` against a `1e14` threshold), so
-  checking `ill_conditioned()` straight after `build_conic` returns `false`.
-  Measured residuals are `0.333` and `0.8` against a `1e-6` threshold. Take the
-  step, then check — and where a bound is what pins the model,
+  by a step *residual*, never by the condition estimate: the regularized KKT is
+  perfectly well conditioned on these models (`3.0e10` against a `1e14`
+  threshold). Before the first step it reports on a trial step for a generic
+  `db`, so it can be read straight after `build_conic`; after a step it reports
+  on that step, which is the reading to trust for the `db` you asked for.
+  Measured residuals are `0.333` and `0.8` against a `1e-6` threshold. Where a
+  bound is what pins the model,
   `parametric_step_bounded` reproduces the re-solve exactly.
 
 Two of these thresholds are calibrated against the **non-symmetric** driver,

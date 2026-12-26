@@ -660,13 +660,12 @@ fn an_active_bound_does_not_count_as_an_apex_pin() {
 ///    perturbation: it splits `db` between `x₀` and `x₂` and misses primal
 ///    feasibility, which needs no cone, no dual and no oracle to judge.
 /// 3. **`ill_conditioned()` catches that**, which is the fallback the whole
-///    bound-exclusion rests on — and it is the **second** clause that fires,
-///    *after* a step. At build time `kkt_cond_estimate()` is `3.0e10`,
-///    comfortably under the `1e14` threshold, so a caller who checks
-///    `ill_conditioned()` straight after `build_conic` gets `false` and then
-///    takes the wrong step. The assembled KKT really is well conditioned; what
-///    is wrong is that it holds a row the perturbation forces off, and only
-///    the residual sees that.
+///    bound-exclusion rests on, and it does so by a *residual*: at build time
+///    `kkt_cond_estimate()` is `3.0e10`, comfortably under the `1e14`
+///    threshold, because the assembled KKT really is well conditioned. What is
+///    wrong is that it holds a row the perturbation forces off. The flag used
+///    to be `false` until a step had been taken; the build now takes a trial
+///    step, so it is true straight away.
 ///
 /// Assertion 3 is the one to keep: the day someone widens
 /// `STEP_UNRELIABLE_RESIDUAL` past `1/3`, this goes red rather than silent.
@@ -704,15 +703,15 @@ fn a_bound_pinned_apex_is_served_by_fix_relax_and_flagged_without_it() {
             sol.z_lb[2]
         );
 
-        // The build-time reading is clean — this is the trap, not an aside.
+        // The condition estimate is clean; the trial step is not.
         assert!(
             sens.kkt_cond_estimate() < 1e14,
             "the regularized KKT is well conditioned here; got {:e}",
             sens.kkt_cond_estimate()
         );
         assert!(
-            !sens.ill_conditioned(),
-            "and so `ill_conditioned()` is false until a step is taken"
+            sens.ill_conditioned(),
+            "the build's trial step must report the active set before any step"
         );
 
         let delta = 1e-6;

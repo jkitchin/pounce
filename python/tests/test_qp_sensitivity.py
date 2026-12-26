@@ -313,17 +313,16 @@ def test_inactive_constraint_is_not_in_the_active_set():
 
 def test_weakly_active_detected_regardless_of_tol():
     # The gh #219 gap. dx/db is two-valued here — (2/3, 1/3) vs (1/2, 1/2),
-    # 33% apart — and which branch parametric_step reports depends on `tol`,
-    # an unrelated setting. kkt_dim flips 4 -> 3 across the sweep; the weak
-    # flag must stay on throughout, since the geometry never changed.
-    seen_dims = set()
+    # 33% apart. Which branch parametric_step reports used to depend on `tol`,
+    # an unrelated setting: the multiplier passed below the threshold that
+    # called a constraint active, and kkt_dim went from 4 to 3. Now the
+    # constraint is held at every tolerance, and the weak flag says that the
+    # other branch exists.
     for tol in (None, 1e-12, 1e-14):
         s = _degenerate_qp(-0.5, tol=tol)
         assert s.weakly_active_indices.inequalities == (0,), f"missed at tol={tol}"
-        seen_dims.add(s.kkt_dim)
-    # Guards the premise: if the sweep stopped straddling the active-set
-    # boundary this test would pass while demonstrating nothing.
-    assert seen_dims == {3, 4}, f"sweep no longer straddles the boundary: {seen_dims}"
+        assert s.active_indices.inequalities == (0,), f"released at tol={tol}"
+        assert s.kkt_dim == 4
 
 
 @pytest.mark.parametrize("h", [-0.9, 0.5])
@@ -409,9 +408,9 @@ def test_near_licq_sensitivity_is_flagged_ill_conditioned():
     s = QpSensitivity(P=P, c=c, A=_near_parallel_A(1e-10), b=[1.0, 1.0])
     # The old signals stay silent.
     assert not s.weakly_active_indices
-    # The new diagnostic fires.
+    # The new diagnostic fires, before any step.
+    assert s.last_step_residual is None
     assert s.ill_conditioned
-    assert s.kkt_cond_estimate > 1e14
     # And the per-step residual confirms the near-singular step was not solved.
     s.parametric_step([0], [1.0])
     assert s.last_step_residual > 1e-6

@@ -19,16 +19,15 @@
 //!
 //! # The two regimes, and why neither leaks
 //!
-//! The arm decides activity with a **hard threshold on the
-//! multiplier** -- the `1e-7` handed to `QpSensitivity::build` -- and
-//! a bound it calls active is *pinned*, not damped. There is no
-//! order-one `Sigma` sitting between "enforced" and "ignored", which
-//! is the crack gh#928 falls through. So:
+//! The arm makes a **yes-or-no decision** about each bound, and a bound
+//! it calls active is *pinned*, not damped. There is no order-one
+//! `Sigma` sitting between "enforced" and "ignored", which is the crack
+//! gh#928 falls through. So:
 //!
-//! * **Pinned** (`z_ub` above the threshold): the variable does not
-//!   move at all, `dx0 == 0` to working precision. An answer that does
-//!   not move cannot leave the box.
-//! * **Free** (`z_ub` below it): the bound is not base-active, the
+//! * **Pinned**: the variable does not move at all, `dx0 == 0` to
+//!   working precision. An answer that does not move cannot leave the
+//!   box.
+//! * **Free**: the bound is not base-active, the
 //!   reach scan watches it, and a step that presses into it records a
 //!   breakpoint and stops there. Measured below: the plain step
 //!   overshoots to `0.55` and the walk returns `0.5`.
@@ -39,20 +38,26 @@
 //! being pinned and the hazard becomes real here too. The first test
 //! below is what would notice.
 //!
+//! The decision used to be `z_ub > 1e-7`. An inactive bound has
+//! `z_ub = mu/slack`, so a base `5e-3` short of its bound was pinned
+//! there, and every crossing step from it was wrong by that `5e-3`. It is
+//! now a step towards complementarity (`held.rs`) that decides, and a
+//! base is pinned only when it is as close to the kink as the base solve
+//! can resolve.
+//!
 //! # The cost of pinning, which is not zero
 //!
 //! Pinning freezes the variable at its **base point**, not at its
 //! bound, so across the kink the answer is short by exactly the base
-//! slack. Measured over five orders of `delta`, `err/slack` is
-//! `1.0000` in every row. That is not a violation and not a wrong
+//! slack: `err/slack` is `1.0000` in every pinned row. That is not a violation and not a wrong
 //! active set -- it is the arm answering for the barrier problem at
 //! the `mu` its solve stopped at, and the base point really is that
 //! far from the bound. It is recorded here because it is invisible to
 //! a box check by construction: the error points *into* the feasible
 //! region.
 //!
-//! Note the floor. Below `delta = 1e-3` the base slack stops tracking
-//! `delta` and settles at about `5.2e-5`, the distance the interior
+//! Note the floor. In the pinned regime the base slack no longer tracks
+//! `delta`: it settles at about `5.2e-5`, the distance the interior
 //! point method's own convergence leaves; the error settles with it.
 //! So the accuracy of a crossing step on this arm is set by the base
 //! solve's tolerance, not by the perturbation.
@@ -162,20 +167,16 @@ fn base_sens(b: f64) -> (QpSensitivity, Vec<f64>) {
     }
 }
 
-/// Bases in the **pinned** regime: `z_ub` above `QpSensitivity`'s
-/// activity threshold. Chosen by measurement, not by formula -- the
-/// slack floors at the base solve's own convergence below `1e-3`.
-const PINNED_DELTAS: [f64; 5] = [1e-2, 1e-3, 1e-4, 1e-5, 1e-6];
+/// Bases in the **pinned** regime: closer to the kink than the base
+/// solve resolves, so the bound reads as active (and as weakly active).
+const PINNED_DELTAS: [f64; 3] = [1e-4, 1e-5, 1e-6];
 
-/// Bases in the **free** regime, where the reach scan owns the bound.
-const FREE_DELTAS: [f64; 4] = [0.15, 0.12, 0.1, 0.08];
+/// Bases in the **free** regime, where the reach scan owns the bound. The
+/// last two carry `z_ub` above `1e-7`, which used to pin them.
+const FREE_DELTAS: [f64; 6] = [0.15, 0.12, 0.1, 0.08, 1e-2, 1e-3];
 
 /// The step, at each base: large enough that truth is past the kink.
 const DP: f64 = 0.2;
-
-/// The threshold handed to `QpSensitivity::build` throughout this file,
-/// and the thing that separates the two regimes.
-const ACTIVITY_TOL: f64 = 1e-7;
 
 fn slack_and_z(b: f64) -> (f64, f64) {
     let sol = solve_qp_ipm(&kinked_qp(b), &QpOptions::default(), backend);
@@ -186,24 +187,28 @@ fn slack_and_z(b: f64) -> (f64, f64) {
 /// The regimes are real and the grids land in them. Without this every
 /// test below could be measuring the same regime twice.
 #[test]
-fn the_two_grids_straddle_the_activity_threshold() {
+fn the_two_grids_land_in_the_two_regimes() {
     for delta in PINNED_DELTAS {
-        let (slack, z) = slack_and_z(KINK - delta);
-        assert!(
-            z > ACTIVITY_TOL,
-            "delta={delta} was meant to be in the pinned regime but \
-             z_ub = {z:e} is below the {ACTIVITY_TOL:e} threshold",
-        );
+        let (slack, _) = slack_and_z(KINK - delta);
         assert!(slack > 0.0, "delta={delta}: base must be inside the box");
-    }
-    for delta in FREE_DELTAS {
-        let (_, z) = slack_and_z(KINK - delta);
-        assert!(
-            z < ACTIVITY_TOL,
-            "delta={delta} was meant to be in the free regime but \
-             z_ub = {z:e} is at or above the {ACTIVITY_TOL:e} threshold",
+        let (sens, _) = base_sens(KINK - delta);
+        assert_eq!(sens.active_bound_vars(), [0], "delta={delta}: pinned");
+        assert_eq!(
+            sens.weakly_active_bound_vars(),
+            [0],
+            "delta={delta}: a base this close to the kink is weakly active"
         );
     }
+    let mut old_rule_would_pin = 0;
+    for delta in FREE_DELTAS {
+        let (sens, _) = base_sens(KINK - delta);
+        assert!(sens.active_bound_vars().is_empty(), "delta={delta}: free");
+        old_rule_would_pin += usize::from(slack_and_z(KINK - delta).1 > 1e-7);
+    }
+    assert!(
+        old_rule_would_pin >= 2,
+        "the free grid must include inactive bounds whose multiplier is above 1e-7"
+    );
 }
 
 /// The pinned regime pins: the variable does not move, so the answer
