@@ -380,7 +380,9 @@ can change SQP behaviour. Concretely:
   knobs sit on the `AlgorithmBuilder` but are not consulted when
   the SQP outer loop runs. The one exception is
   `warm_start_init_point`, which the **C ABI** also reads — see the
-  next bullet.
+  next bullet. A positive `mu_target` asks for a different point, not
+  a different start, so the CLI does not ignore it silently: it warns
+  that the optimum is reported instead (#1461).
 - **Warm-start payloads are path-local.**
   `IpoptApplication::set_sqp_warm_start(SqpIterates)` /
   `Problem.solve(working_set=…)` / `IpoptSetWarmStartWorkingSet`

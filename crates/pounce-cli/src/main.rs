@@ -97,6 +97,57 @@ fn curvature_scaling_requested(app: &pounce_algorithm::application::IpoptApplica
         .is_some_and(|v| v == "curvature-based")
 }
 
+/// Whether `mu_target > 0` asks for the solution of a barrier problem rather
+/// than of the original one (gh#1461).
+fn barrier_solution_requested(app: &pounce_algorithm::application::IpoptApplication) -> bool {
+    app.options()
+        .get_numeric_value("mu_target", "")
+        .is_ok_and(|(v, _)| v > 0.0)
+}
+
+/// Warn when an option hands the answer to an active-set method, which has no
+/// barrier parameter, while `mu_target > 0` asks for a barrier solution
+/// (gh#1461). `dims` is `(n, m)` when the general NLP route runs: there a
+/// large SQP request starts from the interior point, whose barrier solution
+/// stands if no handover is accepted. The same goes for `crossover` and
+/// `ipm_sqp_handover`.
+fn warn_active_set_overrides_mu_target(
+    app: &pounce_algorithm::application::IpoptApplication,
+    dims: Option<(usize, usize)>,
+) {
+    let on =
+        |key: &str| matches!(app.options().get_string_value(key, ""), Ok((v, _)) if v == "yes");
+    let sqp = matches!(
+        app.options().get_string_value("algorithm", ""),
+        Ok((v, true)) if v.eq_ignore_ascii_case("active-set-sqp")
+    );
+    let (why, may_decline) = if app.is_sqp_algorithm_selected() {
+        let why = if sqp {
+            "algorithm=active-set-sqp"
+        } else {
+            "solver_selection=qp-active-set"
+        };
+        (why, dims.is_some_and(|(n, m)| app.sqp_auto_handover(n, m)))
+    } else if on("crossover") {
+        ("crossover=yes", true)
+    } else if on("ipm_sqp_handover") {
+        ("ipm_sqp_handover=yes", true)
+    } else {
+        return;
+    };
+    let unless = if may_decline {
+        ", unless the active-set step is declined"
+    } else {
+        ""
+    };
+    eprintln!(
+        "pounce: warning: mu_target is positive, which asks for the solution of \
+         the barrier problem at that value, but {why} asks for the optimum of \
+         the original problem, so that is what will be reported{unless}. \
+         Remove {why} to get the barrier solution."
+    );
+}
+
 /// The constant `obj_scaling_factor` the solve will apply, `1` when unset.
 fn obj_scaling_factor(app: &pounce_algorithm::application::IpoptApplication) -> f64 {
     app.options()
@@ -906,6 +957,7 @@ fn real_main() -> ExitCode {
                 .is_some_and(|&f| f < 0.0)
         });
     let maximize_via_obj_scaling = negative_obj_scaling_option || negative_obj_scaling_suffix;
+    let wants_mu_target = barrier_solution_requested(&app);
     // Human-readable description of the requested post-optimal work, reused in
     // the "not available on this path" messages below.
     let postopt_what = match (wants_sens, wants_red_hessian) {
@@ -950,6 +1002,9 @@ fn real_main() -> ExitCode {
                  runs a multistart search that does not compute it; the request \
                  will be skipped. Run without --minima to obtain it."
             );
+        }
+        if wants_mu_target {
+            warn_active_set_overrides_mu_target(&app, nl_dims);
         }
         app.set_presolve_already_applied(true);
         return pounce_cli::minima::run(
@@ -1124,12 +1179,27 @@ fn real_main() -> ExitCode {
                 .unwrap_or(false);
         let decline_convex_for_warm_start =
             wants_warm_start && matches!(selection, SolverSelection::Auto);
+        // gh#1461: `mu_target > 0` asks for the solution of the barrier problem
+        // at that mu, which is a different point from the optimum the convex
+        // engines return (`f = 0.886` against `0.5` on a six-variable LP). So
+        // it is treated as a negative `obj_scaling_factor` is, not as a
+        // skipped extra: `auto` declines, a forced engine is refused below.
+        //
+        // Not under `algorithm=active-set-sqp`: the general route would then
+        // run the SQP, which has no barrier parameter either, so the reroute
+        // would change the engine and still return the optimum. That case
+        // keeps its route; the warning below covers it.
+        let decline_convex_for_mu_target = wants_mu_target
+            && matches!(selection, SolverSelection::Auto)
+            && !app.is_sqp_algorithm_selected();
         // Any of these declines the fast path; the messages below say which.
         let decline_convex = decline_convex_for_postopt
             || decline_convex_for_user_scaling
             || decline_convex_for_curvature_scaling
             || decline_convex_for_obj_scaling
-            || decline_convex_for_warm_start;
+            || decline_convex_for_warm_start
+            || decline_convex_for_mu_target;
+        let reaches_nlp_route = decline_convex || matches!(choice, SolverChoice::Nlp);
 
         // Same bargain for a conic solve that finishes without a verified KKT
         // point: under `auto` the class was our inference, not the user's
@@ -1181,7 +1251,6 @@ fn real_main() -> ExitCode {
             // `algorithm=active-set-sqp` on an LP under `auto` is routed to
             // the convex IPM and never reaches the SQP driver at all, so the
             // `algorithm` option alone does not license this branch.
-            let reaches_nlp_route = decline_convex || matches!(choice, SolverChoice::Nlp);
             let described = if reaches_nlp_route {
                 if nl_dims.is_some_and(|(n, m)| app.sqp_auto_handover(n, m)) {
                     // gh#1061: a cold active-set SQP at this size is not a
@@ -1202,6 +1271,13 @@ fn real_main() -> ExitCode {
                 sel_str
             );
             println!();
+        }
+
+        // gh#1461: every route an active-set method can answer on, not only the
+        // convex one. A convex engine forced by name is refused below instead.
+        if wants_mu_target && matches!(selection, SolverSelection::Auto | SolverSelection::Nlp) {
+            let dims = if reaches_nlp_route { nl_dims } else { None };
+            warn_active_set_overrides_mu_target(&app, dims);
         }
 
         // Dispatch to the specialized convex solvers when resolved.
@@ -1261,6 +1337,19 @@ fn real_main() -> ExitCode {
                      you asked to maximize. Use solver_selection=nlp or auto \
                      (which routes here automatically), or negate the \
                      objective in the model and drop obj_scaling_factor."
+                );
+                return ExitCode::from(2);
+            }
+            // gh#1461: the same refusal for `mu_target`.
+            if wants_mu_target && !matches!(selection, SolverSelection::Auto) {
+                eprintln!(
+                    "pounce: mu_target is positive, which asks for the solution \
+                     of the barrier problem at that value, but \
+                     solver_selection={sel_str} forces the convex solver \
+                     (pounce-convex), which does not read that option - it \
+                     would report the optimum of the original problem instead. \
+                     Use solver_selection=nlp or auto (which routes there \
+                     automatically), or drop mu_target."
                 );
                 return ExitCode::from(2);
             }
@@ -1389,6 +1478,17 @@ fn real_main() -> ExitCode {
                      convex solver (pounce-convex) cannot express; routing to \
                      the general NLP interior-point path so the objective \
                      sense is honored.",
+                    class.name()
+                );
+            }
+            // gh#1461: the auto-reroute half of the `mu_target` case.
+            if decline_convex_for_mu_target {
+                eprintln!(
+                    "pounce: note: this problem classifies as {} but mu_target \
+                     is positive, which asks for the solution of the barrier \
+                     problem at that value, and the convex solver \
+                     (pounce-convex) does not compute it; routing to the \
+                     general NLP interior-point path, which does.",
                     class.name()
                 );
             }
