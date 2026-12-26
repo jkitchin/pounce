@@ -271,6 +271,11 @@ Jacobian). The objective's gradient is finite-differenced; the Lagrangian
 Hessian uses pounce's limited-memory quasi-Newton (the path constraints
 make it nonzero in general).
 
+The problem is solved in units estimated from the linearized equations, so the
+answer does not depend on the units of `x`, `y` or `p`, and a guess of zero is
+fine whatever the size of the solution. `tol` is relative to those units.
+Multipliers in `info` are in yours.
+
 ## How it works
 
 For a mesh `x₀ < … < x_{m-1}`, each interval contributes the Hermite–Simpson
