@@ -67,6 +67,7 @@ pub mod sensitivity;
 mod sigma_verdict;
 pub(crate) mod simplex;
 pub mod sos;
+mod units;
 
 pub use active_set::{
     ActiveSetQp, back_translate, back_translate_verified, back_translate_verified_inertia,
