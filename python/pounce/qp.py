@@ -952,6 +952,14 @@ def _validate(P, c, A, b, G, h, lb, ub, n: int) -> None:
     for mname, mat, vname, vec in (("A", A, "b", b), ("G", G, "h", h)):
         sh = _mat_shape(mat)
         if sh is None:
+            # Without its matrix the vector has no rows to belong to, and it
+            # used to be dropped: `solve_qp(P, c, A=A, h=h)` answered the
+            # problem without the inequalities the caller thought they had.
+            if vec is not None and np.asarray(vec).size:
+                raise ValueError(
+                    f"solve_qp: `{vname}` has length {np.asarray(vec).size} but "
+                    f"`{mname}` was not given"
+                )
             continue
         rows, cols = sh
         if cols != n:

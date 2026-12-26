@@ -15,6 +15,7 @@ from pounce.trf import (
     CorrectedSurrogate,
     FilterPoint,
     QuadraticBasis,
+    TRFConfig,
     TRFilter,
     ZeroBasis,
     central_difference_design,
@@ -714,3 +715,49 @@ class TestQuadraticBasisCentralCorrection:
         res = trf_minimize(**sintering_problem(), basis="quadratic")
         assert res.success
         assert res.n_truth_evals <= 43
+
+
+class TestArguments:
+    def test_a_single_constraint_needs_no_list(self):
+        con = {"type": "ineq", "fun": lambda v: np.array([v[0] - 0.8]),
+               "jac": lambda v: np.array([[1.0, 0.0]])}
+        res = trf_minimize(**sine_problem(), constraints=con)
+        assert res.success
+        assert res.x[0] == pytest.approx(0.8, abs=1e-6)
+
+    def test_keywords_do_not_change_the_callers_config(self):
+        cfg = TRFConfig(trust_radius=0.2)
+        res = trf_minimize(**sine_problem(), config=cfg, max_iterations=1)
+        assert res.nit == 1
+        assert cfg == TRFConfig(trust_radius=0.2)
+
+    def test_objective_may_return_a_one_element_array(self):
+        prob = sine_problem()
+        fun = prob["fun"]
+        res = trf_minimize(**{**prob, "fun": lambda v: np.array([fun(v)])})
+        assert res.success
+        assert res.fun == pytest.approx(trf_minimize(**prob).fun)
+
+
+class TestStepHeldBackByTheTrustRegion:
+    """The step test is relative to ``|w|``. With ``w`` around 1e6 the default
+    radius of 0.1 is a small step, and the first one passed for convergence."""
+
+    @staticmethod
+    def solve(**kw):
+        goal = 1e6 + 500.0
+        return trf_minimize(
+            lambda v: (v[1] - goal) ** 2, [1e6, 1e6], lambda w: 1.0 * w, [0], [1],
+            jac=lambda v: np.array([0.0, 2 * (v[1] - goal)]),
+            truth_jac=lambda w: np.eye(1), **kw)
+
+    def test_is_not_convergence(self):
+        res = self.solve()
+        assert res.success
+        assert res.x[0] == pytest.approx(1e6 + 500.0, abs=1e-2)
+
+    def test_unless_a_bound_of_the_problem_holds_it_too(self):
+        res = self.solve(bounds=[(None, 1e6 + 0.05), (None, None)])
+        assert res.success
+        assert res.nit == 1
+        assert res.x[0] == pytest.approx(1e6 + 0.05, abs=1e-2)

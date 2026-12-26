@@ -250,3 +250,15 @@ def test_find_saddles_validates_index_and_budget():
         pounce.find_saddles(fun, np.zeros(2), grad=grad, hess=hess, n_saddles=0)
     with pytest.raises(ValueError, match="max_solves must be >= 1"):
         pounce.find_saddles(fun, np.zeros(2), grad=grad, hess=hess, max_solves=0)
+
+
+def test_objective_may_return_a_one_element_array():
+    def fun1(z):
+        return np.array([fun(z)])
+
+    r = pounce.find_critical_points(fun1, [0.4, 0.3], grad=grad, hess=hess,
+                                    bounds=BOUNDS, n_points=2, max_solves=10,
+                                    options=OPTS, seed=0)
+    assert len(r.points) >= 1
+    for p in r.points:
+        assert p.f == pytest.approx(fun(p.x), abs=1e-12)

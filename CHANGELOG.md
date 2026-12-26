@@ -77,6 +77,57 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- `curve_fit` no longer depends on the units of the data. Its tolerances were
+  absolute, so with `y` in nanovolts the starting point came back with
+  `success=True`, and with `x` in nanoseconds the standard error of a well
+  determined rate was 0. Over random fits in random units about half disagreed
+  with SciPy; now almost none do. A solve is judged by how much improvement is
+  left, in standard errors, and repeated in scaled units where that is too
+  much. A fit the solver gets right the first time is unchanged.
+  `method="trf"` and `"dogbox"` had the same fault, from SciPy's absolute
+  `gtol`, and go on past it unless `gtol` is set. A fit that stops away from a
+  minimum now has `success=False`.
+- `curve_fit` with more than one constraint row, or with a sparse
+  `LinearConstraint`, raised a `ValueError` or failed at the starting point,
+  because the entries were read in the wrong columns.
+- `curve_fit` reports `inf` and a `CurveFitWarning` for parameters the data do
+  not determine, as SciPy does. It reported finite standard errors from a
+  pseudo-inverse.
+- `curve_fit`'s finite-difference Jacobian steps by the size of the parameter.
+  A rate of 1e-6 was differenced over a hundredth of itself.
+- `solve_ivp(mass=...)` and `solve_dae` no longer take a differential variable
+  for an algebraic one when its mass entry is small (1e-10 and below) or its
+  rates are fast (1e9 and above). Its initial value was replaced and the
+  solution was wrong, with `success=True`.
+- `solve_ivp` and `solve_dae` stopped short of the end of a span shorter than
+  about 1e-12, and could not take steps small enough for it.
+- Events in `solve_ivp` and `solve_dae` follow SciPy at the ends of a step. A
+  zero that fell exactly on one was missed, and events after a terminal one
+  were reported. **A zero at `t0` now counts**, so a terminal event that is
+  zero at the start stops there: give it a `direction` if it should not.
+- `solve_ivp` returned extrapolated values at `t_eval` points past a terminal
+  event or a failure. They are now left out, as in SciPy. An unsorted `t_eval`,
+  or one outside `t_span`, raises a `ValueError`, and a complex `y0` a
+  `NotImplementedError` where its imaginary part was dropped.
+- `solve_bvp` ignored `bc_tol` unless `adaptive=False`. It also failed where
+  the slopes are large (a thin boundary layer, or `x` in small units), because
+  it asked for a residual below round-off. It now uses SciPy's criterion. One
+  consequence is that a resonant problem with no solution returns status 0, as
+  it does in SciPy, where it returned status 4.
+- `minimize`, `find_critical_points` and `trf_minimize` accept an objective
+  that returns a one-element array. Under NumPy 2.5 every evaluation failed.
+- `trf_minimize` reported convergence when a step was short only because the
+  trust region held it back, which happened at once for variables of 1e6 and
+  up. It also changed the `TRFConfig` it was given, and failed on a single
+  constraint not in a list.
+- `solve_qp` and its relatives raise a `ValueError` for `h` without `G` or `b`
+  without `A`. The vector was dropped and another problem solved.
+- Fewer feasible models are reported infeasible. Restoration can stop where its
+  own proximity term balances the violation, and the check for that compared
+  gradients only. It now compares values as well. `lp_share1b` and
+  `convex_qp_share1b` under `mu_strategy=adaptive` with
+  `expect_infeasible_problem=yes` are solved. No line of the fixture sweep
+  moves at default options.
 - A solve no longer takes a runaway step because an inertia count was right
   by chance (gh#1460). When many pivots are at rounding level, the count of
   negative eigenvalues is noise, and it was questioned only when it was wrong.
