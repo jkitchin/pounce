@@ -277,6 +277,7 @@ pub fn make_resto_inner_solver_capped(
     solve_max_iter: Rc<std::cell::Cell<Option<pounce_common::types::Index>>>,
 ) -> crate::min_c_1nrm::RestoInnerSolver {
     let mut entries: Index = 0;
+    let mut share_asked = false;
     Box::new(
         move |outer_data,
               outer_cq,
@@ -325,8 +326,18 @@ pub fn make_resto_inner_solver_capped(
                 let d = outer_data.borrow();
                 (d.curr_mu, d.curr_tau)
             };
-            let (first, proximity_pull) = attempt(&resto_builder, None);
-            if proximity_pull <= PROXIMITY_PULL_THRESHOLD {
+            let (first, hold) = attempt(&resto_builder, None);
+            let proximity_hold = if hold.pull > PROXIMITY_HOLD_THRESHOLD || share_asked {
+                hold.pull
+            } else {
+                // Once per solve. The second attempt may leave restoration
+                // for a point that is a little less infeasible, and where the
+                // main phase then undoes that, the next entry ends in the
+                // same verdict with the same share, and so on to `max_iter`.
+                share_asked = hold.share > PROXIMITY_HOLD_THRESHOLD;
+                hold.share
+            };
+            if proximity_hold <= PROXIMITY_HOLD_THRESHOLD {
                 return first;
             }
             // The certificate rests on the proximity term, not on the
@@ -336,8 +347,8 @@ pub fn make_resto_inner_solver_capped(
             // both together and both are reported.
             tracing::debug!(target: "pounce::restoration",
                 "[PN_RESTO_PROXIMITY] infeasibility verdict rests on the proximity term \
-                 (pull={:.3e} of the violation gradient); re-solving with the weight reduced",
-                proximity_pull,
+                 ({:.3e} of the violation); re-solving with the weight reduced",
+                proximity_hold,
             );
             {
                 let mut d = outer_data.borrow_mut();
@@ -351,9 +362,18 @@ pub fn make_resto_inner_solver_capped(
     )
 }
 
-/// How hard the proximity term may pull at a point about to be certified
-/// locally infeasible, as a fraction of the violation's own gradient, before
-/// the certificate is questioned.
+/// How much of a point certified locally infeasible the proximity term
+/// accounts for: `pull`, its gradient as a fraction of the violation's
+/// ([`proximity_pull`]), and `share`, its value as a fraction of the
+/// violation's ([`proximity_share`]).
+#[derive(Clone, Copy, Default)]
+struct ProximityHold {
+    pull: f64,
+    share: f64,
+}
+
+/// How large either part of a [`ProximityHold`] may be before the certificate
+/// is questioned.
 ///
 /// Restoration minimizes `rho*||violation||_1 + eta(mu)/2*||D_R(x - x_ref)||^2`,
 /// so its stationary points are stationary for the violation only up to the
@@ -362,7 +382,7 @@ pub fn make_resto_inner_solver_capped(
 /// feasible point is `1e10` away from an `x_ref` near zero: the pull then
 /// matches the violation's whole gradient, restoration converges part of the
 /// way to a feasible point, and the model was reported infeasible.
-const PROXIMITY_PULL_THRESHOLD: f64 = 1e-2;
+const PROXIMITY_HOLD_THRESHOLD: f64 = 1e-2;
 
 /// Factor on `resto_proximity_weight` for the second attempt. Small enough to
 /// release the models measured (right-hand sides up to `1e12`), and kept
@@ -383,7 +403,10 @@ const PROXIMITY_RELAXATION: f64 = 1e-8;
 /// (gh#693). Any pull at all then looks strong, and sound certificates are
 /// questioned. With the floor the ratio is large only when the pull itself
 /// is, which takes the distance from `x_ref` this check is about. The cost is
-/// that a far-away feasible point behind tiny coefficients is still missed.
+/// that a far-away feasible point behind tiny coefficients is missed.
+/// [`proximity_share`] sees it once restoration has covered part of the way;
+/// where it stopped almost at once, neither does
+/// (`dev-notes/known-limitations.md`).
 fn proximity_pull(
     x: &dyn Vector,
     x_ref: &[f64],
@@ -421,6 +444,63 @@ fn proximity_pull(
         .filter(|(_, col)| **col > 0.0)
         .fold(0.0, |m: f64, (p, _)| m.max(p.abs()));
     let ratio = pull / (rho * largest);
+    if ratio.is_finite() { ratio } else { 0.0 }
+}
+
+/// The proximity term's value at `x` over the violation's:
+/// `eta*||D_R(x - x_ref)||^2 / (rho*||violation||_1)`, both in the solver's
+/// row scaling.
+///
+/// It says how far a certificate reaches. Where the rows are convex, a
+/// stationary point of restoration minimizes it, so comparing it with a
+/// feasible `y` gives
+/// `||D_R(y - x_ref)|| >= ||D_R(x - x_ref)|| * (1 + 1/share)`: nothing
+/// feasible within that distance, and no claim at all beyond it. At a share
+/// of `0.35` the certificate covers less than four times the distance already
+/// travelled. `lp_share1b`, which is feasible, was reported infeasible on
+/// exactly that, while [`proximity_pull`] read `1e-4`: the pull is measured
+/// against the largest Jacobian entry of the model, and the columns that had
+/// to move have small ones. Certificates that are right sit below `4e-6` over
+/// the CLI fixtures.
+fn proximity_share(
+    x: &dyn Vector,
+    s: &dyn Vector,
+    x_ref: &[f64],
+    eta: f64,
+    rho: f64,
+    orig_rc: &Rc<RefCell<dyn IpoptNlp>>,
+) -> f64 {
+    let Some(xv) = x.as_any().downcast_ref::<DenseVector>() else {
+        return 0.0;
+    };
+    let xv = xv.expanded_values();
+    if xv.len() != x_ref.len() {
+        return 0.0;
+    }
+    let mut violation = 0.0;
+    {
+        let mut orig = orig_rc.borrow_mut();
+        if orig.m_eq() > 0 {
+            let mut c = DenseVectorSpace::new(orig.m_eq()).make_new_dense();
+            orig.eval_c(x, &mut c);
+            violation += c.asum();
+        }
+        if orig.m_ineq() > 0 {
+            let mut d = DenseVectorSpace::new(orig.m_ineq()).make_new_dense();
+            orig.eval_d(x, &mut d);
+            d.axpy(-1.0, s);
+            violation += d.asum();
+        }
+    }
+    let mut dr_x = vec![0.0; x_ref.len()];
+    crate::resto_nlp::build_dr_x(x_ref, &mut dr_x);
+    let distance_sq: f64 = xv
+        .iter()
+        .zip(x_ref)
+        .zip(&dr_x)
+        .map(|((x, r), d)| (d * (x - r)).powi(2))
+        .sum();
+    let ratio = eta * distance_sq / (rho * violation);
     if ratio.is_finite() { ratio } else { 0.0 }
 }
 
@@ -600,8 +680,8 @@ pub fn run_inner_resto(
 
 /// [`run_inner_resto`], with the iteration number to start counting from when
 /// this is not the first attempt of its restoration entry. Also returns the
-/// [`proximity_pull`] at the final point when that point was certified
-/// locally infeasible, and zero otherwise.
+/// [`ProximityHold`] at the final point when that point was certified locally
+/// infeasible, and zeros otherwise.
 #[allow(clippy::too_many_arguments)]
 fn run_inner_resto_attempt(
     outer_data: &IpoptDataHandle,
@@ -615,10 +695,10 @@ fn run_inner_resto_attempt(
     debug_hook: Option<Rc<RefCell<dyn pounce_algorithm::debug::DebugHook>>>,
     intermediate_tnlp: Option<Rc<RefCell<dyn pounce_nlp::tnlp::TNLP>>>,
     first_iter: Option<Index>,
-) -> (crate::min_c_1nrm::RestoInnerReturn, f64) {
+) -> (crate::min_c_1nrm::RestoInnerReturn, ProximityHold) {
     let mut spent: Index = 0;
     let mut last_point = None;
-    let mut pull = 0.0;
+    let mut hold = ProximityHold::default();
     let result = run_inner_resto_impl(
         outer_data,
         outer_cq,
@@ -633,14 +713,14 @@ fn run_inner_resto_attempt(
         first_iter,
         &mut spent,
         &mut last_point,
-        &mut pull,
+        &mut hold,
     );
     let ret = crate::min_c_1nrm::RestoInnerReturn {
         inner_iter_count: spent,
         failed_point: if result.is_none() { last_point } else { None },
         result,
     };
-    (ret, pull)
+    (ret, hold)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -665,7 +745,7 @@ fn run_inner_resto_impl(
     // caller still hands this point back (gh#1084).
     last_point: &mut Option<(Rc<dyn Vector>, Rc<dyn Vector>)>,
     // Out-param: see [`run_inner_resto_attempt`].
-    pull: &mut f64,
+    hold: &mut ProximityHold,
 ) -> Option<RestoSolveResult> {
     // ---- 1. Snapshot outer iterate. ---------------------------------
     let snap = build_outer_snapshot(outer_data, outer_cq)?;
@@ -1623,7 +1703,16 @@ fn run_inner_resto_impl(
 
     if locally_infeasible || square_certificate_suppressed {
         let eta = resto_builder.eta_factor * alg.data.borrow().curr_mu.sqrt();
-        *pull = proximity_pull(&*trial_x, &x_ref_vals, eta, resto_builder.rho, outer_nlp);
+        let rho = resto_builder.rho;
+        hold.pull = proximity_pull(&*trial_x, &x_ref_vals, eta, rho, outer_nlp);
+        // The share is asked only where the violation is large enough for it
+        // to mean something. Near `constr_viol_tol` any travel at all is a
+        // large share of it: so it is for a suppressed certificate, which
+        // reports nothing yet and only counts towards a verdict, and for a
+        // row in tiny units (gh#693).
+        if locally_infeasible && orig_inf_pr_at_final > outer_constr_viol_tol {
+            hold.share = proximity_share(&*trial_x, &*trial_s, &x_ref_vals, eta, rho, outer_nlp);
+        }
     }
 
     if std::env::var_os("POUNCE_DBG_RESTO_LOCINF").is_some() {

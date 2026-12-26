@@ -1305,6 +1305,13 @@ leaves two smaller things:
 - A weight of exactly zero on the second attempt. Some of the large-data
   models then fail again, because the term is also what makes the step unique
   on a rank-deficient violation.
+- Comparing the term's value with the violation's (`proximity_share`, added
+  2026-12-26 for `lp_share1b`, where it catches a verdict the pull misses).
+  It does not help here: these models stop within `1e-4` of the way to a
+  feasible point, so the share is as small as the pull. A second set of 200
+  models from the recipe above gives 57 false verdicts at `t = 1e-4` and 8 at
+  `t = 1e-6` with it and without. The same 200 written as `.nl` files and
+  solved by the CLI give none at any `t`, before or after.
 
 ### How to tell whether a fix works
 
