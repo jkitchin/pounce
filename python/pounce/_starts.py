@@ -274,6 +274,7 @@ def project_to_feasible(
     cl=None,
     cu=None,
     tol: Optional[float] = None,
+    row_tol: Optional[float] = None,
     max_iter: int = 3,
     radius: Optional[float] = None,
     rho: float = 1e3,
@@ -297,12 +298,14 @@ def project_to_feasible(
                      p, q ≥ 0
 
     where ``s`` is the distance from ``x`` to the violated row farthest
-    from it, ``W`` the row scaling that measures each residual as a
+    from it, but at most ``Δ``, ``W`` the row scaling that measures each residual as a
     distance over ``s``, and ``Δ`` the trust-region radius (an
     ∞-norm/box region, which keeps the subproblem a QP rather than a QCQP
     and composes directly with the bound box). With these two scales the
     repair does not depend on the units of the rows, nor on a common unit
-    of ``x``.
+    of ``x``. Where no step within ``Δ`` can meet a row, the QP asks only for
+    as much of it as such a step could give, so that one row far away does not
+    outweigh the others.
 
     Three things this buys over a plain min-norm projection:
 
@@ -318,9 +321,10 @@ def project_to_feasible(
       scored on the *true* nonlinear violation; a trial is accepted
       only when the actual reduction is at least ``accept_ratio``
       times the reduction the model predicted. Otherwise ``Δ`` is cut to
-      between a tenth and a half of the failed step and the step retried,
-      up to ``max_trials`` times. If nothing is accepted, ``x0`` is
-      returned unchanged.
+      between a tenth and a half of the failed step, or to less if the step
+      made the violation many times larger, and the step retried, up to
+      ``max_trials`` times. If nothing is accepted, ``x0`` is returned
+      unchanged.
 
     The returned point therefore *never* has a worse nonlinear
     violation than ``x0`` — which the previous linearize-once-and-copy
@@ -336,7 +340,20 @@ def project_to_feasible(
 
     ``tol`` is the tolerance of the QP, and the repair stops once every row
     is within ``tol`` of being met, as a distance relative to the size of
-    ``x`` (default ``1e-10``).
+    ``x`` (default ``1e-10``). That does not bound the violation of a row in
+    its own units: a steep row can be close in ``x`` and still be missed by
+    much. A row that does not depend on ``x`` at the current point has no such
+    distance, and counts as met only when it holds exactly.
+
+    ``row_tol`` bounds the violation of every row as well, as an absolute
+    number in the units of that row. If it is given, the repair does not stop
+    at ``tol`` until every row is also within ``row_tol``, and a row that does
+    not depend on ``x`` is met when it is within ``row_tol``. Pass the
+    feasibility tolerance of a solver here, not as ``tol``.
+
+    Either way the repair can also end because ``max_iter`` is reached or no
+    step improves the point. ``ProjectionReport.termination`` is
+    ``"violation below tolerance"`` only when the tolerances were met.
 
     ``sigma`` defaults to ``1``, which makes the ``d``-term exactly the
     ``½‖x − x0‖²`` of a min-norm projection: when the linearization is
@@ -412,26 +429,34 @@ def project_to_feasible(
         report.accepted = True
         return (best_x, report) if return_report else best_x
 
-    def _distances(g, row_norm):
-        """How far each row is from being met, in the units of ``x``. A row
-        that does not depend on ``x`` here has no distance."""
-        v = np.maximum(np.maximum(g_l - g, g - g_u), 0.0)
-        return np.divide(v, row_norm, out=np.zeros(m), where=row_norm > 0)
+    def _misses(g):
+        """How far each row is from being met, in its own units."""
+        return np.maximum(np.maximum(g_l - g, g - g_u), 0.0)
 
-    x_size = float(np.linalg.norm(x, ord=np.inf))
+    def _linearize(x):
+        """The Jacobian, and the norm of the gradient of each row."""
+        report.n_jacobian_evals += 1
+        J = _jacobian_coo(problem_obj, x, m, n)
+        return J, np.sqrt(np.asarray(abs(J).power(2).sum(axis=1)).ravel())
+
+    stop_tol = tol if tol is not None else 1e-10
+    trials = max(1, int(max_trials))
+    x_norm = x_size = float(np.linalg.norm(x, ord=np.inf))
+    J, row_norm = _linearize(x)
     for _outer in range(max(1, int(max_iter))):
         report.iterations += 1
-        J = _jacobian_coo(problem_obj, x, m, n)
-        report.n_jacobian_evals += 1
-        row_norm = np.sqrt(np.asarray(abs(J).power(2).sum(axis=1)).ravel())
-        x_norm = float(np.linalg.norm(x, ord=np.inf))
+        # Distance from `x` to each row. One that does not depend on `x` here
+        # has none, and must not set the unit.
+        moves = row_norm > 0
+        away = np.divide(_misses(g), row_norm, out=np.zeros(m), where=moves)
         # The QP is posed in the unit `unit` for `d` and `1 / w` for the rows.
         # Its steps, residuals and multipliers are then of order one, which is
         # what `rho` and the QP solver's own tolerances assume.
-        unit = float(np.max(_distances(g, row_norm))) or x_norm or 1.0
-        x_size = max(x_size, x_norm, unit)
-        w = 1.0 / np.where(row_norm > 0, row_norm * unit, np.maximum(np.abs(g), 1.0))
+        unit = float(np.max(away)) or x_norm or 1.0
         delta = max(x_norm, 10.0 * unit) if radius is None else float(radius)
+        w_rows = 1.0 / np.where(moves, row_norm, np.maximum(np.abs(g), 1.0))
+        # The most that a step within a trust region of radius one changes a row.
+        reach = np.asarray(abs(J).sum(axis=1)).ravel()
 
         # Elastic column count: one p and one q per constrained row.
         n_p = int(np.count_nonzero(eq_mask | lo_mask))
@@ -457,27 +482,37 @@ def project_to_feasible(
             (np.ones(n_q), (np.flatnonzero(eq_mask | hi_mask), np.arange(n_q))),
             shape=(m, n_q),
         ).tocsc()
-        # Row block: W (g + J d) + p − q, in the elastic column layout.
-        row_block = sp.hstack([sp.diags(w * unit) @ J, Ep, -Eq], format="csc")
+        # Row block: W (g + J d) + p − q, in the elastic column layout. `unit`
+        # cancels here: `d` is posed in it, and `W` divides by it.
+        row_block = sp.hstack([sp.diags(w_rows) @ J, Ep, -Eq], format="csr")
 
         A = b = G = h = None
         if eq_mask.any():
-            A = row_block.tocsr()[np.flatnonzero(eq_mask)].tocsc()
-            b = (w * (g_l - g))[eq_mask]
-        g_blocks, h_blocks = [], []
+            A = row_block[np.flatnonzero(eq_mask)].tocsc()
+        g_blocks = []
         if hi_mask.any():
-            g_blocks.append(row_block.tocsr()[np.flatnonzero(hi_mask)].tocsc())
-            h_blocks.append((w * (g_u - g))[hi_mask])
+            g_blocks.append(row_block[np.flatnonzero(hi_mask)])
         if lo_mask.any():
-            g_blocks.append(-row_block.tocsr()[np.flatnonzero(lo_mask)].tocsc())
-            h_blocks.append((w * (g - g_l))[lo_mask])
+            g_blocks.append(-row_block[np.flatnonzero(lo_mask)])
         if g_blocks:
             G = sp.vstack(g_blocks, format="csc")
-            h = np.concatenate(h_blocks)
 
         accepted_this_outer = False
         trial_delta = delta
-        for _trial in range(max(1, int(max_trials))):
+        for trial in range(trials):
+            # A row with a tiny gradient is far away, and no step within the
+            # trust region gets there. In the unit of its distance, and next to
+            # the whole of its miss, the QP solver would not see the other rows.
+            unit = min(unit, trial_delta) or unit
+            w = w_rows / np.where(moves, unit, 1.0)
+            most = reach * trial_delta
+            if eq_mask.any():
+                b = (w * np.clip(g_l - g, -most, most))[eq_mask]
+            if g_blocks:
+                h = np.concatenate([
+                    (w * np.maximum(g_u - g, -most))[hi_mask],
+                    (w * np.maximum(g - g_l, -most))[lo_mask],
+                ])
             d_lo = np.maximum(x_l - x + margin, -trial_delta)
             d_hi = np.minimum(x_u - x - margin, trial_delta)
             # A margin wider than the box would invert it; a degenerate
@@ -513,11 +548,9 @@ def project_to_feasible(
 
             z = np.asarray(res.x, dtype=float).ravel()
             d = unit * z[:n]
-            w_pq = np.concatenate([w[eq_mask | lo_mask], w[eq_mask | hi_mask]])
-            report.elastic_total = float(np.sum(np.abs(z[n:]) / w_pq))
-
             # Predicted violation at the linearized point.
             g_lin = g + J @ d
+            report.elastic_total = float(np.sum(_misses(g_lin)))
             theta_pred = _violation(g_lin, g_l, g_u)
             predicted = theta - theta_pred
 
@@ -549,7 +582,14 @@ def project_to_feasible(
             cut = 0.1
             if np.isfinite(theta_try) and theta_try > theta - predicted:
                 cut = 0.5 * predicted / (theta_try - theta + predicted)
-            trial_delta = min(max(cut, 0.1), 0.5) * min(
+            cut = min(max(cut, 0.1), 0.5)
+            # From a tiny gradient the step can be too long by many orders of
+            # magnitude. Past the row it overshoots with some power of its
+            # length. Too low a power would cut too far, so begin with a high one.
+            if np.isfinite(theta_try) and theta_try > theta:
+                power = (4, 2, 1)[min(trial, 2)]
+                cut = min(cut, (theta / theta_try) ** (1.0 / power))
+            trial_delta = cut * min(
                 trial_delta, float(np.linalg.norm(d, ord=np.inf)) or trial_delta
             )
 
@@ -560,8 +600,17 @@ def project_to_feasible(
                 else "converged (no further improvement available)"
             )
             break
-        far = float(np.max(_distances(g, row_norm)))
-        if theta == 0.0 or 0.0 < far <= (tol if tol is not None else 1e-10) * x_size:
+        # The gradients are those at the new point: from a steep place, a row far
+        # away looks close. Written without a division, so that a missed row with
+        # a zero gradient is not met, rather than at distance zero (gh#1469).
+        J, row_norm = _linearize(x)
+        x_norm = float(np.linalg.norm(x, ord=np.inf))
+        x_size = max(x_size, x_norm)
+        miss = _misses(g)
+        met = miss <= stop_tol * x_size * row_norm
+        if row_tol is not None:
+            met = (met | (row_norm == 0)) & (miss <= row_tol)
+        if np.all(met):
             report.termination = "violation below tolerance"
             break
     else:

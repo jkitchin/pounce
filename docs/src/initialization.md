@@ -1180,6 +1180,13 @@ x0, rep = pounce.project_to_feasible(problem_obj, x0, lb=lb, ub=ub,
 # rep.violation_initial / .violation_final / .step_norm /
 # .rejected_trials / .elastic_total / .termination
 
+# To hand the point to something that checks each constraint against an
+# absolute tolerance, ask for that with row_tol. tol is a distance in x,
+# relative to its size, and leaves a steep constraint missed by much more.
+x0, rep = pounce.project_to_feasible(problem_obj, x0, lb=lb, ub=ub,
+                                     cl=cl, cu=cu, tol=1e-6, row_tol=1e-6,
+                                     max_iter=20, return_report=True)
+
 # Cheap tournament: a few iterations from each start, ranked; continue
 # the winner at full effort with a WarmStart.
 best = pounce.race_starts(fun, starts, bounds=bounds, iters=10)[0]
