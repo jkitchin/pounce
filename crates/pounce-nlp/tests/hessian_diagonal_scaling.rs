@@ -14,6 +14,7 @@ use pounce_common::types::Number;
 use pounce_nlp::scaling_tnlp::{
     HESSIAN_DIAG_OBJ_TARGET, hessian_diagonal_scaling, wrap_with_factors,
 };
+use pounce_nlp::seeded_tnlp::SeededTnlp;
 use pounce_nlp::tnlp::{
     BoundsInfo, IndexStyle, IpoptCq, IpoptData, NlpInfo, Solution, SparsityRequest, StartingPoint,
     TNLP,
@@ -295,6 +296,20 @@ fn wrap_with_factors_validates_and_scales_the_box() {
     }));
     assert_eq!(xl, vec![-20.0, -0.2, -2.0]);
     assert_eq!(xu, vec![20.0, 0.2, 2.0]);
+}
+
+/// Who reads the algorithm's iterate asks the model for the factors, and has to
+/// get them through the wrapper that seeds a re-solve.
+#[test]
+fn the_factors_are_seen_through_a_seed() {
+    let (lo, up) = (DEFAULT_NLP_LOWER_BOUND_INF, DEFAULT_NLP_UPPER_BOUND_INF);
+    let factors = vec![10.0, 0.1, 1.0];
+    let inner: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Mix::issue(1e-8)));
+    let scaled = wrap_with_factors(inner, factors.clone(), lo, up)
+        .unwrap()
+        .expect("non-unit factors wrap");
+    let seeded = SeededTnlp::new(scaled, vec![0.0; 3]);
+    assert_eq!(seeded.scaling_factors(), Some(factors));
 }
 
 fn decide_under(

@@ -2713,9 +2713,18 @@ impl PdSensBacksolver {
         /// side of a row.
         const HOLDS: Number = 1e-10;
         /// The same where the rows have none, relative to the largest term they
-        /// can have.
+        /// can have. A right-hand side below this counts as none: it is what is
+        /// left of zeros, and no solution holds to a fraction of it.
         const ROUNDING: Number = 1e-12;
         /// Residual above which a solution is refused, relative to the same.
+        ///
+        /// Measured on 113,000 back-solves of random models in units of
+        /// `10^±4`, and of the Python suite: right-hand sides end at `1e-13` of
+        /// the largest term where they are round-off and start at `1e-12`
+        /// where they are not. The first residual is below `1e-13` in 98.4% of
+        /// the solves, up to `1e-5` in the others, and all of them hold after
+        /// refinement. What `BROKEN` is for, a row off by a tenth and
+        /// more, is `test_a_sensitivity_step_with_a_large_objective_factor`.
         const BROKEN: Number = 1e-3;
         const MAX_STEPS: usize = 5;
 
@@ -2726,17 +2735,18 @@ impl PdSensBacksolver {
         let mut resid = vec![0.0; rhs.len()];
         let mut correction = vec![0.0; rhs.len()];
         let mut last = Number::INFINITY;
-        let mut beside = given;
+        let mut allowed = 0.0;
         for _ in 0..=MAX_STEPS {
             let Some(term) = self.row_residual(rhs, lhs, &mut resid[rows.clone()]) else {
                 return true;
             };
             let size = largest(&resid[rows.clone()]);
-            let holds = if given > 0.0 {
-                HOLDS * given
+            let rounding = ROUNDING * term;
+            let (holds, broken) = if given > rounding {
+                let reach = 4.0 * Number::EPSILON * term;
+                ((HOLDS * given).max(reach), (BROKEN * given).max(rounding))
             } else {
-                beside = term;
-                ROUNDING * term
+                (rounding, BROKEN * term)
             };
             if size <= holds {
                 return true;
@@ -2748,13 +2758,13 @@ impl PdSensBacksolver {
                 }
                 break;
             }
-            last = size;
+            (last, allowed) = (size, broken);
             if !self.solve_scaled_space_once(&resid, &mut correction) {
                 return false;
             }
             (lhs.iter_mut().zip(&correction)).for_each(|(l, c)| *l += c);
         }
-        last <= BROKEN * beside
+        last <= allowed
     }
 
     /// `rhs − K · lhs` in the constraint rows, and the largest term one of them

@@ -177,6 +177,8 @@ def test_a_sensitivity_step_with_a_large_objective_factor(case):
     objective. The objective ends up scaled by ``1e6`` and more, the multipliers
     are as much larger than the step, and the constraint rows of the back-solve
     were left unsolved beside them: the step was off by the factor in the name.
+    In the last, the scale audit solves again with scaled variables, and the step
+    came back in those.
     ``step`` is a finite difference of re-solves in the natural units."""
     X, R = np.array(case["X"]), np.array(case["R"])
     solver = pounce.Solver(quartic(case, X, R, case["f"]))
@@ -281,3 +283,51 @@ def test_a_small_term_of_a_higher_degree(c):
     r = pounce.sos_minimize(f)
     assert r.status == "optimal"
     assert -0.5 - 1e-6 < r.lower_bound < -0.5 + 1.1 * c / 8 + 1e-6
+
+
+@pytest.mark.parametrize("eps", [0.0, 1e-14, 1e-18, 1e-30])
+def test_round_off_in_the_rows_is_no_right_hand_side(eps):
+    """What is left of zeros in the constraint rows does not refuse a step.
+
+    A back-solve is held to its constraint rows relative to their right-hand
+    side. One of 1e-18, beside a gradient of order one, is no scale to hold it
+    to: a solution good to round-off was refused. The other branch, a right-hand
+    side of the rows' own, is every step in the tests above.
+    """
+    A = np.array([[1.0, 2.0, 0.0, -1.0], [0.0, 1e-3, 3e-3, 1e-3]])
+    Q = np.array([1.0, 20.0, 0.3, 500.0])
+    c = np.array([1.0, -2.0, 0.5, 0.1])
+
+    class Model:
+        def objective(self, x):
+            return 0.5 * x @ (Q * x) + c @ x
+
+        def gradient(self, x):
+            return Q * x + c
+
+        def constraints(self, x):
+            return A @ x
+
+        def jacobian(self, x):
+            return A.ravel()
+
+        def hessianstructure(self):
+            return np.arange(4), np.arange(4)
+
+        def hessian(self, x, lam, f):
+            return f * Q
+
+    b = A @ np.array([0.5, -0.2, 0.3, 0.1])
+    problem = pounce.Problem(
+        n=4, m=2, problem_obj=Model(), lb=[-5] * 4, ub=[5] * 4, cl=b, cu=b
+    )
+    problem.add_option("print_level", 0)
+    solver = pounce.Solver(problem)
+    solver.solve(np.zeros(4))
+    dim = solver.kkt_dim
+    rhs = np.zeros(dim)
+    rhs[:4] = [1.0, -1.0, 0.5, 2.0]
+    want = np.asarray(solver.kkt_solve(rhs))
+    rhs[4:] = eps * np.resize([1.0, -0.7, 0.4], dim - 4)
+    got = np.asarray(solver.kkt_solve(rhs))
+    assert np.abs(got - want).max() < 1e-9 * np.abs(want).max()
