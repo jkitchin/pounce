@@ -433,3 +433,92 @@ def test_projection_leaves_a_row_that_cannot_move():
     x, rep = pounce.project_to_feasible(Constant(), [1.0, 2.0], cl=[4.0], return_report=True)
     np.testing.assert_array_equal(x, [1.0, 2.0])
     assert not rep.accepted
+
+
+# --- when project_to_feasible may say that the rows are met (gh#1469) ---------
+
+class _Squares:
+    """Rows ``x_i^2``, scaled. The gradient of a row vanishes at ``x_i = 0``."""
+
+    def __init__(self, scale=1.0):
+        self.scale = scale
+
+    def constraints(self, x):
+        return self.scale * x * x
+
+    def jacobian(self, x):
+        return np.diag(2 * self.scale * x)
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+@pytest.mark.parametrize("row_tol", [None, 1e-9])
+def test_a_missed_row_with_a_zero_gradient_is_not_met(row_tol, scale):
+    # The first row cannot move from x0 = 0. The second converges, and that
+    # alone was reported as success.
+    x, rep = pounce.project_to_feasible(
+        _Squares(scale), [0.0, 1.5], cl=[scale] * 2, cu=[scale] * 2,
+        tol=1e-6, row_tol=row_tol, max_iter=20, return_report=True,
+    )
+    np.testing.assert_allclose(x, [0.0, 1.0], atol=1e-5)
+    assert rep.violation_final == pytest.approx(scale)
+    assert rep.termination != "violation below tolerance"
+
+
+def test_a_met_row_with_a_zero_gradient_does_not_block_success():
+    # The other branch: the row that cannot move holds already.
+    x, rep = pounce.project_to_feasible(
+        _Squares(), [0.0, 1.5], cl=[0.0, 1.0], cu=[0.0, 1.0],
+        tol=1e-6, max_iter=20, return_report=True,
+    )
+    np.testing.assert_allclose(x, [0.0, 1.0], atol=1e-5)
+    assert rep.termination == "violation below tolerance"
+
+
+@pytest.mark.parametrize("row_tol, met", [(None, False), (1e-9, False), (1e-7, True)])
+def test_row_tol_decides_for_a_row_with_a_zero_gradient(row_tol, met):
+    # The first row is missed by 1e-8 and cannot move.
+    _, rep = pounce.project_to_feasible(
+        _Squares(), [0.0, 1.5], cl=[1e-8, 1.0], cu=[1e-8, 1.0],
+        tol=1e-6, row_tol=row_tol, max_iter=20, return_report=True,
+    )
+    assert (rep.termination == "violation below tolerance") == met
+
+
+class _Product:
+    def constraints(self, x):
+        return np.array([x[0] * x[1]])
+
+    def jacobian(self, x):
+        return np.array([x[1], x[0]])
+
+
+def test_row_tol_bounds_the_violation_of_a_steep_row():
+    # Within 1e-6 of the curve relative to the size of x, and still off by 0.4.
+    kw = dict(cl=[1e6], cu=[1e6], tol=1e-6, max_iter=20, return_report=True)
+    x, loose = pounce.project_to_feasible(_Product(), [900.0, 1200.0], **kw)
+    assert loose.termination == "violation below tolerance"
+    assert loose.violation_final > 0.1
+
+    x, rep = pounce.project_to_feasible(_Product(), [900.0, 1200.0], row_tol=1e-6, **kw)
+    assert rep.termination == "violation below tolerance"
+    assert abs(x[0] * x[1] - 1e6) <= 1e-6
+    assert rep.iterations > loose.iterations
+
+
+def test_row_tol_does_not_loosen_tol():
+    # A flat row is within any row_tol from the start, but not within tol.
+    x, rep = pounce.project_to_feasible(
+        _Squares(1e-9), [2.0], cl=[1e-9], cu=[1e-9],
+        tol=1e-8, row_tol=1e-6, max_iter=20, return_report=True,
+    )
+    assert rep.termination == "violation below tolerance"
+    np.testing.assert_allclose(x, [1.0], rtol=1e-7)
+
+
+def test_row_tol_that_is_not_reached_is_not_success():
+    _, rep = pounce.project_to_feasible(
+        _Product(), [900.0, 1200.0], cl=[1e6], cu=[1e6],
+        tol=1e-6, row_tol=1e-6, max_iter=2, return_report=True,
+    )
+    assert rep.termination == "max_iter reached"
+    assert rep.violation_final > 1e-6

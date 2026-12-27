@@ -274,6 +274,7 @@ def project_to_feasible(
     cl=None,
     cu=None,
     tol: Optional[float] = None,
+    row_tol: Optional[float] = None,
     max_iter: int = 3,
     radius: Optional[float] = None,
     rho: float = 1e3,
@@ -336,7 +337,20 @@ def project_to_feasible(
 
     ``tol`` is the tolerance of the QP, and the repair stops once every row
     is within ``tol`` of being met, as a distance relative to the size of
-    ``x`` (default ``1e-10``).
+    ``x`` (default ``1e-10``). That does not bound the violation of a row in
+    its own units: a steep row can be close in ``x`` and still be missed by
+    much. A row that does not depend on ``x`` at the current point has no such
+    distance, and counts as met only when it holds exactly.
+
+    ``row_tol`` bounds the violation of every row as well, as an absolute
+    number in the units of that row. If it is given, the repair does not stop
+    at ``tol`` until every row is also within ``row_tol``, and a row that does
+    not depend on ``x`` is met when it is within ``row_tol``. Pass the
+    feasibility tolerance of a solver here, not as ``tol``.
+
+    Either way the repair can also end because ``max_iter`` is reached or no
+    step improves the point. ``ProjectionReport.termination`` is
+    ``"violation below tolerance"`` only when the tolerances were met.
 
     ``sigma`` defaults to ``1``, which makes the ``d``-term exactly the
     ``½‖x − x0‖²`` of a min-norm projection: when the linearization is
@@ -412,12 +426,11 @@ def project_to_feasible(
         report.accepted = True
         return (best_x, report) if return_report else best_x
 
-    def _distances(g, row_norm):
-        """How far each row is from being met, in the units of ``x``. A row
-        that does not depend on ``x`` here has no distance."""
-        v = np.maximum(np.maximum(g_l - g, g - g_u), 0.0)
-        return np.divide(v, row_norm, out=np.zeros(m), where=row_norm > 0)
+    def _misses(g):
+        """How far each row is from being met, in its own units."""
+        return np.maximum(np.maximum(g_l - g, g - g_u), 0.0)
 
+    stop_tol = tol if tol is not None else 1e-10
     x_size = float(np.linalg.norm(x, ord=np.inf))
     for _outer in range(max(1, int(max_iter))):
         report.iterations += 1
@@ -425,12 +438,16 @@ def project_to_feasible(
         report.n_jacobian_evals += 1
         row_norm = np.sqrt(np.asarray(abs(J).power(2).sum(axis=1)).ravel())
         x_norm = float(np.linalg.norm(x, ord=np.inf))
+        # Distance from `x` to each row. One that does not depend on `x` here
+        # has none, and must not set the unit.
+        moves = row_norm > 0
+        away = np.divide(_misses(g), row_norm, out=np.zeros(m), where=moves)
         # The QP is posed in the unit `unit` for `d` and `1 / w` for the rows.
         # Its steps, residuals and multipliers are then of order one, which is
         # what `rho` and the QP solver's own tolerances assume.
-        unit = float(np.max(_distances(g, row_norm))) or x_norm or 1.0
+        unit = float(np.max(away)) or x_norm or 1.0
         x_size = max(x_size, x_norm, unit)
-        w = 1.0 / np.where(row_norm > 0, row_norm * unit, np.maximum(np.abs(g), 1.0))
+        w = 1.0 / np.where(moves, row_norm * unit, np.maximum(np.abs(g), 1.0))
         delta = max(x_norm, 10.0 * unit) if radius is None else float(radius)
 
         # Elastic column count: one p and one q per constrained row.
@@ -560,8 +577,13 @@ def project_to_feasible(
                 else "converged (no further improvement available)"
             )
             break
-        far = float(np.max(_distances(g, row_norm)))
-        if theta == 0.0 or 0.0 < far <= (tol if tol is not None else 1e-10) * x_size:
+        # Written without a division, so that a missed row with a zero gradient
+        # is not met, rather than at distance zero (gh#1469).
+        miss = _misses(g)
+        met = miss <= stop_tol * x_size * row_norm
+        if row_tol is not None:
+            met = (met | ~moves) & (miss <= row_tol)
+        if np.all(met):
             report.termination = "violation below tolerance"
             break
     else:
