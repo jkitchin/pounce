@@ -399,7 +399,8 @@ def _infeasible_parabolas(ladder):
                      "infeasibility_perturbed_start_retry",
                      "feral_increase_quality_retry",
                      "infeasibility_saddle_escape_retry",
-                     "infeasibility_presolve_retry"):
+                     "infeasibility_presolve_retry",
+                     "step_computation_scaling_retry"):
             prob.add_option(rung, "no")
     _x, info = prob.solve(x0=np.array([0.5, 0.3]))
     return info

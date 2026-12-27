@@ -20,8 +20,8 @@
 //! Two things the CLI's inlined version did not have to get right, and a
 //! library one does:
 //!
-//! * **Options are restored.** Each rung writes `feral_scaling`, `mu_strategy`
-//!   and `start_point_perturbation` into the live options list. The CLI could
+//! * **Options are restored.** The rungs write `feral_scaling`, `mu_strategy`,
+//!   `start_point_perturbation` and others into the live options list. The CLI could
 //!   leave them there because the process was about to exit; a `Problem` that
 //!   gets solved twice cannot, or the second solve silently inherits rung 3's
 //!   displaced start. Restored to *set-ness*, not to a value: writing back a
@@ -295,6 +295,11 @@ pub fn run_second_opinion_ladder(
         None
     };
     avail.baseline_saddle_escape_found = saddle_escape.is_some();
+    // So is rung 7's: whether the scaling would change anything.
+    avail.curvature_scaling_applies = avail.curvature_scaling_applies
+        && avail.curvature_scaling_retry_enabled
+        && trigger == SecondOpinionTrigger::StepComputationError
+        && app.curvature_scaling_acts(&tnlp);
     // The presolve probe below is gated on rung 6's own switch.
     let presolve_probe_enabled = avail.presolve_retry_enabled;
     let mut rungs = second_opinion_rungs(avail);
@@ -995,6 +1000,7 @@ struct OptionSnapshot {
     /// caller never touched would pin it against a future default change,
     /// which is the same class of bug the `mu_strategy` note above records.
     feral_increase_quality: Option<bool>,
+    hessian_diagonal_scaling: Option<String>,
 }
 
 impl OptionSnapshot {
@@ -1016,10 +1022,11 @@ impl OptionSnapshot {
                 .get_bool_value("feral_increase_quality", "")
                 .ok()
                 .and_then(|(v, found)| found.then_some(v)),
+            hessian_diagonal_scaling: string_if_set("hessian_diagonal_scaling"),
         }
     }
 
-    /// Restore the four knobs to the baseline's **set-ness**, not merely
+    /// Restore the five knobs to the baseline's **set-ness**, not merely
     /// its values: a knob the caller left unset is `unset_value`d, never
     /// written back as whatever it resolved to. Called before every rung
     /// as well as once at the end, so `&self`.
@@ -1055,6 +1062,14 @@ impl OptionSnapshot {
             }
             None => {
                 opts.unset_value("feral_increase_quality");
+            }
+        }
+        match &self.hessian_diagonal_scaling {
+            Some(v) => {
+                let _ = opts.set_string_value("hessian_diagonal_scaling", v, true, true);
+            }
+            None => {
+                opts.unset_value("hessian_diagonal_scaling");
             }
         }
     }
@@ -1580,6 +1595,8 @@ mod tests {
             baseline_saddle_escape_found: false,
             presolve_retry_enabled: false,
             already_presolved: false,
+            curvature_scaling_retry_enabled: false,
+            curvature_scaling_applies: true,
             baseline_scaling: Some("auto"),
         });
         assert_eq!(rungs.len(), 3, "{:?}", rung_labels(&rungs));
@@ -1640,6 +1657,8 @@ mod tests {
             baseline_saddle_escape_found: false,
             presolve_retry_enabled: false,
             already_presolved: false,
+            curvature_scaling_retry_enabled: false,
+            curvature_scaling_applies: true,
             baseline_scaling: Some("auto"),
         });
         assert_eq!(rungs.len(), 2, "{:?}", rung_labels(&rungs));
@@ -1684,6 +1703,30 @@ mod tests {
             ),
             "the ladder left feral_increase_quality set"
         );
+    }
+
+    /// Rung 7's knob is undone to what the caller had: unset, or their value.
+    #[test]
+    fn the_curvature_scaling_knob_is_restored() {
+        for set in [None, Some("no")] {
+            let mut app = IpoptApplication::new();
+            if let Some(v) = set {
+                app.options_mut()
+                    .set_string_value("hessian_diagonal_scaling", v, true, true)
+                    .unwrap();
+            }
+            let baseline = OptionSnapshot::take(&app);
+            app.options_mut()
+                .read_from_str("hessian_diagonal_scaling yes\n", true)
+                .unwrap();
+            baseline.apply(&mut app);
+            let (value, found) = app
+                .options()
+                .get_string_value("hessian_diagonal_scaling", "")
+                .unwrap();
+            assert_eq!(found, set.is_some());
+            assert_eq!(value, set.unwrap_or("auto"));
+        }
     }
 
     fn rung_labels(

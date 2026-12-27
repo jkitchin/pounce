@@ -2406,13 +2406,19 @@ impl IpoptApplication {
         let Some((threshold, small, constant)) = self.hessian_diag_settings(&tnlp) else {
             return tnlp;
         };
-        let Some(plan) = pounce_nlp::scaling_tnlp::hessian_diagonal_scaling(
-            &tnlp,
-            threshold,
-            small,
-            self.user_obj_scaling_factor(),
-            constant,
-        ) else {
+        let user_factor = self.user_obj_scaling_factor();
+        let plan = if self.hessian_diag_always() {
+            pounce_nlp::scaling_tnlp::curvature_units(&tnlp, user_factor, constant)
+        } else {
+            pounce_nlp::scaling_tnlp::hessian_diagonal_scaling(
+                &tnlp,
+                threshold,
+                small,
+                user_factor,
+                constant,
+            )
+        };
+        let Some(plan) = plan else {
             return tnlp;
         };
         // Under limited-memory the step comes from the quasi-Newton matrix,
@@ -2431,12 +2437,13 @@ impl IpoptApplication {
             self.hessian_diag_obj_factor.set(Some(plan.obj_factor));
             *self.hessian_diag_note.borrow_mut() = Some(format!(
                 "hessian_diagonal_scaling: the objective Hessian diagonal spans \
-                 {:.2e} near the starting point (threshold \
-                 hessian_diagonal_scaling_span = {:.0e}); solving with the \
+                 {:.2e} near the starting point ({}); solving with the \
                  objective scaled by {:.2e}. No diagonal entry is negative, so \
                  under hessian_approximation=limited-memory the per-variable \
                  factors are not applied.",
-                plan.span, threshold, plan.obj_factor
+                plan.span,
+                self.hessian_diag_trigger(threshold),
+                plan.obj_factor
             ));
             return tnlp;
         }
@@ -2444,7 +2451,9 @@ impl IpoptApplication {
     }
 
     /// `(span threshold, smallest curvature)` for the gh#1405 decision, or
-    /// `None` when `hessian_diagonal_scaling` is off for this solve.
+    /// `None` when `hessian_diagonal_scaling` is off for this solve. `yes`
+    /// reads as `auto`: its own rule ([`pounce_nlp::scaling_tnlp::curvature_units`])
+    /// is for the interior-point solve under `gradient-based` scaling.
     ///
     /// Public for `nlp_scaling_method=curvature-based`: its factors come from
     /// the `.nl` model, so the CLI applies the same thresholds there.
@@ -2454,7 +2463,7 @@ impl IpoptApplication {
             .get_string_value("hessian_diagonal_scaling", "")
             .map(|(v, _)| v)
             .unwrap_or_else(|_| "auto".to_string());
-        if mode != "auto" {
+        if mode == "no" {
             return None;
         }
         let threshold = self
@@ -2468,6 +2477,28 @@ impl IpoptApplication {
         // `hessian_diagonal_scaling` for the corpus measurements).
         let tol = self.user_tol();
         Some((threshold, HESSIAN_DIAG_SMALL_TOL_MULTIPLE * tol))
+    }
+
+    /// Whether `hessian_diagonal_scaling=yes` would change a solve of `tnlp`.
+    /// Costs two Hessian evaluations.
+    pub fn curvature_scaling_acts(&self, tnlp: &Rc<RefCell<dyn TNLP>>) -> bool {
+        let factor = self.user_obj_scaling_factor();
+        pounce_nlp::scaling_tnlp::curvature_units(tnlp, factor, false).is_some()
+    }
+
+    /// Whether `hessian_diagonal_scaling=yes` is set.
+    fn hessian_diag_always(&self) -> bool {
+        self.options
+            .get_string_value("hessian_diagonal_scaling", "")
+            .is_ok_and(|(v, _)| v == "yes")
+    }
+
+    /// What made `hessian_diagonal_scaling` act, for its note.
+    fn hessian_diag_trigger(&self, threshold: Number) -> String {
+        if self.hessian_diag_always() {
+            return "hessian_diagonal_scaling=yes".to_string();
+        }
+        format!("threshold hessian_diagonal_scaling_span = {threshold:.0e}")
     }
 
     /// `(span threshold, smallest curvature, Hessian is constant)` for the
@@ -2515,10 +2546,11 @@ impl IpoptApplication {
                 self.hessian_diag_obj_factor.set(Some(plan.obj_factor));
                 *self.hessian_diag_note.borrow_mut() = Some(format!(
                     "hessian_diagonal_scaling: the objective Hessian diagonal spans \
-                     {:.2e} near the starting point (threshold \
-                     hessian_diagonal_scaling_span = {:.0e}); solving with the \
+                     {:.2e} near the starting point ({}); solving with the \
                      objective scaled by {:.2e} and per-variable factors.",
-                    plan.span, threshold, plan.obj_factor
+                    plan.span,
+                    self.hessian_diag_trigger(threshold),
+                    plan.obj_factor
                 ));
                 wrapped
             }

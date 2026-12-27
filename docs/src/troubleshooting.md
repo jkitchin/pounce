@@ -373,6 +373,14 @@ point, which makes it a different sub-problem. Note that this is **not** a
 budget exit — a restoration failure typically stops far short of `max_iter`,
 so "give it more iterations" is not the available answer.
 
+`Error_In_Step_Computation` reaches `mu_strategy=adaptive` and then
+`hessian_diagonal_scaling=yes`. The KKT system could not be solved for a usable
+step, which is what variables in very different units lead to: the default
+scaling changes rows and the objective, not variables. Over about 12,700 small
+random models with a unit between `1e-4` and `1e4` for each variable, 34 ended
+this way; the first of the two recovers 11 and the second the other 23. It is
+skipped if you set `hessian_diagonal_scaling` yourself.
+
 `Maximum_Iterations_Exceeded` reaches **rung 4 only**, and only when the solve
 actually escalated its factorization. A budget exit is normally not evidence of
 anything except a small budget, and the honest answer to it is a bigger budget,
@@ -423,6 +431,7 @@ you are reading a log:
 | `start_point_perturbation=1e-2` | `infeasibility_perturbed_start_retry` | where the trajectory starts |
 | `feral_increase_quality=no` | `feral_increase_quality_retry` | whether a stalled factorization was allowed to reroute the trajectory |
 | `presolve=yes` | `infeasibility_presolve_retry` | the model the interior point sees: presolve's derived bounds and reduced rows |
+| `hessian_diagonal_scaling=yes` | `step_computation_scaling_retry` | the units of the variables: each is scaled by its objective curvature |
 
 Only rung 3 moves the starting point, and only by a small deterministic
 displacement (`1e-2·(1 + |xᵢ|)`, clipped inside the bounds). That restores rank
@@ -671,7 +680,7 @@ Things worth knowing:
 #### The ladder is not a CLI feature
 
 Every ordinary single-solve entry point runs it, on by default and with
-the same four options: the CLI, the Python `Problem.solve`, the C
+the same options: the CLI, the Python `Problem.solve`, the C
 `IpoptSolve`, and the `pounce-rs` builder. If you drive POUNCE from a
 modelling layer you are, if anything, the caller who needs it most — an
 uninitialized decision variable reaches the solver as a zero, and the
@@ -693,7 +702,10 @@ they will. If you want the ladder's starting point *and* sensitivity
 about it, run `solve` first, then pass the `x` it returns back into
 `solve_with_sens` as `x0` — that makes the choice of base point explicit
 and reproducible, which is what sensitivity analysis wants anyway.
-`info["second_opinion"]` is always `None` from `solve_with_sens`.
+`info["second_opinion"]` is always `None` from `solve_with_sens`, and from a
+`pounce.Solver` session, which has no ladder for the same reason. If `solve`
+needed a rung, set the option in `info["second_opinion"]["promoted_by"]` on the
+sensitivity solve too.
 
 From Python, what the ladder did comes back in the info dict:
 

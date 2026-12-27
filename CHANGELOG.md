@@ -394,6 +394,12 @@ changes.
   smaller numbers than the Hessian. The error of the back-solve in those rows
   was hidden by the other rows, and a step could be wrong by a factor of 1e6
   with no warning.
+- A nonlinear model whose variables are in very different units is solved again
+  with each variable scaled by its curvature when the first solve ends in
+  `Error_In_Step_Computation`. Of about 12,700 small random models 34 ended so;
+  `mu_strategy=adaptive`, already tried, recovers 11 and this the other 23.
+  `step_computation_scaling_retry=no` turns it off, and
+  `hessian_diagonal_scaling=yes` scales this way from the start.
 - The direct driver (`qp_hsde=no`) reports an infeasible LP or QP as infeasible.
   About 1 in 80 small ones came back `dual_infeasible` (unbounded), and a few
   ended in `numerical_failure`: it did not check that a feasible point exists
