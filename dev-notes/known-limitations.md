@@ -3082,3 +3082,46 @@ In `issue_1450_change_of_variables.rs`, add `mode="linear"` at `(0.2, 2)`
 and `(0.2, 4)` to the corrected leg for the second item, and `COOLING` at
 `+1` under `Mode::Path` to
 `a_process_model_is_corrected_onto_the_resolve_in_any_units` for the third.
+
+## Convex solver: a tiny row of round numbers may be data or rounding
+
+### What is wrong
+
+A combination of rows less itself leaves a row of size `1e-17` beside rows of
+size one. A model in very mixed units has such rows too, and they are data. What
+a cancellation leaves is the exact difference of two nearly equal numbers. It has
+few significant bits, and multiplied by a number since, its entries are in ratios
+of small whole numbers. A row 13 decades below its columns' largest numbers that
+shows either is cleared before any engine or presolve sees it
+(`without_rows_left_over` in `crates/pounce-convex/src/units.rs`).
+
+`1.5e-15·x₁ ≤ 2.5e-15·x₂` is data that shows the second, and so does any tiny row
+with a single number in it. Nothing in the model tells these from a remainder.
+Up to `1e-14` they are cleared, so a row of data is ignored. Between `1e-14` and
+`1e-8` (`Units::doubtful_rows`) the solve in the caller's units goes first. If its
+point satisfies the row in units of its own the re-solve holds it, else not, and
+"infeasible" from it stands. Presolve makes no reductions in such a model.
+
+### How big
+
+Only for data in round numbers, or in rows of one number, that is also 13 decades
+below everything else in its columns. Of 1800 random LPs and QPs with every
+variable, row and the objective in units of its own, 4 to 9 decades each way, none
+has a wrong optimum.
+
+### Workaround
+
+Write the row in larger units.
+
+### What was tried
+
+Judging by size alone, which went wrong in both directions: as rounding, 17 of 60
+rows of data were not held; as data, a cancelled row fixed a variable at the ratio
+of two roundings.
+
+### How to tell whether a fix works
+
+`rows_of_the_size_of_rounding` with coefficients of two digits and a row unit of
+`1e-15`, together with `rows_that_cancelled_say_nothing` and
+`a_multiple_of_a_cancelled_row_says_nothing`
+(`crates/pounce-convex/tests/mixed_units.rs`).

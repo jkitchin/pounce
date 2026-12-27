@@ -532,8 +532,16 @@ the solve failed, the problem is solved again in those units and the answer
 converted back. The multipliers come back in the model's units, and the
 residuals of the returned point are those of the model as given. An LP or QP the
 interior-point method reports `optimal` meets `tol` in them as well, up to
-rounding. A `max_iter`
-you set is for all these solves together.
+rounding. The default `max_iter` of 200 is for each of these solves; any other
+value is for all of them together.
+
+Not every size is a unit. Subtracting rows that should cancel leaves one of size
+`1e-17`, which says nothing about the model. The numbers in it have only a few
+significant bits, or are in ratios of small whole numbers. A row recognized by
+that, more than 13 decades below its columns' largest numbers, is ignored by every
+engine and by presolve. Any other row that small is data and is held. Data in
+round numbers that is this small can be taken for a remainder
+(`dev-notes/known-limitations.md`); write it in larger units.
 
 ## Presolve (PaPILO-inspired)
 
