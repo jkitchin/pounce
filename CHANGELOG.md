@@ -422,6 +422,12 @@ changes.
 - A warm start of a problem in which every variable is fixed is answered. It
   panicked.
 - `JaxProblem.close()` returns once the threads of a factorization it held are gone.
+- A nonlinear solve no longer factors one singular matrix again and again. When
+  the search for the right perturbation of a singular KKT system had been given
+  up, a second singular matrix at the same iterate got the perturbation it had
+  before, so only a time limit ended the solve. The perturbation grows now. A
+  debug build panicked there, and also with `perturb_always_cd=yes` when the
+  first matrix of an iterate was singular.
 
 ## [0.24.1] - 2026-12-23
 
