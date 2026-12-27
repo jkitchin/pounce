@@ -346,6 +346,54 @@ changes.
 - `mu_max` now caps the barrier parameter under `mu_strategy=adaptive`. The
   option was accepted and then ignored. Solves that do not set it are
   unchanged.
+- LP, QP and cone problems whose numbers are far from ordinary in size are solved
+  correctly. `tol` is a residual in the units of the model, so rows of 1e-9 or a
+  mix of large and small units gave `optimal` at a point 10% off, and models
+  that have an answer came back infeasible or unbounded. An answer is now
+  checked in units read off the problem's own data, and where it fails there
+  the problem is solved again in those units. This covers `solve_qp`, `solve_socp`,
+  `sos_minimize`, the active-set QP engine and its session, and the CLI. A
+  problem whose answer holds is solved as before.
+- An unbounded LP or QP is reported unbounded also when round-off gives its
+  direction a slight curvature. Both QP engines ended in `numerical_failure` or at
+  the iteration limit.
+- `sos_minimize` returned a bound above the minimum, or failed, for a polynomial in
+  small or large units.
+- `find_minima`, `find_critical_points`, `find_saddles` and `reaction_network` work in
+  any units. In SI units on the atomic scale every point of the box met their
+  tolerances, and slopes and saddles were returned as minima. The box and the
+  slopes on it now set the units of the search. `psd_tol` has no fixed default
+  any more: `None` means 1e-6 in those units.
+- Complementarity pairs whose two sides are both small in the model's units are
+  complementary in the answer. A product of 1e-9 passed the test with each side
+  at a third of its size, and the objective was that of the problem without the
+  pair. Such a model is now solved again in units of its pairs' size. So is one
+  whose boxes show sizes far from 1, when its answer is not strongly stationary
+  in units of those sizes: the certificate had passed points that are not
+  stationary at all.
+- A nonlinear solve notices when its objective is small beside its variables, one
+  of which is in much larger numbers than the others, and re-solves as it does
+  for a small gradient. The answer was off by up to 1e-2 of a variable's size.
+  The re-solve is also no longer declined over a constraint violation that is
+  well within `tol`, and no longer scales up an objective that
+  `hessian_diagonal_scaling` had already scaled.
+- Sensitivity steps of a nonlinear solve are right when the constraints are in much
+  smaller numbers than the Hessian. The error of the back-solve in those rows
+  was hidden by the other rows, and a step could be wrong by a factor of 1e6
+  with no warning.
+- `QpSensitivity` gives the same derivative in every system of units, also when the
+  units within one model differ by up to 18 decades.
+- `curve_fit` and `curve_fit_minima` no longer spend thousands of iterations at a fit
+  with large residuals. The Gauss-Newton matrix they iterated with leaves out most
+  of the curvature there. They go on with the exact Hessian; a search that took 37 s
+  takes 0.6 s. Fits that converged within 100 iterations are unchanged.
+- `curve_fit_minima` no longer returns saddles of the sum of squares as fits.
+- `minimize` takes `args`, bounds and constraints in every form SciPy's does, and works
+  out the sparsity pattern of a sparse constraint Jacobian from more than the
+  start, where an entry can happen to be zero.
+- A warm start of a problem in which every variable is fixed is answered. It
+  panicked.
+- `JaxProblem.close()` returns once the threads of a factorization it held are gone.
 
 ## [0.24.1] - 2026-12-23
 

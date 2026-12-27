@@ -516,11 +516,14 @@ populations are recorded at their definitions rather than left as round
 numbers — the first value tried for the dual-ray test refused two of four
 correct solutions.
 
-What remains absolute is the solve itself. `tol` is compared with residuals in
-the model's own units, so a cone whose rows are of size `1e-9` can be reported
-`Optimal` at a point that is 10% off, and a derivative taken there is a
-derivative at that point. Write such a model in units that make its numbers
-ordinary, or tighten `tol`.
+The solve does not depend on the units either. `tol` is compared with residuals
+in the model's own units, in which a cone whose rows are of size `1e-9` meets it
+at a point that is 10% off. So an answer is also checked in the problem's
+*natural* units, the ones in which its coefficients, right-hand sides and bounds
+are as close to 1 as they can all be. If it does not hold there, or the solve
+failed, the problem is solved again in those units and the answer converted
+back. The multipliers come back in the model's units, and the residuals of the
+returned point are those of the model as given.
 
 For the NLP arm's much larger sensitivity surface — fix-relax and path modes,
 the directional decision at a kink, the corrector, activity classification,
