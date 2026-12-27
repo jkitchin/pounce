@@ -13,7 +13,8 @@
 use pounce_convex::cones::ConeSpec;
 use pounce_convex::ipm::{solve_qp_ipm, solve_socp_ipm};
 use pounce_convex::qp::{QpProblem, QpSolution, QpStatus, Triplet};
-use pounce_convex::{QpOptions, solve_qp_active_set};
+use pounce_convex::sensitivity::QpSensitivity;
+use pounce_convex::{ActiveSetSession, QpOptions, solve_qp_active_set};
 use pounce_feral::FeralSolverInterface;
 use pounce_linsol::SparseSymLinearSolverInterface;
 
@@ -166,6 +167,21 @@ impl Units {
             h: times(&p.h, &self.g),
             lb: times(&p.lb, &self.x),
             ub: times(&p.ub, &self.x),
+        }
+    }
+
+    /// `sol`, an answer of the problem in ordinary units, in these.
+    fn restate_answer(&self, sol: &QpSolution) -> QpSolution {
+        let times = |v: &[f64], u: &[f64]| v.iter().zip(u).map(|(v, u)| v * u).collect();
+        let duals = |v: &[f64], u: &[f64]| v.iter().zip(u).map(|(v, u)| v * self.f / u).collect();
+        QpSolution {
+            x: times(&sol.x, &self.x),
+            y: duals(&sol.y, &self.a),
+            z: duals(&sol.z, &self.g),
+            z_lb: duals(&sol.z_lb, &self.x),
+            z_ub: duals(&sol.z_ub, &self.x),
+            obj: sol.obj * self.f,
+            ..sol.clone()
         }
     }
 
@@ -439,5 +455,90 @@ fn a_direction_that_ends_far_away_is_no_ray() {
                 assert!(off < 1e-2, "{engine}: {:?}, not {want:?}", sol.x);
             }
         }
+    }
+}
+
+/// The derivative of the answer by the right-hand side of the equality, from
+/// the same answer in units spread over 18 decades within one model. The KKT
+/// matrix is scaled before it is factored, and a scaling that depends on where
+/// it starts lost the step of one model in a hundred.
+#[test]
+fn a_sensitivity_step_in_every_unit() {
+    for cone in [
+        ConeSpec::Nonneg(4),
+        ConeSpec::SecondOrder(4),
+        ConeSpec::Psd(3),
+        ConeSpec::Exponential,
+        ConeSpec::Power(0.4),
+    ] {
+        let cones = [cone];
+        let step = |p: &QpProblem, s: &QpSolution, by: f64| {
+            QpSensitivity::build_conic(p, &cones, s, &QpOptions::default(), 1e-7, backend)
+                .map(|mut q| (q.parametric_step(&[0], &[by]), q.ill_conditioned()))
+        };
+        let mut served = 0;
+        for seed in 0..40 {
+            let mut r = Rng::new(seed);
+            let p = model(&cones[0], &mut r);
+            let plain = conic(&p, &cones[0], 1e-9);
+            // A face the answer does not decide is refused in every unit.
+            let Ok((want, false)) = step(&p, &plain, 1.0) else {
+                continue;
+            };
+            served += 1;
+            let size = want.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for system in 0..10 {
+                let u = Units::random(&p, &cones[0], 9.0, &mut r);
+                let name = format!("{:?}, model {seed}, units {system}", cones[0]);
+                let (dx, _) = step(&u.restate(&p), &u.restate_answer(&plain), u.a[0])
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                let off = (dx.iter().zip(&u.x).zip(&want))
+                    .fold(0.0_f64, |m, ((d, x), w)| m.max((d / x - w).abs()));
+                assert!(off < 1e-3 * size, "{name}: off by {:e}", off / size);
+            }
+        }
+        assert!(served >= 20, "{:?}: only {served} models", cones[0]);
+    }
+}
+
+/// The active-set session, first cold and then from its last answer: a family
+/// of right-hand sides of one model, with variables of `1e8` beside rows of `1e-10`,
+/// and in units of its own for everything.
+#[test]
+fn a_session_in_every_unit() {
+    let cone = ConeSpec::Nonneg(4);
+    for system in ["small rows", "small objective", "mixed"] {
+        let mut reused = 0;
+        for seed in 0..25 {
+            let mut r = Rng::new(seed);
+            let p = model(&cone, &mut r);
+            let u = match system {
+                "mixed" => Units::random(&p, &cone, 6.0, &mut r),
+                _ => {
+                    let small = system == "small rows";
+                    let row = if small { 1e-10 } else { 1.0 };
+                    Units {
+                        x: vec![1e8; 5],
+                        a: vec![row],
+                        g: vec![row; 4],
+                        f: if small { 1.0 } else { 1e-12 },
+                    }
+                }
+            };
+            let mut session = ActiveSetSession::new(backend);
+            for k in 0..4 {
+                let mut q = p.clone();
+                q.b[0] += 0.02 * k as f64;
+                let want = conic(&q, &cone, 1e-10);
+                let sol = session.solve(&u.restate(&q));
+                let reuse = session.last_reuse();
+                let name = format!("{system}, model {seed}, step {k}, {reuse:?}");
+                assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+                let err = u.error(&sol, &want.x);
+                assert!(err < 1e-4, "{name}: x is off by {err:e} of its size");
+                reused += usize::from(reuse.is_warm());
+            }
+        }
+        assert!(reused >= 50, "{system}: only {reused} of 75 warm solves");
     }
 }
