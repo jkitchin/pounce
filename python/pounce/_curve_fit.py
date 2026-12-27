@@ -478,6 +478,77 @@ def _model_jac_fd(model: Callable, x: np.ndarray, p: np.ndarray) -> np.ndarray:
     return J
 
 
+def _residual_curvature(model, model_jac, jac_exact, x, p, c, h):
+    """``sum_k c_k d2f_k/dp2`` by differences with the steps ``h``: of the
+    Jacobian where that is exact, else of the model."""
+    S = np.zeros((p.size, p.size))
+    step = np.diag(h)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        if jac_exact:
+            for j in np.flatnonzero(h):
+                ahead, behind = (np.asarray(model_jac(x, p + e), dtype=float)
+                                 for e in (step[j], -step[j]))
+                S[:, j] = (ahead - behind).T @ c / (2.0 * h[j])
+            return 0.5 * (S + S.T)
+        mid = 2.0 * _to_array(model(x, p))
+
+        def second(e):
+            return float(c @ (_to_array(model(x, p + e))
+                              + _to_array(model(x, p - e)) - mid))
+
+        along = {}
+        for j in np.flatnonzero(h):
+            along[j] = second(step[j])
+            S[j, j] = along[j] / h[j] ** 2
+            for k in along:
+                if k != j:
+                    both = second(step[j] + step[k]) - along[j] - along[k]
+                    S[j, k] = S[k, j] = both / (2.0 * h[j] * h[k])
+    return S
+
+
+def _with_curvature(H, residual_curvature, p, data, jac_exact, lb, ub):
+    """The Hessian of the fit's objective at ``p``: the Gauss-Newton matrix
+    ``H`` and the term ``sum_k 2 rho'_k r_k w_k d2f_k/dp2`` that it leaves out.
+
+    With large residuals, far from a fit or at a minimum that fits badly, that
+    term is most of the curvature. An iteration on ``H`` alone then creeps, for
+    thousands of steps, and since ``H`` has no negative eigenvalue it takes a
+    saddle for a minimum.
+
+    A parameter is stepped by a fraction of the change that moves the curve by
+    its own size, ``sqrt(data)`` over the length of its Jacobian column, and
+    stays inside its bounds.
+    """
+    p = np.asarray(p, dtype=float)
+    # The optimal fraction for a first difference of the Jacobian, and for a
+    # second difference of the model.
+    fraction = np.finfo(float).eps ** (1.0 / 3.0 if jac_exact else 0.25)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        reach = np.sqrt(2.0 * data / np.diag(H))
+    h = fraction * np.minimum(
+        np.maximum(1.0, np.abs(p)), np.where(reach > 0.0, reach, np.inf))
+    if lb is not None:
+        lo, up = np.asarray(lb, float), np.asarray(ub, float)
+        h = np.minimum(h, 0.25 * np.maximum(up - lo, 0.0))
+        # Room for the step of each of two parameters at a time.
+        p = np.clip(p, lo + h, up - h)
+    S = residual_curvature(p, h)
+    if not np.all(np.isfinite(S)):
+        return H
+    full = H + S
+    # A negative eigenvalue within the error of the differences is none: the
+    # valley of a poorly determined parameter is no saddle.
+    scale = _column_scale(np.sqrt(np.abs(np.diag(H)) + np.abs(np.diag(S))))
+    values, vectors = np.linalg.eigh(full / np.outer(scale, scale))
+    noise = 1e-8 if jac_exact else 1e-6
+    within = (values < 0.0) & (values > -noise)
+    if np.any(within):
+        rows = vectors[:, within] * scale[:, None]
+        full = full - (rows * values[within]) @ rows.T
+    return full
+
+
 def _initial_guess(model, xdata, ydata, w, lb, ub, n, loss_fn, fs2):
     """Data-driven starting point used when ``p0`` is omitted.
 
@@ -562,6 +633,8 @@ class _FitProblem:
     objective: Callable
     gradient: Callable
     gn_hessian: Callable
+    # Adds what Gauss-Newton leaves out (see ``_with_curvature``).
+    hessian: Callable
     loss_fn: Callable
     loss_name: str
     is_robust: bool
@@ -748,6 +821,16 @@ def _build_fit_problem(
     def gn_hessian(p):
         return _evaluate(p)[2]
 
+    def residual_curvature(p, step):
+        r, _, rho1, _ = loss_terms(p)
+        return _residual_curvature(
+            model, model_jac, jac_exact, xdata, p, 2.0 * rho1 * r * w, step)
+
+    def hessian(p):
+        wy = w * ydata
+        return _with_curvature(
+            gn_hessian(p), residual_curvature, p, float(wy @ wy), jac_exact, lb, ub)
+
     # Probe constraints at the starting seed, not the origin, so a constraint
     # undefined at 0 but defined at p0 does not fail at build time (L47 —
     # mirrors _minimize.py passing x0).
@@ -758,7 +841,7 @@ def _build_fit_problem(
     return _FitProblem(
         f=f, model=model, model_jac=model_jac, residual=residual,
         objective=objective, gradient=gradient, gn_hessian=gn_hessian,
-        loss_fn=loss_fn, loss_name=loss_name, is_robust=is_robust, fs2=fs2,
+        hessian=hessian, loss_fn=loss_fn, loss_name=loss_name, is_robust=is_robust, fs2=fs2,
         w=w, sigma=sigma_arr, lb=lb, ub=ub, n=n, param_names=param_names,
         m_con=m_con, g_combined=g_combined, jac_combined=jac_combined,
         cl=cl, cu=cu, jac_exact=jac_exact, xdata=xdata, ydata=ydata,
@@ -942,8 +1025,12 @@ def _solve_fit(
 _OFFSET_TOL = 1e-4
 # The same where there is no residual to measure against: relative to the data.
 _EXACT_TOL = 1e-7
+_DEFAULT_MAX_ITER = 3000
 # Statuses that report a limit, and the option that sets it.
 _LIMIT_STATUS = {-1: "max_iter", -4: "max_cpu_time", -5: "max_wall_time"}
+# Iterations with the Gauss-Newton matrix before the exact Hessian takes over.
+# Where either converges it takes a few dozen.
+_STAGE_ITER = 100
 # Restarts in the fit's own units before the solver's verdict is let stand.
 _MAX_RESTARTS = 3
 
@@ -1048,7 +1135,7 @@ def _solve_fit_ipm(pr: _FitProblem, p0, options):
         code for code, limit in _LIMIT_STATUS.items() if limit in options)}
     for restarts_left in range(_MAX_RESTARTS, -1, -1):
         (popt, info, status, message, nit, solved, solver,
-         factor_ok) = _run_ipm(pr, start, options, units)
+         factor_ok) = _run_fit(pr, start, options, units)
         spent += nit
         tol = float(options.get("tol", 1e-8))
         if status == 1:
@@ -1098,21 +1185,55 @@ def _undetermined(pr: _FitProblem, p) -> bool:
     return False
 
 
-def _run_ipm(pr: _FitProblem, p0, options, units=None):
-    """One interior-point solve, in the fit's natural units or, given
+def _run_fit(pr: _FitProblem, p0, options, units=None):
+    """:func:`_run_ipm`, and where the Gauss-Newton matrix has not converged in
+    ``_STAGE_ITER`` iterations, on from there with the exact Hessian.
+
+    With a finite-difference Jacobian the gradient has an error of its own, and
+    a solve that has reached the minimum can miss the solver's tolerance for
+    the rest of ``max_iter``. Between stages the point is therefore judged as
+    :func:`_solve_fit_ipm` judges the last one."""
+    limit = int(options.get("max_iter", _DEFAULT_MAX_ITER))
+    start, hessian, spent = p0, None, 0
+    # Gauss-Newton, the exact Hessian, and that again for what is left.
+    for last in (False, False, True):
+        stage = limit - spent
+        if not last:
+            stage = min(stage, _STAGE_ITER)
+        run = _run_ipm(pr, start, {**options, "max_iter": stage}, units, hessian)
+        popt, info, status = run[:3]
+        spent += run[4]
+        if _LIMIT_STATUS.get(status) != "max_iter" or spent >= limit:
+            break
+        if not pr.jac_exact:
+            left = _objective_left(pr, popt, info, float(options.get("tol", 1e-8)))
+            if left is not None and left[0] <= 1.0:
+                break
+        hessian = pr.hessian
+        if pr.objective(popt) <= pr.objective(start):
+            start = popt
+    return run[:4] + (spent,) + run[5:]
+
+
+def _run_ipm(pr: _FitProblem, p0, options, units=None, hessian=None):
+    """One interior-point solve with ``hessian``, the Gauss-Newton matrix unless
+    given, in the fit's natural units or, given
     ``units = (c, L, R)``, for ``c*objective`` as a function of ``p/L`` under
     the constraints times ``R``. ``popt``, the objective, the constraints and
     the multipliers come back in natural units; the residual norms in ``info``
     are those of the problem solved. No factor is handed on from a solve in
-    other units."""
-    objective, gradient, gn_hessian = pr.objective, pr.gradient, pr.gn_hessian
+    other units, nor from one with another Hessian: the covariance is that of
+    Gauss-Newton."""
+    objective, gradient = pr.objective, pr.gradient
+    gauss_newton = hessian is None
+    natural = hessian = pr.gn_hessian if gauss_newton else hessian
     g_combined, jac_combined, lb, ub = pr.g_combined, pr.jac_combined, pr.lb, pr.ub
     cl, cu = pr.cl, pr.cu
     if units is not None:
         c, L, R = units
         objective = lambda z: c * pr.objective(L * z)
         gradient = lambda z: c * L * pr.gradient(L * z)
-        gn_hessian = lambda z: c * np.outer(L, L) * pr.gn_hessian(L * z)
+        hessian = lambda z: c * np.outer(L, L) * natural(L * z)
         if pr.m_con > 0:
             g_combined = lambda z: R * _to_array(pr.g_combined(L * z)).ravel()
             jac_combined = lambda z: (
@@ -1122,7 +1243,7 @@ def _run_ipm(pr: _FitProblem, p0, options, units=None):
         ub = None if ub is None else np.asarray(ub, float) / L
         p0 = p0 / L
     problem_obj = _make_problem_obj(
-        objective, gradient, gn_hessian, pr.n, pr.m_con, g_combined, jac_combined,
+        objective, gradient, hessian, pr.n, pr.m_con, g_combined, jac_combined,
     )
 
     from ._pounce import Problem
@@ -1184,7 +1305,8 @@ def _run_ipm(pr: _FitProblem, p0, options, units=None):
     # The converged factor is trustworthy when the derivatives that built it
     # were exact and the solve actually held a factor. (Scaling state no
     # longer enters: factor back-solves are scaling-corrected, pounce#128.)
-    factor_ok = bool(pr.jac_exact and solver.converged and units is None)
+    factor_ok = bool(
+        pr.jac_exact and solver.converged and units is None and gauss_newton)
     return (
         popt, info, status_code, str(info["status_msg"]),
         int(info["iter_count"]), success, solver, factor_ok,
@@ -1723,13 +1845,16 @@ class _StreamingClosures:
     cache hits.
     """
 
-    def __init__(self, data_source, model, model_jac, loss_fn, fs2, n):
+    def __init__(self, data_source, model, model_jac, loss_fn, fs2, n,
+                 jac_exact, lb, ub):
         self._src = data_source
         self._model = model
         self._model_jac = model_jac
         self._loss_fn = loss_fn
         self._fs2 = fs2
         self._n = n
+        self._jac_exact = jac_exact
+        self._lb, self._ub = lb, ub
         self._key = None
         self._pass: _StreamPass | None = None
 
@@ -1752,6 +1877,25 @@ class _StreamingClosures:
 
     def gn_hessian(self, p):
         return self._ensure(p).H
+
+    def residual_curvature(self, p, step):
+        S = np.zeros((self._n, self._n))
+        for batch in self._src():
+            xb, yb, wb = _unpack_batch(batch)
+            if yb.size == 0:
+                continue
+            r = (self._model(xb, p) - yb) * wb
+            _, rho1, _ = self._loss_fn((r * r) / self._fs2)
+            S += _residual_curvature(
+                self._model, self._model_jac, self._jac_exact, xb, p,
+                2.0 * rho1 * r * wb, step)
+        return S
+
+    def hessian(self, p):
+        sp = self._ensure(p)
+        return _with_curvature(
+            sp.H, self.residual_curvature, p, sp.sum_wy2, self._jac_exact,
+            self._lb, self._ub)
 
 
 def _stream_covariance(
@@ -1882,7 +2026,8 @@ def _build_streaming_fit_problem(
     probe_x, _probe_y, _ = _unpack_batch(first)
     model_jac, jac_exact, _ = _resolve_model_jac(f, model, jac, probe_x, p0)
 
-    closures = _StreamingClosures(data_source, model, model_jac, loss_fn, fs2, n)
+    closures = _StreamingClosures(
+        data_source, model, model_jac, loss_fn, fs2, n, jac_exact, lb, ub)
     # Probe constraints at the starting seed, not the origin (L47 — mirrors
     # _minimize.py passing x0).
     m_con, g_combined, jac_combined, cl, cu = _dense_constraints(
@@ -1892,7 +2037,7 @@ def _build_streaming_fit_problem(
     return _FitProblem(
         f=f, model=model, model_jac=model_jac, residual=None,
         objective=closures.objective, gradient=closures.gradient,
-        gn_hessian=closures.gn_hessian,
+        gn_hessian=closures.gn_hessian, hessian=closures.hessian,
         loss_fn=loss_fn, loss_name=loss_name, is_robust=is_robust, fs2=fs2,
         w=None, sigma=None, lb=lb, ub=ub, n=n, param_names=inferred,
         m_con=m_con, g_combined=g_combined, jac_combined=jac_combined,
@@ -2011,10 +2156,12 @@ def curve_fit_minima(
     then refines each into a full :class:`CurveFitResult` (covariance,
     confidence intervals, optional ``dpopt/ddata``).
 
-    The model Jacobian is reused as the search **gradient** and the
-    Gauss-Newton matrix as the search **Hessian**, which both sharpens the
-    basin escapes and lets ``find_minima`` certify each point as a true minimum
-    (rejecting saddles) before recording it.
+    The model Jacobian is reused as the search **gradient**, and the search
+    **Hessian** is the exact one: the Gauss-Newton matrix and the curvature of
+    the model itself, which is differenced from the Jacobian (from the model
+    where the Jacobian is a finite difference). Far from a good fit that second
+    part is what the local solves converge by, and without it the search could
+    not tell a saddle from a minimum before recording it.
 
     Finite ``bounds`` are strongly recommended: they define the box that
     ``find_minima`` samples / repels within. With the default unbounded box the
@@ -2078,7 +2225,7 @@ f_scale, jac, alpha, sensitivity, options
         prob.objective, prob.x0,
         method=method,
         jac=prob.gradient,
-        hess=prob.gn_hessian,
+        hess=prob.hessian,
         bounds=_minima_bounds(prob.bounds, prob.n),
         constraints=prob.constraints,
         n_minima=n_minima,
