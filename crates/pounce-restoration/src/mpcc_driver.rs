@@ -36,9 +36,9 @@ use pounce_algorithm::mpcc::{
     SCHOLTES_SCHEDULE, STAGES, StationarityClass, Strategy, TOUCHED_OPTIONS, accepts, answers,
     answers_agree, b_check_budget, branch_bounds, budgeted_max_iter, certify,
     check_b_stationarity_until, compared, complementarity_gap, converged, exact_stage_budget,
-    finish_budget, finish_drifted, kept_if_nothing_better, natural_residual, polish_class,
-    polish_objective_ok, polish_tightened, relaxation_slack, replaces_answer, skips_cold_solve,
-    warm_rung_max_iter, warm_start_assignments,
+    finish_budget, finish_drifted, kept_if_nothing_better, largest_product, natural_residual,
+    polish_class, polish_objective_ok, polish_tightened, relaxation_slack, replaces_answer,
+    skips_cold_solve, warm_rung_max_iter, warm_start_assignments,
 };
 use pounce_common::types::{Index, Number};
 use pounce_nlp::SolveStatistics;
@@ -403,71 +403,111 @@ pub fn solve_mpcc(
 /// Hands the model the answer a run ended with.
 type Forward = Box<dyn FnOnce()>;
 
-/// The run as the model states it, and where its answer is not complementary in
-/// units of the pairs' own size ([`pair_units`]) another one in those.
+/// The run as the model states it, and where its answer is not complementary and
+/// strongly stationary in units of the model's own sizes ([`pair_units`]) another
+/// one in those.
 ///
-/// The second needs a reason because the size of a side is often a guess. A
-/// start near zero is the usual one for the side that ends there.
+/// The second needs a reason because a size is often a guess: a start near zero
+/// is the usual one for the side that ends there. Where the pairs are of ordinary
+/// size ([`PairUnits::small`] is false) it also needs sizes that are known, and
+/// its answer has to hold as the model states it too.
 fn solve_in_pair_units(
     app: &mut IpoptApplication,
     inner: Rc<RefCell<dyn TNLP>>,
     pairs: Vec<ComplementarityPair>,
     report: &mut dyn FnMut(&str),
 ) -> Result<MpccOutcome, String> {
-    let units = pair_units(&inner, &pairs);
-    let given = solve_mpcc_on_run_clock(app, Rc::clone(&inner), pairs.clone(), report);
-    let Some((units, info, known)) = units else {
-        return given.map(|(out, forward)| {
-            forward();
-            out
-        });
-    };
-    let scaled: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(UnitsTnlp::new(
-        Rc::clone(&inner),
-        units.clone(),
-        &info,
-    )));
-    let grounds = |out: &MpccOutcome| match out.reported {
-        Reported::Answer(_) => 3,
-        Reported::WeakFallback(_) => 2,
-        Reported::FeasibleUncertified(_) => 1,
-        Reported::Verdict => 0,
-    };
-    let complementary = |out: &MpccOutcome| {
-        let tol = 1e-8;
-        model_at(&scaled, &units.enter(&out.x), 1.0)
-            .and_then(|at| natural_residual(&at.input(&pairs, tol, tol)))
-            .is_some_and(|(residual, _)| residual <= PAIR_RESIDUAL)
-    };
-    let (given, forward) = given?;
-    let stands = if complementary(&given) {
-        grounds(&given)
-    } else {
-        0
-    };
+    let sizes = pair_units(&inner, &pairs);
+    let (given, forward) = solve_mpcc_on_run_clock(app, Rc::clone(&inner), pairs.clone(), report)?;
+    let sense = app
+        .options()
+        .get_numeric_value("obj_scaling_factor", "")
+        .map_or(1.0, |(v, _)| if v < 0.0 { -1.0 } else { 1.0 });
     let halted = matches!(
         given.status,
         ApplicationReturnStatus::UserRequestedStop
             | ApplicationReturnStatus::MaximumCpuTimeExceeded
             | ApplicationReturnStatus::MaximumWallTimeExceeded
     );
+    let grounds = |out: &MpccOutcome| match out.reported {
+        Reported::Answer(_) => 3,
+        Reported::WeakFallback(_) => 2,
+        Reported::FeasibleUncertified(_) => 1,
+        Reported::Verdict => 0,
+    };
+    let Some(sizes) = sizes
+        .filter(|s| !halted && given.x.len() == s.start.len())
+        .filter(|s| s.small || (s.known && grounds(&given) > 0))
+        .and_then(|s| s.with_objective(&inner, &given.x))
+    else {
+        forward();
+        return Ok(given);
+    };
+    let units = &sizes.units;
+    let scaled: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(UnitsTnlp::new(
+        Rc::clone(&inner),
+        units.clone(),
+        &sizes.info,
+    )));
+    // The grounds the certificate gives at `x`, and the largest product.
+    let judged = |model: &Rc<RefCell<dyn TNLP>>, x: &[Number]| {
+        let Some(at) = model_at(model, x, sense) else {
+            return (0, Number::NAN);
+        };
+        let at = at.input(&pairs, 1e-8, 1e-4);
+        let most = match certify(&at).class {
+            StationarityClass::S | StationarityClass::NotSearched => 3,
+            StationarityClass::W => 2,
+            StationarityClass::None => 1,
+        };
+        (most, largest_product(&at))
+    };
+    // The grounds that are left when the answer is judged in units of the sizes.
+    let stands = match judged(&scaled, &units.enter(&given.x)) {
+        (most, product) if product <= PAIR_PRODUCT => grounds(&given).min(most),
+        _ => 0,
+    };
+    let enough = if sizes.small { 3 } else { grounds(&given) };
     // A solve that failed, unlike one that ended off the pairs, says nothing
     // about units. It takes sizes that are known.
-    if stands == 3 || halted || (!known && grounds(&given) == 0) {
+    if stands >= enough || (!sizes.known && grounds(&given) == 0) {
         forward();
         return Ok(given);
     }
-    report(
-        "pounce: complementarity: no answer that is complementary beside the size of the pairs' \
-         sides, which is far from 1 in the model's units; solving again in units of that size.",
-    );
-    let (mut out, forward) = match solve_mpcc_on_run_clock(app, scaled, pairs, report) {
-        Ok((mut own, own_forward)) if grounds(&own) > stands => {
-            leave_units(&mut own, &units, &inner);
+    let objective = match units.f {
+        1.0 => String::new(),
+        f => format!(" Objective values from here on are {f:e} times the model's."),
+    };
+    report(&format!(
+        "pounce: complementarity: the sizes of the model's variables, rows and objective are far \
+         from 1, and the answer is not complementary and strongly stationary in units of those \
+         sizes; solving again in them.{objective}",
+    ));
+    // An answer that is none in these units gives way to a failure found in them.
+    let misled = sizes.small && stands == 0 && grounds(&given) > 0;
+    let better = |own: &MpccOutcome| {
+        if grounds(own) <= stands || sizes.small {
+            return grounds(own) > stands;
+        }
+        // Where one side is far smaller than another the model's units can read a
+        // pair as biactive that is not, and the answer as weakly stationary.
+        let holds = judged(&inner, &units.leave(&own.x)).0;
+        let own_f = units.objective(own.statistics.final_objective);
+        let lower = sense * own_f < sense * given.statistics.final_objective;
+        holds >= grounds(&given) || (holds == 2 && lower)
+    };
+    let (mut out, forward) = match solve_mpcc_on_run_clock(app, scaled, pairs.clone(), report) {
+        Ok((mut own, own_forward)) if misled || better(&own) => {
+            leave_units(&mut own, units, &inner);
             own.solves.splice(0..0, given.solves);
             (own, own_forward)
         }
         Ok((own, _)) => {
+            report(&format!(
+                "pounce: complementarity: the answer in those units is no better ({:?}, {:?}); \
+                 keeping the first one.",
+                own.status, own.reported,
+            ));
             let mut given = given;
             given.solves.extend(own.solves);
             (given, forward)
@@ -483,12 +523,56 @@ fn solve_in_pair_units(
 /// left alone ([`pair_units`]).
 const PAIR_PRODUCT_MIN: Number = 1e-2;
 const PAIR_SIDE_MIN: Number = 1e-3;
-/// How far from zero the smaller side of a pair may be, in units of its size.
-const PAIR_RESIDUAL: Number = 1e-4;
+/// The largest product an answer may have in units of the pairs' sides: ten
+/// times the last `τ`.
+const PAIR_PRODUCT: Number = 1e-7;
+
+/// Units this near to 1, in powers of two, say nothing the caller's do not.
+const NEAR_ONE: Number = 7.0;
+
+/// What a model's variables and rows are measured in ([`pair_units`]).
+struct PairUnits {
+    units: Units,
+    info: NlpInfo,
+    /// The product of a pair is small because of what its two sides are measured
+    /// in.
+    small: bool,
+    /// Every size of a side came from a box.
+    known: bool,
+    /// The start, in the model's units.
+    start: Vec<Number>,
+}
+
+impl PairUnits {
+    /// The same with a unit for the objective: the largest it changes by over the
+    /// size of one variable, at the start or at `x`. `None` if every unit is near
+    /// 1 and the pairs are not small.
+    ///
+    /// The certificate reads its residual against the largest entry of the whole
+    /// model, but no less than 1. An objective of `1e-4` on lengths in
+    /// millimetres passed as strongly stationary away from any stationary point.
+    fn with_objective(mut self, inner: &Rc<RefCell<dyn TNLP>>, x: &[Number]) -> Option<Self> {
+        let mut most = 0.0_f64;
+        for at in [&self.start[..], x] {
+            if let Some(m) = model_at(inner, at, 1.0) {
+                most = (m.grad_f.iter().zip(&self.units.x))
+                    .map(|(g, u)| (g * u).abs())
+                    .filter(|t| t.is_finite())
+                    .fold(most, Number::max);
+            }
+        }
+        if most > 0.0 {
+            self.units.f = power_of_two(1.0 / most);
+        }
+        let units = &self.units;
+        let far = |v: &Number| v.log2().abs() > NEAR_ONE;
+        let any = units.x.iter().any(far) || units.g.iter().any(far) || far(&units.f);
+        (self.small || any).then_some(self)
+    }
+}
 
 /// Units for every variable and row, a side of a pair or not: which of them are
-/// at a bound is decided by absolute numbers too. `None` unless the product of a
-/// pair is small because of what its two sides are measured in.
+/// at a bound is decided by absolute numbers too.
 ///
 /// Whether a pair is complementary is decided by its product against absolute
 /// numbers (the last `τ` is `1e-8`), and whether it is nearly biactive by the
@@ -497,12 +581,8 @@ const PAIR_RESIDUAL: Number = 1e-4;
 /// a tenth of its size.
 ///
 /// A variable is sized by its box, else by its start; a row by its terms at the
-/// start. One that shows no size there keeps the caller's unit. The last value
-/// says whether every size came from a box.
-fn pair_units(
-    inner: &Rc<RefCell<dyn TNLP>>,
-    pairs: &[ComplementarityPair],
-) -> Option<(Units, NlpInfo, bool)> {
+/// start. One that shows no size there keeps the caller's unit.
+fn pair_units(inner: &Rc<RefCell<dyn TNLP>>, pairs: &[ComplementarityPair]) -> Option<PairUnits> {
     let mut t = inner.borrow_mut();
     let info = t.get_nlp_info()?;
     let (n, m, nnz) = (info.n as usize, info.m as usize, info.nnz_jac_g as usize);
@@ -569,9 +649,6 @@ fn pair_units(
         let (g, h) = (size[p.var], known(row[p.row]));
         ordinary &= g * h >= PAIR_PRODUCT_MIN && g.min(h) >= PAIR_SIDE_MIN;
     }
-    if ordinary {
-        return None;
-    }
     let mut paired = vec![false; m];
     for p in pairs {
         paired[p.row] = true;
@@ -579,14 +656,24 @@ fn pair_units(
     let known = pairs.iter().all(|p| boxed(p.var))
         && (ir.iter().zip(&jc))
             .all(|(i, j)| !paired[*i as usize - off] || boxed(*j as usize - off));
-    units.used().map(|u| (u, info, known))
+    Some(PairUnits {
+        units,
+        info,
+        small: !ordinary,
+        known,
+        start: x,
+    })
 }
 
-/// The outcome of a run in `units` as one of `model`: the point, the
-/// multipliers and the violations. The products and the natural residual stay
-/// in the units they were judged in.
+/// The outcome of a run in `units` as one of `model`: the point, the objective,
+/// the multipliers and the violations. The products, the natural residual and
+/// the optimality errors stay in the units they were judged in.
 fn leave_units(out: &mut MpccOutcome, units: &Units, model: &Rc<RefCell<dyn TNLP>>) {
     out.x = units.leave(&out.x);
+    let s = &mut out.statistics;
+    s.final_objective = units.objective(s.final_objective);
+    s.final_obj_scaling_factor *= units.f;
+    s.final_total_obj_scaling_factor *= units.f;
     if let Some(mm) = out
         .certificate
         .as_mut()

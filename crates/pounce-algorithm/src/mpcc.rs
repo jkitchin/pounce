@@ -2127,6 +2127,18 @@ pub fn natural_residual(inp: &CertificateInput<'_>) -> Option<(Number, Vec<HeldS
     (!held.is_empty()).then_some((worst, held))
 }
 
+/// The largest `|G_k| · |H_k|` over the pairs at a point, a mixed pair read as
+/// [`natural_residual`] reads it. NaN if a side is.
+pub fn largest_product(inp: &CertificateInput<'_>) -> Number {
+    let act = pair_activity(inp, inp.solver_tol.max(0.0).sqrt());
+    let product = |(k, p): (usize, &ComplementarityPair)| {
+        let (sg, b) = act.g_side[k];
+        (sg * (inp.x[p.var] - b) * act.hv[k]).abs()
+    };
+    (inp.pairs.iter().enumerate().map(product))
+        .fold(0.0, |m, v| if v.is_nan() || v > m { v } else { m })
+}
+
 /// The branch NLP's bounds for `held` (one per pair): the held side pinned
 /// at zero, and, on a mixed pair held at a bound, the free row given the
 /// sign the pair requires there. For [`pounce_nlp::mpcc::MpccTnlp::set_branch`].

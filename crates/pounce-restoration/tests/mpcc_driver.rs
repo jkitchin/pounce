@@ -2602,7 +2602,7 @@ fn pair_in_units(ux: Number, uy: Number, finalized: Rc<RefCell<Vec<Vec<Number>>>
 #[test]
 fn a_pair_is_complementary_in_the_units_of_its_sides() {
     let pairs = || vec![ComplementarityPair { row: 0, var: 0 }];
-    let measured = |lines: &[String]| lines.iter().any(|l| l.contains("in units of that size"));
+    let measured = |lines: &[String]| lines.iter().any(|l| l.contains("solving again in them"));
     // Sides of an ordinary size, both small, and one large beside one tiny. On
     // the last kind the answer may hold as the model states it, where the two
     // bounds of a tiny side are too close to tell which one holds it.
@@ -2651,5 +2651,68 @@ fn a_pair_is_complementary_in_the_units_of_its_sides() {
         let reduced = mm.lambda[0] - mm.z_l[1] + mm.z_u[1];
         assert!((-0.6 + reduced * uy).abs() < 1e-4, "{name}: {mm:?}");
         assert!((mm.z_l[0] * ux).abs() < 1e-4, "{name}: {mm:?}");
+    }
+}
+
+/// A linear objective on a box of `±3` with two pairs, whose variables are
+/// measured in `ux`, rows in `ur` and objective in `f`.
+///
+/// Its local minima are at -7.9397 and -5.5569, one on each side of the second
+/// pair.
+fn linear_pairs_in_units(ux: [Number; 5], ur: [Number; 2], f: Number) -> Dense {
+    let c = [1.74889, -1.77203, -1.46478, 1.47072, 0.687116];
+    let rows = [
+        [-0.877136, -0.659297, -0.896137, 0.607644, -0.762865],
+        [0.131129, 0.830596, -0.0293637, -0.414628, 0.914337],
+    ];
+    let q = [0.0180002, 0.685838];
+    let grad: Vec<Number> = (0..5).map(|j| c[j] * f / ux[j]).collect();
+    let jac: Vec<Vec<Number>> = (0..2)
+        .map(|i| (0..5).map(|j| rows[i][j] * ur[i] / ux[j]).collect())
+        .collect();
+    let dot = |a: &[Number], x: &[Number]| a.iter().zip(x).map(|(a, x)| a * x).sum::<Number>();
+    let (gf, gg) = (grad.clone(), jac.clone());
+    Dense {
+        n: 5,
+        m: 2,
+        x_l: (0..5)
+            .map(|j| [0.0, 0.0, -3.0, -3.0, -3.0][j] * ux[j])
+            .collect(),
+        x_u: ux.iter().map(|u| 3.0 * u).collect(),
+        g_l: (0..2).map(|i| -q[i] * ur[i]).collect(),
+        g_u: vec![2.0 * INF; 2],
+        x0: ux.iter().map(|u| 0.5 * u).collect(),
+        f: Box::new(move |x| dot(&gf, x)),
+        grad: Box::new(move |_| grad.clone()),
+        g: Box::new(move |x| gg.iter().map(|r| dot(r, x)).collect()),
+        jac: Box::new(move |_| jac.clone()),
+        hess: Box::new(|_| vec![vec![vec![0.0; 5]; 5]; 3]),
+        finalized: Rc::new(RefCell::new(Vec::new())),
+    }
+}
+
+/// The certificate reads its residual against the largest entry of the model, and
+/// a product is held to an absolute number. In the units of the second case the
+/// first had called a point strongly stationary at -1.62; in those of the third
+/// the second had let through -7.9479, below the minimum.
+#[test]
+fn a_certificate_is_read_in_the_units_of_the_model() {
+    let pairs = || (0..2).map(|k| ComplementarityPair { row: k, var: k });
+    for (ux, ur, f) in [
+        ([1.0; 5], [1.0; 2], 1.0),
+        (
+            [114.963, 105.355, 0.00492514, 1.42351, 0.419998],
+            [489.144, 3.40625],
+            0.000678035,
+        ),
+        ([10.0, 1e-3, 1e3, 1.0, 100.0], [1.0, 1e-3], 100.0),
+    ] {
+        let (out, lines) = run(linear_pairs_in_units(ux, ur, f), pairs().collect(), None);
+        assert_eq!(out.status, ApplicationReturnStatus::SolveSucceeded);
+        let value = out.statistics.final_objective / f;
+        assert!(
+            (value + 7.9397).abs() < 1e-3 || (value + 5.5569).abs() < 1e-3,
+            "{ux:?}: no local minimum has the value {value}: {lines:#?}"
+        );
     }
 }
