@@ -80,9 +80,10 @@
 //! | PSD tangent rows built from `range` instead of `kernel` | `the_psd3_fixture_has_a_two_dimensional_kernel`, both step tests | the face is `Vᵀ dX V = 0` for `V` spanning the *kernel*; the range is the orthogonal complement and gives a different manifold |
 //! | `svec_sym_outer` drops the `√2` off-diagonal scaling | both step tests | the isometry is what makes `⟨out, w⟩ = uᵀ smat(w) v`; without it every off-diagonal contribution is off by `√2` |
 //! | strict-complementarity check disabled | `a_psd_block_without_strict_complementarity_is_refused` | |
-//! | PSD negative-eigenvalue guard disabled | `a_psd_slack_outside_the_cone_is_refused` | |
-//! | `exp_face`'s `hess_factors` emptied | `the_exponential_step_matches_a_resolve` | |
-//! | `power_face`'s `hess_factors` emptied | `the_power_step_matches_a_resolve` | |
+//! | PSD negative-eigenvalue guard disabled, for the slack | `a_psd_slack_outside_the_cone_is_refused` | |
+//! | the same, for the dual | `a_psd_dual_outside_the_dual_cone_is_refused` | written because this was green |
+//! | `exp_facet`'s curvature `kappa` → `0` | `the_exponential_step_matches_a_resolve` | |
+//! | `power_facet`'s curvature `kappa` → `0` | `the_power_step_matches_a_resolve` | |
 //! | exponential `∇φ`'s `y` component drops its `− 1` | `the_exponential_step_matches_a_resolve`, `an_exponential_dual_off_the_normal_ray_is_refused`, `the_fixtures_take_every_branch`, `every_cone_family_reaches_a_face` | a wrong normal is caught twice over: the step moves *and* the dual stops being parallel to it, which is the dual-ray guard doing exactly its job on a bug in our own arithmetic rather than in the input |
 //! | power `∇φ` swaps `α` and `1 − α` | `the_power_step_matches_a_resolve`, `the_fixtures_take_every_branch`, `every_cone_family_reaches_a_face` | same shape |
 //! | the `y = 0` / `z = 0` guards disabled on both non-symmetric cones | `the_exponential_cones_degenerate_ray_is_refused`, `the_power_cones_degenerate_face_is_refused` | |
@@ -482,7 +483,7 @@ fn a_slack_power_block_contributes_nothing() {
 // The geometry the code leans on.
 // ---------------------------------------------------------------------------
 
-/// `power_face` has no guard for the `|x| = 0` kink, and this is why: on the
+/// `power_facet` has no guard for the `|x| = 0` kink, and this is why: on the
 /// facet with `y, z > 0`, `|x| = y^α z^{1−α} > 0` identically. A point with
 /// `x = 0` and `y, z > 0` is strictly *inside* the cone, never on its boundary,
 /// so a kink guard there would be unreachable code that reads like coverage.
@@ -595,12 +596,38 @@ fn a_psd_slack_outside_the_cone_is_refused() {
     assert_nonsmooth(refusal(ConeSpec::Psd(2), &s, &z), "negative eigenvalue");
 }
 
+/// Nor is a multiplier with a negative eigenvalue in the dual cone, wherever the
+/// slack is. The negative one sits here opposite a slack that is not zero, so
+/// the pair by itself reads as free.
+#[test]
+fn a_psd_dual_outside_the_dual_cone_is_refused() {
+    let s = [1.0, 0.0, 0.0]; // S = diag(1, 0)
+    let z = [-1.0, 0.0, 1.0]; // Z = diag(−1, 1)
+    assert_nonsmooth(
+        refusal(ConeSpec::Psd(2), &s, &z),
+        "the dual matrix has a negative eigenvalue",
+    );
+}
+
 /// The exponential cone's other boundary piece — the ray `{(x, 0, z)}` — has no
 /// tangent plane, so it has no normal to linearize against.
 #[test]
 fn the_exponential_cones_degenerate_ray_is_refused() {
     assert_nonsmooth(
         refusal(ConeSpec::Exponential, &[-1.0, 0.0, 1.0], &[-1.0, 0.0, 1.0]),
+        "y = 0",
+    );
+    // A `y` that is only zero to the accuracy of a solve. On the facet exactly,
+    // so the formulas for `φ` and its normal go through; the normal is `1e9`
+    // times longer than it is wide and says nothing.
+    let y = 1e-9_f64;
+    let x = y * (1.0 / y).ln();
+    assert_nonsmooth(
+        refusal(
+            ConeSpec::Exponential,
+            &[x, y, 1.0],
+            &[-1.0, (1.0 / y).ln() - 1.0, y],
+        ),
         "y = 0",
     );
 }
@@ -626,7 +653,7 @@ fn an_exponential_dual_off_the_normal_ray_is_refused() {
     let e = std::f64::consts::E;
     assert_nonsmooth(
         refusal(ConeSpec::Exponential, &[1.0, 1.0, e], &[-1.0, 1.0, 1.0 / e]),
-        "not on the ray normal to this face",
+        "not on the ray normal to this boundary point",
     );
 }
 
@@ -698,8 +725,8 @@ fn a_psd_block_whose_dual_range_is_not_in_the_kernel_is_refused() {
 /// `O(1)`, where the floored and unfloored readings coincide — `/sens-review`
 /// entries 3 and 6 together, in the fix written to close an entry-6 finding.
 ///
-/// Mutation: restore `.max(dual_scale)` / `.max(primal_scale)`. Red here, and
-/// green on the `O(1)` fixtures above, which is the whole point.
+/// Mutation: put a floor of one under either norm. Red here, and green on the
+/// `O(1)` fixtures above, which is the whole point.
 #[test]
 fn the_dual_ray_refusals_hold_below_unit_scale() {
     const TINY: f64 = 1e-6;
@@ -727,26 +754,15 @@ fn the_dual_ray_refusals_hold_below_unit_scale() {
     );
 
     // And the exponential cone, whose check this convention was copied from and
-    // which shared the hole. `smooth_facet_face` is one function for all three,
-    // so leaving it floored would have meant two conventions and no reason.
-    //
-    // At `1e-6` this arm cannot be written: `y = 1e-6` trips the degenerate-ray
-    // guard (`sy <= FACET_ACTIVE_REL · primal_scale`, itself floored) and the
-    // block is refused *before* reaching the ray check — the right answer for
-    // the wrong reason, and no evidence about this fix. `1e-4` clears that guard
-    // while still separating the two rules: the old floored threshold is
-    // `1e-3 · max(1e-4, 1) = 1e-3`, above this residual, so it **accepted**;
-    // the unfloored one is `1e-3 · 1e-4 = 1e-7`, and it refuses.
-    const EXP_SCALE: f64 = 1e-4;
+    // which shared the hole.
     let e = std::f64::consts::E;
-    let exp_scaled = |v: &[f64]| -> Vec<f64> { v.iter().map(|x| x * EXP_SCALE).collect() };
     assert_nonsmooth(
         refusal(
             ConeSpec::Exponential,
-            &exp_scaled(&[1.0, 1.0, e]),
-            &exp_scaled(&[-1.0, 1.0, 1.0 / e]),
+            &scaled(&[1.0, 1.0, e]),
+            &scaled(&[-1.0, 1.0, 1.0 / e]),
         ),
-        "not on the ray normal to this face",
+        "not on the ray normal to this boundary point",
     );
 }
 

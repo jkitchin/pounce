@@ -325,8 +325,7 @@ the options the solve actually ran with.
 
 `QpSensitivity::build` covers LP and convex QP — problems whose inequality
 block is a nonnegative orthant. Cones go through
-[`build_conic`](#cones-second-order-yes-the-rest-refused) instead, which
-handles `SecondOrder` blocks and refuses the others.
+[`build_conic`](#cones-the-face-not-the-rows) instead.
 
 That distinction matters more than it looks, because `solve_socp_ipm` and
 `solve_qp_ipm` return the *same* `QpSolution` type and the cone partition
@@ -336,7 +335,9 @@ answered — every cone row read as an orthant row, producing a number that was
 not a derivative, with no warning. It is now refused with
 `SensError::NotOrthantComplementary`: an orthant row complements *row by row*
 (`sᵢ ≥ 0`, `zᵢ ≥ 0`, `sᵢzᵢ ≈ μ`), while a cone satisfies only the block inner
-product `⟨s, z⟩ = 0`.
+product `⟨s, z⟩ = 0`, so unless every product vanishes some `sᵢ` or `zᵢ` is
+negative. How negative is measured against the row's own terms and against the
+objective, so the answer does not depend on the units of the model.
 
 Python callers were never exposed to this: `pounce.qp.QpSensitivity` solves
 internally with the QP interior-point solver and accepts no `cones=`.
@@ -355,8 +356,20 @@ every family splits the same three ways — reported by `cone_block_kinds()` as
 | face | what it contributes | predictor |
 |---|---|---|
 | `Interior` — `s` strictly inside, `z = 0` | nothing: the block is not binding | exact |
-| `Apex` — `s ≈ 0` | every row of the block (`ds` must keep `s = 0`) | exact — a point is a flat face |
+| `Apex` — `s = 0`, `z` inside the dual cone | every row of the block (`ds` must keep `s = 0`) | exact — a point is a flat face |
 | `Boundary` | the face's own rows, below | first order — every one of these faces is curved |
+
+Which face it is does not depend on how small the slack looks. The solver
+returns numbers near zero, not zeros, and near zero compared with what depends
+on the units. A block is instead read as a list of complementary pairs, each a
+part of the slack with the part of the multiplier that opposes it: the
+eigenvalues of `S` with those of `Z` for a PSD block, `s₀ ∓ ‖s₁‖` with
+`z₀ ± ‖z₁‖` for a second-order one, and the distance to the facet and the length
+of `s` for the exponential and power cones. Each pair is decided as an orthant
+row is, by one step towards complementarity: the half that the step removes is
+the half that is zero. A block with every slack half at zero is at the apex, one
+with none is in the interior, and the rest are on a boundary face. Restating the
+model in other units changes none of this.
 
 What the boundary face *is*, and how many rows it contributes, is per family:
 
@@ -421,12 +434,15 @@ wrong call on the second, which is why they are not one variant.
   perturbation pushes the block off its face. The NLP arm answers this class
   with a *directional* mode; the convex arm does not have one for cones yet, so
   it refuses rather than silently picking a side.
-- **a second-order boundary point too close to the apex**, where
-  `w = (1, −s₁/s₀)` would be built by dividing by round-off.
-- **a slack outside the cone** beyond the solve's own tolerance: there is no
-  face to linearize against.
-- **a strictly interior block that does not complement** (`⟨s, z⟩ ≫ 0`) — not a
-  converged optimum, whatever its status field says.
+- **a boundary point too close to the apex** for the solve to tell the two
+  apart. A normal such as `w = (1, −s₁/s₀)` would be round-off divided by
+  round-off. "Too close" is next to the numbers the slack was computed from, not
+  an absolute distance: `s = 1e-9·(1, 0.6, 0.8)` is refused where `h` is of size
+  one, and is an ordinary boundary point where `h` is `1e-9` as well.
+- **a slack outside the cone** by more than round-off: there is no face to
+  linearize against.
+- **a block that does not complement** (`⟨s, z⟩ ≫ 0`) — not a converged
+  optimum, whatever its status field says.
 - **a PSD block where strict complementarity fails** (`rank Z ≠ n − rank S`).
   That equality is what makes `ker S` the whole normal direction; without it a
   direction exists along which slack and multiplier vanish together, and
@@ -447,9 +463,9 @@ wrong call on the second, which is why they are not one variant.
   one face that pins its *whole* block, so the step lives in `ker(B)` while
   feasibility needs `A·dx = db`. Where the two cannot both hold, what would
   come back is a least-squares compromise rather than a derivative. The model
-  itself is usually perfectly smooth here: the guard fires where the
-  *classifier* switched to `Apex`, and a decade further from the tip the
-  boundary face returns the same derivative.
+  may have one all the same: if the block is a little off its tip, by less than
+  the solve resolved, a tighter solve finds the boundary face and the boundary
+  face finds the derivative.
 
   The criterion is
 
@@ -498,9 +514,11 @@ populations are recorded at their definitions rather than left as round
 numbers — the first value tried for the dual-ray test refused two of four
 correct solutions.
 
-The apex/boundary decision is relative to the problem's primal scale
-(`max(‖h‖∞, ‖Gx‖∞, 1)`), the same quantity the orthant guard above uses, so the
-two cannot disagree about what "zero" means on one solution.
+What remains absolute is the solve itself. `tol` is compared with residuals in
+the model's own units, so a cone whose rows are of size `1e-9` can be reported
+`Optimal` at a point that is 10% off, and a derivative taken there is a
+derivative at that point. Write such a model in units that make its numbers
+ordinary, or tighten `tol`.
 
 For the NLP arm's much larger sensitivity surface — fix-relax and path modes,
 the directional decision at a kink, the corrector, activity classification,

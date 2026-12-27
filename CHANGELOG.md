@@ -128,6 +128,14 @@ changes.
   `ReducedHessian`, and `solve`, `solve_with_warm`, `vmap_solve_parallel`,
   `JaxProblem` and `TorchProblem`. `active_tol` in `QpSensitivity` is now
   relative, and the set does not change with `tol`.
+- `QpSensitivity::build_conic` finds the active face of a cone in any units. It
+  compared the slack with an absolute length, so a second-order, PSD,
+  exponential or power block of size 1e-8 was taken to be at its apex, and
+  others were refused. For some the derivative was wrong with no error. The
+  face is now read from the slack and the multiplier together, as for ordinary
+  rows. Some larger PSD blocks that were refused in ordinary units are now
+  accepted. `QpSensitivity::build` likewise recognizes a conic solution handed
+  to it without its cones in any units.
 - `QpSensitivity` steps were wrong for `x` in small units, because its
   regularization of 1e-10 was larger than the curvature. The system is now
   scaled first. `ill_conditioned` can be read before any step is taken, and

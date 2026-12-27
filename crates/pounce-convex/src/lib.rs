@@ -49,6 +49,7 @@ mod deadline;
 pub(crate) mod debug;
 mod debug_stop;
 pub(crate) mod equilibrate;
+mod faces;
 pub(crate) mod fold;
 mod held;
 pub mod hsde;

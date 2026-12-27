@@ -54,12 +54,68 @@ pub(crate) struct Shares {
     pub rows: Vec<f64>,
     pub lower: Vec<f64>,
     pub upper: Vec<f64>,
+    /// The share of each [`StepRow`]; `NaN` for the ones that only couple.
+    pub cone: Vec<f64>,
+}
+
+/// The step in `x`, and the point it starts from.
+struct StepAt<'a> {
+    x: &'a [f64],
+    dx: &'a [f64],
+}
+
+impl StepAt<'_> {
+    /// One pair's share, from whichever half of the pair says it accurately.
+    ///
+    /// `−ds/s` and `1 + dz/z` are the same number, but only until they are
+    /// rounded. A free row's `z` is `1e−11` next to multipliers of size one, and
+    /// the error of `dz` is a fraction of those: `1 + dz/z` is then anything
+    /// between 0 and 1. `ds/s` has the same trouble at a row that is held. So
+    /// this takes the half that is the larger part of what it is made of: the
+    /// slack of its terms, or `z` of the forces it balances (`force`, see
+    /// [`relative_row_force`]). An appreciable `z` is always good enough, and
+    /// where the solution is zero the slack's terms are no measure of anything.
+    fn share(&self, row: &[(usize, f64)], slack: f64, dual: f64, force: f64, dz: f64) -> f64 {
+        let along = |v: &[f64]| row.iter().map(|&(j, g)| g * v[j]).sum::<f64>();
+        let extent = row_extent(row, slack + along(self.x), self.x);
+        if force <= NEGLIGIBLE_REL && relative(slack.abs(), extent) > force {
+            along(self.dx) / slack
+        } else {
+            1.0 + slack.signum() * dz / dual
+        }
+    }
+}
+
+/// A row that a cone block adds to the step. See [`crate::faces`].
+#[derive(Debug, Clone)]
+pub(crate) enum StepRow {
+    /// A complementary pair, as an inequality row and its multiplier are.
+    Pair {
+        /// In `x` coordinates, as a row of `G` is.
+        row: Vec<(usize, f64)>,
+        slack: f64,
+        dual: f64,
+    },
+    /// A coupling with no pair of its own: the row's value changes by
+    /// `compliance` times the row's multiplier.
+    Tie {
+        row: Vec<(usize, f64)>,
+        compliance: f64,
+    },
+}
+
+impl StepRow {
+    fn row(&self) -> &[(usize, f64)] {
+        match self {
+            StepRow::Pair { row, .. } | StepRow::Tie { row, .. } => row,
+        }
+    }
 }
 
 /// Relative size below which a slack or a multiplier counts as negligible when
 /// the pair is read without the step. A pair with a negligible slack and an
 /// appreciable multiplier is binding, full stop.
-const NEGLIGIBLE_REL: f64 = 1e-3;
+pub(crate) const NEGLIGIBLE_REL: f64 = 1e-3;
 
 /// Whether a constraint is active, from its multiplier relative to the forces
 /// it balances (`z_rel`), its slack relative to the terms it is the difference
@@ -103,15 +159,13 @@ pub(crate) fn weak_by_share(share: Option<f64>) -> Option<bool> {
 /// system cannot be solved.
 ///
 /// `orthant` marks the rows of `G` that are ordinary inequalities (`None`: all
-/// of them). `face_rows` and `curvature` describe the active faces of the cone
-/// blocks, which the step holds fixed.
+/// of them). `cone_rows` stand for the others.
 pub(crate) fn complementarity_shares(
     prob: &QpProblem,
     sol: &QpSolution,
     gx: &[f64],
     orthant: Option<&[bool]>,
-    face_rows: &[Vec<(usize, f64)>],
-    curvature: &[(usize, usize, f64)],
+    cone_rows: &[StepRow],
     backend: Box<dyn SparseSymLinearSolverInterface>,
 ) -> Option<Shares> {
     let n = prob.n;
@@ -128,9 +182,6 @@ pub(crate) fn complementarity_shares(
     }
     for t in &prob.p_lower {
         add(t.row, t.col, t.val);
-    }
-    for &(r, c, v) in curvature {
-        add(r, c, v);
     }
 
     // Variable bounds, eliminated into the diagonal. A bound the point is on or
@@ -159,8 +210,9 @@ pub(crate) fn complementarity_shares(
         add(n + t.row, t.col, t.val);
     }
     next += m_eq;
-    for row in face_rows {
-        for &(c, v) in row {
+    let first_cone_row = next;
+    for r in cone_rows {
+        for &(c, v) in r.row() {
             add(next, c, v);
         }
         next += 1;
@@ -180,6 +232,18 @@ pub(crate) fn complementarity_shares(
     rhs.resize(dim, 0.0);
     for i in n..dim {
         add(i, i, 0.0);
+    }
+    for (k, r) in (first_cone_row..).zip(cone_rows) {
+        match *r {
+            // A negative slack is one that is zero to the accuracy of the
+            // solve, or an error. Its size decides, as it does for a positive
+            // one.
+            StepRow::Pair { slack, dual, .. } => {
+                add(k, k, -slack.abs() / dual);
+                rhs[k] = slack;
+            }
+            StepRow::Tie { compliance, .. } => add(k, k, -compliance),
+        }
     }
     for t in &prob.g {
         if row_index[t.row] != usize::MAX {
@@ -209,6 +273,16 @@ pub(crate) fn complementarity_shares(
             -ds / s
         }
     };
+    let at = StepAt {
+        x: &sol.x,
+        dx: &step[..n],
+    };
+    let mut g_rows = vec![Vec::new(); m_in];
+    for t in &prob.g {
+        g_rows[t.row].push((t.col, t.val));
+    }
+    let row_forces = column_forces(prob, sol, orthant);
+    let all_forces = column_forces(prob, sol, None);
     Some(Shares {
         lower: (0..n)
             .map(|j| {
@@ -227,10 +301,23 @@ pub(crate) fn complementarity_shares(
             .enumerate()
             .map(|(i, &k)| {
                 if k == usize::MAX {
-                    f64::NAN
-                } else {
-                    1.0 + step[k] / sol.z[i]
+                    return f64::NAN;
                 }
+                let (row, z) = (&g_rows[i], sol.z[i]);
+                let slack = (prob.h[i] - gx[i]).max(0.0);
+                let force = relative_row_force(row, &row_forces, z);
+                at.share(row, slack, z, force, step[k])
+            })
+            .collect(),
+        cone: cone_rows
+            .iter()
+            .zip(&step[first_cone_row..])
+            .map(|(r, &dz)| match r {
+                StepRow::Pair { row, slack, dual } => {
+                    let force = relative_row_force(row, &all_forces, *dual);
+                    at.share(row, *slack, *dual, force, dz)
+                }
+                StepRow::Tie { .. } => f64::NAN,
             })
             .collect(),
     })
@@ -279,4 +366,149 @@ pub(crate) fn relative_row_force(row: &[(usize, f64)], forces: &[f64], z: f64) -
     row.iter()
         .filter(|&&(j, _)| forces[j] > 0.0)
         .fold(0.0, |m, &(j, v)| m.max(z * v.abs() / forces[j]))
+}
+
+/// Lengths the data gives each variable, zero where it gives none.
+struct DataLengths {
+    /// How large a variable is: the smallest an equality row's right-hand side
+    /// or the variable's own minimizer (`c/P`) names, or its limit if that is
+    /// smaller still.
+    sizes: Vec<f64>,
+    /// How large it is not: the smallest an inequality or a bound names. Second
+    /// best, because many a bound is a large number that stands for "none".
+    limits: Vec<f64>,
+}
+
+impl DataLengths {
+    /// Each candidate is a quotient in the variable's own units, so the lengths
+    /// follow the units exactly.
+    fn of(prob: &QpProblem) -> DataLengths {
+        let smaller = |least: &mut f64, v: f64| {
+            if v > 0.0 && v < *least {
+                *least = v;
+            }
+        };
+        let mut limits = vec![BOUND_INF; prob.n];
+        for t in &prob.g {
+            smaller(&mut limits[t.col], (prob.h[t.row] / t.val).abs());
+        }
+        for (j, l) in limits.iter_mut().enumerate() {
+            smaller(l, prob.lb_of(j).abs());
+            smaller(l, prob.ub_of(j).abs());
+        }
+
+        let mut sizes = vec![f64::INFINITY; prob.n];
+        for t in &prob.a {
+            smaller(&mut sizes[t.col], (prob.b[t.row] / t.val).abs());
+        }
+        let mut curvature = vec![0.0_f64; prob.n];
+        for t in prob.p_lower.iter().filter(|t| t.row == t.col) {
+            curvature[t.row] += t.val;
+        }
+        for ((l, c), p) in sizes.iter_mut().zip(&prob.c).zip(&curvature) {
+            smaller(l, (c / p).abs());
+        }
+
+        for (size, limit) in sizes.iter_mut().zip(&mut limits) {
+            *size = if size.is_finite() {
+                size.min(*limit)
+            } else {
+                0.0
+            };
+            if *limit >= BOUND_INF {
+                *limit = 0.0;
+            }
+        }
+        DataLengths { sizes, limits }
+    }
+}
+
+/// The smallest positive value, or zero.
+fn least(values: impl Iterator<Item = f64>) -> f64 {
+    let m = values.filter(|v| *v > 0.0).fold(f64::INFINITY, f64::min);
+    if m.is_finite() { m } else { 0.0 }
+}
+
+/// Sizes to compare a slack and a multiplier with that do not come from the
+/// slack or the multiplier.
+///
+/// A slack times a multiplier is an amount of objective, whatever units the row
+/// and the variables are in. That makes the terms of the objective the one scale
+/// that fits every row. They are taken at the solution and, because the solution
+/// may be zero, at the lengths the data gives.
+pub(crate) struct Scales<'a> {
+    x: &'a [f64],
+    data: DataLengths,
+    /// The largest term of the objective, or of `bᵀy`. Zero when the data gives
+    /// none, and a multiplier has nothing to be compared with.
+    objective: f64,
+}
+
+/// The size of the terms a slack is the difference of.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Extent {
+    /// At the solution, or as the data has it where that is larger.
+    pub size: f64,
+    /// Whether the data has one. If not, the terms may be round-off themselves,
+    /// as they are at the solution `x = 0` of a problem with `b = h = 0`.
+    pub from_data: bool,
+}
+
+impl<'a> Scales<'a> {
+    pub(crate) fn of(prob: &QpProblem, sol: &'a QpSolution) -> Scales<'a> {
+        let terms = |x: &[f64]| -> Vec<f64> {
+            let linear = prob.c.iter().zip(x).map(|(c, x)| c * x);
+            let quadratic = prob.p_lower.iter().map(|t| t.val * x[t.row] * x[t.col]);
+            linear.chain(quadratic).map(f64::abs).collect()
+        };
+        let largest = |v: Vec<f64>| v.into_iter().fold(0.0_f64, f64::max);
+
+        let data = DataLengths::of(prob);
+        let mut objective = largest(terms(&data.sizes));
+        if objective == 0.0 {
+            objective = least(terms(&data.limits).into_iter());
+        }
+        if objective > 0.0 {
+            let dual = prob.b.iter().zip(&sol.y).map(|(b, y)| (b * y).abs());
+            objective = dual.fold(objective.max(largest(terms(&sol.x))), f64::max);
+        }
+        Scales {
+            x: &sol.x,
+            data,
+            objective,
+        }
+    }
+
+    /// The extent of a slack in these rows, which share one unit. The data's
+    /// share is its smallest nonzero one, because it is an estimate and the one
+    /// at the solution is not.
+    pub(crate) fn extent(&self, rows: &[Vec<(usize, f64)>], h: &[f64]) -> Extent {
+        let at = |x: &[f64]| -> Vec<f64> {
+            rows.iter()
+                .zip(h)
+                .map(|(row, &h)| row_extent(row, if h.abs() < BOUND_INF { h } else { 0.0 }, x))
+                .collect()
+        };
+        let mut data = least(at(&self.data.sizes).into_iter());
+        if data == 0.0 {
+            data = least(at(&self.data.limits).into_iter());
+        }
+        Extent {
+            size: at(self.x).into_iter().fold(data, f64::max),
+            from_data: data > 0.0,
+        }
+    }
+
+    /// Slack, multiplier and their product for a pair whose slack has this
+    /// extent, each as a fraction of the size it could have. `None` when the
+    /// data gives no such size.
+    pub(crate) fn relative(&self, slack: f64, dual: f64, extent: Extent) -> Option<[f64; 3]> {
+        (extent.from_data && self.objective > 0.0).then(|| {
+            [
+                slack / extent.size,
+                dual * extent.size / self.objective,
+                slack * dual / self.objective,
+            ]
+        })
+    }
 }
