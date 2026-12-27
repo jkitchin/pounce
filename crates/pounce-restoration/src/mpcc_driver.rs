@@ -45,7 +45,10 @@ use pounce_nlp::SolveStatistics;
 use pounce_nlp::alg_types::SolverReturn;
 use pounce_nlp::mpcc::{ComplementarityPair, Lift, Lowering, MpccTnlp, StartOverride};
 use pounce_nlp::return_codes::ApplicationReturnStatus;
-use pounce_nlp::tnlp::{BoundsInfo, IndexStyle, IpoptCq, IpoptData, SparsityRequest, TNLP};
+use pounce_nlp::tnlp::{
+    BoundsInfo, IndexStyle, IpoptCq, IpoptData, NlpInfo, SparsityRequest, StartingPoint, TNLP,
+};
+use pounce_nlp::units_tnlp::{Units, UnitsTnlp, index_offset, power_of_two};
 
 /// One lowered solve.
 #[derive(Debug, Clone)]
@@ -109,7 +112,9 @@ pub struct MpccOutcome {
     pub solves: Vec<MpccSolveRecord>,
     pub total_iterations: usize,
     /// The forwarded point and its complementarity violation (`|G·H|`, or the
-    /// positive part on a mixed pair's rows).
+    /// positive part on a mixed pair's rows). The violation is in the units the
+    /// pairs were measured in, which are the model's unless a side is small in
+    /// them (the run then says so).
     pub x: Vec<Number>,
     pub max_abs_product: Number,
     /// Which stationarity class the forwarded point satisfies
@@ -127,7 +132,8 @@ pub struct MpccOutcome {
     pub lifted: usize,
     /// The forwarded point's largest `min(|G|, |H|)` over its pairs
     /// ([`natural_residual`]): how complementary it is, in the units of the
-    /// pair sides. `None` when the model could not be evaluated there.
+    /// pair sides as [`Self::max_abs_product`] has them. `None` when the model
+    /// could not be evaluated there.
     pub natural_residual: Option<Number>,
     /// The branch re-solve, when it ran.
     pub polish: Option<PolishRecord>,
@@ -372,7 +378,7 @@ pub fn solve_mpcc(
         app.run_clock(),
     );
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        solve_mpcc_on_run_clock(app, inner, pairs, report)
+        solve_in_pair_units(app, inner, pairs, report)
     }));
     let (wall, cpu, origin) = saved;
     app.options_mut().restore_entry("max_wall_time", wall);
@@ -394,12 +400,217 @@ pub fn solve_mpcc(
     out
 }
 
-fn solve_mpcc_on_run_clock(
+/// Hands the model the answer a run ended with.
+type Forward = Box<dyn FnOnce()>;
+
+/// The run as the model states it, and where its answer is not complementary in
+/// units of the pairs' own size ([`pair_units`]) another one in those.
+///
+/// The second needs a reason because the size of a side is often a guess. A
+/// start near zero is the usual one for the side that ends there.
+fn solve_in_pair_units(
     app: &mut IpoptApplication,
     inner: Rc<RefCell<dyn TNLP>>,
     pairs: Vec<ComplementarityPair>,
     report: &mut dyn FnMut(&str),
 ) -> Result<MpccOutcome, String> {
+    let units = pair_units(&inner, &pairs);
+    let given = solve_mpcc_on_run_clock(app, Rc::clone(&inner), pairs.clone(), report);
+    let Some((units, info, known)) = units else {
+        return given.map(|(out, forward)| {
+            forward();
+            out
+        });
+    };
+    let scaled: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(UnitsTnlp::new(
+        Rc::clone(&inner),
+        units.clone(),
+        &info,
+    )));
+    let grounds = |out: &MpccOutcome| match out.reported {
+        Reported::Answer(_) => 3,
+        Reported::WeakFallback(_) => 2,
+        Reported::FeasibleUncertified(_) => 1,
+        Reported::Verdict => 0,
+    };
+    let complementary = |out: &MpccOutcome| {
+        let tol = 1e-8;
+        model_at(&scaled, &units.enter(&out.x), 1.0)
+            .and_then(|at| natural_residual(&at.input(&pairs, tol, tol)))
+            .is_some_and(|(residual, _)| residual <= PAIR_RESIDUAL)
+    };
+    let (given, forward) = given?;
+    let stands = if complementary(&given) {
+        grounds(&given)
+    } else {
+        0
+    };
+    let halted = matches!(
+        given.status,
+        ApplicationReturnStatus::UserRequestedStop
+            | ApplicationReturnStatus::MaximumCpuTimeExceeded
+            | ApplicationReturnStatus::MaximumWallTimeExceeded
+    );
+    // A solve that failed, unlike one that ended off the pairs, says nothing
+    // about units. It takes sizes that are known.
+    if stands == 3 || halted || (!known && grounds(&given) == 0) {
+        forward();
+        return Ok(given);
+    }
+    report(
+        "pounce: complementarity: no answer that is complementary beside the size of the pairs' \
+         sides, which is far from 1 in the model's units; solving again in units of that size.",
+    );
+    let (mut out, forward) = match solve_mpcc_on_run_clock(app, scaled, pairs, report) {
+        Ok((mut own, own_forward)) if grounds(&own) > stands => {
+            leave_units(&mut own, &units, &inner);
+            own.solves.splice(0..0, given.solves);
+            (own, own_forward)
+        }
+        Ok((own, _)) => {
+            let mut given = given;
+            given.solves.extend(own.solves);
+            (given, forward)
+        }
+        Err(_) => (given, forward),
+    };
+    out.total_iterations = out.solves.iter().map(|s| s.iterations).sum();
+    forward();
+    Ok(out)
+}
+
+/// The smallest size of a pair's product, and of either of its sides, that is
+/// left alone ([`pair_units`]).
+const PAIR_PRODUCT_MIN: Number = 1e-2;
+const PAIR_SIDE_MIN: Number = 1e-3;
+/// How far from zero the smaller side of a pair may be, in units of its size.
+const PAIR_RESIDUAL: Number = 1e-4;
+
+/// Units for every variable and row, a side of a pair or not: which of them are
+/// at a bound is decided by absolute numbers too. `None` unless the product of a
+/// pair is small because of what its two sides are measured in.
+///
+/// Whether a pair is complementary is decided by its product against absolute
+/// numbers (the last `τ` is `1e-8`), and whether it is nearly biactive by the
+/// smaller of its sides. A length in metres and a force in kilonewtons, both
+/// near `1e-3`, passed with a product of `1e-9` at a point where each side was
+/// a tenth of its size.
+///
+/// A variable is sized by its box, else by its start; a row by its terms at the
+/// start. One that shows no size there keeps the caller's unit. The last value
+/// says whether every size came from a box.
+fn pair_units(
+    inner: &Rc<RefCell<dyn TNLP>>,
+    pairs: &[ComplementarityPair],
+) -> Option<(Units, NlpInfo, bool)> {
+    let mut t = inner.borrow_mut();
+    let info = t.get_nlp_info()?;
+    let (n, m, nnz) = (info.n as usize, info.m as usize, info.nnz_jac_g as usize);
+    let (mut x_l, mut x_u, mut g_l, mut g_u) =
+        (vec![0.0; n], vec![0.0; n], vec![0.0; m], vec![0.0; m]);
+    if !t.get_bounds_info(BoundsInfo {
+        x_l: &mut x_l,
+        x_u: &mut x_u,
+        g_l: &mut g_l,
+        g_u: &mut g_u,
+    }) {
+        return None;
+    }
+    let mut x = vec![0.0; n];
+    let (mut z_l, mut z_u, mut lambda) = (vec![0.0; n], vec![0.0; n], vec![0.0; m]);
+    if !t.get_starting_point(StartingPoint {
+        init_x: true,
+        x: &mut x,
+        init_z: false,
+        z_l: &mut z_l,
+        z_u: &mut z_u,
+        init_lambda: false,
+        lambda: &mut lambda,
+    }) {
+        return None;
+    }
+    const NONE: Number = 1e19;
+    let known = |v: Number| if v > 0.0 && v.is_finite() { v } else { 1.0 };
+    let boxed = |j: usize| x_l[j] > -NONE && x_u[j] < NONE;
+    let size: Vec<Number> = (0..n)
+        .map(|j| match boxed(j) {
+            true => known(x_u[j] - x_l[j]),
+            false => known(x[j].abs()),
+        })
+        .collect();
+    let (mut ir, mut jc, mut v) = (vec![0 as Index; nnz], vec![0 as Index; nnz], vec![0.0; nnz]);
+    if !t.eval_jac_g(
+        None,
+        false,
+        SparsityRequest::Structure {
+            irow: &mut ir,
+            jcol: &mut jc,
+        },
+    ) || !t.eval_jac_g(Some(&x), true, SparsityRequest::Values { values: &mut v })
+    {
+        return None;
+    }
+    let off = index_offset(&info);
+    let mut row = vec![0.0_f64; m];
+    for ((i, j), v) in ir.iter().zip(&jc).zip(&v) {
+        let term = &mut row[*i as usize - off];
+        *term = term.max((v * size[*j as usize - off]).abs());
+    }
+    let units = Units {
+        x: size.iter().map(|v| power_of_two(*v)).collect(),
+        f: 1.0,
+        g: row.iter().map(|v| power_of_two(1.0 / known(*v))).collect(),
+    };
+    let mut ordinary = true;
+    for p in pairs {
+        if p.var >= n || p.row >= m {
+            return None;
+        }
+        let (g, h) = (size[p.var], known(row[p.row]));
+        ordinary &= g * h >= PAIR_PRODUCT_MIN && g.min(h) >= PAIR_SIDE_MIN;
+    }
+    if ordinary {
+        return None;
+    }
+    let mut paired = vec![false; m];
+    for p in pairs {
+        paired[p.row] = true;
+    }
+    let known = pairs.iter().all(|p| boxed(p.var))
+        && (ir.iter().zip(&jc))
+            .all(|(i, j)| !paired[*i as usize - off] || boxed(*j as usize - off));
+    units.used().map(|u| (u, info, known))
+}
+
+/// The outcome of a run in `units` as one of `model`: the point, the
+/// multipliers and the violations. The products and the natural residual stay
+/// in the units they were judged in.
+fn leave_units(out: &mut MpccOutcome, units: &Units, model: &Rc<RefCell<dyn TNLP>>) {
+    out.x = units.leave(&out.x);
+    if let Some(mm) = out
+        .certificate
+        .as_mut()
+        .and_then(|c| c.multipliers.as_mut())
+    {
+        mm.lambda = units.lambda(&mm.lambda);
+        mm.z_l = units.bound_duals(&mm.z_l);
+        mm.z_u = units.bound_duals(&mm.z_u);
+    }
+    if let Some(at) = model_at(model, &out.x, 1.0) {
+        let beyond = |v: &[Number], l: &[Number], u: &[Number]| {
+            (v.iter().zip(l).zip(u)).fold(0.0_f64, |a, ((v, l), u)| a.max(l - v).max(v - u))
+        };
+        out.statistics.final_unscaled_constr_viol = beyond(&at.g, &at.g_l, &at.g_u);
+        out.statistics.final_declared_box_viol = beyond(&at.x, &at.x_l, &at.x_u);
+    }
+}
+
+fn solve_mpcc_on_run_clock(
+    app: &mut IpoptApplication,
+    inner: Rc<RefCell<dyn TNLP>>,
+    pairs: Vec<ComplementarityPair>,
+    report: &mut dyn FnMut(&str),
+) -> Result<(MpccOutcome, Forward), String> {
     let lift = match app
         .options()
         .get_string_value("complementarity_lift", "")
@@ -1652,30 +1863,16 @@ fn solve_mpcc_on_run_clock(
         // The caller asked to stop, or the run's time ran out before an
         // answer: report the stopped solve, nothing else.
         let total_iterations = solves.iter().map(|s| s.iterations).sum();
-        {
-            let mut w = wrapper.borrow_mut();
-            w.set_start_override(None);
-            w.forward_finalize(
-                c.solver_return,
-                &c.x,
-                &c.z_l,
-                &c.z_u,
-                &c.lambda,
-                None,
-                &IpoptData::default(),
-                &IpoptCq::default(),
-            );
-        }
-        return Ok(MpccOutcome {
+        let out = MpccOutcome {
             status: c.status,
-            statistics: c.statistics,
+            statistics: c.statistics.clone(),
             accepted_by: None,
             fallback: None,
             reported: Reported::Verdict,
             strategy,
             solves,
             total_iterations,
-            x: c.x,
+            x: c.x.clone(),
             max_abs_product: c.max_abs_product,
             certificate: None,
             b_check: None,
@@ -1684,7 +1881,8 @@ fn solve_mpcc_on_run_clock(
             natural_residual: None,
             polish,
             polish_threshold: POLISH_TRIGGER * solver_tol,
-        });
+        };
+        return Ok((out, forward_later(wrapper, c, None)));
     }
     let (reported, chosen, known_cert) =
         selection.ok_or_else(|| "no exact-product stage ran".to_string())?;
@@ -1703,46 +1901,29 @@ fn solve_mpcc_on_run_clock(
         Some(c) => c,
         None => certify_at(&inner, &pairs, &chosen.x, solver_tol, tol, sense),
     };
-    {
-        let mut w = wrapper.borrow_mut();
-        w.set_start_override(None);
-        // The certificate fits the minimized `σ·f`; the caller's model
-        // receives multipliers for `f` itself, as a solve without pairs
-        // reports them (upstream un-scales duals by the objective scaling).
-        let scaled = certificate
-            .as_ref()
-            .and_then(|c| c.multipliers.as_ref())
-            .map(|mm| {
-                let s = |v: &[Number]| v.iter().map(|x| sense * x).collect::<Vec<Number>>();
-                (s(&mm.lambda), s(&mm.z_l), s(&mm.z_u))
-            });
-        let model_duals = scaled
-            .as_ref()
-            .map(|(l, zl, zu)| (&l[..], &zl[..], &zu[..]));
-        w.forward_finalize(
-            chosen.solver_return,
-            &chosen.x,
-            &chosen.z_l,
-            &chosen.z_u,
-            &chosen.lambda,
-            model_duals,
-            &IpoptData::default(),
-            &IpoptCq::default(),
-        );
-    }
+    // The certificate fits the minimized `σ·f`; the caller's model
+    // receives multipliers for `f` itself, as a solve without pairs
+    // reports them (upstream un-scales duals by the objective scaling).
+    let model_duals = certificate
+        .as_ref()
+        .and_then(|c| c.multipliers.as_ref())
+        .map(|mm| {
+            let s = |v: &[Number]| v.iter().map(|x| sense * x).collect::<Vec<Number>>();
+            (s(&mm.lambda), s(&mm.z_l), s(&mm.z_u))
+        });
     let total_iterations = solves.iter().map(|s| s.iterations).sum();
     let nat_res = model_at(&inner, &chosen.x, sense)
         .and_then(|mp| natural_residual(&mp.input(&pairs, solver_tol, tol)).map(|(r, _)| r));
-    Ok(MpccOutcome {
+    let out = MpccOutcome {
         status: chosen.status,
-        statistics: chosen.statistics,
+        statistics: chosen.statistics.clone(),
         accepted_by,
         fallback,
         reported,
         strategy,
         solves,
         total_iterations,
-        x: chosen.x,
+        x: chosen.x.clone(),
         max_abs_product: chosen.max_abs_product,
         certificate,
         b_check,
@@ -1751,6 +1932,32 @@ fn solve_mpcc_on_run_clock(
         natural_residual: nat_res,
         polish,
         polish_threshold: POLISH_TRIGGER * solver_tol,
+    };
+    Ok((out, forward_later(wrapper, chosen, model_duals)))
+}
+
+/// Multipliers `(lambda, z_l, z_u)` of the declared model.
+type ModelDuals = (Vec<Number>, Vec<Number>, Vec<Number>);
+
+/// Hands the declared model the solve `c`, once called.
+fn forward_later(
+    wrapper: Rc<RefCell<MpccTnlp>>,
+    c: Captured,
+    model_duals: Option<ModelDuals>,
+) -> Forward {
+    Box::new(move || {
+        let mut w = wrapper.borrow_mut();
+        w.set_start_override(None);
+        w.forward_finalize(
+            c.solver_return,
+            &c.x,
+            &c.z_l,
+            &c.z_u,
+            &c.lambda,
+            (model_duals.as_ref()).map(|(l, zl, zu)| (&l[..], &zl[..], &zu[..])),
+            &IpoptData::default(),
+            &IpoptCq::default(),
+        );
     })
 }
 
