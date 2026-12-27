@@ -300,6 +300,7 @@ fn solution_dict_hsde<'py>(
             if let Some(warn) = sol
                 .scaling_diagnostic(p)
                 .or_else(|| sol.unit_scaling_note(p, tol))
+                .or_else(|| sol.ignored_rows_note(p))
             {
                 d.set_item("scaling_warning", warn)?;
             }

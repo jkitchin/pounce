@@ -3083,6 +3083,44 @@ and `(0.2, 4)` to the corrected leg for the second item, and `COOLING` at
 `+1` under `Mode::Path` to
 `a_process_model_is_corrected_onto_the_resolve_in_any_units` for the third.
 
+## Convex solver: how much noise in a zero right-hand side is ignored
+
+### What is wrong
+
+The size of each variable and row is read off the data (`Units::of` in
+`crates/pounce-convex/src/units.rs`), and a right-hand side that is noise in place
+of a zero is no size. One that is `1e-8` or less of its row's terms does not
+count. One that is larger is data, though the model's author may mean a zero.
+The rows can then contradict one another in the units found, by more than the
+`1e-8` of their terms that is forgiven (`contradiction_beside`).
+
+### How big
+
+97 models of Maros-Meszaros with noise in all zero right-hand sides of their
+equations, with either driver: up to `1e-10` all come out as they did before units
+were read off the data. With `1e-9` `QSC205` is infeasible and `QBORE3D`
+`optimal_inaccurate` after 255 iterations for 20. The variables of `QSC205` are
+near `1e-2`, and one of its rows then sets a sum of positive terms to `-1.3e-10`,
+so that no point satisfies the model.
+
+A few models take many more iterations for the same answer: `QFORPLAN` 367 for 27
+with both `qp_hsde=no` and `qp_presolve=no`, where the solve as given is off by
+more than `tol` in the model's units and the direct driver does poorly in them.
+And one whose only other constants are the bounds the cost drives its variables to
+can spend 200 iterations on units read off noise of `1e-13` before the solve as
+given answers it.
+
+### Workaround
+
+Set a right-hand side that means zero to zero.
+
+### How to tell whether a fix works
+
+`constants_that_are_rounding_say_nothing`, `a_tiny_constant_that_is_data_is_kept`
+and `a_contradiction_within_rounding_is_none`
+(`crates/pounce-convex/tests/mixed_units.rs`), then all of `benchmarks/qp` with the
+options at their defaults, with `qp_presolve=no` and with `qp_hsde=no`.
+
 ## Convex solver: a tiny row of round numbers may be data or rounding
 
 ### What is wrong
@@ -3095,8 +3133,9 @@ of small whole numbers. A row 13 decades below its columns' largest numbers that
 shows either is cleared before any engine or presolve sees it
 (`without_rows_left_over` in `crates/pounce-convex/src/units.rs`).
 
-`1.5e-15·x₁ ≤ 2.5e-15·x₂` is data that shows the second, and so does any tiny row
-with a single number in it. Nothing in the model tells these from a remainder.
+`1.5e-15·x₁ ≤ 2.5e-15·x₂` is data that shows the second. So does a tiny row whose
+numbers are written with six significant digits or fewer, or that has a single
+number in it. Nothing in the model tells these from a remainder.
 Up to `1e-14` they are cleared, so a row of data is ignored. Between `1e-14` and
 `1e-8` (`Units::doubtful_rows`) the solve in the caller's units goes first. If its
 point satisfies the row in units of its own the re-solve holds it, else not, and
@@ -3104,8 +3143,13 @@ point satisfies the row in units of its own the re-solve holds it, else not, and
 
 ### How big
 
-Only for data in round numbers, or in rows of one number, that is also 13 decades
-below everything else in its columns. Of 1800 random LPs and QPs with every
+Only for data of up to six digits, or in rows of one number, that is also 13
+decades below everything else in its columns. Of 25 random rows of four numbers
+beside a row of size one, at `1e-17`, `1e-15` and `3e-14` each, all were ignored
+with one to five digits, 21 to 25 with six and none with seven or more. None was
+at `1e-12` and `1e-9`. Where the answer does not satisfy such a row the CLI prints
+a note and Python's `scaling_warning` has it (`QpSolution::ignored_rows_note`):
+in all of these cases, and in none where the row was held. Of 1800 random LPs and QPs with every
 variable, row and the objective in units of its own, 4 to 9 decades each way, none
 has a wrong optimum.
 

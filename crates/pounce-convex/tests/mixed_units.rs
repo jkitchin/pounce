@@ -1154,3 +1154,305 @@ fn rounding_in_the_data_is_no_unit() {
     }
     assert!(doubts > 0, "no model whose units are rounding");
 }
+
+/// Where [`stages`] puts the rounding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum In {
+    Equality,
+    Inequality,
+    Bound,
+}
+
+/// Twenty stages, each of which passes on what the one before it made: every
+/// constant is zero but `first`. Those zeros are `noise` times what rounding or
+/// a file of ten digits leaves in place of one, `2^-53` up to `2^-30`. A linear
+/// program, or one of four variables is curved.
+fn stages(r: &mut Rng, first: f64, noise: f64, place: In, curved: bool) -> QpProblem {
+    const WIDE: usize = 3;
+    const LONG: usize = 20;
+    let n = WIDE * LONG;
+    let sign = if place == In::Inequality { -1.0 } else { 1.0 };
+    let (mut rows, mut rhs, mut lb) = (Vec::new(), Vec::new(), vec![0.0; n]);
+    for i in 0..LONG {
+        for k in 0..WIDE {
+            rows.push(tri(i, WIDE * i + k, sign * (0.25 + 0.75 * r.u())));
+            if i > 0 {
+                rows.push(tri(i, WIDE * (i - 1) + k, -sign * (0.25 + 0.75 * r.u())));
+            }
+        }
+        let zero = noise * 2.0_f64.powi(-53 + (24.0 * r.u()) as i32);
+        rhs.push(sign * if i == 0 { first } else { zero });
+        if place == In::Bound {
+            rhs[i] = if i == 0 { first } else { 0.0 };
+            lb[WIDE * i] = zero;
+        }
+    }
+    let p_lower = (0..n)
+        .filter(|j| curved && j % 4 == 0)
+        .map(|j| tri(j, j, 1.0 + 19.0 * r.u()))
+        .collect();
+    let c = (0..n).map(|_| 1.0 + 39.0 * r.u()).collect();
+    let (a, b, g, h) = match place {
+        In::Inequality => (vec![], vec![], rows, rhs),
+        _ => (rows, rhs, vec![], vec![]),
+    };
+    QpProblem {
+        n,
+        p_lower,
+        c,
+        a,
+        b,
+        g,
+        h,
+        lb,
+        ub: vec![],
+    }
+}
+
+/// QBORE3D and QSCSD8 of Maros-Meszaros have `2^-53` and the like for most of
+/// their zero right-hand sides. Read as the sizes of their rows, they made the
+/// variables `1e-15` and the first model infeasible.
+#[test]
+fn constants_that_are_rounding_say_nothing() {
+    let opts = QpOptions::default();
+    for place in [In::Equality, In::Inequality, In::Bound] {
+        for seed in 0..10 {
+            let model = |noise: f64| stages(&mut Rng::new(seed), 5.0, noise, place, seed % 2 == 1);
+            let (clean, noisy) = (model(0.0), model(1.0));
+            let want = solve_qp_ipm(&clean, &opts, backend);
+            assert_eq!(want.status, QpStatus::Optimal, "{place:?} {seed}");
+            let got = solve_qp_ipm(&noisy, &opts, backend);
+            let name = format!("{place:?} {seed}: {:?} {}", got.status, got.iters);
+            assert_eq!(got.status, QpStatus::Optimal, "{name}");
+            assert!((got.obj - want.obj).abs() < 1e-6 * want.obj, "{name}");
+            assert!(got.iters <= want.iters + 3, "{name} for {}", want.iters);
+            let cone = ConeSpec::Nonneg(noisy.h.len());
+            let u = Units::random(&noisy, &cone, 5.0, &mut Rng::new(seed + 100));
+            let got = solve_qp_ipm(&u.restate(&noisy), &opts, backend);
+            let name = format!("{place:?} {seed} restated: {:?}", got.status);
+            assert_eq!(got.status, QpStatus::Optimal, "{name}");
+            assert!((got.obj / u.f - want.obj).abs() < 1e-5 * want.obj, "{name}");
+        }
+    }
+}
+
+/// The other side of it: a constant of `1e-15` beside a 5 is data where the
+/// amounts it belongs to are that small, which their cost says.
+#[test]
+fn a_tiny_constant_that_is_data_is_kept() {
+    let (unit, small) = (1e-15, 5e-15);
+    for place in [In::Equality, In::Inequality] {
+        for seed in 0..10 {
+            let mut p = stages(&mut Rng::new(seed), small, 0.0, place, false);
+            p.c.iter_mut().for_each(|c| *c /= unit);
+            let q = stages(&mut Rng::new(seed + 50), 5.0, 0.0, place, false);
+            let (n, m) = (p.n, p.b.len().max(p.h.len()));
+            let join = |p: &[Triplet], q: &[Triplet], row: usize| -> Vec<Triplet> {
+                let moved = q.iter().map(|t| tri(t.row + row, t.col + n, t.val));
+                p.iter().copied().chain(moved).collect()
+            };
+            let both = QpProblem {
+                n: 2 * n,
+                p_lower: join(&p.p_lower, &q.p_lower, n),
+                c: [&p.c[..], &q.c].concat(),
+                a: join(&p.a, &q.a, m),
+                b: [&p.b[..], &q.b].concat(),
+                g: join(&p.g, &q.g, m),
+                h: [&p.h[..], &q.h].concat(),
+                lb: vec![0.0; 2 * n],
+                ub: vec![],
+            };
+            let sol = solve_qp_ipm(&both, &QpOptions::default(), backend);
+            assert_eq!(sol.status, QpStatus::Optimal, "{place:?} {seed}");
+            let first = both.a.iter().chain(&both.g).filter(|t| t.row == 0);
+            let made: f64 = first.map(|t| t.val.abs() * sol.x[t.col]).sum();
+            assert!(
+                (made - small).abs() < 1e-3 * small,
+                "{place:?} {seed}: {made:e}"
+            );
+        }
+    }
+}
+
+/// A concave curve through noise, with a limit on its slope, like STADAT3 of
+/// Maros-Meszaros. Nothing is small but its objective, a mean, and it is solved
+/// in the units it comes in: with its rows and variables restated as well this
+/// one took twice the iterations, and STADAT3 35 for 17.
+#[test]
+fn a_small_objective_alone_costs_no_iterations() {
+    const N: usize = 800;
+    let steep = N as f64 / 2.0;
+    for seed in 0..4 {
+        let mut r = Rng::new(seed);
+        let mean = |total: f64, r: &mut Rng| {
+            let weight = |j: usize| if j == 0 { 0.0 } else { total / steep };
+            let (mut g, mut h) = (Vec::new(), Vec::new());
+            for sign in [1.0, -1.0] {
+                for j in 0..N {
+                    g.push(tri(h.len(), j, -sign * steep));
+                    g.push(tri(h.len(), j + 1, sign * steep));
+                    h.push(6.0);
+                }
+            }
+            for j in 1..N {
+                for (k, v) in [(j - 1, 1.0), (j, -2.0), (j + 1, 1.0)] {
+                    g.push(tri(h.len(), k, v * steep));
+                }
+                h.push(0.0);
+            }
+            QpProblem {
+                n: N + 1,
+                p_lower: (1..=N).map(|j| tri(j, j, weight(j))).collect(),
+                c: (0..=N).map(|j| -weight(j) * 50.0 * r.s()).collect(),
+                a: vec![],
+                b: vec![],
+                g,
+                h,
+                lb: vec![],
+                ub: vec![],
+            }
+        };
+        let (small, plain) = (mean(1.0, &mut Rng::new(seed)), mean(steep, &mut r));
+        let small = solve_qp_ipm(&small, &QpOptions::default(), backend);
+        let plain = solve_qp_ipm(&plain, &QpOptions::default(), backend);
+        assert_eq!(plain.status, QpStatus::Optimal, "{seed}");
+        assert_eq!(small.status, QpStatus::Optimal, "{seed}");
+        let off = (steep * small.obj - plain.obj).abs();
+        assert!(off < 1e-6 * plain.obj.abs(), "{seed}: {off:e}");
+        let (some, usual) = (small.iters, plain.iters);
+        assert!(some <= usual + 3, "{seed}: {some} iterations for {usual}");
+    }
+}
+
+/// HUES-MOD of Maros-Meszaros, small: two rows with coefficients from `1e-4`
+/// down to `1e-21`, and for each variable the bound that they imply. Units read
+/// off such bounds are wrong by `1e11`, and an answer found in them misses `tol`
+/// in the caller's. That is not the last word: the model is solved as given too.
+#[test]
+fn an_answer_that_misses_tol_in_the_callers_units_is_not_the_last_word() {
+    for seed in 0..10 {
+        let mut r = Rng::new(seed);
+        const N: usize = 200;
+        let mut a = Vec::new();
+        for j in 0..N {
+            let along = j as f64 / N as f64;
+            a.push(tri(0, j, 1e-4 * (0.1 + along)));
+            a.push(tri(
+                1,
+                j,
+                1e-4 * 10.0_f64.powf(-17.0 * along.powi(3) - 0.1 * r.u()),
+            ));
+        }
+        let b: Vec<f64> = (0..2)
+            .map(|i| a.iter().filter(|t| t.row == i).map(|t| 1e5 * t.val).sum())
+            .collect();
+        let ub = (0..N).map(|j| b[1] / a[2 * j + 1].val).collect();
+        let p = QpProblem {
+            n: N,
+            p_lower: (0..N).map(|j| tri(j, j, 2e-4)).collect(),
+            c: vec![0.0; N],
+            a,
+            b,
+            g: vec![],
+            h: vec![],
+            lb: vec![0.0; N],
+            ub,
+        };
+        let sol = solve_qp_ipm(&p, &QpOptions::default(), backend);
+        assert_eq!(
+            sol.status,
+            QpStatus::Optimal,
+            "{seed}, {} iterations",
+            sol.iters
+        );
+        let error = sol.kkt_residuals_above_floor(&p).kkt_error();
+        assert!(error < 1e-8, "{seed}: {error:e}");
+    }
+}
+
+/// Data of up to six digits beside numbers `1e15` as large looks like what
+/// rounding leaves, and the result says so where the row is not held. With seven
+/// digits it is held, and a row that says nothing is not worth a note.
+#[test]
+fn a_tiny_row_that_is_not_held_is_reported() {
+    for size in [1e-15, 3e-14] {
+        for (row, limit, held) in [
+            ([0.123456, 0.654321], 0.5, false),
+            ([0.1234567, 0.7654321], 0.5, true),
+            ([0.123456, 0.654321], 5.0, true),
+        ] {
+            let p = QpProblem {
+                n: 2,
+                p_lower: vec![],
+                c: vec![-1.0, -1.0],
+                a: vec![],
+                b: vec![],
+                g: vec![
+                    tri(0, 0, size * row[0]),
+                    tri(0, 1, size * row[1]),
+                    tri(1, 0, 1.0),
+                    tri(1, 1, 1.0),
+                ],
+                h: vec![size * limit, 3.0],
+                lb: vec![0.0; 2],
+                ub: vec![2.0; 2],
+            };
+            let sol = solve_qp_ipm(&p, &QpOptions::default(), backend);
+            assert_eq!(sol.status, QpStatus::Optimal);
+            let name = format!("{size:e} {row:?} {limit}: {:?}", sol.x);
+            let used = row[0] * sol.x[0] + row[1] * sol.x[1];
+            assert_eq!(used < limit + 1e-6, held, "{name}");
+            assert_eq!(sol.ignored_rows_note(&p).is_none(), held, "{name}");
+        }
+    }
+}
+
+/// `x₀ − x₁ = gap`, `x₁ − x₂ = gap`, `x₂ − x₀ = 0` within a box contradict one
+/// another. By `1e-10` of the box that is a rounded constant, and `tol` allows
+/// for it: units read off the constants made it infeasible. By `1e-4` it is.
+/// What `1e-16` leaves beside the box costs no iterations either.
+#[test]
+fn a_contradiction_within_rounding_is_none() {
+    let place = |unit: f64, gap: f64, cost: f64, use_hsde: bool| {
+        let p = QpProblem {
+            n: 3,
+            p_lower: vec![],
+            c: vec![-cost; 3],
+            a: vec![
+                tri(0, 0, 1.0),
+                tri(0, 1, -1.0),
+                tri(1, 1, 1.0),
+                tri(1, 2, -1.0),
+                tri(2, 2, 1.0),
+                tri(2, 0, -1.0),
+            ],
+            b: vec![gap * unit, gap * unit, 0.0],
+            g: vec![],
+            h: vec![],
+            lb: vec![0.0; 3],
+            ub: vec![unit; 3],
+        };
+        let opts = QpOptions {
+            use_hsde,
+            ..QpOptions::default()
+        };
+        let sol = solve_qp_ipm(&p, &opts, backend);
+        (sol.status, sol.x[0] / unit, sol.iters)
+    };
+    for use_hsde in [true, false] {
+        for unit in [1e-6, 1e-2, 1.0] {
+            for cost in [1e-3, 1.0, 1e3] {
+                let name = format!("hsde {use_hsde}, unit {unit:e}, cost {cost:e}");
+                for gap in [1e-13, 1e-10, 1e-9] {
+                    let (status, x, _) = place(unit, gap, cost / unit, use_hsde);
+                    assert_eq!(status, QpStatus::Optimal, "{name}, gap {gap:e}");
+                    assert!((x - 1.0).abs() < 1e-4, "{name}, gap {gap:e}: {x}");
+                }
+                let iters = |gap: f64| place(unit, gap, cost / unit, use_hsde).2;
+                assert!(iters(1e-16) <= iters(0.0) + 3, "{name}: {}", iters(1e-16));
+                let (status, ..) = place(unit, 1e-4, cost / unit, use_hsde);
+                assert_eq!(status, QpStatus::PrimalInfeasible, "{name}");
+            }
+        }
+    }
+}

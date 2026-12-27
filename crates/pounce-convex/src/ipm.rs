@@ -47,13 +47,14 @@
 //! step) all route through the [`Cone`](crate::cones::Cone) trait so
 //! that Phases 4–6 extend rather than rewrite this driver.
 
+use crate::certificate::contradiction_beside;
 use crate::cones::{CompositeCone, Cone, ConeBlock, ConeSpec};
 use crate::correctors;
 use crate::debug::{ConvexDebugState, fire};
 use crate::qp::{
     BoxScreen, QpIterate, QpProblem, QpResiduals, QpSolution, QpStatus, screen_variable_box,
 };
-use crate::units::Units;
+use crate::units::{NOTHING, SMALL_OBJECTIVE, Units, exp2};
 use pounce_common::debug::{Checkpoint, DebugAction, DebugHook};
 use pounce_common::types::{Index, Number};
 use pounce_linsol::{Factorization, SparseSymLinearSolverInterface};
@@ -434,7 +435,12 @@ where
 /// given would run to its iteration limit starts with them, unless some of its
 /// rows may be rounding ([`Units::doubtful_rows`]), and not on the
 /// direct driver: `share1b` runs off in them, 200 iterations to a point `1e15`
-/// away, where that driver solves it as given in 86.
+/// away, where that driver solves it as given in 86. If the objective is all that
+/// is small, "as given" has it in a unit of its own ([`Units::objective_only`]).
+///
+/// Units read off data that is partly noise can be off. So "infeasible" found in
+/// them gives way to a point of the solve as given where the rows are apart by no
+/// more than `1e-8` of their terms there ([`contradiction_beside`]).
 ///
 /// `solve` gets the problem and options to use and the units they are in, if
 /// they are not the caller's. A debugger's hook belongs to the first call only.
@@ -519,8 +525,31 @@ fn in_units(
     let mut max_iter = opts.max_iter;
     let start_as_given =
         !opts.use_hsde || units.doubtful_rows() || !units.small_objective(screened);
-    if chosen || start_as_given {
-        let sol = solve(prob, opts, None);
+    let objective_only = (orthant && !chosen && units.small_objective(screened))
+        .then(|| units.objective_only(screened))
+        .flatten();
+    // `prob` as given but for the objective, if that is small.
+    let nearly_as_given =
+        |solve: &mut dyn FnMut(&QpProblem, &QpOptions, Option<&Units>) -> QpSolution,
+         to: Option<&Units>,
+         max_iter: usize| {
+            let opts = QpOptions { max_iter, ..*opts };
+            let Some(to) = to else {
+                return solve(prob, &opts, None);
+            };
+            let inner = QpOptions {
+                obj_constant: to.scale_objective(opts.obj_constant),
+                ..opts
+            };
+            let mut sol = to.restore(solve(&to.scale(screened), &inner, Some(to)));
+            let error = sol.kkt_residuals_above_floor(screened).kkt_error();
+            if sol.status == QpStatus::Optimal && error > opts.tol {
+                sol.status = QpStatus::OptimalInaccurate;
+            }
+            sol
+        };
+    if chosen || start_as_given || objective_only.is_some() {
+        let sol = nearly_as_given(&mut solve, objective_only.as_ref(), opts.max_iter);
         given_demoted = crate::sigma_verdict::take_last_sigma_demotion();
         crate::sigma_verdict::note_demotion(given_demoted);
         match opts.iterations_left(sol.iters) {
@@ -629,18 +658,33 @@ fn in_units(
     // `Optimal` is a claim about the error reported in the caller's units
     // (gh#984 item 3), and a failure is not replaced by a point that does not
     // meet `tol` there.
+    let mut close = false;
     if orthant && own.status == QpStatus::Optimal && caller_error(&own) > opts.tol {
         own.status = QpStatus::OptimalInaccurate;
+        // The solve as given may still meet it.
+        close = settled && given.is_none();
         settled &= given
             .as_ref()
-            .is_none_or(|s| matches!(s.status, QpStatus::Optimal | QpStatus::OptimalInaccurate));
+            .is_some_and(|s| matches!(s.status, QpStatus::Optimal | QpStatus::OptimalInaccurate));
     }
     // A ray can leave a bound by its slack here and by more in the caller's
     // units. The solve in those may find one that does not.
     let clean = own.status != QpStatus::DualInfeasible
         || !orthant
         || crate::active_set::ray_certifies_unbounded(screened, &own.x);
-    if settled && (clean || given.is_some()) || (given.is_none() && stop()) {
+    // Units that are off make a contradiction of what is less than rounding in
+    // the rows' own terms. A solve as given that found a point there is right.
+    let doubted = orthant && !chosen && own.status == QpStatus::PrimalInfeasible;
+    let slight = |s: &QpSolution| {
+        doubted
+            && matches!(s.status, QpStatus::Optimal | QpStatus::OptimalInaccurate)
+            && contradiction_beside(screened, &own.y, &own.z, &s.x) <= NOTHING
+    };
+    let stands = match &given {
+        Some(s) => !slight(s),
+        None => clean && !doubted,
+    };
+    if settled && stands || (given.is_none() && stop()) {
         own.iters += given.map_or(0, |s| s.iters);
         return own;
     }
@@ -650,7 +694,12 @@ fn in_units(
             crate::sigma_verdict::note_demotion(given_demoted);
             sol
         }
-        (None, Some(max_iter)) => solve(prob, &QpOptions { max_iter, ..*opts }, None),
+        (None, Some(max_iter)) => {
+            let unit = crate::qp::cost_unit(screened);
+            let small = orthant && unit > 0.0 && unit < SMALL_OBJECTIVE;
+            let to = small.then(|| units.of_objective(exp2(unit.log2())));
+            nearly_as_given(&mut solve, to.as_ref(), max_iter)
+        }
         (None, None) => return own,
     };
     // Far out along a ray the error of a point is within the allowance for
@@ -663,9 +712,15 @@ fn in_units(
         (QpStatus::DualInfeasible, QpStatus::Optimal) => {
             units.raw_kkt_error(screened, &given) <= natural_kkt_tol(opts.tol)
         }
+        (QpStatus::PrimalInfeasible, _) if doubted => slight(&given),
         _ => definite(&given),
     };
-    if settled && !outranks {
+    let better = || {
+        given.status != QpStatus::Optimal || {
+            units.kkt_error(screened, cones, &given) <= natural_kkt_tol(opts.tol).max(own_error)
+        }
+    };
+    if settled && !outranks || close && !(definite(&given) && better()) {
         own.iters += given.iters;
         return own;
     }

@@ -1342,6 +1342,25 @@ impl QpSolution {
         ))
     }
 
+    /// A note for an LP or QP with rows so small beside the others that they were
+    /// taken for what rounding leaves of rows that cancel, where the point does
+    /// not satisfy them. Data in round numbers can pass for that.
+    pub fn ignored_rows_note(&self, prob: &QpProblem) -> Option<String> {
+        if !matches!(self.status, QpStatus::Optimal | QpStatus::OptimalInaccurate) {
+            return None;
+        }
+        let rows = match crate::units::rows_not_held(prob, self) {
+            0 => return None,
+            1 => "1 row is".to_string(),
+            n => format!("{n} rows are"),
+        };
+        Some(format!(
+            "scaling note: {rows} not held. The numbers there are 13 decades \
+             below the others of their columns and look like what rounding \
+             leaves of rows that cancel. If they are data, use larger units."
+        ))
+    }
+
     fn kkt_residuals_inner(&self, prob: &QpProblem, cones: Option<&[ConeSpec]>) -> QpResiduals {
         let n = prob.n;
 

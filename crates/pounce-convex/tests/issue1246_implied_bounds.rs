@@ -11,12 +11,15 @@
 //! * a row that became a bound and was dropped keeps its bound (nothing left
 //!   to imply it);
 //! * a tiny coefficient does not license removing a declared bound;
+//! * it does a derived one, but not for the direct driver;
 //! * a bound nothing implies is kept.
 //!
 //! Each also solves with and without presolve and compares the answers, so a
 //! removal that changed the feasible set fails here rather than in a sweep.
 
-use pounce_convex::presolve::{PresolveOutcome, presolve, solve_with_presolve};
+use pounce_convex::presolve::{
+    ImpliedBounds, PresolveOutcome, presolve, presolve_for, solve_with_presolve,
+};
 use pounce_convex::{QpOptions, QpProblem, QpStatus, Triplet, solve_qp_ipm};
 use pounce_feral::FeralSolverInterface;
 use pounce_linsol::SparseSymLinearSolverInterface;
@@ -198,6 +201,42 @@ fn a_tiny_coefficient_does_not_remove_a_declared_bound() {
     };
     let ps = reduced(&prob);
     assert_eq!(ps.reduced.ub_of(0), 1e6, "{:?}", ps.stats());
+    same_answer(&prob);
+}
+
+/// `x + 1e-6·y + z = 1` over `x, y, z ≥ 0` gives `y ≤ 1e6`, a bound that is not
+/// the user's. The default driver is better off without it: HUESTIS of
+/// Maros-Meszaros takes 25 iterations for 44. The direct driver runs off
+/// without some like it, and keeps them.
+#[test]
+fn a_tiny_coefficient_removes_a_derived_bound_but_for_the_direct_driver() {
+    let prob = QpProblem {
+        n: 3,
+        p_lower: (0..3).map(|j| Triplet::new(j, j, 1.0)).collect(),
+        c: vec![1.0, -2.0, 0.5],
+        a: vec![
+            Triplet::new(0, 0, 1.0),
+            Triplet::new(0, 1, 1e-6),
+            Triplet::new(0, 2, 1.0),
+        ],
+        b: vec![1.0],
+        g: vec![],
+        h: vec![],
+        lb: vec![0.0; 3],
+        ub: vec![INF; 3],
+    };
+    for use_hsde in [true, false] {
+        let o = QpOptions {
+            use_hsde,
+            ..QpOptions::default()
+        };
+        let PresolveOutcome::Reduced(ps) = presolve_for(&prob, None, ImpliedBounds::Drop, &o)
+        else {
+            panic!("feasible");
+        };
+        let kept: Vec<bool> = (0..3).map(|j| ps.reduced.ub_of(j) < 1e20).collect();
+        assert_eq!(kept, [false, !use_hsde, false], "hsde {use_hsde}");
+    }
     same_answer(&prob);
 }
 

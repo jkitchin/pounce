@@ -370,7 +370,15 @@ changes.
   the CLI, read `5.6e-17 x = 3e-17` as a value for `x` and `0 = -5.6e-17` as a
   contradiction: a third of such models came back with another optimum or as
   infeasible. Without presolve about 1 in 100 did in ordinary units and 1 in 10
-  in mixed ones.
+  in mixed ones. Data so small that it passes for such a row is reported where the
+  answer does not satisfy it: by the CLI, and in `scaling_warning` in Python.
+- A right-hand side that is `1e-8` or less of the terms in its row says nothing
+  about the units of a model, and rows that contradict one another by no more than
+  that do not make it infeasible. Many Maros-Meszaros models have `1e-16` where a
+  zero is meant.
+- Presolve no longer hands the default QP driver a bound of its own making that a
+  row with a tiny coefficient implies: `HUESTIS` takes 25 iterations for 44 and
+  `BOYD1` 35 for 49.
 - An unbounded LP or QP with a small objective is no longer `optimal`, nor
   infeasible in mixed units. A correct verdict was dropped where the direction was
   off a bound by round-off, and the active-set engine and the simplex reported the

@@ -5192,6 +5192,9 @@ fn run_convex_qp(
     if let Some(note) = sol.unit_scaling_note(&qp, qp_opts.tol) {
         eprintln!("pounce: {note}");
     }
+    if let Some(note) = sol.ignored_rows_note(&qp) {
+        eprintln!("pounce: {note}");
+    }
     // ... but `qp` is the model the SOLVER was handed, whose inequality rows
     // and variable box carry the `bound_relax_factor` widening
     // (`qp_extract::BoundRelax`). That is the right model for the convergence

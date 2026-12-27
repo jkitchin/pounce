@@ -539,9 +539,13 @@ Not every size is a unit. Subtracting rows that should cancel leaves one of size
 `1e-17`, which says nothing about the model. The numbers in it have only a few
 significant bits, or are in ratios of small whole numbers. A row recognized by
 that, more than 13 decades below its columns' largest numbers, is ignored by every
-engine and by presolve. Any other row that small is data and is held. Data in
-round numbers that is this small can be taken for a remainder
-(`dev-notes/known-limitations.md`); write it in larger units.
+engine and by presolve. Any other row that small is data and is held. Data
+this small that is written with six digits or fewer can be taken for a remainder.
+The CLI prints a note, and Python's `scaling_warning` says so, where the answer
+does not satisfy it (`dev-notes/known-limitations.md`); write it in larger units.
+
+A right-hand side that is `1e-8` or less of the terms in its row is noise in place
+of a zero as far as sizes go. It stays in the model.
 
 ## Presolve (PaPILO-inspired)
 
