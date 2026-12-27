@@ -431,7 +431,8 @@ where
 /// units. If it holds there it is returned, so a problem that `tol` means
 /// something for takes the path it always took. Otherwise `prob` is solved again
 /// in those units. Only a problem whose objective is so small that the solve as
-/// given would run to its iteration limit starts with them, and not on the
+/// given would run to its iteration limit starts with them, unless some of its
+/// rows may be rounding ([`Units::doubtful_rows`]), and not on the
 /// direct driver: `share1b` runs off in them, 200 iterations to a point `1e15`
 /// away, where that driver solves it as given in 86.
 ///
@@ -456,6 +457,8 @@ fn in_units(
     chosen: bool,
     mut solve: impl FnMut(&QpProblem, &QpOptions, Option<&Units>) -> QpSolution,
 ) -> QpSolution {
+    let cleared = crate::units::without_rows_left_over(prob, cones);
+    let prob = cleared.as_ref().unwrap_or(prob);
     // The screen's tolerance is a width in the caller's units, so it comes
     // before any scaling (`solve` repeats it, at no cost, on what is left).
     let snapped;
@@ -467,7 +470,7 @@ fn in_units(
             &snapped
         }
     };
-    let Some(units) = Units::of(screened, cones) else {
+    let Some(mut units) = Units::of(screened, cones) else {
         return solve(prob, opts, None);
     };
     let orthant = cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_)));
@@ -502,21 +505,36 @@ fn in_units(
             units.kkt_error(screened, cones, s) <= bar.max(ROUNDING_KKT)
         }
         // What fails as given may be a matter of units well within the
-        // ordinary.
-        _ => definite(s) && units.ordinary(screened),
+        // ordinary. Whether rows that may be rounding can hold is best left to
+        // the units they come in.
+        _ => {
+            definite(s) && units.ordinary(screened)
+                || units.doubtful_rows() && s.status == QpStatus::PrimalInfeasible
+        }
     };
     let stop = || crate::deadline::expired() || crate::debug_stop::requested();
 
     let mut given = None;
     let mut given_demoted = false;
     let mut max_iter = opts.max_iter;
-    if chosen || !opts.use_hsde || !units.small_objective(screened) {
+    let start_as_given =
+        !opts.use_hsde || units.doubtful_rows() || !units.small_objective(screened);
+    if chosen || start_as_given {
         let sol = solve(prob, opts, None);
         given_demoted = crate::sigma_verdict::take_last_sigma_demotion();
         crate::sigma_verdict::note_demotion(given_demoted);
         match opts.iterations_left(sol.iters) {
             Some(left) if !holds(&sol) && !stop() => max_iter = left,
             _ => return sol,
+        }
+        // Nothing made this solve heed the rows that may be rounding. If its
+        // point keeps to them in units of their own, they are data.
+        if units.doubtful_rows()
+            && matches!(sol.status, QpStatus::Optimal | QpStatus::OptimalInaccurate)
+            && let Some(all) = Units::of_every_row(screened, cones)
+            && all.primal_error(screened, cones, &sol) <= opts.tol.sqrt()
+        {
+            units = all;
         }
         given = Some(sol);
     }
@@ -635,7 +653,19 @@ fn in_units(
         (None, Some(max_iter)) => solve(prob, &QpOptions { max_iter, ..*opts }, None),
         (None, None) => return own,
     };
-    if settled && !definite(&given) {
+    // Far out along a ray the error of a point is within the allowance for
+    // rounding, so an optimum there says nothing against the ray. Nor does a
+    // contradiction found in units it is not trusted in.
+    let outranks = match (own.status, given.status) {
+        (QpStatus::DualInfeasible, QpStatus::PrimalInfeasible) => {
+            units.ordinary(screened) || units.doubtful_rows()
+        }
+        (QpStatus::DualInfeasible, QpStatus::Optimal) => {
+            units.raw_kkt_error(screened, &given) <= natural_kkt_tol(opts.tol)
+        }
+        _ => definite(&given),
+    };
+    if settled && !outranks {
         own.iters += given.iters;
         return own;
     }

@@ -15,7 +15,9 @@ use pounce_convex::ipm::{solve_qp_ipm, solve_socp_ipm};
 use pounce_convex::pipeline::solve_presolved;
 use pounce_convex::qp::{QpProblem, QpSolution, QpStatus, Triplet};
 use pounce_convex::sensitivity::QpSensitivity;
-use pounce_convex::{ActiveSetSession, ConvexPresolveSession, QpOptions, solve_qp_active_set};
+use pounce_convex::{
+    ActiveSetSession, ConvexPresolveSession, QpFactorization, QpOptions, solve_qp_active_set,
+};
 use pounce_feral::FeralSolverInterface;
 use pounce_linsol::SparseSymLinearSolverInterface;
 
@@ -406,6 +408,327 @@ fn unbounded_along_a_direction_that_rounding_curves() {
             let got = solve(&p).status;
             assert_eq!(got, QpStatus::DualInfeasible, "{engine} {seed}");
         }
+    }
+}
+
+/// Unbounded along a pair of variables that are held at zero from below, with a
+/// small objective. The ray found in natural units left a bound by a hair in the
+/// caller's, and a point where all of the slope was within `tol` replaced it as
+/// `Optimal`.
+#[test]
+fn a_ray_beats_a_point_that_only_looks_optimal() {
+    for (engine, solve) in QP_ENGINES {
+        for seed in 0..60 {
+            let mut r = Rng::new(seed);
+            let mut v: Vec<f64> = (0..6).map(|_| 0.1 + r.u()).collect();
+            v[1] = -v[1];
+            v[4] = -v[4];
+            // `P = vvᵀ` is zero along `d`, and `c` falls along it.
+            let mut c: Vec<f64> = (0..6).map(|_| 0.5 + r.u()).collect();
+            c[0] = (c[1] * v[0] + 0.2) / v[1];
+            let p = QpProblem {
+                n: 6,
+                p_lower: (0..6)
+                    .flat_map(|i| (0..=i).map(move |j| (i, j)))
+                    .map(|(i, j)| tri(i, j, v[i] * v[j]))
+                    .collect(),
+                c,
+                a: vec![],
+                b: vec![],
+                g: vec![],
+                h: vec![],
+                lb: vec![0.0; 6],
+                ub: vec![BOUND_INF; 6],
+            };
+            let d = [-v[1], v[0]];
+            assert!(p.c[0] * d[0] + p.c[1] * d[1] < -0.1);
+            let mut u = Units::random(&p, &ConeSpec::Nonneg(0), 3.0, &mut r);
+            u.f *= 1e-8;
+            let got = solve(&u.restate(&p)).status;
+            assert_eq!(got, QpStatus::DualInfeasible, "{engine} {seed}");
+        }
+    }
+}
+
+/// Unbounded along `x₃`, whose unit is `1e6` times the others'. The ray found in
+/// natural units left a row by a hair in the caller's, where the active set then
+/// proved the model infeasible, with a multiplier that was `1e-6` below zero.
+#[test]
+fn a_ray_beats_a_contradiction_in_units_that_hide_it() {
+    for unit in [1.0, 1e-3, 3.1897e-6, 1e-9] {
+        let p = QpProblem {
+            n: 4,
+            p_lower: vec![],
+            c: vec![6e-10, -3e-10, -8e-10, -4e-10 * unit],
+            a: vec![tri(0, 0, 1.6), tri(0, 2, 1.1), tri(1, 1, 0.4)],
+            b: vec![2.4, 1.7],
+            g: vec![tri(0, 2, -2.0), tri(1, 1, 1e-5), tri(1, 3, -1e-5 * unit)],
+            h: vec![-3.0, 1e-5],
+            lb: vec![0.0; 4],
+            ub: vec![],
+        };
+        // The other branch: `x₂ ≥ 3` leaves no `x₀` for the first row.
+        let mut infeasible = p.clone();
+        infeasible.h[0] = -6.0;
+        infeasible.c[3] = 0.0;
+        for (engine, solve) in QP_ENGINES {
+            let name = format!("{engine}, unit {unit:e}");
+            assert_eq!(solve(&p).status, QpStatus::DualInfeasible, "{name}");
+            let status = solve(&infeasible).status;
+            assert_eq!(status, QpStatus::PrimalInfeasible, "{name}");
+        }
+    }
+}
+
+/// The slope along `x₀`, which has no bound on that side, was reported as a
+/// multiplier on it: by the engine for a QP and by the simplex for an LP. So no
+/// residual saw it, and the point was `Optimal`. Infinity and `1e20` both say
+/// that there is no bound.
+#[test]
+fn a_slope_without_a_bound_to_hold_it() {
+    let mut cases = vec![];
+    for engine in QP_ENGINES {
+        for (linear, none) in [
+            (false, 1e20),
+            (false, f64::INFINITY),
+            (true, 1e20),
+            (true, f64::INFINITY),
+        ] {
+            for slope in [1e-3, 1e-6, 1e-9, 1e-12] {
+                cases.extend([1.0, -1.0].map(|side| (engine, linear, none, side, slope)));
+            }
+        }
+    }
+    for ((engine, solve), linear, none, side, slope) in cases {
+        // `x₁` is held by its cost, or by a row where there is no curvature.
+        let p = QpProblem {
+            n: 2,
+            p_lower: if linear { vec![] } else { vec![tri(1, 1, 1.0)] },
+            c: vec![-side * slope, -side],
+            a: if linear {
+                vec![tri(0, 1, side)]
+            } else {
+                vec![]
+            },
+            b: if linear { vec![1.0] } else { vec![] },
+            g: vec![],
+            h: vec![],
+            lb: vec![if side > 0.0 { 0.0 } else { -none }; 2],
+            ub: vec![if side > 0.0 { none } else { 0.0 }; 2],
+        };
+        let sol = solve(&p);
+        let name = format!("{engine}, linear {linear}, {none:e}, side {side}, slope {slope:e}");
+        assert_eq!(sol.status, QpStatus::DualInfeasible, "{name}");
+        // The other branch: with a bound there is an answer.
+        let mut bounded = p;
+        let far = if side > 0.0 {
+            &mut bounded.ub
+        } else {
+            &mut bounded.lb
+        };
+        far[0] = side / slope;
+        let sol = solve(&bounded);
+        assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+        let at = sol.x[0] * side * slope;
+        assert!((at - 1.0).abs() < 1e-6, "{name}: {:?}", sol.x);
+    }
+}
+
+/// Rows `1e-16` the size of the others that are data: held, or found
+/// contradictory. The test after the next has what rounding left of a cancelled
+/// row, of the same size, which must say nothing.
+#[test]
+fn rows_of_the_size_of_rounding() {
+    let cone = ConeSpec::Nonneg(4);
+    for seed in 0..60 {
+        let mut r = Rng::new(seed);
+        let p = model(&cone, &mut r);
+        let plain = conic(&p, &cone, 1e-10);
+        let mut u = Units::random(&p, &cone, 2.0, &mut r);
+        // One tiny row, one large one and a small objective.
+        u.g[0] = 1e-8 * r.unit(1.0);
+        u.g[1] = 1e8;
+        u.f *= 1e-5;
+        let sol = solve_qp_ipm(&u.restate(&p), &QpOptions::default(), backend);
+        assert_eq!(sol.status, QpStatus::Optimal, "{seed}");
+        let err = u.error(&sol, &plain.x);
+        assert!(err < 1e-4, "{seed}: x is off by {err:e}");
+        // The first row again, turned round and a unit short.
+        let mut no = p.clone();
+        let first: Vec<Triplet> = p.g.iter().filter(|t| t.row == 0).copied().collect();
+        no.g.extend(first.iter().map(|t| tri(4, t.col, -t.val)));
+        no.h.push(-p.h[0] - 1.0);
+        u.g.push(u.g[0]);
+        let sol = solve_qp_ipm(&u.restate(&no), &QpOptions::default(), backend);
+        assert_eq!(sol.status, QpStatus::PrimalInfeasible, "{seed}");
+    }
+}
+
+/// Ordinary rows beside one with a coefficient of `1e15` are data, which presolve
+/// goes on reducing: here a row that only repeats the box.
+#[test]
+fn one_huge_coefficient_puts_no_row_in_doubt() {
+    let cone = ConeSpec::Nonneg(4);
+    for seed in 0..25 {
+        let mut r = Rng::new(seed);
+        let mut p = model(&cone, &mut r);
+        let want = conic(&p, &cone, 1e-10);
+        // `1e15·x₀ ≤ 1e17` and `x₁ + x₂ ≤ 200`, both beyond the box.
+        p.g.extend([tri(4, 0, 1e15), tri(5, 1, 1.0), tri(5, 2, 1.0)]);
+        p.h.extend([1e17, 200.0]);
+        for (engine, solve) in PRESOLVED_ENGINES {
+            let mut rows = usize::MAX;
+            let (sol, _) = solve_presolved(&p, &QpOptions::default(), |p, o| {
+                rows = rows.min(p.m_ineq());
+                solve(p, o)
+            });
+            assert_eq!(sol.status, QpStatus::Optimal, "{engine} {seed}");
+            assert!((sol.obj - want.obj).abs() < 1e-6, "{engine} {seed}");
+            assert!(rows <= 4, "{engine} {seed}: {rows} rows are left");
+        }
+    }
+}
+
+/// No unit brings a row of `1e-320` or `1e-150` to ordinary size. The others have
+/// theirs all the same, without which the direct driver fails on such a row.
+#[test]
+fn a_row_beyond_every_unit() {
+    let cone = ConeSpec::Nonneg(4);
+    for seed in 0..20 {
+        let mut r = Rng::new(seed);
+        let p = model(&cone, &mut r);
+        let want = conic(&p, &cone, 1e-10);
+        for size in [1e-320, 1.2345e-150] {
+            let mut q = p.clone();
+            // `x₀ + x₁ ≤ 200` and `x₀ + 0.77·x₁ ≤ 200`, beyond the box.
+            let second = if size < 1e-200 { size } else { 0.77 * size };
+            q.g.extend([tri(4, 0, size), tri(4, 1, second)]);
+            q.h.push(200.0 * size);
+            for (engine, solve) in QP_ENGINES {
+                let sol = solve(&q);
+                let name = format!("{engine} {seed}, {size:e}");
+                assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+                assert!((sol.obj - want.obj).abs() < 1e-6, "{name}: {}", sol.obj);
+            }
+        }
+    }
+}
+
+/// `p` with a combination of its rows less itself: as an equality if `equality`,
+/// else as an inequality before the others. Rounding is all that is left.
+fn with_a_cancelled_row(p: &QpProblem, equality: bool, r: &mut Rng) -> QpProblem {
+    let mut q = p.clone();
+    let (ts, rhs) = if equality { (&p.a, &p.b) } else { (&p.g, &p.h) };
+    let (part, times) = (r.u(), r.s());
+    let mut row = vec![0.0; p.n + 1];
+    for (k, rhs) in rhs.iter().enumerate() {
+        let of_row = ts.iter().filter(|t| t.row == k).map(|t| (t.col, t.val));
+        let weight = times + k as f64 * r.s();
+        for (j, v) in of_row.chain([(p.n, *rhs)]) {
+            row[j] += (part * weight) * v + ((1.0 - part) * weight) * v - weight * v;
+        }
+    }
+    let new = |at: usize| (0..p.n).map(move |j| (at, j));
+    if equality {
+        q.a.extend(new(p.b.len()).map(|(i, j)| tri(i, j, row[j])));
+        q.b.push(row[p.n]);
+    } else {
+        q.g.iter_mut().for_each(|t| t.row += 1);
+        q.g.extend(new(0).map(|(i, j)| tri(i, j, row[j])));
+        q.h.insert(0, row[p.n]);
+    }
+    q
+}
+
+/// A cancelled row says nothing. To presolve it fixed a variable or was a
+/// contradiction, and the active set held `−7e-18·x₁ + 1.4e-17·x₂ ≤ 0` as exactly
+/// as any other row. In mixed units it is up to `1e-9`, and any engine held it.
+#[test]
+fn rows_that_cancelled_say_nothing() {
+    let cone = ConeSpec::Nonneg(4);
+    let opts = QpOptions::default();
+    let mut some = 0;
+    for seed in 0..60 {
+        let mut r = Rng::new(seed);
+        let p = model(&cone, &mut r);
+        let want = conic(&p, &cone, 1e-10);
+        for spread in [0.0, 1.0, 2.0] {
+            let u = Units::random(&p, &cone, spread, &mut r);
+            let noisy = with_a_cancelled_row(&u.restate(&p), seed % 2 == 0, &mut r);
+            some += usize::from(noisy.a.iter().chain(&noisy.g).any(|t| {
+                let size = t.val.abs();
+                size > 0.0 && size < 1e-9
+            }));
+            let check = |route: &str, sol: QpSolution| {
+                let name = format!("{seed}, units 10^±{spread}, {route}");
+                assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+                let f = (sol.obj / u.f - want.obj).abs();
+                assert!(f < 1e-5, "{name}: f is off by {f:e}");
+            };
+            for (engine, solve) in PRESOLVED_ENGINES {
+                check(engine, solve(&noisy, &opts));
+                let (sol, _) = solve_presolved(&noisy, &opts, solve);
+                check(&format!("{engine}, presolved"), sol);
+            }
+            let mut session = ActiveSetSession::new(backend);
+            check("session", session.solve(&noisy));
+            check("session again", session.solve(&noisy));
+            let mut factor = QpFactorization::build(&noisy, &opts, backend).unwrap();
+            check("factorization", factor.solve(&noisy));
+        }
+    }
+    assert!(some > 120, "only {some} models have such a row");
+}
+
+/// The same row multiplied by a number since. It has full-length numbers then,
+/// in ratios of small whole ones.
+#[test]
+fn a_multiple_of_a_cancelled_row_says_nothing() {
+    let cone = ConeSpec::Nonneg(4);
+    let opts = QpOptions::default();
+    for (engine, solve) in PRESOLVED_ENGINES {
+        for seed in 0..100 {
+            let mut r = Rng::new(seed);
+            let p = model(&cone, &mut r);
+            let want = conic(&p, &cone, 1e-10);
+            let equality = seed % 2 == 0;
+            let mut noisy = with_a_cancelled_row(&p, equality, &mut r);
+            let by = 0.5 + r.u();
+            let (ts, rhs) = match equality {
+                true => (&mut noisy.a, &mut noisy.b[1]),
+                false => (&mut noisy.g, &mut noisy.h[0]),
+            };
+            let row = usize::from(equality);
+            (ts.iter_mut().filter(|t| t.row == row)).for_each(|t| t.val *= by);
+            *rhs *= by;
+            let (presolved, _) = solve_presolved(&noisy, &opts, solve);
+            for (route, sol) in [("presolved", presolved), ("as given", solve(&noisy, &opts))] {
+                let name = format!("{engine} {seed}, {route}");
+                assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+                assert!((sol.obj - want.obj).abs() < 1e-6, "{name}: {}", sol.obj);
+            }
+        }
+    }
+}
+
+/// A row of a second-order cone is not cleared, however small: it would read
+/// `s = 1`. The orthant row before it is.
+#[test]
+fn a_cancelled_row_beside_a_cone() {
+    let cone = ConeSpec::SecondOrder(4);
+    for seed in 0..20 {
+        let mut r = Rng::new(seed);
+        let mut p = model(&cone, &mut r);
+        p.g.retain(|t| t.row != 3);
+        p.h[3] = 0.0;
+        let want = conic(&p, &cone, 1e-10);
+        assert_eq!(want.status, QpStatus::Optimal, "{seed}");
+        p.h[3] = 2.0_f64.powi(-50);
+        let noisy = with_a_cancelled_row(&p, false, &mut r);
+        let cones = [ConeSpec::Nonneg(1), cone];
+        let sol = solve_socp_ipm(&noisy, &cones, &QpOptions::default(), backend);
+        assert_eq!(sol.status, QpStatus::Optimal, "{seed}");
+        assert!((sol.obj - want.obj).abs() < 1e-5, "{seed}: {}", sol.obj);
     }
 }
 

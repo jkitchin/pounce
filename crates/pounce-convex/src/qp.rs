@@ -92,14 +92,24 @@ impl QpProblem {
         self.h.len()
     }
 
-    /// Lower bound of variable `i` (`-∞` when `lb` is empty).
+    /// Lower bound of variable `i`, `-∞` where it has none: when `lb` is empty,
+    /// or for `-1e20` and less.
     pub fn lb_of(&self, i: usize) -> f64 {
-        self.lb.get(i).copied().unwrap_or(NEG_INF)
+        match self.lb.get(i) {
+            Some(v) if *v <= -BOUND_INF => NEG_INF,
+            Some(v) => *v,
+            None => NEG_INF,
+        }
     }
 
-    /// Upper bound of variable `i` (`+∞` when `ub` is empty).
+    /// Upper bound of variable `i`, `+∞` where it has none: when `ub` is empty,
+    /// or for `1e20` and more.
     pub fn ub_of(&self, i: usize) -> f64 {
-        self.ub.get(i).copied().unwrap_or(POS_INF)
+        match self.ub.get(i) {
+            Some(v) if *v >= BOUND_INF => POS_INF,
+            Some(v) => *v,
+            None => POS_INF,
+        }
     }
 
     /// Whether the problem carries any finite variable bound.

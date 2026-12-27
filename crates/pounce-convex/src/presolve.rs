@@ -230,6 +230,7 @@
 use crate::cones::ConeSpec;
 use crate::ipm::QpOptions;
 use crate::qp::{BOUND_INF, CROSSED_BOX_TOL, QpProblem, QpSolution, QpStatus, Triplet};
+use crate::units::{Units, without_rows_left_over};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -1489,6 +1490,13 @@ const FORCING_PIN_TOL: f64 = BOUND_FEAS_TOL;
 /// question asked of a row that kept its coefficients, and sits far above
 /// accumulated `f64` cancellation yet far below any real conflict.
 pub(crate) const EMPTY_ROW_TOL: f64 = 1e-9;
+
+/// Whether a row given without a variable in it is out by more than
+/// [`EMPTY_ROW_TOL`], as the solve without presolve judges it. A combination of
+/// rows less itself can leave `0 = 5.6e-17`.
+fn empty_row_violated(by: f64) -> bool {
+    by > EMPTY_ROW_TOL * (1.0 + by.abs())
+}
 /// How close `x_i` must be to a box bound to count it *active* when
 /// recovering bound multipliers. Looser than [`BOUND_FEAS_TOL`] because an
 /// interior-point solve only drives a variable to within ~1e-8 of a bound,
@@ -1823,6 +1831,11 @@ pub fn presolve_for(
 
 /// The fixpoint, run again without the speculative fixings when it claims
 /// infeasibility. `fold` allows the LP fold.
+///
+/// A row that is what rounding left of a cancelled one is cleared first, and
+/// nothing is reduced where others may be. The reductions divide by their
+/// coefficients: `5.6e-17·x = 3e-17` fixed `x`, and of 363 random models with
+/// such a row 118 came back with another optimum, or infeasible.
 fn presolve_rederiving(
     prob: &QpProblem,
     deadline: Option<std::time::Instant>,
@@ -1831,6 +1844,11 @@ fn presolve_rederiving(
 ) -> PresolveOutcome {
     if let Some(verdict) = reversed_box(prob) {
         return verdict;
+    }
+    let cleared = without_rows_left_over(prob, &[]);
+    let prob = cleared.as_ref().unwrap_or(prob);
+    if Units::has_doubtful_rows(prob) {
+        return PresolveOutcome::Reduced(Presolve::of_nothing(prob));
     }
     match presolve_fixpoint(
         prob,
@@ -3427,6 +3445,8 @@ pub fn presolve_conic(prob: &QpProblem, cones: &[ConeSpec]) -> PresolveOutcome {
         "the cone partition must cover every inequality row; an uncovered \
          tail is silently unprotected here and unattributable in reduced_cones"
     );
+    let cleared = without_rows_left_over(prob, cones);
+    let prob = cleared.as_ref().unwrap_or(prob);
     // Protect the rows of every non-orthant cone. The orthant `≤`-row
     // reductions (empty-row infeasibility, activity-redundancy drop, forcing,
     // bound tightening, parallel/duplicate) are sound only for the nonnegative
@@ -3607,7 +3627,7 @@ fn presolve_once(
     for row in 0..m_eq {
         match eq_nnz[row] {
             0 => {
-                if prob.b[row] != 0.0 {
+                if empty_row_violated(prob.b[row].abs()) {
                     return infeasible(
                         "empty equality row",
                         format!("equality row {row} is `0 = {:e}`", prob.b[row]),
@@ -3702,7 +3722,7 @@ fn presolve_once(
     let mut ineq_dropped = vec![false; m_ineq];
     for row in 0..m_ineq {
         if !is_soc_row(row) && ineq_nnz[row] == 0 {
-            if prob.h[row] < 0.0 {
+            if empty_row_violated(-prob.h[row]) {
                 return infeasible(
                     "empty inequality row",
                     format!("inequality row {row} is `0 <= {:e}`", prob.h[row]),
@@ -4960,6 +4980,30 @@ impl PresolveStats {
 }
 
 impl Presolve {
+    /// The presolve that leaves `prob` as it is.
+    fn of_nothing(prob: &QpProblem) -> Presolve {
+        Presolve {
+            reduced: prob.clone(),
+            layer_obj_offset: 0.0,
+            orig_n: prob.n,
+            orig_m_eq: prob.m_eq(),
+            orig_m_ineq: prob.m_ineq(),
+            kept_cols: (0..prob.n).collect(),
+            kept_eq: (0..prob.m_eq()).collect(),
+            kept_ineq: (0..prob.m_ineq()).collect(),
+            tightened: Vec::new(),
+            undo: None,
+            tail: None,
+            orig: Orig::Owned(prob.clone()),
+            red_shape: None,
+            stack: Vec::new(),
+            chain: Vec::new(),
+            discarded_infeasibility: None,
+            exit: FixpointExit::Fixpoint,
+            ray: false,
+        }
+    }
+
     /// An infeasibility claim the full catalog raised that the confirming
     /// re-derivation would not reproduce, so [`presolve`] discarded it and
     /// returned this reduction instead (gh #523).

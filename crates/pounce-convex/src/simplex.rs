@@ -1516,8 +1516,14 @@ impl Simplex {
             if !rc.is_finite() {
                 return None;
             }
-            z_lb[j] = rc.max(0.0);
-            z_ub[j] = (-rc).max(0.0);
+            // A cost of the wrong sign within the pricing tolerance has no bound
+            // to belong to where that is infinite, and stays in the residual.
+            if self.lo[j].is_finite() {
+                z_lb[j] = rc.max(0.0);
+            }
+            if self.hi[j].is_finite() {
+                z_ub[j] = (-rc).max(0.0);
+            }
         }
 
         let obj: f64 = (0..n).map(|j| prob.c[j] * x[j]).sum();

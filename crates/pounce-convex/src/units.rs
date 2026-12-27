@@ -51,9 +51,17 @@ const SMALL_OBJECTIVE: f64 = 0.1;
 /// units. A residual within `tol = 1e-8` leaves a row this small five digits.
 const SMALL_ROW: f64 = 1e-3;
 
-/// A row this much smaller than the largest is what rounding left of a
-/// cancelled one. Its size says nothing and it stays as small as it is.
+/// A row this much smaller than the largest may be what rounding left of a
+/// cancelled one. Those that surely are have been cleared
+/// ([`without_rows_left_over`]). One that was multiplied by a number since can
+/// still be told from most data ([`whole_ratio`]). Its size is taken to say
+/// nothing, it stays as small as it is, and these units are not used first
+/// ([`Units::doubtful_rows`]).
 const ROW_NOISE: f64 = 1e-13;
+
+/// A row with a larger number than this is data, whatever the others are:
+/// `x₁ + x₂ = x₃` beside one of `1e14`.
+const LEFT: f64 = 1e-8;
 
 /// A coefficient this much smaller than what it is added to is the rounding of
 /// a computed one.
@@ -124,6 +132,122 @@ pub(crate) struct Units {
     boosts: Vec<Boost>,
     /// The objective is `obj` times the scaled problem's.
     obj: f64,
+    /// Whether a row was taken for rounding.
+    doubtful_rows: bool,
+}
+
+/// `prob` with every row cleared that is what rounding left of a cancelled one,
+/// `None` if it has none. A row inside a cone other than the orthant is kept.
+///
+/// A combination of rows less itself leaves the difference of two nearly equal
+/// numbers, which is exact and has few significant bits: `−2^−57`, or `5·2^−56`.
+/// The largest number of such a row had 18 at most in random combinations and
+/// eliminations of rows in ordinary units, and 35 with units over eight decades.
+/// Data has all 53, and written with one to three decimal digits no fewer than
+/// 48. Multiplied by a number since, the row has as many, in ratios of small
+/// whole numbers ([`whole_ratio`]); one of a size that rounding has beside
+/// numbers near one is cleared too. A cleared row reads `0 = 0` or `0 ≤ 1`.
+pub(crate) fn without_rows_left_over(prob: &QpProblem, cones: &[ConeSpec]) -> Option<QpProblem> {
+    /// More significant bits than this are data.
+    const BITS: u32 = 36;
+    /// The size of a few roundings of numbers near one.
+    const ROUNDINGS: f64 = 1e-14;
+    let bits = |v: f64| match mantissa(v).to_bits() & ((1 << 52) - 1) {
+        0 => 1,
+        fraction => 53 - fraction.trailing_zeros(),
+    };
+    // The largest number of each column, the right-hand side last, and of each
+    // row.
+    let (n, me) = (prob.n, prob.m_eq());
+    if cones.iter().map(|c| c.dim()).sum::<usize>() > prob.m_ineq() {
+        return None;
+    }
+    let entries = || {
+        let a = prob.a.iter().map(|t| (t.row, t.col, t.val));
+        let g = prob.g.iter().map(|t| (me + t.row, t.col, t.val));
+        let rhs = prob.b.iter().chain(&prob.h).enumerate();
+        let rhs = rhs.filter(|(_, v)| v.abs() < NO_LIMIT);
+        a.chain(g).chain(rhs.map(|(i, v)| (i, n, *v)))
+    };
+    let mut column = vec![0.0_f64; n + 1];
+    let mut row = vec![0.0_f64; me + prob.m_ineq()];
+    for (i, j, v) in entries() {
+        column[j] = column[j].max(v.abs());
+        row[i] = row[i].max(v.abs());
+    }
+    let few_bits = |v: f64| v <= LEFT && bits(v) <= BITS;
+    let mut left: Vec<bool> = (row.iter())
+        .map(|v| *v > 0.0 && (few_bits(*v) || *v <= ROUNDINGS))
+        .collect();
+    for (i, v) in prob.h.iter().enumerate() {
+        left[me + i] &= *v < NO_LIMIT;
+    }
+    let mut first = me;
+    for cone in cones {
+        let of = first..first + cone.dim();
+        first = of.end;
+        if !matches!(cone, ConeSpec::Nonneg(_)) {
+            left[of].fill(false);
+        }
+    }
+    if !left.contains(&true) {
+        return None;
+    }
+    for (i, j, v) in entries() {
+        left[i] = left[i]
+            && v.abs() <= ROW_NOISE * column[j]
+            && (v == 0.0 || few_bits(row[i]) || whole_ratio(v, row[i]));
+    }
+    if !left.contains(&true) {
+        return None;
+    }
+    let mut cleared = prob.clone();
+    // The zeros stay, for a factorization that knows the pattern.
+    for (first, ts) in [(0, &mut cleared.a), (me, &mut cleared.g)] {
+        for t in ts.iter_mut().filter(|t| left[first + t.row]) {
+            t.val = 0.0;
+        }
+    }
+    for (first, rhs, empty) in [(0, &mut cleared.b, 0.0), (me, &mut cleared.h, 1.0)] {
+        (rhs.iter_mut().zip(&left[first..]))
+            .filter(|(_, left)| **left)
+            .for_each(|(v, _)| *v = empty);
+    }
+    Some(cleared)
+}
+
+/// `|v|` times the power of two that brings it into `[1, 2)`.
+fn mantissa(v: f64) -> f64 {
+    let normal = if v.is_subnormal() {
+        v * 2.0_f64.powi(64)
+    } else {
+        v
+    };
+    f64::from_bits(normal.to_bits() & ((1 << 52) - 1) | 1.0_f64.to_bits())
+}
+
+/// Whether `v` is to `of` as two whole numbers up to `2^20` and a power of two.
+///
+/// What a cancellation leaves stays so when the row is multiplied by a number.
+/// The simplest fraction had a denominator below `2^20.3` for each of 8800 such
+/// rows but some eliminated in units over eight decades, and above `2^22` for
+/// data that is random or in random units. `1.5e-15·x₁ ≤ 2.5e-15·x₂` is data that
+/// passes for a remainder.
+fn whole_ratio(v: f64, of: f64) -> bool {
+    let ratio = mantissa(v) / mantissa(of);
+    // The convergents `p / q` of its continued fraction.
+    let (mut p, mut q) = ([1.0, ratio.floor()], [0.0, 1.0]);
+    let mut rest = ratio.fract();
+    while (ratio - p[1] / q[1]).abs() > 4.0 * f64::EPSILON * ratio {
+        let next = rest.recip().floor();
+        rest = rest.recip().fract();
+        p = [p[1], next * p[1] + p[0]];
+        q = [q[1], next * q[1] + q[0]];
+        if q[1].is_nan() || q[1] > 1048576.0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// `2^u`, `u` rounded.
@@ -355,6 +479,15 @@ impl Units {
     /// `cones`, and in the orthant beyond them. `None` if the data does not
     /// give any.
     pub(crate) fn of(prob: &QpProblem, cones: &[ConeSpec]) -> Option<Units> {
+        Self::read(prob, cones, ROW_NOISE)
+    }
+
+    /// [`Units::of`] with every row taken for data, however small.
+    pub(crate) fn of_every_row(prob: &QpProblem, cones: &[ConeSpec]) -> Option<Units> {
+        Self::read(prob, cones, 0.0)
+    }
+
+    fn read(prob: &QpProblem, cones: &[ConeSpec], row_noise: f64) -> Option<Units> {
         let (n, me, mi) = (prob.n, prob.m_eq(), prob.m_ineq());
         let covered: usize = cones.iter().map(|c| c.dim()).sum();
         if covered > mi {
@@ -512,12 +645,43 @@ impl Units {
         let a = size_rows(&prob.a, &prob.b);
         let g = size_rows(&prob.g, &prob.h);
         let most = (a.iter().chain(&g).flatten()).fold(0.0_f64, |m, v| m.max(*v));
-        let factor = |size: Option<f64>| match size {
-            Some(v) if v > most * ROW_NOISE => exp2(-v.log2()),
-            Some(_) => exp2(-most.log2()),
+        // A row of `1e-320` beside one near one is no remainder of it, but no
+        // factor brings it to its size. It stays small too.
+        let beyond = (1.0 / FACTOR_MAX).min(most * row_noise);
+        let doubtful = |ts: &[Triplet], rhs: &[f64], size: &[Option<f64>]| {
+            let mut doubtful: Vec<bool> = (size.iter())
+                .map(|size| size.is_some_and(|v| v <= most * row_noise && v > beyond))
+                .collect();
+            if doubtful.contains(&true) {
+                let mut largest: Vec<f64> = rhs.to_vec();
+                for t in ts {
+                    if t.val.abs() > largest[t.row].abs() {
+                        largest[t.row] = t.val;
+                    }
+                }
+                let of_rhs = rhs.iter().copied().enumerate();
+                for (i, v) in ts.iter().map(|t| (t.row, t.val)).chain(of_rhs) {
+                    doubtful[i] = doubtful[i]
+                        && largest[i].abs() <= LEFT
+                        && (v == 0.0 || whole_ratio(v, largest[i]));
+                }
+            }
+            doubtful
+        };
+        let mut small_a = doubtful(&prob.a, &prob.b, &a);
+        let mut small_g = doubtful(&prob.g, &prob.h, &g);
+        let doubtful_rows = small_a.iter().chain(&small_g).any(|v| *v);
+        for (small, size) in [(&mut small_a, &a), (&mut small_g, &g)] {
+            for (small, size) in small.iter_mut().zip(size) {
+                *small |= size.is_some_and(|v| v <= beyond);
+            }
+        }
+        let factor = |(size, small): (&Option<f64>, &bool)| match size {
+            Some(_) if *small => exp2(-most.log2()),
+            Some(v) => exp2(-v.log2()),
             None => 1.0,
         };
-        let mut rows: Vec<f64> = g.iter().map(|v| factor(*v)).collect();
+        let mut rows: Vec<f64> = g.iter().zip(&small_g).map(factor).collect();
         let mut row = 0;
         for cone in cones {
             let of = row..row + cone.dim();
@@ -526,13 +690,13 @@ impl Units {
                 continue;
             }
             let size = (g[of.clone()].iter().flatten().copied()).reduce(f64::max);
-            let own = size.is_some_and(|v| v > most * ROW_NOISE);
+            let own = of.clone().any(|i| g[i].is_some() && !small_g[i]);
             let short = short.contains(&of);
             for i in of.clone() {
                 let [(p, cp), (q, cq)] = scales[i];
                 rows[i] = match cone {
                     _ if short => 1.0,
-                    _ if !own => factor(size),
+                    _ if !own => factor((&size, &true)),
                     ConeSpec::SecondOrder(_) => exp2(u[p]),
                     // Each factor is rounded, not their product.
                     _ => 2.0_f64.powf(cp * u[p].round() + cq * u[q].round()),
@@ -546,19 +710,43 @@ impl Units {
             .iter()
             .fold(linear, |m, t| m.max((t.val * x[t.row] * x[t.col]).abs()));
         let units = Units {
-            a: a.into_iter().map(factor).collect(),
+            a: a.iter().zip(&small_a).map(factor).collect(),
             g: rows,
             boosts: (boosts.into_iter())
                 .map(|(t, b)| Boost { t: exp2(u[t]), ..b })
                 .collect(),
             obj: if obj > 0.0 { exp2(obj.log2()) } else { 1.0 },
             x,
+            doubtful_rows,
         };
         let usable = |v: f64| v > 1.0 / FACTOR_MAX && v < FACTOR_MAX;
         let all = (units.x.iter().chain(&units.a).chain(&units.g).copied())
             .chain(units.boosts.iter().map(|b| b.t))
             .chain([units.obj]);
         all.into_iter().all(usable).then_some(units)
+    }
+
+    /// Whether some rows are so small beside the others that they were taken for
+    /// rounding. A solve as given gets both kinds right far more often than not:
+    /// its regularization hides rows of `1e-17` and leaves those of `1e-8`.
+    pub(crate) fn doubtful_rows(&self) -> bool {
+        self.doubtful_rows
+    }
+
+    /// [`Units::doubtful_rows`] of an LP or QP, without the fit for one whose
+    /// rows are ordinary or of like size as they are given.
+    pub(crate) fn has_doubtful_rows(prob: &QpProblem) -> bool {
+        let mut a = vec![0.0_f64; prob.m_eq()];
+        let mut g = vec![0.0_f64; prob.m_ineq()];
+        for (rows, ts) in [(&mut a, &prob.a), (&mut g, &prob.g)] {
+            for t in ts {
+                rows[t.row] = rows[t.row].max(t.val.abs());
+            }
+        }
+        let sizes = || a.iter().chain(&g).filter(|v| **v > 0.0);
+        let most = sizes().fold(0.0_f64, |m, v| m.max(*v));
+        sizes().any(|v| *v <= LEFT && *v < 1e-8 * most)
+            && Units::of(prob, &[]).is_some_and(|units| units.doubtful_rows())
     }
 
     /// The size of the objective's largest term.
@@ -622,6 +810,18 @@ impl Units {
     pub(crate) fn raw_kkt_error(&self, prob: &QpProblem, sol: &QpSolution) -> f64 {
         let sol = self.scale_solution(sol);
         sol.kkt_residuals(&self.scale(prob)).kkt_error()
+    }
+
+    /// The largest violation of a row, a cone or a bound in these units.
+    pub(crate) fn primal_error(
+        &self,
+        prob: &QpProblem,
+        cones: &[ConeSpec],
+        sol: &QpSolution,
+    ) -> f64 {
+        let sol = self.scale_solution(sol);
+        let r = sol.kkt_residuals_conic(&self.scale(prob), cones);
+        r.primal_infeasibility.max(r.bound_violation)
     }
 
     /// The largest KKT residual of `sol` in these units.

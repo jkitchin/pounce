@@ -86,7 +86,8 @@ use pounce_qp::{
 
 use crate::ipm::{FARKAS_RESID_TOL, QpOptions, dot, finite_or_failed, inf_norm};
 use crate::qp::{
-    BoxScreen, QpProblem, QpSolution, QpStatus, Triplet, reduced_accuracy_band, screen_variable_box,
+    BOUND_INF, BoxScreen, QpProblem, QpSolution, QpStatus, Triplet, reduced_accuracy_band,
+    screen_variable_box,
 };
 
 /// Clamp a convex lower-bound value to pounce-qp's `±1e19` free convention.
@@ -1396,8 +1397,19 @@ pub fn back_translate(prob: &QpProblem, qsol: &pounce_qp::QpSolution) -> QpSolut
     let mut z_ub = vec![0.0; n];
     for i in 0..n {
         if let Some(&l) = qsol.lambda_x.get(i) {
-            z_lb[i] = l.max(0.0);
-            z_ub[i] = (-l).max(0.0);
+            // One of the wrong sign stays in the stationarity residual where it
+            // has no bound to belong to: on an infinite one it hid a gradient
+            // of `1e-9` along which the problem was unbounded.
+            z_lb[i] = if prob.lb_of(i) > -BOUND_INF {
+                l.max(0.0)
+            } else {
+                0.0
+            };
+            z_ub[i] = if prob.ub_of(i) < BOUND_INF {
+                (-l).max(0.0)
+            } else {
+                0.0
+            };
         }
     }
 
