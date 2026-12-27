@@ -572,8 +572,8 @@ Presolve itself works in the model's units, with tolerances that are absolute
 below 1, so a row whose numbers are all near `1e-10` looks redundant to it. The
 answer it leads to is checked on the model as given, in its
 [natural units](#units) and against `tol` in its own. If it fails, the model is
-solved without presolve; the CLI then says `Presolve: the postsolved answer
-failed the check on the original model; re-solved without presolve`.
+solved without presolve. The CLI says so in a line that starts with `Presolve:`
+and ends with `re-solved without presolve`.
 
 Presolve is applied automatically on the CLI LP/QP route; it lives in
 `pounce-convex::presolve` for Rust callers. See
