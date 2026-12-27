@@ -1,30 +1,45 @@
-//! Solving a problem whose objective is tiny in the caller's units in units of
-//! its own.
+//! Solving a problem whose rows or objective are tiny in the caller's units in
+//! units of its own.
 //!
-//! The stopping rule tightens `tol` with the unit of the objective's
-//! coefficients ([`crate::qp::objective_units`]), so the *verdict* does not
-//! depend on it. That leaves two gaps:
+//! `tol` is an absolute number, so what it means depends on the units it is
+//! read in:
 //!
-//! * The iteration still runs on the data as given. With `‖P‖, ‖c‖ ~ 1e-12` it
-//!   chases residuals of `1e-20` beside constraint data of order one, never
-//!   gets there, and ends at the iteration limit with an `x` that is wrong in
-//!   the first digit.
-//! * The duality gap is in units of the objective's *value*, coefficient times
-//!   `x`. For `x ~ 1e-6` that is far below the coefficient, and a gap within
-//!   `tol` says nothing: the solve stopped after a few steps, reported
-//!   `Optimal`, and `x` was wrong by as much as its own size.
+//! * A row whose terms are all near `1e-9` holds to `tol = 1e-8` at any point at
+//!   all. A model written in tonnes where the amounts are milligrams was
+//!   reported `Optimal` at a point that violated its rows by their own size.
+//! * The duality gap is in units of the objective's value. With an objective
+//!   near `1e-12` a gap within `tol` says nothing, and where the stopping rule
+//!   does tighten `tol` with the objective ([`crate::qp::objective_units`]) the
+//!   iteration chases residuals of `1e-20` beside constraint data of order one
+//!   and never gets there.
 //!
-//! Substituting `x = ω x̂` and dividing the objective by its natural value `v`
-//! removes both. The feasible set and the rows are untouched, so this is valid
-//! for every cone. Both factors are powers of two and at most one, so the
-//! substitution is exact, and `tol` on the scaled problem is never looser on
-//! the gap than `tol` on the original.
+//! Every variable, every row and the objective have a natural size, in which the
+//! terms of the model are near one. [`Fit`] reads them off the data as the
+//! robust fit in the logarithm, of the coefficients, the right-hand side
+//! and the cost together. Restating the model in other units moves the fit by
+//! exactly those units, so the problem that is solved does not depend on them.
+//! (Ruiz equilibration does not have that property: a variable's scale is not
+//! determined by a row of its own such as a bound, whose scale is free, and it
+//! stays part way between the caller's unit and the natural one.)
+//!
+//! The rows of a cone are scaled only by what maps the cone onto itself:
+//!
+//! * orthant: every row by a factor of its own;
+//! * second-order: all rows by one factor, and a boost, which multiplies
+//!   `s₀ + s_k` by `1/t` and `s₀ − s_k` by `t`. A quadratic constraint
+//!   `‖Fx‖² ≤ u` is written `((u + 1)/2, (u − 1)/2, Fx)`: with `u` near `1e8`
+//!   one factor makes the `1` vanish beside `tol`, and the boost restores it;
+//! * semidefinite: entry `(i, j)` by `d_i d_j`;
+//! * power, `|s₀| ≤ s₁^α s₂^(1−α)`: `s₁` and `s₂` by a factor each;
+//! * exponential: all rows by one factor.
 
+use crate::cones::ConeSpec;
 use crate::ipm::QpWarmStart;
 use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus, Triplet};
+use std::collections::BTreeMap;
 
-/// Size of the largest objective term, as [`Units::of`] estimates it, below which
-/// a problem is solved in its own units. This is not the optimal value.
+/// Size of the largest objective term, or coefficient, below which a problem is
+/// solved in its own units. This is not the optimal value.
 ///
 /// The gap is held to an absolute `tol` and `x` is good to about its square
 /// root, so with `tol = 1e-8` an objective of `1e-4` left `x` two digits. Above
@@ -32,72 +47,663 @@ use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus, Triplet};
 /// factor ten of one is in ordinary units, and there is nothing to gain.
 const SMALL_OBJECTIVE: f64 = 0.1;
 
+/// Size of a row's largest term below which a problem is solved in its own
+/// units. A residual within `tol = 1e-8` leaves a row this small five digits.
+const SMALL_ROW: f64 = 1e-3;
+
+/// A row this much smaller than the largest is what rounding left of a
+/// cancelled one. Its size says nothing and it stays as small as it is.
+const ROW_NOISE: f64 = 1e-13;
+
+/// A coefficient this much smaller than what it is added to is the rounding of
+/// a computed one.
+const ROUNDING: f64 = 1e-13;
+
+/// A bound or a right-hand side this large stands for none, by the convention
+/// of the NLP arm, and is no size. A box of `2e19` made it the size of both
+/// variables of an LP, beside which a row that was off by half its terms held.
+const NO_LIMIT: f64 = 1e19;
+
+/// Factors outside `1 / FACTOR_MAX ..= FACTOR_MAX` are not units.
+const FACTOR_MAX: f64 = 1e100;
+
+/// How much larger than its other terms a row's right-hand side may stay. One
+/// beyond that belongs to a row that is far from active, and sets its scale.
+const LOOSE_ROW: f64 = 1e3;
+
+/// Weight in the fit of the nearer end of a box around zero, or its only one.
+/// The variable can be of any size beyond it: `x ≥ −1e-8` is `x ≥ 0` relaxed,
+/// and with the full weight a model with such bounds (QSCFXM1 at
+/// `bound_relax_factor = 1e-8`) was taken for one in units of `1e-8`. It still
+/// decides where nothing else does.
+const NEAR_END: f64 = 0.01;
+
+/// The boost of a second-order cone in the plane of rows `first` and `other`:
+/// `s_first + sign · s_other` is multiplied by `1/t` and `s_first − sign · s_other`
+/// by `t`.
 #[derive(Debug, Clone, Copy, PartialEq)]
+struct Boost {
+    first: usize,
+    other: usize,
+    sign: f64,
+    t: f64,
+}
+
+impl Boost {
+    /// The boosted pair. The matrix is symmetric, so the multipliers of the
+    /// boosted rows go back to the caller's by the same map.
+    fn apply(&self, first: f64, other: f64) -> (f64, f64) {
+        let sum = (first + self.sign * other) / self.t;
+        let difference = (first - self.sign * other) * self.t;
+        (
+            0.5 * (sum + difference),
+            0.5 * self.sign * (sum - difference),
+        )
+    }
+
+    fn inverse(&self) -> Boost {
+        Boost {
+            t: 1.0 / self.t,
+            ..*self
+        }
+    }
+
+    fn on(&self, v: &mut [f64]) {
+        (v[self.first], v[self.other]) = self.apply(v[self.first], v[self.other]);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Units {
-    /// `x = x_unit · x̂`.
-    x: f64,
+    /// `x_j = x[j] · x̂_j`.
+    x: Vec<f64>,
+    /// The scaled equality rows are `a[i]` times the caller's.
+    a: Vec<f64>,
+    /// The scaled inequality rows are `g[i]` times the caller's, then boosted.
+    g: Vec<f64>,
+    boosts: Vec<Boost>,
     /// The objective is `obj` times the scaled problem's.
     obj: f64,
 }
 
-/// The largest power of two that is at most `v`, for a positive normal `v`.
-fn pow2(v: f64) -> f64 {
-    2.0_f64.powi(v.log2().floor() as i32)
+/// `2^u`, `u` rounded.
+fn exp2(u: f64) -> f64 {
+    2.0_f64.powi(u.round() as i32)
+}
+
+/// One equation of the fit: `Σ coef[k] · u[at[k]] ≈ rhs`, of weight `w`.
+struct Term {
+    at: [usize; 3],
+    coef: [f64; 3],
+    rhs: f64,
+    w: f64,
+}
+
+impl Term {
+    fn error(&self, u: &[f64]) -> f64 {
+        (0..3).map(|k| self.coef[k] * u[self.at[k]]).sum::<f64>() - self.rhs
+    }
+}
+
+/// The fit, in powers of two, of
+///
+/// ```text
+/// log|A_ij| + x_j + r_i ≈ 0,         log|b_i| + r_i ≈ 0,   (rows of G, h alike)
+/// log|P_jk| + x_j + x_k − v ≈ 0,     log|c_j| + x_j − v ≈ 0,   x_j ≈ log|bound|
+/// ```
+///
+/// over the sizes `x`, the row scales `r` and the size `v` of the objective.
+struct Fit {
+    terms: Vec<Term>,
+    /// Number of unknowns. Slot `len` stands for one that is not there.
+    len: usize,
+}
+
+/// A size is needed to a factor of two or so: the iteration ends when no
+/// unknown moves by more than this.
+const FIT_TOL: f64 = 0.05;
+const FIT_ITERATIONS: usize = 100;
+
+/// A term's square counts up to this many powers of two from the fit, its
+/// distance beyond, so that a coefficient left by rounding and a bound that
+/// means "none" do not set the size of anything.
+const FIT_NEAR: f64 = 4.0;
+
+/// Steps of the line search, which is in one variable on a convex function that
+/// is quadratic in pieces.
+const FIT_LINE: usize = 6;
+
+impl Fit {
+    fn add(&mut self, at: [usize; 3], coef: [f64; 3], val: f64, sign: f64, w: f64) {
+        if val != 0.0 && val.abs() < NO_LIMIT {
+            let rhs = sign * val.abs().log2();
+            self.terms.push(Term { at, coef, rhs, w });
+        }
+    }
+
+    /// Weight of term `t` at error `e` in the quadratic that touches the loss there.
+    fn weight(t: &Term, e: f64) -> f64 {
+        match e.abs() {
+            e if e > FIT_NEAR => t.w * FIT_NEAR / e,
+            _ => t.w,
+        }
+    }
+
+    /// Nonlinear conjugate gradients on the loss, which is convex: where it
+    /// ends does not depend on the units it starts from. Fitting squares with
+    /// weights renewed after each fit was still 6 orders of magnitude short of
+    /// it after 4 fits on a node LP.
+    ///
+    /// What the data leaves open stays at zero, the caller's units: the
+    /// iteration starts there and moves within the range of the equations.
+    fn solve(&self) -> Vec<f64> {
+        let len = self.len;
+        let zeros = || vec![0.0_f64; len + 1];
+        let (mut u, mut p, mut last) = (zeros(), zeros(), zeros());
+        let mut errors: Vec<f64> = self.terms.iter().map(|t| t.error(&u)).collect();
+        let mut along = vec![0.0_f64; self.terms.len()];
+        let mut rz = 0.0;
+        for it in 0..FIT_ITERATIONS {
+            let (mut diag, mut r) = (zeros(), zeros());
+            for (t, e) in self.terms.iter().zip(&errors) {
+                let w = Self::weight(t, *e);
+                for k in 0..3 {
+                    r[t.at[k]] -= t.coef[k] * w * e;
+                    // The same unknown can stand in two slots.
+                    let same: f64 = (0..3)
+                        .filter(|l| t.at[*l] == t.at[k])
+                        .map(|l| t.coef[l])
+                        .sum();
+                    diag[t.at[k]] += w * t.coef[k] * same;
+                }
+            }
+            let z = |i: usize| if diag[i] > 0.0 { r[i] / diag[i] } else { 0.0 };
+            let new: f64 = (0..len).map(|i| r[i] * z(i)).sum();
+            let overlap: f64 = (0..len).map(|i| last[i] * z(i)).sum();
+            let mut beta = if it == 0 {
+                0.0
+            } else {
+                ((new - overlap) / rz).max(0.0)
+            };
+            if (0..len).map(|i| r[i] * (z(i) + beta * p[i])).sum::<f64>() <= 0.0 {
+                beta = 0.0;
+            }
+            for i in 0..len {
+                p[i] = z(i) + beta * p[i];
+            }
+            rz = new;
+            last = r;
+            for (a, t) in along.iter_mut().zip(&self.terms) {
+                *a = (0..3).map(|k| t.coef[k] * p[t.at[k]]).sum();
+            }
+            let mut step = 0.0_f64;
+            for _ in 0..FIT_LINE {
+                let (mut slope, mut curvature) = (0.0, 0.0);
+                for ((t, e), a) in self.terms.iter().zip(&errors).zip(&along) {
+                    let e = e + step * a;
+                    let w = Self::weight(t, e);
+                    slope -= w * e * a;
+                    curvature += w * a * a;
+                }
+                if !(curvature > 0.0) {
+                    break;
+                }
+                let by = slope / curvature;
+                step += by;
+                if by.abs() <= 1e-2 * step.abs() {
+                    break;
+                }
+            }
+            let mut moved = 0.0_f64;
+            for i in 0..len {
+                u[i] += step * p[i];
+                moved = moved.max((step * p[i]).abs());
+            }
+            if !(moved > FIT_TOL) {
+                break;
+            }
+            for (e, a) in errors.iter_mut().zip(&along) {
+                *e += step * a;
+            }
+        }
+        u
+    }
+}
+
+/// Factors `s`, powers of two, that bring the entries `s_i·s_j·K_ij` of a
+/// symmetric matrix as close to one as they go. Up to the rounding they are the
+/// same whatever units its rows are in, so what is done to `s·K·s` is as well.
+pub(crate) fn symmetric_scale<'a>(
+    len: usize,
+    entries: impl Iterator<Item = (&'a (usize, usize), &'a f64)>,
+) -> Vec<f64> {
+    let mut fit = Fit {
+        terms: Vec::new(),
+        len,
+    };
+    for (&(r, c), v) in entries {
+        fit.add([r, c, len], [1.0, 1.0, 0.0], *v, -1.0, 1.0);
+    }
+    fit.solve()[..len].iter().map(|u| exp2(*u)).collect()
+}
+
+/// The scale of one inequality row, as `Σ coef · u[at]` over the fit's unknowns.
+type RowScale = [(usize, f64); 2];
+
+/// The plane a second-order cone over the rows `first..first + len` is boosted
+/// in: a row whose coefficients are those of the first row up to sign, so that
+/// the sum and the difference of the two are the simpler pair.
+fn boost_plane(rows: &[Vec<(usize, f64)>], first: usize, len: usize) -> Option<(usize, f64)> {
+    let size = |v: &[(usize, f64)]| -> Vec<(usize, f64)> {
+        v.iter().map(|(j, a)| (*j, a.abs())).collect()
+    };
+    let head = size(&rows[first]);
+    if head.is_empty() {
+        return None;
+    }
+    let other = (first + 1..first + len).find(|k| size(&rows[*k]) == head)?;
+    let same = rows[first]
+        .iter()
+        .zip(&rows[other])
+        .filter(|(a, b)| a.1 == b.1)
+        .count();
+    Some((other, if 2 * same >= head.len() { 1.0 } else { -1.0 }))
+}
+
+/// The rows of each second-order cone that its constant rows alone put outside.
+/// By how much is a width in the caller's units, as for any other constant row,
+/// so the cone keeps them.
+fn outside_by_constants(prob: &QpProblem, cones: &[ConeSpec]) -> Vec<std::ops::Range<usize>> {
+    let mut constant = vec![true; prob.m_ineq()];
+    for t in prob.g.iter().filter(|t| t.val != 0.0) {
+        constant[t.row] = false;
+    }
+    let mut row = 0;
+    let mut out = Vec::new();
+    for cone in cones {
+        let of = row..row + cone.dim();
+        row = of.end;
+        if matches!(cone, ConeSpec::SecondOrder(d) if *d > 0) && constant[of.start] {
+            let tail = (of.start + 1..of.end).filter(|k| constant[*k]);
+            if prob.h[of.start] < tail.fold(0.0_f64, |norm, k| norm.hypot(prob.h[k])) {
+                out.push(of);
+            }
+        }
+    }
+    out
+}
+
+/// Removes the coefficients of `g` that are the rounding of a factor: nothing
+/// beside another one in the same column, in a row that shares its scale. The
+/// factor of a quadratic row is full of them where it should be zero, and they
+/// say nothing about units.
+fn drop_rounding(g: &mut Vec<Triplet>, scales: &[RowScale]) {
+    let key = |t: &Triplet| {
+        let [(p, cp), (q, cq)] = scales[t.row];
+        (t.col, p, cp.to_bits(), q, cq.to_bits())
+    };
+    let mut largest = std::collections::HashMap::new();
+    for t in g.iter() {
+        let size: &mut f64 = largest.entry(key(t)).or_insert(0.0);
+        *size = size.max(t.val.abs());
+    }
+    g.retain(|t| t.val.abs() > ROUNDING * largest[&key(t)]);
 }
 
 impl Units {
-    /// The units to solve `prob` in, or `None` to solve it as given.
-    pub(crate) fn of(prob: &QpProblem) -> Option<Units> {
-        if smallest_objective(prob) >= SMALL_OBJECTIVE {
+    /// The natural units of `prob`, whose inequality rows are in the product of
+    /// `cones`, and in the orthant beyond them. `None` if the data does not
+    /// give any.
+    pub(crate) fn of(prob: &QpProblem, cones: &[ConeSpec]) -> Option<Units> {
+        let (n, me, mi) = (prob.n, prob.m_eq(), prob.m_ineq());
+        let covered: usize = cones.iter().map(|c| c.dim()).sum();
+        if covered > mi {
             return None;
         }
-        let sizes = variable_sizes(prob);
-        let x = sizes.iter().fold(0.0_f64, |m, v| m.max(*v)).min(1.0);
-        let x = if x > f64::MIN_POSITIVE { pow2(x) } else { 1.0 };
-        // An objective is a sum of `c_j x_j` and `P_ij x_i x_j`. A variable
-        // larger than one is taken at one, as `x_unit` is.
-        let size = |j: usize| sizes[j].min(1.0);
-        let linear = prob
-            .c
+        let short = outside_by_constants(prob, cones);
+        // The rows of `G` by column, which only a second-order cone needs.
+        let mut g = prob.g.clone();
+        let mut h = prob.h.clone();
+        let mut rows: Vec<Vec<(usize, f64)>> = Vec::new();
+        if cones.iter().any(|c| matches!(c, ConeSpec::SecondOrder(_))) {
+            rows.resize(mi, Vec::new());
+            for t in g.iter().filter(|t| t.val != 0.0) {
+                rows[t.row].push((t.col, t.val));
+            }
+            rows.iter_mut().for_each(|r| r.sort_by_key(|(j, _)| *j));
+        }
+
+        // Number the unknowns: `x`, the equality rows, the objective, the cones.
+        let v = n + me;
+        let mut len = v + 1;
+        let mut scales: Vec<RowScale> = Vec::with_capacity(mi);
+        let mut boosts = Vec::new();
+        let mut new = || {
+            len += 1;
+            len - 1
+        };
+        let free = cones
             .iter()
-            .enumerate()
-            .fold(0.0_f64, |m, (j, c)| m.max(c.abs() * size(j)));
-        let obj = prob.p_lower.iter().fold(linear, |m, t| {
-            m.max(t.val.abs() * size(t.row) * size(t.col))
-        });
-        if !(obj > f64::MIN_POSITIVE && obj < SMALL_OBJECTIVE) {
-            return None;
+            .copied()
+            .chain([ConeSpec::Nonneg(mi - covered)]);
+        for cone in free {
+            let first = scales.len();
+            match cone {
+                ConeSpec::Nonneg(d) => {
+                    scales.extend((0..d).map(|_| [(new(), 1.0), (0, 0.0)]));
+                }
+                ConeSpec::Exponential => {
+                    let all = new();
+                    scales.extend([[(all, 1.0), (0, 0.0)]; 3]);
+                }
+                ConeSpec::SecondOrder(d) => {
+                    let all = new();
+                    scales.extend(std::iter::repeat_n([(all, 1.0), (0, 0.0)], d));
+                    if d > 1
+                        && let Some((other, sign)) = boost_plane(&rows, first, d)
+                    {
+                        let t = new();
+                        scales[first][1] = (t, -1.0);
+                        scales[other][1] = (t, 1.0);
+                        boosts.push((
+                            t,
+                            Boost {
+                                first,
+                                other,
+                                sign,
+                                t: 1.0,
+                            },
+                        ));
+                    }
+                }
+                ConeSpec::Psd(d) => {
+                    let of: Vec<usize> = (0..d).map(|_| new()).collect();
+                    for j in 0..d {
+                        scales.extend((j..d).map(|i| [(of[i], 1.0), (of[j], 1.0)]));
+                    }
+                }
+                ConeSpec::Power(alpha) => {
+                    let (one, two) = (new(), new());
+                    scales.push([(one, alpha), (two, 1.0 - alpha)]);
+                    scales.push([(one, 1.0), (0, 0.0)]);
+                    scales.push([(two, 1.0), (0, 0.0)]);
+                }
+            }
         }
-        Some(Units { x, obj: pow2(obj) })
+        // The two rows of a boost are fitted as their sum and difference.
+        for (_, b) in &boosts {
+            let pair = |first: f64, other: f64| (first + b.sign * other, first - b.sign * other);
+            g.retain(|t| t.row != b.first && t.row != b.other);
+            for ((j, p), (_, q)) in rows[b.first].iter().zip(&rows[b.other]) {
+                let (sum, difference) = pair(*p, *q);
+                g.push(Triplet::new(b.first, *j, sum));
+                g.push(Triplet::new(b.other, *j, difference));
+            }
+            (h[b.first], h[b.other]) = pair(h[b.first], h[b.other]);
+        }
+        if cones.iter().any(|c| !matches!(c, ConeSpec::Nonneg(_))) {
+            drop_rounding(&mut g, &scales);
+        }
+        let mut diagonal = vec![0.0_f64; n];
+        for t in prob.p_lower.iter().filter(|t| t.row == t.col) {
+            diagonal[t.row] += t.val;
+        }
+        // As for a factor: next to nothing beside the two curvatures.
+        let rounding = |t: &Triplet| {
+            let size = diagonal[t.row].abs().sqrt() * diagonal[t.col].abs().sqrt();
+            t.row != t.col && t.val.abs() <= ROUNDING * size
+        };
+
+        let mut fit = Fit {
+            terms: Vec::new(),
+            len,
+        };
+        let none = len;
+        let one = [1.0, 1.0, 0.0];
+        for t in &prob.a {
+            fit.add([t.col, n + t.row, none], one, t.val, -1.0, 1.0);
+        }
+        for (i, b) in prob.b.iter().enumerate() {
+            fit.add([none, n + i, none], one, *b, -1.0, 1.0);
+        }
+        for t in &g {
+            let [(p, cp), (q, cq)] = scales[t.row];
+            fit.add([t.col, p, q], [1.0, cp, cq], t.val, -1.0, 1.0);
+        }
+        for (k, (h, [(p, cp), (q, cq)])) in h.iter().zip(&scales).enumerate() {
+            if !short.iter().any(|of| of.contains(&k)) {
+                fit.add([none, *p, *q], [0.0, *cp, *cq], *h, -1.0, 1.0);
+            }
+        }
+        for t in prob.p_lower.iter().filter(|t| !rounding(t)) {
+            fit.add([t.row, t.col, v], [1.0, 1.0, -1.0], t.val, -1.0, 1.0);
+        }
+        for (j, c) in prob.c.iter().enumerate() {
+            fit.add([j, none, v], [1.0, 0.0, -1.0], *c, -1.0, 1.0);
+        }
+        // A bound is a row of its own. Its scale is eliminated, which leaves
+        // half the weight.
+        for j in 0..n {
+            let (lo, up) = (prob.lb_of(j), prob.ub_of(j));
+            let around_zero = lo <= 0.0 && up >= 0.0;
+            for (end, other) in [(lo, up), (up, lo)] {
+                let far = other.abs() < NO_LIMIT && end.abs() >= other.abs();
+                let w = if around_zero && !far { NEAR_END } else { 0.5 };
+                fit.add([j, none, none], [1.0, 0.0, 0.0], end, 1.0, w);
+            }
+        }
+        let u = fit.solve();
+        let x: Vec<f64> = u[..n].iter().map(|u| exp2(*u)).collect();
+
+        // A row with a scale of its own is measured by its largest term, a
+        // constant one, whose violation is a width in the caller's units, by
+        // none.
+        let size_rows = |ts: &[Triplet], rhs: &[f64]| {
+            let mut largest = vec![0.0_f64; rhs.len()];
+            for t in ts {
+                largest[t.row] = largest[t.row].max(t.val.abs() * x[t.col]);
+            }
+            let of = |(size, h): (f64, &f64)| {
+                let h = if h.abs() < NO_LIMIT { h.abs() } else { 0.0 };
+                (size > 0.0).then(|| size.max(h / LOOSE_ROW))
+            };
+            largest.into_iter().zip(rhs).map(of).collect::<Vec<_>>()
+        };
+        let a = size_rows(&prob.a, &prob.b);
+        let g = size_rows(&prob.g, &prob.h);
+        let most = (a.iter().chain(&g).flatten()).fold(0.0_f64, |m, v| m.max(*v));
+        let factor = |size: Option<f64>| match size {
+            Some(v) if v > most * ROW_NOISE => exp2(-v.log2()),
+            Some(_) => exp2(-most.log2()),
+            None => 1.0,
+        };
+        let mut rows: Vec<f64> = g.iter().map(|v| factor(*v)).collect();
+        let mut row = 0;
+        for cone in cones {
+            let of = row..row + cone.dim();
+            row = of.end;
+            if matches!(cone, ConeSpec::Nonneg(_)) {
+                continue;
+            }
+            let size = (g[of.clone()].iter().flatten().copied()).reduce(f64::max);
+            let own = size.is_some_and(|v| v > most * ROW_NOISE);
+            let short = short.contains(&of);
+            for i in of.clone() {
+                let [(p, cp), (q, cq)] = scales[i];
+                rows[i] = match cone {
+                    _ if short => 1.0,
+                    _ if !own => factor(size),
+                    ConeSpec::SecondOrder(_) => exp2(u[p]),
+                    // Each factor is rounded, not their product.
+                    _ => 2.0_f64.powf(cp * u[p].round() + cq * u[q].round()),
+                };
+            }
+            boosts.retain(|(_, b)| !of.contains(&b.first) || (own && !short));
+        }
+        let linear = (prob.c.iter().zip(&x)).fold(0.0_f64, |m, (c, x)| m.max((c * x).abs()));
+        let obj = prob
+            .p_lower
+            .iter()
+            .fold(linear, |m, t| m.max((t.val * x[t.row] * x[t.col]).abs()));
+        let units = Units {
+            a: a.into_iter().map(factor).collect(),
+            g: rows,
+            boosts: (boosts.into_iter())
+                .map(|(t, b)| Boost { t: exp2(u[t]), ..b })
+                .collect(),
+            obj: if obj > 0.0 { exp2(obj.log2()) } else { 1.0 },
+            x,
+        };
+        let usable = |v: f64| v > 1.0 / FACTOR_MAX && v < FACTOR_MAX;
+        let all = (units.x.iter().chain(&units.a).chain(&units.g).copied())
+            .chain(units.boosts.iter().map(|b| b.t))
+            .chain([units.obj]);
+        all.into_iter().all(usable).then_some(units)
+    }
+
+    /// The size of the objective's largest term.
+    pub(crate) fn objective(&self) -> f64 {
+        self.obj
+    }
+
+    /// How many times larger a residual can be in the caller's units, and at
+    /// least one.
+    pub(crate) fn largest(&self) -> f64 {
+        let rows = self.a.iter().chain(&self.g).map(|r| 1.0 / r);
+        rows.chain(self.x.iter().copied()).fold(1.0, f64::max)
+    }
+
+    /// Whether solving `prob` as given is wasted: its objective is small in
+    /// value, so that a gap within `tol` says nothing, or in its coefficients,
+    /// to which the stopping rule tightens `tol`.
+    pub(crate) fn small_objective(&self, prob: &QpProblem) -> bool {
+        let unit = crate::qp::cost_unit(prob);
+        unit > 0.0 && unit.min(self.obj) < SMALL_OBJECTIVE
+    }
+
+    /// Whether `tol` in the caller's units means about what it does in these.
+    pub(crate) fn ordinary(&self, prob: &QpProblem) -> bool {
+        let x_max = self.x.iter().fold(0.0_f64, |m, x| m.max(*x));
+        // Stationarity in `x_j` has the size of the objective per unit of `x_j`.
+        !self.small_rows(prob) && self.obj >= SMALL_OBJECTIVE && self.obj / x_max >= SMALL_ROW
+    }
+
+    /// Whether a row or a bound is small in the caller's units.
+    fn small_rows(&self, prob: &QpProblem) -> bool {
+        // A row's factor is the inverse of its size, a bound's size is its
+        // variable's.
+        let bounded = |j: usize| prob.lb_of(j).abs().min(prob.ub_of(j).abs()) < NO_LIMIT;
+        self.a.iter().chain(&self.g).any(|r| *r > 1.0 / SMALL_ROW)
+            || (0..self.x.len()).any(|j| self.x[j] < SMALL_ROW && bounded(j))
+    }
+
+    /// `sol` in these units.
+    fn scale_solution(&self, sol: &QpSolution) -> QpSolution {
+        let point = self.scale_warm_start(&QpWarmStart {
+            x: sol.x.clone(),
+            y: sol.y.clone(),
+            z: sol.z.clone(),
+            z_lb: sol.z_lb.clone(),
+            z_ub: sol.z_ub.clone(),
+        });
+        QpSolution {
+            x: point.x,
+            y: point.y,
+            z: point.z,
+            z_lb: point.z_lb,
+            z_ub: point.z_ub,
+            iterates: Vec::new(),
+            ..*sol
+        }
+    }
+
+    /// [`Units::kkt_error`] with nothing taken off for rounding. At a point on
+    /// its way to infinity all of the error can be that.
+    pub(crate) fn raw_kkt_error(&self, prob: &QpProblem, sol: &QpSolution) -> f64 {
+        let sol = self.scale_solution(sol);
+        sol.kkt_residuals(&self.scale(prob)).kkt_error()
+    }
+
+    /// The largest KKT residual of `sol` in these units.
+    pub(crate) fn kkt_error(&self, prob: &QpProblem, cones: &[ConeSpec], sol: &QpSolution) -> f64 {
+        let sol = self.scale_solution(sol);
+        let prob = self.scale(prob);
+        if !cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_))) {
+            return sol.kkt_residuals_conic(&prob, cones).kkt_error();
+        }
+        // Read as the solver reports it: a multiplier split between two copies
+        // of a row is no error, and neither is rounding. Not divided by a unit
+        // of the objective, which is one here.
+        let r = sol.kkt_residuals_above_floor(&prob);
+        let (dual, gap) = crate::qp::report_units(&prob);
+        (r.primal_infeasibility.max(r.bound_violation))
+            .max(r.dual_infeasibility * dual)
+            .max(r.complementarity * gap)
     }
 
     pub(crate) fn scale(&self, prob: &QpProblem) -> QpProblem {
-        let times = |ts: &[Triplet], f: f64| -> Vec<Triplet> {
+        let rows = |ts: &[Triplet], r: &[f64]| -> Vec<Triplet> {
             ts.iter()
-                .map(|t| Triplet::new(t.row, t.col, t.val * f))
+                .map(|t| Triplet::new(t.row, t.col, t.val * (r[t.row] * self.x[t.col])))
                 .collect()
         };
+        let times = |v: &[f64], f: &[f64]| v.iter().zip(f).map(|(v, f)| v * f).collect();
         let bounds = |v: &[f64]| -> Vec<f64> {
             v.iter()
-                .map(|&b| if b.abs() < BOUND_INF { b / self.x } else { b })
+                .zip(&self.x)
+                .map(|(&b, x)| if b.abs() < BOUND_INF { b / x } else { b })
                 .collect()
         };
+        let mut g = rows(&prob.g, &self.g);
+        let mut h: Vec<f64> = times(&prob.h, &self.g);
+        if !self.boosts.is_empty() {
+            let mut pair: BTreeMap<(usize, usize), (f64, f64)> = BTreeMap::new();
+            let boost_of: BTreeMap<usize, usize> = (self.boosts.iter().enumerate())
+                .flat_map(|(k, b)| [(b.first, k), (b.other, k)])
+                .collect();
+            g.retain(|t| {
+                let Some(&k) = boost_of.get(&t.row) else {
+                    return true;
+                };
+                let (first, other) = pair.entry((k, t.col)).or_default();
+                *(if t.row == self.boosts[k].first {
+                    first
+                } else {
+                    other
+                }) += t.val;
+                false
+            });
+            for ((k, col), (first, other)) in pair {
+                let b = &self.boosts[k];
+                let (first, other) = b.apply(first, other);
+                g.push(Triplet::new(b.first, col, first));
+                g.push(Triplet::new(b.other, col, other));
+            }
+            self.boosts.iter().for_each(|b| b.on(&mut h));
+        }
         QpProblem {
             n: prob.n,
-            p_lower: times(&prob.p_lower, self.x / self.obj * self.x),
-            c: prob.c.iter().map(|v| v * (self.x / self.obj)).collect(),
-            a: times(&prob.a, self.x),
-            b: prob.b.clone(),
-            g: times(&prob.g, self.x),
-            h: prob.h.clone(),
+            p_lower: prob
+                .p_lower
+                .iter()
+                .map(|t| {
+                    let f = self.x[t.row] / self.obj * self.x[t.col];
+                    Triplet::new(t.row, t.col, t.val * f)
+                })
+                .collect(),
+            c: prob
+                .c
+                .iter()
+                .zip(&self.x)
+                .map(|(c, x)| c * (x / self.obj))
+                .collect(),
+            a: rows(&prob.a, &self.a),
+            b: times(&prob.b, &self.a),
+            g,
+            h,
             lb: bounds(&prob.lb),
             ub: bounds(&prob.ub),
         }
-    }
-
-    /// Whether the rows, and so a proof that they cannot hold, are the caller's.
-    pub(crate) fn keep_rows(&self) -> bool {
-        self.x == 1.0
     }
 
     /// Whether a KKT system regularized by `reg` can have resolved a scaled
@@ -113,19 +719,29 @@ impl Units {
     }
 
     pub(crate) fn scale_warm_start(&self, warm: &QpWarmStart) -> QpWarmStart {
-        let times = |v: &[f64], f: f64| v.iter().map(|a| a * f).collect::<Vec<_>>();
+        let map = |v: &[f64], f: &[f64], by: &dyn Fn(f64) -> f64| -> Vec<f64> {
+            v.iter().zip(f).map(|(v, f)| v * by(*f)).collect()
+        };
+        let row = |r: f64| 1.0 / (self.obj * r);
+        let bound = |x: f64| x / self.obj;
+        let mut z = map(&warm.z, &self.g, &row);
+        if !z.is_empty() {
+            self.boosts.iter().for_each(|b| b.inverse().on(&mut z));
+        }
         QpWarmStart {
-            x: times(&warm.x, 1.0 / self.x),
-            y: times(&warm.y, 1.0 / self.obj),
-            z: times(&warm.z, 1.0 / self.obj),
-            z_lb: times(&warm.z_lb, self.x / self.obj),
-            z_ub: times(&warm.z_ub, self.x / self.obj),
+            x: map(&warm.x, &self.x, &|x| 1.0 / x),
+            y: map(&warm.y, &self.a, &row),
+            z,
+            z_lb: map(&warm.z_lb, &self.x, &bound),
+            z_ub: map(&warm.z_ub, &self.x, &bound),
         }
     }
 
     /// Map a solution of the scaled problem back.
     pub(crate) fn restore(&self, mut sol: QpSolution) -> QpSolution {
-        let times = |v: &mut [f64], f: f64| v.iter_mut().for_each(|a| *a *= f);
+        let times = |v: &mut [f64], f: &[f64], by: &dyn Fn(f64) -> f64| {
+            v.iter_mut().zip(f).for_each(|(v, f)| *v *= by(*f));
+        };
         // A Farkas ray proves `Aᵀy + Gᵀz = z_lb − z_ub` with `bᵀy + hᵀz < 0`:
         // the objective is not in it, and its length is arbitrary.
         let dual = if sol.status == QpStatus::PrimalInfeasible {
@@ -133,78 +749,18 @@ impl Units {
         } else {
             self.obj
         };
-        times(&mut sol.x, self.x);
-        times(&mut sol.y, dual);
-        times(&mut sol.z, dual);
-        times(&mut sol.z_lb, dual / self.x);
-        times(&mut sol.z_ub, dual / self.x);
+        times(&mut sol.x, &self.x, &|x| x);
+        times(&mut sol.y, &self.a, &|r| dual * r);
+        if !sol.z.is_empty() {
+            self.boosts.iter().for_each(|b| b.on(&mut sol.z));
+        }
+        times(&mut sol.z, &self.g, &|r| dual * r);
+        times(&mut sol.z_lb, &self.x, &|x| dual / x);
+        times(&mut sol.z_ub, &self.x, &|x| dual / x);
         sol.obj *= self.obj;
         for it in &mut sol.iterates {
             it.objective *= self.obj;
         }
         sol
     }
-}
-
-/// A value the objective's natural size is not below: every coefficient at the
-/// smallest `‖x‖∞` its row, box or curvature admits. Costs one pass over the
-/// data, and settles the question for every problem in ordinary units.
-fn smallest_objective(prob: &QpProblem) -> f64 {
-    let max_abs = |v: &[f64]| v.iter().fold(0.0_f64, |m, a| m.max(a.abs()));
-    let mut x = 0.0_f64;
-    let mut see = |v: f64| {
-        if v.is_finite() {
-            x = x.max(v);
-        }
-    };
-    for (rows, rhs) in [(&prob.a, &prob.b), (&prob.g, &prob.h)] {
-        let mut most = vec![0.0_f64; rhs.len()];
-        for t in rows {
-            most[t.row] = most[t.row].max(t.val.abs());
-        }
-        for (m, r) in most.iter().zip(rhs) {
-            see(r.abs() / m);
-        }
-    }
-    for b in prob.lb.iter().chain(&prob.ub) {
-        if b.abs() < BOUND_INF {
-            see(b.abs());
-        }
-    }
-    let p = prob.p_lower.iter().fold(0.0_f64, |m, t| m.max(t.val.abs()));
-    let c = max_abs(&prob.c);
-    see(c / p);
-    let x = if x > 0.0 { x.min(1.0) } else { 1.0 };
-    c.max(p * x) * x
-}
-
-/// The size each variable is expected to reach, read off the equilibrated data:
-/// there every coefficient is about one, so the largest right-hand side, bound
-/// or unconstrained minimizer is the size of the scaled variables, and the
-/// column scales carry it to each of them. Infinite when the data does not say.
-///
-/// A variable may turn out larger, along a direction flatter than any
-/// coefficient says; see [`Units::resolve`].
-fn variable_sizes(prob: &QpProblem) -> Vec<f64> {
-    let (scaled, scaling) = crate::equilibrate::equilibrate(prob);
-    let mut size = 0.0_f64;
-    let bounds = scaled.lb.iter().chain(&scaled.ub);
-    for v in scaled.b.iter().chain(&scaled.h).chain(bounds) {
-        if v.abs() < BOUND_INF {
-            size = size.max(v.abs());
-        }
-    }
-    let mut diag = vec![0.0_f64; prob.n];
-    for t in scaled.p_lower.iter().filter(|t| t.row == t.col) {
-        diag[t.row] += t.val;
-    }
-    for (c, d) in scaled.c.iter().zip(&diag) {
-        if *d > 0.0 {
-            size = size.max(c.abs() / d);
-        }
-    }
-    if size == 0.0 {
-        size = f64::INFINITY;
-    }
-    scaling.dcol().iter().map(|d| d * size).collect()
 }

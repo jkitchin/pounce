@@ -5438,9 +5438,36 @@ impl Presolve {
     }
 
     /// Expand a reduced-problem solution back to the original space,
-    /// recovering primal `x` and duals `(y, z)`. For an iterated presolve,
-    /// folds the per-round postsolves in reverse.
+    /// recovering primal `x` and duals `(y, z)`. The `x` of a `DualInfeasible`
+    /// is a ray, which no constant of a substitution is part of.
     pub fn postsolve(&self, red: &QpSolution) -> QpSolution {
+        let mut sol = self.postsolve_point(red);
+        if red.status == QpStatus::DualInfeasible {
+            sol.x = self.postsolve_ray(red);
+        }
+        sol
+    }
+
+    /// The direction the lifted point moves in along the ray `red.x`: the
+    /// difference of two, the second as far out as the constants are large.
+    fn postsolve_ray(&self, red: &QpSolution) -> Vec<f64> {
+        let size = |x: &[f64]| x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let at = |by: f64| {
+            let x = red.x.iter().map(|v| by * v).collect();
+            self.postsolve_point(&QpSolution { x, ..red.clone() }).x
+        };
+        let from = at(0.0);
+        let length = size(&red.x);
+        if !(length > 0.0 && length.is_finite() && size(&from).is_finite()) {
+            return vec![0.0; from.len()];
+        }
+        let to = at(size(&from).max(1.0) / length);
+        to.iter().zip(&from).map(|(to, from)| to - from).collect()
+    }
+
+    /// [`Self::postsolve`] of a point. For an iterated presolve, folds the
+    /// per-round postsolves in reverse.
+    fn postsolve_point(&self, red: &QpSolution) -> QpSolution {
         if self.chain.is_empty() {
             return match &self.orig {
                 Orig::Owned(p) => self.postsolve_once(p, red),

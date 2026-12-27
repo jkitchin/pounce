@@ -112,7 +112,9 @@ fn iters(r: &SolveReport) -> usize {
 /// The witness moved from `afiro` to NETLIB `share1b` in gh#1246. Once presolve
 /// stopped handing the IPM the bound sides its rows imply, `afiro` took 10
 /// iterations either way, so the knob was still wired but this test could not
-/// tell. On `share1b` it is 25 iterations off and 22 on.
+/// tell. On `share1b` it is 114 iterations off and 108 on: 25 and 22 through
+/// presolve, whose answers are 7e-5 and 4e-6 off in the model's natural units,
+/// and the solve without presolve that this leads to.
 #[test]
 fn the_direct_driver_runs_the_correctors() {
     let off = solve("lp_share1b", &["qp_hsde=no", "qp_gondzio_corr=0"]);
@@ -129,6 +131,9 @@ fn the_direct_driver_runs_the_correctors() {
         iters(&off),
         iters(&on),
     );
+    // Started in natural units this driver ran to its iteration limit twice
+    // first, 575 iterations in all.
+    assert!(iters(&on) < 200, "{} iterations", iters(&on));
     let scale = off.statistics.final_objective.abs().max(1.0);
     assert!(
         (off.statistics.final_objective - on.statistics.final_objective).abs() <= 1e-6 * scale,

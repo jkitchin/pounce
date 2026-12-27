@@ -42,6 +42,7 @@ import numpy as np
 from scipy import sparse
 from scipy.optimize import Bounds, HessianUpdateStrategy, LinearConstraint, NonlinearConstraint
 from scipy.optimize import OptimizeResult as _ScipyOptimizeResult
+from scipy.sparse.linalg import LinearOperator
 
 from ._pounce import Problem
 from ._route import (
@@ -286,6 +287,61 @@ def _scalar_value(f) -> float:
                 f"the objective must return a scalar, got an array of shape {arr.shape}"
             ) from None
         return float(arr.reshape(-1)[0])
+
+
+#: SciPy's spellings of "difference it for me", for a gradient, a Hessian or a
+#: constraint Jacobian.
+_FD_STRINGS = ("2-point", "3-point", "cs")
+
+
+def _dense_hess(hess: Callable) -> Callable:
+    """``hess`` returning an ndarray where SciPy also accepts a sparse matrix
+    or a ``LinearOperator``."""
+
+    def dense(x, *args):
+        H = hess(x, *args)
+        if sparse.issparse(H):
+            return H.toarray()
+        if isinstance(H, LinearOperator):
+            return np.asarray(H @ np.eye(H.shape[1]))
+        return _to_array(H)
+
+    dense._pounce_dense_hess = True  # type: ignore[attr-defined]
+    return dense
+
+
+def _normalize_callables(args, jac, hess):
+    """``(args, jac, hess)`` with SciPy's spellings mapped to the ones the
+    solver paths know: a tuple, ``None``/``True``/callable, ``None``/callable.
+
+    A lone ``args`` value is one argument. A finite-difference string means
+    "no analytic derivative", which for ``hess`` is the limited-memory Hessian,
+    as is a ``HessianUpdateStrategy``. Anything else that is not callable is
+    refused here: the solver would only call it, fail at every point and end
+    with ``Invalid_Number_Detected``.
+    """
+    args = tuple(args) if isinstance(args, (tuple, list)) else (args,)
+    if isinstance(jac, (bool, np.bool_)):
+        jac = bool(jac)
+    elif isinstance(jac, str) and jac in _FD_STRINGS:
+        jac = None
+    elif jac is not None and not callable(jac):
+        raise ValueError(
+            f"'jac' must be callable, True (fun returns (f, grad)), None/False "
+            f"or one of '2-point', '3-point', 'cs' (finite differences); got {jac!r}"
+        )
+    if (isinstance(hess, str) and hess in _FD_STRINGS) or isinstance(
+        hess, HessianUpdateStrategy
+    ):
+        hess = None
+    elif hess is not None and not callable(hess):
+        raise ValueError(
+            f"'hess' must be callable, or None, a HessianUpdateStrategy or one of "
+            f"'2-point', '3-point', 'cs' (limited-memory Hessian); got {hess!r}"
+        )
+    elif hess is not None and not getattr(hess, "_pounce_dense_hess", False):
+        hess = _dense_hess(hess)
+    return args, jac, hess
 
 
 def _finite_diff_grad(fun: Callable, x: np.ndarray) -> np.ndarray:
@@ -631,6 +687,65 @@ def _check_fd_pattern(J: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> None
         )
 
 
+def _pattern(S) -> sparse.csr_array:
+    """The stored positions of ``S`` as a matrix of ones, sorted by row and
+    column, explicitly stored zeros included."""
+    S = sparse.coo_array(S)
+    ones = sparse.coo_array((np.ones(S.row.size), (S.row, S.col)), shape=S.shape)
+    return ones.tocsr()
+
+
+def _structure_near(J0, jac: Callable, x0: np.ndarray):
+    """The positions a sparse ``jac`` stores at ``x0`` or close by.
+
+    Converting a dense matrix to sparse drops its zeros, so at ``x0 = 0`` the
+    Jacobian ``2 x`` of ``x @ x`` stores nothing at all, and the pattern taken
+    from that point alone does not fit the next one. Two nearby points with
+    every coordinate moved see the entries that vanish only by coincidence. A
+    ``jac`` that cannot be evaluated there keeps the pattern of ``x0``.
+    """
+    S = _pattern(J0)
+    rng = np.random.default_rng(0)
+    for _ in range(2):
+        step = 1e-4 * (1.0 + np.abs(x0)) * rng.uniform(0.5, 1.0, x0.size)
+        try:
+            with np.errstate(all="ignore"):
+                J = jac(x0 + step * rng.choice([-1.0, 1.0], x0.size))
+            if sparse.issparse(J) and J.shape == S.shape:
+                S = S + _pattern(J)
+        except Exception:  # noqa: BLE001 - a point the caller never chose
+            continue
+    return S
+
+
+def _sparse_values(J, rows: np.ndarray, cols: np.ndarray, n: int) -> np.ndarray:
+    """The values of the sparse ``J`` at the declared ``(rows, cols)``, which
+    are sorted; a declared entry ``J`` does not store is zero.
+
+    The solver needs one fixed pattern, so an entry outside it is an error:
+    dropping it, or streaming the values as if it were declared, would hand
+    over silently wrong derivatives.
+    """
+    J = sparse.coo_array(J).tocsr().tocoo()
+    if np.array_equal(J.row, rows) and np.array_equal(J.col, cols):
+        return J.data
+    declared = rows * n + cols
+    at = np.asarray(J.row, dtype=np.int64) * n + J.col
+    out = np.zeros(declared.size)
+    k = np.minimum(np.searchsorted(declared, at), max(declared.size - 1, 0))
+    known = declared[k] == at if declared.size else np.zeros(at.size, dtype=bool)
+    if np.any(J.data[~known] != 0):
+        i = int(np.flatnonzero(~known & (J.data != 0))[0])
+        raise ValueError(
+            "constraint Jacobian sparsity pattern changed between probe and "
+            f"solve: entry ({int(J.row[i])}, {int(J.col[i])}) is nonzero now but was "
+            "not stored at or near x0. Return every entry that can be nonzero, "
+            "zeros included, or a dense array"
+        )
+    np.add.at(out, k[known], J.data[known])
+    return out
+
+
 def _block_from_callable(
     fun: Callable,
     jac: Callable | None,
@@ -681,7 +796,10 @@ def _block_from_callable(
     if callable(jac):
         probe_jac = jac(probe, *args)
         if sparse.issparse(probe_jac):
-            rows, cols = canonical_structure(probe_jac, "constraint Jacobian")
+            rows, cols = canonical_structure(
+                _structure_near(probe_jac, lambda x: jac(x, *args), probe),
+                "constraint Jacobian",
+            )
             sparse_jac = True
     elif fd_sparsity is not None:
         rows, cols = canonical_structure(fd_sparsity, "finite_diff_jac_sparsity")
@@ -729,9 +847,9 @@ def _block_from_dict(c: dict, n: int, x0=None) -> _ConstraintBlock:
             f"constraint dict is missing required key(s) {missing}; a "
             f"constraint needs {{'type': 'eq'|'ineq', 'fun': callable}}"
         )
-    kind = c["type"]
+    kind = str(c["type"]).lower()  # any case, as in SciPy
     if kind not in ("eq", "ineq"):
-        raise ValueError(f"unknown constraint type {kind!r}; use 'eq' or 'ineq'")
+        raise ValueError(f"unknown constraint type {c['type']!r}; use 'eq' or 'ineq'")
     fun = c["fun"]
     if not callable(fun):
         # ValueError, not TypeError: the public contract (test_minimize.py).
@@ -768,7 +886,7 @@ def _block_from_nonlinear_constraint(
         # ValueError, not TypeError: matches the dict path's public contract.
         raise ValueError("NonlinearConstraint 'fun' must be callable")  # noqa: TRY004
     jac = nc.jac
-    if not callable(jac) and jac not in ("2-point", "3-point", "cs"):
+    if not callable(jac) and jac not in _FD_STRINGS:
         raise ValueError(
             f"NonlinearConstraint 'jac' must be callable or one of '2-point', "
             f"'3-point', 'cs'; got {jac!r}"
@@ -886,28 +1004,9 @@ def _wrap_constraints(constraints, n: int, x0=None):
             if blk.constant_vals is not None:
                 out[start:end] = blk.constant_vals
             elif blk.sparse_jac:
-                # Sparse dict Jacobian: stream COO data in the same canonical
-                # order declared at build time (``.tocsr().tocoo()``). Verify
-                # the *full* structure (row/col positions), not just the nnz
-                # count: Ipopt requires a fixed sparsity pattern, and a Jacobian
-                # that keeps the same number of nonzeros but moves one to a
-                # different position would otherwise misalign its values against
-                # the declared structure and be fed to Ipopt as silently-wrong
-                # derivatives.
-                J = blk.jac(x, *blk.args).tocsr().tocoo()
-                if (
-                    J.data.size != (end - start)
-                    or not np.array_equal(J.row, blk.rows)
-                    or not np.array_equal(J.col, blk.cols)
-                ):
-                    raise ValueError(
-                        "constraint Jacobian sparsity pattern changed between "
-                        "probe and solve; the pattern (nonzero row/col positions) "
-                        "must be fixed across iterations "
-                        f"(declared {end - start} nonzeros at the build-time "
-                        f"pattern, got {J.data.size})"
-                    )
-                out[start:end] = J.data
+                out[start:end] = _sparse_values(
+                    blk.jac(x, *blk.args), blk.rows, blk.cols, n
+                )
             elif blk.jac is not None:
                 J = np.atleast_2d(_to_array(blk.jac(x, *blk.args)))
                 out[start:end] = J.ravel()
@@ -1308,8 +1407,8 @@ def minimize(
     fun: Callable[[np.ndarray], float],
     x0: np.ndarray,
     args: tuple = (),
-    jac: Callable | bool | None = None,
-    hess: Callable | None = None,
+    jac: Callable | bool | str | None = None,
+    hess: Callable | str | HessianUpdateStrategy | None = None,
     bounds: Sequence | None = None,
     constraints: Sequence | LinearConstraint | NonlinearConstraint | dict | None = None,
     callback: Callable | None = None,
@@ -1322,6 +1421,12 @@ def minimize(
     and unknown options arrive via ``**options`` and are filtered out before
     being forwarded to Ipopt. This makes ``pounce.minimize`` a drop-in target
     for ``scipy.optimize.minimize(method=pounce.minimize, ...)``.
+
+    ``args``, ``jac`` and ``hess`` take SciPy's forms: a single extra argument
+    need not be wrapped in a tuple, ``"2-point"``, ``"3-point"`` and ``"cs"``
+    mean finite differences (always central ones) for ``jac`` and the
+    limited-memory Hessian for ``hess``, as a ``HessianUpdateStrategy`` does,
+    and ``hess`` may return a sparse matrix or a ``LinearOperator``.
 
     Solver routing mirrors the CLI's ``solver_selection`` but is **opt-in**:
     the default is the NLP backend, with no structure probing overhead. Pass
@@ -1390,6 +1495,9 @@ def minimize(
     # Promote a scalar / 0-d x0 to 1-D, matching scipy.optimize.minimize, so a
     # single-variable problem can be written ``minimize(f, 1.5)``.
     x0 = np.atleast_1d(_to_array(x0))
+    if x0.ndim != 1:
+        raise ValueError(f"'x0' must only have one dimension; got shape {x0.shape}")
+    args, jac, hess = _normalize_callables(args, jac, hess)
     # A non-finite starting point must never reach the solver. Every
     # convergence test is a comparison against a tolerance, and comparisons
     # against NaN are False -- including the ones that would have rejected the
@@ -1734,6 +1842,7 @@ def _prepare_nlp(
     ``route_tol``, ``disp``); everything left is translated and applied.
     """
     eval_counters: dict[str, int] = {"nfev": 0, "njev": 0, "nhev": 0}
+    args, jac, hess = _normalize_callables(args, jac, hess)
 
     # A user-supplied ``hess`` equals the Lagrangian Hessian (so the IPM can use
     # it directly) when unconstrained or when *every* constraint is linear — then
@@ -1749,7 +1858,7 @@ def _prepare_nlp(
     # pounce deliberately is not, because this is the #1 source of confusing
     # "failed at the right answer" reports.)
     fd_targets = []
-    if jac is None:
+    if jac is None or jac is False:
         fd_targets.append("the objective gradient (pass jac=...)")
     if m > 0 and _any_constraint_without_jac(constraints):
         fd_targets.append(

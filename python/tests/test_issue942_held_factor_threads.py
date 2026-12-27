@@ -79,6 +79,7 @@ Each row was run; the named test is the only one that goes red.
 import os
 import platform
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -405,6 +406,17 @@ def test_close_hands_back_the_pinned_executor():
     assert jp.closed
 
 
+def _settled_thread_count(limit=None):
+    """The OS thread count, given up to 10 s to come down to ``limit``, or,
+    without one, to stop moving."""
+    deadline = time.monotonic() + 10.0
+    count, last = _os_thread_count(), None
+    while time.monotonic() < deadline and (count != last if limit is None else count > limit):
+        time.sleep(0.25 if limit is None else 0.01)
+        last, count = count, _os_thread_count()
+    return count
+
+
 @_needs_proc
 def test_sequential_problems_do_not_accumulate_threads(monkeypatch):
     """The sweep shape: many short-lived problems in one process.
@@ -417,6 +429,7 @@ def test_sequential_problems_do_not_accumulate_threads(monkeypatch):
     seen = _record_unraisable(monkeypatch)
     baseline = _os_thread_count()
     after_each = []
+    allowance = max(4, _held_factor_threads())
 
     for k in range(4):
         with _make() as jp:
@@ -427,13 +440,16 @@ def test_sequential_problems_do_not_accumulate_threads(monkeypatch):
 
             for j in range(3):
                 jax.block_until_ready(loss(_p_batch(k + j)))
-        after_each.append(_os_thread_count())
+        # A pool's threads are told to stop and end on their own, a moment
+        # after close() returns or, on a busy machine, some moments.
+        limit = min(after_each) + allowance if after_each else None
+        after_each.append(_settled_thread_count(limit))
 
     assert seen == [], [repr(a.exc_value) for a in seen]
     # Flat across problems, not merely bounded: a per-problem leak shows
     # up as a rising sequence here (measured with the drain removed from
     # close(): 97, 109, 120, 132).
-    assert max(after_each) - min(after_each) <= max(4, _held_factor_threads()), (
+    assert max(after_each) - min(after_each) <= allowance, (
         f"threads accumulated across closed problems: baseline={baseline} "
         f"after_each={after_each}"
     )

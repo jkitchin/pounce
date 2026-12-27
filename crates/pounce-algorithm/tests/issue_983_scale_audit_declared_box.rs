@@ -222,20 +222,27 @@ fn a_named_widening_keeps_the_base_attempt_and_its_box_measurement() {
 /// Bounds of magnitude `1e4` and `1e6`, where one ulp of the bound
 /// (`1.8e-12`, `1.2e-10`) exceeds any absolute floor that still tells `1e-8`
 /// from noise on a unit bound. The default arm promotes inside the box; the
-/// named-factor arm declines on a genuine excess (`2.5e-10` and `2.5e-12`
-/// relative to the bound), which the relative comparison still sees.
+/// named-factor arm declines on a genuine excess (`7.5e-9` relative to the
+/// bound), which the relative comparison still sees.
 #[test]
 fn large_bounds_promote_inside_the_box_and_decline_only_on_genuine_excess() {
     for ub in [1e4, 1e6] {
+        // The audit re-solves an objective that is small beside its bounds, so
+        // the objective shrinks as the box grows.
         let model = || BoundActive {
             ub,
+            scale: SCALE / ub,
             ..BoundActive::default()
         };
         let (status, st, m) = solve_on(&mut new_app(&[]), model());
         assert_eq!(status, ApplicationReturnStatus::SolveSucceeded, "ub {ub}");
         assert!(st.warnings.is_empty(), "ub {ub}: {:?}", st.warnings);
         assert_inside(&st, &m);
-        let (_, st, m) = solve_on(&mut new_app(&[("bound_relax_factor", 1e-8)]), model());
+        // The widening is `min(1e-8 * ub, constr_viol_tol)`. At the default
+        // `constr_viol_tol` it is `1e-10` of the larger bound, less than the
+        // re-solve's slack, which then ends inside the box.
+        let widened = [("bound_relax_factor", 1e-8), ("constr_viol_tol", 1e-8 * ub)];
+        let (_, st, m) = solve_on(&mut new_app(&widened), model());
         assert!(
             st.warnings
                 .iter()

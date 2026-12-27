@@ -120,9 +120,12 @@ fn the_gate_holds_the_certificate_to_tol() {
 /// `1.92e-13` — past the convex point, so the `relative_gap_tol=0` control
 /// below would win too and stop isolating the gate. An explicit value is
 /// honoured, which restores the floor the gate is measured against.
+///
+/// They pass `qp_reg=1` too, which only the convex arm reads. At the default
+/// regularization it now solves ETAMACRO to this `tol` and never declines.
 #[test]
 fn the_fallback_holds_the_nlp_arm_to_the_gap() {
-    let gated = run("lp_etamacro.nl", &["tol=5e-13", "mu_min=1e-11"]);
+    let gated = run("lp_etamacro.nl", &["tol=5e-13", "mu_min=1e-11", "qp_reg=1"]);
     let fb = gated
         .convex_fallback
         .as_ref()
@@ -134,7 +137,12 @@ fn the_fallback_holds_the_nlp_arm_to_the_gap() {
     // The caller's explicit 0 wins over the fallback's default.
     let off = run(
         "lp_etamacro.nl",
-        &["tol=5e-13", "relative_gap_tol=0", "mu_min=1e-11"],
+        &[
+            "tol=5e-13",
+            "relative_gap_tol=0",
+            "mu_min=1e-11",
+            "qp_reg=1",
+        ],
     );
     let fb_off = off.convex_fallback.as_ref().expect("fallback");
     assert_eq!(fb_off.winner, "cvx-qp", "{fb_off:?}");

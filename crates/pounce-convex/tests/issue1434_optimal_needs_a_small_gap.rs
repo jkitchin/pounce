@@ -64,30 +64,40 @@ fn solve(prob: &QpProblem, cones: &[ConeSpec], max_iter: usize) -> QpSolution {
     solve_socp_ipm(prob, cones, &opts, backend)
 }
 
+/// Two cases. As stated the objective is `1e-3`, and such a model is solved in
+/// units in which it is near one. With 250 times the objective it is solved as
+/// given, which is where the old gate was wrong by over ten times the bound.
 #[test]
 fn a_stopped_solve_is_optimal_only_with_an_accurate_objective() {
-    let mut demoted = 0;
-    for seed in 0..6 {
-        let (prob, cones) = entropic_portfolio(3, 20, seed as f64);
-        let full = solve(&prob, &cones, 200);
-        assert_eq!(full.status, QpStatus::Optimal, "seed {seed}");
-        for max_iter in 5..full.iters {
-            let sol = solve(&prob, &cones, max_iter);
-            let err = (sol.obj - full.obj).abs();
-            // Three gap terms, each allowed `tol + 1e2·tol·|obj|`; twice over
-            // because the oracle is only as good as the same bound.
-            let bound = 6.0 * (1e-8 + 1e-6 * full.obj.abs());
-            match sol.status {
-                QpStatus::Optimal => assert!(
-                    err <= bound,
-                    "seed {seed}, {max_iter} iterations: optimal, off by {err:e} of {:e}",
-                    full.obj
-                ),
-                QpStatus::OptimalInaccurate if err > bound && err < 1e-6 => demoted += 1,
-                _ => {}
+    for factor in [1.0, 250.0] {
+        let mut demoted = 0;
+        for seed in 0..3 {
+            let (mut prob, cones) = entropic_portfolio(3, 20, seed as f64);
+            prob.c.iter_mut().for_each(|c| *c *= factor);
+            let full = solve(&prob, &cones, 200);
+            assert_eq!(full.status, QpStatus::Optimal, "seed {seed}");
+            for max_iter in 3..full.iters {
+                let sol = solve(&prob, &cones, max_iter);
+                let err = (sol.obj - full.obj).abs();
+                // Three gap terms, each allowed `tol + 1e2·tol·|obj|`; twice
+                // over because the oracle is only as good as the same bound.
+                let bound = 6.0 * (1e-8 + 1e-6 * full.obj.abs());
+                match sol.status {
+                    QpStatus::Optimal => assert!(
+                        err <= bound,
+                        "factor {factor}, seed {seed}, {max_iter} iterations: \
+                         optimal, off by {err:e} of {:e}",
+                        full.obj
+                    ),
+                    QpStatus::OptimalInaccurate if err > bound => demoted += 1,
+                    _ => {}
+                }
             }
         }
+        // The points this is about: close enough for the old gate, not for the
+        // new.
+        if factor > 1.0 {
+            assert!(demoted > 0, "no stopped solve reached the band under test");
+        }
     }
-    // The points this is about: close enough for the old gate, not for the new.
-    assert!(demoted > 0, "no stopped solve reached the band under test");
 }

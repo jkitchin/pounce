@@ -279,3 +279,55 @@ fn conic_solves_settle_feasibility() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// The direct driver (`use_hsde: false`) returned before the check, and it has
+/// no certificate of infeasibility of its own: it ended with a ray on the first
+/// model and without a verdict on the second.
+#[test]
+fn the_direct_driver_settles_feasibility() {
+    let direct = QpOptions {
+        use_hsde: false,
+        ..QpOptions::default()
+    };
+    let lp = |cap: f64| QpProblem {
+        n: 2,
+        p_lower: vec![],
+        c: vec![3.0, -3.0],
+        a: vec![],
+        b: vec![],
+        g: triplets(&[
+            &[3.0, -1.0],
+            &[0.0, -3.0],
+            &[-3.0, -3.0],
+            &[-3.0, 0.0],
+            &[-3.0, -2.0],
+        ]),
+        h: vec![-9.0, 2.0, 7.0, cap, 9.0],
+        lb: vec![-INF; 2],
+        ub: vec![-2.0, INF],
+    };
+    // `h₃ ≥ 6` lets `x₀ ≤ -2` in, and `x₁` runs off.
+    assert_farkas("LP", &lp(1.0), &solve_qp_ipm(&lp(1.0), &direct, backend));
+    let unbounded = solve_qp_ipm(&lp(9.0), &direct, backend);
+    assert_eq!(unbounded.status, QpStatus::DualInfeasible);
+
+    // Bounded below, so there is no ray to find.
+    let qp = |h1: f64| QpProblem {
+        n: 3,
+        p_lower: triplets(&[&[9.0], &[9.0, 9.0], &[-6.0, -6.0, 4.0]]),
+        c: vec![-3.0, 2.0, 3.0],
+        a: vec![],
+        b: vec![],
+        g: triplets(&[&[1.0, 3.0, 0.0], &[-1.0, 2.0, -2.0], &[1.0, -3.0, -3.0]]),
+        h: vec![-14.0, h1, 5.0],
+        lb: vec![-INF; 3],
+        ub: vec![2.0, INF, 2.0],
+    };
+    assert_farkas(
+        "QP",
+        &qp(-11.0),
+        &solve_qp_ipm(&qp(-11.0), &direct, backend),
+    );
+    let feasible = solve_qp_ipm(&qp(20.0), &direct, backend);
+    assert_eq!(feasible.status, QpStatus::Optimal, "{:?}", feasible.x);
+}

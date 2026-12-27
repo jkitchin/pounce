@@ -246,7 +246,11 @@ pub fn solve_qp_active_set_inertia<F>(
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
-    solve_qp_active_set_attempt(prob, opts, engine, inertia, make_backend).sol
+    crate::deadline::with_deadline(opts.time_limit, || {
+        crate::ipm::in_natural_units(prob, &[], opts, |prob, opts, _| {
+            solve_qp_active_set_attempt(prob, opts, engine, inertia, make_backend).sol
+        })
+    })
 }
 
 /// [`solve_qp_active_set`], keeping the `pounce-qp`-side pair the winning
@@ -280,6 +284,17 @@ where
         // One gate over every exit of the body below — see [`finite_or_failed`].
         att.sol = finite_or_failed(prob, att.sol);
         att.sol = settle_feasibility(prob, opts, engine, att.sol, make_backend);
+        att.sol = crate::ipm::settle_unbounded(
+            prob,
+            opts,
+            att.sol,
+            make_backend,
+            |prob, opts, backend| {
+                let att =
+                    solve_qp_active_set_inner(prob, opts, engine, HessianInertia::Psd, backend);
+                finite_or_failed(prob, att.sol)
+            },
+        );
         // gh#1318: a `PrimalInfeasible` here is certified on `(y, z)` against
         // the box (`certifies_primal_infeasible`), and the bound multipliers
         // that go with it were never formed: they came back zero (the
@@ -615,7 +630,7 @@ fn charged(mut att: Attempt, spent: usize) -> Attempt {
 /// answer, kept as the fallback, but the next rung can still certify the same
 /// point cleanly (gh#974 — on gh#958's QP at objective scale 100 the unscaled
 /// attempt ended inaccurate and the Ruiz retry, never reached, is `Optimal`).
-fn is_final(s: QpStatus) -> bool {
+pub(crate) fn is_final(s: QpStatus) -> bool {
     is_conclusive(s) && s != QpStatus::OptimalInaccurate
 }
 
@@ -2156,6 +2171,22 @@ fn stationary_along_own_direction(prob: &QpProblem, x: &[f64]) -> bool {
 ///   floor on purpose: on an indefinite `P` that is how a nonconvex QP runs off
 ///   to `−∞` (gh #791), and `ray_certifies_unbounded` decides it.
 pub(crate) fn recession_ray_certifies(prob: &QpProblem, x: &[f64]) -> bool {
+    recession_ray_certifies_within(prob, x, 0.0)
+}
+
+/// [`recession_ray_certifies`], with curvature up to `ulps` rounding errors in
+/// the entries of `P` read as none.
+///
+/// A rank-deficient `P = LLᵀ` has its products rounded, which moves a zero
+/// eigenvalue to about `ε‖P‖`, four orders above the floor. What rounding can
+/// have added to `uᵀPu` is `ε Σ |P_ij u_i u_j|`, entry by entry, so the small
+/// eigenvalue of `P = diag(1e6, 1e-12)`, which no other entry touches, is
+/// curvature here too.
+///
+/// For a ray that was solved for ([`crate::ipm::settle_unbounded`]) and not read
+/// off a run that diverged, whose direction is not exact enough to say this
+/// much about `P`.
+pub(crate) fn recession_ray_certifies_within(prob: &QpProblem, x: &[f64], ulps: f64) -> bool {
     if x.len() != prob.n || x.iter().any(|v| v.is_nan()) {
         return false;
     }
@@ -2178,7 +2209,14 @@ pub(crate) fn recession_ray_certifies(prob: &QpProblem, x: &[f64]) -> bool {
     // quantity does not.
     let pu = crate::ipm::p_mul_add_compensated(prob, &u, vec![0.0; prob.n]);
     let curvature = crate::ipm::dot_compensated(&u, &pu) / dot(&u, &u);
-    curvature <= RECESSION_CURV_TOL && ray_certifies_unbounded(prob, &u)
+    let rounding: f64 = (prob.p_lower.iter())
+        .map(|t| {
+            let twice = if t.row == t.col { 1.0 } else { 2.0 };
+            twice * (t.val * u[t.row] * u[t.col]).abs()
+        })
+        .sum();
+    let floor = RECESSION_CURV_TOL.max(ulps * f64::EPSILON * rounding / dot(&u, &u));
+    curvature <= floor && ray_certifies_unbounded(prob, &u)
 }
 
 /// The IPM's `RECESSION_CURV_TOL`, restated for [`recession_ray_certifies`].
@@ -3665,7 +3703,7 @@ fn max_feasible_step(prob: &QpProblem, x: &[f64], d: &[f64]) -> Option<f64> {
     Some(alpha)
 }
 
-fn ray_certifies_unbounded(prob: &QpProblem, d: &[f64]) -> bool {
+pub(crate) fn ray_certifies_unbounded(prob: &QpProblem, d: &[f64]) -> bool {
     if d.len() != prob.n {
         return false;
     }
@@ -3903,9 +3941,8 @@ fn certifies_primal_infeasible(prob: &QpProblem, y: &[f64], z: &[f64], opts: &Qp
 /// An explicit user `max_iter` always wins; otherwise scale with the problem
 /// and keep 200 as a floor for tiny instances.
 fn active_set_iter_budget(opts: &QpOptions, n: usize, m: usize) -> u32 {
-    const DEFAULT_IPM_MAX_ITER: usize = 200;
     const PER_DIM: usize = 10;
-    if opts.max_iter != DEFAULT_IPM_MAX_ITER {
+    if opts.max_iter != crate::ipm::DEFAULT_MAX_ITER {
         // User set it explicitly — respect it.
         return opts.max_iter.min(u32::MAX as usize) as u32;
     }

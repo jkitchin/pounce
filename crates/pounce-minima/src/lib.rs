@@ -19,6 +19,7 @@ pub mod penalty_tnlp;
 pub mod sampling;
 pub mod search;
 mod second_order;
+mod units;
 
 pub use local_solve::{HessianMode, IpoptLocalSolve, LocalOutcome, LocalSolve, SolveQuality};
 pub use options::{Method, MinimaOptions};

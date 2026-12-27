@@ -850,11 +850,17 @@ pub(crate) fn objective_units(prob: &QpProblem) -> (f64, f64) {
 
 /// The units [`QpSolution::kkt_residuals_above_floor`] divides stationarity
 /// and complementarity by: the objective's unit, up as well as down.
+///
+/// A product is in units of the objective's value, which coefficients of `1e-5`
+/// say nothing about where the variables are near `1e6`. An objective whose
+/// terms are of size one or more there is held to `tol` as it stands.
 pub(crate) fn report_units(prob: &QpProblem) -> (f64, f64) {
     let u = cost_unit(prob);
     if u > 0.0 {
-        let g = u.max(COST_UNIT_FLOOR);
-        (g, g)
+        let d = u.max(COST_UNIT_FLOOR);
+        let value = || crate::units::Units::of(prob, &[]).map_or(d, |units| units.objective());
+        let g = if d < 1.0 { value().clamp(d, 1.0) } else { d };
+        (d, g)
     } else {
         (1.0, 1.0)
     }

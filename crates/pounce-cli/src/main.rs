@@ -3738,6 +3738,10 @@ fn convex_answer_meets_tol(
         && abs_kkt_error <= CONVEX_REDUCED_ACCURACY_BAND * tol
 }
 
+/// The log line of a [`pounce_convex::recheck_presolved`] that solved again.
+const RESOLVED_IN_OWN_UNITS: &str = "Presolve: the postsolved answer failed the check in the \
+     model's own units; re-solved without presolve";
+
 /// The convex arm's reduced-accuracy band, in units of `tol`: the `near_opt`
 /// threshold of `pounce_convex`'s HSDE drivers (`res < 1e3 * opts.tol`).
 const CONVEX_REDUCED_ACCURACY_BAND: f64 = 1e3;
@@ -4498,6 +4502,7 @@ fn run_convex_qp(
     // Never set on a gh #1183 replay, which solves nothing, so the retry
     // cannot fire there either.
     let mut reduced_was_optimal = false;
+    let mut presolved = false;
     // Did the active set solve a presolved problem in this call? Read by the
     // gh#1034 retry below; a replay leaves it unset for the same reason.
     let mut active_set_reduced = false;
@@ -4639,6 +4644,7 @@ fn run_convex_qp(
                     }
                 };
                 active_set_reduced = use_active_set;
+                presolved = true;
                 reduced_was_optimal = !use_active_set && red.status == QpStatus::Optimal;
                 // The postsolve lift is presolve's other half, so it is
                 // charged to the same row.
@@ -4712,6 +4718,39 @@ fn run_convex_qp(
                 "Presolve: the active-set solve of the reduced problem ended {failed:?}; \
                  re-solved without presolve"
             ));
+        }
+        sol
+    } else {
+        sol
+    };
+    // The reductions' tolerances are absolute, which in small units drops rows
+    // that matter: the lifted point is judged in the model's own units.
+    let sol = if presolved {
+        let _t = timing.solve.guard();
+        let was_demoted = sigma_demoted;
+        let (sol, own) = pounce_convex::recheck_presolved(
+            &qp,
+            &[],
+            &solve_opts(),
+            sol,
+            // `solve_opts` has charged the time already.
+            std::time::Duration::ZERO,
+            |p, o| {
+                if use_active_set {
+                    let mut mk = active_set_backend;
+                    solve_qp_active_set_inertia(p, o, &engine_overrides, inertia, &mut mk)
+                } else {
+                    let sol = ipm_solve(p, o);
+                    sigma_demoted = pounce_convex::take_last_sigma_demotion();
+                    sol
+                }
+            },
+        );
+        if own {
+            reduced_was_optimal = false;
+            presolve_log.push(RESOLVED_IN_OWN_UNITS.to_string());
+        } else {
+            sigma_demoted = was_demoted;
         }
         sol
     } else {
@@ -5551,8 +5590,26 @@ fn run_convex_socp(
                     conic_solve(&ps.reduced, &red_cones, &solve_opts())
                 };
                 // The postsolve lift is presolve's other half.
-                let _t = timing.presolve.guard();
-                ps.postsolve(&red)
+                let lifted = {
+                    let _t = timing.presolve.guard();
+                    ps.postsolve(&red)
+                };
+                // See the twin in `run_convex_qp`.
+                let _t = timing.solve.guard();
+                let zero = std::time::Duration::ZERO;
+                let solve = |p: &pounce_convex::QpProblem, o: &QpOptions| conic_solve(p, &cones, o);
+                let (sol, own) = pounce_convex::recheck_presolved(
+                    &qp,
+                    &cones,
+                    &solve_opts(),
+                    lifted,
+                    zero,
+                    solve,
+                );
+                if own {
+                    presolve_log.push(RESOLVED_IN_OWN_UNITS.to_string());
+                }
+                sol
             }
             PresolveOutcome::Infeasible(trigger) => {
                 presolve_log.push(format!("Presolve: proved primal infeasible — {trigger}"));

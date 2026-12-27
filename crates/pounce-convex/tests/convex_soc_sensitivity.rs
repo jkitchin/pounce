@@ -490,7 +490,7 @@ fn an_apex_that_cannot_absorb_db_is_refused() {
 
     // Off the origin the block is on a boundary face and the answer is right,
     // to the relative accuracy the solve left the point with.
-    for (k, tol) in [(1.0, 1e-6), (1e-6, 1e-6), (1e-9, 1e-4)] {
+    for (k, tol) in [(1.0, 1e-6), (1e-6, 1e-6), (1e-9, 1e-4), (1e-12, 1e-4)] {
         let prob = model(k);
         let sol = solve(&prob);
         let mut sens = sens_for(&prob, &sol);
@@ -511,15 +511,6 @@ fn an_apex_that_cannot_absorb_db_is_refused() {
             dx[1] / delta
         );
     }
-
-    // Too close for the solve: some refusal, never an answer.
-    let prob = model(1e-12);
-    let sol = solve(&prob);
-    assert!(
-        QpSensitivity::build_conic(&prob, &SOC3, &sol, &opts(), 1e-7, backend).is_err(),
-        "x = {:?} does not resolve a point of size 2e-12",
-        sol.x
-    );
 
     // At the origin the block is at its apex and pins all three coordinates, so
     // `ker(B_a)` is trivial and no step can satisfy `A·dx = db`.

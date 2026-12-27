@@ -200,7 +200,9 @@ print("most influential x:", x[i])
 ## Black-box models: `method="trf"`
 
 The default solver (`method="ipm"`) is pounce's interior-point method with a
-Gauss-Newton Hessian. It takes a full Newton step and line-searches along it,
+Gauss-Newton Hessian. If that has not converged in 100 iterations, which happens
+at a fit with large residuals, the solve goes on with the exact Hessian; the
+covariance is Gauss-Newton's either way. The solver takes a full Newton step and line-searches along it,
 and a long first step can land where a black-box model (an ODE solve, an inner
 Newton solve) is no longer smooth. A trial point whose objective gradient or
 Gauss-Newton Hessian is not finite is rejected like a failed evaluation, so the
@@ -372,10 +374,13 @@ fits[0].summary()            # each is a full CurveFitResult
 ```
 
 It reuses everything `curve_fit` does: the data-driven seed becomes the
-search's starting point, the model Jacobian is reused as the search **gradient**
-and the Gauss-Newton matrix as the search **Hessian** — which sharpens the basin
-escapes and lets `find_minima` certify each point as a true minimum (rejecting
-saddles) before recording it. The returned list is ranked by SSE and may contain
+search's starting point and the model Jacobian is reused as the search
+**gradient**. The search **Hessian** is the exact one, the Gauss-Newton matrix
+plus the curvature of the model, differenced from the Jacobian (or from the
+model, where the Jacobian itself is a finite difference). The local solves need
+that second part to converge far from a good fit, and the search needs it to
+tell a minimum from a saddle: the Gauss-Newton matrix has no negative curvature
+anywhere. The returned list is ranked by SSE and may contain
 fewer than `n_minima` entries when the landscape has fewer minima.
 
 > Finite `bounds` are strongly recommended — they define the box the search

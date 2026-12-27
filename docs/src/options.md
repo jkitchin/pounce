@@ -1672,7 +1672,10 @@ With `solve_quality_audit=yes` (the default), a `Solve_Succeeded` /
 **once** from the returned point: the first with the scaling re-evaluated
 there, the second with the objective multiplied by `1/g` (capped at `1e10`),
 where `g` is the larger of `max|grad f|` at the start and at the returned
-point. A re-solve is spent only when it would change something:
+point. "No worse" with a larger objective factor means a
+tenth of the complementarity at most, no larger dual infeasibility, and a
+constraint violation that is no larger or within `tol`. A re-solve is spent only
+when it would change something:
 
 * the re-scale only when the factor gradient-based scaling computes **at the
   returned point** is at least `10x` the frozen one (a legitimately large
@@ -1686,6 +1689,15 @@ point. A re-solve is spent only when it would change something:
   the caller owns the scaling (`nlp_scaling_method` `none` /
   `user-scaling`), the run gets the `objective_scale_small` warning instead of
   a re-solve, so there is no band of objective scales that gets neither.
+
+The gradient has the size of the objective only where the variables are of size
+1. So the audit also reads `|∂f/∂x_j|` times the size of `x_j`: the width of its
+box, or its larger value at the start and the answer. If the largest of these is
+a hundredth of the gradient or less, and the complementarity exceeds `1e-7` of
+it, the objective is scaled up by its inverse. This finds an objective of `1e-4`
+behind a gradient of 1 because one variable is in units of `1e4` its size. Such
+a re-solve gets 1.5 times the first solve's iterations, any other 3 times, and
+at least 50.
 
 The re-solve is promoted only if it returns a clean verdict, is no
 worse in the model's own units, strictly improves the quantity that triggered
@@ -1850,7 +1862,8 @@ failed. Full rationale and the measurements behind the defaults:
 | Option | Default | Meaning |
 |---|---|---|
 | `infeasibility_perturbed_start_retry` | `yes` | Rung 3 of the [second-opinion ladder](troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are): on `Infeasible_Problem_Detected`, `Invalid_Number_Detected` or `Restoration_Failed`, re-solve once from a displaced start. Promoted only on `Solve_Succeeded` / `Solved_To_Acceptable_Level`. |
-| `infeasibility_presolve_retry` | `yes` | Rung 6, the last rung, of the [second-opinion ladder](troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are) ([pounce#1176](https://github.com/jkitchin/pounce/issues/1176)). When a solve that ran with `presolve=no` ends `Infeasible_Problem_Detected` and every earlier rung agrees, re-solve once through presolve (bound tightening, redundant-row removal). Promoted only if it converges; its duals are presolve's postsolved ones, for the original model. Not a default change to `presolve`: it runs only on a solve that has already failed. Skipped when the solve already ran with `presolve=yes`. Charged to `max_wall_time` / `max_cpu_time` like the other rungs. `no` skips it. |
+| `infeasibility_presolve_retry` | `yes` | Rung 6 of the [second-opinion ladder](troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are) ([pounce#1176](https://github.com/jkitchin/pounce/issues/1176)). When a solve that ran with `presolve=no` ends `Infeasible_Problem_Detected` and every earlier rung agrees, re-solve once through presolve (bound tightening, redundant-row removal). Promoted only if it converges; its duals are presolve's postsolved ones, for the original model. Not a default change to `presolve`: it runs only on a solve that has already failed. Skipped when the solve already ran with `presolve=yes`. Charged to `max_wall_time` / `max_cpu_time` like the other rungs. `no` skips it. |
+| `step_computation_scaling_retry` | `yes` | Rung 7, the last rung, of the [second-opinion ladder](troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are). On `Error_In_Step_Computation`, re-solve once with [`hessian_diagonal_scaling=yes`](scaling.md#mixed-scale-objectives-hessian_diagonal_scaling), after the `mu_strategy=adaptive` rung. Skipped where that option is set or cannot act. |
 | `start_point_perturbation` | `0.0` | Relative displacement `scale·(1 + \|x_i\|)·u_i`, `u_i` uniform on `[-1, 1)`, clipped into bounds. `0` disables. Non-finite entries are repaired to a finite in-bounds value first. |
 | `start_point_perturbation_seed` | `0` | SplitMix64 seed for that displacement — no clock, no address, no thread identity, so the same seed gives the same point on every platform. |
 | `start_point_conditioner` | `none` | `none`, or `adam` to run a first-order warm-up on `f(x) + ρ‖violation(x)‖²` and start from where it lands. |

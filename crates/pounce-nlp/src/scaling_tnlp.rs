@@ -396,6 +396,63 @@ pub fn hessian_diagonal_scaling(
     user_obj_factor: Number,
     constant: bool,
 ) -> Option<HessianDiagScaling> {
+    let read = read_hessian_diagonal(inner, user_obj_factor, constant)?;
+    plan_from_hessian_diagonal(&read.diag, &read.free, threshold, small).map(|plan| {
+        HessianDiagScaling {
+            negative_curvature: read.negative_curvature,
+            ..plan
+        }
+    })
+}
+
+/// `hessian_diagonal_scaling=yes`: the factors of [`hessian_diagonal_scaling`]
+/// for any model whose diagonal is not uniform, with the objective lifted no
+/// further than leaves the scaled starting point at size one.
+///
+/// Without that cap a model in very different units, all of whose curvatures
+/// are far below one, had its variables stretched by up to `1e5` and broke
+/// down as it did unscaled.
+pub fn curvature_units(
+    inner: &Rc<RefCell<dyn TNLP>>,
+    user_obj_factor: Number,
+    constant: bool,
+) -> Option<HessianDiagScaling> {
+    let read = read_hessian_diagonal(inner, user_obj_factor, constant)?;
+    let mut plan = plan_from_hessian_diagonal(&read.diag, &read.free, 1.0, Number::INFINITY)?;
+    let start = (0..read.x0.len())
+        .filter(|&i| read.free[i])
+        .map(|i| (plan.d[i] * read.x0[i]).abs())
+        .fold(0.0, Number::max);
+    // `d` holds the square root of the lift.
+    let lower = start.clamp(1.0, plan.obj_factor.sqrt());
+    if lower > 1.0 {
+        plan.obj_factor /= lower * lower;
+        let negligible = Number::EPSILON * read.diag.iter().cloned().fold(0.0, Number::max);
+        for i in 0..plan.d.len() {
+            if read.free[i] && read.diag[i] > negligible {
+                plan.d[i] /= lower;
+            }
+        }
+    }
+    plan.negative_curvature = read.negative_curvature;
+    Some(plan)
+}
+
+/// The objective Hessian diagonal near the starting point.
+struct HessianDiagonal {
+    /// Magnitudes, as the solver will see them (user factor included).
+    diag: Vec<Number>,
+    free: Vec<bool>,
+    negative_curvature: bool,
+    x0: Vec<Number>,
+}
+
+/// The readings behind [`hessian_diagonal_scaling`]; see there.
+fn read_hessian_diagonal(
+    inner: &Rc<RefCell<dyn TNLP>>,
+    user_obj_factor: Number,
+    constant: bool,
+) -> Option<HessianDiagonal> {
     // `max` also maps a NaN factor to one.
     let u = user_obj_factor.abs().max(1.0);
     let mut t = inner.borrow_mut();
@@ -522,9 +579,11 @@ pub fn hessian_diagonal_scaling(
         .collect();
     let free: Vec<bool> = (0..n).map(|i| x_l[i] != x_u[i]).collect();
     let negative_curvature = (0..n).any(|i| free[i] && (at_start[i] < 0.0 || at_probe[i] < 0.0));
-    plan_from_hessian_diagonal(&diag, &free, threshold, small).map(|plan| HessianDiagScaling {
+    Some(HessianDiagonal {
+        diag,
+        free,
         negative_curvature,
-        ..plan
+        x0,
     })
 }
 

@@ -12,8 +12,9 @@ use std::rc::Rc;
 
 use pounce_common::types::Number;
 use pounce_nlp::scaling_tnlp::{
-    HESSIAN_DIAG_OBJ_TARGET, hessian_diagonal_scaling, wrap_with_factors,
+    HESSIAN_DIAG_OBJ_TARGET, curvature_units, hessian_diagonal_scaling, wrap_with_factors,
 };
+use pounce_nlp::seeded_tnlp::SeededTnlp;
 use pounce_nlp::tnlp::{
     BoundsInfo, IndexStyle, IpoptCq, IpoptData, NlpInfo, Solution, SparsityRequest, StartingPoint,
     TNLP,
@@ -297,6 +298,20 @@ fn wrap_with_factors_validates_and_scales_the_box() {
     assert_eq!(xu, vec![20.0, 0.2, 2.0]);
 }
 
+/// Who reads the algorithm's iterate asks the model for the factors, and has to
+/// get them through the wrapper that seeds a re-solve.
+#[test]
+fn the_factors_are_seen_through_a_seed() {
+    let (lo, up) = (DEFAULT_NLP_LOWER_BOUND_INF, DEFAULT_NLP_UPPER_BOUND_INF);
+    let factors = vec![10.0, 0.1, 1.0];
+    let inner: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Mix::issue(1e-8)));
+    let scaled = wrap_with_factors(inner, factors.clone(), lo, up)
+        .unwrap()
+        .expect("non-unit factors wrap");
+    let seeded = SeededTnlp::new(scaled, vec![0.0; 3]);
+    assert_eq!(seeded.scaling_factors(), Some(factors));
+}
+
 fn decide_under(
     m: Mix,
     user_obj_factor: Number,
@@ -344,4 +359,36 @@ fn a_user_factor_below_one_changes_nothing() {
     for u in [1e-3, -1e-3, 0.0, Number::NAN] {
         assert_eq!(decide_under(Mix::issue(1e-8), u), alone, "u={u:e}");
     }
+}
+
+/// `yes` acts below both of `auto`'s thresholds, and lifts the objective until
+/// the start is of size one: no further, though the smallest curvature is then
+/// still below the target `auto` lifts it to.
+#[test]
+fn always_scaling_is_capped_by_the_size_of_the_start() {
+    let always = |s: Number, x1_start: Number| {
+        let m = Mix {
+            x1_start,
+            ..Mix::issue(s)
+        };
+        let t: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(m));
+        let plan = curvature_units(&t, 1.0, false).expect("not uniform");
+        for (&d, h) in plan.d.iter().zip([2e3, s, 1.05 * s]) {
+            assert!(close(plan.obj_factor * h / (d * d), 1.0), "{plan:?}");
+        }
+        (plan.obj_factor, plan.d[1] * x1_start)
+    };
+    assert_eq!(decide(Mix::issue(1e-2), 1e8), None);
+    let (factor, _) = always(1e-2, 0.5);
+    assert_eq!(factor, 1.0);
+
+    // Uncapped: `auto`'s factor, and a start of 0.05.
+    let (factor, start) = always(1e-8, 0.5);
+    assert!(close(factor, 1e6) && close(start, 0.05), "{factor} {start}");
+    // Capped.
+    let (factor, start) = always(1e-8, 1e3);
+    assert!(close(factor, 1e2) && close(start, 1.0), "{factor} {start}");
+    // The factor is never below one, whatever the start.
+    let (factor, start) = always(1e-8, 1e5);
+    assert!(close(factor, 1.0) && close(start, 10.0), "{factor} {start}");
 }

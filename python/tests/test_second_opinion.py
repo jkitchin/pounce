@@ -9,6 +9,9 @@ quadratic loses rank. These tests pin the things that move when the
 ladder becomes a library feature.
 """
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -59,6 +62,8 @@ LADDER_OFF = {
     # Rung 6 (gh#1176), the presolve re-solve: on every local-infeasibility
     # ladder whose solve ran without presolve.
     "infeasibility_presolve_retry": "no",
+    # Rung 7 opens only on a step-computation breakdown.
+    "step_computation_scaling_retry": "no",
 }
 
 #: The rungs the ladder always has, in order.
@@ -278,8 +283,6 @@ def test_the_solve_report_records_the_ladder(tmp_path):
     """`solve(report_path=...)` carries the `second_opinion` block the CLI's
     report does (gh #850). Without it a Python-written report showed a laddered
     solve as the base solve alone; a converged solve still carries none."""
-    import json
-
     path = tmp_path / "report.json"
     prob = pounce.Problem(n=1, m=1, problem_obj=NoRealSolution(), lb=[-10.0], ub=[10.0], cl=[0.0], cu=[0.0])
     prob.add_option("print_level", 0)
@@ -299,3 +302,86 @@ def test_the_solve_report_records_the_ladder(tmp_path):
     prob.add_option("print_level", 0)
     prob.solve([0.0], report_path=str(path))
     assert "second_opinion" not in json.loads(path.read_text())
+
+
+class MixedUnits:
+    """`min ½(x-t)ᵀP(x-t) + 0.1 Σ wᵢxᵢ⁴` over rows `Jx`, the first with
+    `0.2 x₀²` added; `x`, the rows and the objective in units `X`, `R`, `f`."""
+
+    def __init__(self, case):
+        for name in ("P", "w", "t", "J", "X", "R", "f"):
+            setattr(self, name, np.asarray(case[name]))
+        self.lower = np.tril_indices(len(self.t))
+
+    def objective(self, v):
+        x = v / self.X
+        d = x - self.t
+        return self.f * (0.5 * d @ self.P @ d + 0.1 * np.sum(self.w * x**4))
+
+    def gradient(self, v):
+        x = v / self.X
+        return self.f * (self.P @ (x - self.t) + 0.4 * self.w * x**3) / self.X
+
+    def constraints(self, v):
+        x = v / self.X
+        g = self.J @ x
+        g[0] += 0.2 * x[0] ** 2
+        return g * self.R
+
+    def jacobian(self, v):
+        J = self.J.copy()
+        J[0, 0] += 0.4 * v[0] / self.X[0]
+        return (J * self.R[:, None] / self.X).ravel()
+
+    def hessianstructure(self):
+        return self.lower
+
+    def hessian(self, v, lam, sigma):
+        H = sigma * self.f * (self.P + np.diag(1.2 * self.w * (v / self.X) ** 2))
+        H[0, 0] += lam[0] * self.R[0] * 0.4
+        return (H / np.outer(self.X, self.X))[self.lower]
+
+
+MIXED_UNITS = json.loads(
+    (Path(__file__).parent / "data" / "step_breakdown_mixed_units.json").read_text()
+)
+
+
+@pytest.mark.parametrize("case", MIXED_UNITS, ids=range(len(MIXED_UNITS)))
+def test_a_breakdown_from_the_units_of_the_variables_is_recovered(case):
+    """Models that solve in 7 to 9 iterations in natural units, with each
+    variable in a unit between 1e-4 and 1e4: all ended
+    `Error_In_Step_Computation`. Scaling the variables recovers them. Where
+    rounding takes a platform another way the base solve or an earlier rung may
+    do, so only the answer is pinned."""
+
+    def bound(values, missing):
+        return np.array([missing if v is None else v for v in values], float)
+
+    def problem(**options):
+        rows, eq = np.asarray(case["R"]), len(case["b"])
+        X = np.asarray(case["X"])
+        prob = pounce.Problem(
+            n=len(X), m=len(rows), problem_obj=MixedUnits(case),
+            lb=bound(case["lb"], -np.inf) * X, ub=bound(case["ub"], np.inf) * X,
+            cl=np.r_[np.array(case["b"]) * rows[:eq], np.full(len(rows) - eq, -2e19)],
+            cu=np.r_[case["b"], case["h"]] * rows,
+        )
+        for k, v in {"print_level": 0, "sb": "yes", **options}.items():
+            prob.add_option(k, v)
+        return prob
+
+    X = np.asarray(case["X"])
+    start = np.asarray(case["x0"]) * X
+    v, info = problem().solve(start)
+    assert info["status"] == 0, info["status_msg"]
+    np.testing.assert_allclose(v / X, case["x"], atol=1e-4)
+
+    # A sensitivity session has no ladder: it is given the point, and the option
+    # that found it.
+    ladder = info["second_opinion"] or {}
+    if ladder.get("promoted_by") == "hessian_diagonal_scaling=yes":
+        session = pounce.Solver(problem(hessian_diagonal_scaling="yes"))
+        v, info = session.solve(v)
+        assert info["status"] == 0, info["status_msg"]
+        np.testing.assert_allclose(v / X, case["x"], atol=1e-4)

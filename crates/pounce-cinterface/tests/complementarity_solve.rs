@@ -788,10 +788,9 @@ fn a_stop_request_inside_a_lowered_solve_ends_the_run() {
 /// against Python on the same callbacks from [`START`]: `x` is Python's
 /// reported point to the bit, and the count is Python's
 /// `complementarity["total_iterations"]` — except under `schedule`, where
-/// the callback sees 145 against the driver's 142: three lowered solves
-/// there run a gh#983 scale-audit re-solve inside one `optimize_tnlp`, and
-/// the discarded candidates' iterations fire the callback but are not the
-/// solve's. Each non-default row moves `x` or the count, so a C option the
+/// the callback sees 210 against the driver's 208: lowered solves there run
+/// a gh#983 scale-audit re-solve inside one `optimize_tnlp`, and a discarded
+/// candidate's iterations fire the callback but are not the solve's. Each non-default row moves `x` or the count, so a C option the
 /// driver never read fails its row; the default-valued rows are controls.
 const PY_OPTION_ROWS: [(&str, &str, [Number; N], usize); 7] = [
     ("complementarity_strategy", "both", PY_X, 139),
@@ -811,8 +810,12 @@ const PY_OPTION_ROWS: [(&str, &str, [Number; N], usize); 7] = [
     (
         "complementarity_continuation",
         "schedule",
-        [1.000000001593589, 1.0000000007967946, 0.0],
-        145,
+        [
+            1.0000000000018847,
+            1.0000000000009424,
+            2.945323339678135e-12,
+        ],
+        210,
     ),
     ("complementarity_lift", "no", PY_X, 139),
     (
@@ -826,6 +829,9 @@ const PY_OPTION_ROWS: [(&str, &str, [Number; N], usize); 7] = [
 #[test]
 fn the_complementarity_options_reach_the_driver() {
     for (k, v, x, total) in PY_OPTION_ROWS {
+        // The re-solve of one rung's answer passes through restoration; no
+        // other row does.
+        let resto = if v == "schedule" { 19 } else { 0 };
         let prob = with_pairs();
         watched(prob);
         assert_eq!(str_opt(prob, k, v), 1, "{k}={v}");
@@ -839,7 +845,7 @@ fn the_complementarity_options_reach_the_driver() {
             "{k}={v}: x = {:?}",
             s.x
         );
-        assert_eq!(p.resto_fires, 0, "{k}={v}");
+        assert_eq!(p.resto_fires, resto, "{k}={v}");
         assert_eq!(p.fires - p.starts, total, "{k}={v}");
         free(prob);
     }

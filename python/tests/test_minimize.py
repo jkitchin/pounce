@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import scipy.optimize as opt
 from scipy import sparse
+from scipy.sparse.linalg import LinearOperator
 
 import pounce
 
@@ -362,50 +363,38 @@ def test_minimize_dict_sparse_jac_nonlinear_matches_dense():
     np.testing.assert_allclose(res_sparse.x, res_dense.x, atol=1e-5)
 
 
-def test_minimize_dict_sparse_jac_pattern_change_raises():
-    """Pounce requires a fixed sparsity pattern; a jac whose nnz changes between
-    the x0 probe and the solve raises a clear error."""
-    from pounce._minimize import _wrap_constraints
-
-    n = 3
-    calls = {"k": 0}
+def _grows_past_half(extra_col, base_cols):
+    """A sparse jac that stores one more entry once ``x[0] > 0.5``."""
 
     def jac(x):
-        calls["k"] += 1
-        # 1 nonzero at probe (build), 2 thereafter → pattern change.
-        if calls["k"] == 1:
-            return sparse.coo_array(([1.0], ([0], [0])), shape=(1, n))
-        return sparse.coo_array(([1.0, 1.0], ([0, 0], [0, 1])), shape=(1, n))
+        cols = [*base_cols, extra_col] if x[0] > 0.5 else list(base_cols)
+        return sparse.coo_array((np.ones(len(cols)), ([0] * len(cols), cols)), shape=(1, 3))
 
-    con = {"type": "ineq", "fun": lambda x: np.array([x[0]]), "jac": jac}
-    _, _, jac_values, _, _, jr, _ = _wrap_constraints([con], n, x0=np.zeros(n))
-    assert jr.size == 1  # declared from the probe
-    with pytest.raises(ValueError, match="sparsity pattern changed"):
-        jac_values(np.ones(n))
+    return jac
 
 
-def test_minimize_dict_sparse_jac_position_change_raises():
-    """A jac that keeps the *same nnz count* but moves a nonzero to a different
-    column must also raise — otherwise its values would be silently misaligned
-    against the build-time structure and fed to Ipopt as wrong derivatives."""
+@pytest.mark.parametrize("base, extra", [([0], 1), ([0, 1], 2)])
+def test_minimize_dict_sparse_jac_pattern_change_raises(base, extra):
+    """Pounce requires a fixed sparsity pattern; an entry that appears far from
+    x0, where the probes could not see it, raises a clear error."""
     from pounce._minimize import _wrap_constraints
 
-    n = 3
-    calls = {"k": 0}
-
-    def jac(x):
-        calls["k"] += 1
-        # Same count (2 nonzeros) at every call, but the second column moves
-        # from col 1 (probe/build) to col 2 (solve) → position change.
-        if calls["k"] == 1:
-            return sparse.coo_array(([1.0, 1.0], ([0, 0], [0, 1])), shape=(1, n))
-        return sparse.coo_array(([1.0, 1.0], ([0, 0], [0, 2])), shape=(1, n))
-
-    con = {"type": "ineq", "fun": lambda x: np.array([x[0]]), "jac": jac}
-    _, _, jac_values, _, _, jr, jc = _wrap_constraints([con], n, x0=np.zeros(n))
-    np.testing.assert_array_equal(jc, [0, 1])  # declared from the probe
+    con = {"type": "ineq", "fun": lambda x: np.array([x[0]]), "jac": _grows_past_half(extra, base)}
+    _, _, jac_values, _, _, _, jc = _wrap_constraints([con], 3, x0=np.zeros(3))
+    np.testing.assert_array_equal(jc, base)  # declared from the probe
     with pytest.raises(ValueError, match="sparsity pattern changed"):
-        jac_values(np.ones(n))
+        jac_values(np.ones(3))
+
+
+def test_minimize_sparse_jac_entries_that_vanish_are_zero():
+    """An entry declared near x0 and not stored later is a zero, whatever
+    position it held, not a misaligned value."""
+    from pounce._minimize import _wrap_constraints
+
+    con = {"type": "ineq", "fun": lambda x: np.array([x @ x]), "jac": lambda x: sparse.csr_array(2 * x[None])}
+    _, _, jac_values, _, _, _, jc = _wrap_constraints([con], 3, x0=np.zeros(3))
+    np.testing.assert_array_equal(jc, [0, 1, 2])
+    np.testing.assert_array_equal(jac_values(np.array([1.0, 0.0, 3.0])), [2.0, 0.0, 6.0])
 
 
 # -- scipy.optimize.NonlinearConstraint ---------------------------------------
@@ -653,14 +642,7 @@ def test_nonlinear_constraint_sparse_jac_pattern_change_raises():
     from pounce._minimize import _wrap_constraints
 
     n = 3
-    calls = {"k": 0}
-
-    def jac(x):
-        calls["k"] += 1
-        if calls["k"] == 1:
-            return sparse.coo_array(([1.0], ([0], [0])), shape=(1, n))
-        return sparse.coo_array(([1.0, 1.0], ([0, 0], [0, 1])), shape=(1, n))
-
+    jac = _grows_past_half(1, [0])
     nc = opt.NonlinearConstraint(lambda x: np.array([x[0]]), 0.0, np.inf, jac=jac)
     _, _, jac_values, _, _, _, _ = _wrap_constraints(nc, n, x0=np.zeros(n))
     with pytest.raises(ValueError, match="sparsity pattern changed"):
@@ -2256,3 +2238,77 @@ def test_objective_of_several_values_is_refused():
         _scalar_value(np.zeros(2))
     with pytest.raises(TypeError):
         _scalar_value(None)
+
+
+# --- the argument forms scipy.optimize.minimize takes ------------------------
+
+
+def _shifted(x, a=0.0):
+    return (x[0] - 2 - a) ** 2 + (x[1] - 1) ** 2
+
+
+def _shifted_grad(x, a=0.0):
+    return np.array([2 * (x[0] - 2 - a), 2 * (x[1] - 1)])
+
+
+def _solves(x, **kw):
+    kw.setdefault("jac", _shifted_grad)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = pounce.minimize(_shifted, np.zeros(2), **kw)
+    assert r.success, r.message
+    np.testing.assert_allclose(r.x, x, atol=1e-5)
+
+
+@pytest.mark.parametrize("jac", ["2-point", "3-point", "cs", None, False])
+def test_minimize_differences_the_gradient_when_asked(jac):
+    _solves([2, 1], jac=jac)
+
+
+@pytest.mark.parametrize("args", [(3.0,), [3.0], 3.0, np.array(3.0)])
+def test_minimize_takes_one_extra_argument_unwrapped(args):
+    _solves([5, 1], args=args)
+    _solves([5, 1], args=args, hess=lambda x, a: 2 * np.eye(2))
+
+
+@pytest.mark.parametrize(
+    "hess",
+    [
+        "2-point",
+        "3-point",
+        "cs",
+        opt.BFGS(),
+        lambda x: 2 * sparse.eye_array(2),
+        lambda x: LinearOperator((2, 2), matvec=lambda v: 2 * v, dtype=float),
+        lambda x: np.matrix(2 * np.eye(2)),
+    ],
+    ids=["2-point", "3-point", "cs", "BFGS", "sparse", "LinearOperator", "matrix"],
+)
+def test_minimize_hess_forms(hess):
+    _solves([2, 1], hess=hess)
+
+
+@pytest.mark.parametrize(
+    "kw, match",
+    [
+        ({"jac": "4-point"}, "'jac' must be callable"),
+        ({"jac": np.ones(2)}, "'jac' must be callable"),
+        ({"hess": np.eye(2)}, "'hess' must be callable"),
+        ({"hess": True}, "'hess' must be callable"),
+        ({"x0": np.zeros((1, 2))}, "one dimension"),
+    ],
+)
+def test_minimize_refuses_what_it_cannot_call(kw, match):
+    """These ended as an unexplained ``Invalid_Number_Detected``."""
+    with pytest.raises(ValueError, match=match):
+        pounce.minimize(_shifted, **{"x0": np.zeros(2), "jac": _shifted_grad, **kw})
+
+
+def test_minimize_sparse_constraint_jacobian_that_vanishes_at_x0():
+    """``csr_array(-2 x)`` stores nothing at the origin: the pattern used to be
+    taken there alone, and the solve ended at a point outside the disc."""
+    ref = np.array([2.0, 1.0]) / np.sqrt(5.0)
+    jac = lambda x: sparse.csr_array(-2 * x[None])  # noqa: E731
+    disc = lambda x: 1 - x @ x  # noqa: E731
+    _solves(ref, constraints=opt.NonlinearConstraint(disc, 0, np.inf, jac=jac))
+    _solves(ref, constraints={"type": "INEQ", "fun": disc, "jac": jac})

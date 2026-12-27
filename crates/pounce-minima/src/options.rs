@@ -71,10 +71,11 @@ pub struct MinimaOptions {
     pub patience: usize,
     /// Two minima within this scaled distance are the same (default 1e-4).
     pub dedup: f64,
-    /// Smallest eigenvalue tolerated by saddle rejection (1e-6), of the
+    /// Size of a negative eigenvalue tolerated by saddle rejection, of the
     /// Lagrangian's Hessian along the directions the active constraints leave
-    /// open.
-    pub psd_tol: f64,
+    /// open. A curvature in the problem's units. `None`: `1e-6` in the units the
+    /// search runs in, which are the problem's unless it is far from size 1.
+    pub psd_tol: Option<f64>,
     /// Reject a converged solve whose unscaled dual infeasibility exceeds
     /// `kkt_tol · max(1, max|∇f(x0)|, dual_scale)` (gh#983; default 1e-4).
     /// `None` (`--kkt-tol none`) disables the check.
@@ -159,7 +160,7 @@ impl MinimaOptions {
             max_solves: *max_solves,
             patience: *patience,
             dedup: dedup.to_bits(),
-            psd_tol: psd_tol.to_bits(),
+            psd_tol: bits(psd_tol),
             kkt_tol: bits(kkt_tol),
             seed: *seed,
             sobol: *sobol,
@@ -201,7 +202,7 @@ impl Default for MinimaOptions {
             max_solves: None,
             patience: 8,
             dedup: 1e-4,
-            psd_tol: 1e-6,
+            psd_tol: None,
             kkt_tol: Some(1e-4),
             seed: 0,
             sobol: true,
@@ -238,7 +239,7 @@ struct OptionsKey {
     max_solves: Option<usize>,
     patience: usize,
     dedup: u64,
-    psd_tol: u64,
+    psd_tol: Option<u64>,
     kkt_tol: Option<u64>,
     seed: u64,
     sobol: bool,

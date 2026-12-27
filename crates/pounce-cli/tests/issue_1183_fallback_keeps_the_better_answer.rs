@@ -114,6 +114,11 @@ const LBFGS: &str = "hessian_approximation=limited-memory";
 /// can be made.
 const MU_MIN: &str = "mu_min=1e-11";
 
+/// ETAMACRO declines at `tol=5e-13` only with the convex arm's KKT
+/// regularization at the size of the data. At the default it is solved to that
+/// `tol`. The NLP arm does not read this option.
+const QP_REG: &str = "qp_reg=1";
+
 fn status_lines(stdout: &str) -> Vec<&str> {
     stdout
         .lines()
@@ -131,7 +136,7 @@ fn a_more_accurate_convex_answer_is_kept() {
         // the winner — that branch is pinned in
         // `relative_gap_tol_closes_the_nlp_gap.rs`. This test is about the
         // comparison, so it keeps the NLP arm on Ipopt's own test.
-        let mut args = vec!["tol=5e-13", "relative_gap_tol=0", MU_MIN];
+        let mut args = vec!["tol=5e-13", "relative_gap_tol=0", MU_MIN, QP_REG];
         args.extend_from_slice(leg);
         let r = run("lp_etamacro.nl", &args);
         assert!(
@@ -332,7 +337,7 @@ fn when_both_fail_the_verdict_stays_honest() {
 fn the_comparison_is_announced() {
     let r = run(
         "lp_etamacro.nl",
-        &["tol=5e-13", "relative_gap_tol=0", MU_MIN],
+        &["tol=5e-13", "relative_gap_tol=0", MU_MIN, QP_REG],
     );
     let line = r
         .stderr

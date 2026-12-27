@@ -1086,6 +1086,62 @@ fn psd_face(
     Ok((ConeBlockKind::Boundary, rows, outer_triplets(&terms)))
 }
 
+/// One cone block's slack, multiplier and rows.
+struct BlockRows {
+    s: Vec<f64>,
+    z: Vec<f64>,
+    g: Vec<Vec<(usize, f64)>>,
+    h: Vec<f64>,
+}
+
+impl BlockRows {
+    /// The block scaled by what maps its cone onto itself, so that the terms of
+    /// its rows are near one. The face is the same.
+    ///
+    /// * semidefinite: `S` as `DSD` and `Z` as `D⁻¹ZD⁻¹`, `D` diagonal. In units
+    ///   9 decades apart the eigenvalues of `S` itself are 18 apart, and the
+    ///   small ones are rounding of the large;
+    /// * power, `|s₀| ≤ s₁^α s₂^(1−α)`: `s₁` and `s₂` by a factor each. The small
+    ///   one of the two read as zero beside the other.
+    fn in_own_units(mut self, spec: &ConeSpec, x: &[f64]) -> Self {
+        let unit = |k: usize, power: f64| {
+            let terms = self.g[k].iter().map(|(c, v)| (v * x[*c]).abs());
+            let size = terms.fold(self.h[k].abs(), f64::max);
+            if size > 0.0 && size.is_finite() {
+                2.0_f64.powi((-power * size.log2()).round() as i32)
+            } else {
+                1.0
+            }
+        };
+        let factors: Vec<f64> = match *spec {
+            ConeSpec::Psd(n) => {
+                let diagonal = (0..n).scan(0, |k, j| {
+                    let at = *k;
+                    *k += n - j;
+                    Some(at)
+                });
+                let d: Vec<f64> = diagonal.map(|k| unit(k, 0.5)).collect();
+                let d = &d;
+                (0..n)
+                    .flat_map(|j| (j..n).map(move |i| d[i] * d[j]))
+                    .collect()
+            }
+            ConeSpec::Power(alpha) => {
+                let (a, b) = (unit(1, 1.0), unit(2, 1.0));
+                vec![a.powf(alpha) * b.powf(1.0 - alpha), a, b]
+            }
+            _ => return self,
+        };
+        for (k, f) in factors.into_iter().enumerate() {
+            self.s[k] *= f;
+            self.z[k] /= f;
+            self.h[k] *= f;
+            self.g[k].iter_mut().for_each(|(_, v)| *v *= f);
+        }
+        self
+    }
+}
+
 const NO_SPECTRUM: &str = "the eigensolver did not converge on the PSD block, so its rank — and \
      therefore its face — cannot be determined";
 
@@ -1692,15 +1748,21 @@ fn estimate_inv_norm1(fact: &mut Factorization, dim: usize) -> f64 {
 ///
 /// `δ` has to be small against the curvature of `x`, and against the curvature
 /// `B P⁻¹ Bᵀ` a constraint row acquires when `x` is eliminated. So `S` brings
-/// the largest entry of every row to one (Ruiz), and then balances the
-/// objective block against the constraint block with one factor, which the
+/// the largest entry of every row to one (Ruiz), starting from the scaling that
+/// fits all entries best ([`crate::units::symmetric_scale`]). It then balances
+/// the objective block against the constraint block with one factor, which the
 /// first step cannot see: with `B` of order one and `P` of order `1e-12` every
 /// row already has a unit entry, and the whole objective is two orders below
 /// `δ`. Over random KKTs with every variable and row in its own unit, spread
 /// over twelve decades, the smallest eigenvalue of `S·K·S` stays above `1e-8`.
 ///
-/// The factors are powers of two, so scaling is exact and a KKT already of
-/// order one is factored as it stands.
+/// Many scalings give every row a largest entry of one, and the passes alone
+/// find the one nearest to the caller's units. With those 12 or 18 decades
+/// apart, its entries could range over more than double precision holds: of
+/// 2834 random models restated in both, 31 restatements lost the step. Started
+/// from the fit, which is the same in all units, none did.
+///
+/// The factors are powers of two, so scaling is exact.
 #[derive(Clone)]
 struct Kkt {
     pattern: Rc<KktPattern>,
@@ -1748,6 +1810,10 @@ impl Kkt {
                 *s *= d;
             }
         };
+        apply(
+            &crate::units::symmetric_scale(dim, entries.iter()),
+            &mut vals_true,
+        );
         for _ in 0..EQUILIBRATION_PASSES {
             let mut big = vec![0.0_f64; dim];
             for (&(r, c), v) in entries.keys().zip(&vals_true) {
@@ -2383,28 +2449,45 @@ impl QpSensitivity {
         // One step towards complementarity reads the orthant rows, the bounds and
         // every cone block's pairs.
         let scales = Scales::of(prob, sol);
+        let spans: Vec<std::ops::Range<usize>> = (cones.iter())
+            .scan(0, |offset, spec| {
+                let first = *offset;
+                *offset += spec.dim();
+                Some(first..*offset)
+            })
+            .collect();
+        let rows: Vec<BlockRows> = (cones.iter().zip(&spans))
+            .filter(|(spec, _)| !matches!(spec, ConeSpec::Nonneg(_)))
+            .map(|(spec, span)| {
+                let rows = BlockRows {
+                    s: slack[span.clone()].to_vec(),
+                    z: sol.z[span.clone()].to_vec(),
+                    g: g_rows[span.clone()].to_vec(),
+                    h: prob.h[span.clone()].to_vec(),
+                };
+                rows.in_own_units(spec, &sol.x)
+            })
+            .collect();
+        let mut rows = rows.iter();
         let mut blocks: Vec<(usize, ConeBlock<'_>, BlockPairs)> = Vec::new();
         let mut step_rows: Vec<StepRow> = Vec::new();
-        let mut offset = 0usize;
-        for (index, &spec) in cones.iter().enumerate() {
-            let span = offset..offset + spec.dim();
+        for (index, (&spec, span)) in cones.iter().zip(&spans).enumerate() {
             if matches!(spec, ConeSpec::Nonneg(_)) {
                 is_orthant[span.clone()].fill(true);
-            } else {
+            } else if let Some(rows) = rows.next() {
                 let block = ConeBlock {
                     index,
                     spec,
-                    s: &slack[span.clone()],
-                    z: &sol.z[span.clone()],
-                    g_rows: &g_rows[span.clone()],
-                    extent: scales.extent(&g_rows[span.clone()], &prob.h[span.clone()]),
+                    s: &rows.s,
+                    z: &rows.z,
+                    g_rows: &rows.g,
+                    extent: scales.extent(&rows.g, &rows.h),
                 };
                 let pairs = BlockPairs::read(&spec, block.s, block.z, block.g_rows)
                     .ok_or_else(|| block.refuse(NO_SPECTRUM))?;
                 pairs.step_rows(&mut step_rows);
-                blocks.push((offset, block, pairs));
+                blocks.push((span.start, block, pairs));
             }
-            offset = span.end;
         }
         let shares = complementarity_shares(
             prob,

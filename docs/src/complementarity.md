@@ -461,6 +461,24 @@ pounce: complementarity: answered by the Scholtes continuation formulation (11 l
 a mixed pair, whose products are legitimately nonzero at a bound. The same
 number is `max_abs_product` in Python and in the JSON report.
 
+These numbers are absolute, so they say little about a pair whose sides are
+small in the model's units: a length and a force both near `1e-4` have a product
+near `1e-8` whatever they do. Where the sizes of a pair's sides, read off the
+box of its variables or else their start, are that small, the answer is also
+checked in units of those sizes. If a product is then above `1e-7`, or the point
+is not strongly stationary, the driver runs again with every variable and row
+measured by its size, and the objective by its largest slope.
+
+The certificate is absolute in the same way: it reads a residual against the
+largest entry of the whole model. So the answer of any other model whose sizes
+are known from boxes, and further than about 100 from 1, gets the same check.
+It is replaced only by one that is stationary both ways, and in the model's own
+units at least as strongly or at a lower objective.
+
+The log says when a second run is made, and the solves of both are listed. If
+its answer is the one reported, `max_abs_product` and `natural_residual` are in
+those units. Everything else comes back in the model's.
+
 From Python, `info["complementarity"]` holds `accepted_by` (the stage that
 answered with an S point, or `None` if none did), `fallback` (the stage
 whose W point is reported when none answered, else `None`), `n_solves`,

@@ -64,6 +64,9 @@ pub struct SecondOpinionRung {
 /// the original problem.
 pub const PRESOLVE_RUNG_LABEL: &str = "presolve=yes";
 
+/// Label of rung 7, the re-solve with the variables scaled by their curvature.
+pub const CURVATURE_SCALING_RUNG_LABEL: &str = "hessian_diagonal_scaling=yes";
+
 /// Label of the barrier-schedule rung.
 pub const ADAPTIVE_RUNG_LABEL: &str = "mu_strategy=adaptive";
 
@@ -156,7 +159,9 @@ pub enum SecondOpinionTrigger {
     /// KKT system could not be made to yield a usable step, even after
     /// regularization. Like a restoration failure and unlike a budget exit,
     /// this is a statement about the trajectory the solve happened to take,
-    /// so a different barrier schedule is evidence against it.
+    /// so a different barrier schedule is evidence against it. So are other
+    /// units of the variables, which are what broke the system where theirs
+    /// are far apart: rung 7.
     ///
     /// Measured on `deb7` (found via gh#960): the wasm32 build, whose factorization
     /// rounds differently from the native one, follows the native trajectory
@@ -165,8 +170,8 @@ pub enum SecondOpinionTrigger {
     /// 147. Under `mu_strategy=adaptive` the same binary and the same model
     /// reach the same optimum as native — `Solve_Succeeded`, 131 iterations,
     /// objective 97.559938 — so the rescue was already in the ladder and
-    /// only the trigger was missing. This opens **only** that rung: on the
-    /// same case `feral_scaling=mc64` still fails at 154 iterations,
+    /// only the trigger was missing. Of rungs 1-6 this opens **only** that
+    /// one: on the same case `feral_scaling=mc64` still fails at 154 iterations,
     /// `feral_increase_quality=no` at 201, and `start_point_perturbation`
     /// spends 324 iterations to fail anyway.
     StepComputationError,
@@ -243,6 +248,14 @@ pub struct SecondOpinionAvailability {
     /// The failing solve already ran with `presolve=yes`, so rung 6 would
     /// re-run it.
     pub already_presolved: bool,
+    /// `step_computation_scaling_retry`, rung 7's own enable.
+    pub curvature_scaling_retry_enabled: bool,
+    /// Nothing in the baseline options keeps `hessian_diagonal_scaling=yes`
+    /// from acting, and the caller has not set that option. The driver clears
+    /// it too where the model gives the scaling nothing to change
+    /// ([`crate::IpoptApplication::curvature_scaling_acts`]): the rung would
+    /// repeat the failed solve.
+    pub curvature_scaling_applies: bool,
     /// `feral_scaling` tag naming the baseline's *resolved* scaling strategy.
     /// `None` under `ScalingStrategy::External`, which drops rungs 2 and 3.
     ///
@@ -395,6 +408,16 @@ pub struct SecondOpinionAvailability {
 ///    It is **appended**, for the reason rung 5 is: an earlier rung that
 ///    settles a ladder still settles it first.
 ///
+/// 7. **`hessian_diagonal_scaling=yes` — the variables in other units**
+///    (`step_computation_scaling_retry`, on by default).
+///    `Error_In_Step_Computation` only. The KKT system of a model whose
+///    variables are in very different units is as badly scaled as they are,
+///    and `gradient-based` scaling rescales rows and the objective only.
+///    Measured on about 12,700 small random models with units of `1e-4` to
+///    `1e4` per variable: 34 broke down, rung 2 recovers 11 of them and this
+///    rung the other 23. Appended, so `deb7`'s rung 2 still settles its ladder
+///    first.
+///
 /// One more rung is not in this list because its gate is another rung's
 /// result: see [`adaptive_restart_rung`].
 ///
@@ -413,8 +436,8 @@ pub fn second_opinion_rungs(avail: SecondOpinionAvailability) -> Vec<SecondOpini
             assignments: vec!["feral_scaling mc64\n".to_string()],
         });
     }
-    // The barrier-schedule rung is the one rung a step-computation
-    // breakdown opens, and the only one measured to recover one: the
+    // The barrier-schedule rung is the first of the two rungs (see rung 7) a
+    // step-computation breakdown opens: the
     // trajectory walked into a KKT system no regularization could make
     // usable, and a different μ schedule is a different trajectory. See
     // `SecondOpinionTrigger::StepComputationError` for the deb7 numbers.
@@ -513,6 +536,16 @@ pub fn second_opinion_rungs(avail: SecondOpinionAvailability) -> Vec<SecondOpini
         rungs.push(SecondOpinionRung {
             label: PRESOLVE_RUNG_LABEL,
             assignments: Vec::new(),
+        });
+    }
+    // 7. Variables scaled by their curvature.
+    if avail.trigger == SecondOpinionTrigger::StepComputationError
+        && avail.curvature_scaling_retry_enabled
+        && avail.curvature_scaling_applies
+    {
+        rungs.push(SecondOpinionRung {
+            label: CURVATURE_SCALING_RUNG_LABEL,
+            assignments: vec!["hessian_diagonal_scaling yes\n".to_string()],
         });
     }
     rungs
@@ -879,6 +912,23 @@ impl SecondOpinionAvailability {
                 .get_bool_value("presolve", "")
                 .map(|(v, _found)| v)
                 .unwrap_or(false),
+            curvature_scaling_retry_enabled: re_solve_switch(
+                options,
+                options.get_bool_value("step_computation_scaling_retry", ""),
+            ),
+            curvature_scaling_applies: {
+                let is = |tag: &str, value: &str| {
+                    options
+                        .get_string_value(tag, "")
+                        .is_ok_and(|(v, _found)| v == value)
+                };
+                !options
+                    .get_string_value("hessian_diagonal_scaling", "")
+                    .is_ok_and(|(_, found)| found)
+                    && is("nlp_scaling_method", "gradient-based")
+                    && !is("hessian_approximation", "limited-memory")
+                    && !is("algorithm", "active-set-sqp")
+            },
             baseline_scaling,
             // `mu_strategy` has exactly two registered values, so "not
             // adaptive" is "monotone" and there is no third case to guess at.
@@ -889,9 +939,10 @@ impl SecondOpinionAvailability {
 #[cfg(test)]
 mod scaling_retry_tests {
     use super::{
-        ADAPTIVE_RESTART_RUNG_LABEL, ADAPTIVE_RUNG_LABEL, SecondOpinionAvailability,
-        SecondOpinionTrigger, adaptive_restart_rung, narration_is_wanted,
-        resolve_scaling_retry_outcome, scaling_retry_promoted, second_opinion_rungs,
+        ADAPTIVE_RESTART_RUNG_LABEL, ADAPTIVE_RUNG_LABEL, CURVATURE_SCALING_RUNG_LABEL,
+        SecondOpinionAvailability, SecondOpinionTrigger, adaptive_restart_rung,
+        narration_is_wanted, resolve_scaling_retry_outcome, scaling_retry_promoted,
+        second_opinion_rungs,
     };
     use pounce_common::options_list::OptionsList;
     use pounce_nlp::SolveStatistics;
@@ -924,6 +975,9 @@ mod scaling_retry_tests {
             // switch it on explicitly.
             presolve_retry_enabled: false,
             already_presolved: false,
+            // Off for the same reason.
+            curvature_scaling_retry_enabled: false,
+            curvature_scaling_applies: true,
             baseline_scaling: Some("auto"),
         }
     }
@@ -1522,6 +1576,83 @@ mod scaling_retry_tests {
         assert!(read(&presolved).already_presolved);
     }
 
+    /// Rung 7 opens on a step-computation breakdown alone, last, and only while
+    /// its option is on and nothing keeps the scaling from acting.
+    #[test]
+    fn the_curvature_scaling_rung_is_for_a_step_computation_breakdown() {
+        let on = SecondOpinionAvailability {
+            trigger: SecondOpinionTrigger::StepComputationError,
+            curvature_scaling_retry_enabled: true,
+            ..avail()
+        };
+        let labels = |a| -> Vec<_> { second_opinion_rungs(a).iter().map(|r| r.label).collect() };
+        assert_eq!(
+            labels(on),
+            [ADAPTIVE_RUNG_LABEL, CURVATURE_SCALING_RUNG_LABEL]
+        );
+        for off in [
+            SecondOpinionAvailability {
+                curvature_scaling_retry_enabled: false,
+                ..on
+            },
+            SecondOpinionAvailability {
+                curvature_scaling_applies: false,
+                ..on
+            },
+        ] {
+            assert_eq!(labels(off), [ADAPTIVE_RUNG_LABEL]);
+        }
+        for trigger in [
+            SecondOpinionTrigger::LocalInfeasibility,
+            SecondOpinionTrigger::RestorationFailure,
+            SecondOpinionTrigger::IterationLimit,
+            SecondOpinionTrigger::InvalidNumber,
+            SecondOpinionTrigger::UnreleasedHandback,
+        ] {
+            let got = labels(SecondOpinionAvailability { trigger, ..on });
+            assert!(!got.contains(&CURVATURE_SCALING_RUNG_LABEL), "{trigger:?}");
+        }
+    }
+
+    /// `from_options` reads the rung's option and everything that would make
+    /// its re-solve the base solve again.
+    #[test]
+    fn the_curvature_scaling_rung_reads_what_would_make_it_a_repeat() {
+        let reg = pounce_common::reg_options::RegisteredOptions::default();
+        crate::upstream_options::register_all_upstream_options(&reg).unwrap();
+        pounce_presolve::register_options(&reg).unwrap();
+        let reg = std::rc::Rc::new(reg);
+        let read = |set: &[(&str, &str)]| {
+            let mut opts = OptionsList::with_registered(std::rc::Rc::clone(&reg));
+            for (k, v) in set {
+                opts.set_string_value(k, v, true, false).unwrap();
+            }
+            let a = SecondOpinionAvailability::from_options(
+                &opts,
+                SecondOpinionTrigger::StepComputationError,
+                0,
+            );
+            (
+                a.curvature_scaling_retry_enabled,
+                a.curvature_scaling_applies,
+            )
+        };
+        assert_eq!(read(&[]), (true, true));
+        let off = [("step_computation_scaling_retry", "no")];
+        assert_eq!(read(&off), (false, true));
+        assert_eq!(read(&[("second_opinion", "off")]), (false, true));
+        for set in [
+            ("hessian_diagonal_scaling", "no"),
+            ("hessian_diagonal_scaling", "yes"),
+            ("nlp_scaling_method", "none"),
+            ("nlp_scaling_method", "user-scaling"),
+            ("hessian_approximation", "limited-memory"),
+            ("algorithm", "active-set-sqp"),
+        ] {
+            assert_eq!(read(&[set]), (true, false), "{set:?}");
+        }
+    }
+
     /// And the gate holds on that trigger too: a local-infeasibility verdict
     /// from a solve that never escalated opens the same three rungs it opened
     /// before gh#857, and pays for no fourth.
@@ -1713,8 +1844,8 @@ mod scaling_retry_tests {
         }
     }
 
-    /// The wasm32 case from gh#960. A step-computation breakdown opens exactly one rung, and it
-    /// is the barrier-schedule one.
+    /// The wasm32 case from gh#960. Of the rungs before the seventh, a
+    /// step-computation breakdown opens exactly one, the barrier-schedule one.
     ///
     /// The other three are excluded on measurement, not on principle: on
     /// `deb7` under the wasm32 build — the case that found this — `mc64`
@@ -1947,6 +2078,7 @@ mod master_switch_tests {
             [
                 "feral_increase_quality=no",
                 "feral_scaling=mc64",
+                "hessian_diagonal_scaling=yes",
                 "mu_strategy=adaptive",
                 "presolve=yes",
                 "restart_from_infeasibility_saddle",

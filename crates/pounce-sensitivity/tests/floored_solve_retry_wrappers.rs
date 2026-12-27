@@ -75,7 +75,9 @@ const GH884: Case = Case {
         ("mu_strategy_fallback", "no"),
         ("dual_divergence_retry", "no"),
     ],
-    firings: 2,
+    // The base attempt, the retry, and the scale audit's re-solve of the
+    // retry's answer, which is declined.
+    firings: 3,
 };
 
 const GH983: Case = Case {
@@ -101,7 +103,8 @@ const NESTED: Case = Case {
         ("mu_strategy_fallback", "no"),
         ("dual_divergence_retry", "no"),
     ],
-    firings: 3,
+    // As above, and the declined μ retry.
+    firings: 4,
 };
 
 fn model(name: &str) -> Rc<RefCell<NlTnlp>> {

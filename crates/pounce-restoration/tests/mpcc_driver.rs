@@ -2514,3 +2514,205 @@ fn the_driver_reports_every_evaluation_the_model_received() {
         (t.obj, t.grad, t.constr, t.jac, t.hess)
     );
 }
+
+/// One variable whose row restates its bound with an offset:
+///
+/// ```text
+/// min P/2 x^2 + c x   s.t.  0 <= x ⟂ M x + q >= 0,   0 <= x <= 3
+/// ```
+///
+/// `M x + q > 0` on the whole box, so `x = 0` is the only feasible point, and
+/// the branch the driver re-solves from there has its only variable fixed.
+fn one_variable_pair(x0: Number) -> Dense {
+    let (p, c, m, q) = (
+        0.8234839429957097,
+        -1.337789603360993,
+        0.6392537296451111,
+        0.04167888456169666,
+    );
+    Dense {
+        n: 1,
+        m: 1,
+        x_l: vec![0.0],
+        x_u: vec![3.0],
+        g_l: vec![-q],
+        g_u: vec![2.0 * INF],
+        x0: vec![x0],
+        f: Box::new(move |x| 0.5 * p * x[0] * x[0] + c * x[0]),
+        grad: Box::new(move |x| vec![p * x[0] + c]),
+        g: Box::new(move |x| vec![m * x[0]]),
+        jac: Box::new(move |_| vec![vec![m]]),
+        hess: Box::new(move |_| vec![vec![vec![p]], vec![vec![0.0]]]),
+        finalized: Rc::new(RefCell::new(Vec::new())),
+    }
+}
+
+#[test]
+fn a_branch_that_fixes_every_variable_is_solved_not_a_panic() {
+    for x0 in [0.0, 0.5] {
+        let (out, lines) = run(
+            one_variable_pair(x0),
+            vec![ComplementarityPair { row: 0, var: 0 }],
+            None,
+        );
+        assert_eq!(
+            out.status,
+            ApplicationReturnStatus::SolveSucceeded,
+            "{lines:#?}"
+        );
+        assert!(out.x[0].abs() < 1e-6, "x0 = {x0}: {:?}", out.x);
+    }
+}
+
+/// Two sides that cannot both be zero-free, each in a unit of its own:
+///
+/// ```text
+/// min (x/ux - 0.4)^2 + (y/uy - 0.3)^2   s.t.  0 <= x ⟂ y >= 0,  x/ux, y/uy <= 1
+/// ```
+///
+/// The answer is `(0.4 ux, 0)`, at 0.09. Without the pair it is
+/// `(0.4 ux, 0.3 uy)`, whose product is `0.12 ux uy`.
+fn pair_in_units(ux: Number, uy: Number, finalized: Rc<RefCell<Vec<Vec<Number>>>>) -> Dense {
+    Dense {
+        n: 2,
+        m: 1,
+        // `y >= 0` is the row's alone, so that the multipliers are unique.
+        x_l: vec![0.0, -uy],
+        x_u: vec![ux, uy],
+        g_l: vec![0.0],
+        g_u: vec![2.0 * INF],
+        x0: vec![0.5 * ux, 0.5 * uy],
+        f: Box::new(move |x| (x[0] / ux - 0.4).powi(2) + (x[1] / uy - 0.3).powi(2)),
+        grad: Box::new(move |x| vec![2.0 * (x[0] / ux - 0.4) / ux, 2.0 * (x[1] / uy - 0.3) / uy]),
+        g: Box::new(|x| vec![x[1]]),
+        jac: Box::new(|_| vec![vec![0.0, 1.0]]),
+        hess: Box::new(move |_| {
+            vec![
+                vec![vec![2.0 / ux / ux, 0.0], vec![0.0, 2.0 / uy / uy]],
+                vec![vec![0.0; 2]; 2],
+            ]
+        }),
+        finalized,
+    }
+}
+
+/// `tau = 1e-8` is met by the product of any two numbers near `1e-4`, so sides
+/// measured in such units were reported complementary with both of them at a
+/// third of their size.
+#[test]
+fn a_pair_is_complementary_in_the_units_of_its_sides() {
+    let pairs = || vec![ComplementarityPair { row: 0, var: 0 }];
+    let measured = |lines: &[String]| lines.iter().any(|l| l.contains("solving again in them"));
+    // Sides of an ordinary size, both small, and one large beside one tiny. On
+    // the last kind the answer may hold as the model states it, where the two
+    // bounds of a tiny side are too close to tell which one holds it.
+    for (ux, uy, scaled) in [
+        (1.0, 1.0, Some(false)),
+        (100.0, 10.0, Some(false)),
+        (1e-4, 1e-4, Some(true)),
+        (1e-3, 1e-5, Some(true)),
+        (1e3, 1e-6, None),
+        (1e-6, 1e3, None),
+    ] {
+        let name = format!("ux = {ux:e}, uy = {uy:e}");
+        let finalized = Rc::new(RefCell::new(Vec::new()));
+        let (out, lines) = run(pair_in_units(ux, uy, Rc::clone(&finalized)), pairs(), None);
+        if let Some(scaled) = scaled {
+            assert_eq!(measured(&lines), scaled, "{name}: {lines:#?}");
+        }
+        assert_eq!(
+            out.status,
+            ApplicationReturnStatus::SolveSucceeded,
+            "{name}"
+        );
+        let (x, y) = (out.x[0] / ux, out.x[1] / uy);
+        assert!(
+            x.min(y).abs() < 1e-6,
+            "{name}: both sides are off zero: {x}, {y}"
+        );
+        // The other branch ends at `(0, 0.3 uy)`, which is a minimum too.
+        let (want, f) = match scaled.is_none() && x < y {
+            true => ([0.0, 0.3], 0.16),
+            false => ([0.4, 0.0], 0.09),
+        };
+        assert!(
+            (x - want[0]).abs() < 1e-5 && (y - want[1]).abs() < 1e-5,
+            "{name}: ({x}, {y})"
+        );
+        assert!((out.statistics.final_objective - f).abs() < 1e-6, "{name}");
+        // The model sees its own units, and so do the multipliers.
+        assert_eq!(*finalized.borrow(), [out.x.clone()], "{name}");
+        let cert = out.certificate.as_ref().unwrap();
+        assert_eq!(cert.class, StationarityClass::S, "{name}: {cert:?}");
+        if scaled.is_none() {
+            continue;
+        }
+        let mm = cert.multipliers.as_ref().unwrap();
+        let reduced = mm.lambda[0] - mm.z_l[1] + mm.z_u[1];
+        assert!((-0.6 + reduced * uy).abs() < 1e-4, "{name}: {mm:?}");
+        assert!((mm.z_l[0] * ux).abs() < 1e-4, "{name}: {mm:?}");
+    }
+}
+
+/// A linear objective on a box of `±3` with two pairs, whose variables are
+/// measured in `ux`, rows in `ur` and objective in `f`.
+///
+/// Its local minima are at -7.9397 and -5.5569, one on each side of the second
+/// pair.
+fn linear_pairs_in_units(ux: [Number; 5], ur: [Number; 2], f: Number) -> Dense {
+    let c = [1.74889, -1.77203, -1.46478, 1.47072, 0.687116];
+    let rows = [
+        [-0.877136, -0.659297, -0.896137, 0.607644, -0.762865],
+        [0.131129, 0.830596, -0.0293637, -0.414628, 0.914337],
+    ];
+    let q = [0.0180002, 0.685838];
+    let grad: Vec<Number> = (0..5).map(|j| c[j] * f / ux[j]).collect();
+    let jac: Vec<Vec<Number>> = (0..2)
+        .map(|i| (0..5).map(|j| rows[i][j] * ur[i] / ux[j]).collect())
+        .collect();
+    let dot = |a: &[Number], x: &[Number]| a.iter().zip(x).map(|(a, x)| a * x).sum::<Number>();
+    let (gf, gg) = (grad.clone(), jac.clone());
+    Dense {
+        n: 5,
+        m: 2,
+        x_l: (0..5)
+            .map(|j| [0.0, 0.0, -3.0, -3.0, -3.0][j] * ux[j])
+            .collect(),
+        x_u: ux.iter().map(|u| 3.0 * u).collect(),
+        g_l: (0..2).map(|i| -q[i] * ur[i]).collect(),
+        g_u: vec![2.0 * INF; 2],
+        x0: ux.iter().map(|u| 0.5 * u).collect(),
+        f: Box::new(move |x| dot(&gf, x)),
+        grad: Box::new(move |_| grad.clone()),
+        g: Box::new(move |x| gg.iter().map(|r| dot(r, x)).collect()),
+        jac: Box::new(move |_| jac.clone()),
+        hess: Box::new(|_| vec![vec![vec![0.0; 5]; 5]; 3]),
+        finalized: Rc::new(RefCell::new(Vec::new())),
+    }
+}
+
+/// The certificate reads its residual against the largest entry of the model, and
+/// a product is held to an absolute number. In the units of the second case the
+/// first had called a point strongly stationary at -1.62; in those of the third
+/// the second had let through -7.9479, below the minimum.
+#[test]
+fn a_certificate_is_read_in_the_units_of_the_model() {
+    let pairs = || (0..2).map(|k| ComplementarityPair { row: k, var: k });
+    for (ux, ur, f) in [
+        ([1.0; 5], [1.0; 2], 1.0),
+        (
+            [114.963, 105.355, 0.00492514, 1.42351, 0.419998],
+            [489.144, 3.40625],
+            0.000678035,
+        ),
+        ([10.0, 1e-3, 1e3, 1.0, 100.0], [1.0, 1e-3], 100.0),
+    ] {
+        let (out, lines) = run(linear_pairs_in_units(ux, ur, f), pairs().collect(), None);
+        assert_eq!(out.status, ApplicationReturnStatus::SolveSucceeded);
+        let value = out.statistics.final_objective / f;
+        assert!(
+            (value + 7.9397).abs() < 1e-3 || (value + 5.5569).abs() < 1e-3,
+            "{ux:?}: no local minimum has the value {value}: {lines:#?}"
+        );
+    }
+}

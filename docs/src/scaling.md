@@ -27,7 +27,7 @@ You can configure them independently. Defaults match upstream Ipopt:
 | `nlp_scaling_constr_target_gradient` | `0.0` | Same as above, per constraint row. |
 | `nlp_scaling_untagged_constr` | `none` | Under `user-scaling`, `gradient-based` gives each row with no user factor the gradient-based row factor. See [Rows the user did not scale](#rows-the-user-did-not-scale). |
 | `obj_scaling_factor` | `1.0` | Constant multiplier on the objective, applied after the automatic factor. |
-| `hessian_diagonal_scaling` | `auto` | `auto` / `no`. Per-variable and objective scaling for a mixed-scale objective. See [Mixed-scale objectives](#mixed-scale-objectives-hessian_diagonal_scaling). |
+| `hessian_diagonal_scaling` | `auto` | `auto` / `yes` / `no`. Per-variable and objective scaling for a mixed-scale objective. See [Mixed-scale objectives](#mixed-scale-objectives-hessian_diagonal_scaling). |
 | `hessian_diagonal_scaling_span` | `1e8` | How wide a span of the objective Hessian diagonal `auto` needs before it acts. |
 
 ### `gradient-based` (default)
@@ -182,6 +182,15 @@ Two other paths use the same measurement differently:
 
 Set `hessian_diagonal_scaling=no` to turn it off, or raise
 `hessian_diagonal_scaling_span` to make it act only on wider spans.
+
+`hessian_diagonal_scaling=yes` scales each variable by the square root of its
+curvature whatever the span and the smallest curvature are, and raises the
+objective only as far as the starting point stays at size one. It is for a model
+whose variables are in very different units. The
+[second-opinion ladder](troubleshooting.md#the-second-opinion-ladder-what-those-extra-solves-in-your-log-are)
+tries it by itself after an `Error_In_Step_Computation`. It acts where `auto`
+can: in the interior-point solve, under `gradient-based`, with an exact Hessian.
+Elsewhere `yes` means `auto`.
 
 An `obj_scaling_factor` you set yourself is part of what is measured, not
 stacked on top. With `obj_scaling_factor=1e8` the model above at

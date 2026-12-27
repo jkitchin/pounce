@@ -87,14 +87,16 @@ use pounce_qp::{
 
 use crate::active_set::{
     ActiveSetQp, NativeSolve, back_translate_verified, empty_solution, engine_options,
-    is_conclusive, is_solved, resolve_presolved_failure, settle_feasibility,
+    is_conclusive, is_final, is_solved, resolve_presolved_failure, settle_feasibility,
     solve_qp_active_set_attempt,
 };
 use crate::ipm::QpOptions;
+use crate::pipeline::recheck_presolved_to_tol;
 use crate::presolve::{
     ImpliedBounds, PresolveOutcome, PresolveStats, confirm_unbounded, presolve_until_with,
 };
 use crate::qp::{BoxScreen, QpProblem, QpSolution, QpStatus, screen_variable_box};
+use crate::units::Units;
 
 /// A persistent active-set solve over convex [`QpProblem`]s.
 ///
@@ -118,6 +120,10 @@ pub struct ActiveSetSession {
     opts: QpOptions,
     engine: ActiveSetOverrides,
     presolve: bool,
+    /// Presolve's answer to an earlier problem failed the check in the
+    /// problem's own units ([`recheck_presolved_to_tol`]). The sequence is solved
+    /// without it from there on, so that its solves can be traced.
+    set_aside: bool,
     /// The last solve worth tracing from, in `pounce-qp` coordinates.
     prev: Option<NativeSolve>,
     last_reuse: Reuse,
@@ -185,7 +191,9 @@ impl Reuse {
 /// auditable from whatever frontend is driving the session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PresolveNote {
-    /// Presolve is off for this session, or no solve has run yet.
+    /// Presolve is off for this session, or was set aside because its answer
+    /// to an earlier problem did not hold in that problem's own units, or no
+    /// solve has run yet.
     Disabled,
     /// The problem was reduced and the reduced problem solved.
     Reduced {
@@ -264,6 +272,7 @@ impl ActiveSetSession {
             opts: QpOptions::default(),
             engine: ActiveSetOverrides::default(),
             presolve: true,
+            set_aside: false,
             prev: None,
             last_reuse: Reuse::Cold,
             last_presolve: PresolveNote::Disabled,
@@ -298,6 +307,7 @@ impl ActiveSetSession {
     #[must_use]
     pub fn with_presolve(mut self, on: bool) -> Self {
         self.presolve = on;
+        self.set_aside = false;
         self
     }
 
@@ -361,7 +371,7 @@ impl ActiveSetSession {
     }
 
     fn solve_scoped(&mut self, prob: &QpProblem, allow_reuse: bool) -> QpSolution {
-        if !self.presolve {
+        if !self.presolve || self.set_aside {
             self.last_presolve = PresolveNote::Disabled;
             return self.solve_engine(prob, 0.0, allow_reuse);
         }
@@ -385,14 +395,18 @@ impl ActiveSetSession {
                 let sol = ps.postsolve(&red);
                 let opts = self.opts;
                 // The enclosing deadline scope already charges the time spent.
-                resolve_presolved_failure(
-                    prob,
-                    &opts,
-                    HessianInertia::Psd,
-                    sol,
-                    std::time::Duration::ZERO,
-                    |p, _| self.solve_engine(p, 0.0, false),
-                )
+                let spent = std::time::Duration::ZERO;
+                let mut solve = |p: &QpProblem, o: &QpOptions| {
+                    self.opts.max_iter = o.max_iter;
+                    let sol = self.solve_engine(p, 0.0, false);
+                    self.opts = opts;
+                    sol
+                };
+                let psd = HessianInertia::Psd;
+                let sol = resolve_presolved_failure(prob, &opts, psd, sol, spent, &mut solve);
+                let (sol, own) = recheck_presolved_to_tol(prob, &opts, sol, spent, solve);
+                self.set_aside = own;
+                sol
             }
             PresolveOutcome::Infeasible(trigger) => {
                 self.last_presolve = PresolveNote::Infeasible {
@@ -428,11 +442,61 @@ impl ActiveSetSession {
         empty_solution(prob.n, prob.m_eq(), prob.m_ineq(), status)
     }
 
+    /// One solve, in the units the problem is best solved in (see
+    /// [`crate::units`]). Which these are is read off the problem, not off an
+    /// answer found in the caller's as the free function does, so that a
+    /// sequence stated in small units is traced in one set of coordinates.
     fn solve_engine(&mut self, prob: &QpProblem, obj_offset: f64, allow_reuse: bool) -> QpSolution {
         let opts = QpOptions {
             obj_constant: self.opts.obj_constant + obj_offset,
             ..self.opts
         };
+        // The screen's tolerance is a width in the caller's units.
+        let snapped;
+        let prob = match screen_variable_box(prob) {
+            BoxScreen::Feasible | BoxScreen::Empty => prob,
+            BoxScreen::Snapped(p) => {
+                snapped = p;
+                &snapped
+            }
+        };
+        let Some(units) = Units::of(prob, &[]) else {
+            return self.solve_engine_as_given(prob, &opts, allow_reuse);
+        };
+        let mut solve = |own: bool, max_iter: usize| {
+            let opts = QpOptions { max_iter, ..opts };
+            if !own {
+                return self.solve_engine_as_given(prob, &opts, allow_reuse);
+            }
+            let opts = QpOptions {
+                obj_constant: units.scale_objective(opts.obj_constant),
+                ..opts
+            };
+            units.restore(self.solve_engine_as_given(&units.scale(prob), &opts, allow_reuse))
+        };
+        let ordinary = units.ordinary(prob);
+        let mut first = solve(!ordinary, opts.max_iter);
+        if is_final(first.status) || crate::deadline::expired() {
+            return first;
+        }
+        let Some(left) = opts.iterations_left(first.iters) else {
+            return first;
+        };
+        let mut second = solve(ordinary, left);
+        if is_final(second.status) {
+            second.iters += first.iters;
+            return second;
+        }
+        first.iters += second.iters;
+        first
+    }
+
+    fn solve_engine_as_given(
+        &mut self,
+        prob: &QpProblem,
+        opts: &QpOptions,
+        allow_reuse: bool,
+    ) -> QpSolution {
         // Overwritten by `try_parametric` when an attempt actually runs, and
         // again below when one is accepted; a solve that never attempts reuse
         // leaves it here.
@@ -440,7 +504,7 @@ impl ActiveSetSession {
         // `try_parametric` sets `last_reuse` itself when an attempt runs: only
         // it knows which route the engine took, and inferring one here is the
         // mistake this whole breakdown exists to prevent.
-        if allow_reuse && let Some(sol) = self.try_parametric(prob, &opts) {
+        if allow_reuse && let Some(sol) = self.try_parametric(prob, opts) {
             return sol;
         }
         self.stats.cold_solves += 1;
@@ -451,7 +515,7 @@ impl ActiveSetSession {
         // the convex case, so the claim it makes is the standing one
         // `solve_qp_active_set` makes (gh #786). A nonconvex sequence reaches
         // the engine through `solve_qp_active_set_inertia`, one solve at a time.
-        let att = solve_qp_active_set_attempt(prob, &opts, &engine, HessianInertia::Psd, &mut mk);
+        let att = solve_qp_active_set_attempt(prob, opts, &engine, HessianInertia::Psd, &mut mk);
         self.remember(att.native, att.sol.status);
         att.sol
     }

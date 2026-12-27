@@ -147,4 +147,16 @@ impl TNLP for SeededTnlp {
     fn presolve_infeasibility_proof(&self) -> Option<InfeasibilityProof> {
         self.inner.borrow().presolve_infeasibility_proof()
     }
+
+    fn is_presolve_wrapper(&self) -> bool {
+        self.inner.borrow().is_presolve_wrapper()
+    }
+
+    /// Transparent decorator: forward the variable factors. The scale audit
+    /// seeds its re-solve through this wrapper, and a sensitivity step taken
+    /// from a promoted one came back in the scaled variables, wrong by up to
+    /// `1e6`.
+    fn scaling_factors(&self) -> Option<Vec<Number>> {
+        self.inner.borrow().scaling_factors()
+    }
 }

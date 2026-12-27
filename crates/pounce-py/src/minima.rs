@@ -100,9 +100,7 @@ fn options_from_dict(d: &Bound<'_, PyDict>, n: usize) -> PyResult<MinimaOptions>
     if let Some(v) = get(d, "dedup")? {
         o.dedup = v;
     }
-    if let Some(v) = get(d, "psd_tol")? {
-        o.psd_tol = v;
-    }
+    o.psd_tol = get(d, "psd_tol")?;
     // `kkt_tol` is the one knob whose `None` means "off", not "default".
     o.kkt_tol = get(d, "kkt_tol")?;
     if let Some(v) = get(d, "seed")? {

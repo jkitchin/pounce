@@ -91,6 +91,119 @@ class CriticalPointResult:
         return len(self.points)
 
 
+# --------------------------------------------------------------------------
+# Units. The searches below step 0.2 at a time, take a gradient of 1e-6 for
+# zero and a curvature of 1e-8 for none: right for a problem whose lengths and
+# slopes are of size 1, and met everywhere on one stated in metres and joules.
+# --------------------------------------------------------------------------
+_WIDTHS = (1e-1, 1e2)      # box widths left alone
+_SLOPES = (1e-2, 1e6)      # gradients, over scaled variables, left alone
+_GRAD_TOL = 1e-6
+_EIG_TOL = 1e-8
+
+
+def _power_of_two(v):
+    return np.exp2(np.round(np.log2(v)))
+
+
+class _Units:
+    """What the variables and the objective are measured in: ``x = x̂ * self.x``
+    and ``f̂ = f * self.f``. All ones for a problem of ordinary size, which is
+    then searched exactly as it is stated."""
+
+    def __init__(self, grad, x0, bounds, seed):
+        x0 = np.atleast_1d(np.asarray(x0, float))
+        n = x0.size
+        width, has_box = _scale_from_bounds(bounds, n)
+        far = has_box & ~((width >= _WIDTHS[0]) & (width <= _WIDTHS[1]))
+        self.x = np.where(far, _power_of_two(width / 4), 1.0)
+        self.f = 1.0
+
+        def slope(at):
+            return np.abs(np.asarray(grad(at), float).ravel() * self.x).max(initial=0.0)
+
+        def ordinary(v):
+            return _SLOPES[0] <= v <= _SLOPES[1]
+
+        seen = [slope(x0)]
+        if ordinary(seen[0]):
+            return
+        rng = np.random.default_rng(seed)
+        for _ in range(9):
+            if has_box:
+                lo = np.array([b[0] for b in bounds], float)
+                at = lo + width * rng.random(n)
+            else:
+                at = x0 + rng.standard_normal(n)
+            seen.append(slope(at))
+        seen = [v for v in seen if np.isfinite(v) and v > 0]
+        # A function that is flat nearly everywhere has no size to go by.
+        if seen and max(seen) <= 1e4 * np.median(seen) and not ordinary(np.median(seen)):
+            self.f = float(_power_of_two(1.0 / np.median(seen)))
+
+    @property
+    def plain(self) -> bool:
+        return self.f == 1.0 and bool(np.all(self.x == 1.0))
+
+    def functions(self, *fns):
+        """The scaled ``fun``, ``grad`` and ``hess``."""
+        if self.plain:
+            return fns
+        fun, grad, hess = fns
+        u, f = self.x, self.f
+        return (
+            lambda x: f * _scalar_value(fun(u * np.asarray(x, float))),
+            lambda x: f * u * np.asarray(grad(u * np.asarray(x, float)), float).ravel(),
+            lambda x: f * np.outer(u, u) * np.asarray(hess(u * np.asarray(x, float)), float),
+        )
+
+    def bounds(self, bounds):
+        if self.plain or bounds is None:
+            return bounds
+        return [
+            None if b is None else tuple(None if v is None else v / u for v in b)
+            for b, u in zip(bounds, self.x)
+        ]
+
+    def length(self, given, default):
+        """A length: ``default`` in these units, or the one the caller gave in
+        theirs, which is a different one along each variable."""
+        if given is None:
+            return default
+        return given if self.plain else given / self.x
+
+    def grad_tol(self, given, default=_GRAD_TOL):
+        if given is None:
+            return default
+        return given if self.plain else given * self.f * self.x.min()
+
+    def eig_tol(self, given):
+        if given is None:
+            return _EIG_TOL
+        return given if self.plain else given * self.f * self.x.min() ** 2
+
+    def leave(self, p, fun, grad, hess):
+        """The point ``p`` of the scaled problem in the caller's units. How many
+        eigenvalues are negative does not depend on the units; which are zero is
+        what ``p`` was found to have."""
+        if self.plain:
+            return p
+        x = p.x * self.x
+        H = np.asarray(hess(x), float)
+        return CriticalPoint(
+            x, _scalar_value(fun(x)), p.index, np.linalg.eigvalsh(0.5 * (H + H.T)),
+            float(np.linalg.norm(np.asarray(grad(x), float).ravel())), p.degenerate,
+        )
+
+
+def _at_length(d, size):
+    """``d`` stretched to length ``size``, or, for a ``size`` per variable, to
+    length 1 with each component measured in its own."""
+    if np.ndim(size) == 0:
+        return d * (size / np.linalg.norm(d))
+    return d / np.linalg.norm(d / size)
+
+
 def _morse_index(H, eig_tol):
     """Morse index, eigenvalues, and a degeneracy flag (an eigenvalue ~0,
     so the point is non-Morse and the min/saddle/max label is unreliable)."""
@@ -123,8 +236,8 @@ def find_critical_points(
     max_solves: int | None = None,
     patience: int = 20,
     dedup: float = 1e-3,
-    grad_tol: float = 1e-6,
-    eig_tol: float = 1e-8,
+    grad_tol: float | None = None,
+    eig_tol: float | None = None,
     options: Mapping[str, Any] | None = None,
     strategy_kw: Mapping[str, Any] | None = None,
     seed: int | None = None,
@@ -136,42 +249,75 @@ def find_critical_points(
     below ``grad_tol`` and labels each by the number of negative Hessian
     eigenvalues. ``method`` selects the enumeration strategy passed to
     ``find_minima`` (``"multistart"``, ``"deflation"``, ``"flooding"`` …).
+
+    ``grad_tol`` and ``eig_tol`` (an eigenvalue this small counts as zero) are
+    in the units of ``fun``. Without them the tests are ``1e-6`` and ``1e-8``
+    for a problem whose box and gradients are of ordinary size, and as strict
+    relative to the problem's own sizes otherwise, so that a problem stated in
+    metres and joules has the critical points it has in ångströms and
+    electronvolts.
     """
+    units = _Units(grad, x0, bounds, seed)
+    s_fun, s_grad, s_hess = units.functions(fun, grad, hess)
+    grad_tol, eig_tol = units.grad_tol(grad_tol), units.eig_tol(eig_tol)
+
     def merit(x):
-        g = np.asarray(grad(x), float).ravel()
+        g = np.asarray(s_grad(x), float).ravel()
         return 0.5 * float(g @ g)
 
     def merit_jac(x):
-        H = np.asarray(hess(x), float)
-        g = np.asarray(grad(x), float).ravel()
+        H = np.asarray(s_hess(x), float)
+        g = np.asarray(s_grad(x), float).ravel()
         return H @ g                      # ∇(½‖g‖²) = Hᵀg (H symmetric)
 
     def merit_hess(x):
-        H = np.asarray(hess(x), float)
+        H = np.asarray(s_hess(x), float)
         return H @ H                      # Gauss-Newton (drops 3rd-derivative term)
 
     r = find_minima(
-        merit, x0, method=method, jac=merit_jac, hess=merit_hess,
-        bounds=bounds, n_minima=n_points, max_solves=max_solves,
+        merit, np.atleast_1d(np.asarray(x0, float)) / units.x,
+        method=method, jac=merit_jac, hess=merit_hess,
+        bounds=units.bounds(bounds), n_minima=n_points, max_solves=max_solves,
         patience=patience, dedup=dedup, options=options,
-        strategy_kw=strategy_kw, seed=seed,
+        strategy_kw=_merit_kw(strategy_kw, units), seed=seed,
     )
 
     points: list[CriticalPoint] = []
     for x in r.minima:
         x = np.asarray(x, float)
-        g = np.asarray(grad(x), float).ravel()
+        g = np.asarray(s_grad(x), float).ravel()
         gn = float(np.linalg.norm(g))
         if not np.isfinite(gn) or gn > grad_tol:
             continue                      # non-finite or spurious (∇f ≠ 0)
-        H = np.asarray(hess(x), float)
+        H = np.asarray(s_hess(x), float)
         if not np.all(np.isfinite(H)):
             continue                      # guard the eigendecomposition
         index, eig, degen = _morse_index(H, eig_tol)
-        points.append(CriticalPoint(x, _scalar_value(fun(x)), index, eig, gn, degen))
+        p = CriticalPoint(x, _scalar_value(s_fun(x)), index, eig, gn, degen)
+        points.append(units.leave(p, fun, grad, hess))
 
+    for t in r.trace:
+        t["x"] = np.asarray(t["x"]) * units.x if len(t["x"]) else t["x"]
     points.sort(key=lambda p: (p.index, p.f))
     return CriticalPointResult(points, r.status, r.n_solves, r.trace)
+
+
+def _merit_kw(kw, units):
+    """``strategy_kw`` for the merit of the scaled problem: lengths are in the
+    caller's units, heights in those of ``½‖∇f‖²``."""
+    if not kw or units.plain:
+        return kw
+    kw = dict(kw)
+    one = float(np.exp(np.mean(np.log(units.x))))
+    for name in ("sigma", "length"):
+        if kw.get(name) is not None and not isinstance(kw[name], str):
+            kw[name] = np.broadcast_to(np.asarray(kw[name], float), units.x.shape) / units.x
+    if kw.get("step") is not None:
+        kw["step"] = kw["step"] / one
+    for name in ("amplitude", "eta", "temperature", "amp_fallback"):
+        if kw.get(name) is not None and not isinstance(kw[name], str):
+            kw[name] = kw[name] * (units.f * one) ** 2
+    return kw
 
 
 # --------------------------------------------------------------------------
@@ -205,9 +351,8 @@ def _eigvec_follow(grad, hess, x0, k, max_iter, tol, max_step, bounds=None):
         step = -gu / denom                # Newton: descend in every mode
         step[:k] = gu[:k] / denom[:k]     # flip the k softest → ascend
         dx = U @ step
-        nrm = np.linalg.norm(dx)
-        if nrm > max_step:
-            dx *= max_step / nrm
+        if np.linalg.norm(dx / max_step) > 1:
+            dx = _at_length(dx, max_step)
         x = _clip_to_bounds(x + dx, bounds)
     return x, float(np.linalg.norm(np.asarray(grad(x), float).ravel()))
 
@@ -224,9 +369,9 @@ def find_saddles(
     max_solves: int | None = None,
     patience: int = 30,
     dedup: float = 1e-3,
-    grad_tol: float = 1e-6,
-    eig_tol: float = 1e-8,
-    max_step: float = 0.2,
+    grad_tol: float | None = None,
+    eig_tol: float | None = None,
+    max_step: float | None = None,
     local_max_iter: int = 200,
     distance: Callable | None = None,
     seed: int | None = None,
@@ -239,6 +384,11 @@ def find_saddles(
     (default: per-dimension scaled Euclidean, matching :func:`find_minima`);
     :func:`reaction_network` passes a mode-aware metric so a flat Hessian
     direction cannot spawn duplicate saddles (pounce#183).
+
+    ``max_step`` (default ``0.2``) caps the length of one step of the walk.
+    It, ``grad_tol`` (``1e-6``) and ``eig_tol`` (``1e-8``) are in the units of
+    ``x`` and ``fun``; the defaults follow the sizes of the problem, as in
+    :func:`find_critical_points`.
     """
     x0 = np.atleast_1d(np.asarray(x0, float))
     _validate_bounds_length(bounds, x0.size)
@@ -257,10 +407,22 @@ def find_saddles(
         raise ValueError(f"max_solves must be >= 1, got {max_solves}")
     if max_solves is None:
         max_solves = 6 * n_saddles
+    units = _Units(grad, x0, bounds, seed)
+    caller = (fun, grad, hess)
+    fun, grad, hess = units.functions(fun, grad, hess)
+    bounds = units.bounds(bounds)
+    x0 = x0 / units.x
+    grad_tol, eig_tol = units.grad_tol(grad_tol), units.eig_tol(eig_tol)
+    max_step = units.length(max_step, 0.2)
     # Dedup in the same per-dimension scaled metric find_minima uses, so a
     # single `dedup` tolerance means the same thing across routes.
     L, _ = _scale_from_bounds(bounds, n)
-    sdist = distance or (lambda a, b: float(np.linalg.norm((a - b) / L)))
+    if distance is None:
+        def sdist(a, b):
+            return float(np.linalg.norm((a - b) / L))
+    else:
+        def sdist(a, b):
+            return distance(a * units.x, b * units.x)
 
     def in_bounds(x):
         if bounds is None:
@@ -299,7 +461,7 @@ def find_saddles(
             idx, eig, degen = _morse_index(np.asarray(hess(x), float), eig_tol)
             known = any(sdist(x, p.x) <= dedup for p in found)
             ok = idx == index and not known
-        trace.append({"x": x, "grad_norm": gn, "index": idx, "accepted": ok})
+        trace.append({"x": x * units.x, "grad_norm": gn, "index": idx, "accepted": ok})
         if ok:
             found.append(CriticalPoint(x, _scalar_value(fun(x)), idx, eig, gn, degen))
             stagnant = 0
@@ -314,6 +476,7 @@ def find_saddles(
     else:
         status = "budget_exhausted"
     found.sort(key=lambda p: p.f)
+    found = [units.leave(p, *caller) for p in found]
     return CriticalPointResult(found, status, n_solves, trace)
 
 
@@ -412,7 +575,7 @@ def _descend(grad, x_start, minima_x, ds, max_steps, reach, distance=None):
         ng = np.linalg.norm(g)
         if ng < 1e-12:
             break
-        x = x - ds * g / ng
+        x = x - _at_length(g, ds)
         path.append(x.copy())
         if minima_x:
             d = [dist(x, m) for m in minima_x]
@@ -495,11 +658,11 @@ def reaction_network(
     dedup: float = 1e-2,
     max_solves: int | None = None,
     patience: int = 40,
-    grad_tol: float = 1e-6,
-    eig_tol: float = 1e-8,
-    descent_step: float = 0.01,
+    grad_tol: float | None = None,
+    eig_tol: float | None = None,
+    descent_step: float | None = None,
     descent_reach: float = 0.05,
-    connect_offset: float = 0.02,
+    connect_offset: float | None = None,
     options: Mapping[str, Any] | None = None,
     minima_kw: Mapping[str, Any] | None = None,
     saddle_kw: Mapping[str, Any] | None = None,
@@ -522,6 +685,13 @@ def reaction_network(
     in the *same* basin is recorded with ``minima == (i, i)`` but is not
     reported as an edge by :meth:`ReactionNetwork.neighbors`.
 
+    The descent takes steps of ``descent_step`` (default ``0.01``), starting
+    ``connect_offset`` (``0.02``) off the transition state, both lengths in the
+    units of ``x``; it has arrived within ``descent_reach`` of a minimum, a
+    fraction of the box. The defaults, those of ``grad_tol`` and ``eig_tol``
+    included, follow the sizes of the problem, as in
+    :func:`find_critical_points`.
+
     Returns
     -------
     ReactionNetwork
@@ -540,36 +710,49 @@ def reaction_network(
     # that exhaust the `n_states` budget before flooding reaches other basins
     # (pounce#183). Reduces to the ordinary scaled metric when no null modes
     # are present.
-    n_vars = np.atleast_1d(np.asarray(x0, float)).size
-    L, _ = _scale_from_bounds(bounds, n_vars)
-    mode_distance = _mode_aware_distance(hess, eig_tol, L)
+    units = _Units(grad, x0, bounds, seed)
+    s_fun, s_grad, s_hess = units.functions(fun, grad, hess)
+    s_eig_tol = units.eig_tol(eig_tol)
+    L, _ = _scale_from_bounds(units.bounds(bounds), units.x.size)
+    mode_distance = _mode_aware_distance(s_hess, s_eig_tol, L)
+
+    def distance(a, b):
+        return mode_distance(np.asarray(a, float) / units.x, np.asarray(b, float) / units.x)
 
     mres = find_minima(
         fun, x0, method=minima_method, jac=grad, hess=hess, bounds=bounds,
         n_minima=n_states, max_solves=ms_min, patience=patience,
         dedup=dedup, options=options, strategy_kw=minima_kw, seed=seed,
-        distance=mode_distance,
+        distance=distance,
     )
-    minima = [_critical_point(fun, grad, hess, x, eig_tol) for x in mres.minima]
-    minima_x = [m.x for m in minima]
+    minima = [
+        units.leave(_critical_point(s_fun, s_grad, s_hess, x / units.x, s_eig_tol), fun, grad, hess)
+        for x in mres.minima
+    ]
+    minima_x = [m.x / units.x for m in minima]
 
     skw = dict(saddle_kw or {})
-    skw.setdefault("grad_tol", max(grad_tol, 1e-5))
+    loosest = 1e-5 / (units.f * units.x.min())     # 1e-5 of find_saddles' own
+    skw.setdefault("grad_tol", loosest if grad_tol is None else max(grad_tol, loosest))
     sres = find_saddles(
         fun, x0, grad=grad, hess=hess, bounds=bounds, index=1,
         n_saddles=n_transition_states, max_solves=ms_ts,
         patience=patience, dedup=dedup, eig_tol=eig_tol,
-        distance=mode_distance, seed=seed, **skw,
+        distance=distance, seed=seed, **skw,
     )
 
+    descent_step = units.length(descent_step, 0.01)
+    connect_offset = units.length(connect_offset, 0.02)
     connections: list[Connection] = []
     for p in sres.points:
-        H = 0.5 * (np.asarray(hess(p.x), float) + np.asarray(hess(p.x), float).T)
+        ts = p.x / units.x
+        H = np.asarray(s_hess(ts), float)
+        H = 0.5 * (H + H.T)
         _, U = np.linalg.eigh(H)
         v = U[:, 0]                      # unstable (softest) eigenvector
         segs, ends = [], []
         for sgn in (+1.0, -1.0):
-            seg, j = _descend(grad, p.x + connect_offset * sgn * v, minima_x,
+            seg, j = _descend(s_grad, ts + sgn * _at_length(v, connect_offset), minima_x,
                               descent_step, 3000, descent_reach,
                               distance=mode_distance)
             segs.append(seg)
@@ -577,7 +760,7 @@ def reaction_network(
         i, j = ends
         bi = p.f - minima[i].f if i >= 0 else float("nan")
         bj = p.f - minima[j].f if j >= 0 else float("nan")
-        path = np.vstack([segs[0][::-1], p.x[None, :], segs[1]])
+        path = np.vstack([segs[0][::-1], ts[None, :], segs[1]]) * units.x
         connections.append(Connection(p, (i, j), (bi, bj), path))
 
     status = f"minima:{mres.status}, ts:{sres.status}"
