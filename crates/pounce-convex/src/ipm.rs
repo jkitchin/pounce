@@ -745,7 +745,11 @@ where
     };
     let sol = demote_uncertified_sigma_optimum(sol, sigma_uncertified);
     let sol = demote_optimum_above_tol(prob, finite_or_failed(prob, sol), opts);
-    let sol = inaccurate_runaway_is_unbounded(prob, sol, &mut make_backend);
+    let settled = sol.status == QpStatus::DualInfeasible;
+    let mut sol = inaccurate_runaway_is_unbounded(prob, sol, &mut make_backend);
+    if !settled {
+        sol = settle_ray(prob, opts, sol, &mut make_backend);
+    }
     let sol = unclean_ray_resolved(prob, sol, opts, &mut make_backend);
     settle_unbounded(prob, opts, sol, &mut make_backend, |prob, opts, backend| {
         let (sol, sigma_uncertified) =
@@ -829,6 +833,7 @@ where
     {
         verify.status = crate::active_set::withdrawn_verdict_status();
     }
+    let verify = settle_ray(prob, opts, verify, make_backend);
     crate::hsde_scalars::set(verify_scalars);
     verify
 }
@@ -993,13 +998,14 @@ where
     // See `crate::equilibrate`.
     let mut make_backend = make_backend;
     if opts.equilibrate && !opts.use_hsde {
-        return equilibrated_solve(
+        let sol = equilibrated_solve(
             prob,
             opts,
             /* use_hsde */ false,
             &mut make_backend,
             hook,
         );
+        return settle_ray(prob, opts, sol, &mut make_backend);
     }
     // gh#990: which HSDE run (if any) produced the answer this function
     // returns. Every recovery solve below can overwrite the thread-local
@@ -1223,10 +1229,55 @@ where
     // Costs one extra solve, and only on a `DualInfeasible` verdict. The twin
     // cannot re-enter this branch: with `c = 0` no direction has `cᵀd < 0`, so
     // `DualInfeasible` is unreachable for it.
-    let (sol, _) = settle_feasibility(prob, sol, |twin| {
-        solve_qp_ipm_unscaled(twin, opts, &mut make_backend, None)
-    });
+    let sol = settle_ray(prob, opts, sol, &mut make_backend);
     repair_farkas_ray(prob, opts, sol, &mut make_backend)
+}
+
+/// [`settle_feasibility`] for an LP or QP, not charging the twin's iterations.
+fn settle_ray<F>(
+    prob: &QpProblem,
+    opts: &QpOptions,
+    sol: QpSolution,
+    make_backend: &mut F,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    settle_feasibility(prob, sol, |twin| {
+        solve_feasibility_twin(twin, opts, make_backend)
+    })
+    .0
+}
+
+/// Solve an objective-free twin. Where the direct driver, which has no
+/// certificate of infeasibility, ends on it without an answer, the embedding
+/// is asked.
+fn solve_feasibility_twin<F>(twin: &QpProblem, opts: &QpOptions, make_backend: &mut F) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    let sol = solve_qp_ipm_unscaled(twin, opts, &mut *make_backend, None);
+    let failed = matches!(
+        sol.status,
+        QpStatus::NumericalFailure | QpStatus::IterationLimit | QpStatus::OptimalInaccurate
+    );
+    let Some(max_iter) = opts.iterations_left(sol.iters) else {
+        return sol;
+    };
+    if opts.use_hsde || !failed || crate::deadline::expired() || crate::debug_stop::requested() {
+        return sol;
+    }
+    let opts = QpOptions {
+        use_hsde: true,
+        max_iter,
+        ..*opts
+    };
+    // `tau`/`kappa` stay those of the driver the caller chose: none.
+    let before = crate::hsde_scalars::peek();
+    let mut asked = solve_qp_ipm_unscaled(twin, &opts, make_backend, None);
+    crate::hsde_scalars::set(before);
+    asked.iters += sol.iters;
+    asked
 }
 
 /// Settle whether a `DualInfeasible` answer's problem has a feasible point at
@@ -1283,8 +1334,12 @@ fn settle_feasibility(
 /// It has to pass the tests every other ray does, and the problem has to have
 /// a feasible point. A verdict is returned unchanged.
 ///
+/// Where there is no ray and the direct driver failed, the embedding is asked
+/// whether a feasible point exists: that driver has no certificate that none
+/// does.
+///
 /// `solve` runs the engine that failed. Costs one solve, and a second if a ray is
-/// found, both only on a failure of a problem with a variable free to run off,
+/// found or the direct driver failed, both only on a failure of a problem with a variable free to run off,
 /// and within [`QpOptions::iterations_left`].
 pub(crate) fn settle_unbounded<F>(
     prob: &QpProblem,
@@ -1306,6 +1361,7 @@ where
     {
         return sol;
     }
+    let ask_embedding = !opts.use_hsde && sol.status != QpStatus::OptimalInaccurate;
     let Some(max_iter) = opts.iterations_left(sol.iters) else {
         return sol;
     };
@@ -1330,18 +1386,21 @@ where
             && !crate::active_set::unclean_ray_verdict(prob, d, None, make_backend)
     });
     tracing::debug!(status = ?sol.status, found = ray.is_some(), "convex: looked for a ray");
-    if let Some(ray) = ray
+    if (ray.is_some() || ask_embedding)
         && !stop()
         && let Some(max_iter) = caller.iterations_left(sol.iters)
     {
         opts.max_iter = max_iter;
+        opts.use_hsde |= ray.is_none();
         let twin = crate::presolve::objective_free_twin(prob);
         let twin = solve(&twin, &opts, make_backend);
         sol.iters += twin.iters;
         match twin.status {
             QpStatus::Optimal => {
-                sol.status = QpStatus::DualInfeasible;
-                sol.x = ray;
+                if let Some(ray) = ray {
+                    sol.status = QpStatus::DualInfeasible;
+                    sol.x = ray;
+                }
             }
             QpStatus::PrimalInfeasible => {
                 sol.status = QpStatus::PrimalInfeasible;
@@ -2179,7 +2238,7 @@ where
         // kept warm one still needs it.
         let was_ray = sol.status == QpStatus::DualInfeasible;
         let (mut sol, spent) = settle_feasibility(prob, sol, |twin| {
-            solve_qp_ipm_unscaled(twin, opts, &mut *make_backend, None)
+            solve_feasibility_twin(twin, opts, make_backend)
         });
         if was_ray {
             sol = repair_farkas_ray(prob, opts, sol, make_backend);

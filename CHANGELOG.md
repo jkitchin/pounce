@@ -394,6 +394,10 @@ changes.
   smaller numbers than the Hessian. The error of the back-solve in those rows
   was hidden by the other rows, and a step could be wrong by a factor of 1e6
   with no warning.
+- The direct driver (`qp_hsde=no`) reports an infeasible LP or QP as infeasible.
+  About 1 in 80 small ones came back `dual_infeasible` (unbounded), and a few
+  ended in `numerical_failure`: it did not check that a feasible point exists
+  before calling a problem unbounded, as the default driver does.
 - Sensitivity steps are right when the solve scaled the variables itself
   (`hessian_diagonal_scaling`) and the scale audit then solved again. The change
   in `x` came back in the scaled variables, wrong by a factor of up to 1e6 per
