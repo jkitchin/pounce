@@ -28,16 +28,18 @@
 //! round to the same double, so the declared cone was empty. Balanced, it
 //! solves; `retired_witnesses_now_solve_on_the_conic_arm` pins all three.
 //!
-//! The contract now runs on `qcqp_ball_cost_1e22.nl` under `qp_hsde=no`. That
-//! option selects the conic arm's *direct* driver, which has no cost
-//! normalization — `σ` lives in the HSDE driver only — and it degrades from a
-//! cost of `3e6` and ends `Numerical failure` from `3e8` (185 iterations
-//! here). The NLP path does not read `qp_hsde`, so the rerouted solve returns
-//! `−2√2·1e22` exactly as before. Four witnesses in, the lesson is that a
-//! fixture-only witness is retired by every fix to the arm it exercises; this
-//! one is a documented limit of an opt-out driver, and if that driver learns
-//! cost scaling the explicit-`socp` test below fails and this file needs a new
-//! witness again — which is the point: the fallback must never sit untested.
+//! The contract then ran on `qcqp_ball_cost_1e22.nl` under `qp_hsde=no`, the
+//! conic arm's *direct* driver, which has no cost normalization and ended
+//! `Numerical failure` from a cost of `3e8`. A model whose units are far from
+//! its own is now solved again in natural ones, by either driver, so that
+//! witness solves too
+//! (`the_direct_driver_now_solves_the_cost_scaled_ball`).
+//!
+//! Five witnesses in, the lesson is that a fixture is retired by every fix to
+//! the arm it exercises. The contract now runs under `qp_reg=1` as well: a KKT
+//! regularization of the size of the data, with which the direct driver ends
+//! `Numerical failure` on any model. The NLP path reads neither option, so the
+//! rerouted solve returns `−2√2·1e22` exactly as before.
 //!
 //! Extreme *constraint* magnitudes (a `1e300` row) were tried first and
 //! rejected: the conic arm fails on them too, but the NLP re-solve either ends
@@ -71,10 +73,11 @@ fn fixture(name: &str) -> PathBuf {
     p
 }
 
-/// The witness: the cost-scaled ball on the direct conic driver (see the
-/// module doc). `qp_hsde=no` goes first so a test's own arguments follow it.
+/// The witness: the cost-scaled ball on the direct conic driver, regularized
+/// out of reach (see the module doc). The options go first so a test's own
+/// arguments follow them.
 fn run(args: &[&str]) -> (String, String, Option<i32>) {
-    let mut all = vec!["qp_hsde=no"];
+    let mut all = vec!["qp_hsde=no", "qp_reg=1"];
     all.extend_from_slice(args);
     run_on("qcqp_ball_cost_1e22.nl", &all)
 }
@@ -164,6 +167,26 @@ fn an_explicitly_selected_conic_solve_is_not_rerouted() {
     assert!(
         !stderr.to_lowercase().contains("re-solved"),
         "an explicit selection must not be rerouted; stderr=\n{stderr}"
+    );
+}
+
+/// The previous witness: the direct driver solves the ball with a cost of
+/// `1e22` now, in natural units.
+#[test]
+fn the_direct_driver_now_solves_the_cost_scaled_ball() {
+    let args = ["qp_hsde=no", "solver_selection=socp"];
+    let (stdout, stderr, code) = run_on("qcqp_ball_cost_1e22.nl", &args);
+    assert_eq!(code, Some(0), "stdout=\n{stdout}\nstderr=\n{stderr}");
+    let obj: f64 = stdout
+        .split("obj=")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next())
+        .and_then(|t| t.parse().ok())
+        .expect("obj= on the status line");
+    let f_star = -2.0 * 2.0_f64.sqrt() * 1e22;
+    assert!(
+        ((obj - f_star) / f_star).abs() < 1e-8,
+        "objective {obj:e} vs {f_star:e}"
     );
 }
 
