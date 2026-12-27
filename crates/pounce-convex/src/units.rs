@@ -67,6 +67,13 @@ const FACTOR_MAX: f64 = 1e100;
 /// beyond that belongs to a row that is far from active, and sets its scale.
 const LOOSE_ROW: f64 = 1e3;
 
+/// Weight in the fit of the nearer end of a box around zero, or its only one.
+/// The variable can be of any size beyond it: `x ≥ −1e-8` is `x ≥ 0` relaxed,
+/// and with the full weight a model with such bounds (QSCFXM1 at
+/// `bound_relax_factor = 1e-8`) was taken for one in units of `1e-8`. It still
+/// decides where nothing else does.
+const NEAR_END: f64 = 0.01;
+
 /// The boost of a second-order cone in the plane of rows `first` and `other`:
 /// `s_first + sign · s_other` is multiplied by `1/t` and `s_first − sign · s_other`
 /// by `t`.
@@ -443,8 +450,14 @@ impl Units {
         }
         // A bound is a row of its own. Its scale is eliminated, which leaves
         // half the weight.
-        for (j, b) in prob.lb.iter().enumerate().chain(prob.ub.iter().enumerate()) {
-            fit.add([j, none, none], [1.0, 0.0, 0.0], *b, 1.0, 0.5);
+        for j in 0..n {
+            let (lo, up) = (prob.lb_of(j), prob.ub_of(j));
+            let around_zero = lo <= 0.0 && up >= 0.0;
+            for (end, other) in [(lo, up), (up, lo)] {
+                let far = other.abs() < NO_LIMIT && end.abs() >= other.abs();
+                let w = if around_zero && !far { NEAR_END } else { 0.5 };
+                fit.add([j, none, none], [1.0, 0.0, 0.0], end, 1.0, w);
+            }
         }
         let u = fit.solve();
         let x: Vec<f64> = u[..n].iter().map(|u| exp2(*u)).collect();
@@ -518,6 +531,13 @@ impl Units {
     /// The size of the objective's largest term.
     pub(crate) fn objective(&self) -> f64 {
         self.obj
+    }
+
+    /// How many times larger a residual can be in the caller's units, and at
+    /// least one.
+    pub(crate) fn largest(&self) -> f64 {
+        let rows = self.a.iter().chain(&self.g).map(|r| 1.0 / r);
+        rows.chain(self.x.iter().copied()).fold(1.0, f64::max)
     }
 
     /// Whether solving `prob` as given is wasted: its objective is small in

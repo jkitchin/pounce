@@ -18,7 +18,7 @@
 //! | fixture | convex relative error | branch |
 //! |---|---|---|
 //! | `issue880_sigma_uncertified.nl` | `1.6e-15`, acceptable (`σ`-demoted) | fallback, NLP wins |
-//! | `issue745_netlib_problem.nl` at `tol=1e-12`, `relative_gap_tol=0` | `3.5e-8` (`1.2e-8` L-BFGS), acceptable | fallback |
+//! | `lp_etamacro.nl` at `tol=5e-13`, `relative_gap_tol=0`, `qp_reg=1` | `1.0e-12`, acceptable | fallback |
 //! | `convex_qp_qgfrdxpn.nl` at `tol=1e-13`, `relative_gap_tol=0`, `qp_kkt_row_elim=no` | `7.1e-15`, acceptable; stopping error `1.4e-12` | skip |
 //!
 //! TUFF reaches the skip because the HSDE stop holds the complementarity sum
@@ -135,9 +135,12 @@ fn a_sigma_uncertified_convex_answer_still_falls_back() {
 /// error is above `tol` still goes to the NLP arm, and the comparison decides.
 #[test]
 fn an_out_of_tol_convex_answer_still_falls_back() {
+    // `qp_reg=1`, which the NLP arm does not read, keeps the convex arm short of
+    // this `tol`. At the default it solves the model, as it does
+    // `issue745_netlib_problem` at `1e-12`, the witness before this one.
     let cases: [(&str, &[&str]); 1] = [(
-        "issue745_netlib_problem.nl",
-        &["tol=1e-12", "relative_gap_tol=0"],
+        "lp_etamacro.nl",
+        &["tol=5e-13", "relative_gap_tol=0", "qp_reg=1"],
     )];
     for (fixture, opts) in cases {
         for leg in [&[][..], &[LBFGS][..]] {

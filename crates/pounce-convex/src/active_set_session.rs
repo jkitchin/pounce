@@ -91,7 +91,7 @@ use crate::active_set::{
     solve_qp_active_set_attempt,
 };
 use crate::ipm::QpOptions;
-use crate::pipeline::recheck_presolved;
+use crate::pipeline::recheck_presolved_to_tol;
 use crate::presolve::{
     ImpliedBounds, PresolveOutcome, PresolveStats, confirm_unbounded, presolve_until_with,
 };
@@ -121,7 +121,7 @@ pub struct ActiveSetSession {
     engine: ActiveSetOverrides,
     presolve: bool,
     /// Presolve's answer to an earlier problem failed the check in the
-    /// problem's own units ([`recheck_presolved`]). The sequence is solved
+    /// problem's own units ([`recheck_presolved_to_tol`]). The sequence is solved
     /// without it from there on, so that its solves can be traced.
     set_aside: bool,
     /// The last solve worth tracing from, in `pounce-qp` coordinates.
@@ -404,7 +404,7 @@ impl ActiveSetSession {
                 };
                 let psd = HessianInertia::Psd;
                 let sol = resolve_presolved_failure(prob, &opts, psd, sol, spent, &mut solve);
-                let (sol, own) = recheck_presolved(prob, &[], &opts, sol, spent, solve);
+                let (sol, own) = recheck_presolved_to_tol(prob, &opts, sol, spent, solve);
                 self.set_aside = own;
                 sol
             }

@@ -3703,7 +3703,7 @@ fn max_feasible_step(prob: &QpProblem, x: &[f64], d: &[f64]) -> Option<f64> {
     Some(alpha)
 }
 
-fn ray_certifies_unbounded(prob: &QpProblem, d: &[f64]) -> bool {
+pub(crate) fn ray_certifies_unbounded(prob: &QpProblem, d: &[f64]) -> bool {
     if d.len() != prob.n {
         return false;
     }

@@ -38,7 +38,7 @@ use pounce_linsol::SparseSymLinearSolverInterface;
 
 use crate::active_set::empty_solution;
 use crate::ipm::{QpOptions, QpWarmStart, solve_qp_ipm, solve_qp_ipm_warm};
-use crate::pipeline::{feasibility_options, recheck_presolved};
+use crate::pipeline::{feasibility_options, recheck_presolved_to_tol};
 use crate::presolve::{
     ConvexPresolveFingerprint, ConvexWarmReport, ImpliedBounds, Presolve, PresolveOutcome,
     confirm_unbounded, convex_presolve_fingerprint, presolve_for,
@@ -57,7 +57,7 @@ use crate::qp::{QpProblem, QpSolution, QpStatus};
 pub struct ConvexPresolveSession {
     presolve: bool,
     /// Presolve's answer to an earlier problem failed the check in the
-    /// problem's own units ([`recheck_presolved`]): the family is solved
+    /// problem's own units ([`recheck_presolved_to_tol`]): the family is solved
     /// without it from there on.
     set_aside: bool,
     retained: Option<Presolve>,
@@ -227,7 +227,7 @@ impl ConvexPresolveSession {
         };
         let sol = ps.postsolve(&red);
         let spent = t0.elapsed();
-        let (sol, own) = recheck_presolved(prob, &[], opts, sol, spent, |p, o| match warm {
+        let (sol, own) = recheck_presolved_to_tol(prob, opts, sol, spent, |p, o| match warm {
             Some(w) => solve_qp_ipm_warm(p, o, w, &mut make_backend),
             None => solve_qp_ipm(p, o, &mut make_backend),
         });

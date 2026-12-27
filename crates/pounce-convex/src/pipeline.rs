@@ -291,7 +291,7 @@ where
             };
             let ray = (red.status == QpStatus::PrimalInfeasible).then(|| ps.postsolve_farkas(&red));
             let (sol, own) =
-                recheck_presolved(prob, &[], o, ps.postsolve(&red), t0.elapsed(), solve);
+                recheck_presolved_to_tol(prob, o, ps.postsolve(&red), t0.elapsed(), solve);
             if own && sol.status == QpStatus::PrimalInfeasible {
                 let ray = (sol.y.clone(), sol.z.clone());
                 return (sol, report, Some(ray));
@@ -344,9 +344,47 @@ where
 /// and solved best as it is given.
 ///
 /// `spent` is the time already charged to `sol`. The second solve is within
-/// what is left of it, and of a `max_iter` the caller set. An `Optimal` it does
-/// not replace is `OptimalInaccurate`.
+/// what is left of it, and of a `max_iter` the caller set. Where it reaches no
+/// verdict, `sol` stands, as `OptimalInaccurate` if it is off by more than
+/// `sqrt(tol)`.
 pub fn recheck_presolved<S>(
+    prob: &QpProblem,
+    cones: &[crate::cones::ConeSpec],
+    opts: &QpOptions,
+    sol: QpSolution,
+    spent: std::time::Duration,
+    solve: S,
+) -> (QpSolution, bool)
+where
+    S: FnOnce(&QpProblem, &QpOptions) -> QpSolution,
+{
+    let bar = crate::ipm::natural_kkt_tol(opts.tol);
+    if crate::ipm::lifted_answer_holds(prob, cones, bar, &sol) {
+        return (sol, false);
+    }
+    solve_unreduced(prob, cones, opts, sol, spent, solve)
+}
+
+/// [`recheck_presolved`] for an LP or QP, which also solves again where
+/// [`demote_unverified_optimal`] would demote the lifted answer. The CLI does
+/// that itself, and reports on it (gh#1180).
+pub(crate) fn recheck_presolved_to_tol<S>(
+    prob: &QpProblem,
+    opts: &QpOptions,
+    sol: QpSolution,
+    spent: std::time::Duration,
+    solve: S,
+) -> (QpSolution, bool)
+where
+    S: FnOnce(&QpProblem, &QpOptions) -> QpSolution,
+{
+    if misses_tol(prob, opts, &sol) {
+        return solve_unreduced(prob, &[], opts, sol, spent, solve);
+    }
+    recheck_presolved(prob, &[], opts, sol, spent, solve)
+}
+
+fn solve_unreduced<S>(
     prob: &QpProblem,
     cones: &[crate::cones::ConeSpec],
     opts: &QpOptions,
@@ -357,9 +395,6 @@ pub fn recheck_presolved<S>(
 where
     S: FnOnce(&QpProblem, &QpOptions) -> QpSolution,
 {
-    if crate::ipm::lifted_answer_holds(prob, cones, opts.tol, &sol) {
-        return (sol, false);
-    }
     let time_limit = opts.time_limit.map(|l| l.saturating_sub(spent));
     let stop = time_limit.is_some_and(|l| l.is_zero())
         || crate::deadline::expired()
@@ -378,10 +413,16 @@ where
         ) {
             return (QpSolution { iters, ..own }, true);
         }
+        let holds = |bar: f64, s: &QpSolution| crate::ipm::lifted_answer_holds(prob, cones, bar, s);
+        // Without a verdict, `sol` stands unless it is wrong and `own` is not.
+        let off = !holds(opts.tol.sqrt(), &sol);
+        if off && own.status == QpStatus::OptimalInaccurate && holds(opts.tol.sqrt(), &own) {
+            return (QpSolution { iters, ..own }, true);
+        }
         sol.iters = iters;
-    }
-    if sol.status == QpStatus::Optimal {
-        sol.status = QpStatus::OptimalInaccurate;
+        if off && sol.status == QpStatus::Optimal {
+            sol.status = QpStatus::OptimalInaccurate;
+        }
     }
     (sol, false)
 }
@@ -402,10 +443,7 @@ pub fn feasibility_options(o: &QpOptions, time_limit: Option<std::time::Duration
 /// the caller passed. A demotion only (`Optimal` → `OptimalInaccurate`), and
 /// only for the HSDE driver, exactly as `run_convex_qp` applies it.
 pub fn demote_unverified_optimal(prob: &QpProblem, o: &QpOptions, sol: QpSolution) -> QpSolution {
-    if o.use_hsde
-        && sol.status == QpStatus::Optimal
-        && sol.kkt_residuals_above_floor(prob).kkt_error() > o.tol
-    {
+    if misses_tol(prob, o, &sol) {
         QpSolution {
             status: QpStatus::OptimalInaccurate,
             ..sol
@@ -413,6 +451,12 @@ pub fn demote_unverified_optimal(prob: &QpProblem, o: &QpOptions, sol: QpSolutio
     } else {
         sol
     }
+}
+
+fn misses_tol(prob: &QpProblem, o: &QpOptions, sol: &QpSolution) -> bool {
+    o.use_hsde
+        && sol.status == QpStatus::Optimal
+        && sol.kkt_residuals_above_floor(prob).kkt_error() > o.tol
 }
 
 #[cfg(test)]

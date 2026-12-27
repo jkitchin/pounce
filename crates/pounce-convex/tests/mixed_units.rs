@@ -701,3 +701,41 @@ fn max_iter_bounds_every_solve_together() {
         assert!(most > 12, "hsde {hsde}: no second solve, {most} iterations");
     }
 }
+
+/// Presolve leaves this QP, whose two rows give `x`, in a box `1e-9` wide, and
+/// a solve that stops there has multipliers of `5e-7`. Lifted, the answer
+/// missed `tol` and was `OptimalInaccurate`.
+#[test]
+fn a_lifted_answer_that_misses_tol_is_solved_again() {
+    let prob = QpProblem {
+        n: 2,
+        p_lower: vec![
+            Triplet::new(0, 0, 6.4455034374042075),
+            Triplet::new(1, 0, 6.7192182887051475),
+            Triplet::new(1, 1, 7.125430070016961),
+        ],
+        c: vec![-2.9268698381495954, -1.9472250942333227],
+        a: vec![
+            Triplet::new(0, 0, 0.031602283339098314),
+            Triplet::new(0, 1, 1.7406482583949714),
+            Triplet::new(1, 0, -1.3000461897381423),
+            Triplet::new(1, 1, -0.7935851596226509),
+        ],
+        b: vec![-3.4233131939280335, 4.518954656647933],
+        g: vec![
+            Triplet::new(0, 0, -1.8375778286549955),
+            Triplet::new(0, 1, -2.184367508950844),
+        ],
+        h: vec![9.90646907727991],
+        lb: vec![f64::NEG_INFINITY, -2.9249134100491756],
+        ub: vec![-0.30097358423611453, 0.0750865899508244],
+    };
+    let opts = QpOptions::default();
+    let (sol, _) = solve_presolved(&prob, &opts, |p, o| solve_qp_ipm(p, o, backend));
+    assert_eq!(sol.status, QpStatus::Optimal);
+    assert!(sol.kkt_residuals(&prob).kkt_error() <= opts.tol);
+    let x = [-2.30097358423611453, -1.92491341004917563];
+    for (v, want) in sol.x.iter().zip(x) {
+        assert!((v - want).abs() < 1e-8, "{v} for {want}");
+    }
+}

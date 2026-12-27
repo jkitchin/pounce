@@ -518,29 +518,79 @@ fn in_units(
         max_iter,
         ..*opts
     };
-    let mut own = solve(&units.scale(screened), &inner, Some(&units));
-    let resolved = units.resolve(&own.x, opts.reg);
-    own = units.restore(own);
+    let scaled = units.scale(screened);
+    let caller_error = |s: &QpSolution| s.kkt_residuals_above_floor(screened).kkt_error();
+    // The answer and whether its `x` is resolved, to `tol` in these units.
+    let mut to = |tol: f64, max_iter: usize| {
+        let inner = QpOptions {
+            tol,
+            max_iter,
+            ..inner
+        };
+        let sol = solve(&scaled, &inner, Some(&units));
+        let clear = units.resolve(&sol.x, opts.reg);
+        let mut sol = units.restore(sol);
+        // What stops short of a tighter `tol` need not be short of the caller's.
+        if sol.status == QpStatus::OptimalInaccurate
+            && tol < opts.tol
+            && units.kkt_error(screened, cones, &sol) <= opts.tol
+        {
+            sol.status = QpStatus::Optimal;
+            crate::sigma_verdict::note_demotion(false);
+        }
+        (sol, clear)
+    };
+    // An answer to `tol` in these units can miss it in the caller's, by the
+    // ratio of the two.
+    let first = if orthant {
+        (opts.tol / units.largest()).clamp(CLOSE_TOL.min(opts.tol), opts.tol)
+    } else {
+        opts.tol
+    };
+    let (mut own, mut resolved) = to(first, max_iter);
+    let next = if own.status == QpStatus::Optimal {
+        // What a given row needs is told by the error left in it.
+        let reached = units.kkt_error(screened, cones, &own).min(first);
+        (orthant && caller_error(&own) > opts.tol)
+            .then(|| (0.1 * reached * opts.tol / caller_error(&own)).max(ROUNDING_KKT))
+    } else {
+        (!definite(&own) && first < opts.tol).then_some(opts.tol)
+    };
+    let before = given.as_ref().map_or(0, |s| s.iters);
+    if let Some(tol) = next
+        && let Some(max_iter) = opts.iterations_left(before + own.iters)
+        && !stop()
+    {
+        let demoted = crate::sigma_verdict::take_last_sigma_demotion();
+        let (closer, clear) = to(tol, max_iter);
+        let iters = own.iters + closer.iters;
+        if definite(&closer) && (!definite(&own) || caller_error(&closer) < caller_error(&own)) {
+            (own, resolved) = (closer, clear);
+        } else {
+            crate::sigma_verdict::note_demotion(demoted);
+        }
+        own.iters = iters;
+    }
     // The solve allows for rounding in the largest number it sees. With a box
     // of `2e19` for "none", that let a row pass that was off by half its size.
     let mut settled = definite(&own)
         && (own.status != QpStatus::Optimal
             || (resolved && units.kkt_error(screened, cones, &own) <= opts.tol.sqrt()));
-    // Where the caller's units are fit to solve in, `Optimal` is a claim about
-    // the error reported in them (gh#984 item 3), and a failure is not replaced
-    // by a point that does not meet `tol` there.
-    if let Some(given) = &given
-        && orthant
-        && own.status == QpStatus::Optimal
-        && own.kkt_residuals_above_floor(screened).kkt_error() > opts.tol
-    {
+    // `Optimal` is a claim about the error reported in the caller's units
+    // (gh#984 item 3), and a failure is not replaced by a point that does not
+    // meet `tol` there.
+    if orthant && own.status == QpStatus::Optimal && caller_error(&own) > opts.tol {
         own.status = QpStatus::OptimalInaccurate;
-        settled &= matches!(
-            given.status,
-            QpStatus::Optimal | QpStatus::OptimalInaccurate
-        );
+        settled &= given
+            .as_ref()
+            .is_none_or(|s| matches!(s.status, QpStatus::Optimal | QpStatus::OptimalInaccurate));
     }
-    if settled || (given.is_none() && stop()) {
+    // A ray can leave a bound by its slack here and by more in the caller's
+    // units. The solve in those may find one that does not.
+    let clean = own.status != QpStatus::DualInfeasible
+        || !orthant
+        || crate::active_set::ray_certifies_unbounded(screened, &own.x);
+    if settled && (clean || given.is_some()) || (given.is_none() && stop()) {
         own.iters += given.map_or(0, |s| s.iters);
         return own;
     }
@@ -553,16 +603,20 @@ fn in_units(
         (None, Some(max_iter)) => solve(prob, &QpOptions { max_iter, ..*opts }, None),
         (None, None) => return own,
     };
+    if settled && !definite(&given) {
+        own.iters += given.iters;
+        return own;
+    }
     given.iters += own.iters;
     given
 }
 
 /// Whether the answer to a presolved problem, lifted to `prob`, is one in its
-/// natural units.
+/// natural units, where its KKT error may be up to `bar`.
 pub(crate) fn lifted_answer_holds(
     prob: &QpProblem,
     cones: &[ConeSpec],
-    tol: f64,
+    bar: f64,
     sol: &QpSolution,
 ) -> bool {
     let Some(units) = Units::of(prob, cones) else {
@@ -572,9 +626,7 @@ pub(crate) fn lifted_answer_holds(
         return true;
     }
     match sol.status {
-        QpStatus::Optimal | QpStatus::OptimalInaccurate => {
-            units.kkt_error(prob, cones, sol) <= natural_kkt_tol(tol)
-        }
+        QpStatus::Optimal | QpStatus::OptimalInaccurate => units.kkt_error(prob, cones, sol) <= bar,
         QpStatus::DualInfeasible => {
             let ray = units.scale_warm_start(&QpWarmStart {
                 x: sol.x.clone(),
@@ -590,12 +642,16 @@ pub(crate) fn lifted_answer_holds(
     }
 }
 
+/// The `tol` a problem is at most held to in its natural units for the sake of
+/// the caller's. Most solves reach it, one or two iterations later.
+const CLOSE_TOL: f64 = 1e-12;
+
 /// The KKT error in natural units that is no more than rounding.
 const ROUNDING_KKT: f64 = 1e-13;
 
 /// The KKT error in a problem's natural units up to which an answer found in the
 /// caller's stands. A solve in units near them ends within a few times `tol`.
-fn natural_kkt_tol(tol: f64) -> f64 {
+pub(crate) fn natural_kkt_tol(tol: f64) -> f64 {
     (1e2 * tol).min(tol.sqrt())
 }
 
