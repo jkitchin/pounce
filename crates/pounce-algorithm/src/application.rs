@@ -195,6 +195,11 @@ const SCALE_AUDIT_MATERIAL: Number = 10.0;
 /// `brainpc` family, where a 1-2 s solve was followed by a re-solve of a
 /// minute or more that was then discarded -- under the benchmark's 300 s
 /// wall it never returned, so the base `Optimal` was lost as a timeout.
+///
+/// A [`ScaleAudit::Restate`] re-solve is held to 1.5: of 116 promoted ones on
+/// random models in mixed units, none took more than 1.35x the base
+/// iterations. On `mpcc_scholtes4_biactive`, whose base took 608, a declined
+/// one ran for 1376.
 const SCALE_AUDIT_RETRY_ITER_FACTOR: Index = 3;
 /// Floor on the re-solve's iteration budget, so a base solve of a handful of
 /// iterations still leaves the re-solve room to move.
@@ -6554,9 +6559,12 @@ impl IpoptApplication {
         {
             input.answer_terms = objective_term(g, x);
         }
-        // The objective's scale is the caller's where they pinned it.
+        // The objective's scale is the caller's where they pinned it. A solve
+        // that stalled at the acceptable level did not stop on a target too
+        // coarse for its objective.
         let pinned = num("nlp_scaling_obj_target_gradient", 0.0) > 0.0;
-        if let (Some(x), Some(g), false) = (&answer, &final_grad, pinned) {
+        let finished = first_status == ApplicationReturnStatus::SolveSucceeded;
+        if let (Some(x), Some(g), true) = (&answer, &final_grad, finished && !pinned) {
             // The term at the answer decides most cases; the start costs a
             // gradient and can only make the objective larger.
             let sizes = self.variable_sizes(&tnlp, x, x);
@@ -6820,9 +6828,12 @@ impl IpoptApplication {
         if cpu_left.is_some_and(|t| t <= 0.0) || wall_left.is_some_and(|t| t <= 0.0) {
             return first_status;
         }
-        let retry_iter = (SCALE_AUDIT_RETRY_ITER_FACTOR * base.iteration_count)
-            .max(SCALE_AUDIT_RETRY_MIN_ITER)
-            .min(prev_iter.map_or(Index::MAX, |(v, _)| v));
+        let retry_iter = match kind {
+            ScaleAudit::Restate(_) => base.iteration_count.saturating_mul(3) / 2,
+            _ => SCALE_AUDIT_RETRY_ITER_FACTOR * base.iteration_count,
+        }
+        .max(SCALE_AUDIT_RETRY_MIN_ITER)
+        .min(prev_iter.map_or(Index::MAX, |(v, _)| v));
         let seeded: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(
             pounce_nlp::seeded_tnlp::SeededTnlp::new(Rc::clone(&tnlp), seed),
         ));

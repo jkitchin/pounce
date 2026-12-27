@@ -75,7 +75,8 @@
 //! than `1e-15`. A second reference would not help: a CI runner and a local
 //! machine, both off the reference, disagreed in the last bit of one row.
 //! Everything else is still compared to the bit, and so is the residual
-//! without AVX-512.
+//! without AVX-512. To regenerate a row on a machine that has it, run the
+//! model under `qemu-x86_64 -cpu Haswell`, which gives the reference's bits.
 //!
 //! **Branches reached** (CLAUDE.md, "A test is only evidence about the branch
 //! it reaches"): certificate classes `S` (`qpec_small`, `design_cent_3`,
