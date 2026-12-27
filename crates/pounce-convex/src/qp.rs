@@ -451,7 +451,7 @@ pub(crate) fn breakdown_status(near_opt: bool) -> QpStatus {
 }
 
 /// Result of an IPM solve: the primal/dual solution and status.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QpSolution {
     pub status: QpStatus,
     /// Primal solution `x` (length `n`).

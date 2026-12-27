@@ -4094,6 +4094,8 @@ struct DeclinedQp {
     timing: Rc<pounce_common::timing::ConvexTimingStatistics>,
     crossover: Option<pounce_convex::crossover::CrossoverReport>,
     second_order_refused: bool,
+    /// The verdict that `sol` replaced; see the certificate step.
+    replaced_verdict: Option<pounce_convex::QpStatus>,
     /// Filled in by the caller before a replay, for the JSON report.
     arbitration: Option<pounce_cli::solve_report::ConvexFallbackInfo>,
 }
@@ -4294,7 +4296,7 @@ fn run_convex_qp(
     let t0 = std::time::Instant::now();
     use pounce_convex::HessianInertia;
     use pounce_convex::active_set::solve_qp_active_set_inertia;
-    use pounce_convex::pipeline::feasibility_options;
+    use pounce_convex::pipeline::{certificate_solve_options, feasibility_options};
     use pounce_convex::presolve::{
         FixpointExit, ImpliedBounds, PresolveOutcome, confirm_unbounded, presolve_for,
     };
@@ -4493,6 +4495,7 @@ fn run_convex_qp(
     type Replayed = (f64, Option<pounce_convex::crossover::CrossoverReport>, bool);
     let mut replayed: Option<Replayed> = None;
     let mut arbitration: Option<pounce_cli::solve_report::ConvexFallbackInfo> = None;
+    let mut replaced_verdict: Option<QpStatus> = None;
     // gh#1181: a reduced solve's Farkas ray, lifted to the extracted rows by
     // the objective-free postsolve, for the certificate below.
     let mut farkas_lift: Option<(Vec<f64>, Vec<f64>)> = None;
@@ -4516,6 +4519,7 @@ fn run_convex_qp(
         presolve_log = r.presolve_log;
         replayed = Some((r.elapsed, r.crossover, r.second_order_refused));
         arbitration = r.arbitration;
+        replaced_verdict = r.replaced_verdict;
         r.sol
     } else if qp_opts.max_iter == 0 {
         // AMPL/Ipopt semantics: `max_iter=0` takes no iterations and so
@@ -4849,9 +4853,78 @@ fn run_convex_qp(
     } else {
         sol
     };
+    // The solve's own time: what the certificate step below takes counts only
+    // where the answer reported is its own.
+    let mut spent = t0.elapsed();
+    // gh#1181: the certificate behind an infeasible or unbounded verdict,
+    // checked against the extracted model (the `.nl` rows and variables, with
+    // the `bound_relax_factor` widening — a certificate for the widened model
+    // is one for the declared model, which lies inside it).
+    //
+    // The verdict's own ray is tried first: when presolve reduced the model,
+    // as lifted by the objective-free `postsolve_farkas` (the ordinary
+    // postsolve rebuilds multipliers for an optimum, not a ray), then as the
+    // ordinary postsolve left it. A presolve *verdict* has no ray at all, and
+    // the active-set engine's ray is its own. When none checks, the unreduced
+    // model is re-solved by the IPM. If that finds a ray, the verdict, the
+    // iteration count and every other reported number stay the first solve's.
+    // If it reaches an optimum, the verdict was false and the optimum is the
+    // answer. Either way nothing moves on a model whose first answer is an
+    // optimum. Not on an indefinite `P`, which the IPM cannot be handed
+    // (gh #112), and not with no budget left.
+    let lift = farkas_lift
+        .as_ref()
+        .map(|(y, z)| (y.as_slice(), z.as_slice()));
+    let mut outcome = if console.certificate == CertificateMode::Off {
+        pounce_convex::CertificateOutcome {
+            certificate: None,
+            optimum: None,
+            contradicted_by: None,
+        }
+    } else {
+        pounce_convex::certificate_or_resolve(&qp, &[], &sol, lift, || {
+            if console.certificate != CertificateMode::Resolve
+                || !(presolve_on || use_active_set)
+                || inertia == HessianInertia::Indefinite
+            {
+                return None;
+            }
+            let o = solve_opts();
+            let o = certificate_solve_options(&o, sol.iters, o.time_limit)?;
+            let _t = timing.solve.guard();
+            pounce_convex::crossover::clear_report();
+            let _ = pounce_convex::take_last_sigma_demotion();
+            Some(solve_qp_ipm(&qp, &o, ipm_backend(&qp, o.tol)))
+        })
+    };
+    let sol = match outcome.optimum.take() {
+        Some(optimum) => {
+            sigma_demoted = pounce_convex::take_last_sigma_demotion();
+            spent = t0.elapsed();
+            replaced_verdict = Some(sol.status);
+            presolve_log.push(format!(
+                "Verdict \"{}\" dropped: no certificate of it checked, and solving again \
+                 without presolve reached the optimum reported here",
+                match sol.status {
+                    QpStatus::DualInfeasible => "unbounded",
+                    _ => "infeasible",
+                }
+            ));
+            optimum
+        }
+        None => {
+            if outcome.contradicted_by.is_some() {
+                // Of an answer that is not reported.
+                pounce_convex::crossover::clear_report();
+            }
+            sol
+        }
+    };
+    // The interior point's answer, whichever engine's verdict it replaced.
+    let use_active_set = use_active_set && replaced_verdict.is_none();
     let elapsed = replayed
         .as_ref()
-        .map_or_else(|| t0.elapsed().as_secs_f64(), |r| r.0);
+        .map_or_else(|| spent.as_secs_f64(), |r| r.0);
 
     // gh#1182: `max_wall_time` is charged from `t0`, which precedes extraction,
     // so once it is spent there is nothing left for a second engine. Whether
@@ -4979,6 +5052,7 @@ fn run_convex_qp(
             timing: Rc::clone(&timing),
             crossover: pounce_convex::crossover::take_report(),
             second_order_refused: pounce_convex::active_set::take_second_order_refusal(),
+            replaced_verdict,
             arbitration: None,
         }));
         return None;
@@ -5040,48 +5114,6 @@ fn run_convex_qp(
             c.kkt_error_after,
         );
     }
-    // gh#1181: the certificate behind an infeasible or unbounded verdict,
-    // checked against the extracted model (the `.nl` rows and variables, with
-    // the `bound_relax_factor` widening — a certificate for the widened model
-    // is one for the declared model, which lies inside it).
-    //
-    // The verdict's own ray is tried first: when presolve reduced the model,
-    // as lifted by the objective-free `postsolve_farkas` (the ordinary
-    // postsolve rebuilds multipliers for an optimum, not a ray), then as the
-    // ordinary postsolve left it. A presolve *verdict* has no ray at all, and
-    // the active-set engine's ray is its own. When none checks, the unreduced
-    // model is re-solved by the IPM for its ray alone — the verdict, the iteration
-    // count and every other reported number stay the first solve's, so this
-    // moves nothing on a feasible model and nothing in the fixture sweep. Not
-    // on an indefinite `P`, which the IPM cannot be handed (gh #112), and not
-    // with no budget left. After the crossover report above is taken, so the
-    // re-solve cannot clobber it.
-    let lift = farkas_lift
-        .as_ref()
-        .map(|(y, z)| (y.as_slice(), z.as_slice()));
-    let outcome = if console.certificate == CertificateMode::Off {
-        pounce_convex::CertificateOutcome {
-            certificate: None,
-            contradicted_by: None,
-        }
-    } else {
-        pounce_convex::certificate_or_resolve(&qp, &[], &sol, lift, || {
-            let o = solve_opts();
-            let worth_it =
-                console.certificate == CertificateMode::Resolve && (presolve_on || use_active_set);
-            let budget_left = o.time_limit.is_none_or(|t| !t.is_zero());
-            (worth_it && budget_left && inertia != HessianInertia::Indefinite).then(|| {
-                solve_qp_ipm(
-                    &qp,
-                    &QpOptions {
-                        collect_iterates: false,
-                        ..o
-                    },
-                    ipm_backend(&qp, o.tol),
-                )
-            })
-        })
-    };
     // One object for the console line and the JSON, so the two cannot
     // disagree about `verified` or `margin` (gh#1181 review: the console used
     // to print the certificate before `certificate_report`'s range-row
@@ -5107,10 +5139,9 @@ fn run_convex_qp(
         .map(|c| pounce_cli::qp_extract::certificate_report(prob, &con_map, &qp, c));
     if let Some(contrary) = outcome.contradicted_by {
         eprintln!(
-            "pounce: warning: the {:?} verdict is contradicted: re-solving the \
-             model without presolve, for a certificate, reached {contrary:?}. \
-             The verdict above is the first solve's and is not changed; treat \
-             it as doubtful and check it, e.g. with qp_presolve=no.",
+            "pounce: warning: the {:?} verdict is doubtful: it has no certificate \
+             that checks, and solving again without presolve ended {contrary:?}, at a \
+             point too far off to replace it. Compare qp_presolve=no.",
             sol.status
         );
     }
@@ -5347,6 +5378,7 @@ fn run_convex_qp(
         builder.solution.certificate = certificate.clone();
         builder.solution.certificate_contradicted_by =
             outcome.contradicted_by.map(qp_status_to_ars);
+        builder.solution.replaced_verdict = replaced_verdict.map(qp_status_to_ars);
         builder.stats.iteration_count = sol.iters as _;
         builder.stats.final_objective = reported_obj;
         builder.convex_fallback = arbitration.clone();

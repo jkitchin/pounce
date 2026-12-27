@@ -27,10 +27,10 @@
 //! [`certificate`] therefore *checks* whatever ray it is given against the
 //! original data and reports whether it passed, and
 //! [`certificate_or_resolve`] falls back on an unreduced re-solve when the
-//! lifted ray does not pass. A certificate that fails the check is still
-//! returned, marked `verified = false`, because that is the signal gh#414's
-//! false-*optimal* verdict lacked: a false *infeasible* verdict surfaces as
-//! a certificate that does not check.
+//! lifted ray does not pass. That solve finds a ray that does, or an optimum,
+//! which replaces the verdict: a false *infeasible* surfaces as a certificate
+//! that does not check. Where it finds neither, the certificate that fails the
+//! check is still returned, marked `verified = false`.
 //!
 //! # The primal (Farkas) certificate
 //!
@@ -77,7 +77,7 @@
 
 use crate::cones::ConeSpec;
 use crate::ipm::FARKAS_MARGIN_MIN;
-use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus};
+use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus, Triplet};
 
 /// Which engine output a certificate came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,10 +255,11 @@ pub fn certificate(prob: &QpProblem, cones: &[ConeSpec], sol: &QpSolution) -> Op
 ///
 /// `resolve` is called only when neither ray before it verifies, so a
 /// caller pays for a second solve only then; returning `None` from it skips
-/// that step (no budget left, or nothing different to solve). The verdict
-/// reported beside the certificate stays `sol`'s; a re-solve contributes a
-/// ray and nothing else — except when it **contradicts** the verdict, which
-/// [`CertificateOutcome::contradicted_by`] reports.
+/// that step (no budget left, or nothing different to solve). It is to solve
+/// with [`crate::pipeline::certificate_solve_options`], which bound how far
+/// from feasible an `Optimal` point can be. One that it reaches then outweighs
+/// a verdict with no certificate, and is the
+/// [`optimum`](CertificateOutcome::optimum) to report instead.
 pub fn certificate_or_resolve(
     prob: &QpProblem,
     cones: &[ConeSpec],
@@ -268,6 +269,7 @@ pub fn certificate_or_resolve(
 ) -> CertificateOutcome {
     let done = |certificate| CertificateOutcome {
         certificate,
+        optimum: None,
         contradicted_by: None,
     };
     if !matches!(
@@ -298,6 +300,19 @@ pub fn certificate_or_resolve(
         .as_ref()
         .map(|r| r.status)
         .filter(|s| matches!(s, QpStatus::Optimal | QpStatus::OptimalInaccurate));
+    if let Some(own) = resolved
+        .as_ref()
+        .filter(|own| refutes(prob, cones, sol.status, own))
+    {
+        return CertificateOutcome {
+            certificate: None,
+            optimum: Some(QpSolution {
+                iters: sol.iters + own.iters,
+                ..own.clone()
+            }),
+            contradicted_by: None,
+        };
+    }
     let second = resolved
         .filter(|r| r.status == sol.status)
         .and_then(|r| certificate(prob, cones, &r))
@@ -309,8 +324,82 @@ pub fn certificate_or_resolve(
     };
     CertificateOutcome {
         certificate,
+        optimum: None,
         contradicted_by,
     }
+}
+
+/// How far off its rows, beside their terms, a point that shows that they can
+/// be met may be.
+const MET: f64 = 1e-8;
+
+/// Whether the answer `own` shows that the `verdict` is false. An `Optimal` one
+/// does. One at reduced accuracy may be off by more than the model is
+/// infeasible or unbounded by, so it must have a point that meets the rows, or
+/// multipliers that meet the columns.
+fn refutes(prob: &QpProblem, cones: &[ConeSpec], verdict: QpStatus, own: &QpSolution) -> bool {
+    match own.status {
+        QpStatus::Optimal => true,
+        QpStatus::OptimalInaccurate if cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_))) => {
+            match verdict {
+                QpStatus::PrimalInfeasible => meets_rows(prob, &own.x),
+                _ => meets_columns(prob, own),
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `x`, put into its box, meets every row to [`MET`] of its terms.
+fn meets_rows(prob: &QpProblem, x: &[f64]) -> bool {
+    let x: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(j, v)| v.min(prob.ub_of(j)).max(prob.lb_of(j)))
+        .collect();
+    let met = |terms: &[Triplet], sides: &[f64], equal: bool| {
+        let mut off: Vec<f64> = sides.iter().map(|side| -side).collect();
+        let mut size: Vec<f64> = sides.iter().map(|side| side.abs()).collect();
+        for t in terms {
+            off[t.row] += t.val * x[t.col];
+            size[t.row] += (t.val * x[t.col]).abs();
+        }
+        off.iter()
+            .zip(&size)
+            .all(|(off, size)| (if equal { off.abs() } else { *off }) <= MET * size)
+    };
+    met(&prob.a, &prob.b, true) && met(&prob.g, &prob.h, false)
+}
+
+/// Whether the multipliers of `sol` leave of every column's reduced cost no
+/// more than [`MET`] of its terms that no bound takes up.
+fn meets_columns(prob: &QpProblem, sol: &QpSolution) -> bool {
+    let mut cost = prob.c.clone();
+    let mut size: Vec<f64> = prob.c.iter().map(|c| c.abs()).collect();
+    let mut add = |j: usize, term: f64| {
+        cost[j] += term;
+        size[j] += term.abs();
+    };
+    for t in &prob.p_lower {
+        add(t.row, t.val * sol.x[t.col]);
+        if t.row != t.col {
+            add(t.col, t.val * sol.x[t.row]);
+        }
+    }
+    for t in &prob.a {
+        add(t.col, t.val * sol.y[t.row]);
+    }
+    for t in &prob.g {
+        add(t.col, t.val * sol.z[t.row].max(0.0));
+    }
+    (0..prob.n).all(|j| {
+        let taken = if cost[j] > 0.0 {
+            has_lb(prob, j)
+        } else {
+            has_ub(prob, j)
+        };
+        taken || cost[j].abs() <= MET * size[j]
+    })
 }
 
 /// What [`certificate_or_resolve`] found.
@@ -318,10 +407,14 @@ pub fn certificate_or_resolve(
 pub struct CertificateOutcome {
     /// The certificate, if any ray was found; see [`Certificate::verified`].
     pub certificate: Option<Certificate>,
-    /// The status of the unreduced re-solve when it reached an **optimum**
-    /// against an infeasible or unbounded verdict. That is the strongest
-    /// evidence of a false verdict this code can see — the case gh#414 was on
-    /// the optimal side — so a caller must surface it rather than let the
+    /// The optimum that the unreduced re-solve reached against an infeasible
+    /// or unbounded verdict for which no ray checked. The verdict was false:
+    /// a caller reports this instead, whose iterations are those of both
+    /// solves.
+    pub optimum: Option<QpSolution>,
+    /// The status of that re-solve where it ended at reduced accuracy, too
+    /// far off to say that the verdict is false. The verdict stands and is
+    /// doubtful, so a caller must surface it rather than let the
     /// certificate's absence speak for it. `None` when no re-solve ran or it
     /// agreed or was inconclusive.
     pub contradicted_by: Option<QpStatus>,
@@ -876,7 +969,7 @@ fn dual_cone_violation(cones: &[ConeSpec], z: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qp::{NEG_INF, POS_INF, Triplet};
+    use crate::qp::{NEG_INF, POS_INF};
 
     fn sol(status: QpStatus, x: Vec<f64>, y: Vec<f64>, z: Vec<f64>) -> QpSolution {
         let n = x.len();
@@ -1145,11 +1238,11 @@ mod tests {
         );
     }
 
-    /// A re-solve that reaches an optimum against an infeasible verdict is
-    /// reported, not silently dropped (gh#1181 review); one that only runs
-    /// out of iterations is not a contradiction.
+    /// A re-solve that reaches an optimum against a verdict with no
+    /// certificate replaces it; one that only runs out of iterations says
+    /// nothing.
     #[test]
-    fn a_resolve_reaching_an_optimum_contradicts_the_verdict() {
+    fn a_resolve_reaching_an_optimum_replaces_the_verdict() {
         let p = QpProblem {
             n: 1,
             p_lower: vec![],
@@ -1161,20 +1254,95 @@ mod tests {
             lb: vec![0.0],
             ub: vec![],
         };
-        // A presolve-style verdict: no ray at all.
-        let verdict = sol(QpStatus::PrimalInfeasible, vec![0.0], vec![], vec![]);
+        for status in [QpStatus::PrimalInfeasible, QpStatus::DualInfeasible] {
+            // A presolve-style verdict: no ray at all.
+            let mut verdict = sol(status, vec![0.0], vec![], vec![]);
+            verdict.iters = 3;
+            let out = certificate_or_resolve(&p, &[], &verdict, None, || {
+                let mut own = sol(QpStatus::Optimal, vec![0.0], vec![], vec![]);
+                own.iters = 5;
+                Some(own)
+            });
+            let optimum = out.optimum.expect("the optimum");
+            assert_eq!((optimum.status, optimum.iters), (QpStatus::Optimal, 8));
+            assert_eq!((out.certificate, out.contradicted_by), (None, None));
+            let out = certificate_or_resolve(&p, &[], &verdict, None, || {
+                Some(sol(QpStatus::IterationLimit, vec![0.0], vec![], vec![]))
+            });
+            assert_eq!((out.optimum, out.contradicted_by), (None, None));
+            // No re-solve, no claim either way.
+            let out = certificate_or_resolve(&p, &[], &verdict, None, || None);
+            assert_eq!((out.optimum, out.contradicted_by), (None, None));
+        }
+    }
+
+    /// A verdict whose own ray checks stands, and nothing is solved again.
+    #[test]
+    fn a_verified_certificate_is_not_questioned() {
+        // `x >= 0` and `x <= -1`.
+        let p = QpProblem {
+            n: 1,
+            p_lower: vec![],
+            c: vec![1.0],
+            a: vec![],
+            b: vec![],
+            g: vec![Triplet::new(0, 0, 1.0)],
+            h: vec![-1.0],
+            lb: vec![0.0],
+            ub: vec![],
+        };
+        let verdict = sol(QpStatus::PrimalInfeasible, vec![0.0], vec![], vec![1.0]);
         let out = certificate_or_resolve(&p, &[], &verdict, None, || {
-            Some(sol(QpStatus::Optimal, vec![0.0], vec![], vec![]))
+            panic!("solved again behind a verified certificate")
         });
-        assert_eq!(out.contradicted_by, Some(QpStatus::Optimal));
-        assert!(out.certificate.is_none());
-        let out = certificate_or_resolve(&p, &[], &verdict, None, || {
-            Some(sol(QpStatus::IterationLimit, vec![0.0], vec![], vec![]))
-        });
-        assert_eq!(out.contradicted_by, None);
-        // No re-solve, no claim either way.
-        let out = certificate_or_resolve(&p, &[], &verdict, None, || None);
-        assert_eq!(out.contradicted_by, None);
+        assert!(out.certificate.is_some_and(|c| c.verified()));
+        assert_eq!((out.optimum, out.contradicted_by), (None, None));
+    }
+
+    /// At reduced accuracy the answer replaces the verdict only with a point
+    /// that meets the rows (`infeasible`), or multipliers that meet the columns
+    /// (`unbounded`).
+    #[test]
+    fn an_optimum_at_reduced_accuracy_must_refute_the_verdict() {
+        // `min x0^2/2 + x0 + 2 x1` over `x0 + x1 = 2`, `x1 >= -3` as a row,
+        // `x0 >= 0`, with `x1` free. Only what each point shows matters here,
+        // not which is optimal.
+        let p = QpProblem {
+            n: 2,
+            p_lower: vec![Triplet::new(0, 0, 1.0)],
+            c: vec![1.0, 2.0],
+            a: vec![Triplet::new(0, 0, 1.0), Triplet::new(0, 1, 1.0)],
+            b: vec![2.0],
+            g: vec![Triplet::new(0, 1, -1.0)],
+            h: vec![3.0],
+            lb: vec![0.0, NEG_INF],
+            ub: vec![],
+        };
+        let ask = |verdict, x: [f64; 2], y: f64, z: f64| {
+            let verdict = sol(verdict, vec![0.0; 2], vec![0.0], vec![0.0]);
+            let out = certificate_or_resolve(&p, &[], &verdict, None, || {
+                let status = QpStatus::OptimalInaccurate;
+                Some(sol(status, x.to_vec(), vec![y], vec![z]))
+            });
+            let kept = out.contradicted_by == Some(QpStatus::OptimalInaccurate);
+            assert_ne!(out.optimum.is_some(), kept);
+            !kept
+        };
+        let infeasible = QpStatus::PrimalInfeasible;
+        assert!(ask(infeasible, [0.5, 1.5], 9.0, 0.0));
+        // Outside its box by rounding, and on it once put there.
+        assert!(ask(infeasible, [-1e-12, 2.0], 9.0, 0.0));
+        assert!(!ask(infeasible, [0.5, 1.500_001], 0.0, 0.0), "equality");
+        assert!(!ask(infeasible, [5.000_01, -3.000_01], 0.0, 0.0), "row");
+        assert!(!ask(infeasible, [-1.0, 3.0], 0.0, 0.0), "bound");
+        let unbounded = QpStatus::DualInfeasible;
+        // `x1` has no bound to take up a reduced cost: `2 + y - z = 0`.
+        assert!(ask(unbounded, [9.0, 9.0], -2.0, 0.0));
+        assert!(ask(unbounded, [9.0, 9.0], -1.0, 1.0));
+        assert!(!ask(unbounded, [9.0, 9.0], -1.999_99, 0.0), "free column");
+        assert!(!ask(unbounded, [9.0, 9.0], -3.0, -1.0), "sign of a row");
+        // `x0` has a lower bound, which takes up a cost of one sign only.
+        assert!(!ask(unbounded, [0.0, 9.0], -2.0, 0.0), "wrong sign");
     }
 
     /// SOC dual-cone membership: `(1, 1)` is on the boundary, `(1, 2)` is

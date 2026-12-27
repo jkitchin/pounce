@@ -141,7 +141,7 @@ rank = 5
 id = "certificate"
 label = "Infeasibility certificate"
 kind = "step"
-desc = """On an infeasible or unbounded LP/QP verdict, the report carries a Farkas ray or a recession direction in your own constraints and variables, checked against the model independently of the solver. A presolve verdict has no ray, so under qp_certificate=yes the unreduced model is re-solved to find one; check skips that re-solve and no reports none. The verdict itself never changes."""
+desc = """On an infeasible or unbounded LP/QP verdict, the report carries a Farkas ray or a recession direction in your own constraints and variables, checked against the model independently of the solver. A presolve verdict has no ray, so under qp_certificate=yes the unreduced model is re-solved to find one; check skips that re-solve and no reports none. If the re-solve reaches an optimum instead, the verdict was false and the optimum is reported."""
 code = ["crates/pounce-convex/src/certificate.rs::certificate_or_resolve", "crates/pounce-cli/src/qp_extract.rs::certificate_report", "crates/pounce-convex/src/certificate.rs::Certificate"]
 docs = ["lp-qp-routing.md#infeasible-and-unbounded-problems", "schema/solve-report-v1.md"]
 options = ["qp_certificate", "qp_infeas_tol"]

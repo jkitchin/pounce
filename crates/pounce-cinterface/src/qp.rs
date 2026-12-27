@@ -34,7 +34,8 @@ use crate::{
 use pounce_convex::certificate::polish_farkas;
 use pounce_convex::hsde_scalars::{self, HsdeScalars};
 use pounce_convex::pipeline::{
-    EngineSwitches, check_ipm_inertia, demote_unverified_optimal, solve_presolved_with_ray,
+    EngineSwitches, certificate_solve_options, check_ipm_inertia, demote_unverified_optimal,
+    solve_presolved_with_ray,
 };
 use pounce_convex::{
     ActiveSetOverrides, Certificate, CertificateOutcome, CertificateSource, ConeSpec,
@@ -145,8 +146,9 @@ pub struct PounceQpResiduals {
 /// `‖Aᵀy + Gᵀz − z_lb + z_ub‖∞`, and `hessian_residual` (`‖Pd‖∞`),
 /// `equality_residual` (`‖Ad‖∞`) and `bound_violation` the recession ray's;
 /// the other kind's read NaN. `contradicted_by` is the `POUNCE_QP_STATUS_*`
-/// an unreduced re-solve reached when it found an **optimum** against the
-/// verdict (treat the verdict as doubtful), else -1. `source` is
+/// of an unreduced re-solve that ended at reduced accuracy against the
+/// verdict, too far off to replace it (treat the verdict as doubtful), else
+/// -1; one that reaches an optimum replaces the verdict. `source` is
 /// `POUNCE_QP_CERT_SOURCE_*`, -1 without a checked certificate.
 ///
 /// Extensible, like [`PounceQpResiduals`].
@@ -267,6 +269,9 @@ struct QpLast {
     seconds: f64,
     /// The certificate behind an infeasible or unbounded verdict (gh#1318).
     certificate: CertificateOutcome,
+    /// The infeasible or unbounded verdict that `sol` replaced
+    /// ([`CertificateOutcome::optimum`]).
+    replaced: Option<QpStatus>,
 }
 
 /// Owned state behind the opaque `PounceQp` handle. C sees only the pointer.
@@ -934,8 +939,20 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
     // Taken before the certificate's re-solve can overwrite them.
     let hsde = hsde_scalars::take();
     pounce_convex::crossover::clear_report();
-    let certificate = certify(info, &prob, &o, &sol, lift, inertia, presolve_on, t0);
+    let mut certificate = certify(info, &prob, &o, &sol, lift, inertia, presolve_on, t0);
     pounce_convex::crossover::clear_report();
+    let first = sol.status;
+    let (sol, engine, hsde, seconds, replaced) = match certificate.optimum.take() {
+        None => (sol, engine, hsde, seconds, None),
+        // The re-solve's answer comes with its own.
+        Some(optimum) => (
+            optimum,
+            "cvx-qp",
+            hsde_scalars::take(),
+            t0.elapsed().as_secs_f64(),
+            Some(first),
+        ),
+    };
     let code = status_code(sol.status);
     info.last = Some(QpLast {
         residuals: residuals(&sol, &prob, &info.cones),
@@ -944,6 +961,7 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
         hsde,
         seconds,
         certificate,
+        replaced,
     });
     code
 }
@@ -954,8 +972,9 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
 /// then — under `qp_certificate=yes`, and only where a re-solve could find a
 /// different ray (after presolve, or behind the active-set engine) — an
 /// unreduced, cold interior-point solve within what is left of
-/// `time_limit`. Never on a `P` reported indefinite, which the IPM cannot
-/// take. Then, without cones, a Farkas ray is polished
+/// `time_limit`. An optimum that it finds instead is the solve's answer.
+/// Never on a `P` reported indefinite, which the IPM cannot take. Then,
+/// without cones, a Farkas ray is polished
 /// ([`pounce_convex::certificate::polish_farkas`]: the stationarity
 /// residual projected out through the equality rows, kept only when the
 /// re-checked ray verifies and is tighter), as the CLI does on both engines
@@ -975,6 +994,7 @@ fn certify(
     if s.certificate == CertificateMode::Off {
         return CertificateOutcome {
             certificate: None,
+            optimum: None,
             contradicted_by: None,
         };
     }
@@ -982,19 +1002,15 @@ fn certify(
     let differs = presolve_on || s.method == Method::ActiveSet;
     let mut outcome = certificate_or_resolve(prob, &info.cones, sol, lift, || {
         let left = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
-        (s.certificate == CertificateMode::Resolve
+        if !(s.certificate == CertificateMode::Resolve
             && differs
             && info.cones.is_empty()
-            && inertia != HessianInertia::Indefinite
-            && left.is_none_or(|l| !l.is_zero()))
-        .then(|| {
-            let ro = QpOptions {
-                time_limit: left,
-                collect_iterates: false,
-                ..*o
-            };
-            solve_qp_ipm(prob, &ro, backend)
-        })
+            && inertia != HessianInertia::Indefinite)
+        {
+            return None;
+        }
+        let ro = certificate_solve_options(o, sol.iters, left)?;
+        Some(solve_qp_ipm(prob, &ro, backend))
     });
     if info.cones.is_empty() {
         outcome.certificate = outcome.certificate.map(|c| match c {
@@ -1318,6 +1334,7 @@ pub unsafe extern "C" fn PounceQpWriteSolveReport(
         b.solution.certificate = last.certificate.certificate.clone().map(certificate_info);
         b.solution.certificate_contradicted_by =
             last.certificate.contradicted_by.map(qp_status_to_ars);
+        b.solution.replaced_verdict = last.replaced.map(qp_status_to_ars);
         match write_report_file(std::path::Path::new(path), &b.finish()) {
             Ok(_) => TRUE,
             Err(_) => FALSE,

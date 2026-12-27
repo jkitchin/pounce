@@ -17,7 +17,10 @@
 //!   may load at once — the report must net them into one `lambda`;
 //! * an unbounded **maximize** LP, where the recession direction must come
 //!   back in minimize form;
-//! * a feasible LP, which reports no certificate at all.
+//! * a feasible LP, which reports no certificate at all;
+//! * a verdict of presolve that the re-solve refutes with an optimum, which is
+//!   then the answer, and one that it certifies although `tol` is so loose that
+//!   it would call the model optimal.
 
 use serde_json::Value;
 use std::path::PathBuf;
@@ -311,4 +314,59 @@ fn a_feasible_lp_reports_no_certificate() {
     assert_eq!(sol["status"], "SolveSucceeded", "{sol}");
     assert!(sol.get("certificate").is_none(), "{sol}");
     assert!(!out.contains("Certificate:"), "{out}");
+}
+
+/// `min x₀ + 2x₁`, `x ≥ 1`, `x₀ + x₁ ≤ 2(1 − gap)`: infeasible by `gap` beside
+/// the terms of the row, and optimal at `(1, 1)` for a `tol` above it.
+fn infeasible_by(gap: f64) -> Lp {
+    Lp {
+        n: 2,
+        rows: vec![(vec![(0, 1.0), (1, 1.0)], -INF, 2.0 * (1.0 - gap))],
+        bounds: vec![(1.0, INF); 2],
+        obj: vec![(0, 1.0), (1, 2.0)],
+        maximize: false,
+    }
+}
+
+/// Presolve calls this infeasible and has no ray for it, and the re-solve finds
+/// that it is optimal to `tol`. The optimum used to be found, warned about and
+/// thrown away.
+#[test]
+fn an_optimum_from_the_resolve_replaces_a_verdict_without_a_certificate() {
+    let nl = write_nl(&infeasible_by(1e-9), "refuted");
+    for engine in ["solver_selection=qp-ipm", "solver_selection=qp-active-set"] {
+        let (out, sol) = solve(&nl, &[engine]);
+        assert_eq!(sol["status"], "SolveSucceeded", "{engine}: {sol}");
+        assert_eq!(sol["replaced_verdict"], "InfeasibleProblemDetected");
+        assert!(sol.get("certificate").is_none(), "{sol}");
+        assert!(sol.get("certificate_contradicted_by").is_none(), "{sol}");
+        // The interior point's, whichever engine was asked for.
+        assert_eq!(sol["engine"], "cvx-qp");
+        assert!((sol["objective"].as_f64().unwrap() - 3.0).abs() < 1e-7);
+        assert!(floats(&sol["x"]).iter().all(|x| (x - 1.0).abs() < 1e-7));
+        assert!(out.contains("Verdict \"infeasible\" dropped"), "{out}");
+        assert!(out.contains("Optimal Solution Found"), "{out}");
+        assert!(!out.contains("Certificate:"), "{out}");
+    }
+
+    // Nothing is solved again under `check`, and the verdict stands.
+    let (_, sol) = solve(&nl, &["qp_certificate=check"]);
+    assert_eq!(sol["status"], "InfeasibleProblemDetected");
+    assert!(sol.get("replaced_verdict").is_none(), "{sol}");
+}
+
+/// At `tol=1e-2` a solve calls a model that is infeasible by `1e-5` optimal, so
+/// the re-solve must be held to more than that before it may refute anything.
+#[test]
+fn a_loose_tol_does_not_refute_a_correct_verdict() {
+    let lp = infeasible_by(1e-5);
+    let nl = write_nl(&lp, "loose");
+    let (_, sol) = solve(&nl, &["tol=1e-2", "qp_presolve=no"]);
+    assert_eq!(sol["status"], "SolveSucceeded", "{sol}");
+    let (_, sol) = solve(&nl, &["tol=1e-2"]);
+    assert_eq!(sol["status"], "InfeasibleProblemDetected", "{sol}");
+    assert_eq!(sol["certificate"]["verified"], true, "{sol}");
+    assert_eq!(sol["certificate"]["source"], "unreduced_resolve");
+    assert!(sol.get("replaced_verdict").is_none(), "{sol}");
+    assert!(sol.get("certificate_contradicted_by").is_none(), "{sol}");
 }

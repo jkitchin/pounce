@@ -801,13 +801,18 @@ pub struct SolutionInfo {
     /// violation and certifies nothing. See [`CertificateInfo`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub certificate: Option<CertificateInfo>,
-    /// Set when the infeasible or unbounded verdict above was **contradicted**:
-    /// the re-solve of the unreduced model, run to find a certificate, reached
-    /// this optimum instead (gh#1181 review). The verdict is not changed — it
-    /// is the first solve's — but it should be treated as doubtful. Absent
+    /// Set when the infeasible or unbounded verdict above is **doubtful**: no
+    /// certificate checks, and the re-solve of the unreduced model, run to find
+    /// one, ended at reduced accuracy, too far off to replace the verdict. One
+    /// that reaches an optimum does replace it; see `replaced_verdict`. Absent
     /// otherwise.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub certificate_contradicted_by: Option<ApplicationReturnStatus>,
+    /// The infeasible or unbounded verdict that the convex LP/QP solve reached
+    /// first and that this answer replaced: no certificate of it checked, and
+    /// solving again without presolve reached an optimum. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub replaced_verdict: Option<ApplicationReturnStatus>,
 }
 
 /// An infeasibility or unboundedness certificate, normalized to unit
@@ -1202,6 +1207,7 @@ impl ReportBuilder {
                 suffixes: Vec::new(),
                 certificate: None,
                 certificate_contradicted_by: None,
+                replaced_verdict: None,
             },
             stats: empty_stats(),
             iterations: Vec::new(),

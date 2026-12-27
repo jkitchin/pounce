@@ -333,6 +333,30 @@ where
     }
 }
 
+/// The options of the unreduced re-solve that
+/// [`crate::certificate::certificate_or_resolve`] asks for after a solve of
+/// `iters` iterations, `None` where that spent the caller's `max_iter` or
+/// `time_limit` is nothing.
+///
+/// Its `tol` is at most the default, `1e-8`. A looser one calls a model that is
+/// infeasible by less than it `Optimal`, and presolve, which finds that without
+/// a `tol`, is right that no point is feasible.
+pub fn certificate_solve_options(
+    o: &QpOptions,
+    iters: usize,
+    time_limit: Option<std::time::Duration>,
+) -> Option<QpOptions> {
+    if time_limit.is_some_and(|l| l.is_zero()) {
+        return None;
+    }
+    Some(QpOptions {
+        max_iter: o.iterations_left(iters)?,
+        tol: o.tol.min(QpOptions::default().tol),
+        time_limit,
+        ..*o
+    })
+}
+
 /// Check the answer to a presolved problem, lifted to `prob`, in the problem's
 /// natural units ([`crate::units`]), and where it fails there solve `prob` itself
 /// with `solve`. The flag says that `solve` ran and its verdict replaced `sol`.

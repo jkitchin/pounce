@@ -85,6 +85,53 @@ def test_check_mode_never_resolves_and_no_mode_reports_nothing():
         solve_qp(None, **m, qp_certificate="maybe")
 
 
+def infeasible_by(gap):
+    """``min x0 + 2 x1``, ``x >= 1``, ``x0 + x1 <= 2 (1 - gap)``.
+
+    Infeasible by ``gap`` beside the terms of the row, and optimal at ``(1, 1)``
+    for a ``tol`` above it.
+    """
+    return dict(
+        c=np.array([1.0, 2.0]),
+        G=np.array([[1.0, 1.0]]),
+        h=np.array([2.0 * (1.0 - gap)]),
+        lb=np.ones(2),
+    )
+
+
+@pytest.mark.parametrize("method", ["ipm", "active-set"])
+def test_an_optimum_from_the_resolve_replaces_the_verdict(method, recwarn):
+    # Presolve calls this infeasible and has no ray for it; the re-solve finds
+    # that it is optimal to ``tol``, which is then the answer and not a warning.
+    m = infeasible_by(1e-9)
+    res = solve_qp(None, **m, method=method, qp_presolve=True)
+    assert res.status == "optimal"
+    assert res.replaced_verdict == "primal_infeasible"
+    assert res.presolve["outcome"] == "infeasible"
+    assert res.certificate is None and res.certificate_contradicted_by is None
+    np.testing.assert_allclose(res.x, 1.0, atol=1e-7)
+    assert res.obj == pytest.approx(3.0, abs=1e-7)
+    assert res.iters > 0 and res.residuals["kkt_error"] <= 1e-8
+    # The scalars of the solve that gave the answer.
+    assert res.tau > 0
+    assert len(recwarn) == 0
+
+    # Nothing is solved again under ``check``, and the verdict stands.
+    res = solve_qp(None, **m, method=method, qp_presolve=True, qp_certificate="check")
+    assert res.status == "primal_infeasible" and res.replaced_verdict is None
+
+
+def test_a_loose_tol_does_not_refute_a_correct_verdict(recwarn):
+    # At ``tol=1e-2`` a solve calls this optimal, so the re-solve is held to more.
+    m = infeasible_by(1e-5)
+    assert solve_qp(None, **m, tol=1e-2).status == "optimal"
+    res = solve_qp(None, **m, tol=1e-2, qp_presolve=True)
+    assert res.status == "primal_infeasible"
+    assert res.certificate["verified"]
+    assert res.replaced_verdict is None and res.certificate_contradicted_by is None
+    assert len(recwarn) == 0
+
+
 @pytest.mark.parametrize("method", ["ipm", "active-set"])
 def test_farkas_ray_is_polished_on_both_engines(method):
     # A free column x0 in two equality rows, x0 + x1 = 0 and -x0 + x1 = 0,

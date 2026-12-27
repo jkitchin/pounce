@@ -376,6 +376,13 @@ changes.
   about the units of a model, and rows that contradict one another by no more than
   that do not make it infeasible. Many Maros-Meszaros models have `1e-16` where a
   zero is meant.
+- An LP or QP reported infeasible or unbounded without a certificate that checks is
+  solved again without presolve, and an optimum found there is now the answer. The
+  CLI, `solve_qp` and the C handle only warned that the verdict was contradicted, and
+  returned it. The first verdict is kept in `replaced_verdict` (JSON report and
+  `QpResult`). That second solve now runs at a `tol` of at most `1e-8`. At a looser
+  one it called models optimal that are infeasible by less than `tol`, and the
+  warning cast doubt on correct verdicts.
 - An LP or QP answer is also judged by the sizes its own values give the model,
   which noise in a constant cannot throw off. `5e-10 <= x <= 1e-9` with a cost of
   `1e9`, beside a variable near one, ended in `numerical_failure` and is solved.

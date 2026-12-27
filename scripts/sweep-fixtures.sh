@@ -318,6 +318,10 @@ if cc:
         # field, or on a model with none, is unchanged.
         ",lift=%d" % cc["lifted"] if cc.get("lifted") else "",
     )
+# A convex verdict that the unreduced re-solve refuted: the line shows the
+# re-solve's answer, and this what it hides. Only where it happened.
+if s.get("replaced_verdict"):
+    ccol += " replaced=%s" % s["replaced_verdict"]
 print("%-6s %-40s %-9s %-32s it=%-6s q=%-4s 2nd=%-46s mu=%-56s obj=%s%s" % (
     sys.argv[3],
     sys.argv[2],
