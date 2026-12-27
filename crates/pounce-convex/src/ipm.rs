@@ -431,7 +431,9 @@ where
 /// units. If it holds there it is returned, so a problem that `tol` means
 /// something for takes the path it always took. Otherwise `prob` is solved again
 /// in those units. Only a problem whose objective is so small that the solve as
-/// given would run to its iteration limit starts with them.
+/// given would run to its iteration limit starts with them, and not on the
+/// direct driver: `share1b` runs off in them, 200 iterations to a point `1e15`
+/// away, where that driver solves it as given in 86.
 ///
 /// `solve` gets the problem and options to use and the units they are in, if
 /// they are not the caller's. A debugger's hook belongs to the first call only.
@@ -478,8 +480,14 @@ fn in_units(
     let holds = |s: &QpSolution| match s.status {
         _ if chosen => definite(s),
         QpStatus::Optimal => {
+            // The direct driver can take a point on its way to infinity for one.
+            let far = |s| {
+                orthant
+                    && !opts.use_hsde
+                    && units.raw_kkt_error(screened, s) > natural_kkt_tol(opts.tol)
+            };
             (orthant && units.ordinary(screened))
-                || units.kkt_error(screened, cones, s) <= natural_kkt_tol(opts.tol)
+                || units.kkt_error(screened, cones, s) <= natural_kkt_tol(opts.tol) && !far(s)
         }
         // A point this good with a doubt on it is ill-conditioned, not a
         // matter of units. So is one that is only as far off as rounding, where
@@ -502,7 +510,7 @@ fn in_units(
     let mut given = None;
     let mut given_demoted = false;
     let mut max_iter = opts.max_iter;
-    if chosen || !units.small_objective(screened) {
+    if chosen || !opts.use_hsde || !units.small_objective(screened) {
         let sol = solve(prob, opts, None);
         given_demoted = crate::sigma_verdict::take_last_sigma_demotion();
         crate::sigma_verdict::note_demotion(given_demoted);
@@ -519,7 +527,13 @@ fn in_units(
         ..*opts
     };
     let scaled = units.scale(screened);
-    let caller_error = |s: &QpSolution| s.kkt_residuals_above_floor(screened).kkt_error();
+    let caller_error = |s: &QpSolution| {
+        if orthant {
+            s.kkt_residuals_above_floor(screened).kkt_error()
+        } else {
+            s.kkt_residuals_conic(screened, cones).kkt_error()
+        }
+    };
     // The answer and whether its `x` is resolved, to `tol` in these units.
     let mut to = |tol: f64, max_iter: usize| {
         let inner = QpOptions {
@@ -573,9 +587,27 @@ fn in_units(
     }
     // The solve allows for rounding in the largest number it sees. With a box
     // of `2e19` for "none", that let a row pass that was off by half its size.
+    let own_error = units.kkt_error(screened, cones, &own);
     let mut settled = definite(&own)
-        && (own.status != QpStatus::Optimal
-            || (resolved && units.kkt_error(screened, cones, &own) <= opts.tol.sqrt()));
+        && (own.status != QpStatus::Optimal || (resolved && own_error <= opts.tol.sqrt()));
+    // Units read off data that is mostly rounding can be off by `1e17`, and an
+    // error in them says nothing. A point that is better in both units is not
+    // replaced. An optimum of the same value confirms it. (An orthant has the
+    // check below.)
+    if !orthant
+        && own.status == QpStatus::Optimal
+        && let Some(s) = &mut given
+        && matches!(s.status, QpStatus::Optimal | QpStatus::OptimalInaccurate)
+        && units.kkt_error(screened, cones, s) <= own_error
+        && caller_error(s) <= caller_error(&own)
+    {
+        let same = same_value(screened, &s.x, &own.x, opts.tol.sqrt());
+        if settled && same && own_error <= natural_kkt_tol(opts.tol) {
+            s.status = QpStatus::Optimal;
+            given_demoted = false;
+        }
+        settled = false;
+    }
     // `Optimal` is a claim about the error reported in the caller's units
     // (gh#984 item 3), and a failure is not replaced by a point that does not
     // meet `tol` there.
@@ -609,6 +641,23 @@ fn in_units(
     }
     given.iters += own.iters;
     given
+}
+
+/// Whether the objective is the same at `x` and `other`, to `rel` of the sum of
+/// its terms at `x`.
+fn same_value(prob: &QpProblem, x: &[f64], other: &[f64], rel: f64) -> bool {
+    let value = |x: &[f64]| {
+        let quadratic = prob.p_lower.iter().map(|t| {
+            let half = if t.row == t.col { 0.5 } else { 1.0 };
+            half * t.val * x[t.row] * x[t.col]
+        });
+        let linear = prob.c.iter().zip(x).map(|(c, x)| c * x);
+        quadratic
+            .chain(linear)
+            .fold((0.0, 0.0), |(v, size), t: f64| (v + t, size + t.abs()))
+    };
+    let ((v, size), (w, _)) = (value(x), value(other));
+    (v - w).abs() <= rel * size
 }
 
 /// Whether the answer to a presolved problem, lifted to `prob`, is one in its
@@ -746,7 +795,7 @@ where
     let sol = demote_uncertified_sigma_optimum(sol, sigma_uncertified);
     let sol = demote_optimum_above_tol(prob, finite_or_failed(prob, sol), opts);
     let settled = sol.status == QpStatus::DualInfeasible;
-    let mut sol = inaccurate_runaway_is_unbounded(prob, sol, &mut make_backend);
+    let mut sol = inaccurate_runaway_is_unbounded(prob, sol, opts.tol, &mut make_backend);
     if !settled {
         sol = settle_ray(prob, opts, sol, &mut make_backend);
     }
@@ -827,7 +876,7 @@ where
     // own point and status: on `x₁ + 1e-8·x₀ ≤ 1` it stops at `x₀ ≈ 1e8`
     // where the first solve's point was at `2.5e6`.
     let mut verify = demote_optimum_above_tol(prob, finite_or_failed(prob, verify), opts);
-    verify = inaccurate_runaway_is_unbounded(prob, verify, make_backend);
+    verify = inaccurate_runaway_is_unbounded(prob, verify, opts.tol, make_backend);
     if verify.status == QpStatus::DualInfeasible
         && crate::active_set::unclean_ray_verdict(prob, &verify.x, None, make_backend)
     {
@@ -859,22 +908,29 @@ where
 /// the row slack and survives the `null(P)` projection (PR #1352 review). The
 /// certificate needs `uᵀPu/‖u‖² <= 1e-20` and strict descent `cᵀu < 0` along
 /// a direction the rows and box admit, which a bounded problem cannot supply,
-/// so a genuine inaccurate optimum keeps its status. Only `OptimalInaccurate`
-/// is asked: a clean `Optimal` has a dual residual within `tol`, which along
-/// a feasible zero-curvature direction already forces `cᵀu >= -tol`. The
+/// so a genuine inaccurate optimum keeps its status. An `Optimal` is asked only
+/// where it is one by the allowance for rounding, which at `x ~ 1e8` is above
+/// `tol`: with a dual residual within `tol`, a feasible zero-curvature
+/// direction already has `cᵀu >= -tol`. The
 /// direction that earned the verdict is reported in `x`, as the active-set
 /// driver does (gh#1318). Costs at most two factorizations (`P + δI`, then the
-/// constrained KKT matrix), and only on an `OptimalInaccurate` QP that the
-/// cheap unprojected test did not settle.
+/// constrained KKT matrix), and only on such a QP that the cheap unprojected
+/// test did not settle.
 fn inaccurate_runaway_is_unbounded<F>(
     prob: &QpProblem,
     sol: QpSolution,
+    tol: f64,
     make_backend: &mut F,
 ) -> QpSolution
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
-    if sol.status != QpStatus::OptimalInaccurate || crate::deadline::expired() {
+    let doubtful = match sol.status {
+        QpStatus::OptimalInaccurate => true,
+        QpStatus::Optimal => sol.kkt_residuals(prob).dual_infeasibility > tol,
+        _ => false,
+    };
+    if !doubtful || crate::deadline::expired() {
         return sol;
     }
     // Both projections: `recession_rescue` runs the constrained one itself
@@ -10690,6 +10746,7 @@ mod issue1351_inaccurate_runaway_tests {
         let out = inaccurate_runaway_is_unbounded(
             &model(0.0),
             inaccurate(QpStatus::OptimalInaccurate, 3.12e8),
+            1e-8,
             &mut mk,
         );
         assert_eq!(out.status, QpStatus::DualInfeasible);
@@ -10716,6 +10773,7 @@ mod issue1351_inaccurate_runaway_tests {
             let out = inaccurate_runaway_is_unbounded(
                 &model(eps),
                 inaccurate(QpStatus::OptimalInaccurate, 3.12e8),
+                1e-8,
                 &mut mk,
             );
             assert_eq!(out.status, QpStatus::OptimalInaccurate, "eps = {eps}");
@@ -10773,6 +10831,7 @@ mod issue1351_inaccurate_runaway_tests {
                 y: vec![0.0],
                 ..inaccurate(QpStatus::OptimalInaccurate, 0.0)
             },
+            1e-8,
             &mut mk,
         );
         assert_eq!(out.status, QpStatus::DualInfeasible);
@@ -10793,18 +10852,29 @@ mod issue1351_inaccurate_runaway_tests {
         );
     }
 
-    /// Only `OptimalInaccurate` is asked: a clean `Optimal`, or any other
-    /// status, passes through untouched even on the unbounded model.
+    /// An `Optimal` is asked where its dual residual is above
+    /// `tol`: only the allowance for rounding made it one.
+    #[test]
+    fn an_optimum_by_the_allowance_for_rounding_is_asked() {
+        for (tol, want) in [(1e-8, QpStatus::DualInfeasible), (1e3, QpStatus::Optimal)] {
+            let mut mk = backend;
+            let far = inaccurate(QpStatus::Optimal, 3.12e8);
+            let out = inaccurate_runaway_is_unbounded(&model(0.0), far, tol, &mut mk);
+            assert_eq!(out.status, want, "tol = {tol}");
+        }
+    }
+
+    /// Any other status passes through untouched even on the unbounded model.
     #[test]
     fn other_statuses_are_not_asked() {
-        for status in [
-            QpStatus::Optimal,
-            QpStatus::IterationLimit,
-            QpStatus::NumericalFailure,
-        ] {
+        for status in [QpStatus::IterationLimit, QpStatus::NumericalFailure] {
             let mut mk = backend;
-            let out =
-                inaccurate_runaway_is_unbounded(&model(0.0), inaccurate(status, 3.12e8), &mut mk);
+            let out = inaccurate_runaway_is_unbounded(
+                &model(0.0),
+                inaccurate(status, 3.12e8),
+                1e-8,
+                &mut mk,
+            );
             assert_eq!(out.status, status);
         }
     }

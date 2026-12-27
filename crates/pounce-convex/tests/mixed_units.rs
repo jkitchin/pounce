@@ -739,3 +739,95 @@ fn a_lifted_answer_that_misses_tol_is_solved_again() {
         assert!((v - want).abs() < 1e-8, "{v} for {want}");
     }
 }
+
+/// `min ½xᵀPx + cᵀx` over two equality rows and `‖Fx‖² + qᵀx ≤ r`, where what
+/// should be zero in `P`, `A` and `F` is times `noise` the rounding of a
+/// computed matrix.
+fn quadratic_with_rounding(r: &mut Rng, noise: f64) -> (QpProblem, ConeSpec) {
+    let n = 5 + (4.0 * r.u()) as usize;
+    let entry = |r: &mut Rng, zero: bool| {
+        let (size, rounding) = (5.0 * r.s(), r.s() * 10.0_f64.powf(-16.0 - 6.0 * r.u()));
+        if zero { noise * rounding } else { size }
+    };
+    let (mut p, mut a, mut g) = (Vec::new(), Vec::new(), Vec::new());
+    for j in 0..n {
+        for i in j..n {
+            let zero = r.u() < 0.7;
+            let off = 0.1 * entry(r, zero);
+            p.push(tri(i, j, if i == j { 20.0 + 10.0 * r.u() } else { off }));
+        }
+        for i in 0..2 {
+            a.push(tri(i, j, entry(r, i != j % 3)));
+        }
+        let linear = r.s();
+        g.push(tri(0, j, linear));
+        g.push(tri(1, j, linear));
+        for i in 0..2 * n {
+            let zero = i > j || r.u() < 0.5;
+            let v = if i == j {
+                3.0 + 5.0 * r.u()
+            } else {
+                entry(r, zero)
+            };
+            g.push(tri(2 + i, j, v));
+        }
+    }
+    let radius = 30.0 + 100.0 * r.u();
+    let mut h = vec![0.0; 2 + 2 * n];
+    (h[0], h[1]) = ((radius + 1.0) / 2.0, (radius - 1.0) / 2.0);
+    let c = (0..n).map(|_| 80.0 * r.s()).collect();
+    let b = vec![r.s(), r.s()];
+    let model = QpProblem {
+        n,
+        p_lower: p,
+        c,
+        a,
+        b,
+        g,
+        h,
+        lb: vec![],
+        ub: vec![],
+    };
+    (model, ConeSpec::SecondOrder(2 + 2 * n))
+}
+
+/// Its answer with the default driver on the clean data, if it has one, is the
+/// one of either driver on the noisy data. Half of the time a third of the
+/// curvatures are rounding too, which can outvote the rest of the data. Nothing
+/// is known to tell those from data, so the direct driver may answer with a
+/// doubt, but not with another point.
+#[test]
+fn rounding_in_the_data_is_no_unit() {
+    let mut doubts = 0;
+    for seed in 0..300 {
+        let flat = seed % 2 == 1;
+        let model = |noise: f64| {
+            let (mut p, cone) = quadratic_with_rounding(&mut Rng::new(seed), noise);
+            for t in p.p_lower.iter_mut().filter(|t| flat && t.row % 3 != 1) {
+                t.val *= noise * 1e-17;
+            }
+            (p, cone)
+        };
+        let ((clean, cone), (noisy, _)) = (model(0.0), model(1.0));
+        let want = conic(&clean, &cone, 1e-8);
+        if want.status != QpStatus::Optimal {
+            continue;
+        }
+        for use_hsde in [true, false] {
+            let opts = QpOptions {
+                use_hsde,
+                ..QpOptions::default()
+            };
+            let got = solve_socp_ipm(&noisy, &[cone], &opts, backend);
+            let name = format!("model {seed}, hsde {use_hsde}: {:?}", got.status);
+            let off = (got.obj - want.obj).abs() / (1.0 + want.obj.abs());
+            assert!(off < 1e-5, "{name}, {} for {}", got.obj, want.obj);
+            if got.status != QpStatus::Optimal {
+                let allowed = flat && !use_hsde && got.status == QpStatus::OptimalInaccurate;
+                assert!(allowed, "{name}");
+                doubts += 1;
+            }
+        }
+    }
+    assert!(doubts > 0, "no model whose units are rounding");
+}

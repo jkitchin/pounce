@@ -231,6 +231,19 @@ fn the_conic_route_gives_both_twins_the_same_answer() {
     );
 }
 
+/// The factor of the quadratic row holds rounding, `1e-16` and less, where it
+/// should be zero. Read as data it put the variables in units of up to `4e12`,
+/// and the direct driver called `219.8` optimal in them, for `-364.2`.
+#[test]
+fn rounding_in_the_quadratic_factor_is_no_unit() {
+    let (_, _, want) = solve_default("qcqp_columns_wellcond.nl");
+    for nl in ["qcqp_columns_wellcond.nl", "qcqp_columns_illcond.nl"] {
+        let (status, _, obj) = solve_default_with(nl, &["qp_hsde=no"]);
+        assert_eq!(status, "SolveSucceeded", "{nl}");
+        assert!((obj / want - 1.0).abs() < 1e-8, "{nl}: {obj}, not {want}");
+    }
+}
+
 /// …and that it *is* the conic route, so the test above cannot be quietly
 /// satisfied by a routing change that sends both models to the filter-IPM.
 /// That is the gh #690 lesson: a fixture that stops exercising the engine it

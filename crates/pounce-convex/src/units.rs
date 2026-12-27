@@ -55,6 +55,10 @@ const SMALL_ROW: f64 = 1e-3;
 /// cancelled one. Its size says nothing and it stays as small as it is.
 const ROW_NOISE: f64 = 1e-13;
 
+/// A coefficient this much smaller than what it is added to is the rounding of
+/// a computed one.
+const ROUNDING: f64 = 1e-13;
+
 /// A bound or a right-hand side this large stands for none, by the convention
 /// of the NLP arm, and is no size. A box of `2e19` made it the size of both
 /// variables of an LP, beside which a row that was off by half its terms held.
@@ -329,6 +333,23 @@ fn outside_by_constants(prob: &QpProblem, cones: &[ConeSpec]) -> Vec<std::ops::R
     out
 }
 
+/// Removes the coefficients of `g` that are the rounding of a factor: nothing
+/// beside another one in the same column, in a row that shares its scale. The
+/// factor of a quadratic row is full of them where it should be zero, and they
+/// say nothing about units.
+fn drop_rounding(g: &mut Vec<Triplet>, scales: &[RowScale]) {
+    let key = |t: &Triplet| {
+        let [(p, cp), (q, cq)] = scales[t.row];
+        (t.col, p, cp.to_bits(), q, cq.to_bits())
+    };
+    let mut largest = std::collections::HashMap::new();
+    for t in g.iter() {
+        let size: &mut f64 = largest.entry(key(t)).or_insert(0.0);
+        *size = size.max(t.val.abs());
+    }
+    g.retain(|t| t.val.abs() > ROUNDING * largest[&key(t)]);
+}
+
 impl Units {
     /// The natural units of `prob`, whose inequality rows are in the product of
     /// `cones`, and in the orthant beyond them. `None` if the data does not
@@ -420,6 +441,18 @@ impl Units {
             }
             (h[b.first], h[b.other]) = pair(h[b.first], h[b.other]);
         }
+        if cones.iter().any(|c| !matches!(c, ConeSpec::Nonneg(_))) {
+            drop_rounding(&mut g, &scales);
+        }
+        let mut diagonal = vec![0.0_f64; n];
+        for t in prob.p_lower.iter().filter(|t| t.row == t.col) {
+            diagonal[t.row] += t.val;
+        }
+        // As for a factor: next to nothing beside the two curvatures.
+        let rounding = |t: &Triplet| {
+            let size = diagonal[t.row].abs().sqrt() * diagonal[t.col].abs().sqrt();
+            t.row != t.col && t.val.abs() <= ROUNDING * size
+        };
 
         let mut fit = Fit {
             terms: Vec::new(),
@@ -442,7 +475,7 @@ impl Units {
                 fit.add([none, *p, *q], [0.0, *cp, *cq], *h, -1.0, 1.0);
             }
         }
-        for t in &prob.p_lower {
+        for t in prob.p_lower.iter().filter(|t| !rounding(t)) {
             fit.add([t.row, t.col, v], [1.0, 1.0, -1.0], t.val, -1.0, 1.0);
         }
         for (j, c) in prob.c.iter().enumerate() {
@@ -564,8 +597,8 @@ impl Units {
             || (0..self.x.len()).any(|j| self.x[j] < SMALL_ROW && bounded(j))
     }
 
-    /// The largest KKT residual of `sol` in these units.
-    pub(crate) fn kkt_error(&self, prob: &QpProblem, cones: &[ConeSpec], sol: &QpSolution) -> f64 {
+    /// `sol` in these units.
+    fn scale_solution(&self, sol: &QpSolution) -> QpSolution {
         let point = self.scale_warm_start(&QpWarmStart {
             x: sol.x.clone(),
             y: sol.y.clone(),
@@ -573,7 +606,7 @@ impl Units {
             z_lb: sol.z_lb.clone(),
             z_ub: sol.z_ub.clone(),
         });
-        let sol = QpSolution {
+        QpSolution {
             x: point.x,
             y: point.y,
             z: point.z,
@@ -581,7 +614,19 @@ impl Units {
             z_ub: point.z_ub,
             iterates: Vec::new(),
             ..*sol
-        };
+        }
+    }
+
+    /// [`Units::kkt_error`] with nothing taken off for rounding. At a point on
+    /// its way to infinity all of the error can be that.
+    pub(crate) fn raw_kkt_error(&self, prob: &QpProblem, sol: &QpSolution) -> f64 {
+        let sol = self.scale_solution(sol);
+        sol.kkt_residuals(&self.scale(prob)).kkt_error()
+    }
+
+    /// The largest KKT residual of `sol` in these units.
+    pub(crate) fn kkt_error(&self, prob: &QpProblem, cones: &[ConeSpec], sol: &QpSolution) -> f64 {
+        let sol = self.scale_solution(sol);
         let prob = self.scale(prob);
         if !cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_))) {
             return sol.kkt_residuals_conic(&prob, cones).kkt_error();

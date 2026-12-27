@@ -2078,6 +2078,7 @@ mod master_switch_tests {
             [
                 "feral_increase_quality=no",
                 "feral_scaling=mc64",
+                "hessian_diagonal_scaling=yes",
                 "mu_strategy=adaptive",
                 "presolve=yes",
                 "restart_from_infeasibility_saddle",

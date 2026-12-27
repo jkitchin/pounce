@@ -369,7 +369,8 @@ changes.
   removed variable had its value in it, not zero.
 - An unbounded LP or QP is reported unbounded also when round-off gives its
   direction a slight curvature. Both QP engines ended in `numerical_failure` or at
-  the iteration limit.
+  the iteration limit. The direct driver also called one `optimal`, at a point
+  where the rounding of large numbers hid that it was still falling.
 - `sos_minimize` returned a bound above the minimum, or failed, for a polynomial in
   small or large units.
 - `find_minima`, `find_critical_points`, `find_saddles` and `reaction_network` work in
