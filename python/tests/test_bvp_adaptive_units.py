@@ -128,15 +128,17 @@ def test_a_coarse_mesh_without_a_solution_is_refined(method):
     pytest.importorskip("scipy.integrate")
     from scipy.integrate import solve_bvp as scipy_bvp
 
-    args = _reaction(lambda y: 3 * (y - y**3), 1.0, 2.0, 4)
+    # y'' = 20 y^2 on one interval. With u the value at its midpoint, the
+    # equations leave 8 (3/2 - u) = 20 (1 + 4 + 4 u^2) / 6, which has no real root.
+    args = _reaction(lambda y: 20 * y * y, 1.0, 2.0, 2)
     assert solve_bvp(*args, adaptive=False, method=method).status == 4
     r = solve_bvp(*args, method=method)
     assert r.success
     ref = scipy_bvp(*args, tol=1e-9, max_nodes=10000)
     assert np.max(np.abs(r.sol(XX)[0] - ref.sol(XX)[0])) < 1e-3
     # Not beyond the budget.
-    r = solve_bvp(*args, max_nodes=6, method=method)
-    assert r.status == 4 and r.x.size == 4
+    r = solve_bvp(*args, max_nodes=2, method=method)
+    assert r.status == 4 and r.x.size == 2
 
 
 def test_a_step_that_overflows_is_shortened():

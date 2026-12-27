@@ -120,6 +120,11 @@ changes.
   have. `x0` is first moved inside the bounds.
 - `project_to_feasible` ignored `cu` when `cl` was not given, and depended on the
   units of the variables and the constraints.
+  `tol` therefore changed its meaning. It bounded the constraint violation, and
+  is now a distance relative to the size of `x`. `termination` reports `tol` as
+  met even where the violation of a steep constraint is larger. A caller that
+  needs every constraint within an absolute tolerance passes the new `row_tol`
+  (gh#1469).
 - Derivatives of an optimization no longer depend on its units. The active set
   was read off with a fixed threshold on the multipliers (1e-7 in
   `QpSensitivity`, 1e-6 in the JAX and PyTorch NLP layers), but an

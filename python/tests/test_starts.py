@@ -433,3 +433,176 @@ def test_projection_leaves_a_row_that_cannot_move():
     x, rep = pounce.project_to_feasible(Constant(), [1.0, 2.0], cl=[4.0], return_report=True)
     np.testing.assert_array_equal(x, [1.0, 2.0])
     assert not rep.accepted
+
+
+# --- when project_to_feasible may say that the rows are met (gh#1469) ---------
+
+class _Squares:
+    """Rows ``x_i^2``, scaled. The gradient of a row vanishes at ``x_i = 0``."""
+
+    def __init__(self, scale=1.0):
+        self.scale = scale
+
+    def constraints(self, x):
+        return self.scale * x * x
+
+    def jacobian(self, x):
+        return np.diag(2 * self.scale * x)
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+@pytest.mark.parametrize("row_tol", [None, 1e-9])
+def test_a_missed_row_with_a_zero_gradient_is_not_met(row_tol, scale):
+    # The first row cannot move from x0 = 0. The second converges, and that
+    # alone was reported as success.
+    x, rep = pounce.project_to_feasible(
+        _Squares(scale), [0.0, 1.5], cl=[scale] * 2, cu=[scale] * 2,
+        tol=1e-6, row_tol=row_tol, max_iter=20, return_report=True,
+    )
+    np.testing.assert_allclose(x, [0.0, 1.0], atol=1e-5)
+    assert rep.violation_final == pytest.approx(scale)
+    assert rep.termination != "violation below tolerance"
+
+
+def test_a_met_row_with_a_zero_gradient_does_not_block_success():
+    # The other branch: the row that cannot move holds already.
+    x, rep = pounce.project_to_feasible(
+        _Squares(), [0.0, 1.5], cl=[0.0, 1.0], cu=[0.0, 1.0],
+        tol=1e-6, max_iter=20, return_report=True,
+    )
+    np.testing.assert_allclose(x, [0.0, 1.0], atol=1e-5)
+    assert rep.termination == "violation below tolerance"
+
+
+@pytest.mark.parametrize("row_tol, met", [(None, False), (1e-9, False), (1e-7, True)])
+def test_row_tol_decides_for_a_row_with_a_zero_gradient(row_tol, met):
+    # The first row is missed by 1e-8 and cannot move.
+    _, rep = pounce.project_to_feasible(
+        _Squares(), [0.0, 1.5], cl=[1e-8, 1.0], cu=[1e-8, 1.0],
+        tol=1e-6, row_tol=row_tol, max_iter=20, return_report=True,
+    )
+    assert (rep.termination == "violation below tolerance") == met
+
+
+class _Product:
+    def constraints(self, x):
+        return np.array([x[0] * x[1]])
+
+    def jacobian(self, x):
+        return np.array([x[1], x[0]])
+
+
+def test_row_tol_bounds_the_violation_of_a_steep_row():
+    # Within 1e-6 of the curve relative to the size of x, and still off by 0.4.
+    kw = dict(cl=[1e6], cu=[1e6], tol=1e-6, max_iter=20, return_report=True)
+    x, loose = pounce.project_to_feasible(_Product(), [900.0, 1200.0], **kw)
+    assert loose.termination == "violation below tolerance"
+    assert loose.violation_final > 0.1
+
+    x, rep = pounce.project_to_feasible(_Product(), [900.0, 1200.0], row_tol=1e-6, **kw)
+    assert rep.termination == "violation below tolerance"
+    assert abs(x[0] * x[1] - 1e6) <= 1e-6
+    assert rep.iterations > loose.iterations
+
+
+def test_row_tol_does_not_loosen_tol():
+    # A flat row is within any row_tol from the start, but not within tol.
+    x, rep = pounce.project_to_feasible(
+        _Squares(1e-9), [2.0], cl=[1e-9], cu=[1e-9],
+        tol=1e-8, row_tol=1e-6, max_iter=20, return_report=True,
+    )
+    assert rep.termination == "violation below tolerance"
+    np.testing.assert_allclose(x, [1.0], rtol=1e-7)
+
+
+def test_row_tol_that_is_not_reached_is_not_success():
+    _, rep = pounce.project_to_feasible(
+        _Product(), [900.0, 1200.0], cl=[1e6], cu=[1e6],
+        tol=1e-6, row_tol=1e-6, max_iter=2, return_report=True,
+    )
+    assert rep.termination == "max_iter reached"
+    assert rep.violation_final > 1e-6
+
+
+# --- a tiny gradient puts a row far away (gh#1469) ----------------------------
+
+class _Rows:
+    def __init__(self, g, jac):
+        self.constraints = lambda x: np.array(g(*x), dtype=float)
+        self.jacobian = lambda x: np.array(jac(*x), dtype=float)
+
+
+def _repair(prob, x0, c, **kw):
+    kw = dict(tol=1e-6, max_iter=20) | kw
+    return pounce.project_to_feasible(
+        prob, np.asarray(x0, dtype=float), cl=c, cu=c, return_report=True, **kw
+    )
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+@pytest.mark.parametrize("start", [1e-3, 1e-6, 1e-9, 1e-12])
+def test_a_tiny_gradient_does_not_block_the_repair(start, scale):
+    # The linearization asks for a step of 0.5 / start in the first variable.
+    # All trials were spent on steps that were far too long, and x0 came back.
+    x, rep = _repair(_Squares(scale), [start, 1.5], [scale, scale])
+    np.testing.assert_allclose(x, [1.0, 1.0], rtol=1e-5)
+    assert rep.termination == "violation below tolerance"
+
+
+def test_the_length_of_a_step_is_not_judged_by_an_unrelated_variable():
+    prob = _Rows(
+        lambda x, y, z: (x * x, y * y, z),
+        lambda x, y, z: ((2 * x, 0, 0), (0, 2 * y, 0), (0, 0, 1)),
+    )
+    x, _ = _repair(prob, [1e-6, 1.5, 1e6], [1.0, 1.0, 1e6], row_tol=1e-6)
+    np.testing.assert_allclose(x, [1.0, 1.0, 1e6], rtol=1e-6)
+
+
+@pytest.mark.parametrize("start", [1e-2, 1e-3, 1e-4])
+def test_a_tiny_gradient_of_a_quartic(start):
+    # A step cut as if the row were quadratic is too short by orders of magnitude.
+    prob = _Rows(
+        lambda x, y: (x**4, y * y), lambda x, y: ((4 * x**3, 0), (0, 2 * y))
+    )
+    x, _ = _repair(prob, [start, 1.5], [1.0, 1.0])
+    np.testing.assert_allclose(x, [1.0, 1.0], rtol=1e-5)
+
+
+@pytest.mark.parametrize("target", [2.0, 8.0, 14.0])
+@pytest.mark.parametrize("start", [1e-6, 1e-8, 1e-10])
+def test_a_tiny_gradient_of_a_cubic(start, target):
+    # The row is 1e12 to 1e20 away. If the short trials are still posed on that
+    # scale, the QP solver fails, or its step is lost in round-off.
+    prob = _Rows(lambda x: (x**3,), lambda x: ((3 * x * x,),))
+    x, _ = _repair(prob, [start], [target])
+    np.testing.assert_allclose(x, [target ** (1 / 3)], rtol=1e-5)
+
+
+@pytest.mark.parametrize("start", [1e-6, 1e-9])
+def test_a_tiny_gradient_of_a_product(start):
+    # The second row puts y at 1/2 whatever the step in x, so that the first
+    # overshoots in proportion to the step, not to its square.
+    prob = _Rows(
+        lambda x, y, z: (x * y, y * z), lambda x, y, z: ((y, x, 0), (0, z, y))
+    )
+    x, rep = _repair(prob, [start, start, 2.0], [1.0, 1.0])
+    np.testing.assert_allclose(prob.constraints(x), [1.0, 1.0], rtol=1e-5)
+    assert rep.termination == "violation below tolerance"
+
+
+@pytest.mark.parametrize("row_tol", [None, 1e-6])
+def test_a_far_row_does_not_loosen_tol(row_tol):
+    # The size of x included the distance to the farthest row, here 5e5, so
+    # after one step anything within 0.5 was "relative to the size of x".
+    _, rep = _repair(_Squares(), [1e-6, 1.0], [1.0, 1.0], row_tol=row_tol)
+    assert rep.termination == "violation below tolerance"
+    assert rep.violation_final < 1e-5
+
+
+def test_a_row_is_judged_by_the_gradient_where_the_step_ends():
+    # By the gradient of log at 1e-9 the point one step on is within 2e-8 of the
+    # row. By its own it is not, and the row is still missed by 17.
+    prob = _Rows(lambda x, y: (np.log(x), y), lambda x, y: ((1 / x, 0), (0, 1)))
+    x, rep = _repair(prob, [1e-9, 1.0], [0.0, 1.0], tol=1e-7, max_iter=30)
+    assert rep.termination == "violation below tolerance"
+    np.testing.assert_allclose(x, [1.0, 1.0], rtol=1e-5)
