@@ -45,6 +45,10 @@
 //! | `a_minimum_held_by_an_inequality_is_found` | gh#1426: a strongly active inequality row |
 //! | `a_saddle_along_the_constraint_is_rejected` | gh#1426: objective Hessian PSD, Lagrangian indefinite on the tangent |
 //! | `a_weakly_active_bound_does_not_hide_a_saddle` | gh#1426: a bound with no multiplier leaves its direction in the test |
+//! | `the_minima_do_not_depend_on_the_units` | a problem far from size 1, all six strategies: searched in its own units |
+//! | `what_the_caller_gives_and_gets_is_in_the_callers_units` | the same: `psd_tol`, `sigma`, the hooks, the trace, the multipliers |
+//! | `an_ordinary_problem_is_searched_as_it_is` | a problem near size 1: the caller's units kept |
+//! | `a_well_in_a_plain_keeps_its_units` | slopes near zero almost everywhere, which are no size |
 
 use pounce_algorithm::application::IpoptApplication;
 use pounce_common::types::Number;
@@ -56,6 +60,7 @@ use pounce_nlp::tnlp::{
     BoundsInfo, IndexStyle, IpoptCq, IpoptData, NlpInfo, Solution, SparsityRequest, StartingPoint,
     TNLP,
 };
+use pounce_nlp::units_tnlp::{Units, UnitsTnlp};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -1852,4 +1857,195 @@ fn a_weakly_active_bound_does_not_hide_a_saddle() {
         ..concave_in_x()
     };
     assert_eq!(accepted(weak), 0, "weakly active");
+}
+
+/// `inner` with its variables in units `ux`, its objective in `uf` and its rows
+/// in `ug`: a length of 1 is written `ux`, a value of 1 `uf`.
+fn restated(
+    inner: Rc<RefCell<dyn TNLP>>,
+    ux: [Number; 2],
+    uf: Number,
+    ug: Number,
+) -> Rc<RefCell<dyn TNLP>> {
+    let info = inner.borrow_mut().get_nlp_info().unwrap();
+    let units = Units {
+        x: ux.iter().map(|u| 1.0 / u).collect(),
+        f: uf,
+        g: vec![ug; info.m as usize],
+    };
+    Rc::new(RefCell::new(UnitsTnlp::new(inner, units, &info)))
+}
+
+/// Lengths in metres on the scale of an atom, energies in joules, and the
+/// other way round. Every point of the first box has a gradient below `tol`.
+/// The last is searched as it is: its box could be a loose one.
+const FAR_UNITS: [([Number; 2], Number); 5] = [
+    ([1e-10, 1e-10], 1e-19),
+    ([1e-10, 1e6], 1e-3),
+    ([1.0, 1.0], 1e-19),
+    ([1e8, 1e8], 1e9),
+    ([1e5, 1e5], 1.0),
+];
+
+#[test]
+fn the_minima_do_not_depend_on_the_units() {
+    for method in [
+        Method::Multistart,
+        Method::Mlsl,
+        Method::Basinhopping,
+        Method::Flooding,
+        Method::Deflation,
+        Method::Tunneling,
+    ] {
+        for (ux, uf) in FAR_UNITS {
+            let r = run(restated(camel(), ux, uf, 1.0), &opts(method, 6, 30));
+            let name = format!("{method:?}, ux = {ux:?}, uf = {uf:e}");
+            assert!(!r.minima.is_empty(), "{name}: nothing found");
+            assert!(
+                (r.minima[0].objective / uf - CAMEL_MINIMA[0]).abs() < 1e-6,
+                "{name}: best is {}",
+                r.minima[0].objective / uf
+            );
+            for mn in &r.minima {
+                let x = [mn.x[0] / ux[0], mn.x[1] / ux[1]];
+                let mut g = [0.0; 2];
+                camel().borrow_mut().eval_grad_f(&x, true, &mut g);
+                assert!(g.iter().all(|v| v.abs() < 1e-5), "{name}: grad {g:?}");
+                let f = mn.objective / uf;
+                assert!(
+                    CAMEL_MINIMA.iter().any(|v| (f - v).abs() < 1e-6),
+                    "{name}: {f} is not a camel minimum value"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn what_the_caller_gives_and_gets_is_in_the_callers_units() {
+    let (ux, uf) = ([1e-10, 1e-10], 1e-19);
+    let (natural, si) = (camel(), || restated(camel(), ux, uf, 1.0));
+    let mut app = quiet_app();
+    let mut solver = IpoptLocalSolve::new(&mut app);
+    let mut accepted: Vec<(Vec<Number>, Number)> = Vec::new();
+    let mut hook = |x: &[Number], f: Number| {
+        accepted.push((x.to_vec(), f));
+        std::ops::ControlFlow::Continue(())
+    };
+    let mut seen: Number = 0.0;
+    let mut distance = |a: &[Number], b: &[Number]| {
+        let d = (a.iter().zip(b)).fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+        seen = seen.max(d);
+        d / 1e-10
+    };
+    let hooks = pounce_minima::Hooks {
+        on_accept: Some(&mut hook),
+        distance: Some(&mut distance),
+        trace: true,
+    };
+    let cfg = opts(Method::Multistart, 6, 30);
+    let r = pounce_minima::find_minima_with(&si(), &mut solver, &cfg, hooks).unwrap();
+    assert_eq!(r.minima.len(), 6);
+    assert_eq!(r.scale, [6e-10, 4e-10], "the box, in the caller's units");
+    assert!(seen > 1e-11 && seen < 1e-9, "distances of {seen:e}");
+    let value = |x: &[Number]| {
+        let x = [x[0] / ux[0], x[1] / ux[1]];
+        uf * natural.borrow_mut().eval_f(&x, true).unwrap()
+    };
+    assert_eq!(accepted.len(), 6);
+    for (x, f) in &accepted {
+        assert!((value(x) / f - 1.0).abs() < 1e-6, "accepted {x:?} at {f:e}");
+    }
+    assert!(r.trace.len() >= 6);
+    for t in r.trace.iter().filter(|t| t.f.is_finite()) {
+        assert!((value(&t.x) - t.f).abs() < 1e-6 * uf, "traced {t:?}");
+    }
+
+    // `psd_tol` is a curvature in the caller's units. The minimum at the origin
+    // is one of a model whose Hessian says -8 there along `y`.
+    let origin = |psd_tol: Number| {
+        let cfg = MinimaOptions {
+            psd_tol: Some(psd_tol),
+            ..opts(Method::Multistart, 1, 1)
+        };
+        let wrong: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Box2 {
+            f: |z| 4.0 * z[0] * z[0] + 4.0 * z[1] * z[1],
+            g: |z| [8.0 * z[0], 8.0 * z[1]],
+            h: |_| [8.0, 0.0, -8.0],
+            lo: [-3.0, -2.0],
+            hi: [3.0, 2.0],
+            x0: [0.3, 0.2],
+        }));
+        run(restated(wrong, ux, uf, 1.0), &cfg).minima.len()
+    };
+    let unit = uf / (ux[0] * ux[0]);
+    assert_eq!(
+        origin(7.0 * unit),
+        0,
+        "a curvature of -8 beyond a tolerance of 7"
+    );
+    assert_eq!(origin(9.0 * unit), 1, "and within one of 9");
+}
+
+/// The bound multiplier of a minimum on a bound, and the row's of one on a row.
+#[test]
+fn multipliers_are_in_the_callers_units() {
+    let (ux, uf) = ([1e-10, 1e-7], 1e-19);
+    // (x − 3)² + y² on x ≤ 2: z_U = 2.
+    let held: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Box2 {
+        f: |z| (z[0] - 3.0).powi(2) + z[1] * z[1],
+        g: |z| [2.0 * (z[0] - 3.0), 2.0 * z[1]],
+        h: |_| [2.0, 0.0, 2.0],
+        lo: [-2.0, -2.0],
+        hi: [2.0, 2.0],
+        x0: [0.0, 0.0],
+    }));
+    let r = run(restated(held, ux, uf, 1.0), &opts(Method::Multistart, 1, 5));
+    let mn = &r.minima[0];
+    assert!((mn.x[0] / ux[0] - 2.0).abs() < 1e-6, "{mn:?}");
+    assert!((mn.z_u[0] * ux[0] / uf - 2.0).abs() < 1e-5, "{mn:?}");
+    assert!((mn.z_u[1] * ux[1] / uf).abs() < 1e-5, "{mn:?}");
+}
+
+/// Neither branch of the rule fires: no factor, bit for bit the same search.
+#[test]
+fn an_ordinary_problem_is_searched_as_it_is() {
+    let base = camel();
+    let r = run(Rc::clone(&base), &opts(Method::Multistart, 6, 30));
+    assert_eq!(r.scale, [6.0, 4.0]);
+    for (ux, uf) in [([1.0, 1.0], 1.0), ([1.0, 1.0], 0.5), ([4.0, 0.5], 8.0)] {
+        // Powers of two: the wrapped model rounds as the plain one does.
+        let s = run(
+            restated(camel(), ux, uf, 1.0),
+            &opts(Method::Multistart, 6, 30),
+        );
+        assert_eq!(s.minima.len(), r.minima.len());
+        assert_eq!(s.n_solves, r.n_solves, "ux = {ux:?}, uf = {uf}");
+    }
+}
+
+/// `−exp(−100 |x|²)`: flat to `1e-20` at almost every point sampled, and of
+/// height 1. Read as a problem in tiny units it would be scaled up by `1e20`.
+#[test]
+fn a_well_in_a_plain_keeps_its_units() {
+    let well: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Box2 {
+        f: |z| -(-100.0 * (z[0] * z[0] + z[1] * z[1])).exp(),
+        g: |z| {
+            let e = (-100.0 * (z[0] * z[0] + z[1] * z[1])).exp();
+            [200.0 * z[0] * e, 200.0 * z[1] * e]
+        },
+        h: |z| {
+            let e = (-100.0 * (z[0] * z[0] + z[1] * z[1])).exp();
+            [
+                (200.0 - 4e4 * z[0] * z[0]) * e,
+                -4e4 * z[0] * z[1] * e,
+                (200.0 - 4e4 * z[1] * z[1]) * e,
+            ]
+        },
+        lo: [-2.0, -2.0],
+        hi: [2.0, 2.0],
+        x0: [0.05, 0.02],
+    }));
+    let r = run(well, &opts(Method::Multistart, 1, 20));
+    assert!((r.minima[0].objective + 1.0).abs() < 1e-8, "{:?}", r.minima);
 }

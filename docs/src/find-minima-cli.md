@@ -42,7 +42,7 @@ unchanged to the CLI.
 | `--max-solves <N>` | `8 × n-minima` | hard cap on solver calls |
 | `--patience <N>` | 8 | stop after `N` solves in a row that find nothing new |
 | `--dedup <d>` | 1e-4 | minima within this per-dimension-scaled distance are the same |
-| `--psd-tol <t>` | 1e-6 | smallest Hessian eigenvalue tolerated by the saddle-rejection check |
+| `--psd-tol <t>` | 1e-6 | smallest Hessian eigenvalue tolerated by the saddle-rejection check, a curvature in the model's units (for the default, see [Units](find-minima.md#units)) |
 | `--kkt-tol <t\|none>` | 1e-4 | reject a converged solve whose unscaled dual infeasibility exceeds `t · max(1, g0, scale)`; `none` disables |
 | `--seed <S>` | 0 | seed for sampling / Sobol' scramble (runs are reproducible) |
 | `--sobol` / `--no-sobol` | on | use a scrambled Sobol' sequence for box sampling |

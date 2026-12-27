@@ -317,7 +317,8 @@ Multistart / find-minima (search for several local minima, not one):
   --dedup <d>               minima within this per-dimension-scaled distance
                             are the same (default 1e-4)
   --psd-tol <t>             smallest Hessian eigenvalue tolerated by the
-                            saddle-rejection check (default 1e-6)
+                            saddle-rejection check (default 1e-6, in units
+                            of the problem's own size if that is far from 1)
   --kkt-tol <t|none>        reject a converged solve whose unscaled dual
                             infeasibility exceeds t*max(1, gradient scale)
                             (default 1e-4; `none` disables)
@@ -528,7 +529,7 @@ Multistart / find-minima (search for several local minima, not one):
                 "--max-solves" => minima_num!("--max-solves", usize, max_solves, opt),
                 "--patience" => minima_num!("--patience", usize, patience),
                 "--dedup" => minima_num!("--dedup", f64, dedup),
-                "--psd-tol" => minima_num!("--psd-tol", f64, psd_tol),
+                "--psd-tol" => minima_num!("--psd-tol", f64, psd_tol, opt),
                 "--kkt-tol" => {
                     let v = flag_val!("--kkt-tol");
                     let parsed = if v.eq_ignore_ascii_case("none") {
@@ -1208,7 +1209,7 @@ mod tests {
         assert_eq!(m.max_solves, Some(42));
         assert_eq!(m.patience, 3);
         assert_eq!(m.dedup, 1e-2);
-        assert_eq!(m.psd_tol, 1e-8);
+        assert_eq!(m.psd_tol, Some(1e-8));
         assert_eq!(m.seed, 7);
         assert!(!m.sobol);
     }

@@ -26,9 +26,11 @@ use crate::options::{Method, MinimaOptions};
 use crate::penalty_tnlp::{Kernel, PenaltyTnlp, TunnelTnlp};
 use crate::sampling::{Sampler, clip};
 use crate::second_order::{self, Held};
+use crate::units::{SearchUnits, Shape};
 use pounce_common::types::{Index, Number};
 use pounce_nlp::seeded_tnlp::SeededTnlp;
-use pounce_nlp::tnlp::{BoundsInfo, IndexStyle, SparsityRequest, StartingPoint, TNLP};
+use pounce_nlp::tnlp::{BoundsInfo, IndexStyle, NlpInfo, SparsityRequest, StartingPoint, TNLP};
+use pounce_nlp::units_tnlp::{Units, UnitsTnlp};
 use std::cell::RefCell;
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -39,6 +41,9 @@ const BOUND_INF: Number = 1e19;
 /// Jacobi, O(n³)) is too slow for the per-acceptance saddle-rejection
 /// check, so we skip it and accept (matching `find_minima`'s `hess=None`).
 const PSD_MAX_N: usize = 256;
+
+/// Default [`MinimaOptions::psd_tol`], in the units the search runs in.
+const PSD_TOL: Number = 1e-6;
 
 /// Why the search stopped (mirrors `MinimaResult.status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +250,8 @@ struct Driver<'a> {
     grad_ref: Option<Number>,
     /// Converged solves vetoed by `kkt_tol` (`MinimaResult.n_kkt_rejected`).
     n_kkt_rejected: usize,
+    /// The units the search runs in, if they are not the caller's.
+    units: Option<&'a Units>,
 }
 
 impl<'a> Driver<'a> {
@@ -664,11 +671,20 @@ impl<'a> Driver<'a> {
         let lambda = held
             .as_ref()
             .map_or_else(|| vec![0.0; self.m], |h| h.lambda.clone());
-        let Some(dense) = self.hessian_dense(x, &lambda) else {
+        let Some(mut dense) = self.hessian_dense(x, &lambda) else {
             return true;
         };
-        second_order::min_open_curvature(&dense, self.n, held.as_ref())
-            .is_none_or(|e| e >= -self.cfg.psd_tol)
+        // A curvature of `-tol` in the caller's units differs by variable here.
+        let tol = match (self.units, self.cfg.psd_tol) {
+            (Some(units), Some(tol)) => {
+                for (j, t) in units.curvature(tol).iter().enumerate() {
+                    dense[j * self.n + j] += t;
+                }
+                0.0
+            }
+            (_, tol) => tol.unwrap_or(PSD_TOL),
+        };
+        second_order::min_open_curvature(&dense, self.n, held.as_ref()).is_none_or(|e| e >= -tol)
     }
 
     /// Per-dimension width vector from a knob spec; see [`resolve_lengths`].
@@ -974,7 +990,10 @@ impl<'a> Driver<'a> {
     }
 
     fn run_basinhopping(&mut self) -> Result<(), Stop> {
-        let step = self.cfg.step.unwrap_or(0.5);
+        let step = match (self.units, self.cfg.step) {
+            (Some(units), Some(step)) => units.enter(&vec![step; self.n]),
+            (_, step) => vec![step.unwrap_or(0.5)],
+        };
         let temperature = self.cfg.temperature.unwrap_or(1.0);
         let x0 = self.x0.clone();
         let r = self.solve_seeded(&x0, true)?;
@@ -983,7 +1002,7 @@ impl<'a> Driver<'a> {
         self.consider(r.x, r.success, false)?;
         loop {
             self.check_cancel()?;
-            let mut trial = self.perturb(&cur, &[step])?;
+            let mut trial = self.perturb(&cur, &step)?;
             clip(&mut trial, &self.x_l, &self.x_u, self.has_box);
             let r = self.solve_seeded(&trial, true)?;
             if !r.success {
@@ -1253,6 +1272,9 @@ pub fn find_minima(
 
 /// [`find_minima`] with caller [`Hooks`]: an accept callback, a custom dedup
 /// metric, and a trace of every candidate.
+///
+/// A problem whose box or derivatives are far from size 1 is searched in units
+/// of its own (see [`crate::units`]). Hooks and results are in the caller's.
 pub fn find_minima_with<'a>(
     base: &Rc<RefCell<dyn TNLP>>,
     solver: &'a mut dyn LocalSolve,
@@ -1264,6 +1286,116 @@ pub fn find_minima_with<'a>(
         .borrow_mut()
         .get_nlp_info()
         .ok_or(MinimaError::NoProblemInfo)?;
+    let own = {
+        let start = Start::of(base, &info);
+        let shape = Shape {
+            info: &info,
+            x0: &start.x0,
+            x_l: &start.x_l,
+            x_u: &start.x_u,
+            has_box: start.has_box(),
+        };
+        Units::of(base, &shape, cfg, &|| solver.should_stop())
+    };
+    let Some(units) = own else {
+        return search(base, &info, solver, cfg, None, hooks);
+    };
+
+    let scaled: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(UnitsTnlp::new(
+        Rc::clone(base),
+        units.clone(),
+        &info,
+    )));
+    let Hooks {
+        mut on_accept,
+        mut distance,
+        trace,
+    } = hooks;
+    let mut accept = |x: &[Number], f: Number| match on_accept.as_mut() {
+        Some(cb) => cb(&units.leave(x), units.objective(f)),
+        None => ControlFlow::Continue(()),
+    };
+    let measured = distance.is_some();
+    let mut metric = |a: &[Number], b: &[Number]| match distance.as_mut() {
+        Some(d) => d(&units.leave(a), &units.leave(b)),
+        None => 0.0, // not installed without `distance`
+    };
+    let hooks = Hooks {
+        on_accept: Some(&mut accept),
+        distance: if measured { Some(&mut metric) } else { None },
+        trace,
+    };
+    let cfg = units.options(cfg);
+    let mut r = search(&scaled, &info, solver, &cfg, Some(&units), hooks)?;
+    for m in &mut r.minima {
+        m.x = units.leave(&m.x);
+        m.objective = units.objective(m.objective);
+        m.lambda = units.lambda(&m.lambda);
+        m.z_l = units.bound_duals(&m.z_l);
+        m.z_u = units.bound_duals(&m.z_u);
+    }
+    r.scale = units.leave(&r.scale);
+    for t in &mut r.trace {
+        t.x = units.leave(&t.x);
+        t.f = units.objective(t.f);
+    }
+    Ok(r)
+}
+
+/// Bounds and starting point of a problem, straight from its TNLP (works
+/// uniformly for built-ins and `.nl` files).
+struct Start {
+    x0: Vec<Number>,
+    x_l: Vec<Number>,
+    x_u: Vec<Number>,
+    g_l: Vec<Number>,
+    g_u: Vec<Number>,
+}
+
+impl Start {
+    fn of(base: &Rc<RefCell<dyn TNLP>>, info: &NlpInfo) -> Start {
+        let (n, m) = (info.n as usize, info.m as usize);
+        let mut s = Start {
+            x0: vec![0.0; n],
+            x_l: vec![0.0; n],
+            x_u: vec![0.0; n],
+            g_l: vec![0.0; m],
+            g_u: vec![0.0; m],
+        };
+        let mut b = base.borrow_mut();
+        b.get_bounds_info(BoundsInfo {
+            x_l: &mut s.x_l,
+            x_u: &mut s.x_u,
+            g_l: &mut s.g_l,
+            g_u: &mut s.g_u,
+        });
+        b.get_starting_point(StartingPoint {
+            init_x: true,
+            x: &mut s.x0,
+            init_z: false,
+            z_l: &mut vec![0.0; n],
+            z_u: &mut vec![0.0; n],
+            init_lambda: false,
+            lambda: &mut vec![0.0; m],
+        });
+        s
+    }
+
+    fn has_box(&self) -> bool {
+        self.x_l.iter().all(|v| *v > -BOUND_INF) && self.x_u.iter().all(|v| *v < BOUND_INF)
+    }
+}
+
+/// The search, on `base` as it is, which is in `units` if they are not the
+/// caller's.
+fn search<'a>(
+    base: &Rc<RefCell<dyn TNLP>>,
+    info: &NlpInfo,
+    solver: &'a mut dyn LocalSolve,
+    cfg: &'a MinimaOptions,
+    units: Option<&'a Units>,
+    hooks: Hooks<'a>,
+) -> Result<MinimaResult, MinimaError> {
     let n = info.n as usize;
     let m = info.m as usize;
     let nnz_h = info.nnz_h_lag as usize;
@@ -1271,35 +1403,15 @@ pub fn find_minima_with<'a>(
         IndexStyle::Fortran => 1,
         IndexStyle::C => 0,
     };
-
-    // Bounds + starting point straight from the TNLP (works uniformly for
-    // built-ins and `.nl` files).
-    let mut x_l = vec![0.0; n];
-    let mut x_u = vec![0.0; n];
-    let mut g_l = vec![0.0; m];
-    let mut g_u = vec![0.0; m];
-    base.borrow_mut().get_bounds_info(BoundsInfo {
-        x_l: &mut x_l,
-        x_u: &mut x_u,
-        g_l: &mut g_l,
-        g_u: &mut g_u,
-    });
-    let mut x0 = vec![0.0; n];
-    {
-        let mut z_l = vec![0.0; n];
-        let mut z_u = vec![0.0; n];
-        let mut lambda = vec![0.0; m];
-        base.borrow_mut().get_starting_point(StartingPoint {
-            init_x: true,
-            x: &mut x0,
-            init_z: false,
-            z_l: &mut z_l,
-            z_u: &mut z_u,
-            init_lambda: false,
-            lambda: &mut lambda,
-        });
-    }
-
+    let start = Start::of(base, info);
+    let has_box = start.has_box();
+    let Start {
+        x0,
+        x_l,
+        x_u,
+        g_l,
+        g_u,
+    } = start;
     // The gradient scale `max |∇f(x0)|` the `kkt_tol` bound is relative to
     // (gh#983), as `find_minima` takes it from `jac(x0)`.
     let grad_ref = if solver.should_stop() {
@@ -1313,8 +1425,7 @@ pub fn find_minima_with<'a>(
         })
     };
 
-    // Per-dimension scale and box availability (mirror `_scale_from_bounds`).
-    let has_box = (0..n).all(|i| x_l[i] > -BOUND_INF && x_u[i] < BOUND_INF);
+    // Per-dimension scale (mirror `_scale_from_bounds`).
     let l_scale: Vec<Number> = (0..n)
         .map(|i| {
             let w = x_u[i] - x_l[i];
@@ -1364,6 +1475,7 @@ pub fn find_minima_with<'a>(
         warnings: Vec::new(),
         grad_ref,
         n_kkt_rejected: 0,
+        units,
     };
 
     let stop = driver.run();

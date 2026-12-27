@@ -57,6 +57,30 @@ NumPy's generators.
 The six methods fall into three families by *how* they escape a minimum
 they have already found.
 
+## Units
+
+A search needs to know what a short distance, a gentle slope and a flat
+direction are, and those are fixed numbers. For a model in SI units, with
+lengths of `1e-10` m and energies of `1e-19` J, they mean nothing: every point
+of the box is flat, and saddles and slopes would count as minima.
+
+So the search measures the model first. If the box is narrower than `1e-2` or
+wider than `1e4` along some variable, or the gradients at a few sampled points
+are outside `1e-4` to `1e6`, it runs on the same problem with its variables,
+constraints and objective in units of their own size, and converts everything it
+reports back. A problem of ordinary size is searched as it is. Without a box
+there is nothing to say how long a variable is, so give `bounds` or, if there
+are none, state the model in units that make its numbers ordinary.
+
+Whatever you pass is in the units of your model: `dedup`, `sigma`, `amplitude`,
+`step`, `psd_tol`. What you leave out has its default in the units of the
+search.
+
+The functions for [saddle and critical points](#beyond-minima-saddle-points-and-critical-points)
+do the same, with narrower limits on what counts as ordinary, since they compare
+the gradient itself with zero. There it applies to `grad_tol`, `eig_tol`,
+`max_step`, `descent_step` and `connect_offset`.
+
 ## Repulsion — transform the problem and re-solve
 
 These modify the problem so the solver can no longer settle where it just

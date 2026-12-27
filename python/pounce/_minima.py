@@ -163,7 +163,7 @@ def find_minima(
     max_solves: int | None = None,
     patience: int = 8,
     dedup: float = 1e-4,
-    psd_tol: float = 1e-6,
+    psd_tol: float | None = None,
     kkt_tol: float | None = 1e-4,
     options: Mapping[str, Any] | None = None,
     strategy_kw: Mapping[str, Any] | None = None,
@@ -212,12 +212,14 @@ def find_minima(
         Custom metric ``d(a, b) -> float`` for dedup (e.g. periodic boxes).
         Defaults to Euclidean distance in the per-dimension scaled space.
     psd_tol
-        Smallest Hessian eigenvalue tolerated by the saddle-rejection check
-        (run when ``hess`` is given and ``n <= 256``). The Hessian is the
-        Lagrangian's, along the directions the active bounds and constraints
-        leave open; with nothing active, the objective's. Note this is an
-        **absolute** tolerance (scale-sensitive), unlike the scale-free dedup
-        metric; scale ``psd_tol`` with your objective's curvature if needed.
+        How far below zero a Hessian eigenvalue may be and still pass the
+        saddle-rejection check (run when ``hess`` is given and ``n <= 256``).
+        The Hessian is the Lagrangian's, along the directions the active
+        bounds and constraints leave open; with nothing active, the
+        objective's. A value given here is a curvature in the units of
+        ``fun`` and ``x``. The default is ``1e-6`` in the units the search
+        runs in, which are the problem's own unless its box or its gradients
+        are far from size 1 (see Notes).
     kkt_tol
         A converged local solve is rejected as a candidate when the solver's
         own **unscaled** dual infeasibility exceeds
@@ -248,6 +250,17 @@ def find_minima(
         "budget_exhausted"`` (``max_solves`` spent) ``|
         "sample_cap_reached"`` (MLSL ``max_samples`` hit), plus ``.n_solves``,
         ``.trace``, ``.seed`` and ``.lambdas``.
+
+    Notes
+    -----
+    What counts as a short distance, a flat slope or no curvature is a fixed
+    number, and right for a problem of ordinary size. If the box is narrower
+    than ``1e-2`` or wider than ``1e4`` along a variable, or the gradients at a
+    few sampled points are outside ``1e-4`` to ``1e6``, the search runs on the
+    problem in units of its own size and converts what it reports back.
+    Without ``bounds`` nothing says how long a variable is, and it is taken to
+    be of ordinary size. The lengths, heights and curvature you pass are always
+    in the units of ``fun`` and ``x``.
     """
     if method not in _METHODS:
         raise ValueError(f"unknown method {method!r}; choose from {sorted(_METHODS)}")
@@ -306,7 +319,7 @@ def find_minima(
         "method": method, "n_minima": int(n_minima),
         "max_solves": None if max_solves is None else int(max_solves),
         "patience": int(patience), "dedup": float(dedup),
-        "psd_tol": float(psd_tol),
+        "psd_tol": None if psd_tol is None else float(psd_tol),
         "kkt_tol": None if kkt_tol is None else float(kkt_tol),
         "seed": seed,
     }
