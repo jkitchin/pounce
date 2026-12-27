@@ -3083,41 +3083,46 @@ and `(0.2, 4)` to the corrected leg for the second item, and `COOLING` at
 `+1` under `Mode::Path` to
 `a_process_model_is_corrected_onto_the_resolve_in_any_units` for the third.
 
-## Convex solver: how much noise in a zero right-hand side is ignored
+## Convex solver: how much noise in place of a zero is ignored
 
 ### What is wrong
 
 The size of each variable and row is read off the data (`Units::of` in
 `crates/pounce-convex/src/units.rs`), and a right-hand side that is noise in place
 of a zero is no size. One that is `1e-8` or less of its row's terms does not
-count. One that is larger is data, though the model's author may mean a zero.
-The rows can then contradict one another in the units found, by more than the
-`1e-8` of their terms that is forgiven (`contradiction_beside`).
+count, and for a limit on one variable alone one of `1e-11` or less. One that is
+larger is data, though the model's author may mean a zero. An answer is then
+judged by the sizes it gives the model itself (`Units::at_point`), and rows that
+contradict one another by `1e-8` or less of their terms there are forgiven. Rows
+whose terms are all near zero at that point have next to none.
 
 ### How big
 
-97 models of Maros-Meszaros with noise in all zero right-hand sides of their
-equations, with either driver: up to `1e-10` all come out as they did before units
-were read off the data. With `1e-9` `QSC205` is infeasible and `QBORE3D`
-`optimal_inaccurate` after 255 iterations for 20. The variables of `QSC205` are
-near `1e-2`, and one of its rows then sets a sum of positive terms to `-1.3e-10`,
-so that no point satisfies the model.
+The 75 smallest models of Maros-Meszaros with noise in all zero right-hand sides of
+their equations, with and without presolve: up to `1e-10` all come out as they did
+before units were read off the data. With `1e-9` `QSC205` is infeasible, and it is,
+by `9e-11`: one of its rows sets a sum of terms that are not negative to less than
+zero.
 
-A few models take many more iterations for the same answer: `QFORPLAN` 367 for 27
-with both `qp_hsde=no` and `qp_presolve=no`, where the solve as given is off by
-more than `tol` in the model's units and the direct driver does poorly in them.
-And one whose only other constants are the bounds the cost drives its variables to
-can spend 200 iterations on units read off noise of `1e-13` before the solve as
-given answers it.
+Lower bounds of `1e-9` in place of zero do the same to models with a row that holds
+only for zeros. `QSC205` is infeasible by `1e-9` then. Without presolve so are
+`QBORE3D` and `QRECIPE`, which the NLP solver used to answer after the convex one had
+failed. Exact arithmetic confirms all four. The others that were solved still are,
+with bounds of `1e-6` too.
+
+A few models take many more iterations for the same answer. `QSIERRA` with lower
+bounds of `1e-6` takes 472 for 25 with presolve: the answer is off by `1.4e-6`, just
+over what is accepted, and the solve in natural units does not end. `QFORPLAN` takes
+367 for 27 with both `qp_hsde=no` and `qp_presolve=no`.
 
 ### Workaround
 
-Set a right-hand side that means zero to zero.
+Set a right-hand side or a bound that means zero to zero.
 
 ### How to tell whether a fix works
 
-`constants_that_are_rounding_say_nothing`, `a_tiny_constant_that_is_data_is_kept`
-and `a_contradiction_within_rounding_is_none`
+`constants_that_are_rounding_say_nothing`, `a_tiny_constant_that_is_data_is_kept`,
+`a_tiny_limit_on_one_variable_is_kept` and `a_contradiction_within_rounding_is_none`
 (`crates/pounce-convex/tests/mixed_units.rs`), then all of `benchmarks/qp` with the
 options at their defaults, with `qp_presolve=no` and with `qp_hsde=no`.
 

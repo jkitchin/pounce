@@ -1165,11 +1165,13 @@ enum In {
 
 /// Twenty stages, each of which passes on what the one before it made: every
 /// constant is zero but `first`. Those zeros are `noise` times what rounding or
-/// a file of ten digits leaves in place of one, `2^-53` up to `2^-30`. A linear
-/// program, or one of four variables is curved.
+/// a file of ten digits leaves in place of one, `2^-53` up to `2^-30`, or for a
+/// bound, which is read as stated from further down, `2^-39`. A linear program,
+/// or one of four variables is curved.
 fn stages(r: &mut Rng, first: f64, noise: f64, place: In, curved: bool) -> QpProblem {
     const WIDE: usize = 3;
     const LONG: usize = 20;
+    let digits = if place == In::Bound { 15.0 } else { 24.0 };
     let n = WIDE * LONG;
     let sign = if place == In::Inequality { -1.0 } else { 1.0 };
     let (mut rows, mut rhs, mut lb) = (Vec::new(), Vec::new(), vec![0.0; n]);
@@ -1180,7 +1182,7 @@ fn stages(r: &mut Rng, first: f64, noise: f64, place: In, curved: bool) -> QpPro
                 rows.push(tri(i, WIDE * (i - 1) + k, -sign * (0.25 + 0.75 * r.u())));
             }
         }
-        let zero = noise * 2.0_f64.powi(-53 + (24.0 * r.u()) as i32);
+        let zero = noise * 2.0_f64.powi(-53 + (digits * r.u()) as i32);
         rhs.push(sign * if i == 0 { first } else { zero });
         if place == In::Bound {
             rhs[i] = if i == 0 { first } else { 0.0 };
@@ -1270,6 +1272,74 @@ fn a_tiny_constant_that_is_data_is_kept() {
                 (made - small).abs() < 1e-3 * small,
                 "{place:?} {seed}: {made:e}"
             );
+        }
+    }
+}
+
+/// Rows in units of their own, and coefficients over three decades. A variable can
+/// be a thousand times what it is without standing out in a row where its
+/// coefficient is small, and a row it is large in was then measured by that: one
+/// that was off by `5e-4` of its terms was held, and the point without it optimal.
+#[test]
+fn a_row_is_measured_by_its_terms_at_the_answer() {
+    let cone = ConeSpec::Nonneg(6);
+    for seed in 0..150 {
+        let mut r = Rng::new(seed);
+        let mut p = model(&cone, &mut r);
+        let middle: Vec<f64> = (0..p.n).map(|_| r.s()).collect();
+        for (ts, side) in [(&mut p.a, &mut p.b), (&mut p.g, &mut p.h)] {
+            side.iter_mut().for_each(|v| *v = 0.0);
+            for t in ts.iter_mut() {
+                t.val *= 10.0_f64.powf(-3.0 * r.u());
+                side[t.row] += t.val * middle[t.col];
+            }
+        }
+        let plain = conic(&p, &cone, 1e-10);
+        assert_eq!(plain.status, QpStatus::Optimal, "{seed}");
+        let mut u = Units::random(&p, &cone, 9.0, &mut r);
+        (u.x, u.f) = (vec![1.0; p.n], 1.0);
+        let sol = solve_qp_ipm(&u.restate(&p), &QpOptions::default(), backend);
+        assert_eq!(sol.status, QpStatus::Optimal, "{seed}");
+        let off = (sol.obj - plain.obj).abs() / (1.0 + plain.obj.abs());
+        assert!(off < 1e-5, "{seed}: f is off by {off:e}");
+    }
+}
+
+/// `0 ≤ x₀ ≤ 1e-9` with `x₀ ≥ 5e-10` and a cost of `1e9` that asks for less, beside
+/// another variable near one. The size of a limit on one variable is stated: it
+/// is no noise, though in a sum it would be.
+#[test]
+fn a_tiny_limit_on_one_variable_is_kept() {
+    let least = 5e-10;
+    for row in [1.0, 1e30] {
+        for as_bound in [false, true] {
+            let p = QpProblem {
+                n: 2,
+                p_lower: vec![tri(0, 0, 1.0), tri(1, 1, 1.0)],
+                c: vec![1e9, -1.0],
+                a: vec![],
+                b: vec![],
+                g: if as_bound {
+                    vec![]
+                } else {
+                    vec![tri(0, 0, -row)]
+                },
+                h: if as_bound { vec![] } else { vec![-row * least] },
+                lb: vec![if as_bound { least } else { 0.0 }, 0.0],
+                ub: vec![2.0 * least, 10.0],
+            };
+            for (engine, solve) in QP_ENGINES {
+                let sol = solve(&p);
+                let name = format!("{engine}, row {row:e}, bound {as_bound}: {:?}", sol.x);
+                // The direct driver gives up on the two bounds, which it may: it
+                // is not to call another point the optimum.
+                if engine == "direct ipm" && sol.status == QpStatus::NumericalFailure {
+                    continue;
+                }
+                assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+                assert!((sol.x[0] - least).abs() < 1e-2 * least, "{name}");
+                assert!((sol.x[1] - 1.0).abs() < 1e-6, "{name}");
+            }
         }
     }
 }

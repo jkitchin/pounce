@@ -401,35 +401,6 @@ pub fn farkas_bound_multipliers(prob: &QpProblem, y: &[f64], z: &[f64]) -> (Vec<
     (s.z_lb, s.z_ub)
 }
 
-/// How far apart the rows and bounds that the Farkas ray `(y, z)` combines are,
-/// beside the size of their terms at `x`. No units change it. If it is `1e-10`,
-/// the contradiction is gone once each of them moves by `1e-10` of its own terms.
-pub(crate) fn contradiction_beside(prob: &QpProblem, y: &[f64], z: &[f64], x: &[f64]) -> f64 {
-    let BoundSplit { z_lb, z_ub, .. } = split_onto_bounds(prob, y, z);
-    let mut apart = 0.0;
-    let mut size = 0.0;
-    let mut add = |multiplier: f64, side: f64, terms: f64| {
-        if multiplier != 0.0 {
-            apart -= multiplier * side;
-            size += multiplier.abs() * (side.abs() + terms);
-        }
-    };
-    for (ts, side, multiplier) in [(&prob.a, &prob.b, y), (&prob.g, &prob.h, z)] {
-        let mut terms = vec![0.0; side.len()];
-        for t in ts.iter() {
-            terms[t.row] += (t.val * x[t.col]).abs();
-        }
-        for (i, terms) in terms.iter().enumerate() {
-            add(multiplier[i], side[i], *terms);
-        }
-    }
-    for (j, x) in x.iter().enumerate() {
-        add(z_lb[j], -prob.lb_of(j), x.abs());
-        add(z_ub[j], prob.ub_of(j), x.abs());
-    }
-    apart / size
-}
-
 /// Build and check the Farkas certificate from the ray `(y, z)`.
 pub fn farkas_certificate(
     prob: &QpProblem,

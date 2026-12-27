@@ -376,6 +376,9 @@ changes.
   about the units of a model, and rows that contradict one another by no more than
   that do not make it infeasible. Many Maros-Meszaros models have `1e-16` where a
   zero is meant.
+- An LP or QP answer is also judged by the sizes its own values give the model,
+  which noise in a constant cannot throw off. `5e-10 <= x <= 1e-9` with a cost of
+  `1e9`, beside a variable near one, ended in `numerical_failure` and is solved.
 - Presolve no longer hands the default QP driver a bound of its own making that a
   row with a tiny coefficient implies: `HUESTIS` takes 25 iterations for 44 and
   `BOYD1` 35 for 49.

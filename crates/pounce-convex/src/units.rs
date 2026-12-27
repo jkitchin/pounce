@@ -45,7 +45,7 @@ use std::collections::BTreeMap;
 /// root, so with `tol = 1e-8` an objective of `1e-4` left `x` two digits. Above
 /// this value the data is used as given, bit for bit: an objective within a
 /// factor ten of one is in ordinary units, and there is nothing to gain.
-pub(crate) const SMALL_OBJECTIVE: f64 = 0.1;
+const SMALL_OBJECTIVE: f64 = 0.1;
 
 /// Size of a row's largest term below which a problem is solved in its own
 /// units. A residual within `tol = 1e-8` leaves a row this small five digits.
@@ -73,6 +73,10 @@ const ROUNDINGS: f64 = 1e-14;
 /// A constant this much smaller than the terms it is with asks for what zero
 /// does, to within `tol` where those are near one.
 pub(crate) const NOTHING: f64 = 1e-8;
+
+/// The same for a limit on one variable alone. Its size is stated, and
+/// `5e-10 ≤ x ≤ 1e-9` beside variables near one is data.
+const NOTHING_ALONE: f64 = 1e-11;
 
 /// A bound or a right-hand side this large stands for none, by the convention
 /// of the NLP arm, and is no size. A box of `2e19` made it the size of both
@@ -285,8 +289,14 @@ fn whole_ratio(v: f64, of: f64) -> bool {
     true
 }
 
+/// The size of what is `v` at a point and can be `most`: an amount that is a
+/// millionth of that is where a solve stops short of zero.
+fn or_most(v: f64, most: f64) -> f64 {
+    if v > 1e-6 * most { v } else { most }
+}
+
 /// `2^u`, `u` rounded.
-pub(crate) fn exp2(u: f64) -> f64 {
+fn exp2(u: f64) -> f64 {
     2.0_f64.powi(u.round() as i32)
 }
 
@@ -328,6 +338,10 @@ struct Constant {
     /// Whether it keeps what it is beside from zero. `x ≤ 1e15` says nothing
     /// about the size of `x`, and `x ≥ 10` does.
     forces: bool,
+    /// Whether it is a limit on one variable alone: a bound, or an inequality
+    /// with one entry. A size that is stated is not to be taken for the noise of
+    /// a sum. An equality with one entry, `x = 0`, is as often the noise of one.
+    alone: bool,
     side: f64,
 }
 
@@ -374,7 +388,12 @@ impl Fit {
     /// has 5. With all of them the variables came out at `1e-15`, a size at
     /// which the 198 contradict one another. Such a constant is next to nothing
     /// beside its row where the others are met.
-    fn solve_past_rounding(&mut self, prob: &QpProblem, constants: &[Constant]) -> Vec<f64> {
+    fn solve_past_rounding(
+        &mut self,
+        prob: &QpProblem,
+        constants: &[Constant],
+        limits: &[(f64, f64)],
+    ) -> Vec<f64> {
         let mut u = self.solve();
         let weights: Vec<f64> = constants.iter().map(|c| self.terms[c.term].w).collect();
         let mut dropped = vec![false; constants.len()];
@@ -403,9 +422,16 @@ impl Fit {
                     curved[j] = curved[j].max(t.val.abs().log2() + u[k]);
                 }
             }
-            let asked = (prob.c.iter().zip(&curved))
-                .filter(|(c, p)| **c != 0.0 && p.is_finite())
-                .map(|(c, p)| c.abs().log2() - p);
+            // What a limit on the variable keeps it from is not asked for: with
+            // `x ≥ 0` a cost of `1e9` beside a curvature of 1 asks for zero.
+            let asked = (prob.c.iter().zip(&curved).zip(limits))
+                .filter(|((c, p), _)| **c != 0.0 && p.is_finite())
+                .map(|((c, p), limits)| (c, c.abs().log2() - p, limits))
+                .filter(|(c, size, (lo, up))| match **c > 0.0 {
+                    true => *lo <= 0.0 && lo.abs().log2() >= *size,
+                    false => *up >= 0.0 && up.abs().log2() >= *size,
+                })
+                .map(|(_, size, _)| size);
             // A bound that the cost drives a variable to may be out of reach, so
             // it speaks only against what is rounding beside it.
             let driven = |c: &Constant| match c.of {
@@ -421,8 +447,11 @@ impl Fit {
                 })
                 .chain(asked)
                 .fold(0.0_f64, f64::max);
-            let now: Vec<bool> = (beside.iter())
-                .map(|v| *v <= most + NOTHING.log2())
+            let now: Vec<bool> = (constants.iter().zip(&beside))
+                .map(|(c, v)| {
+                    let nothing = if c.alone { NOTHING_ALONE } else { NOTHING };
+                    *v <= most + nothing.log2()
+                })
                 .collect();
             if now == dropped {
                 break;
@@ -724,13 +753,22 @@ impl Units {
         // The constants of the model: what each is beside, and whether it keeps
         // that from zero.
         let mut constants: Vec<Constant> = Vec::new();
+        let mut g_terms = vec![0; prob.m_ineq()];
+        for t in g.iter().filter(|t| t.val != 0.0) {
+            g_terms[t.row] += 1;
+        }
         let mut note = |fit: &Fit, of: Beside, val: f64, forces: bool| {
             if val != 0.0 && val.abs() < NO_LIMIT {
                 constants.push(Constant {
                     term: fit.terms.len(),
-                    of,
                     size: val.abs().log2(),
                     forces,
+                    alone: match of {
+                        Beside::Equality(_) => false,
+                        Beside::Inequality(k) => g_terms[k] == 1,
+                        Beside::Variable(_) => true,
+                    },
+                    of,
                     side: val,
                 });
             }
@@ -770,7 +808,15 @@ impl Units {
                 fit.add([j, none, none], [1.0, 0.0, 0.0], end, 1.0, w);
             }
         }
-        let u = fit.solve_past_rounding(prob, &constants);
+        let mut limits: Vec<(f64, f64)> = (0..n).map(|j| (prob.lb_of(j), prob.ub_of(j))).collect();
+        for t in (g.iter()).filter(|t| t.val != 0.0 && orthant[t.row] && g_terms[t.row] == 1) {
+            let (limit, (lo, up)) = (h[t.row] / t.val, &mut limits[t.col]);
+            match t.val > 0.0 {
+                true => *up = up.min(limit),
+                false => *lo = lo.max(limit),
+            }
+        }
+        let u = fit.solve_past_rounding(prob, &constants, &limits);
         let x: Vec<f64> = u[..n].iter().map(|u| exp2(*u)).collect();
 
         // A row with a scale of its own is measured by its largest term, a
@@ -906,6 +952,127 @@ impl Units {
         rows.chain(self.x.iter().copied()).fold(1.0, f64::max)
     }
 
+    /// Units read off an answer `x` to an LP or QP, `None` at zero. The size of
+    /// `x_j` is the most it can be and still not stand out in a row it is in,
+    /// nor in the objective. That of a row is its largest term at `x`, or, where
+    /// all of them are next to nothing, at those sizes.
+    ///
+    /// No constant has a say in them, so none that is noise does. Every size
+    /// changes with the units the model is stated in as `x_j` does itself.
+    pub(crate) fn at_point(prob: &QpProblem, x: &[f64]) -> Option<Units> {
+        /// How many rows away a size is felt.
+        const PASSES: usize = 2;
+        let point: Vec<f64> = x.iter().map(|v| v.abs()).collect();
+        let mut size = point.clone();
+        if size.len() != prob.n || !size.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let rows = |ts: &[Triplet], size: &[f64], rows: usize| {
+            let mut row = vec![0.0_f64; rows];
+            for t in ts {
+                row[t.row] = row[t.row].max(t.val.abs() * size[t.col]);
+            }
+            row
+        };
+        // Not the terms of the curvature one by one: on the way along a ray they
+        // grow with its square and cancel.
+        let mut px = vec![0.0; prob.n];
+        prob.p_mul_add(x, &mut px);
+        let curved: f64 = px.iter().zip(x).map(|(p, x)| p * x).sum();
+        let linear = prob.c.iter().zip(x).map(|(c, x)| (c * x).abs());
+        let value = linear.sum::<f64>() + curved.abs();
+        // By its cost and by its curvature.
+        let mut unseen: Vec<f64> = prob.c.iter().map(|c| value / c.abs()).collect();
+        for t in (prob.p_lower.iter()).filter(|t| t.row == t.col && t.val != 0.0) {
+            unseen[t.row] = unseen[t.row].min((value / t.val.abs()).sqrt());
+        }
+        for _ in 0..PASSES {
+            let a = rows(&prob.a, &size, prob.m_eq());
+            let g = rows(&prob.g, &size, prob.m_ineq());
+            for (ts, row) in [(&prob.a, &a), (&prob.g, &g)] {
+                for t in ts.iter().filter(|t| t.val != 0.0) {
+                    size[t.col] = size[t.col].max(row[t.row] / t.val.abs());
+                }
+            }
+            for (size, most) in size.iter_mut().zip(&unseen).filter(|(_, v)| v.is_finite()) {
+                *size = size.max(*most);
+            }
+        }
+        let unit = |v: f64| {
+            if v > 0.0 && v.is_finite() {
+                exp2(v.log2())
+            } else {
+                1.0
+            }
+        };
+        let x: Vec<f64> = size.iter().map(|v| unit(*v)).collect();
+        let of_rows = |ts: &[Triplet], m: usize| -> Vec<f64> {
+            let (at_x, at_most) = (rows(ts, &point, m), rows(ts, &x, m));
+            let sizes = at_x.into_iter().zip(at_most);
+            sizes
+                .map(|(v, most)| 1.0 / unit(or_most(v, most)))
+                .collect()
+        };
+        let (a, g) = (
+            of_rows(&prob.a, prob.m_eq()),
+            of_rows(&prob.g, prob.m_ineq()),
+        );
+        (value > 0.0).then(|| Units {
+            a,
+            g,
+            boosts: Vec::new(),
+            obj: unit(value),
+            value,
+            x,
+            doubtful_rows: false,
+        })
+    }
+
+    /// The error of `sol` in these units, which are those of [`Units::at_point`]
+    /// it: its KKT residuals, nothing taken off for rounding, and what the rows
+    /// it violates are worth by their multipliers beside the objective.
+    pub(crate) fn error_at_point(&self, prob: &QpProblem, sol: &QpSolution) -> f64 {
+        let mut a = prob.b.iter().map(|v| -v).collect::<Vec<_>>();
+        let mut g = prob.h.iter().map(|v| -v).collect::<Vec<_>>();
+        prob.a_mul_add(&sol.x, &mut a);
+        prob.g_mul_add(&sol.x, &mut g);
+        let equalities = a.iter().zip(&sol.y).map(|(r, y)| (r * y).abs());
+        let inequalities = g.iter().zip(&sol.z).map(|(r, z)| r.max(0.0) * z.abs());
+        let worth: f64 = equalities.chain(inequalities).sum();
+        self.raw_kkt_error(prob, sol).max(worth / self.obj)
+    }
+
+    /// How far apart the rows and bounds that the Farkas ray `(y, z)` combines
+    /// are beside their terms at `x`, in these units, which are those of
+    /// [`Units::at_point`] it.
+    pub(crate) fn contradiction(
+        &self,
+        prob: &QpProblem,
+        x: &[f64],
+        (y, z): (&[f64], &[f64]),
+    ) -> f64 {
+        let (lb, ub) = crate::certificate::farkas_bound_multipliers(prob, y, z);
+        let mut apart = 0.0;
+        let mut size = 0.0;
+        let mut add = |multiplier: f64, side: f64, unit: f64| {
+            if multiplier != 0.0 {
+                apart -= multiplier * side;
+                size += multiplier.abs() * unit;
+            }
+        };
+        for (multipliers, sides, factors) in [(y, &prob.b, &self.a), (z, &prob.h, &self.g)] {
+            for ((multiplier, side), factor) in multipliers.iter().zip(sides).zip(factors) {
+                add(*multiplier, *side, 1.0 / factor);
+            }
+        }
+        for (j, (x, most)) in x.iter().zip(&self.x).enumerate() {
+            let size = or_most(x.abs(), *most);
+            add(lb[j], -prob.lb_of(j), size);
+            add(ub[j], prob.ub_of(j), size);
+        }
+        apart / size
+    }
+
     /// Whether solving `prob` as given is wasted: its objective is small in
     /// value, so that a gap within `tol` says nothing, or in its coefficients,
     /// to which the stopping rule tightens `tol`.
@@ -914,21 +1081,31 @@ impl Units {
         unit > 0.0 && unit.min(self.value) < SMALL_OBJECTIVE
     }
 
-    /// Units that differ from the caller's in the objective alone, where that is
-    /// all that is small. A model whose rows and variables are near one keeps
-    /// them bit for bit: with all of them restated CONT-300 of Maros-Meszaros
-    /// took 31 iterations for 15.
-    pub(crate) fn objective_only(&self, prob: &QpProblem) -> Option<Units> {
+    /// Whether the objective, which is small, is all that is not near one.
+    pub(crate) fn near_one_but_for_objective(&self, prob: &QpProblem) -> bool {
         let near_one = |v: &f64| (SMALL_ROW..=1.0 / SMALL_ROW).contains(v);
-        let only = self.obj < SMALL_OBJECTIVE
+        self.obj < SMALL_OBJECTIVE
             && !self.doubtful_rows
             && !self.small_rows(prob)
-            && self.x.iter().all(near_one);
-        only.then(|| self.of_objective(self.obj))
+            && self.x.iter().all(near_one)
+    }
+
+    /// Units that differ from the caller's in the objective alone, if that is
+    /// small. A model whose rows and variables are near one keeps them bit for
+    /// bit: with all of them restated CONT-300 of Maros-Meszaros took 31
+    /// iterations for 15. In any other the variables' sizes are in doubt, and the
+    /// objective's is that of its coefficients.
+    pub(crate) fn objective_only(&self, prob: &QpProblem) -> Option<Units> {
+        let unit = crate::qp::cost_unit(prob);
+        if self.near_one_but_for_objective(prob) {
+            Some(self.of_objective(self.obj))
+        } else {
+            (unit > 0.0 && unit < SMALL_OBJECTIVE).then(|| self.of_objective(exp2(unit.log2())))
+        }
     }
 
     /// Units that are one but for the objective's.
-    pub(crate) fn of_objective(&self, obj: f64) -> Units {
+    fn of_objective(&self, obj: f64) -> Units {
         Units {
             x: vec![1.0; self.x.len()],
             a: vec![1.0; self.a.len()],

@@ -545,7 +545,13 @@ The CLI prints a note, and Python's `scaling_warning` says so, where the answer
 does not satisfy it (`dev-notes/known-limitations.md`); write it in larger units.
 
 A right-hand side that is `1e-8` or less of the terms in its row is noise in place
-of a zero as far as sizes go. It stays in the model.
+of a zero as far as sizes go. For a bound, or an inequality with one variable, the
+limit is `1e-11`. Both stay in the model.
+
+Units found in data with noise in it can still be off. An LP or QP answer is
+therefore also judged by sizes that no constant has a say in: those its own values
+give the rows and the objective. A point that is optimal by them is not overruled
+by an "infeasible" found in other units.
 
 ## Presolve (PaPILO-inspired)
 
