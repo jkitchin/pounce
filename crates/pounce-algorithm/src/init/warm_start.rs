@@ -364,12 +364,15 @@ impl IterateInitializer for WarmStartIterateInitializer {
         // OptimizeTNLP call that opted into warm_start_init_point=yes
         // (curr.x is the application's placeholder seed — allocated but
         // never written). Detect the latter and rebuild `curr` from the
-        // NLP's get_starting_x/y/z hooks before clamping.
+        // NLP's get_starting_x/y/z hooks before clamping. The slacks are
+        // asked too: with every variable fixed `x` has no entries, and an
+        // empty vector reads as written, so `x` alone sent an unwritten `s`
+        // into the measurements below (a panic in the first `d - s`).
         let needs_seed_from_nlp = {
             let borrow = data.borrow();
             match borrow.curr.as_ref() {
                 None => return false,
-                Some(c) => !is_initialized(&c.x),
+                Some(c) => !is_initialized(&c.x) || !is_initialized(&c.s),
             }
         };
 
