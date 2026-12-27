@@ -1672,7 +1672,10 @@ With `solve_quality_audit=yes` (the default), a `Solve_Succeeded` /
 **once** from the returned point: the first with the scaling re-evaluated
 there, the second with the objective multiplied by `1/g` (capped at `1e10`),
 where `g` is the larger of `max|grad f|` at the start and at the returned
-point. A re-solve is spent only when it would change something:
+point. "No worse" with a larger objective factor means a
+tenth of the complementarity at most, no larger dual infeasibility, and a
+constraint violation that is no larger or within `tol`. A re-solve is spent only
+when it would change something:
 
 * the re-scale only when the factor gradient-based scaling computes **at the
   returned point** is at least `10x` the frozen one (a legitimately large
@@ -1686,6 +1689,13 @@ point. A re-solve is spent only when it would change something:
   the caller owns the scaling (`nlp_scaling_method` `none` /
   `user-scaling`), the run gets the `objective_scale_small` warning instead of
   a re-solve, so there is no band of objective scales that gets neither.
+
+The gradient has the size of the objective only where the variables are of size
+1. So the audit also reads `|∂f/∂x_j|` times the size of `x_j`: the width of its
+box, or its larger value at the start and the answer. If the largest of these is
+a hundredth of the gradient or less, and the complementarity exceeds `1e-7` of
+it, the objective is scaled up by its inverse. This finds an objective of `1e-4`
+behind a gradient of 1 because one variable is in units of `1e4` its size.
 
 The re-solve is promoted only if it returns a clean verdict, is no
 worse in the model's own units, strictly improves the quantity that triggered

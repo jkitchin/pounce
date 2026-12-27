@@ -254,9 +254,15 @@ impl ScaleAuditInput {
     /// A gradient is small as well where the variables are large, which says
     /// nothing about the objective: its terms do. `hessian_diagonal_scaling`
     /// makes such variables, and an objective it had scaled up already was
-    /// scaled up a second time, by `1e3`, on a gradient of `1e-3`.
+    /// scaled up a second time, by `1e3`, on a gradient of `1e-3`. Terms no
+    /// larger than that by a material factor leave the reading as it is.
     fn objective_scale(&self) -> Number {
-        self.grad_scale().max(self.answer_terms)
+        let g = self.grad_scale();
+        if self.answer_terms > SCALE_AUDIT_MATERIAL * g {
+            self.answer_terms
+        } else {
+            g
+        }
     }
 
     /// The objective's gradient scale: the larger of the two measurements, so
@@ -374,7 +380,9 @@ fn restate_factor(inp: ScaleAuditInput) -> Option<Number> {
 /// and on an objective of `1e-6` a violation of `1.4e-9` in the re-solve, well
 /// within `tol`, outweighed a complementarity that fell from `9e-10` to
 /// `1.5e-14`: the re-solve was declined and `x` stayed off by `2e-2`. So a
-/// larger violation counts only above `tol`.
+/// larger violation counts only above `tol`, where the solver itself applies
+/// it: to the scaled rows. One of size `1e3` was off by `4e-8` in the model's
+/// units.
 fn objective_is_better_resolved(
     base: &SolveStatistics,
     retry: &SolveStatistics,
@@ -386,8 +394,7 @@ fn objective_is_better_resolved(
     };
     retry.final_unscaled_compl_to_target < 0.1 * base.final_unscaled_compl_to_target
         && (retry.final_unscaled_kkt_error <= base.final_unscaled_kkt_error
-            || (of_objective(retry) <= of_objective(base)
-                && retry.final_unscaled_constr_viol <= tol))
+            || (of_objective(retry) <= of_objective(base) && retry.final_constr_viol <= tol))
 }
 
 /// A variable without a finite box is sized by its values at the start and the
@@ -13771,20 +13778,21 @@ mod tests {
     }
 
     /// Every arm of the rule, on the numbers of a model whose objective is
-    /// `1e-6` and whose rows are near one.
+    /// `1e-6` and whose rows, of size ten, are scaled to one.
     #[test]
     fn a_row_within_tol_does_not_outweigh_the_objective() {
         let stats = |dual: Number, viol: Number, compl: Number| SolveStatistics {
             final_unscaled_dual_inf: dual,
-            final_unscaled_constr_viol: viol,
+            final_constr_viol: viol,
+            final_unscaled_constr_viol: 10.0 * viol,
             final_unscaled_compl_to_target: compl,
-            final_unscaled_kkt_error: dual.max(viol).max(compl),
+            final_unscaled_kkt_error: dual.max(10.0 * viol).max(compl),
             ..SolveStatistics::default()
         };
         let base = stats(9.1e-15, 1e-16, 9.1e-10);
         let better = |retry| objective_is_better_resolved(&base, &retry, 1e-8);
         assert!(better(stats(3.9e-15, 1.4e-9, 1.5e-14)));
-        // The violation is the model's to notice.
+        // A violation above `tol` in the scaled rows.
         assert!(!better(stats(3.9e-15, 1.4e-8, 1.5e-14)));
         // The dual residual got worse than anything the base had.
         assert!(!better(stats(1e-8, 1.4e-9, 1.5e-14)));
