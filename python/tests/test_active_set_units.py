@@ -85,6 +85,31 @@ def test_active_set_at_a_kink_and_at_fixed_variables():
         assert lower.tolist() == [False, True]
 
 
+@pytest.mark.parametrize("share, held", [(0.05, False), (0.2, False), (0.3, True), (0.5, True)])
+def test_active_set_near_the_threshold(share, held):
+    # min 0.5 (x - c)^2 with x <= 1, at a point a coarse solve would leave: slack
+    # 0.1 and the multiplier that makes the bound's share exactly `share`. The
+    # optimum is inside the bound for a share under 1/2. The threshold was 0.1,
+    # which is a share that slack constraints reach.
+    z = 0.1 * share / (1.0 - share)
+    empty = np.zeros(0)
+    for sx, sf in UNITS:
+        _, upper, _ = active_set(
+            np.eye(1) * sf / sx**2, np.zeros((0, 1)), np.array([0.9]) * sx, empty,
+            np.array([-np.inf]), np.array([1.0]) * sx, empty, empty,
+            empty, np.zeros(1), np.array([z]) * sf / sx,
+        )
+        assert upper.tolist() == [held]
+        # The same limit as a constraint row.
+        _, _, rows = active_set(
+            np.eye(1) * sf / sx**2, np.eye(1), np.array([0.9]) * sx,
+            np.array([0.9]) * sx, np.array([-np.inf]), np.array([np.inf]),
+            np.array([-np.inf]), np.array([1.0]) * sx,
+            np.array([z]) * sf / sx, np.zeros(1), np.zeros(1),
+        )
+        assert rows.tolist() == [held]
+
+
 def test_active_set_of_a_row_centred_between_its_limits():
     # The two sides' multipliers cancel, so the net one is round-off.
     for lam in (1e-22, -1e-22, 0.0):

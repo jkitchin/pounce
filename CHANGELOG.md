@@ -81,9 +81,11 @@ changes.
   convex solver no longer lose accuracy when the objective is tiny in its units.
   With `x` in small units the answer was wrong by up to its own size under
   `optimal`, and with `x` in large units, or an objective of about 1e-12, the
-  solve ended at the iteration limit. A problem whose objective is below about
-  0.1 is now solved in its natural units and converted back. Others are solved
-  as before, bit for bit.
+  solve ended at the iteration limit. A problem whose largest objective term
+  (`c_j x_j` or `P_ij x_i x_j`, estimated from the data) is below about 0.1 is
+  now solved in its natural units and converted back. This is not the optimal
+  value, which can be large all the same. Others are solved as before, bit for
+  bit.
 - `QpFactorization.solve` returns `numerical_failure` for a problem of another
   shape, as documented. With fewer rows than the captured one it panicked.
 - The adaptive `solve_bvp` is as accurate for a small solution as for one of order

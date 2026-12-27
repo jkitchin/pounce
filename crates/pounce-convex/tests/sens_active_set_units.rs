@@ -6,7 +6,8 @@
 //!
 //! * a constraint that is slack, but whose multiplier `mu/slack` is well above
 //!   the `1e-7` that used to decide (`a_slack_constraint_is_not_held`);
-//! * a constraint at a kink (`a_kink_is_held_and_reported`);
+//! * a constraint at a kink (`a_kink_is_held_and_reported`), and one that only a
+//!   coarse solve leaves near one (`a_share_near_the_threshold`);
 //! * a constraint that binds with an ordinary multiplier but whose slack no
 //!   step can move, because an equality repeats it
 //!   (`a_row_an_equality_repeats_is_held`).
@@ -236,6 +237,38 @@ fn a_kink_is_held_and_reported() {
                 "tol {tol:e}, units {k}"
             );
             assert!(dx[0].abs() < 1e-7, "tol {tol:e}, units {k}: {dx:?}");
+        }
+    }
+}
+
+/// `½(x − c)²` under `x ≤ 1`, at a point a coarse solve would leave: slack `0.1`
+/// and the multiplier `z = 0.1·t/(1 − t)`, which is a share of exactly `t`. The
+/// optimum of that model is inside the bound for `t < ½`, so such a point is
+/// slack, and only shares close to `½` are given the benefit of the doubt. The
+/// threshold was `0.1`, inside the population of slack constraints.
+#[test]
+fn a_share_near_the_threshold() {
+    for (t, held) in [(0.05, false), (0.2, false), (0.3, true), (0.5, true)] {
+        let (x, z) = (0.9, 0.1 * t / (1.0 - t));
+        let p = QpProblem {
+            n: 1,
+            p_lower: vec![tri(0, 0, 1.0)],
+            c: vec![-x - z],
+            a: vec![],
+            b: vec![],
+            g: vec![tri(0, 0, 1.0)],
+            h: vec![1.0],
+            lb: vec![],
+            ub: vec![],
+        };
+        let mut s = solved(&p);
+        (s.x[0], s.z[0]) = (x, z);
+        for (k, u) in unit_systems(1, 1).iter().enumerate() {
+            let (q, r) = restate(&p, &s, u);
+            let sens = QpSensitivity::build_default(&q, &r, backend).expect("sensitivity");
+            assert_eq!(!sens.active_ineq().is_empty(), held, "share {t}, units {k}");
+            // Held or not, none of these is clear, and the caller is told.
+            assert_eq!(sens.weakly_active_ineq(), [0], "share {t}, units {k}");
         }
     }
 }

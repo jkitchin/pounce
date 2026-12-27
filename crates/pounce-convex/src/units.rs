@@ -23,7 +23,8 @@
 use crate::ipm::QpWarmStart;
 use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus, Triplet};
 
-/// Objective value below which a problem is solved in its own units.
+/// Size of the largest objective term, as [`Units::of`] estimates it, below which
+/// a problem is solved in its own units. This is not the optimal value.
 ///
 /// The gap is held to an absolute `tol` and `x` is good to about its square
 /// root, so with `tol = 1e-8` an objective of `1e-4` left `x` two digits. Above

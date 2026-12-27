@@ -36,16 +36,37 @@ use std::collections::BTreeMap;
 
 /// A constraint whose share is above this holds the solution. Well below `½`,
 /// so a weakly active constraint counts as active (and is reported as weak).
-const HELD_MIN: f64 = 0.1;
+///
+/// Measured on 12 000 random LPs and strictly convex QPs of 2 to 9 variables
+/// whose active set was chosen first, with slacks and multipliers from `1e-3`
+/// to 1 and the objective in units from `1e-3` to `1e6`, solved at the default
+/// `tol`:
+///
+/// | constraint | how many | share, smallest and largest |
+/// |---|---|---|
+/// | active | 35 718 | `0.507` … `1.65` |
+/// | kink | 8 105 | `0.431` … `1.04` |
+/// | inactive | 54 641 | `−0.24` … `0.121` |
+///
+/// The populations approach each other as `tol` is loosened. At `1e-6`, this
+/// value misreads 122 of 65 776 constraints. At `0.1` it was 528, nearly all of
+/// them inactive ones read as active. At `1e-4` no value separates them.
+const HELD_MIN: f64 = 0.25;
 
 /// Shares strictly between these belong to a kink: neither the slack nor the
 /// multiplier accounts for the whole pair.
+///
+/// In the measurement above this reports 8 102 of the 8 105 kinks, along with
+/// 0.9% of the active and 1.0% of the inactive constraints. 96% of those have a
+/// multiplier or a slack below `1e-2`.
 const WEAK_BAND: (f64, f64) = (0.01, 0.99);
 
 /// Regularization of the equilibrated step matrix; refinement removes it.
 const STEP_REG: f64 = 1e-13;
 
-/// Relative residual above which the step is not evidence of anything.
+/// Relative residual above which the step is not evidence of anything. It is
+/// for a matrix that is singular to working precision: on the problems above no
+/// residual is larger than `1e-12`.
 const STEP_RESIDUAL_MAX: f64 = 1e-2;
 
 /// The share `t` of each constraint, `NaN` where the pair carries no multiplier

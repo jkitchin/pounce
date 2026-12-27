@@ -66,11 +66,13 @@ a `QpResult` dataclass with a `.success` property. The solver reports
 `'dual_infeasible'`) backed by a Farkas / recession certificate rather than
 an iteration-limit guess.
 
-A problem whose objective is small in the units you wrote it in (below about
-0.1) is solved in its natural units and converted back, so `x` is as accurate
-for costs in millionths as for costs of order one. A variable that contributes
-next to nothing to the objective is known to fewer digits than the others;
-tighten `tol` if you need it.
+A problem whose objective is small in the units you wrote it in is solved in its
+natural units and converted back, so `x` is as accurate for costs in millionths
+as for costs of order one. Small means that its largest single term, `c_j x_j`
+or `P_ij x_i x_j` as estimated from the data, is below about 0.1. It does not
+refer to the optimal value. A variable that contributes next to nothing to the
+objective is known to fewer digits than the others; tighten `tol` if you need
+it.
 
 ## Second-order cone programs
 
