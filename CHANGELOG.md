@@ -394,10 +394,10 @@ changes.
   smaller numbers than the Hessian. The error of the back-solve in those rows
   was hidden by the other rows, and a step could be wrong by a factor of 1e6
   with no warning.
-- Sensitivity steps, reduced Hessians and derivatives of a nonlinear solve are
-  right when it scaled the variables itself (`hessian_diagonal_scaling`) and the
-  scale audit then solved again. They came back in the scaled variables, wrong by
-  up to 1e6 in one entry, with no warning.
+- Sensitivity steps are right when the solve scaled the variables itself
+  (`hessian_diagonal_scaling`) and the scale audit then solved again. The change
+  in `x` came back in the scaled variables, wrong by a factor of up to 1e6 per
+  variable, with no warning.
 - `QpSensitivity` gives the same derivative in every system of units, also when the
   units within one model differ by up to 18 decades, for every cone.
 - `curve_fit` and `curve_fit_minima` no longer spend thousands of iterations at a fit
