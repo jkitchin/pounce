@@ -2413,7 +2413,8 @@ class JaxProblem:
             with self._registry_lock:
                 self._pinned_solvers.clear()
 
-        if threading.current_thread().name.startswith(self._factor_thread_prefix):
+        on_worker = threading.current_thread().name.startswith(self._factor_thread_prefix)
+        if on_worker:
             _drop_pinned()
         else:
             try:
@@ -2421,7 +2422,10 @@ class JaxProblem:
             except RuntimeError:
                 pass
         self._closed = True
-        self._factor_executor.shutdown(wait=False)
+        # The worker is idle by now, so waiting for it to end costs nothing,
+        # and the caller gets its thread back before the next problem starts
+        # one. It cannot wait for itself.
+        self._factor_executor.shutdown(wait=not on_worker)
 
     def __enter__(self) -> "JaxProblem":
         return self
