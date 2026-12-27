@@ -290,7 +290,13 @@ where
                 reason: ps.discarded_infeasibility().map(|t| t.to_string()),
             };
             let ray = (red.status == QpStatus::PrimalInfeasible).then(|| ps.postsolve_farkas(&red));
-            (ps.postsolve(&red), report, ray)
+            let (sol, own) =
+                recheck_presolved(prob, &[], o, ps.postsolve(&red), t0.elapsed(), solve);
+            if own && sol.status == QpStatus::PrimalInfeasible {
+                let ray = (sol.y.clone(), sol.z.clone());
+                return (sol, report, Some(ray));
+            }
+            (sol, report, ray)
         }
         PresolveOutcome::Infeasible(trigger) => (
             trivial(QpStatus::PrimalInfeasible),
@@ -325,6 +331,59 @@ where
             (check.sol, report, None)
         }
     }
+}
+
+/// Check the answer to a presolved problem, lifted to `prob`, in the problem's
+/// natural units ([`crate::units`]), and where it fails there solve `prob` itself
+/// with `solve`. The flag says that `solve` ran and its verdict replaced `sol`.
+///
+/// Presolve compares activities and bounds with tolerances that are absolute
+/// below one. Rows of `1e-10` were all implied to it, and the point that was
+/// then `Optimal` was off by its own size. This is asked of the answer and not
+/// of the model: one with a few small rows, like NETLIB SHARE1B, is presolved
+/// and solved best as it is given.
+///
+/// `spent` is the time already charged to `sol`. The second solve is within
+/// what is left of it, and of a `max_iter` the caller set. An `Optimal` it does
+/// not replace is `OptimalInaccurate`.
+pub fn recheck_presolved<S>(
+    prob: &QpProblem,
+    cones: &[crate::cones::ConeSpec],
+    opts: &QpOptions,
+    mut sol: QpSolution,
+    spent: std::time::Duration,
+    solve: S,
+) -> (QpSolution, bool)
+where
+    S: FnOnce(&QpProblem, &QpOptions) -> QpSolution,
+{
+    if crate::ipm::lifted_answer_holds(prob, cones, opts.tol, &sol) {
+        return (sol, false);
+    }
+    let time_limit = opts.time_limit.map(|l| l.saturating_sub(spent));
+    let stop = time_limit.is_some_and(|l| l.is_zero())
+        || crate::deadline::expired()
+        || crate::debug_stop::requested();
+    if let Some(max_iter) = opts.iterations_left(sol.iters).filter(|_| !stop) {
+        let o = QpOptions {
+            max_iter,
+            time_limit,
+            ..*opts
+        };
+        let own = solve(prob, &o);
+        let iters = sol.iters + own.iters;
+        if matches!(
+            own.status,
+            QpStatus::Optimal | QpStatus::PrimalInfeasible | QpStatus::DualInfeasible
+        ) {
+            return (QpSolution { iters, ..own }, true);
+        }
+        sol.iters = iters;
+    }
+    if sol.status == QpStatus::Optimal {
+        sol.status = QpStatus::OptimalInaccurate;
+    }
+    (sol, false)
 }
 
 /// `o` for the objective-free solve of [`confirm_unbounded`]: no objective

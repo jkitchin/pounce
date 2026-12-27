@@ -3941,9 +3941,8 @@ fn certifies_primal_infeasible(prob: &QpProblem, y: &[f64], z: &[f64], opts: &Qp
 /// An explicit user `max_iter` always wins; otherwise scale with the problem
 /// and keep 200 as a floor for tiny instances.
 fn active_set_iter_budget(opts: &QpOptions, n: usize, m: usize) -> u32 {
-    const DEFAULT_IPM_MAX_ITER: usize = 200;
     const PER_DIM: usize = 10;
-    if opts.max_iter != DEFAULT_IPM_MAX_ITER {
+    if opts.max_iter != crate::ipm::DEFAULT_MAX_ITER {
         // User set it explicitly — respect it.
         return opts.max_iter.min(u32::MAX as usize) as u32;
     }

@@ -38,7 +38,7 @@ use pounce_linsol::SparseSymLinearSolverInterface;
 
 use crate::active_set::empty_solution;
 use crate::ipm::{QpOptions, QpWarmStart, solve_qp_ipm, solve_qp_ipm_warm};
-use crate::pipeline::feasibility_options;
+use crate::pipeline::{feasibility_options, recheck_presolved};
 use crate::presolve::{
     ConvexPresolveFingerprint, ConvexWarmReport, ImpliedBounds, Presolve, PresolveOutcome,
     confirm_unbounded, convex_presolve_fingerprint, presolve_for,
@@ -56,6 +56,10 @@ use crate::qp::{QpProblem, QpSolution, QpStatus};
 /// [`ActiveSetSession`](crate::ActiveSetSession)'s `NoSolve` leg.
 pub struct ConvexPresolveSession {
     presolve: bool,
+    /// Presolve's answer to an earlier problem failed the check in the
+    /// problem's own units ([`recheck_presolved`]): the family is solved
+    /// without it from there on.
+    set_aside: bool,
     retained: Option<Presolve>,
     retained_fp: Option<ConvexPresolveFingerprint>,
     /// `QpOptions::crossover` of the solve the transform was built for: it
@@ -71,6 +75,7 @@ impl ConvexPresolveSession {
     pub fn new() -> Self {
         Self {
             presolve: true,
+            set_aside: false,
             retained: None,
             retained_fp: None,
             retained_crossover: false,
@@ -94,6 +99,7 @@ impl ConvexPresolveSession {
     /// off drops the retained transform, like [`Self::reset`].
     pub fn set_presolve(&mut self, on: bool) {
         self.presolve = on;
+        self.set_aside = false;
         if !on {
             self.reset();
         }
@@ -137,7 +143,8 @@ impl ConvexPresolveSession {
         F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
     {
         self.solves += 1;
-        if !self.presolve {
+        let t0 = std::time::Instant::now();
+        if !self.presolve || self.set_aside {
             self.last_reused = false;
             self.last_report = ConvexWarmReport::default();
             return match warm {
@@ -218,7 +225,17 @@ impl ConvexPresolveSession {
                 solve_qp_ipm(&ps.reduced, &red_opts, &mut make_backend)
             }
         };
-        ps.postsolve(&red)
+        let sol = ps.postsolve(&red);
+        let spent = t0.elapsed();
+        let (sol, own) = recheck_presolved(prob, &[], opts, sol, spent, |p, o| match warm {
+            Some(w) => solve_qp_ipm_warm(p, o, w, &mut make_backend),
+            None => solve_qp_ipm(p, o, &mut make_backend),
+        });
+        if own {
+            self.set_aside = true;
+            self.reset();
+        }
+        sol
     }
 }
 

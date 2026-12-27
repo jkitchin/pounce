@@ -15,7 +15,7 @@
 //!
 //! Every variable, every row and the objective have a natural size, in which the
 //! terms of the model are near one. [`Fit`] reads them off the data as the
-//! least-squares fit in the logarithm, of the coefficients, the right-hand side
+//! robust fit in the logarithm, of the coefficients, the right-hand side
 //! and the cost together. Restating the model in other units moves the fit by
 //! exactly those units, so the problem that is solved does not depend on them.
 //! (Ruiz equilibration does not have that property: a variable's scale is not
@@ -134,7 +134,7 @@ impl Term {
     }
 }
 
-/// The least-squares solution, in powers of two, of
+/// The fit, in powers of two, of
 ///
 /// ```text
 /// log|A_ij| + x_j + r_i ≈ 0,         log|b_i| + r_i ≈ 0,   (rows of G, h alike)
@@ -148,15 +148,19 @@ struct Fit {
     len: usize,
 }
 
-/// A size is needed to a factor of two or so.
-const FIT_TOL: f64 = 0.1;
-const FIT_ITERATIONS: usize = 50;
+/// A size is needed to a factor of two or so: the iteration ends when no
+/// unknown moves by more than this.
+const FIT_TOL: f64 = 0.05;
+const FIT_ITERATIONS: usize = 100;
 
-/// Passes of the fit. Each after the first gives a term that is `e` powers of
-/// two from it the weight `FIT_NEAR / e`, so that a coefficient left by rounding
-/// and a bound that means "none" do not set the size of anything.
-const FIT_PASSES: usize = 4;
+/// A term's square counts up to this many powers of two from the fit, its
+/// distance beyond, so that a coefficient left by rounding and a bound that
+/// means "none" do not set the size of anything.
 const FIT_NEAR: f64 = 4.0;
+
+/// Steps of the line search, which is in one variable on a convex function that
+/// is quadratic in pieces.
+const FIT_LINE: usize = 6;
 
 impl Fit {
     fn add(&mut self, at: [usize; 3], coef: [f64; 3], val: f64, sign: f64, w: f64) {
@@ -166,72 +170,92 @@ impl Fit {
         }
     }
 
+    /// Weight of term `t` at error `e` in the quadratic that touches the loss there.
+    fn weight(t: &Term, e: f64) -> f64 {
+        match e.abs() {
+            e if e > FIT_NEAR => t.w * FIT_NEAR / e,
+            _ => t.w,
+        }
+    }
+
+    /// Nonlinear conjugate gradients on the loss, which is convex: where it
+    /// ends does not depend on the units it starts from. Fitting squares with
+    /// weights renewed after each fit was still 6 orders of magnitude short of
+    /// it after 4 fits on a node LP.
+    ///
     /// What the data leaves open stays at zero, the caller's units: the
     /// iteration starts there and moves within the range of the equations.
     fn solve(&self) -> Vec<f64> {
-        let mut u = vec![0.0; self.len + 1];
-        for pass in 0..FIT_PASSES {
-            let weights: Vec<f64> = (self.terms.iter())
-                .map(|t| match t.error(&u).abs() {
-                    e if pass > 0 && e > FIT_NEAR => t.w * FIT_NEAR / e,
-                    _ => t.w,
-                })
-                .collect();
-            self.improve(&mut u, &weights);
-        }
-        u
-    }
-
-    /// Conjugate gradients on the normal equations, the diagonal as the
-    /// preconditioner.
-    fn improve(&self, u: &mut [f64], weights: &[f64]) {
         let len = self.len;
-        let mut diag = vec![0.0_f64; len + 1];
-        let mut r = vec![0.0_f64; len + 1];
-        for (t, w) in self.terms.iter().zip(weights) {
-            let e = w * t.error(u);
-            for k in 0..3 {
-                r[t.at[k]] -= t.coef[k] * e;
-                // The same unknown can stand in two slots.
-                let same: f64 = (0..3)
-                    .filter(|l| t.at[*l] == t.at[k])
-                    .map(|l| t.coef[l])
-                    .sum();
-                diag[t.at[k]] += w * t.coef[k] * same;
-            }
-        }
-        let mut p = vec![0.0_f64; len + 1];
-        let mut q = vec![0.0_f64; len + 1];
+        let zeros = || vec![0.0_f64; len + 1];
+        let (mut u, mut p, mut last) = (zeros(), zeros(), zeros());
+        let mut errors: Vec<f64> = self.terms.iter().map(|t| t.error(&u)).collect();
+        let mut along = vec![0.0_f64; self.terms.len()];
         let mut rz = 0.0;
         for it in 0..FIT_ITERATIONS {
-            let z = |i: usize| if diag[i] > 0.0 { r[i] / diag[i] } else { 0.0 };
-            // The preconditioned residual is about the step still to go.
-            if (0..len).all(|i| z(i).abs() < FIT_TOL) {
-                break;
+            let (mut diag, mut r) = (zeros(), zeros());
+            for (t, e) in self.terms.iter().zip(&errors) {
+                let w = Self::weight(t, *e);
+                for k in 0..3 {
+                    r[t.at[k]] -= t.coef[k] * w * e;
+                    // The same unknown can stand in two slots.
+                    let same: f64 = (0..3)
+                        .filter(|l| t.at[*l] == t.at[k])
+                        .map(|l| t.coef[l])
+                        .sum();
+                    diag[t.at[k]] += w * t.coef[k] * same;
+                }
             }
-            let rz_new: f64 = (0..len).map(|i| r[i] * z(i)).sum();
-            let beta = if it == 0 { 0.0 } else { rz_new / rz };
-            rz = rz_new;
+            let z = |i: usize| if diag[i] > 0.0 { r[i] / diag[i] } else { 0.0 };
+            let new: f64 = (0..len).map(|i| r[i] * z(i)).sum();
+            let overlap: f64 = (0..len).map(|i| last[i] * z(i)).sum();
+            let mut beta = if it == 0 {
+                0.0
+            } else {
+                ((new - overlap) / rz).max(0.0)
+            };
+            if (0..len).map(|i| r[i] * (z(i) + beta * p[i])).sum::<f64>() <= 0.0 {
+                beta = 0.0;
+            }
             for i in 0..len {
                 p[i] = z(i) + beta * p[i];
             }
-            q.fill(0.0);
-            for (t, w) in self.terms.iter().zip(weights) {
-                let e = w * (0..3).map(|k| t.coef[k] * p[t.at[k]]).sum::<f64>();
-                for k in 0..3 {
-                    q[t.at[k]] += t.coef[k] * e;
+            rz = new;
+            last = r;
+            for (a, t) in along.iter_mut().zip(&self.terms) {
+                *a = (0..3).map(|k| t.coef[k] * p[t.at[k]]).sum();
+            }
+            let mut step = 0.0_f64;
+            for _ in 0..FIT_LINE {
+                let (mut slope, mut curvature) = (0.0, 0.0);
+                for ((t, e), a) in self.terms.iter().zip(&errors).zip(&along) {
+                    let e = e + step * a;
+                    let w = Self::weight(t, e);
+                    slope -= w * e * a;
+                    curvature += w * a * a;
+                }
+                if !(curvature > 0.0) {
+                    break;
+                }
+                let by = slope / curvature;
+                step += by;
+                if by.abs() <= 1e-2 * step.abs() {
+                    break;
                 }
             }
-            let pq: f64 = (0..len).map(|i| p[i] * q[i]).sum();
-            if !(pq > 0.0) {
+            let mut moved = 0.0_f64;
+            for i in 0..len {
+                u[i] += step * p[i];
+                moved = moved.max((step * p[i]).abs());
+            }
+            if !(moved > FIT_TOL) {
                 break;
             }
-            let alpha = rz / pq;
-            for i in 0..len {
-                u[i] += alpha * p[i];
-                r[i] -= alpha * q[i];
+            for (e, a) in errors.iter_mut().zip(&along) {
+                *e += step * a;
             }
         }
+        u
     }
 }
 
@@ -275,6 +299,29 @@ fn boost_plane(rows: &[Vec<(usize, f64)>], first: usize, len: usize) -> Option<(
     Some((other, if 2 * same >= head.len() { 1.0 } else { -1.0 }))
 }
 
+/// The rows of each second-order cone that its constant rows alone put outside.
+/// By how much is a width in the caller's units, as for any other constant row,
+/// so the cone keeps them.
+fn outside_by_constants(prob: &QpProblem, cones: &[ConeSpec]) -> Vec<std::ops::Range<usize>> {
+    let mut constant = vec![true; prob.m_ineq()];
+    for t in prob.g.iter().filter(|t| t.val != 0.0) {
+        constant[t.row] = false;
+    }
+    let mut row = 0;
+    let mut out = Vec::new();
+    for cone in cones {
+        let of = row..row + cone.dim();
+        row = of.end;
+        if matches!(cone, ConeSpec::SecondOrder(d) if *d > 0) && constant[of.start] {
+            let tail = (of.start + 1..of.end).filter(|k| constant[*k]);
+            if prob.h[of.start] < tail.fold(0.0_f64, |norm, k| norm.hypot(prob.h[k])) {
+                out.push(of);
+            }
+        }
+    }
+    out
+}
+
 impl Units {
     /// The natural units of `prob`, whose inequality rows are in the product of
     /// `cones`, and in the orthant beyond them. `None` if the data does not
@@ -285,6 +332,7 @@ impl Units {
         if covered > mi {
             return None;
         }
+        let short = outside_by_constants(prob, cones);
         // The rows of `G` by column, which only a second-order cone needs.
         let mut g = prob.g.clone();
         let mut h = prob.h.clone();
@@ -382,8 +430,10 @@ impl Units {
             let [(p, cp), (q, cq)] = scales[t.row];
             fit.add([t.col, p, q], [1.0, cp, cq], t.val, -1.0, 1.0);
         }
-        for (h, [(p, cp), (q, cq)]) in h.iter().zip(&scales) {
-            fit.add([none, *p, *q], [0.0, *cp, *cq], *h, -1.0, 1.0);
+        for (k, (h, [(p, cp), (q, cq)])) in h.iter().zip(&scales).enumerate() {
+            if !short.iter().any(|of| of.contains(&k)) {
+                fit.add([none, *p, *q], [0.0, *cp, *cq], *h, -1.0, 1.0);
+            }
         }
         for t in &prob.p_lower {
             fit.add([t.row, t.col, v], [1.0, 1.0, -1.0], t.val, -1.0, 1.0);
@@ -399,30 +449,27 @@ impl Units {
         let u = fit.solve();
         let x: Vec<f64> = u[..n].iter().map(|u| exp2(*u)).collect();
 
-        // A row with a scale of its own is measured by its largest term.
+        // A row with a scale of its own is measured by its largest term, a
+        // constant one, whose violation is a width in the caller's units, by
+        // none.
         let size_rows = |ts: &[Triplet], rhs: &[f64]| {
-            let mut size: Vec<f64> = rhs
-                .iter()
-                .map(|v| {
-                    if v.abs() < NO_LIMIT {
-                        v.abs() / LOOSE_ROW
-                    } else {
-                        0.0
-                    }
-                })
-                .collect();
+            let mut largest = vec![0.0_f64; rhs.len()];
             for t in ts {
-                size[t.row] = size[t.row].max(t.val.abs() * x[t.col]);
+                largest[t.row] = largest[t.row].max(t.val.abs() * x[t.col]);
             }
-            size
+            let of = |(size, h): (f64, &f64)| {
+                let h = if h.abs() < NO_LIMIT { h.abs() } else { 0.0 };
+                (size > 0.0).then(|| size.max(h / LOOSE_ROW))
+            };
+            largest.into_iter().zip(rhs).map(of).collect::<Vec<_>>()
         };
         let a = size_rows(&prob.a, &prob.b);
         let g = size_rows(&prob.g, &prob.h);
-        let most = a.iter().chain(&g).fold(0.0_f64, |m, v| m.max(*v));
-        let factor = |size: f64| match size {
-            v if v > most * ROW_NOISE => exp2(-v.log2()),
-            _ if most > 0.0 => exp2(-most.log2()),
-            _ => 1.0,
+        let most = (a.iter().chain(&g).flatten()).fold(0.0_f64, |m, v| m.max(*v));
+        let factor = |size: Option<f64>| match size {
+            Some(v) if v > most * ROW_NOISE => exp2(-v.log2()),
+            Some(_) => exp2(-most.log2()),
+            None => 1.0,
         };
         let mut rows: Vec<f64> = g.iter().map(|v| factor(*v)).collect();
         let mut row = 0;
@@ -432,17 +479,20 @@ impl Units {
             if matches!(cone, ConeSpec::Nonneg(_)) {
                 continue;
             }
-            let size = g[of.clone()].iter().fold(0.0_f64, |m, v| m.max(*v));
+            let size = (g[of.clone()].iter().flatten().copied()).reduce(f64::max);
+            let own = size.is_some_and(|v| v > most * ROW_NOISE);
+            let short = short.contains(&of);
             for i in of.clone() {
                 let [(p, cp), (q, cq)] = scales[i];
                 rows[i] = match cone {
-                    _ if size <= most * ROW_NOISE => factor(size),
+                    _ if short => 1.0,
+                    _ if !own => factor(size),
                     ConeSpec::SecondOrder(_) => exp2(u[p]),
                     // Each factor is rounded, not their product.
                     _ => 2.0_f64.powf(cp * u[p].round() + cq * u[q].round()),
                 };
             }
-            boosts.retain(|(_, b)| !of.contains(&b.first) || size > most * ROW_NOISE);
+            boosts.retain(|(_, b)| !of.contains(&b.first) || (own && !short));
         }
         let linear = (prob.c.iter().zip(&x)).fold(0.0_f64, |m, (c, x)| m.max((c * x).abs()));
         let obj = prob
@@ -481,14 +531,17 @@ impl Units {
     /// Whether `tol` in the caller's units means about what it does in these.
     pub(crate) fn ordinary(&self, prob: &QpProblem) -> bool {
         let x_max = self.x.iter().fold(0.0_f64, |m, x| m.max(*x));
+        // Stationarity in `x_j` has the size of the objective per unit of `x_j`.
+        !self.small_rows(prob) && self.obj >= SMALL_OBJECTIVE && self.obj / x_max >= SMALL_ROW
+    }
+
+    /// Whether a row or a bound is small in the caller's units.
+    fn small_rows(&self, prob: &QpProblem) -> bool {
         // A row's factor is the inverse of its size, a bound's size is its
-        // variable's. Stationarity in `x_j` has the size of the objective per
-        // unit of `x_j`.
+        // variable's.
         let bounded = |j: usize| prob.lb_of(j).abs().min(prob.ub_of(j).abs()) < NO_LIMIT;
-        self.a.iter().chain(&self.g).all(|r| *r <= 1.0 / SMALL_ROW)
-            && (0..self.x.len()).all(|j| self.x[j] >= SMALL_ROW || !bounded(j))
-            && self.obj >= SMALL_OBJECTIVE
-            && self.obj / x_max >= SMALL_ROW
+        self.a.iter().chain(&self.g).any(|r| *r > 1.0 / SMALL_ROW)
+            || (0..self.x.len()).any(|j| self.x[j] < SMALL_ROW && bounded(j))
     }
 
     /// The largest KKT residual of `sol` in these units.
@@ -509,8 +562,18 @@ impl Units {
             iterates: Vec::new(),
             ..*sol
         };
-        sol.kkt_residuals_conic(&self.scale(prob), cones)
-            .kkt_error()
+        let prob = self.scale(prob);
+        if !cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_))) {
+            return sol.kkt_residuals_conic(&prob, cones).kkt_error();
+        }
+        // Read as the solver reports it: a multiplier split between two copies
+        // of a row is no error, and neither is rounding. Not divided by a unit
+        // of the objective, which is one here.
+        let r = sol.kkt_residuals_above_floor(&prob);
+        let (dual, gap) = crate::qp::report_units(&prob);
+        (r.primal_infeasibility.max(r.bound_violation))
+            .max(r.dual_infeasibility * dual)
+            .max(r.complementarity * gap)
     }
 
     pub(crate) fn scale(&self, prob: &QpProblem) -> QpProblem {

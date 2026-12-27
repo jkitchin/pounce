@@ -12,9 +12,10 @@
 
 use pounce_convex::cones::ConeSpec;
 use pounce_convex::ipm::{solve_qp_ipm, solve_socp_ipm};
+use pounce_convex::pipeline::solve_presolved;
 use pounce_convex::qp::{QpProblem, QpSolution, QpStatus, Triplet};
 use pounce_convex::sensitivity::QpSensitivity;
-use pounce_convex::{ActiveSetSession, QpOptions, solve_qp_active_set};
+use pounce_convex::{ActiveSetSession, ConvexPresolveSession, QpOptions, solve_qp_active_set};
 use pounce_feral::FeralSolverInterface;
 use pounce_linsol::SparseSymLinearSolverInterface;
 
@@ -540,5 +541,163 @@ fn a_session_in_every_unit() {
             }
         }
         assert!(reused >= 50, "{system}: only {reused} of 75 warm solves");
+    }
+}
+
+/// The units [`a_session_in_every_unit`] and the presolve tests use: all
+/// variables in units of `x`, all rows in units of `row`.
+fn uniform(x: f64, row: f64) -> Units {
+    Units {
+        x: vec![x; 5],
+        a: vec![row],
+        g: vec![row; 4],
+        f: 1.0,
+    }
+}
+
+type PresolvedEngine = (&'static str, fn(&QpProblem, &QpOptions) -> QpSolution);
+
+const PRESOLVED_ENGINES: [PresolvedEngine; 2] = [
+    ("ipm", |p, o| solve_qp_ipm(p, o, backend)),
+    ("active set", |p, o| {
+        let mut backend = backend;
+        solve_qp_active_set(p, o, &Default::default(), &mut backend)
+    }),
+];
+
+/// Presolve compares activities with tolerances that are absolute below one,
+/// so to it every row of size `1e-10` was implied, and the point without them
+/// was `Optimal`. The answer is checked in natural units and the model solved
+/// without presolve where it fails; in ordinary units it is not solved twice.
+#[test]
+fn presolve_in_every_unit() {
+    let cone = ConeSpec::Nonneg(4);
+    for (engine, solve) in PRESOLVED_ENGINES {
+        for (x, row) in [(1.0, 1.0), (1e4, 1e-8), (1e8, 1e-10), (1.0, 1e-7)] {
+            let mut again = 0;
+            for seed in 0..25 {
+                let p = model(&cone, &mut Rng::new(seed));
+                let want = conic(&p, &cone, 1e-10);
+                let u = uniform(x, row);
+                let mut calls = 0;
+                let (sol, _) = solve_presolved(&u.restate(&p), &QpOptions::default(), |p, o| {
+                    calls += 1;
+                    solve(p, o)
+                });
+                let name = format!("{engine}, x {x:e}, rows {row:e}, model {seed}");
+                assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+                let err = u.error(&sol, &want.x);
+                assert!(err < 1e-4, "{name}: x is off by {err:e} of its size");
+                again += usize::from(calls == 2);
+            }
+            // Both branches of the check: it holds, and it does not.
+            match row {
+                1.0 => assert_eq!(again, 0, "{engine}: solved twice in ordinary units"),
+                1e-10 => assert!(again > 0, "{engine}: never solved without presolve"),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The same through the interior-point session, which sets presolve aside for
+/// the rest of the family once its answer has failed the check.
+#[test]
+fn a_presolve_session_in_every_unit() {
+    let cone = ConeSpec::Nonneg(4);
+    for (x, row) in [(1.0, 1.0), (1e8, 1e-10)] {
+        for seed in 0..25 {
+            let p = model(&cone, &mut Rng::new(seed));
+            let u = uniform(x, row);
+            let mut session = ConvexPresolveSession::new();
+            for k in 0..3 {
+                let mut q = p.clone();
+                q.b[0] += 0.02 * k as f64;
+                let want = conic(&q, &cone, 1e-10);
+                let sol = session.solve(&u.restate(&q), None, &QpOptions::default(), backend);
+                let name = format!("x {x:e}, rows {row:e}, model {seed}, step {k}");
+                assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+                let err = u.error(&sol, &want.x);
+                assert!(err < 1e-4, "{name}: x is off by {err:e} of its size");
+            }
+        }
+    }
+}
+
+/// `DualInfeasible` returns the direction along which the objective falls.
+/// Presolve lifted it as if it were a point: a removed column got its value
+/// and not zero.
+#[test]
+fn a_ray_through_presolve() {
+    // min ½(x₀ − x₁)² − x₀ + x₂ + x₃² with x₂ = 3 (a row), x₃ in a box.
+    let p = QpProblem {
+        n: 4,
+        p_lower: vec![
+            tri(0, 0, 1.0),
+            tri(1, 0, -1.0),
+            tri(1, 1, 1.0),
+            tri(3, 3, 2.0),
+        ],
+        c: vec![-1.0, 0.0, 1.0, 0.0],
+        a: vec![tri(0, 2, 1.0)],
+        b: vec![3.0],
+        g: vec![
+            tri(0, 0, -1.0),
+            tri(0, 2, 1.0),
+            tri(1, 1, -1.0),
+            tri(1, 3, 1.0),
+        ],
+        h: vec![10.0, 5.0],
+        lb: vec![-BOUND_INF, -BOUND_INF, -BOUND_INF, 1.0],
+        ub: vec![BOUND_INF, BOUND_INF, BOUND_INF, 2.0],
+    };
+    for (engine, solve) in PRESOLVED_ENGINES {
+        let (sol, report) = solve_presolved(&p, &QpOptions::default(), solve);
+        assert_eq!(sol.status, QpStatus::DualInfeasible, "{engine}");
+        assert_eq!(report.outcome, "reduced", "{engine}: {:?}", report.reason);
+        let d = &sol.x;
+        let size = d.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        assert!(size > 0.0, "{engine}: no ray");
+        assert!(p.c.iter().zip(d).map(|(c, d)| c * d).sum::<f64>() < 0.0);
+        // The column presolve removed: 3 beside a direction of size 1e10 is
+        // small, and still not a direction the row allows.
+        assert!(d[2].abs() < 1e-14 * size, "{engine}: {d:?}");
+        let tiny = 1e-6 * size;
+        assert!(d[3].abs() < tiny, "the box: {engine}: {d:?}");
+        assert!((d[0] - d[1]).abs() < tiny, "the curvature: {engine}: {d:?}");
+        assert!(d[0] > 0.0 && d[1] > 0.0, "the rows: {engine}: {d:?}");
+    }
+}
+
+/// A `max_iter` the caller sets is for all solves of a call together: as
+/// given, in natural units, and without presolve.
+#[test]
+fn max_iter_bounds_every_solve_together() {
+    let cone = ConeSpec::Nonneg(4);
+    for hsde in [true, false] {
+        let mut most = 0;
+        for seed in 0..10 {
+            let mut r = Rng::new(seed);
+            let p = model(&cone, &mut r);
+            let units = [uniform(1e8, 1e-10), Units::random(&p, &cone, 5.0, &mut r)];
+            for (k, u) in units.iter().enumerate() {
+                let q = u.restate(&p);
+                for max_iter in [1, 5, 12, 20, 30] {
+                    let opts = QpOptions {
+                        max_iter,
+                        use_hsde: hsde,
+                        ..QpOptions::default()
+                    };
+                    let sol = solve_qp_ipm(&q, &opts, backend);
+                    let (pre, _) = solve_presolved(&q, &opts, |p, o| solve_qp_ipm(p, o, backend));
+                    for sol in [sol, pre] {
+                        let name = format!("hsde {hsde}, model {seed}, units {k}, {max_iter}");
+                        assert!(sol.iters <= max_iter, "{name}: {} iterations", sol.iters);
+                        most = most.max(sol.iters);
+                    }
+                }
+            }
+        }
+        assert!(most > 12, "hsde {hsde}: no second solve, {most} iterations");
     }
 }

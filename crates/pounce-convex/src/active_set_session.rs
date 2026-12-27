@@ -91,6 +91,7 @@ use crate::active_set::{
     solve_qp_active_set_attempt,
 };
 use crate::ipm::QpOptions;
+use crate::pipeline::recheck_presolved;
 use crate::presolve::{
     ImpliedBounds, PresolveOutcome, PresolveStats, confirm_unbounded, presolve_until_with,
 };
@@ -119,6 +120,10 @@ pub struct ActiveSetSession {
     opts: QpOptions,
     engine: ActiveSetOverrides,
     presolve: bool,
+    /// Presolve's answer to an earlier problem failed the check in the
+    /// problem's own units ([`recheck_presolved`]). The sequence is solved
+    /// without it from there on, so that its solves can be traced.
+    set_aside: bool,
     /// The last solve worth tracing from, in `pounce-qp` coordinates.
     prev: Option<NativeSolve>,
     last_reuse: Reuse,
@@ -186,7 +191,9 @@ impl Reuse {
 /// auditable from whatever frontend is driving the session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PresolveNote {
-    /// Presolve is off for this session, or no solve has run yet.
+    /// Presolve is off for this session, or was set aside because its answer
+    /// to an earlier problem did not hold in that problem's own units, or no
+    /// solve has run yet.
     Disabled,
     /// The problem was reduced and the reduced problem solved.
     Reduced {
@@ -265,6 +272,7 @@ impl ActiveSetSession {
             opts: QpOptions::default(),
             engine: ActiveSetOverrides::default(),
             presolve: true,
+            set_aside: false,
             prev: None,
             last_reuse: Reuse::Cold,
             last_presolve: PresolveNote::Disabled,
@@ -299,6 +307,7 @@ impl ActiveSetSession {
     #[must_use]
     pub fn with_presolve(mut self, on: bool) -> Self {
         self.presolve = on;
+        self.set_aside = false;
         self
     }
 
@@ -362,7 +371,7 @@ impl ActiveSetSession {
     }
 
     fn solve_scoped(&mut self, prob: &QpProblem, allow_reuse: bool) -> QpSolution {
-        if !self.presolve {
+        if !self.presolve || self.set_aside {
             self.last_presolve = PresolveNote::Disabled;
             return self.solve_engine(prob, 0.0, allow_reuse);
         }
@@ -386,14 +395,18 @@ impl ActiveSetSession {
                 let sol = ps.postsolve(&red);
                 let opts = self.opts;
                 // The enclosing deadline scope already charges the time spent.
-                resolve_presolved_failure(
-                    prob,
-                    &opts,
-                    HessianInertia::Psd,
-                    sol,
-                    std::time::Duration::ZERO,
-                    |p, _| self.solve_engine(p, 0.0, false),
-                )
+                let spent = std::time::Duration::ZERO;
+                let mut solve = |p: &QpProblem, o: &QpOptions| {
+                    self.opts.max_iter = o.max_iter;
+                    let sol = self.solve_engine(p, 0.0, false);
+                    self.opts = opts;
+                    sol
+                };
+                let psd = HessianInertia::Psd;
+                let sol = resolve_presolved_failure(prob, &opts, psd, sol, spent, &mut solve);
+                let (sol, own) = recheck_presolved(prob, &[], &opts, sol, spent, solve);
+                self.set_aside = own;
+                sol
             }
             PresolveOutcome::Infeasible(trigger) => {
                 self.last_presolve = PresolveNote::Infeasible {
@@ -450,7 +463,8 @@ impl ActiveSetSession {
         let Some(units) = Units::of(prob, &[]) else {
             return self.solve_engine_as_given(prob, &opts, allow_reuse);
         };
-        let mut solve = |own: bool| {
+        let mut solve = |own: bool, max_iter: usize| {
+            let opts = QpOptions { max_iter, ..opts };
             if !own {
                 return self.solve_engine_as_given(prob, &opts, allow_reuse);
             }
@@ -461,11 +475,14 @@ impl ActiveSetSession {
             units.restore(self.solve_engine_as_given(&units.scale(prob), &opts, allow_reuse))
         };
         let ordinary = units.ordinary(prob);
-        let mut first = solve(!ordinary);
+        let mut first = solve(!ordinary, opts.max_iter);
         if is_final(first.status) || crate::deadline::expired() {
             return first;
         }
-        let mut second = solve(ordinary);
+        let Some(left) = opts.iterations_left(first.iters) else {
+            return first;
+        };
+        let mut second = solve(ordinary, left);
         if is_final(second.status) {
             second.iters += first.iters;
             return second;

@@ -336,12 +336,27 @@ pub enum KktColElim {
     No,
 }
 
+/// `max_iter` unless the caller sets it.
+pub(crate) const DEFAULT_MAX_ITER: usize = 200;
+
+impl QpOptions {
+    /// `max_iter` for another solve of the same problem after `spent`
+    /// iterations, `None` if there is none left. One the caller set is for all
+    /// solves together; the default is for each of them.
+    pub(crate) fn iterations_left(&self, spent: usize) -> Option<usize> {
+        match self.max_iter {
+            DEFAULT_MAX_ITER => Some(DEFAULT_MAX_ITER),
+            set => set.checked_sub(spent).filter(|left| *left > 0),
+        }
+    }
+}
+
 impl Default for QpOptions {
     fn default() -> Self {
         QpOptions {
             time_limit: None,
             tol: 1e-8,
-            max_iter: 200,
+            max_iter: DEFAULT_MAX_ITER,
             tau: 0.95,
             tau_max: TAU_CEIL,
             // δ = 1e-10: small enough that the primal-residual floor δ·‖dy‖
@@ -420,6 +435,7 @@ where
 ///
 /// `solve` gets the problem and options to use and the units they are in, if
 /// they are not the caller's. A debugger's hook belongs to the first call only.
+/// The second solve is within [`QpOptions::iterations_left`].
 pub(crate) fn in_natural_units(
     prob: &QpProblem,
     cones: &[ConeSpec],
@@ -466,9 +482,16 @@ fn in_units(
                 || units.kkt_error(screened, cones, s) <= natural_kkt_tol(opts.tol)
         }
         // A point this good with a doubt on it is ill-conditioned, not a
-        // matter of units.
-        QpStatus::OptimalInaccurate if orthant && units.ordinary(screened) => {
-            units.kkt_error(screened, cones, s) <= natural_kkt_tol(opts.tol)
+        // matter of units. So is one that is only as far off as rounding, where
+        // `tol` asks for more.
+        QpStatus::OptimalInaccurate | QpStatus::IterationLimit
+            if orthant && units.ordinary(screened) =>
+        {
+            let bar = match s.status {
+                QpStatus::OptimalInaccurate => natural_kkt_tol(opts.tol),
+                _ => 0.0,
+            };
+            units.kkt_error(screened, cones, s) <= bar.max(ROUNDING_KKT)
         }
         // What fails as given may be a matter of units well within the
         // ordinary.
@@ -477,16 +500,22 @@ fn in_units(
     let stop = || crate::deadline::expired() || crate::debug_stop::requested();
 
     let mut given = None;
+    let mut given_demoted = false;
+    let mut max_iter = opts.max_iter;
     if chosen || !units.small_objective(screened) {
         let sol = solve(prob, opts, None);
-        if holds(&sol) || stop() {
-            return sol;
+        given_demoted = crate::sigma_verdict::take_last_sigma_demotion();
+        crate::sigma_verdict::note_demotion(given_demoted);
+        match opts.iterations_left(sol.iters) {
+            Some(left) if !holds(&sol) && !stop() => max_iter = left,
+            _ => return sol,
         }
         given = Some(sol);
     }
     tracing::debug!(?units, "convex: solving in the problem's own units");
     let inner = QpOptions {
         obj_constant: units.scale_objective(opts.obj_constant),
+        max_iter,
         ..*opts
     };
     let mut own = solve(&units.scale(screened), &inner, Some(&units));
@@ -494,17 +523,75 @@ fn in_units(
     own = units.restore(own);
     // The solve allows for rounding in the largest number it sees. With a box
     // of `2e19` for "none", that let a row pass that was off by half its size.
-    let settled = definite(&own)
+    let mut settled = definite(&own)
         && (own.status != QpStatus::Optimal
             || (resolved && units.kkt_error(screened, cones, &own) <= opts.tol.sqrt()));
+    // Where the caller's units are fit to solve in, `Optimal` is a claim about
+    // the error reported in them (gh#984 item 3), and a failure is not replaced
+    // by a point that does not meet `tol` there.
+    if let Some(given) = &given
+        && orthant
+        && own.status == QpStatus::Optimal
+        && own.kkt_residuals_above_floor(screened).kkt_error() > opts.tol
+    {
+        own.status = QpStatus::OptimalInaccurate;
+        settled &= matches!(
+            given.status,
+            QpStatus::Optimal | QpStatus::OptimalInaccurate
+        );
+    }
     if settled || (given.is_none() && stop()) {
         own.iters += given.map_or(0, |s| s.iters);
         return own;
     }
-    let mut given = given.unwrap_or_else(|| solve(prob, opts, None));
+    let mut given = match (given, opts.iterations_left(own.iters)) {
+        (Some(sol), _) => {
+            // The note is about the point that is returned.
+            crate::sigma_verdict::note_demotion(given_demoted);
+            sol
+        }
+        (None, Some(max_iter)) => solve(prob, &QpOptions { max_iter, ..*opts }, None),
+        (None, None) => return own,
+    };
     given.iters += own.iters;
     given
 }
+
+/// Whether the answer to a presolved problem, lifted to `prob`, is one in its
+/// natural units.
+pub(crate) fn lifted_answer_holds(
+    prob: &QpProblem,
+    cones: &[ConeSpec],
+    tol: f64,
+    sol: &QpSolution,
+) -> bool {
+    let Some(units) = Units::of(prob, cones) else {
+        return true;
+    };
+    if cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_))) && units.ordinary(prob) {
+        return true;
+    }
+    match sol.status {
+        QpStatus::Optimal | QpStatus::OptimalInaccurate => {
+            units.kkt_error(prob, cones, sol) <= natural_kkt_tol(tol)
+        }
+        QpStatus::DualInfeasible => {
+            let ray = units.scale_warm_start(&QpWarmStart {
+                x: sol.x.clone(),
+                y: sol.y.clone(),
+                z: sol.z.clone(),
+                z_lb: sol.z_lb.clone(),
+                z_ub: sol.z_ub.clone(),
+            });
+            crate::certificate::recession_certificate(&units.scale(prob), cones, &ray.x)
+                .is_some_and(|c| c.verified)
+        }
+        _ => true,
+    }
+}
+
+/// The KKT error in natural units that is no more than rounding.
+const ROUNDING_KKT: f64 = 1e-13;
 
 /// The KKT error in a problem's natural units up to which an answer found in the
 /// caller's stands. A solve in units near them ends within a few times `tol`.
@@ -605,7 +692,9 @@ where
     let sol = inaccurate_runaway_is_unbounded(prob, sol, &mut make_backend);
     let sol = unclean_ray_resolved(prob, sol, opts, &mut make_backend);
     settle_unbounded(prob, opts, sol, &mut make_backend, |prob, opts, backend| {
-        solve_qp_ipm_core(prob, opts, backend, None)
+        let (sol, sigma_uncertified) =
+            crate::sigma_verdict::tracking(|| solve_qp_ipm_core(prob, opts, backend, None));
+        demote_uncertified_sigma_optimum(sol, sigma_uncertified)
     })
 }
 
@@ -1139,7 +1228,8 @@ fn settle_feasibility(
 /// a feasible point. A verdict is returned unchanged.
 ///
 /// `solve` runs the engine that failed. Costs one solve, and a second if a ray is
-/// found, both only on a failure of a problem with a variable free to run off.
+/// found, both only on a failure of a problem with a variable free to run off,
+/// and within [`QpOptions::iterations_left`].
 pub(crate) fn settle_unbounded<F>(
     prob: &QpProblem,
     opts: &QpOptions,
@@ -1160,10 +1250,16 @@ where
     {
         return sol;
     }
+    let Some(max_iter) = opts.iterations_left(sol.iters) else {
+        return sol;
+    };
     let before = crate::hsde_scalars::peek();
-    let opts = QpOptions {
+    let demoted = crate::sigma_verdict::take_last_sigma_demotion();
+    let caller = opts;
+    let mut opts = QpOptions {
         obj_constant: 0.0,
         crossover: false,
+        max_iter,
         ..*opts
     };
     let ray = solve(&recession_system(prob), &opts, make_backend);
@@ -1180,7 +1276,9 @@ where
     tracing::debug!(status = ?sol.status, found = ray.is_some(), "convex: looked for a ray");
     if let Some(ray) = ray
         && !stop()
+        && let Some(max_iter) = caller.iterations_left(sol.iters)
     {
+        opts.max_iter = max_iter;
         let twin = crate::presolve::objective_free_twin(prob);
         let twin = solve(&twin, &opts, make_backend);
         sol.iters += twin.iters;
@@ -1196,8 +1294,10 @@ where
             _ => {}
         }
     }
-    // `tau`/`kappa` describe the iterate the first solve ended on (gh#990).
+    // `tau`/`kappa` describe the iterate the first solve ended on (gh#990), and
+    // so does the note.
     crate::hsde_scalars::set(before);
+    crate::sigma_verdict::note_demotion(demoted && sol.status == QpStatus::OptimalInaccurate);
     sol
 }
 

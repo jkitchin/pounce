@@ -2715,7 +2715,7 @@ impl PdSensBacksolver {
         /// The same where the rows have none, relative to the largest term they
         /// can have.
         const ROUNDING: Number = 1e-12;
-        /// Relative residual above which a solution is refused.
+        /// Residual above which a solution is refused, relative to the same.
         const BROKEN: Number = 1e-3;
         const MAX_STEPS: usize = 5;
 
@@ -2726,6 +2726,7 @@ impl PdSensBacksolver {
         let mut resid = vec![0.0; rhs.len()];
         let mut correction = vec![0.0; rhs.len()];
         let mut last = Number::INFINITY;
+        let mut beside = given;
         for _ in 0..=MAX_STEPS {
             let Some(term) = self.row_residual(rhs, lhs, &mut resid[rows.clone()]) else {
                 return true;
@@ -2734,6 +2735,7 @@ impl PdSensBacksolver {
             let holds = if given > 0.0 {
                 HOLDS * given
             } else {
+                beside = term;
                 ROUNDING * term
             };
             if size <= holds {
@@ -2752,7 +2754,7 @@ impl PdSensBacksolver {
             }
             (lhs.iter_mut().zip(&correction)).for_each(|(l, c)| *l += c);
         }
-        given == 0.0 || last <= BROKEN * given
+        last <= BROKEN * beside
     }
 
     /// `rhs − K · lhs` in the constraint rows, and the largest term one of them
