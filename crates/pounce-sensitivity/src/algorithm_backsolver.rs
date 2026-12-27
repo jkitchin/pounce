@@ -2085,6 +2085,18 @@ impl PdSensBacksolver {
         n_rhs: usize,
     ) -> bool {
         let total = self.dim();
+        self.solve_many_scaled_space_once(rhs_flat, lhs_flat, n_rhs)
+            && (rhs_flat.chunks(total).zip(lhs_flat.chunks_mut(total)))
+                .all(|(rhs, lhs)| self.settle_rows(rhs, lhs))
+    }
+
+    fn solve_many_scaled_space_once(
+        &self,
+        rhs_flat: &[Number],
+        lhs_flat: &mut [Number],
+        n_rhs: usize,
+    ) -> bool {
+        let total = self.dim();
         if rhs_flat.len() != n_rhs * total || lhs_flat.len() != n_rhs * total {
             return false;
         }
@@ -2684,6 +2696,106 @@ impl PdSensBacksolver {
     /// is the value [`SensBacksolver::solve`] returned before
     /// pounce#128; kept for callers that want the raw factor.
     pub fn solve_scaled_space(&self, rhs: &[Number], lhs: &mut [Number]) -> bool {
+        self.solve_scaled_space_once(rhs, lhs) && self.settle_rows(rhs, lhs)
+    }
+
+    /// Refine `lhs` until the constraint rows of `K · lhs = rhs` hold by
+    /// themselves; `false` if they cannot be made to.
+    ///
+    /// The refinement of the solve below stops at a residual of `1e-10` of the
+    /// largest entry of the solution, whichever block that is in. With the
+    /// objective scaled up by `1e9`, as it is for a variable in units of `1e4`
+    /// its size, the multipliers are that much larger than the step, and an
+    /// equality row off by a tenth passes: a step came back wrong by `1e6` of
+    /// its size.
+    fn settle_rows(&self, rhs: &[Number], lhs: &mut [Number]) -> bool {
+        /// Residual at which a row holds, relative to the largest right-hand
+        /// side of a row.
+        const HOLDS: Number = 1e-10;
+        /// The same where the rows have none, relative to the largest term they
+        /// can have.
+        const ROUNDING: Number = 1e-12;
+        /// Relative residual above which a solution is refused.
+        const BROKEN: Number = 1e-3;
+        const MAX_STEPS: usize = 5;
+
+        let off = self.offsets();
+        let rows = off[2]..off[4];
+        let largest = |v: &[Number]| v.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let given = largest(&rhs[rows.clone()]);
+        let mut resid = vec![0.0; rhs.len()];
+        let mut correction = vec![0.0; rhs.len()];
+        let mut last = Number::INFINITY;
+        for _ in 0..=MAX_STEPS {
+            let Some(term) = self.row_residual(rhs, lhs, &mut resid[rows.clone()]) else {
+                return true;
+            };
+            let size = largest(&resid[rows.clone()]);
+            let holds = if given > 0.0 {
+                HOLDS * given
+            } else {
+                ROUNDING * term
+            };
+            if size <= holds {
+                return true;
+            }
+            if !(size < 0.5 * last) {
+                if size > last {
+                    // The last correction made it worse.
+                    (lhs.iter_mut().zip(&correction)).for_each(|(l, c)| *l -= c);
+                }
+                break;
+            }
+            last = size;
+            if !self.solve_scaled_space_once(&resid, &mut correction) {
+                return false;
+            }
+            (lhs.iter_mut().zip(&correction)).for_each(|(l, c)| *l += c);
+        }
+        given == 0.0 || last <= BROKEN * given
+    }
+
+    /// `rhs − K · lhs` in the constraint rows, and the largest term one of them
+    /// can have. `None` if a block is not dense.
+    fn row_residual(&self, rhs: &[Number], lhs: &[Number], resid: &mut [Number]) -> Option<Number> {
+        let off = self.offsets();
+        let largest = |v: &[Number]| v.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let [_, _, delta_c, delta_d] = self.kkt_perturbations();
+        let (jac_c, jac_d) = {
+            let cq = self.cq.borrow();
+            (cq.curr_jac_c(), cq.curr_jac_d())
+        };
+        let (dx, ds) = (&lhs[off[0]..off[1]], &lhs[off[1]..off[2]]);
+        let mut x = self.template.x.make_new();
+        if !write_rhs_box(&mut x, dx) {
+            return None;
+        }
+        // `J · v` and the largest entry of each row of `J`.
+        let rows = |jac: &dyn pounce_linalg::Matrix, like: &dyn pounce_linalg::Vector, m: usize| {
+            let (mut product, mut row_max) = (vec![0.0; m], vec![0.0; m]);
+            let mut v = like.make_new();
+            jac.mult_vector(1.0, &*x, 0.0, &mut *v);
+            let ok = read_res_block(&*v, &mut product);
+            jac.compute_row_amax(&mut *v, true);
+            (ok && read_res_block(&*v, &mut row_max)).then(|| (product, largest(&row_max)))
+        };
+        let (c, d) = (off[2]..off[3], off[3]..off[4]);
+        let (c_dx, c_max) = rows(&*jac_c, &*self.template.y_c, c.len())?;
+        let (d_dx, d_max) = rows(&*jac_d, &*self.template.y_d, d.len())?;
+        let (resid_c, resid_d) = resid.split_at_mut(c.len());
+        for (k, r) in resid_c.iter_mut().enumerate() {
+            let i = c.start + k;
+            *r = rhs[i] - (c_dx[k] - delta_c * lhs[i]);
+        }
+        for (k, r) in resid_d.iter_mut().enumerate() {
+            let i = d.start + k;
+            *r = rhs[i] - (d_dx[k] - ds[k] - delta_d * lhs[i]);
+        }
+        Some((c_max.max(d_max) * largest(dx)).max(largest(ds)))
+    }
+
+    /// The solve [`Self::solve_scaled_space`] refines further.
+    fn solve_scaled_space_once(&self, rhs: &[Number], lhs: &mut [Number]) -> bool {
         let total = self.dim();
         if rhs.len() != total || lhs.len() != total {
             return false;
