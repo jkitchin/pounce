@@ -143,6 +143,11 @@ enum ScaleAudit {
     /// The model's gradient is tiny and nothing scales it up: multiply the
     /// objective by the carried factor (`1 / g`, `g` the gradient scale).
     Upscale(Number),
+    /// The objective's terms are small although its gradient is not, because
+    /// the variables that carry the gradient are measured in small units: make
+    /// the carried factor (`1 / v`, `v` the size of the largest term) the
+    /// objective's whole scaling.
+    Restate(Number),
     /// The same small-objective signature, but a re-solve would not move the
     /// objective's scale materially (`1/g` below [`SCALE_AUDIT_MATERIAL`]):
     /// warn, do not re-solve.
@@ -226,6 +231,14 @@ struct ScaleAuditInput {
     start_grad_max: Number,
     /// `max|grad f|` at the returned point (`NaN` when not measured).
     final_grad_max: Number,
+    /// The size of the largest objective term, `max |grad f|_j · size(x_j)`
+    /// over the start and the returned point ([`objective_term`]), `NaN` when
+    /// not measured.
+    value_scale: Number,
+    /// `max |grad f|_j · |x_j|` at the returned point: what the objective's
+    /// terms amount to there, whatever the variables' boxes allow. `NaN` when
+    /// not measured.
+    answer_terms: Number,
     unscaled_kkt: Number,
     unscaled_compl: Number,
     acceptable_tol: Number,
@@ -236,6 +249,16 @@ struct ScaleAuditInput {
 }
 
 impl ScaleAuditInput {
+    /// The scale the small-objective branch reads.
+    ///
+    /// A gradient is small as well where the variables are large, which says
+    /// nothing about the objective: its terms do. `hessian_diagonal_scaling`
+    /// makes such variables, and an objective it had scaled up already was
+    /// scaled up a second time, by `1e3`, on a gradient of `1e-3`.
+    fn objective_scale(&self) -> Number {
+        self.grad_scale().max(self.answer_terms)
+    }
+
     /// The objective's gradient scale: the larger of the two measurements, so
     /// a start that happens to sit near a stationary point (`grad f(x0) ~
     /// 1e-7`, `grad f(x*) ~ 1`) does not read as a tiny objective.
@@ -295,11 +318,14 @@ fn scale_audit_trigger(inp: ScaleAuditInput) -> Option<ScaleAudit> {
     {
         return Some(ScaleAudit::Rescale);
     }
+    if let Some(k) = restate_factor(inp) {
+        return Some(ScaleAudit::Restate(k));
+    }
     // The small-objective branch is about a *tight* absolute tolerance that is
     // crude relative to the objective. A caller who loosened `tol` themselves
     // (`tol = 5e-2` in `test_loose_mu_reports_ambiguous`) asked for the
     // complementarity they got.
-    let g = inp.grad_scale();
+    let g = inp.objective_scale();
     if inp.tol <= SCALE_AUDIT_MAX_TOL
         && g > 0.0
         && g < 1.0
@@ -314,6 +340,68 @@ fn scale_audit_trigger(inp: ScaleAuditInput) -> Option<ScaleAudit> {
         });
     }
     None
+}
+
+/// The objective factor of [`ScaleAudit::Restate`], if there is a case for one.
+///
+/// Complementarity is in units of the objective's *value*. Its gradient is in
+/// those units per unit of `x`, so `max|grad f|` stands for the value's size
+/// only where the variables are of size one. With one variable in units of
+/// `1e4` its size, an objective of `1e-4` has a gradient of `1`: `mu = 1e-9`
+/// then is `1e-5` of the objective, and a weakly active bound is held off by
+/// `1e-4` of the other variables' sizes, on which a sensitivity step inherits
+/// an error of `1e-2`. Nothing in the gradient shows it.
+fn restate_factor(inp: ScaleAuditInput) -> Option<Number> {
+    let (v, g) = (inp.value_scale, inp.grad_scale());
+    let k = (1.0 / v).min(SCALE_AUDIT_MAX_UPSCALE);
+    (inp.tol <= SCALE_AUDIT_MAX_TOL
+        && !inp.warm_start
+        && v.is_finite()
+        && v > 0.0
+        && v * SCALE_AUDIT_MATERIAL <= g
+        && inp.obj_scale.is_finite()
+        && k >= SCALE_AUDIT_MATERIAL * inp.obj_scale.abs()
+        && inp.unscaled_compl.is_finite()
+        && inp.unscaled_compl > SCALE_AUDIT_COMPL_REL * v)
+        .then_some(k)
+}
+
+/// Whether the re-solve with a larger objective factor resolved the objective
+/// better: a tenth of the complementarity, and nothing else worse.
+///
+/// Dual infeasibility and complementarity are in units of the objective, the
+/// violation of a row in the row's. The KKT error is the largest of the three,
+/// and on an objective of `1e-6` a violation of `1.4e-9` in the re-solve, well
+/// within `tol`, outweighed a complementarity that fell from `9e-10` to
+/// `1.5e-14`: the re-solve was declined and `x` stayed off by `2e-2`. So a
+/// larger violation counts only above `tol`.
+fn objective_is_better_resolved(
+    base: &SolveStatistics,
+    retry: &SolveStatistics,
+    tol: Number,
+) -> bool {
+    let of_objective = |s: &SolveStatistics| {
+        s.final_unscaled_dual_inf
+            .max(s.final_unscaled_compl_to_target)
+    };
+    retry.final_unscaled_compl_to_target < 0.1 * base.final_unscaled_compl_to_target
+        && (retry.final_unscaled_kkt_error <= base.final_unscaled_kkt_error
+            || (of_objective(retry) <= of_objective(base)
+                && retry.final_unscaled_constr_viol <= tol))
+}
+
+/// A variable without a finite box is sized by its values at the start and the
+/// answer. One this close to zero at both has no size to go by.
+const TERM_SIZE_MIN: Number = 1e-6;
+/// An answer this small beside the start is zero.
+const TERM_GONE: Number = 1e-3;
+
+/// `max_j |g_j| · size_j`: how much the objective varies with its variables,
+/// each over its own size.
+fn objective_term(g: &[Number], sizes: &[Number]) -> Number {
+    g.iter()
+        .zip(sizes)
+        .fold(0.0, |m, (g, s)| m.max((g * s).abs()))
 }
 
 /// Text of the structured warning for an audit that was not (or could not be)
@@ -344,6 +432,17 @@ fn scale_audit_warning(
              is {:.1e} of that scale -- the objective is only good to about that relative \
              error. A re-solve with the objective multiplied by {:.1e} {outcome}. Rescale the \
              objective (e.g. obj_scaling_factor) to silence this.",
+            grad_scale,
+            base.final_unscaled_compl_to_target,
+            base.final_unscaled_compl_to_target / grad_scale,
+            k
+        ),
+        ScaleAudit::Restate(k) => format!(
+            "objective_scale_small: the terms of the objective are at most {:.2e} (its gradient \
+             times the size of each variable), so the unscaled complementarity {:.2e} is {:.1e} \
+             of that scale -- the objective is only good to about that relative error. A \
+             re-solve with the objective multiplied by {:.1e} {outcome}. State the variables \
+             and the objective in units closer to their values to silence this.",
             grad_scale,
             base.final_unscaled_compl_to_target,
             base.final_unscaled_compl_to_target / grad_scale,
@@ -6404,17 +6503,15 @@ impl IpoptApplication {
         // gh#983 review item 2: measure the objective gradient at the point
         // being returned, so the audit asks what re-evaluating the scaling
         // *there* would do instead of keying on the start alone.
-        let final_grad_max = self
-            .last_finalize
-            .borrow()
-            .as_ref()
-            .and_then(|f| {
-                let mut g = vec![0.0; f.x.len()];
-                tnlp.borrow_mut()
-                    .eval_grad_f(&f.x, true, &mut g)
-                    .then(|| g.iter().fold(0.0_f64, |m, v| m.max(v.abs())))
-            })
-            .unwrap_or(Number::NAN);
+        let gradient_at = |x: &[Number]| {
+            let mut g = vec![0.0; x.len()];
+            tnlp.borrow_mut().eval_grad_f(x, true, &mut g).then_some(g)
+        };
+        let answer = self.last_finalize.borrow().as_ref().map(|f| f.x.clone());
+        let final_grad = answer.as_deref().and_then(gradient_at);
+        let final_grad_max = final_grad.as_ref().map_or(Number::NAN, |g| {
+            g.iter().fold(0.0_f64, |m, v| m.max(v.abs()))
+        });
         let rescaled_obj_scale = if final_grad_max.is_finite() {
             pounce_nlp::orig_ipopt_nlp::gradient_obj_scale(
                 final_grad_max,
@@ -6425,7 +6522,9 @@ impl IpoptApplication {
         } else {
             Number::NAN
         };
-        let input = ScaleAuditInput {
+        let mut input = ScaleAuditInput {
+            value_scale: Number::NAN,
+            answer_terms: Number::NAN,
             tol: num("tol", 1e-8),
             obj_scale: base.final_obj_scaling_factor,
             rescaled_obj_scale,
@@ -6443,8 +6542,34 @@ impl IpoptApplication {
                 .map(|(v, _)| v)
                 .unwrap_or(false),
         };
-        let grad_scale = input.grad_scale();
+        if let (Some(x), Some(g)) = (&answer, &final_grad)
+            && input.grad_scale() > 0.0
+        {
+            input.answer_terms = objective_term(g, x);
+        }
+        // The objective's scale is the caller's where they pinned it.
+        let pinned = num("nlp_scaling_obj_target_gradient", 0.0) > 0.0;
+        if let (Some(x), Some(g), false) = (&answer, &final_grad, pinned) {
+            // The term at the answer decides most cases; the start costs a
+            // gradient and can only make the objective larger.
+            let sizes = self.variable_sizes(&tnlp, x, x);
+            input.value_scale = objective_term(g, &sizes);
+            if restate_factor(input).is_some() {
+                input.value_scale = self
+                    .starting_x(&tnlp, x.len())
+                    .and_then(|x0| {
+                        let sizes = self.variable_sizes(&tnlp, x, &x0);
+                        let g0 = gradient_at(&x0)?;
+                        Some(objective_term(g, &sizes).max(objective_term(&g0, &sizes)))
+                    })
+                    .unwrap_or(Number::NAN);
+            }
+        }
         let trigger = scale_audit_trigger(input);
+        let grad_scale = match trigger {
+            Some(ScaleAudit::Restate(_)) => input.value_scale,
+            _ => input.objective_scale(),
+        };
         let mut status = first_status;
         match trigger {
             Some(ScaleAudit::SmallObjective) => {
@@ -6464,7 +6589,7 @@ impl IpoptApplication {
                     && !self.debugger_attached.get()
                     && self.is_scale_audit_resolve_enabled() =>
             {
-                status = self.run_scale_retry(tnlp, first_status, kind, grad_scale);
+                status = self.run_scale_retry(tnlp, first_status, kind, grad_scale, final_grad_max);
             }
             Some(kind) if gradient_based && !self.is_scale_audit_resolve_enabled() => {
                 // gh#1291: one trajectory per call was asked for.
@@ -6607,6 +6732,55 @@ impl IpoptApplication {
         .then_some((x_l, x_u))
     }
 
+    /// The point `tnlp` starts from, or `None` if it declines to say.
+    fn starting_x(&self, tnlp: &Rc<RefCell<dyn TNLP>>, n: usize) -> Option<Vec<Number>> {
+        let mut t = tnlp.borrow_mut();
+        let m = t.get_nlp_info()?.m.max(0) as usize;
+        let mut x = vec![0.0; n];
+        let (mut z_l, mut z_u, mut lambda) = (vec![0.0; n], vec![0.0; n], vec![0.0; m]);
+        (t.get_starting_point(pounce_nlp::tnlp::StartingPoint {
+            init_x: true,
+            x: &mut x,
+            init_z: false,
+            z_l: &mut z_l,
+            z_u: &mut z_u,
+            init_lambda: false,
+            lambda: &mut lambda,
+        }) && x.iter().all(|v: &Number| v.is_finite()))
+        .then_some(x)
+    }
+
+    /// How large each variable is: the width of its box, or its larger value at
+    /// the answer `x` and the start `x0`.
+    ///
+    /// Where that is next to nothing ([`TERM_SIZE_MIN`]) it shows no size, and
+    /// a start alone shows none either where the answer is zero beside it: 0.01
+    /// is a common start for what ends at a bound of 0. Such a variable counts
+    /// as at least 1.
+    fn variable_sizes(
+        &self,
+        tnlp: &Rc<RefCell<dyn TNLP>>,
+        x: &[Number],
+        x0: &[Number],
+    ) -> Vec<Number> {
+        let (lo, up) = (self.nlp_lower_bound_inf(), self.nlp_upper_bound_inf());
+        let box_ = self.declared_x_box(tnlp);
+        (0..x.len())
+            .map(|j| {
+                let width = box_
+                    .as_ref()
+                    .and_then(|(l, u)| (*l.get(j)? > lo && *u.get(j)? < up).then(|| u[j] - l[j]));
+                match width {
+                    Some(w) => w,
+                    None => match x[j].abs().max(x0[j].abs()) {
+                        v if v > TERM_SIZE_MIN && x[j].abs() > TERM_GONE * v => v,
+                        v => v.max(1.0),
+                    },
+                }
+            })
+            .collect()
+    }
+
     /// The re-solve half of [`Self::audit_solve_quality`].
     fn run_scale_retry(
         &mut self,
@@ -6614,6 +6788,7 @@ impl IpoptApplication {
         first_status: ApplicationReturnStatus,
         kind: ScaleAudit,
         grad_scale: Number,
+        final_grad_max: Number,
     ) -> ApplicationReturnStatus {
         let acceptable_tol = self.dual_divergence_retry_accept_tol();
         let solution_floor = self.last_finalize.borrow().clone();
@@ -6663,7 +6838,25 @@ impl IpoptApplication {
         // Everything below until the scope drops is this re-solve's own
         // configuration; the scope puts every entry back, and clears the box
         // flag, however the re-solve exits.
-        let mut scope = RetryOptionScope::enter(self, &["obj_scaling_factor", "max_iter"], false);
+        let mut scope = RetryOptionScope::enter(
+            self,
+            &[
+                "obj_scaling_factor",
+                "nlp_scaling_obj_target_gradient",
+                "max_iter",
+            ],
+            false,
+        );
+        if let ScaleAudit::Restate(k) = kind {
+            // Gradient-based scaling would take back what the factor gives, the
+            // gradient being large in the caller's units.
+            let _ = scope.options.set_numeric_value(
+                "nlp_scaling_obj_target_gradient",
+                k * final_grad_max,
+                true,
+                false,
+            );
+        }
         if let ScaleAudit::Upscale(k) = kind {
             let _ = scope.options.set_numeric_value(
                 "obj_scaling_factor",
@@ -6756,9 +6949,9 @@ impl IpoptApplication {
         };
         let better = match kind {
             ScaleAudit::Rescale => retry.final_unscaled_kkt_error < base.final_unscaled_kkt_error,
-            ScaleAudit::Upscale(_) | ScaleAudit::SmallObjective => {
-                retry.final_unscaled_compl_to_target < 0.1 * base.final_unscaled_compl_to_target
-                    && retry.final_unscaled_kkt_error <= base.final_unscaled_kkt_error
+            ScaleAudit::Upscale(_) | ScaleAudit::Restate(_) | ScaleAudit::SmallObjective => {
+                let tol = self.options.get_numeric_value("tol", "");
+                objective_is_better_resolved(&base, &retry, tol.map_or(1e-8, |(v, _)| v))
             }
         };
         let admissible = retry_answer_is_admissible(
@@ -13562,6 +13755,8 @@ mod tests {
         th: Number,
     ) -> ScaleAuditInput {
         ScaleAuditInput {
+            value_scale: Number::NAN,
+            answer_terms: Number::NAN,
             tol,
             obj_scale,
             rescaled_obj_scale: rescaled,
@@ -13573,6 +13768,90 @@ mod tests {
             masked_threshold: th,
             warm_start: false,
         }
+    }
+
+    /// Every arm of the rule, on the numbers of a model whose objective is
+    /// `1e-6` and whose rows are near one.
+    #[test]
+    fn a_row_within_tol_does_not_outweigh_the_objective() {
+        let stats = |dual: Number, viol: Number, compl: Number| SolveStatistics {
+            final_unscaled_dual_inf: dual,
+            final_unscaled_constr_viol: viol,
+            final_unscaled_compl_to_target: compl,
+            final_unscaled_kkt_error: dual.max(viol).max(compl),
+            ..SolveStatistics::default()
+        };
+        let base = stats(9.1e-15, 1e-16, 9.1e-10);
+        let better = |retry| objective_is_better_resolved(&base, &retry, 1e-8);
+        assert!(better(stats(3.9e-15, 1.4e-9, 1.5e-14)));
+        // The violation is the model's to notice.
+        assert!(!better(stats(3.9e-15, 1.4e-8, 1.5e-14)));
+        // The dual residual got worse than anything the base had.
+        assert!(!better(stats(1e-8, 1.4e-9, 1.5e-14)));
+        // The complementarity did not fall.
+        assert!(!better(stats(3.9e-15, 1e-16, 5e-10)));
+        // No residual is larger than the base's largest.
+        let rough = stats(1e-15, 1e-7, 9.1e-10);
+        let retry = stats(1e-9, 9e-8, 1.5e-14);
+        assert!(objective_is_better_resolved(&rough, &retry, 1e-8));
+    }
+
+    /// A gradient of size one says nothing about an objective of `1e-4` whose
+    /// large slope belongs to a variable of size `1e-4`.
+    #[test]
+    fn a_small_objective_behind_a_steep_variable_is_restated() {
+        let base = audit_in(1e-8, 1.0, 1.0, 1.0, 1.0, 2.5e-9, 2.5e-9, 1e-4);
+        let t = |value_scale, inp: ScaleAuditInput| {
+            scale_audit_trigger(ScaleAuditInput { value_scale, ..inp })
+        };
+        match t(1e-4, base) {
+            Some(ScaleAudit::Restate(k)) => assert!((k - 1e4).abs() < 1e-6),
+            other => panic!("{other:?}"),
+        }
+        // A gradient of `1e-3` in a variable of size `1e5` is no small
+        // objective.
+        let flat = audit_in(1e-8, 1.0, 1.0, 1e-3, 1e-3, 2.5e-9, 2.5e-9, 1e-4);
+        assert!(matches!(
+            scale_audit_trigger(flat),
+            Some(ScaleAudit::Upscale(_))
+        ));
+        let large = ScaleAuditInput {
+            answer_terms: 100.0,
+            ..flat
+        };
+        assert_eq!(scale_audit_trigger(large), None);
+        // Not measured, or as large as the gradient says.
+        assert_eq!(t(Number::NAN, base), None);
+        assert_eq!(t(1.0, base), None);
+        // Good enough relative to the terms as it is.
+        let tight = ScaleAuditInput {
+            unscaled_compl: 1e-12,
+            ..base
+        };
+        assert_eq!(t(1e-4, tight), None);
+        // Scaled down for its gradient: the factor to beat is that one.
+        let steep = ScaleAuditInput {
+            obj_scale: 1e-3,
+            start_grad_max: 1e5,
+            ..base
+        };
+        assert!(matches!(t(1e-2, steep), Some(ScaleAudit::Restate(_))));
+        let scaled = ScaleAuditInput {
+            obj_scale: 50.0,
+            ..base
+        };
+        assert_eq!(t(1e-2, scaled), None);
+        // A warm start is an answer: its slopes may be the barrier's.
+        assert_eq!(
+            t(
+                1e-4,
+                ScaleAuditInput {
+                    warm_start: true,
+                    ..base
+                }
+            ),
+            None
+        );
     }
 
     /// `audit_in` for a warm start (`warm_start_init_point=yes`).
