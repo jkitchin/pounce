@@ -22,11 +22,13 @@
 //! theorem not *every* nonnegative polynomial is SOS, so in general `γ*` can
 //! be a strict lower bound). This is built as a conic program (one
 //! [`crate::ConeSpec::Psd`] block plus coefficient-matching equalities) and
-//! solved through [`crate::solve_socp_ipm`].
+//! solved through [`crate::solve_socp_ipm`]'s engine, in the units
+//! [`PolyProblem::equilibrated`] picks: a program made of a polynomial's
+//! coefficients has no others, and a coefficient that is round-off is not one.
 
 use crate::ConeSpec;
 use crate::cones::psd::svec_index;
-use crate::ipm::{QpOptions, solve_socp_ipm};
+use crate::ipm::{QpOptions, solve_socp_ipm_as_scaled};
 use crate::qp::{QpProblem, QpStatus, Triplet};
 use pounce_linalg::symmetric_eigen;
 use pounce_linsol::SparseSymLinearSolverInterface;
@@ -288,7 +290,20 @@ impl PolyProblem {
             let s = p.coeff_inf_norm();
             if s > 0.0 { s } else { 1.0 }
         }
-        let (shift, scale, boxed) = self.domain_normalization();
+        let (mut shift, mut scale, boxed) = self.domain_normalization();
+        if boxed.iter().any(|b| !b) {
+            for (j, r) in self
+                .unboxed_scales(&shift, &scale, &boxed)
+                .iter()
+                .enumerate()
+            {
+                if !boxed[j] {
+                    shift[j] = 0.0;
+                    scale[j] = *r;
+                }
+            }
+        }
+        let boxed = boxed.iter().all(|b| *b);
         // Domain first, coefficients second: the substitution rewrites every
         // coefficient, so equilibrating before it would be undone.
         let sub = |p: &Polynomial| p.affine_substitute(&shift, &scale);
@@ -332,7 +347,8 @@ impl PolyProblem {
     /// upper bound for it as standalone constraints (`xⱼ − l ≥ 0`, `u − xⱼ ≥ 0`
     /// and their scalar multiples); the tightest of each is used. Variables
     /// without a finite box, or with a degenerate one (`u ≤ l`), map by the
-    /// identity `(0, 1)`.
+    /// identity `(0, 1)` here and take their scale from
+    /// [`Self::unboxed_scales`]. The flags say which variables are boxed.
     ///
     /// This complements coefficient equilibration, which normalizes each
     /// polynomial's coefficients but leaves the *domain* alone. The moment
@@ -347,7 +363,7 @@ impl PolyProblem {
     /// The map is value- and minimizer-preserving: it is a bijection of the
     /// feasible set, so the minimum is unchanged and a recovered minimizer maps
     /// back through [`Rescaling::unmap`].
-    fn domain_normalization(&self) -> (Vec<f64>, Vec<f64>, bool) {
+    fn domain_normalization(&self) -> (Vec<f64>, Vec<f64>, Vec<bool>) {
         let mut lower = vec![f64::NEG_INFINITY; self.n_vars];
         let mut upper = vec![f64::INFINITY; self.n_vars];
         for g in &self.inequalities {
@@ -364,17 +380,156 @@ impl PolyProblem {
         }
         let mut shift = vec![0.0; self.n_vars];
         let mut scale = vec![1.0; self.n_vars];
-        let mut boxed = true;
+        let mut boxed = vec![false; self.n_vars];
         for j in 0..self.n_vars {
             let (l, u) = (lower[j], upper[j]);
             if l.is_finite() && u.is_finite() && u > l {
                 shift[j] = 0.5 * (l + u);
                 scale[j] = 0.5 * (u - l);
-            } else {
-                boxed = false;
+                boxed[j] = true;
             }
         }
         (shift, scale, boxed)
+    }
+
+    /// Scales `rⱼ` for the variables without a box, so that `xⱼ = rⱼ·uⱼ` has
+    /// the polynomials' coefficients balanced. Entries of boxed variables are
+    /// `1` and unused.
+    ///
+    /// The size of such a variable is in its coefficients: `x⁴ − x²` has its
+    /// minimizers at `1/√2`, and the same polynomial of a length given in
+    /// kilometres instead of metres reads `10¹²·x⁴ − 10⁶·x²`. Dividing by the
+    /// largest coefficient leaves `x⁴ − 10⁻⁶·x²`, whose minimum the solver's
+    /// tolerance cannot tell from zero, and the relaxation came back
+    /// `Optimal`, flat, and wrong. The hierarchy itself is the same problem
+    /// under any such scaling, so the units only ever decide the conditioning.
+    ///
+    /// In logarithms, scaling adds `e·log r` to the coefficient of `uᵉ`, so
+    /// the best balance is a least-squares fit, one free offset per
+    /// polynomial. It is repeated with each term weighted by its scaled size:
+    /// a term that is roundoff (`10⁻¹⁷·x`, left by an expansion) then stops
+    /// counting. The repetition can settle on a balance of terms that do not
+    /// matter, so it runs from the plain fit and from the caller's own units,
+    /// and the scale whose sampled points reach the lower objective is taken.
+    /// Scales are rounded to powers of two, which leave coefficients exact.
+    fn unboxed_scales(&self, shift: &[f64], scale: &[f64], boxed: &[bool]) -> Vec<f64> {
+        /// `|log r|` at most this: `r⁸` stays finite.
+        const MAX_LOG: f64 = 69.0;
+        /// Scales within a factor `2²` of the caller's units stay `1`: the
+        /// conditioning does not need them.
+        const NEAR_ENOUGH: f64 = 2.0;
+        let n = self.n_vars;
+        let free: Vec<usize> = (0..n).filter(|&j| !boxed[j]).collect();
+        let nf = free.len();
+        let sub = |p: &Polynomial| p.affine_substitute(shift, scale);
+        let objective = sub(&self.objective);
+        let ineq: Vec<Polynomial> = self.inequalities.iter().map(sub).collect();
+        let eq: Vec<Polynomial> = self.equalities.iter().map(sub).collect();
+        // (exponents of the free variables, log |coefficient|) per polynomial.
+        // The objective's constant only shifts its value.
+        let logs = |p: &Polynomial, skip_constant: bool| -> Vec<(Vec<f64>, f64)> {
+            p.terms
+                .iter()
+                .filter(|(e, _)| !(skip_constant && e.iter().all(|k| *k == 0)))
+                .map(|(e, c)| (free.iter().map(|&j| e[j] as f64).collect(), c.abs().ln()))
+                .collect()
+        };
+        let polys: Vec<Vec<(Vec<f64>, f64)>> = std::iter::once(logs(&objective, true))
+            .chain(ineq.iter().chain(&eq).map(|p| logs(p, false)))
+            .collect();
+        let size = |(e, l): &(Vec<f64>, f64), t: &[f64]| -> f64 {
+            l + e.iter().zip(t).map(|(a, b)| a * b).sum::<f64>()
+        };
+        // argmin_t Σ_p min_s Σ_e w_e (l_e + e·t − s)²
+        let fit = |weights: &[Vec<f64>]| -> Vec<f64> {
+            let mut m = vec![0.0; nf * nf];
+            let mut q = vec![0.0; nf];
+            for (p, w) in polys.iter().zip(weights) {
+                let total: f64 = w.iter().sum();
+                if p.len() < 2 || total <= 0.0 {
+                    continue;
+                }
+                let mean = |f: &dyn Fn(&(Vec<f64>, f64)) -> f64| -> f64 {
+                    p.iter().zip(w).map(|(t, wt)| wt * f(t)).sum::<f64>() / total
+                };
+                let el: f64 = mean(&|t| t.1);
+                let ee: Vec<f64> = (0..nf).map(|j| mean(&|t| t.0[j])).collect();
+                for ((e, l), wt) in p.iter().zip(w) {
+                    for i in 0..nf {
+                        q[i] -= wt * (e[i] - ee[i]) * (l - el);
+                        for j in 0..nf {
+                            m[i * nf + j] += wt * (e[i] - ee[i]) * (e[j] - ee[j]);
+                        }
+                    }
+                }
+            }
+            let mut vals = vec![0.0; nf];
+            let mut vecs = vec![0.0; nf * nf];
+            let mut t = vec![0.0; nf];
+            if !symmetric_eigen(&m, nf, &mut vals, &mut vecs) {
+                return t;
+            }
+            let top = vals.last().copied().unwrap_or(0.0);
+            for k in 0..nf {
+                // A direction no polynomial sees keeps the caller's units.
+                if vals[k] > 1e-9 * top && vals[k] > 0.0 {
+                    let v = &vecs[k * nf..(k + 1) * nf];
+                    let a = v.iter().zip(&q).map(|(x, y)| x * y).sum::<f64>() / vals[k];
+                    for i in 0..nf {
+                        t[i] += a * v[i];
+                    }
+                }
+            }
+            t
+        };
+        let refit = |mut t: Vec<f64>| -> Vec<f64> {
+            for _ in 0..12 {
+                let weights: Vec<Vec<f64>> = polys
+                    .iter()
+                    .map(|p| {
+                        let s: Vec<f64> = p.iter().map(|c| size(c, &t)).collect();
+                        let top = s.iter().fold(f64::NEG_INFINITY, |a, b| a.max(*b));
+                        s.iter().map(|v| (v - top).exp().max(1e-12)).collect()
+                    })
+                    .collect();
+                t = fit(&weights);
+            }
+            t.iter().map(|v| v.clamp(-MAX_LOG, MAX_LOG)).collect()
+        };
+        // The lowest objective over sign patterns at a few multiples of the
+        // scale, at points that satisfy the inequalities.
+        let reached = |t: &[f64]| -> f64 {
+            let mut best = f64::INFINITY;
+            for mult in [0.25, 0.5, 1.0, 2.0] {
+                for signs in 0..(1usize << nf.min(5)) {
+                    let mut x = vec![0.0; n];
+                    for (i, &j) in free.iter().enumerate() {
+                        let up = signs >> (i % 5) & 1 == 0;
+                        x[j] = if up { mult } else { -mult } * t[i].exp();
+                    }
+                    if ineq.iter().all(|g| g.eval(&x) >= 0.0) {
+                        best = best.min(objective.eval(&x));
+                    }
+                }
+            }
+            best
+        };
+        let ones: Vec<Vec<f64>> = polys.iter().map(|p| vec![1.0; p.len()]).collect();
+        let balanced = refit(fit(&ones));
+        let as_given = refit(vec![0.0; nf]);
+        let t = if reached(&as_given) < reached(&balanced) {
+            as_given
+        } else {
+            balanced
+        };
+        let mut r = vec![1.0; n];
+        for (i, &j) in free.iter().enumerate() {
+            let two_to = (t[i] / std::f64::consts::LN_2).round();
+            if two_to.abs() > NEAR_ENOUGH {
+                r[j] = two_to.exp2();
+            }
+        }
+        r
     }
 }
 
@@ -384,7 +539,7 @@ struct Rescaling {
     /// The objective's coefficient scale: a bound computed on the equilibrated
     /// problem is multiplied by this to recover the original one.
     s_obj: f64,
-    /// Per-variable `xⱼ = shiftⱼ + scaleⱼ·uⱼ` (identity `(0, 1)` when unboxed).
+    /// Per-variable `xⱼ = shiftⱼ + scaleⱼ·uⱼ` (`shiftⱼ = 0` when unboxed).
     shift: Vec<f64>,
     scale: Vec<f64>,
     /// Whether *every* variable was boxed, so the normalized feasible set is
@@ -763,7 +918,7 @@ where
     // needed for a bound-only solve.
     let (prob, resc) = prob.equilibrated();
     let (qp, cones, _moments) = build_sos_sdp(&prob, order, None);
-    let sol = solve_socp_ipm(&qp, &cones, opts, make_backend);
+    let sol = solve_socp_ipm_as_scaled(&qp, &cones, opts, make_backend);
     SosBound {
         lower_bound: sol.x.first().copied().unwrap_or(f64::NEG_INFINITY) * resc.s_obj,
         status: sol.status,
@@ -928,7 +1083,7 @@ where
 {
     let order = Some(d);
     let (qp, cones, mi) = build_sos_sdp(prob, order, None);
-    let sol = solve_socp_ipm(&qp, &cones, opts, &mut make_backend);
+    let sol = solve_socp_ipm_as_scaled(&qp, &cones, opts, &mut make_backend);
     let gamma = sol.x.first().copied().unwrap_or(f64::NEG_INFINITY);
 
     // Make the bound rigorous where that is possible: subtract the measured
@@ -968,7 +1123,7 @@ where
     if !rec.is_exact {
         const TRACE_EPS: f64 = 1e-4;
         let (qp2, cones2, mi2) = build_sos_sdp(prob, order, Some(TRACE_EPS));
-        let sol2 = solve_socp_ipm(&qp2, &cones2, opts, &mut make_backend);
+        let sol2 = solve_socp_ipm_as_scaled(&qp2, &cones2, opts, &mut make_backend);
         if sol2.status == QpStatus::Optimal {
             // Validate the re-solve's atoms against the UNPERTURBED, uncertified
             // `γ`: the trace penalty changes the moment matrix, not the value
@@ -988,8 +1143,7 @@ where
         is_exact: rec.is_exact,
         num_minimizers: rec.num_minimizers,
         // Atoms are extracted in the normalized `u` coordinates the SDP was
-        // built in; report them in the caller's `x`. A no-op when no variable
-        // was boxed, since the map is then the identity.
+        // built in; report them in the caller's `x`.
         minimizers: rec.minimizers.iter().map(|u| resc.unmap(u)).collect(),
         order: d,
     }
@@ -1987,7 +2141,7 @@ mod tests {
             max_iter: 5000,
             ..sos_opts()
         };
-        let sol = solve_socp_ipm(&qp, &cones, &opts, backend);
+        let sol = solve_socp_ipm_as_scaled(&qp, &cones, &opts, backend);
         assert_eq!(sol.status, QpStatus::Optimal, "{:?}", sol.status);
         assert!(
             sol.iters < 100,
@@ -2351,5 +2505,119 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `prob` with `xⱼ = unitsⱼ·x'ⱼ`: the same problem in other units.
+    fn in_units(prob: &PolyProblem, units: &[f64]) -> PolyProblem {
+        let zero = vec![0.0; prob.n_vars];
+        let sub = |p: &Polynomial| p.affine_substitute(&zero, units);
+        PolyProblem {
+            n_vars: prob.n_vars,
+            objective: sub(&prob.objective),
+            inequalities: prob.inequalities.iter().map(sub).collect(),
+            equalities: prob.equalities.iter().map(sub).collect(),
+        }
+    }
+
+    fn poly(terms: &[([usize; 2], f64)]) -> Polynomial {
+        Polynomial::new(2, terms.iter().map(|(e, c)| (e.to_vec(), *c)).collect())
+    }
+
+    /// Variables without a box, in units from 1e-6 to 1e6 and different ones
+    /// for each variable. A quartic of a length in kilometres came back
+    /// `Optimal` and `is_exact` with the bound 360 times too high.
+    #[test]
+    fn the_answer_does_not_depend_on_the_units_of_unboxed_variables() {
+        // x⁴ + y⁴ − 2x² − y² + xy/2 + 0.3x, one global minimizer
+        let quartic = poly(&[
+            ([4, 0], 1.0),
+            ([0, 4], 1.0),
+            ([2, 0], -2.0),
+            ([0, 2], -1.0),
+            ([1, 1], 0.5),
+            ([1, 0], 0.3),
+        ]);
+        let free = PolyProblem::new(quartic.clone());
+        // inside a disc no box can be read from
+        let disc = PolyProblem::new(quartic.clone()).ge(poly(&[
+            ([0, 0], 0.5),
+            ([2, 0], -1.0),
+            ([0, 2], -1.0),
+            ([1, 1], -0.1),
+        ]));
+        // on a parabola
+        let curve = PolyProblem::new(quartic).eq(poly(&[([0, 1], 1.0), ([2, 0], -0.7)]));
+        for (name, prob) in [("free", free), ("disc", disc), ("curve", curve)] {
+            let base = sos_minimize(&prob, None, backend);
+            assert!(base.is_exact, "{name}: {base:?}");
+            for units in [
+                [1e-3, 1e-3],
+                [1e3, 1e3],
+                [1e6, 1e6],
+                [1e-6, 1e-6],
+                [1e-4, 1e3],
+            ] {
+                // x = units·x', so the minimizer reads x / units
+                let r = sos_minimize(&in_units(&prob, &units), None, backend);
+                assert_eq!(r.status, QpStatus::Optimal, "{name} {units:?}");
+                assert!(r.is_exact, "{name} {units:?}");
+                assert!(
+                    (r.lower_bound - base.lower_bound).abs() < 1e-6,
+                    "{name} {units:?}: {} against {}",
+                    r.lower_bound,
+                    base.lower_bound
+                );
+                for j in 0..2 {
+                    let (x, x0) = (r.minimizers[0][j] * units[j], base.minimizers[0][j]);
+                    assert!(
+                        (x - x0).abs() < 1e-3,
+                        "{name} {units:?}: x[{j}] = {x}, not {x0}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Roundoff-sized terms, left behind by expanding a product, do not steer
+    /// the scale: neither a small low-order one nor a small leading one.
+    #[test]
+    fn a_roundoff_coefficient_does_not_set_the_scale() {
+        for extra in [([1, 0], 1e-17), ([1, 2], -1e-17), ([4, 2], 1e-17)] {
+            let p = poly(&[
+                ([4, 0], 1.0),
+                ([0, 4], 1.0),
+                ([2, 0], -1.0),
+                ([0, 2], -1.0),
+                extra,
+            ]);
+            let r = sos_minimize(&PolyProblem::new(p), None, backend);
+            assert_eq!(r.status, QpStatus::Optimal, "{extra:?}");
+            assert!(
+                (r.lower_bound + 0.5).abs() < 1e-6,
+                "{extra:?}: {}",
+                r.lower_bound
+            );
+        }
+    }
+
+    /// The fallback the scale comes from: with nothing to balance it is the
+    /// caller's units, and a boxed variable keeps its box.
+    #[test]
+    fn unboxed_scales_are_ones_where_there_is_nothing_to_balance() {
+        for p in [
+            poly(&[([2, 0], 1e-9), ([0, 2], 1e-9)]),
+            poly(&[([0, 0], 3.0)]),
+            poly(&[]),
+        ] {
+            let prob = PolyProblem::new(p);
+            let (_, r) = prob.equilibrated();
+            assert_eq!(r.scale, [1.0, 1.0]);
+        }
+        let half = PolyProblem::new(poly(&[([2, 0], 1.0), ([0, 4], 1e12), ([0, 2], -1e6)]))
+            .ge(poly(&[([1, 0], 1.0), ([0, 0], 3.0)]))
+            .ge(poly(&[([1, 0], -1.0), ([0, 0], 5.0)]));
+        let (_, r) = half.equilibrated();
+        assert_eq!((r.shift[0], r.scale[0], r.boxed), (1.0, 4.0, false));
+        assert!((1e-4..1e-2).contains(&r.scale[1]), "{}", r.scale[1]);
     }
 }

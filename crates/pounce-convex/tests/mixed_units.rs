@@ -1,0 +1,443 @@
+//! One model, stated in many units: the answer and the verdict are the model's.
+//!
+//! `tol` is absolute, so a row of size `1e-9` held at any point at all, a cone
+//! block in units of `1e6` asked for more digits than there are, and a model
+//! with both was called optimal at a wrong point, infeasible, or unbounded.
+//!
+//! Each random model is solved in ordinary units, checked there by its KKT
+//! residuals, and then in units of its own for every variable, every row and
+//! the objective. The rule under test branches on the cone (each is scaled only
+//! by what maps it onto itself), on the engine, and on the verdict; a test for
+//! each.
+
+use pounce_convex::cones::ConeSpec;
+use pounce_convex::ipm::{solve_qp_ipm, solve_socp_ipm};
+use pounce_convex::qp::{QpProblem, QpSolution, QpStatus, Triplet};
+use pounce_convex::{QpOptions, solve_qp_active_set};
+use pounce_feral::FeralSolverInterface;
+use pounce_linsol::SparseSymLinearSolverInterface;
+
+/// No limit. A box of [`FAR`] is one, of a size that only stands for none.
+const BOUND_INF: f64 = f64::INFINITY;
+const FAR: f64 = 2e19;
+
+fn backend() -> Box<dyn SparseSymLinearSolverInterface> {
+    Box::new(FeralSolverInterface::new())
+}
+
+fn tri(row: usize, col: usize, val: f64) -> Triplet {
+    Triplet { row, col, val }
+}
+
+/// xorshift, so that a failure names its model.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
+    /// Uniform on `[0, 1)`.
+    fn u(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    /// Uniform on `[-1, 1)`.
+    fn s(&mut self) -> f64 {
+        2.0 * self.u() - 1.0
+    }
+    /// A unit: `10^e`, `e` uniform on `[-spread, spread)`.
+    fn unit(&mut self, spread: f64) -> f64 {
+        10.0_f64.powf(spread * self.s())
+    }
+}
+
+/// A point inside the cone.
+fn inside(cone: &ConeSpec, r: &mut Rng) -> Vec<f64> {
+    match *cone {
+        ConeSpec::Nonneg(d) => (0..d).map(|_| 0.2 + r.u()).collect(),
+        ConeSpec::SecondOrder(d) => {
+            let tail: Vec<f64> = (1..d).map(|_| r.s()).collect();
+            let norm = tail.iter().map(|v| v * v).sum::<f64>().sqrt();
+            std::iter::once(norm + 0.2 + r.u()).chain(tail).collect()
+        }
+        ConeSpec::Psd(n) => (0..n)
+            .flat_map(|j| (j..n).map(move |i| i == j))
+            .map(|diagonal| if diagonal { 1.0 + r.u() } else { 0.3 * r.s() })
+            .collect(),
+        ConeSpec::Exponential => {
+            let (y, z) = (0.5 + r.u(), 1.0 + r.u());
+            vec![y * (z / y).ln() - 0.2 - r.u(), y, z]
+        }
+        ConeSpec::Power(a) => {
+            let (y, z) = (0.5 + r.u(), 0.5 + r.u());
+            vec![0.8 * r.s() * y.powf(a) * z.powf(1.0 - a), y, z]
+        }
+    }
+}
+
+/// A strictly convex model over `cone` with an interior point, one equality and
+/// a box far from the answer.
+fn model(cone: &ConeSpec, r: &mut Rng) -> QpProblem {
+    const N: usize = 5;
+    let x: Vec<f64> = (0..N).map(|_| r.s()).collect();
+    let mut row = |i: usize, out: &mut Vec<Triplet>| {
+        let v: Vec<f64> = (0..N).map(|_| 0.2_f64.copysign(r.s()) + r.s()).collect();
+        out.extend(v.iter().enumerate().map(|(j, v)| tri(i, j, *v)));
+        v.iter().zip(&x).map(|(v, x)| v * x).sum::<f64>()
+    };
+    let mut a = vec![];
+    let b = vec![row(0, &mut a)];
+    let mut g = vec![];
+    let gx: Vec<f64> = (0..cone.dim()).map(|i| row(i, &mut g)).collect();
+    let h = gx.iter().zip(inside(cone, r)).map(|(g, s)| g + s).collect();
+    QpProblem {
+        n: N,
+        p_lower: (0..N).map(|j| tri(j, j, 0.5 + r.u())).collect(),
+        c: (0..N).map(|_| 3.0 * r.s()).collect(),
+        a,
+        b,
+        g,
+        h,
+        lb: vec![-50.0; N],
+        ub: vec![50.0; N],
+    }
+}
+
+/// Units of each variable, each row and the objective.
+struct Units {
+    x: Vec<f64>,
+    a: Vec<f64>,
+    g: Vec<f64>,
+    f: f64,
+}
+
+impl Units {
+    /// Every variable, equality and objective by a factor of its own, and the
+    /// rows of `cone` by the ones that map it onto itself.
+    fn random(prob: &QpProblem, cone: &ConeSpec, spread: f64, r: &mut Rng) -> Units {
+        let g = match *cone {
+            ConeSpec::Nonneg(d) => (0..d).map(|_| r.unit(spread)).collect(),
+            ConeSpec::Psd(n) => {
+                let d: Vec<f64> = (0..n).map(|_| r.unit(0.5 * spread)).collect();
+                (0..n)
+                    .flat_map(|j| (j..n).map(move |i| (i, j)))
+                    .map(|(i, j)| d[i] * d[j])
+                    .collect()
+            }
+            ConeSpec::Power(a) => {
+                let (y, z) = (r.unit(spread), r.unit(spread));
+                vec![y.powf(a) * z.powf(1.0 - a), y, z]
+            }
+            ConeSpec::SecondOrder(_) | ConeSpec::Exponential => {
+                vec![r.unit(spread); cone.dim()]
+            }
+        };
+        Units {
+            x: (0..prob.n).map(|_| r.unit(spread)).collect(),
+            a: (0..prob.b.len()).map(|_| r.unit(spread)).collect(),
+            g,
+            f: r.unit(spread),
+        }
+    }
+
+    fn restate(&self, p: &QpProblem) -> QpProblem {
+        let rows = |ts: &[Triplet], u: &[f64]| {
+            (ts.iter())
+                .map(|t| tri(t.row, t.col, t.val * u[t.row] / self.x[t.col]))
+                .collect()
+        };
+        let times = |v: &[f64], u: &[f64]| v.iter().zip(u).map(|(v, u)| v * u).collect();
+        QpProblem {
+            n: p.n,
+            p_lower: (p.p_lower.iter())
+                .map(|t| {
+                    let unit = self.f / self.x[t.row] / self.x[t.col];
+                    tri(t.row, t.col, t.val * unit)
+                })
+                .collect(),
+            c: (p.c.iter().zip(&self.x))
+                .map(|(c, x)| c * self.f / x)
+                .collect(),
+            a: rows(&p.a, &self.a),
+            b: times(&p.b, &self.a),
+            g: rows(&p.g, &self.g),
+            h: times(&p.h, &self.g),
+            lb: times(&p.lb, &self.x),
+            ub: times(&p.ub, &self.x),
+        }
+    }
+
+    /// Largest difference from `x`, each variable in its own unit.
+    fn error(&self, sol: &QpSolution, x: &[f64]) -> f64 {
+        (sol.x.iter().zip(&self.x).zip(x))
+            .map(|((v, u), x)| (v / u - x).abs())
+            .fold(0.0, f64::max)
+    }
+}
+
+fn conic(p: &QpProblem, cone: &ConeSpec, tol: f64) -> QpSolution {
+    let opts = QpOptions {
+        tol,
+        ..QpOptions::default()
+    };
+    solve_socp_ipm(p, std::slice::from_ref(cone), &opts, backend)
+}
+
+/// Solve 25 models over `cone` in units spread over `10^±spread`.
+fn same_answer_in_every_unit(cone: ConeSpec, spread: f64) {
+    for seed in 0..25 {
+        let mut r = Rng::new(seed);
+        let p = model(&cone, &mut r);
+        let plain = conic(&p, &cone, 1e-10);
+        assert_eq!(plain.status, QpStatus::Optimal, "{cone:?} {seed}");
+        let kkt = plain.kkt_residuals_conic(&p, std::slice::from_ref(&cone));
+        let worst = kkt.primal_infeasibility.max(kkt.dual_infeasibility);
+        assert!(worst < 1e-6, "{cone:?} {seed}: {kkt:?}");
+        for system in 0..4 {
+            let u = Units::random(&p, &cone, spread, &mut r);
+            let sol = conic(&u.restate(&p), &cone, 1e-8);
+            let name = format!("{cone:?}, model {seed}, units {system}");
+            assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+            let err = u.error(&sol, &plain.x);
+            assert!(err < 5e-4, "{name}: x is off by {err:e} of its size");
+            let f = (sol.obj / u.f - plain.obj).abs();
+            assert!(f < 1e-5, "{name}: f is off by {f:e}");
+        }
+    }
+}
+
+#[test]
+fn orthant() {
+    same_answer_in_every_unit(ConeSpec::Nonneg(4), 6.0);
+}
+
+#[test]
+fn second_order() {
+    same_answer_in_every_unit(ConeSpec::SecondOrder(4), 4.0);
+}
+
+#[test]
+fn semidefinite() {
+    same_answer_in_every_unit(ConeSpec::Psd(3), 4.0);
+}
+
+#[test]
+fn exponential() {
+    same_answer_in_every_unit(ConeSpec::Exponential, 4.0);
+}
+
+#[test]
+fn power() {
+    same_answer_in_every_unit(ConeSpec::Power(0.4), 4.0);
+}
+
+/// `min −x₀ − x₁` with `x₀² + x₁² ≤ u`, written as the cone
+/// `((u + 1)/2, (u − 1)/2, x₀, x₁)`: no common factor of the rows gives both
+/// the `1` and the `u` a size, whatever `x` is measured in.
+#[test]
+fn a_quadratic_constraint_of_any_size() {
+    for u in [1e-10, 1e-6, 1.0, 1e6, 1e10] {
+        for f in [1e-6, 1.0, 1e6] {
+            let p = QpProblem {
+                n: 2,
+                p_lower: vec![],
+                c: vec![-f, -f],
+                a: vec![],
+                b: vec![],
+                g: vec![tri(2, 0, -1.0), tri(3, 1, -1.0)],
+                h: vec![0.5 * (u + 1.0), 0.5 * (u - 1.0), 0.0, 0.0],
+                lb: vec![],
+                ub: vec![],
+            };
+            let sol = conic(&p, &ConeSpec::SecondOrder(4), 1e-8);
+            let name = format!("u={u:e} f={f:e}");
+            assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+            let want = (0.5 * u).sqrt();
+            for x in &sol.x {
+                assert!((x / want - 1.0).abs() < 1e-3, "{name}: {x:e}, not {want:e}");
+            }
+        }
+    }
+}
+
+type Engine = (&'static str, fn(&QpProblem) -> QpSolution);
+
+const QP_ENGINES: [Engine; 3] = [
+    ("ipm", |p| solve_qp_ipm(p, &QpOptions::default(), backend)),
+    ("direct ipm", |p| {
+        let opts = QpOptions {
+            use_hsde: false,
+            ..QpOptions::default()
+        };
+        solve_qp_ipm(p, &opts, backend)
+    }),
+    ("active set", |p| {
+        let mut backend = backend;
+        let warm = Default::default();
+        solve_qp_active_set(p, &QpOptions::default(), &warm, &mut backend)
+    }),
+];
+
+/// Every QP engine, the active set included, which holds a row to an absolute
+/// feasibility tolerance as well.
+#[test]
+fn qp_engines() {
+    let cone = ConeSpec::Nonneg(4);
+    for (engine, solve) in QP_ENGINES {
+        for seed in 0..25 {
+            let mut r = Rng::new(seed);
+            let p = model(&cone, &mut r);
+            let plain = solve(&p);
+            assert_eq!(plain.status, QpStatus::Optimal, "{engine} {seed}");
+            for _ in 0..4 {
+                let u = Units::random(&p, &cone, 4.0, &mut r);
+                let sol = solve(&u.restate(&p));
+                assert_eq!(sol.status, QpStatus::Optimal, "{engine} {seed}");
+                let err = u.error(&sol, &plain.x);
+                assert!(err < 1e-4, "{engine} {seed}: x is off by {err:e}");
+            }
+        }
+    }
+}
+
+/// A model without a feasible point, or with one and no lowest value, is so in
+/// every unit. The third branch, a feasible bounded model, is every other test
+/// here.
+#[test]
+fn verdicts() {
+    let free = |n: usize| (vec![-BOUND_INF; n], vec![BOUND_INF; n]);
+    // x₀ + x₁ ≤ −1 with x ≥ 0.
+    let infeasible = QpProblem {
+        n: 2,
+        p_lower: vec![tri(0, 0, 1.0), tri(1, 1, 1.0)],
+        c: vec![1.0, -1.0],
+        a: vec![],
+        b: vec![],
+        g: vec![
+            tri(0, 0, 1.0),
+            tri(0, 1, 1.0),
+            tri(1, 0, -1.0),
+            tri(2, 1, -1.0),
+        ],
+        h: vec![-1.0, 0.0, 0.0],
+        lb: free(2).0,
+        ub: free(2).1,
+    };
+    // Falls along (1, 1, 0); x₂ has curvature.
+    let unbounded = QpProblem {
+        n: 3,
+        p_lower: vec![
+            tri(0, 0, 1.0),
+            tri(1, 0, -1.0),
+            tri(1, 1, 1.0),
+            tri(2, 2, 1.0),
+        ],
+        c: vec![-1.0, 0.0, 1.0],
+        a: vec![],
+        b: vec![],
+        g: vec![tri(0, 0, -1.0), tri(1, 1, -1.0), tri(1, 2, 1.0)],
+        h: vec![0.0, 2.0],
+        lb: free(3).0,
+        ub: free(3).1,
+    };
+    for (engine, solve) in QP_ENGINES {
+        for (p, cone, want) in [
+            (&infeasible, ConeSpec::Nonneg(3), QpStatus::PrimalInfeasible),
+            (&unbounded, ConeSpec::Nonneg(2), QpStatus::DualInfeasible),
+        ] {
+            assert_eq!(solve(p).status, want, "{engine}");
+            let mut r = Rng::new(7);
+            for system in 0..25 {
+                let u = Units::random(p, &cone, 4.0, &mut r);
+                let got = solve(&u.restate(p)).status;
+                assert_eq!(got, want, "{engine}, units {system}");
+            }
+        }
+    }
+}
+
+/// `P = vvᵀ` rounded has no exact null vector, and its smallest eigenvalue is a
+/// rounding error of either sign. The objective still has no lowest value.
+#[test]
+fn unbounded_along_a_direction_that_rounding_curves() {
+    for seed in 0..40 {
+        let mut r = Rng::new(seed);
+        let v: Vec<f64> = (0..4).map(|_| 0.1_f64.copysign(r.s()) + r.s()).collect();
+        // `c` has a part outside the range of `P`.
+        let p = QpProblem {
+            n: 4,
+            p_lower: (0..4)
+                .flat_map(|i| (0..=i).map(move |j| (i, j)))
+                .map(|(i, j)| tri(i, j, v[i] * v[j]))
+                .collect(),
+            c: vec![v[1], -v[0], v[3], -v[2]],
+            a: vec![],
+            b: vec![],
+            g: vec![
+                tri(0, 0, v[0]),
+                tri(0, 1, v[1]),
+                tri(0, 2, v[2]),
+                tri(0, 3, v[3]),
+            ],
+            h: vec![1.0],
+            lb: vec![-BOUND_INF; 4],
+            ub: vec![BOUND_INF; 4],
+        };
+        for (engine, solve) in QP_ENGINES {
+            let got = solve(&p).status;
+            assert_eq!(got, QpStatus::DualInfeasible, "{engine} {seed}");
+        }
+    }
+}
+
+/// Bounded, by a hair: along `(1, 0)` a row grows by `1e-8`, and in the second
+/// model the objective has a curvature of `1e-12` beside one of `1e6`. A test
+/// for a ray that rounds either away calls the model unbounded.
+#[test]
+fn a_direction_that_ends_far_away_is_no_ray() {
+    let row = QpProblem {
+        n: 2,
+        p_lower: vec![],
+        c: vec![-1.0, -1.0],
+        a: vec![],
+        b: vec![],
+        g: vec![tri(0, 0, 1e-8), tri(0, 1, 1.0), tri(1, 1, -1.0)],
+        h: vec![1.0, 0.0],
+        lb: vec![-BOUND_INF; 2],
+        ub: vec![BOUND_INF; 2],
+    };
+    let curved = QpProblem {
+        n: 2,
+        p_lower: vec![tri(0, 0, 1e6), tri(1, 1, 1e-12)],
+        c: vec![-1.0, -1e-6],
+        a: vec![],
+        b: vec![],
+        g: vec![],
+        h: vec![],
+        lb: vec![],
+        ub: vec![],
+    };
+    // The box is far outside what the data say. Rounding in a number this size
+    // is no allowance for the row.
+    let boxed = QpProblem {
+        lb: vec![-FAR; 2],
+        ub: vec![FAR; 2],
+        ..row.clone()
+    };
+    for (engine, solve) in QP_ENGINES {
+        for (p, want) in [
+            (&row, [1e8, 0.0]),
+            (&boxed, [1e8, 0.0]),
+            (&curved, [1e-6, 1e6]),
+        ] {
+            let sol = solve(p);
+            assert_ne!(sol.status, QpStatus::DualInfeasible, "{engine}");
+            if sol.status == QpStatus::Optimal {
+                let off = (sol.x[0] - want[0]).abs() / want[0];
+                assert!(off < 1e-2, "{engine}: {:?}, not {want:?}", sol.x);
+            }
+        }
+    }
+}

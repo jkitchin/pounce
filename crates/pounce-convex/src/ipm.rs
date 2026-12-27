@@ -53,6 +53,7 @@ use crate::debug::{ConvexDebugState, fire};
 use crate::qp::{
     BoxScreen, QpIterate, QpProblem, QpResiduals, QpSolution, QpStatus, screen_variable_box,
 };
+use crate::units::Units;
 use pounce_common::debug::{Checkpoint, DebugAction, DebugHook};
 use pounce_common::types::{Index, Number};
 use pounce_linsol::{Factorization, SparseSymLinearSolverInterface};
@@ -402,25 +403,40 @@ fn solve_qp_ipm_scoped<F>(
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
-    in_natural_units(prob, opts, |prob, opts, _| {
+    in_natural_units(prob, &[], opts, |prob, opts, _| {
         solve_qp_ipm_as_given(prob, opts, &mut make_backend, hook.take())
     })
 }
 
-/// Solve `prob` in the units its data suggests, or as given when those are the
-/// caller's (see [`crate::units`]).
+/// Solve `prob` so that the answer does not depend on the units it is stated in
+/// (see [`crate::units`]). The inequality rows are in the product of `cones`,
+/// and in the orthant beyond them.
 ///
-/// The answer in natural units is taken if it is optimal, or a proof that the
-/// caller's own rows cannot hold. Failing that, `prob` is solved as given, and
-/// what that reaches stands unless the first answer is more definite. A problem
-/// that solves as given is therefore never lost here.
+/// `prob` is solved as given, and the answer is read in the problem's natural
+/// units. If it holds there it is returned, so a problem that `tol` means
+/// something for takes the path it always took. Otherwise `prob` is solved again
+/// in those units. Only a problem whose objective is so small that the solve as
+/// given would run to its iteration limit starts with them.
 ///
 /// `solve` gets the problem and options to use and the units they are in, if
 /// they are not the caller's. A debugger's hook belongs to the first call only.
-fn in_natural_units(
+pub(crate) fn in_natural_units(
     prob: &QpProblem,
+    cones: &[ConeSpec],
     opts: &QpOptions,
-    mut solve: impl FnMut(&QpProblem, &QpOptions, Option<&crate::units::Units>) -> QpSolution,
+    solve: impl FnMut(&QpProblem, &QpOptions, Option<&Units>) -> QpSolution,
+) -> QpSolution {
+    in_units(prob, cones, opts, false, solve)
+}
+
+/// [`in_natural_units`], where `chosen` says that the units `prob` comes in were
+/// picked for it: a verdict reached in them stands.
+fn in_units(
+    prob: &QpProblem,
+    cones: &[ConeSpec],
+    opts: &QpOptions,
+    chosen: bool,
+    mut solve: impl FnMut(&QpProblem, &QpOptions, Option<&Units>) -> QpSolution,
 ) -> QpSolution {
     // The screen's tolerance is a width in the caller's units, so it comes
     // before any scaling (`solve` repeats it, at no cost, on what is left).
@@ -433,37 +449,67 @@ fn in_natural_units(
             &snapped
         }
     };
-    let Some(units) = crate::units::Units::of(screened) else {
+    let Some(units) = Units::of(screened, cones) else {
         return solve(prob, opts, None);
     };
+    let orthant = cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_)));
+    let definite = |s: &QpSolution| {
+        matches!(
+            s.status,
+            QpStatus::Optimal | QpStatus::PrimalInfeasible | QpStatus::DualInfeasible
+        )
+    };
+    let holds = |s: &QpSolution| match s.status {
+        _ if chosen => definite(s),
+        QpStatus::Optimal => {
+            (orthant && units.ordinary(screened))
+                || units.kkt_error(screened, cones, s) <= natural_kkt_tol(opts.tol)
+        }
+        // A point this good with a doubt on it is ill-conditioned, not a
+        // matter of units.
+        QpStatus::OptimalInaccurate if orthant && units.ordinary(screened) => {
+            units.kkt_error(screened, cones, s) <= natural_kkt_tol(opts.tol)
+        }
+        // What fails as given may be a matter of units well within the
+        // ordinary.
+        _ => definite(s) && units.ordinary(screened),
+    };
+    let stop = || crate::deadline::expired() || crate::debug_stop::requested();
+
+    let mut given = None;
+    if chosen || !units.small_objective(screened) {
+        let sol = solve(prob, opts, None);
+        if holds(&sol) || stop() {
+            return sol;
+        }
+        given = Some(sol);
+    }
     tracing::debug!(?units, "convex: solving in the problem's own units");
     let inner = QpOptions {
         obj_constant: units.scale_objective(opts.obj_constant),
         ..*opts
     };
-    let first = solve(&units.scale(screened), &inner, Some(&units));
-    let resolved = units.resolve(&first.x, opts.reg);
-    let first = units.restore(first);
-    let settled = match first.status {
-        QpStatus::Optimal => resolved,
-        QpStatus::PrimalInfeasible => units.keep_rows(),
-        _ => false,
-    };
-    if settled || crate::deadline::expired() || crate::debug_stop::requested() {
-        return first;
+    let mut own = solve(&units.scale(screened), &inner, Some(&units));
+    let resolved = units.resolve(&own.x, opts.reg);
+    own = units.restore(own);
+    // The solve allows for rounding in the largest number it sees. With a box
+    // of `2e19` for "none", that let a row pass that was off by half its size.
+    let settled = definite(&own)
+        && (own.status != QpStatus::Optimal
+            || (resolved && units.kkt_error(screened, cones, &own) <= opts.tol.sqrt()));
+    if settled || (given.is_none() && stop()) {
+        own.iters += given.map_or(0, |s| s.iters);
+        return own;
     }
-    let mut second = solve(prob, opts, None);
-    let rank = |s: &QpSolution| match s.status {
-        QpStatus::Optimal | QpStatus::PrimalInfeasible | QpStatus::DualInfeasible => 2,
-        QpStatus::OptimalInaccurate => 1,
-        _ => 0,
-    };
-    let iters = first.iters + second.iters;
-    if rank(&first) > rank(&second) && resolved {
-        second = first;
-    }
-    second.iters = iters;
-    second
+    let mut given = given.unwrap_or_else(|| solve(prob, opts, None));
+    given.iters += own.iters;
+    given
+}
+
+/// The KKT error in a problem's natural units up to which an answer found in the
+/// caller's stands. A solve in units near them ends within a few times `tol`.
+fn natural_kkt_tol(tol: f64) -> f64 {
+    (1e2 * tol).min(tol.sqrt())
 }
 
 fn solve_qp_ipm_as_given<F>(
@@ -557,7 +603,10 @@ where
     let sol = demote_uncertified_sigma_optimum(sol, sigma_uncertified);
     let sol = demote_optimum_above_tol(prob, finite_or_failed(prob, sol), opts);
     let sol = inaccurate_runaway_is_unbounded(prob, sol, &mut make_backend);
-    unclean_ray_resolved(prob, sol, opts, &mut make_backend)
+    let sol = unclean_ray_resolved(prob, sol, opts, &mut make_backend);
+    settle_unbounded(prob, opts, sol, &mut make_backend, |prob, opts, backend| {
+        solve_qp_ipm_core(prob, opts, backend, None)
+    })
 }
 
 /// The last test on a `DualInfeasible` verdict: its ray must survive cleaning
@@ -1078,6 +1127,121 @@ fn settle_feasibility(
         ..sol
     };
     (sol, spent)
+}
+
+/// Settle whether an LP or QP that ended without a verdict is unbounded.
+///
+/// An unbounded problem is recognized from the direction its iterates run off
+/// in, and a run that breaks down first shows none. The direction is then
+/// looked for itself: the point of the recession cone nearest to `-c`
+/// ([`recession_system`]) is one of steepest descent, or zero if none descends.
+/// It has to pass the tests every other ray does, and the problem has to have
+/// a feasible point. A verdict is returned unchanged.
+///
+/// `solve` runs the engine that failed. Costs one solve, and a second if a ray is
+/// found, both only on a failure of a problem with a variable free to run off.
+pub(crate) fn settle_unbounded<F>(
+    prob: &QpProblem,
+    opts: &QpOptions,
+    mut sol: QpSolution,
+    make_backend: &mut F,
+    mut solve: impl FnMut(&QpProblem, &QpOptions, &mut F) -> QpSolution,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    let stop = || crate::debug_stop::requested() || crate::deadline::expired();
+    let boxed = |j: usize| prob.lb_of(j).abs().max(prob.ub_of(j).abs()) < crate::qp::BOUND_INF;
+    if !matches!(
+        sol.status,
+        QpStatus::NumericalFailure | QpStatus::IterationLimit | QpStatus::OptimalInaccurate
+    ) || stop()
+        || (0..prob.n).all(boxed)
+    {
+        return sol;
+    }
+    let before = crate::hsde_scalars::peek();
+    let opts = QpOptions {
+        obj_constant: 0.0,
+        crossover: false,
+        ..*opts
+    };
+    let ray = solve(&recession_system(prob), &opts, make_backend);
+    sol.iters += ray.iters;
+    let ray = if crate::active_set::recession_ray_certifies_within(prob, &ray.x, RAY_ULPS) {
+        Some(ray.x)
+    } else {
+        crate::active_set::recession_rescue(prob, &ray.x, None, make_backend)
+    };
+    let ray = ray.filter(|d| {
+        crate::certificate::recession_certificate(prob, &[], d).is_some_and(|c| c.verified)
+            && !crate::active_set::unclean_ray_verdict(prob, d, None, make_backend)
+    });
+    tracing::debug!(status = ?sol.status, found = ray.is_some(), "convex: looked for a ray");
+    if let Some(ray) = ray
+        && !stop()
+    {
+        let twin = crate::presolve::objective_free_twin(prob);
+        let twin = solve(&twin, &opts, make_backend);
+        sol.iters += twin.iters;
+        match twin.status {
+            QpStatus::Optimal => {
+                sol.status = QpStatus::DualInfeasible;
+                sol.x = ray;
+            }
+            QpStatus::PrimalInfeasible => {
+                sol.status = QpStatus::PrimalInfeasible;
+                (sol.y, sol.z, sol.z_lb, sol.z_ub) = (twin.y, twin.z, twin.z_lb, twin.z_ub);
+            }
+            _ => {}
+        }
+    }
+    // `tau`/`kappa` describe the iterate the first solve ended on (gh#990).
+    crate::hsde_scalars::set(before);
+    sol
+}
+
+/// Rounding errors per entry of `P` that a ray's curvature may be made of. An
+/// entry of `LLᵀ` is a sum with a few of them.
+const RAY_ULPS: f64 = 4.0;
+
+/// The projection of `-c` onto the recession cone of `prob`:
+///
+/// ```text
+/// min ½‖d‖² + cᵀd   s.t.  Pd = 0,  Ad = 0,  Gd ≤ 0,
+///                         d_j ≥ 0 if x_j has a lower bound, ≤ 0 if an upper
+/// ```
+fn recession_system(prob: &QpProblem) -> QpProblem {
+    use crate::qp::{BOUND_INF, Triplet};
+    let (n, m_eq) = (prob.n, prob.m_eq());
+    let mut a = prob.a.clone();
+    for t in &prob.p_lower {
+        a.push(Triplet::new(m_eq + t.row, t.col, t.val));
+        if t.row != t.col {
+            a.push(Triplet::new(m_eq + t.col, t.row, t.val));
+        }
+    }
+    let side = |finite: bool, open: f64| if finite { 0.0 } else { open };
+    let curved = if prob.p_lower.is_empty() { 0 } else { n };
+    QpProblem {
+        n,
+        p_lower: (0..n).map(|j| Triplet::new(j, j, 1.0)).collect(),
+        c: prob.c.clone(),
+        a,
+        b: vec![0.0; m_eq + curved],
+        g: prob.g.clone(),
+        h: prob
+            .h
+            .iter()
+            .map(|h| side(h.abs() < BOUND_INF, *h))
+            .collect(),
+        lb: (0..n)
+            .map(|j| side(prob.lb_of(j).abs() < BOUND_INF, f64::NEG_INFINITY))
+            .collect(),
+        ub: (0..n)
+            .map(|j| side(prob.ub_of(j).abs() < BOUND_INF, f64::INFINITY))
+            .collect(),
+    }
 }
 
 /// Replace the ray of a `PrimalInfeasible` answer that does not pass
@@ -1901,7 +2065,7 @@ where
         if crate::deadline::expired() {
             return timed_out_solution(prob);
         }
-        in_natural_units(prob, opts, |prob, opts, units| {
+        in_natural_units(prob, &[], opts, |prob, opts, units| {
             let scaled = units.map(|u| u.scale_warm_start(warm));
             solve_qp_ipm_warm_scoped(
                 prob,
@@ -2070,6 +2234,33 @@ pub fn solve_socp_ipm<F>(
     prob: &QpProblem,
     cones: &[ConeSpec],
     opts: &QpOptions,
+    make_backend: F,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    solve_socp_ipm_in(prob, cones, opts, false, make_backend)
+}
+
+/// [`solve_socp_ipm`] for a problem whose units were chosen for it. They are
+/// left only if the solve in them fails.
+pub(crate) fn solve_socp_ipm_as_scaled<F>(
+    prob: &QpProblem,
+    cones: &[ConeSpec],
+    opts: &QpOptions,
+    make_backend: F,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    solve_socp_ipm_in(prob, cones, opts, true, make_backend)
+}
+
+fn solve_socp_ipm_in<F>(
+    prob: &QpProblem,
+    cones: &[ConeSpec],
+    opts: &QpOptions,
+    chosen: bool,
     mut make_backend: F,
 ) -> QpSolution
 where
@@ -2084,7 +2275,7 @@ where
         // `solve_qp_ipm_warm_inner`, which forces a non-HSDE struct and
         // cannot. Before this, `solve_socp_ipm` returned the uncertified pick
         // as a clean `Optimal` on the same model `solve_qp_ipm` demotes.
-        in_natural_units(prob, opts, |prob, opts, _| {
+        in_units(prob, cones, opts, chosen, |prob, opts, _| {
             let (sol, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
                 solve_socp_ipm_scoped(prob, cones, opts, &mut make_backend, None)
             });
@@ -2282,7 +2473,7 @@ where
         // gh #880: see `solve_socp_ipm`.
         let mut hook = Some(hook);
         crate::debug_stop::with_scope(|| {
-            in_natural_units(prob, opts, |prob, opts, _| {
+            in_natural_units(prob, cones, opts, |prob, opts, _| {
                 let hook = hook.take().map(|h| h as &mut dyn DebugHook);
                 let (sol, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
                     solve_socp_ipm_scoped(prob, cones, opts, &mut make_backend, hook)
@@ -2714,7 +2905,7 @@ where
             // cascade through its own HSDE fallback, which calls
             // `solve_socp_ipm_inner` directly rather than `solve_socp_ipm`,
             // so the frame has to be here rather than one layer in.
-            let sol = in_natural_units(prob, opts, |prob, opts, units| {
+            let sol = in_natural_units(prob, cones, opts, |prob, opts, units| {
                 let scaled = units.map(|u| u.scale_warm_start(warm));
                 let warm = scaled.as_ref().unwrap_or(warm);
                 let (inner, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
@@ -6002,7 +6193,7 @@ impl QpFactorization {
     /// alone.
     fn solve_scoped(&mut self, prob: &QpProblem, warm: Option<&QpWarmStart>) -> QpSolution {
         let opts = self.opts;
-        in_natural_units(prob, &opts, |prob, opts, units| {
+        in_natural_units(prob, &[], &opts, |prob, opts, units| {
             let warm = warm.map(|w| units.map_or_else(|| w.clone(), |u| u.scale_warm_start(w)));
             let warm = warm.map(|w| {
                 let z = if prob.has_bounds() {

@@ -1692,15 +1692,21 @@ fn estimate_inv_norm1(fact: &mut Factorization, dim: usize) -> f64 {
 ///
 /// `δ` has to be small against the curvature of `x`, and against the curvature
 /// `B P⁻¹ Bᵀ` a constraint row acquires when `x` is eliminated. So `S` brings
-/// the largest entry of every row to one (Ruiz), and then balances the
-/// objective block against the constraint block with one factor, which the
+/// the largest entry of every row to one (Ruiz), starting from the scaling that
+/// fits all entries best ([`crate::units::symmetric_scale`]). It then balances
+/// the objective block against the constraint block with one factor, which the
 /// first step cannot see: with `B` of order one and `P` of order `1e-12` every
 /// row already has a unit entry, and the whole objective is two orders below
 /// `δ`. Over random KKTs with every variable and row in its own unit, spread
 /// over twelve decades, the smallest eigenvalue of `S·K·S` stays above `1e-8`.
 ///
-/// The factors are powers of two, so scaling is exact and a KKT already of
-/// order one is factored as it stands.
+/// Many scalings give every row a largest entry of one, and the passes alone
+/// find the one nearest to the caller's units. With those 12 or 18 decades
+/// apart, its entries could range over more than double precision holds: of
+/// 2834 random models restated in both, 31 restatements lost the step. Started
+/// from the fit, which is the same in all units, none did.
+///
+/// The factors are powers of two, so scaling is exact.
 #[derive(Clone)]
 struct Kkt {
     pattern: Rc<KktPattern>,
@@ -1748,6 +1754,10 @@ impl Kkt {
                 *s *= d;
             }
         };
+        apply(
+            &crate::units::symmetric_scale(dim, entries.iter()),
+            &mut vals_true,
+        );
         for _ in 0..EQUILIBRATION_PASSES {
             let mut big = vec![0.0_f64; dim];
             for (&(r, c), v) in entries.keys().zip(&vals_true) {
