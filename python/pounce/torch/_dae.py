@@ -33,6 +33,17 @@ def daeint(F, y0, t, theta, *, order=2, tol=1e-10):
             return r.detach().cpu().numpy()
         return f
 
+    def _np_jac(th_np):
+        th = torch.as_tensor(th_np, dtype=torch.float64)
+
+        def jac(ti, yi, ypi):
+            return tuple(J.numpy() for J in torch.autograd.functional.jacobian(
+                lambda y, yp: F(float(ti), y, yp, th),
+                (torch.as_tensor(yi, dtype=torch.float64),
+                 torch.as_tensor(ypi, dtype=torch.float64)),
+            ))
+        return jac
+
     def _full_from_flat(zflat_np, y0_np):
         Yint = zflat_np.reshape(m - 1, n).T
         return np.concatenate([y0_np[:, None], Yint], axis=1)
@@ -42,8 +53,9 @@ def daeint(F, y0, t, theta, *, order=2, tol=1e-10):
         def forward(ctx, theta_, y0_):
             th_np = theta_.detach().cpu().numpy()
             y0_np = y0_.detach().cpu().numpy()
-            Y = C.collocation_forward(_np_F(th_np), t_np, y0_np, order=order,
-                                      tol=tol)
+            with torch.enable_grad():
+                Y = C.collocation_forward(_np_F(th_np), t_np, y0_np, order=order,
+                                          jac=_np_jac(th_np), tol=tol)
             z = np.ascontiguousarray(Y[:, 1:].T.reshape(-1))
             ctx.save_for_backward(theta_, y0_)
             ctx._z = z
@@ -57,9 +69,10 @@ def daeint(F, y0, t, theta, *, order=2, tol=1e-10):
             y0_np = y0_.detach().cpu().numpy()
             Yfull = _full_from_flat(z, y0_np)
             # R_Y^T u = grad_z  (host, FERAL sparse LU)
-            u = C.collocation_transpose_solve(
-                _np_F(th_np), t_np, Yfull, grad_z.detach().cpu().numpy(),
-                order=order)
+            with torch.enable_grad():
+                u = C.collocation_transpose_solve(
+                    _np_F(th_np), t_np, Yfull, grad_z.detach().cpu().numpy(),
+                    order=order, jac=_np_jac(th_np))
             u_t = torch.as_tensor(u, dtype=torch.float64)
             # IFT: dL/dp = -(dR/dp)^T u, via torch autodiff of the residual at z*.
             # Function.backward runs under no_grad, so build the residual graph

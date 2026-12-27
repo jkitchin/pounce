@@ -41,9 +41,8 @@ def daeint(F, y0, t, theta, *, order=2, tol=1e-10):
     def _split(p):
         return p[:k].reshape(theta.shape), p[k:]
 
-    # The host Newton loop and its finite-difference Jacobian evaluate F
-    # outside any enclosing jit trace; compile it once per solve instead of
-    # dispatching op by op (gh#1241).
+    # The host Newton loop and its Jacobian evaluate F outside any enclosing jit
+    # trace; compile it once per solve instead of dispatching op by op (gh#1241).
     F_host = host_jit(F)
 
     # numpy residual callable F(t,y,yp) closed over a concrete theta
@@ -97,26 +96,32 @@ def daeint(F, y0, t, theta, *, order=2, tol=1e-10):
                 transpose=transpose)
         return solve_by_primal_lanes(group, v_np, (z_np, p_np, t_np), (1, 1, 1))
 
-    def _wp(Yfull, j, t_):
-        # backward-difference y' stencil matching the collocation core; the
-        # coefficients are functions of the (fixed, not adapted) mesh.
-        h = t_[j + 1] - t_[j]
-        if order == 1 or j == 0:
-            return (Yfull[:, j + 1] - Yfull[:, j]) / h
-        hm = t_[j] - t_[j - 1]; rho = h / hm
+    def _wp(Yfull, t_):
+        # backward-difference y' stencil matching the collocation core, at the
+        # nodes 1..m-1; the coefficients are functions of the (fixed, not
+        # adapted) mesh.
+        h = t_[1:] - t_[:-1]
+        wp = (Yfull[:, 1:] - Yfull[:, :-1]) / h
+        if order == 1 or m < 3:
+            return wp
+        h, rho = h[1:], h[1:] / h[:-1]
         c_w = (1.0 + 2.0 * rho) / (1.0 + rho) / h
         c_k = -(1.0 + rho) / h
         c_km1 = rho * rho / (1.0 + rho) / h
-        return c_w * Yfull[:, j + 1] + c_k * Yfull[:, j] + c_km1 * Yfull[:, j - 1]
+        bdf2 = c_w * Yfull[:, 2:] + c_k * Yfull[:, 1:-1] + c_km1 * Yfull[:, :-2]
+        return jnp.concatenate([wp[:, :1], bdf2], axis=1)
 
-    # JAX-traced residual R(zflat, p) for the parameter VJP
+    # JAX-traced residual R(zflat, p) for the parameter VJP. One vmap over the
+    # nodes rather than one copy of F per node: unrolled, the graph grows with
+    # the mesh, and compiling a gradient at 200 nodes took 20 s.
     def _residual_jax(zflat, p, t_):
         th, y0v = _split(p)
         Yint = zflat.reshape(m - 1, n).T                      # (n, m-1)
         Yfull = jnp.concatenate([y0v[:, None], Yint], axis=1)  # (n, m)
-        rows = [F(t_[j + 1], Yfull[:, j + 1], _wp(Yfull, j, t_), th)
-                for j in range(m - 1)]
-        return jnp.concatenate(rows)
+        rows = jax.vmap(
+            lambda ti, yi, ypi: jnp.asarray(F(ti, yi, ypi, th)), in_axes=(0, 1, 1)
+        )(t_[1:], Yfull[:, 1:], _wp(Yfull, t_))
+        return rows.reshape(-1)
 
     def _forward(p, t_):
         return jax.pure_callback(

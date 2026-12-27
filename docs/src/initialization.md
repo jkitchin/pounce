@@ -1165,8 +1165,9 @@ Three composable primitives cover the "generate or repair a point"
 workflows from Python:
 
 ```python
-# N diverse starts (the sampler behind find_minima): sobol / uniform /
-# jitter / bounds midpoint. Feed them to solve_nlp_batch or race them.
+# N diverse starts: sobol / uniform / jitter / bounds midpoint. Feed them
+# to solve_nlp_batch or race them. A variable without both bounds is
+# drawn around x0 instead, so pass x0 if there is one.
 starts = pounce.generate_starts(16, bounds=bounds, seed=0)
 
 # Safeguarded sparse elastic repair of a candidate onto the constraints

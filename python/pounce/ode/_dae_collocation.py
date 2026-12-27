@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from .._pounce import SparseLU
+from .._scaled_lu import ScaledLU
 from ._jacobian import make_dae_jac
+
+# A residual below this many round-offs of its own terms counts as zero.
+_ROUNDOFF = 10 * np.finfo(np.float64).eps
 
 
 def _stencil(t, k, order):
@@ -73,7 +76,14 @@ def _yp_known(t, Y, k, order):
 
 def collocation_forward(Ffun, t, y0, *, order=2, jac=None, tol=1e-10,
                         maxiter=50):
-    """Sequential BDF march; returns ``Y`` of shape ``(n, m)``."""
+    """Sequential BDF march; returns ``Y`` of shape ``(n, m)``.
+
+    Newton at a node stops when its step is within ``tol`` of the largest
+    magnitude each variable has taken so far, or when ``F`` is at the round-off
+    of its own terms. Neither depends on the units of ``y``, ``t`` or ``F``,
+    which a bound on ``||F||`` does. Raises ``RuntimeError`` when neither is
+    reached.
+    """
     t = np.asarray(t, float)
     y0 = np.asarray(y0, float)
     n, m = y0.size, t.size
@@ -83,14 +93,46 @@ def collocation_forward(Ffun, t, y0, *, order=2, jac=None, tol=1e-10,
     for k in range(m - 1):
         c_w, yp_k = _yp_known(t, Y, k, order)
         w = Y[:, k].copy()                        # warm start from prev node
+        size = np.max(np.abs(Y[:, :k + 1]), axis=1)
         for _ in range(maxiter):
             wp = c_w * w + yp_k
             Fy, Fyp, F0 = _node_jacs(Ffun, t[k + 1], w, wp, jac, auto)
-            if np.linalg.norm(F0) <= tol * (1.0 + np.linalg.norm(w)):
+            terms = (
+                np.abs(Fy) @ np.abs(w)
+                + np.abs(Fyp) @ (abs(c_w) * np.abs(w) + np.abs(yp_k))
+            )
+            if np.all(np.abs(F0) <= _ROUNDOFF * terms):
                 break
-            w = w + np.linalg.solve(Fy + c_w * Fyp, -F0)
+            dw = _solve_node(Fy + c_w * Fyp, -F0)
+            w = w + dw
+            if np.all(np.abs(dw) <= tol * np.maximum(size, np.abs(w))):
+                break
+        else:
+            raise RuntimeError(
+                f"daeint: Newton did not converge at t={t[k + 1]:g} "
+                f"(||F||={np.linalg.norm(F0):.3e}). The fixed mesh `t` is "
+                "likely too coarse to resolve the dynamics — refine it."
+            )
         Y[:, k + 1] = w
     return Y
+
+
+def _solve_node(A, b):
+    """``A^-1 b`` with the rows and columns of ``A`` brought to one size, so
+    that pivoting does not depend on their units."""
+    with np.errstate(all="ignore"):
+        r = 1.0 / np.max(np.abs(A), axis=1)
+        c = 1.0 / np.max(np.abs(A) * r[:, None], axis=0)
+    if not (np.all(np.isfinite(r)) and np.all(np.isfinite(c))):
+        raise RuntimeError(
+            "daeint: the Jacobian dF/dy + c dF/dy' is singular or not finite"
+        )
+    try:
+        return c * np.linalg.solve(A * r[:, None] * c, b * r)
+    except np.linalg.LinAlgError:
+        raise RuntimeError(
+            "daeint: the Jacobian dF/dy + c dF/dy' is singular"
+        ) from None
 
 
 def _coo_pattern(n, M, order):
@@ -142,16 +184,13 @@ def collocation_lin_solve(Ffun, t, Y, v, *, order=2, jac=None, transpose=False):
     M = Y.shape[1] - 1
     N = n * M
     rows, cols = _coo_pattern(n, M, order)
-    lu = SparseLU(N, rows, cols)
+    lu = ScaledLU(N, rows, cols)
     auto = make_dae_jac(Ffun) if jac is None else None
     lu.factor(_jac_values(Ffun, t, Y, n, M, order, jac, auto))
     v = np.asarray(v, float)
     if v.ndim == 2:
-        B = v.shape[0]
-        many = lu.solve_transpose_many if transpose else lu.solve_many
-        return np.asarray(many(v.reshape(-1), B)).reshape(B, N)
-    one = lu.solve_transpose if transpose else lu.solve
-    return np.asarray(one(v.reshape(-1)))
+        return (lu.solve_transpose_many if transpose else lu.solve_many)(v)
+    return (lu.solve_transpose if transpose else lu.solve)(v.reshape(-1))
 
 
 def collocation_transpose_solve(Ffun, t, Y, v, *, order=2, jac=None):

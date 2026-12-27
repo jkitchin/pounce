@@ -15,8 +15,8 @@
 //! The guard is `check_orthant_complementarity`, which needs no cone
 //! information: an orthant row complements *per row* (`sᵢ ≥ 0`, `zᵢ ≥ 0`,
 //! `sᵢzᵢ ≈ μ`), while a conic block complements only as a block inner product
-//! `⟨s, z⟩ = 0`. `QpSensitivity::build_conic` is the explicit entry point and
-//! refuses every non-`Nonneg` family outright.
+//! `⟨s, z⟩ = 0`. `QpSensitivity::build_conic` is the explicit entry point for
+//! cones.
 //!
 //! # What this file is NOT evidence about
 //!
@@ -48,7 +48,8 @@
 //! | mutation | red here | note |
 //! |---|---|---|
 //! | delete the `check_orthant_complementarity(..)?` call in `build` | `a_solved_socp_is_refused` alone | fails at the `Ok(_)` arm — i.e. the solved SOCP is *accepted*, which is the original defect reproduced |
-//! | `ORTHANT_GUARD_REL` `1e-4` → `1e-30` | `an_orthant_qp_still_builds`, `build_conic_on_an_all_nonneg_partition_matches_build` | the false-positive direction; `an_orthant_lp_still_builds` stays green because it has no inequality rows |
+//! | `ORTHANT_GUARD_REL` → `1e-30`, or the product test disabled | `the_guard_lets_a_solves_error_through_and_no_more` in `conic_sens_units.rs` — **and nothing here** | no fixture of this file is violated by a solve's error |
+//! | `ORTHANT_GUARD_REL` → `∞` | `a_solved_socp_is_refused` | and `a_conic_solution_is_not_an_orthant_one_in_any_units` |
 //! | `cone_block_face`'s apex branch returns `Interior` | `the_apex_case_needs_the_cone_partition` | an apex read as interior contributes no rows, so the block silently stops constraining `dx` |
 //!
 //! There is no longer a "refuses an unimplemented family" test here, because

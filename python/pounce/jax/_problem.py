@@ -79,11 +79,12 @@ from ._diff import (
     _batch_failure_sink,
     _check_forward_status,
     _check_on_failure,
+    _kkt_implicit_backward,
     _report_batch_failures,
 )
 from .._pounce import Problem, Solver
 
-from .._ad_common import ACTIVE_TOL as _ACTIVE_TOL  # single source of truth (DiffHandoff contract)
+from .._ad_common import ACTIVE_TOL as _ACTIVE_TOL
 
 
 # ----- held-factor resource accounting (gh#942) -----
@@ -471,7 +472,7 @@ def _bwd_single_factor_reuse(
        and inactive bounds have ``z ≈ 0`` (leaves ``Δx_i`` free).
        Slack inequality rows in the user's ``g`` are handled the
        same way by the ``(v_l, v_u)`` rows. So this path drops the
-       explicit ``_ACTIVE_TOL`` masking that the dense path does on
+       explicit active-set masking that the dense path does on
        ``H`` / ``J`` / ``v`` — that work falls out of the factor.
        Accuracy is O(μ) at the IPM barrier parameter, which is
        below ``tol`` after convergence.
@@ -1023,6 +1024,8 @@ def _kkt_solve_pure_callback(
     rhs_g: jnp.ndarray,
     n: int,
     m: int,
+    *,
+    last_read: bool = True,
 ):
     """``K⁻¹ [rhs_x; rhs_g]`` against a held single-solve factor (gh#1010).
 
@@ -1040,6 +1043,9 @@ def _kkt_solve_pure_callback(
     assumed constant across the batch: ``jax.vmap`` of a solve yields
     one factor per element, so the rows are grouped by id and each group
     is one ``kkt_solve_many`` against its own factor.
+
+    ``last_read=False`` announces another read of the same factor, which must
+    then still be held (see :meth:`JaxProblem._lookup_solver`).
     """
     result_shapes = (
         jax.ShapeDtypeStruct((n,), jnp.float64),
@@ -1061,7 +1067,7 @@ def _kkt_solve_pure_callback(
         out_g = np.empty_like(rg)
         for sid_k in np.unique(sids):
             rows = np.flatnonzero(sids == sid_k)
-            solver = jp._lookup_solver(int(sid_k))
+            solver = jp._lookup_solver(int(sid_k), last_read=last_read)
             if solver is None:
                 raise RuntimeError(
                     f"pounce.jax: missing Solver for the implicit-function "
@@ -1121,7 +1127,8 @@ def _kkt_solve_pure_callback(
 
 
 def _kkt_tangent_factor_reuse(
-    f, g, n, m, cl, cu, jp, p, x_star, lam, mult_xL, mult_xU, sid, p_dot,
+    f, g, n, m, lb, ub, cl, cu, jp, p, x_star, lam, mult_xL, mult_xU, sid,
+    p_dot,
 ):
     """Forward-mode implicit-function rule against the held factor (gh#1010).
 
@@ -1143,11 +1150,12 @@ def _kkt_tangent_factor_reuse(
     through its barrier rows, so the two agree to ``O(μ)`` at convergence
     — the accuracy the reverse factor-reuse path has always had. Masking
     the right-hand side keeps the pinned / slack rows exactly zero, as
-    the dense path does.
+    the dense path does. The active set comes from the same step as the
+    dense path's (:func:`pounce._ad_common.active_set`), taken against
+    the held factor.
     """
-    from ._diff import _kkt_active_sets, _kkt_param_rhs
-
-    active, cons_inactive = _kkt_active_sets(m, cl, cu, lam, mult_xL, mult_xU)
+    from .._ad_common import active_set_from_step, active_set_rhs
+    from ._diff import _full_bounds, _kkt_param_rhs
 
     def lagrangian(x):
         base = f(x, p)
@@ -1161,19 +1169,36 @@ def _kkt_tangent_factor_reuse(
     # ``custom_linear_solve`` needs every leaf of ``b`` to be linear in
     # the tangent, and either half can be a symbolic zero (``∂_p ∇_x L``
     # vanishes whenever ``p`` enters only ``g``, and linearly).
+    def kkt_blocks(w_x, w_g):
+        """``(H w_x + Jᵀ w_g, J w_x)``."""
+        top = jax.jvp(grad_L, (x_star,), (w_x,))[1]
+        if g is None or m == 0:
+            return top, w_g
+        g_of_x = lambda x: g(x, p)
+        _, g_vjp = jax.vjp(g_of_x, x_star)
+        return top + g_vjp(w_g)[0], jax.jvp(g_of_x, (x_star,), (w_x,))[1]
+
+    gx = g(x_star, p) if g is not None and m > 0 else jnp.zeros((m,))
+    point = (
+        x_star, gx, *_full_bounds(n, m, lb, ub, cl, cu), lam, mult_xL, mult_xU,
+    )
+    a_x, a_g = active_set_rhs(*point, xp=jnp)
+    dx, dlam = _kkt_solve_pure_callback(
+        jp, sid, *jax.lax.stop_gradient((a_x, a_g)), n, m, last_read=False
+    )
+    top, dg = kkt_blocks(dx, dlam)
+    # Locally constant, so it carries no derivative.
+    lower, upper, rows = active_set_from_step(
+        *jax.lax.stop_gradient((a_x - top, dlam, dg, *point)), xp=jnp
+    )
+    active, cons_inactive = lower | upper, ~rows
+
     def matvec(w):
         w_x, w_g = w[:n], w[n:]
-        w_x_eff = jnp.where(active, 0.0, w_x)
-        top = jax.jvp(grad_L, (x_star,), (w_x_eff,))[1]
-        if g is not None and m > 0:
-            w_g_eff = jnp.where(cons_inactive, 0.0, w_g)
-            g_of_x = lambda x: g(x, p)
-            _, g_vjp = jax.vjp(g_of_x, x_star)
-            top = top + g_vjp(w_g_eff)[0]
-            bot = jax.jvp(g_of_x, (x_star,), (w_x_eff,))[1]
-            bot = jnp.where(cons_inactive, w_g, bot)
-        else:
-            bot = w_g
+        top, bot = kkt_blocks(
+            jnp.where(active, 0.0, w_x), jnp.where(cons_inactive, 0.0, w_g)
+        )
+        bot = jnp.where(cons_inactive, w_g, bot)
         return jnp.concatenate([jnp.where(active, w_x, top), bot])
 
     def solve(_matvec, b):
@@ -1187,77 +1212,6 @@ def _kkt_tangent_factor_reuse(
     ])
     w = jax.lax.custom_linear_solve(matvec, b, solve, symmetric=True)
     return w[:n], w[n:]
-
-
-def _bwd_single_kkt(
-    f: Callable,
-    g: Callable | None,
-    n: int,
-    m: int,
-    cl,
-    cu,
-    p,
-    x_star,
-    lam,
-    mult_xL,
-    mult_xU,
-    v,
-):
-    """Implicit-function-theorem VJP at a single ``(p, x*, λ*)``.
-
-    Same logic as the bwd in :func:`pounce.jax.solve` / the per-element
-    bwd in :func:`vmap_solve_parallel` — factored out so the prebuilt
-    paths share one source of truth for the active-set handling
-    (pounce#73 fix).
-    """
-    active = (mult_xL > _ACTIVE_TOL) | (mult_xU > _ACTIVE_TOL)
-
-    def lagrangian(x, p_):
-        base = f(x, p_)
-        if g is not None and m > 0:
-            base = base + jnp.dot(lam, g(x, p_))
-        return base
-
-    H = jax.hessian(lagrangian, argnums=0)(x_star, p)
-    grad_L_of_p = lambda p_: jax.grad(lagrangian, argnums=0)(x_star, p_)
-    dgradL_dp = jax.jacrev(grad_L_of_p)(p)
-
-    if g is not None and m > 0:
-        J = jax.jacrev(g, argnums=0)(x_star, p)
-        dg_dp = jax.jacrev(lambda p_: g(x_star, p_))(p)
-        cl_arr = jnp.asarray(cl, dtype=H.dtype)
-        cu_arr = jnp.asarray(cu, dtype=H.dtype)
-        is_equality = cl_arr == cu_arr
-        cons_active = is_equality | (jnp.abs(lam) > _ACTIVE_TOL)
-        cons_inactive = ~cons_active
-    else:
-        J = jnp.zeros((0, n))
-        dg_dp = jnp.zeros((0,) + jnp.shape(p))
-        cons_inactive = jnp.zeros((0,), dtype=bool)
-
-    active_mat = jnp.diag(active.astype(H.dtype))
-    H_eff = jnp.where(active[:, None] | active[None, :], 0.0, H) + active_mat
-    J_eff = jnp.where(
-        cons_inactive[:, None] | active[None, :], 0.0, J
-    )
-    v_eff = jnp.where(active, 0.0, v)
-
-    if m > 0:
-        cons_inactive_diag = jnp.diag(cons_inactive.astype(H.dtype))
-        top = jnp.concatenate([H_eff, J_eff.T], axis=1)
-        bot = jnp.concatenate([J_eff, cons_inactive_diag], axis=1)
-        K = jnp.concatenate([top, bot], axis=0)
-        rhs = jnp.concatenate([v_eff, jnp.zeros(m, dtype=H.dtype)])
-        u = jnp.linalg.solve(K, rhs)
-        u_x, u_lam = u[:n], u[n:]
-    else:
-        u_x = jnp.linalg.solve(H_eff, v_eff)
-        u_lam = jnp.zeros(0)
-
-    dL_dp = -jnp.tensordot(u_x, dgradL_dp, axes=1)
-    if m > 0:
-        dL_dp = dL_dp - jnp.tensordot(u_lam, dg_dp, axes=1)
-    return dL_dp
 
 
 class AnchorState:
@@ -2271,13 +2225,17 @@ class JaxProblem:
                 self._solver_consumed.discard(oldest)
         return sid
 
-    def _lookup_solver(self, sid: int) -> Solver | None:
+    def _lookup_solver(self, sid: int, last_read: bool = True) -> Solver | None:
         """LRU-touching lookup. Refreshes the entry's recency so an
         actively used factor doesn't get evicted while still in use.
 
         Falls back to the pinned registry (pounce#82) so a back-solve
         driven from a caller-owned :class:`AnchorState` resolves the
-        same way as one driven from a ``custom_vjp`` residual."""
+        same way as one driven from a ``custom_vjp`` residual.
+
+        ``last_read=False`` leaves the entry out of the soft eviction tier: a
+        backward that reads its factor twice would otherwise find it gone the
+        second time."""
         with self._registry_lock:
             s = self._solver_registry.get(sid)
             if s is not None:
@@ -2287,7 +2245,8 @@ class JaxProblem:
                 # than after the back-solve so a bwd that raises still
                 # marks the factor dead — it is already at the MRU end,
                 # so a re-read beats every other entry to survival.
-                self._solver_consumed.add(sid)
+                if last_read:
+                    self._solver_consumed.add(sid)
                 return s
             return self._pinned_solvers.get(sid)
 
@@ -3283,7 +3242,7 @@ class JaxProblem:
         sensitivity ``∂x*/∂θ`` at the supplied point.
         """
         f, g, n, m = self._f, self._g, self._n, self._m
-        cl, cu = self._cl, self._cu
+        lb, ub, cl, cu = self._lb, self._ub, self._cl, self._cu
         cols = self._normalize_cols(wrt_cols)
         x_star = jnp.asarray(x_star, dtype=jnp.float64)
         theta = jnp.asarray(theta, dtype=jnp.float64)
@@ -3305,8 +3264,8 @@ class JaxProblem:
         basis = jnp.eye(n, dtype=jnp.float64)
 
         def jac_row(e_i):
-            return _bwd_single_kkt(
-                f, g, n, m, cl, cu, theta, x_star, lam, zL, zU, e_i,
+            return _kkt_implicit_backward(
+                f, g, n, m, lb, ub, cl, cu, theta, x_star, lam, zL, zU, e_i,
             )
 
         J = jax.vmap(jac_row)(basis)          # (n,) + p_shape
@@ -3434,8 +3393,10 @@ class JaxProblem:
         state : AnchorState
         active_tol : float
             Multiplier threshold for classifying a bound / inequality as
-            active. Matches the ``custom_vjp`` backward's
-            ``_ACTIVE_TOL``.
+            active, in the units of the multipliers (objective units per
+            unit of the constraint), so rescale it along with the
+            objective. The backward passes do not use it: they decide from
+            a step instead (:func:`pounce._ad_common.active_set`).
 
         Returns
         -------
@@ -3535,7 +3496,7 @@ class JaxProblem:
         from ._diff import _kkt_implicit_tangent
 
         f, g, n, m = self._f, self._g, self._n, self._m
-        cl, cu = self._cl, self._cu
+        lb, ub, cl, cu = self._lb, self._ub, self._cl, self._cu
         jp = self
         factor_reuse = self._factor_reuse
 
@@ -3555,12 +3516,12 @@ class JaxProblem:
             x_star, lam, mult_xL, mult_xU, sid = out
             if factor_reuse:
                 dx, dlam = _kkt_tangent_factor_reuse(
-                    f, g, n, m, cl, cu, jp, p, x_star, lam, mult_xL, mult_xU,
-                    sid, p_dot,
+                    f, g, n, m, lb, ub, cl, cu, jp, p, x_star, lam, mult_xL,
+                    mult_xU, sid, p_dot,
                 )
             else:
                 dx, dlam = _kkt_implicit_tangent(
-                    f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU,
+                    f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU,
                     p_dot,
                 )
             return out, (
@@ -3575,7 +3536,7 @@ class JaxProblem:
 
     def _solve_with_warm_fn(self):
         f, g, n, m = self._f, self._g, self._n, self._m
-        cl, cu = self._cl, self._cu
+        lb, ub, cl, cu = self._lb, self._ub, self._cl, self._cu
         jp = self
         factor_reuse = self._factor_reuse
 
@@ -3603,8 +3564,9 @@ class JaxProblem:
                     f, g, n, m, cl, cu, jp, p, x_star, lam, sid, v,
                 )
             else:
-                dL_dp = _bwd_single_kkt(
-                    f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v,
+                dL_dp = _kkt_implicit_backward(
+                    f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL,
+                    mult_xU, v,
                 )
             return (
                 dL_dp,
@@ -3619,7 +3581,7 @@ class JaxProblem:
 
     def _vmap_solve_parallel_fn(self, workers: int | None):
         f, g, n, m = self._f, self._g, self._n, self._m
-        cl, cu = self._cl, self._cu
+        lb, ub, cl, cu = self._lb, self._ub, self._cl, self._cu
         jp = self
 
         @jax.custom_vjp
@@ -3641,8 +3603,9 @@ class JaxProblem:
             # which can't ride inside a JAX-traced vmap without giving
             # up the vectorisation. The batched compound back-solve is
             # the (A)-track follow-up.
-            return _bwd_single_kkt(
-                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v,
+            return _kkt_implicit_backward(
+                f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL,
+                mult_xU, v,
             )
 
         def bwd(residuals, cot_x_batch):
@@ -3685,7 +3648,7 @@ class JaxProblem:
           cross-block correction to assemble.
         """
         f, g, n, m = self._f, self._g, self._n, self._m
-        cl, cu = self._cl, self._cu
+        lb, ub, cl, cu = self._lb, self._ub, self._cl, self._cu
         jp = self
         factor_reuse = self._factor_reuse
 
@@ -3701,8 +3664,9 @@ class JaxProblem:
             return x_star, (p_batch, x_star, lam, mult_xL, mult_xU, sid)
 
         def bwd_single(p, x_star, lam, mult_xL, mult_xU, v):
-            return _bwd_single_kkt(
-                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v,
+            return _kkt_implicit_backward(
+                f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL,
+                mult_xU, v,
             )
 
         def bwd(residuals, cot_x_batch):
@@ -3743,7 +3707,7 @@ class JaxProblem:
         convention on the single-sample warm path.
         """
         f, g, n, m = self._f, self._g, self._n, self._m
-        cl, cu = self._cl, self._cu
+        lb, ub, cl, cu = self._lb, self._ub, self._cl, self._cu
         jp = self
         factor_reuse = self._factor_reuse
 
@@ -3768,8 +3732,9 @@ class JaxProblem:
             )
 
         def bwd_single(p, x_star, lam, mult_xL, mult_xU, v):
-            return _bwd_single_kkt(
-                f, g, n, m, cl, cu, p, x_star, lam, mult_xL, mult_xU, v,
+            return _kkt_implicit_backward(
+                f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL,
+                mult_xU, v,
             )
 
         def bwd(residuals, cotangents):

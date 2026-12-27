@@ -32,9 +32,10 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..bvp import _core
+from ..bvp._jac import CollocationJacobian, ad_blocks
 from ..bvp._solve import _make_spline, ift_solve_lanes
 from ..ode._solve import mesh_initial_guess
-from ._host import host_jit
+from ._host import host_blocks, host_jit
 from ._ift import make_ift_root
 
 
@@ -78,7 +79,8 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
     theta : array-like or None
         ODE parameters threaded into ``fun``. Differentiable.
     tol : float
-        Collocation Newton tolerance.
+        Collocation Newton tolerance, relative to the largest magnitude each
+        state takes on the mesh.
 
     Returns
     -------
@@ -118,6 +120,9 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
     # The host Newton loop evaluates the RHS outside any enclosing jit trace;
     # compile it once per solve instead of dispatching op by op (gh#1241).
     _vec_rhs_host = host_jit(_vec_rhs)
+    _vec_jac_host, _ = host_blocks(
+        lambda xx, YY, _pp, th: _vec_rhs(xx, YY, th), None
+    )
 
     def residual_jax(z, p, t_):
         th, y0v = _split(p)
@@ -137,14 +142,21 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
 
         def nbc(ya, yb, pp):
             return np.asarray(ya, dtype=np.float64) - y0v
-        return nfun, nbc, y0v
+        blocks = ad_blocks(
+            nfun, nbc,
+            lambda xx, YY, pp: _vec_jac_host(xx, YY, pp, th),
+            lambda ya, yb, pp: (np.eye(n), np.zeros((n, n)), np.zeros((n, 0))),
+        )
+        return nfun, nbc, *blocks
 
     def _host_solve(p_np, t_np):
-        from ..bvp._jac import CollocationJacobian
-        from ..bvp._newton import newton_solve, STATUS_CONVERGED
+        from ..bvp._newton import (
+            STATUS_CONVERGED, newton_failure, newton_solve_scaled,
+        )
         p_np = np.asarray(p_np, dtype=np.float64)
         t_np = np.asarray(t_np, dtype=np.float64)
-        nfun, nbc, y0v = _np_callables(p_np)
+        nfun, nbc, *blocks = _np_callables(p_np)
+        y0v = p_np[ntheta:]
 
         def fun_np(ti, yi):
             return nfun(np.array([ti]), np.asarray(yi)[:, None], None)[:, 0]
@@ -155,18 +167,18 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
         def residual_fn(z):
             return _core.residual_of_z(z, nfun, nbc, t_np, n, m, 0, np.concatenate)
 
-        jac = CollocationJacobian(nfun, nbc, t_np, n, m, 0)
-        z_star, _it, status, rnorm = newton_solve(
+        jac = CollocationJacobian(nfun, nbc, t_np, n, m, 0, *blocks)
+        z_star, _it, status, rnorm = newton_solve_scaled(
             residual_fn, jac, z0, n, m, 0, tol=float(tol),
         )
         # Returning a non-converged z* would yield a wrong trajectory *and*
         # IFT gradients about a point where R(z) != 0. There is no status
         # surface on the solution object, so fail loudly instead.
         if status != STATUS_CONVERGED:
-            raise RuntimeError(
-                "pounce.jax.odeint: collocation Newton did not converge "
-                f"(status={status}, ||R||={rnorm:.3e}). The fixed mesh `t` is "
-                "likely too coarse to resolve the dynamics — refine it."
+            raise newton_failure(
+                "pounce.jax.odeint", status, rnorm,
+                "The fixed mesh `t` is likely too coarse to resolve the "
+                "dynamics — refine it.",
             )
         return np.asarray(z_star, dtype=np.float64)
 
@@ -174,7 +186,7 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
         # broadcast_all lanes may carry distinct primals (an outer vmap over
         # parameters or meshes), not just distinct (co)tangents; see gh#1049.
         return ift_solve_lanes(
-            lambda pl: _np_callables(np.asarray(pl, np.float64))[:2],
+            lambda pl: _np_callables(np.asarray(pl, np.float64)),
             t_np, n, m, 0, z_star_np, p_np, v_np, 1, transpose=transpose,
         )
 

@@ -79,7 +79,7 @@
 //! # Mutation evidence
 //!
 //! Every row below was **run** — each mutation applied to
-//! `crates/pounce-convex/src/sensitivity.rs`, compiled (a mutation that does
+//! `crates/pounce-convex/src/sensitivity.rs` or `faces.rs`, compiled (a mutation that does
 //! not compile emits no failures and reads exactly like a mutation nothing
 //! catches), and the suite run with `--no-fail-fast`.
 //!
@@ -90,16 +90,17 @@
 //! | drop the `− u uᵀ` rank-one correction | the same five | the term is a projection, not a scalar: `Σ gᵣgᵣᵀ` alone is the wrong operator |
 //! | boundary normal `w` uses `+sᵣ/s₀` | `the_boundary_step_matches_a_resolve`, `the_boundary_error_is_second_order`, `the_boundary_face_carries_curvature_the_orthant_case_does_not` — **but not** `the_boundary_step_is_the_analytic_derivative` | measured, and worth stating: this fixture's closed-form coordinates survive the sign flip, so the hand-derived assertion alone would have passed a wrong active row. It is the re-solve oracle that catches it. `/sens-review` entry 5 in miniature |
 //! | apex branch returns `Interior` | `the_apex_face_pins_the_whole_block`, `the_three_fixtures_take_different_branches`, and `the_apex_case_needs_the_cone_partition` in `conic_sensitivity_refused.rs` | an apex read as interior stops constraining `dx` at all |
-//! | `dual_collapsed` hard-coded `false` | `an_apex_with_a_collapsed_dual_is_refused`, `a_boundary_with_a_collapsed_dual_is_refused` | the two weak-conic-activity refusals, and only those |
-//! | the near-apex threshold `SOC_APEX_REL` → `0.0` at that one site | `a_boundary_point_too_close_to_the_apex_is_refused` | pins that the thin band is actually reached rather than dead code |
-//! | the `gap < −SOC_BOUNDARY_REL` arm disabled | `a_slack_outside_the_cone_is_refused` | otherwise it falls through and builds a normal from `s₀ < ‖s₁‖` |
-//! | the interior complementarity arm disabled | `an_interior_block_that_does_not_complement_is_refused` | |
+//! | a weakly active pair read as held, or as free, in `faces.rs` | `a_weakly_active_block_is_refused_in_any_units` in `conic_sens_units.rs` — **and nothing here** | the collapsed duals of this file are exact zeros, and an exact zero is settled without the step that a solve's pair needs |
+//! | the held-and-weak refusal in `soc_face` dropped | `the_face_is_the_same_at_every_scale` | |
+//! | every point accepted as on the boundary (`must_be_on_the_boundary`) | `a_boundary_point_too_close_to_the_apex_is_refused`, `a_psd_slack_outside_the_cone_is_refused` | |
+//! | "too close to the apex" reported as "outside the cone" | `a_boundary_point_too_close_to_the_apex_is_refused` | |
+//! | the complementarity test on pairs disabled | `an_interior_block_that_does_not_complement_is_refused` | and four refusals of the exponential and power cones |
 //! | the `apex_can_absorb_db` guard disabled | `an_apex_that_cannot_absorb_db_is_refused` — **and only it** | run after the guard landed. It fails with the defect in the message (`du/db₀ = 0.5`, `|A·dx − db| = 5e-10`) rather than a bare assertion, so a regression reads as what it is |
 //! | `apex_can_absorb_db` stacks a unit row per active bound (the rule as first written) | `sensitivity::tests::an_active_bound_is_not_stacked_into_the_apex_rank` — **and only it**, across all 267 tests in the crate | re-review of #889. The mutation changes the signature, so `finish` and both unit call sites move with it; it is still compile-checkable, just not a one-line edit |
 //! | the same stacking applied at the **call site** in `finish`, leaving the signature alone | `a_bound_pinned_apex_is_served_by_fix_relax_and_flagged_without_it` — **and only it** | two measurements, and the first one's *conclusion* was wrong. Run before that fixture existed, this mutation left the whole crate green, and the table here concluded "no non-degenerate model can separate the two rules, so an integration fixture cannot carry this line". The counting argument is sound — discrimination forces `[A; B; bounds]` to be dependent, i.e. primal degeneracy — but *must be degenerate* is not *cannot be written*: degenerate is ordinary. The third review of #889 wrote the model, it is four variables long, and the mutation is red on it. The green run measured this crate's corpus, not a possibility |
 //! | `apex_can_absorb_db` reverts to the dimension count `n − rank(B) ≥ rank(A)` | `an_equality_inside_the_pinned_coordinates_is_refused`, plus `sensitivity::tests::{the_criterion_is_exact_not_a_dimension_count, apex_can_absorb_db_is_a_dimension_count}` — **and nothing else in the crate** | fourth review of #889. The count is implied by the exact criterion and strictly weaker: it passes a model whose equality lives entirely inside the pinned coordinates, where `A(ker B) = {0}` and no `db` is reachable at all. Served, it returned `dx/db = (⅓,⅓,0,0)` at 33% error, identically at every step size |
 //! | `row_rank` uses a global max instead of equilibrating each row | `sensitivity::tests::row_rank_is_not_fooled_by_one_huge_row` — **and only it** | the global scale was harmless while these rows were cone faces; `A` joined them and `A`'s row scaling is the user's. Every other fixture in the crate is unit-scaled, where the two readings coincide — so this test had to be built to make the mutation bite (a modest pivot next to a `1e10` row), not just picked |
-//! | `primal_scale` replaced by a bare `1.0` in `build_conic` | `the_apex_decision_is_relative_to_the_problems_scale` — **and nothing else** | that test was written *because* the first run of this mutation was green across the whole crate: every other fixture here is `O(1)`, where the relative and absolute readings coincide. A scale-convention change with no failing test is exactly `/sens-review` entry 3 |
+//! | a slack's extent not allowed below one (`Scales::extent`) | `the_face_is_the_same_at_every_scale`, `a_boundary_point_too_close_to_the_apex_is_refused`, and five tests of the other two files | the absolute length this rule used to have |
 
 use pounce_convex::QpOptions;
 use pounce_convex::cones::ConeSpec;
@@ -459,13 +460,17 @@ fn the_boundary_face_carries_curvature_the_orthant_case_does_not() {
 /// cone, no dual and no re-solve, which is why it can convict a step for which
 /// no solver oracle was accurate enough to adjudicate.
 ///
-/// Two things make this a refusal rather than a caveat. The problem is
-/// **smooth on both sides of the cliff**: at `‖b‖ = 1.12e-8` the true
-/// derivative still exists, is still `0.894427`, and the boundary branch finds
-/// it — only the classifier changes its mind. And `primal_scale` floors at
-/// `1.0`, so `CONE_APEX_REL` is an *absolute* `1e-8` for any model whose data
-/// is `O(1)` or smaller: a well-fitting least-squares model, or one in units
-/// where the optimal residual is naturally `~1e-9`, lands here.
+/// # Where the apex is, and is not
+///
+/// The function is smooth everywhere but at `b = 0`. How small `‖b‖` is says
+/// nothing about being there: `b = 1e-9·(2, 1)` is `b = (2, 1)` in other units,
+/// with the same derivative. This test used to require the opposite. The apex
+/// was "below `1e-8`", an absolute length, so at `1e-9` a model with a perfectly
+/// good derivative had to be refused.
+///
+/// What limits the answer is the solve, whose residual *is* absolute. At
+/// `1e-12` it stops with a slack that is mostly error, and that is refused too,
+/// as what it is.
 #[test]
 fn an_apex_that_cannot_absorb_db_is_refused() {
     // b = (2, 1)·k, so the exact dt/db₀ is 2/√5 = 0.894427 at every k.
@@ -483,27 +488,43 @@ fn an_apex_that_cannot_absorb_db_is_refused() {
     };
     let delta = 1e-9;
 
-    // Above the cliff the block is a boundary face and the answer is right.
-    // This half must keep working, or the guard is just breaking the feature.
-    let prob = model(1e-6);
+    // Off the origin the block is on a boundary face and the answer is right,
+    // to the relative accuracy the solve left the point with.
+    for (k, tol) in [(1.0, 1e-6), (1e-6, 1e-6), (1e-9, 1e-4)] {
+        let prob = model(k);
+        let sol = solve(&prob);
+        let mut sens = sens_for(&prob, &sol);
+        assert_eq!(
+            sens.cone_block_kinds(),
+            [(0, ConeBlockKind::Boundary)],
+            "k = {k:e}"
+        );
+        let dx = sens.parametric_step(&[0], &[delta]);
+        assert!(
+            (dx[0] / delta - 2.0 / 5.0_f64.sqrt()).abs() < tol,
+            "k = {k:e}: the derivative exists and must be found: got {}",
+            dx[0] / delta
+        );
+        assert!(
+            (dx[1] / delta - 1.0).abs() < 1e-9,
+            "A·dx = db is primal feasibility alone, so du/db₀ is exactly 1; got {}",
+            dx[1] / delta
+        );
+    }
+
+    // Too close for the solve: some refusal, never an answer.
+    let prob = model(1e-12);
     let sol = solve(&prob);
-    let mut sens = sens_for(&prob, &sol);
-    assert_eq!(sens.cone_block_kinds(), [(0, ConeBlockKind::Boundary)]);
-    let dx = sens.parametric_step(&[0], &[delta]);
     assert!(
-        (dx[0] / delta - 2.0 / 5.0_f64.sqrt()).abs() < 1e-6,
-        "above the cliff the derivative exists and must be found: got {}",
-        dx[0] / delta
-    );
-    assert!(
-        (dx[1] / delta - 1.0).abs() < 1e-9,
-        "A·dx = db is primal feasibility alone, so du/db₀ is exactly 1; got {}",
-        dx[1] / delta
+        QpSensitivity::build_conic(&prob, &SOC3, &sol, &opts(), 1e-7, backend).is_err(),
+        "x = {:?} does not resolve a point of size 2e-12",
+        sol.x
     );
 
-    // Below it the block classifies Apex and pins all three coordinates, so
+    // At the origin the block is at its apex and pins all three coordinates, so
     // `ker(B_a)` is trivial and no step can satisfy `A·dx = db`.
-    for k in [1e-9, 1e-16] {
+    {
+        let k = 0.0;
         let prob = model(k);
         let sol = solve(&prob);
         match QpSensitivity::build_conic(&prob, &SOC3, &sol, &opts(), 1e-7, backend) {
@@ -660,13 +681,12 @@ fn an_active_bound_does_not_count_as_an_apex_pin() {
 ///    perturbation: it splits `db` between `x₀` and `x₂` and misses primal
 ///    feasibility, which needs no cone, no dual and no oracle to judge.
 /// 3. **`ill_conditioned()` catches that**, which is the fallback the whole
-///    bound-exclusion rests on — and it is the **second** clause that fires,
-///    *after* a step. At build time `kkt_cond_estimate()` is `3.0e10`,
-///    comfortably under the `1e14` threshold, so a caller who checks
-///    `ill_conditioned()` straight after `build_conic` gets `false` and then
-///    takes the wrong step. The assembled KKT really is well conditioned; what
-///    is wrong is that it holds a row the perturbation forces off, and only
-///    the residual sees that.
+///    bound-exclusion rests on, and it does so by a *residual*: at build time
+///    `kkt_cond_estimate()` is `3.0e10`, comfortably under the `1e14`
+///    threshold, because the assembled KKT really is well conditioned. What is
+///    wrong is that it holds a row the perturbation forces off. The flag used
+///    to be `false` until a step had been taken; the build now takes a trial
+///    step, so it is true straight away.
 ///
 /// Assertion 3 is the one to keep: the day someone widens
 /// `STEP_UNRELIABLE_RESIDUAL` past `1/3`, this goes red rather than silent.
@@ -704,15 +724,15 @@ fn a_bound_pinned_apex_is_served_by_fix_relax_and_flagged_without_it() {
             sol.z_lb[2]
         );
 
-        // The build-time reading is clean — this is the trap, not an aside.
+        // The condition estimate is clean; the trial step is not.
         assert!(
             sens.kkt_cond_estimate() < 1e14,
             "the regularized KKT is well conditioned here; got {:e}",
             sens.kkt_cond_estimate()
         );
         assert!(
-            !sens.ill_conditioned(),
-            "and so `ill_conditioned()` is false until a step is taken"
+            sens.ill_conditioned(),
+            "the build's trial step must report the active set before any step"
         );
 
         let delta = 1e-6;
@@ -1365,8 +1385,9 @@ fn a_mixed_partition_classifies_each_block_by_its_own_rule() {
 /// step must both be unmoved.
 ///
 /// This is the leg that exercises the scale convention at all — every other
-/// fixture in the file is `O(1)`, so a `primal_scale` replaced by a bare `1.0`
-/// is invisible to them (measured; see the mutation table).
+/// fixture above it is `O(1)`, where a rule with units and one without agree.
+/// `the_face_is_the_same_at_every_scale` moves the point as well, and
+/// `conic_sens_units.rs` does it for every family.
 #[test]
 fn the_classification_is_unmoved_by_scaling_the_cone_block() {
     let delta = 1e-3;
@@ -1406,132 +1427,72 @@ fn the_classification_is_unmoved_by_scaling_the_cone_block() {
     }
 }
 
-/// The apex/boundary decision is relative to the **problem's** primal scale,
-/// not to an absolute constant — the same convention the orthant guard in
-/// `build` uses, so the two cannot disagree about what "zero" means on one
-/// solution.
+/// The face depends on the slack next to the problem it is in, and on nothing
+/// absolute: the same point, a million million times larger or smaller, is on
+/// the same face.
 ///
-/// This test exists because nothing else in the crate reaches the difference.
-/// Replacing `primal_scale` with a bare `1.0` in `build_conic` left the whole
-/// suite green (measured; see the mutation table), because every other fixture
-/// here is `O(1)` and the two readings coincide there. The fixture below is
-/// `O(1e6)`, where they disagree outright: a slack of `1e-3` against data of
-/// `1e6` is the apex under the relative rule and a boundary point under the
-/// absolute one — a different face, a different active set, and a different
-/// answer.
+/// The slack is on the cone's boundary exactly, at a fraction `r` of the data
+/// (`x = −L` in every variable, `h = −L + s`, `s = rL·(1, 0.6, 0.8)`). What it
+/// says depends on `z` too:
+///
+/// | `r` | `z` | face |
+/// |---|---|---|
+/// | `1e-3` | on the normal ray | the boundary: `s` is well resolved |
+/// | `1e-10` | on the normal ray | none can be told: `s` is at round-off of the data, and `z` would be the same at the apex |
+/// | `1e-10` | inside the dual cone | the apex, the only point with such a `z` |
+///
+/// Two tests stood here that pinned the opposite. One required the first row to
+/// be read as the apex for `L = 1e-6`, because the length a slack was compared
+/// with was not allowed below one; the other required the second row to be served
+/// as the apex.
 #[test]
-fn the_apex_decision_is_relative_to_the_problems_scale() {
-    const BIG: f64 = 1e6;
-    let s = [1e-3, 6e-4, 8e-4]; // s₀ = ‖s₁‖ exactly, so both readings are legal
-    let prob = QpProblem {
-        n: 3,
-        p_lower: vec![tri(0, 0, 1.0), tri(1, 1, 1.0), tri(2, 2, 1.0)],
-        c: vec![0.0, 0.0, 0.0],
-        a: vec![],
-        b: vec![],
-        g: vec![tri(0, 0, 1.0), tri(1, 1, 1.0), tri(2, 2, 1.0)],
-        h: vec![BIG + s[0], BIG + s[1], BIG + s[2]],
-        lb: vec![],
-        ub: vec![],
-    };
-    let sol = QpSolution {
-        status: QpStatus::Optimal,
-        x: vec![BIG, BIG, BIG],
-        y: vec![],
-        z: vec![1.0, -0.6, -0.8],
-        z_lb: vec![0.0; 3],
-        z_ub: vec![0.0; 3],
-        obj: 0.0,
-        iters: 0,
-        iterates: vec![],
-    };
-    let sens = QpSensitivity::build_conic(&prob, &SOC3, &sol, &opts(), 1e-7, backend)
-        .expect("an apex with a live dual is a supported face");
-    assert_eq!(
-        sens.cone_block_kinds(),
-        [(0, ConeBlockKind::Apex)],
-        "a slack of {:e} against problem data of {BIG:e} is at the apex under the \
-         problem-relative rule; reading it as a boundary point is what an absolute \
-         threshold does",
-        s[0]
-    );
-}
-
-/// **…and below unit scale the floor makes it absolute, deliberately.**
-///
-/// `primal_scale` is `max(‖h‖∞, ‖Gx‖∞, 1.0)`. The `1.0` is a floor, so for a
-/// model whose data is smaller than unity the scale stops tracking the problem
-/// and `CONE_APEX_REL` becomes a flat `1e-8` on `‖s‖∞`.
-///
-/// The test above covers the large direction only, and round 5 of #889 pointed
-/// out that leaves the floor itself unexercised — `/sens-review` entry 3 asks
-/// for the *measured* consequence of a threshold, not just its intent.
-///
-/// Here the data is `O(1e-6)` and the slack `1e-9`. Relative to the problem
-/// that is `1e-3` — nowhere near the apex, and an unfloored rule would call it
-/// a boundary point. Against the floored `1.0` it is `1e-9 < 1e-8`, so it reads
-/// `Apex`: a different face, a different active set, a different answer.
-///
-/// # What the mutation actually showed, which is not what I predicted
-///
-/// I expected removing the floor to redden this test **and only** this test.
-/// It reddens **ten**, and the reason is worth more than the prediction was:
-/// at an apex `s → 0`, and when `h = 0` that forces `‖Gx‖∞ → 0` with it, so
-/// the *unfloored* scale is round-off. Measured on `apex(1.0)`:
-///
-/// ```text
-///   ‖h‖∞ = 0    ‖Gx‖∞ = 2.4e-13    unfloored scale 2.4e-13, floored 1.0
-///   boundary(1.0):        ‖Gx‖∞ = 0.76    unfloored 0.76,     floored 1.0
-/// ```
-///
-/// So the floor is not a guard for an obscure sub-unit corner — it is what
-/// **every apex fixture in this crate rests on**. Without it
-/// `CONE_APEX_REL · 2.4e-13` is under machine epsilon and nothing classifies
-/// as an apex at all.
-///
-/// This test therefore does **not** uniquely pin the floor, and saying it did
-/// would be the mistake this file's header is about. What it adds is the one
-/// case where the data is non-zero *and* sub-unit, so the floor's effect is a
-/// deliberate override of a meaningful scale rather than a rescue from
-/// round-off — and it says so with a number, which is what entry 3 asks for.
-#[test]
-fn below_unit_scale_the_floor_makes_the_apex_decision_absolute() {
-    const SMALL: f64 = 1e-6;
-    // s₀ = ‖s₁‖ exactly, at 1e-9 — a thousandth of the data, but a tenth of
-    // the *floored* threshold.
-    let s = [1e-9, 6e-10, 8e-10];
-    let prob = QpProblem {
-        n: 3,
-        p_lower: vec![tri(0, 0, 1.0), tri(1, 1, 1.0), tri(2, 2, 1.0)],
-        c: vec![0.0, 0.0, 0.0],
-        a: vec![],
-        b: vec![],
-        g: vec![tri(0, 0, 1.0), tri(1, 1, 1.0), tri(2, 2, 1.0)],
-        h: vec![SMALL + s[0], SMALL + s[1], SMALL + s[2]],
-        lb: vec![],
-        ub: vec![],
-    };
-    let sol = QpSolution {
-        status: QpStatus::Optimal,
-        x: vec![SMALL, SMALL, SMALL],
-        y: vec![],
-        z: vec![1.0, -0.6, -0.8],
-        z_lb: vec![0.0; 3],
-        z_ub: vec![0.0; 3],
-        obj: 0.0,
-        iters: 0,
-        iterates: vec![],
-    };
-    let sens = QpSensitivity::build_conic(&prob, &SOC3, &sol, &opts(), 1e-7, backend)
-        .expect("an apex with a live dual is a supported face");
-    assert_eq!(
-        sens.cone_block_kinds(),
-        [(0, ConeBlockKind::Apex)],
-        "a slack of {:e} is 1e-3 of this model's data — a boundary point under a \
-         rule that tracked the problem — but the scale floors at 1.0, so the \
-         threshold is an absolute 1e-8 and this reads as the apex",
-        s[0]
-    );
+fn the_face_is_the_same_at_every_scale() {
+    let ray = [1.0, -0.6, -0.8];
+    for scale in [1e-12, 1e-6, 1.0, 1e6, 1e12] {
+        for force in [1e-9, 1.0, 1e9] {
+            let at = format!("L = {scale:e}, force = {force:e}");
+            let read = |r: f64, z: [f64; 3]| {
+                let s = [1.0, 0.6, 0.8].map(|v| v * r * scale);
+                let z = z.map(|v| v * force);
+                let curvature = force / scale;
+                let prob = QpProblem {
+                    n: 3,
+                    p_lower: (0..3).map(|j| tri(j, j, curvature)).collect(),
+                    // `Px + c + Gᵀz = 0`, so this is an optimum.
+                    c: z.map(|z| force - z).to_vec(),
+                    a: vec![],
+                    b: vec![],
+                    g: (0..3).map(|j| tri(j, j, 1.0)).collect(),
+                    h: s.map(|s| s - scale).to_vec(),
+                    lb: vec![],
+                    ub: vec![],
+                };
+                let sol = QpSolution {
+                    status: QpStatus::Optimal,
+                    x: vec![-scale; 3],
+                    y: vec![],
+                    z: z.to_vec(),
+                    z_lb: vec![0.0; 3],
+                    z_ub: vec![0.0; 3],
+                    obj: 0.0,
+                    iters: 0,
+                    iterates: vec![],
+                };
+                QpSensitivity::build_conic(&prob, &SOC3, &sol, &opts(), 1e-7, backend)
+                    .map(|sens| sens.cone_block_kinds()[0].1)
+            };
+            assert_eq!(read(1e-3, ray), Ok(ConeBlockKind::Boundary), "{at}");
+            assert_eq!(
+                read(1e-10, [1.0, 0.2, 0.3]),
+                Ok(ConeBlockKind::Apex),
+                "{at}"
+            );
+            assert_nonsmooth(
+                read(1e-10, ray).expect_err("two faces fit this point"),
+                "too close to the apex",
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,15 +1574,23 @@ fn a_boundary_with_a_collapsed_dual_is_refused() {
     );
 }
 
-/// On the boundary with `s₀` at round-off: `w = (1, −s₁/s₀)` would be a
-/// direction made of noise. This is the thin band between the two relative
-/// tests, and this test is the evidence that it is reachable rather than dead
-/// code — see `soc_face`' own documentation for why it is thin.
+/// A slack that is mostly error: it is small against the data it was computed
+/// from, and further outside the cone than it is long. `w = (1, −s₁/s₀)` would
+/// be a direction made of noise.
 #[test]
 fn a_boundary_point_too_close_to_the_apex_is_refused() {
+    let (mut prob, mut sol) = hand_built([6e-9, 1.4e-8, 0.0], [1.0, -1.0, 0.0]);
+    // The same slacks, as differences of numbers around one.
+    sol.x = vec![1.0; 3];
+    prob.h.iter_mut().for_each(|h| *h += 1.0);
+    match QpSensitivity::build_conic(&prob, &SOC3, &sol, &opts(), 1e-7, backend) {
+        Err(e) => assert_nonsmooth(e, "too close to the apex"),
+        Ok(sens) => panic!("served as {:?}", sens.cone_block_kinds()),
+    }
+    // On their own they are not small. They are outside the cone.
     assert_nonsmooth(
-        refusal([6e-9, 1.4e-8, 0.0], [1.0, -0.6, -0.8]),
-        "too close to the apex",
+        refusal([6e-9, 1.4e-8, 0.0], [1.0, -1.0, 0.0]),
+        "outside the cone",
     );
 }
 

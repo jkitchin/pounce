@@ -77,6 +77,84 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- `solve_qp`, `solve_socp`, their batched forms, `QpFactorization` and the CLI's
+  convex solver no longer lose accuracy when the objective is tiny in its units.
+  With `x` in small units the answer was wrong by up to its own size under
+  `optimal`, and with `x` in large units, or an objective of about 1e-12, the
+  solve ended at the iteration limit. A problem whose largest objective term
+  (`c_j x_j` or `P_ij x_i x_j`, estimated from the data) is below about 0.1 is
+  now solved in its natural units and converted back. This is not the optimal
+  value, which can be large all the same. Others are solved as before, bit for
+  bit.
+- `QpFactorization.solve` returns `numerical_failure` for a problem of another
+  shape, as documented. With fewer rows than the captured one it panicked.
+- The adaptive `solve_bvp` is as accurate for a small solution as for one of order
+  one. It used SciPy's error measure, which has an absolute part: at 1e-6 the
+  answer could be right to four digits where six were asked for, and further
+  down to none, with `success=True`. In large units it used more nodes than
+  needed. The mesh and the accuracy are now the same in all units. The meshes
+  are no longer SciPy's node for node, but as large on average.
+- The adaptive `solve_bvp` goes on to finer meshes when the first is too coarse for
+  the discretized equations to be solved. It gave up on problems that SciPy
+  solves.
+- `solve_bvp` shortens a Newton step that overshoots to where the linear solve
+  overflows. It raised a `RuntimeError`.
+- `method="ipm"` in `solve_bvp`, `pounce.jax.solve_bvp` and
+  `pounce.torch.solve_bvp` no longer depends on units. It returned a zero guess as
+  the solution when the solution was small. It also stops after 500 iterations on
+  a problem without a solution, instead of 3000.
+- `solve_bvp_constrained` no longer depends on units. In small units it returned
+  the initial guess with status 0, even with bounds that no solution meets, and
+  in large ones it ended with status 4 or 5 at the solution. The problem is now
+  solved in units estimated from the equations.
+- The callbacks of `Problem` may return arrays of any shape, as with cyipopt. A
+  gradient or constraint vector of shape `(n, 1)`, a dense Jacobian of shape
+  `(m, n)` and, under NumPy 2.5, an objective of shape `(1,)` ended in
+  `Invalid_Number_Detected` or `Restoration_Failed`. A callback that returns the
+  wrong number of values is now logged.
+- `preflight` raised for an objective of shape `(1,)`, and reported nothing for a
+  callback that returned `None` or the wrong number of values.
+- `generate_starts` returned NaN for infinite bounds, samples of 1e19 for the
+  solver's infinity, and points outside a bound given on one side only. A
+  component with both bounds is now sampled over its range whatever the others
+  have. `x0` is first moved inside the bounds.
+- `project_to_feasible` ignored `cu` when `cl` was not given, and depended on the
+  units of the variables and the constraints.
+- Derivatives of an optimization no longer depend on its units. The active set
+  was read off with a fixed threshold on the multipliers (1e-7 in
+  `QpSensitivity`, 1e-6 in the JAX and PyTorch NLP layers), but an
+  interior-point solve leaves an inactive constraint a multiplier too. With the
+  objective a thousand times larger, 9 of 12 random models gave a wrong gradient
+  with no error. A constraint now counts as active when a Newton step towards
+  complementarity takes it to its bound. This covers `QpSensitivity` with its
+  `ReducedHessian`, and `solve`, `solve_with_warm`, `vmap_solve_parallel`,
+  `JaxProblem` and `TorchProblem`. `active_tol` in `QpSensitivity` is now
+  relative, and the set does not change with `tol`.
+- `QpSensitivity::build_conic` finds the active face of a cone in any units. It
+  compared the slack with an absolute length, so a second-order, PSD,
+  exponential or power block of size 1e-8 was taken to be at its apex, and
+  others were refused. For some the derivative was wrong with no error. The
+  face is now read from the slack and the multiplier together, as for ordinary
+  rows. Some larger PSD blocks that were refused in ordinary units are now
+  accepted. `QpSensitivity::build` likewise recognizes a conic solution handed
+  to it without its cones in any units.
+- `QpSensitivity` steps were wrong for `x` in small units, because its
+  regularization of 1e-10 was larger than the curvature. The system is now
+  scaled first. `ill_conditioned` can be read before any step is taken, and
+  `kkt_cond_estimate` describes the scaled system.
+- `odeint`, `daeint` and `solve_bvp` in `pounce.jax` and `pounce.torch` gave wrong
+  values and gradients, with no error, for states of about 1e-6 and below, and
+  failed for states of about 1e9 and above. Convergence is now judged relative to
+  the size of each state, and the Jacobians are exact.
+- `pounce.jax.solve_bvp`, `pounce.torch.solve_bvp` and `daeint` raise an error
+  when Newton does not converge. They returned the last iterate, so a problem
+  with no solution came back as solved.
+- `pounce.solve_bvp` returned a zero guess as the solution when the solution was
+  small. It now takes a step before testing, as SciPy does. With
+  `adaptive=False` it also stops on a relative test, and no longer reports
+  status 4 for a large solution it has found.
+- Gradients of `pounce.jax.daeint` compile about 40 times faster on a mesh of 200
+  nodes (0.3 s instead of 12 s).
 - `curve_fit` no longer depends on the units of the data. Its tolerances were
   absolute, so with `y` in nanovolts the starting point came back with
   `success=True`, and with `x` in nanoseconds the standard error of a well
@@ -111,8 +189,8 @@ changes.
   `NotImplementedError` where its imaginary part was dropped.
 - `solve_bvp` ignored `bc_tol` unless `adaptive=False`. It also failed where
   the slopes are large (a thin boundary layer, or `x` in small units), because
-  it asked for a residual below round-off. It now uses SciPy's criterion. One
-  consequence is that a resonant problem with no solution returns status 0, as
+  it asked for a residual below round-off. It now asks for one relative to the
+  size of the terms. One consequence is that a resonant problem with no solution returns status 0, as
   it does in SciPy, where it returned status 4.
 - `minimize`, `find_critical_points` and `trf_minimize` accept an objective
   that returns a one-element array. Under NumPy 2.5 every evaluation failed.

@@ -20,6 +20,10 @@ exact sparse Jacobian from :mod:`pounce.bvp._jac`; the inequality path block
 is assembled here (block-diagonal per mesh node). The Lagrangian Hessian is
 left to pounce's limited-memory quasi-Newton approximation, since with
 nonlinear path constraints it is no longer identically zero.
+
+The interior-point method compares residuals, bounds and gradients with fixed
+tolerances, so the program is posed in units in which each of them is of order
+one (:class:`_Scaling`) and the answer is converted back.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from .._pounce import Problem
 from . import _core
 from ._jac import CollocationJacobian, _FD_EPS
 from ._solve import BVPResult, _make_spline, _ipm_status, _TERMINATION_MESSAGES
+from ._units import in_units, off_by, predict, unit
 
 
 def _broadcast_bounds(b, length):
@@ -185,6 +190,36 @@ class _ConstrainedBvpNlp:
         return np.concatenate([ev, self._path_jac.values(Y, p)])
 
 
+# A bound this large is no bound.
+_BOUND_INF = 1e19
+
+
+class _Scaling:
+    """Units for the states, the parameters and the rows of the program.
+
+    ``w`` ``(n,)`` and ``wp`` ``(k,)`` hold a typical magnitude of each state and
+    parameter; ``rb`` and ``rq`` multiply the boundary and path rows, and ``rf``
+    the objective. The callables of the scaled problem take and return scaled
+    quantities, so finite-difference steps taken on it are the right size too.
+    """
+
+    def __init__(self, w, wp, rb, rq, rf=1.0):
+        self.w, self.wp, self.rb, self.rq, self.rf = w, wp, rb, rq, rf
+
+    def flat(self, m):
+        return np.concatenate([np.repeat(self.w, m), self.wp])
+
+    def callables(self, nfun, nbc, npath, objective):
+        w, wp, rb, rq, rf = self.w, self.wp, self.rb, self.rq, self.rf
+        W = w[:, None]
+        path = obj = None
+        if npath is not None:
+            path = lambda x, Y, p: np.asarray(npath(x, W * Y, wp * p)) * rq[:, None]  # noqa: E731
+        if objective is not None:
+            obj = lambda Y, p: rf * float(objective(W * Y, wp * p))  # noqa: E731
+        return (*in_units(nfun, nbc, w, wp, rb), path, obj)
+
+
 def solve_bvp_constrained(
     fun,
     bc,
@@ -226,7 +261,9 @@ def solve_bvp_constrained(
         (gradient is finite-differenced). ``None`` solves a feasibility
         problem (any solution satisfying the ODE, BCs, bounds, and path
         constraints).
-
+    tol : float
+        pounce convergence tolerance, relative to the size of the states, the
+        boundary and path rows and the objective.
     args : tuple or None
         Extra fixed parameters appended to ``fun`` / ``bc`` / ``path``
         (``fun(x, y[, p], *args)`` …) for parameterized runs.
@@ -273,14 +310,8 @@ def solve_bvp_constrained(
     # the objective / constraints (an optimal-control collocation).
     n_eq = n * (m - 1) + bc_len
 
-    def residual_fn(z):
-        return _core.residual_of_z(z, nfun, nbc, x, n, m, k, np.concatenate)
-
-    eq_jac = CollocationJacobian(nfun, nbc, x, n, m, k, bc_len=bc_len)
-
     # Path constraints.
     npath = None
-    path_jac = None
     q = 0
     if path is not None:
         if path_bounds is None:
@@ -293,13 +324,10 @@ def solve_bvp_constrained(
         if c0.ndim != 2 or c0.shape[1] != m:
             raise ValueError(f"`path` must return shape (q, {m}); got {c0.shape}.")
         q = c0.shape[0]
-        path_jac = _PathJacobian(npath, x, n, m, k, q, row_offset=n_eq)
-
-    obj = _ConstrainedBvpNlp(residual_fn, eq_jac, path_jac, npath, objective, n, m, k, q)
 
     # Variable bounds.
-    lb = np.full(N, -2e19)
-    ub = np.full(N, 2e19)
+    lb = np.full(N, -np.inf)
+    ub = np.full(N, np.inf)
     if y_bounds is not None:
         ylo, yhi = y_bounds
         lo = _state_bounds_flat(ylo, n, m)
@@ -326,14 +354,76 @@ def solve_bvp_constrained(
         cl[n_eq:] = clo
         cu[n_eq:] = chi
 
-    problem = Problem(n=N, m=m_con, problem_obj=obj, lb=lb, ub=ub, cl=cl, cu=cu)
-    problem.add_option("tol", float(tol))
-    problem.add_option("max_iter", int(max_iter))
-    problem.add_option("print_level", 5 if verbose >= 2 else 0)
+    def build(sc):
+        """The program in the units ``sc``."""
+        f_, b_, c_, J_ = sc.callables(nfun, nbc, npath, objective)
+        return _ConstrainedBvpNlp(
+            lambda z: _core.residual_of_z(z, f_, b_, x, n, m, k, np.concatenate),
+            CollocationJacobian(f_, b_, x, n, m, k, bc_len=bc_len),
+            _PathJacobian(c_, x, n, m, k, q, row_offset=n_eq) if q else None,
+            c_, J_, n, m, k, q,
+        )
+
+    def rescale(size, z):
+        """Units for variables of the given ``size``, with the rows and the
+        objective measured by their derivatives at ``z``."""
+        w, wp = unit(size[:n]), unit(size[n:])
+        sc = _Scaling(w, wp, np.ones(bc_len), np.ones(q))
+        nlp = build(sc)
+        rows, _ = nlp.jacobianstructure()
+        zs = z / sc.flat(m)
+        big = np.zeros(m_con)
+        np.maximum.at(big, rows, np.abs(nlp.jacobian(zs)))
+        sc.rb = 1.0 / unit(big[n_eq - bc_len : n_eq])
+        sc.rq = 1.0 / unit(big[n_eq:].reshape(q, m).max(axis=1)) if q else sc.rq
+        sc.rf = 1.0 / float(unit(np.max(np.abs(nlp.gradient(zs)))))
+        return sc
 
     z0 = _core.pack_z(y, p0, np.concatenate)
-    z_star, info = problem.solve(x0=z0)
-    z_star = np.asarray(z_star, dtype=np.float64)
+    with np.errstate(all="ignore"):
+        size, target = predict(nfun, nbc, x, n, m, k, bc_len, z0)
+        sc = rescale(size, target)
+    z_star, niter = z0, 0
+    for _ in range(3):
+        flat = sc.flat(m)
+        row = np.concatenate([np.repeat(1.0 / sc.w, m - 1), sc.rb, np.repeat(sc.rq, m)])
+        bounds = [
+            np.where(np.abs(b) < _BOUND_INF, b * by, np.copysign(2e19, b))
+            for b, by in ((lb, 1.0 / flat), (ub, 1.0 / flat), (cl, row), (cu, row))
+        ]
+        problem = Problem(
+            n=N, m=m_con, problem_obj=build(sc),
+            lb=bounds[0], ub=bounds[1], cl=bounds[2], cu=bounds[3],
+        )
+        problem.add_option("tol", float(tol))
+        problem.add_option("max_iter", int(max_iter))
+        problem.add_option("print_level", 5 if verbose >= 2 else 0)
+        z_star, info = problem.solve(x0=z_star / flat)
+        z_star = np.asarray(z_star, dtype=np.float64) * flat
+        niter += int(info.get("iter_count", 0))
+        # The prediction is a linearization. Where the answer turns out far from
+        # it, the tolerances meant something else: go on in the right units.
+        found, off = off_by(size, z_star, n, m)
+        if not (np.any(off) and np.all(np.isfinite(z_star))):
+            break
+        size = np.where(off, found, size)
+        with np.errstate(all="ignore"):
+            new = rescale(size, z_star)
+        if np.array_equal(new.flat(m), flat):
+            break
+        sc = new
+
+    # Back to the caller's units.
+    info["x"] = z_star
+    for key, by in (
+        ("mult_x_L", 1.0 / (sc.rf * flat)), ("mult_x_U", 1.0 / (sc.rf * flat)),
+        ("mult_g", row / sc.rf), ("g", 1.0 / row), ("obj_val", 1.0 / sc.rf),
+    ):
+        if key in info:
+            info[key] = info[key] * by
+
+    def residual_fn(z):
+        return _core.residual_of_z(z, nfun, nbc, x, n, m, k, np.concatenate)
 
     Y, p_star = _core.unpack_z(z_star, n, m)
     Y = np.array(Y)
@@ -355,7 +445,7 @@ def solve_bvp_constrained(
         y=Y,
         yp=yp,
         rms_residuals=rms_residuals,
-        niter=int(info.get("iter_count", 0)),
+        niter=niter,
         status=status,
         message=_TERMINATION_MESSAGES.get(status, info.get("status_msg", "")),
         success=status == 0,

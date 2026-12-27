@@ -247,6 +247,11 @@ fn scale_bounds(bnd: &[f64], dcol: &[f64], inf: f64) -> Vec<f64> {
 }
 
 impl Scaling {
+    /// The column scales `Dc`, `x = Dc x̂`.
+    pub(crate) fn dcol(&self) -> &[f64] {
+        &self.dcol
+    }
+
     /// The scalar cost scaling `σ` applied to the objective (`1` for a QP, and
     /// for any LP whose `‖ĉ‖` needs no normalization). The scaled problem's
     /// objective is `σ` times the original's, so a caller carrying an objective

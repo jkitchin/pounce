@@ -47,24 +47,33 @@
 //!    and refinement is a no-op, so this never perturbs the good cases.
 //! 2. **A two-part conditioning diagnostic.**
 //!    [`QpSensitivity::kkt_cond_estimate`] is a cheap Hager 1-norm estimate of
-//!    `κ₁` of the factored KKT; [`QpSensitivity::ill_conditioned`] fires when it
-//!    is huge **or** when the most recent step's refinement residual is large.
-//!    The condition estimate alone has a blind spot: it measures the
-//!    *regularized* factor, whose smallest singular value is floored at `δ`, so
-//!    on a well-scaled `P` (e.g. `P = I`, `‖K‖₁ ≈ O(1)`) it saturates near
-//!    `‖K‖₁ / δ` and never reaches its threshold, even when the true KKT is
-//!    numerically singular — so a purely near-parallel *constraint* Jacobian
-//!    slips past it (gh #328). The per-step residual closes that gap: refinement
-//!    against the true KKT *cannot* solve an unrecoverable step, so it stalls at
-//!    a large relative residual ([`QpSensitivity::last_step_residual`]), which
-//!    fires the flag. Between the two, a caller can always *detect* that `dx/db`
-//!    is untrustworthy instead of consuming a silently-damped value — whether
-//!    the near-singularity shows up in the condition estimate (badly-scaled `P`)
-//!    or only in the stalled residual (well-scaled `P`, near-LICQ constraints).
+//!    `κ₁` of the factored KKT, but it measures the *regularized* factor, whose
+//!    smallest singular value is floored at `δ`, so it saturates near
+//!    `‖K‖₁ / δ` even when the true KKT is numerically singular (gh #328).
+//!    [`QpSensitivity::ill_conditioned`] therefore also reads a residual:
+//!    refinement against the true KKT *cannot* solve an unrecoverable step, so
+//!    it stalls at a large relative one
+//!    ([`QpSensitivity::last_step_residual`]). Before the first step the
+//!    residual is that of a trial step taken at build. Either way a caller can
+//!    *detect* that `dx/db` is untrustworthy instead of consuming a
+//!    silently-damped value.
+//!
+//! # Units
+//!
+//! Nothing here depends on the units the problem is written in. The active set
+//! is read by [`crate::held`], which compares each constraint's slack and
+//! multiplier with what a step does to them, and the KKT is equilibrated before
+//! `δ` is added (see `Kkt`).
 
 use crate::activity::{ConvexActivityReport, classify_all, curvature_floor};
 use crate::cones::ConeSpec;
-use crate::cones::psd::smat;
+use crate::faces::{
+    BlockPairs, Facet, PairState, dual_is_interior, exp_facet, facet_multiplier, power_facet,
+};
+use crate::held::{
+    Extent, Scales, Shares, StepRow, column_forces, complementarity_shares, is_held, relative,
+    relative_row_force, row_extent, weak_by_share,
+};
 use crate::ipm::QpOptions;
 use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus, Triplet};
 use pounce_common::types::{Index, Number};
@@ -126,7 +135,7 @@ pub enum SensError {
     /// and every cone row is silently read as an orthant row — a wrong
     /// `dx/db` reported as a good one. A conic solution complements only as a
     /// *block* inner product `⟨s, z⟩ = 0`; row-wise `sᵢ·zᵢ` is generally
-    /// nonzero and `z` generally has negative entries, which is what this
+    /// nonzero, so `s` or `z` has negative entries, which is what this
     /// detects. Use [`build_conic`](QpSensitivity::build_conic) for a problem
     /// that carries cones.
     NotOrthantComplementary {
@@ -156,16 +165,16 @@ pub enum SensError {
     /// two-valued derivative. This one means *the derivative exists and this
     /// active set cannot express it*.
     ///
-    /// The case it was introduced for is exactly that: an apex-pinned block on
-    /// a problem that is **smooth on both sides of the classification cliff**
-    /// — at `‖s‖` a decade larger the boundary face finds the true derivative,
-    /// and only the classifier changed its mind. A caller who matched
-    /// `NonsmoothConePoint` to decide "genuinely nondifferentiable, fall back
-    /// to a subgradient" would make the wrong call on a smooth model, which is
-    /// why these are not the same error. Raised in review of #889.
+    /// The case it was introduced for: an equality moves a block that the
+    /// solution has at its apex. If the block is really a little off its tip, by
+    /// less than the solve resolved, the derivative exists and the boundary face
+    /// would find it. A caller who matched `NonsmoothConePoint` to decide
+    /// "genuinely nondifferentiable, fall back to a subgradient" would make the
+    /// wrong call there, which is why these are not the same error. Raised in
+    /// review of #889.
     ///
-    /// A re-solve at a looser apex tolerance, or a perturbation small enough to
-    /// keep the block off its tip, will generally be answerable.
+    /// A tighter solve, or a perturbation small enough to keep the block off its
+    /// tip, will generally be answerable.
     ActiveSetOverdetermined {
         /// Index into the `&[ConeSpec]` slice.
         block: usize,
@@ -190,8 +199,14 @@ pub enum SensError {
 /// nonnegative-orthant row at an optimum, `sᵢ ≥ 0`, `zᵢ ≥ 0` and `sᵢzᵢ = μ ≈ 0`
 /// — all three hold *per row*. A conic block satisfies only `⟨s, z⟩ = 0` over
 /// the block, so a second-order-cone row on its boundary has `s = (t, u)` with
-/// `t = ‖u‖ > 0` and `z ∝ (t, −u)`: the tail entries of `z` are negative and
-/// `s₀z₀ = c·t² > 0`. Either signal is decisive.
+/// `t = ‖u‖ > 0` and `z ∝ (t, −u)`: `s₀z₀ = c·t² > 0`, and what cancels it is an
+/// entry of the tail that is negative in `s` or in `z`. The signs are the test
+/// for a cone; the product is only one for a point that is no optimum at all.
+///
+/// Each is a ratio without units ([`Scales::relative`]). They used to be measured
+/// against the largest slack and the largest multiplier, neither taken below
+/// one, so a conic solution whose numbers were all small passed as an orthant
+/// one.
 ///
 /// # What this cannot catch
 ///
@@ -206,39 +221,34 @@ fn check_orthant_complementarity(
     prob: &QpProblem,
     sol: &QpSolution,
     gx: &[f64],
-    primal_scale: f64,
-    dual_scale: f64,
+    g_rows: &[Vec<(usize, f64)>],
 ) -> Result<(), SensError> {
-    let sign_tol = ORTHANT_GUARD_REL * dual_scale;
-    let slack_tol = ORTHANT_GUARD_REL * primal_scale;
-    let comp_tol = ORTHANT_GUARD_REL * primal_scale * dual_scale;
-    for (i, (&h_i, &gx_i)) in prob.h.iter().zip(gx.iter()).enumerate() {
-        let s = h_i - gx_i;
-        let z = sol.z[i];
-        // A dual entry that is negative by more than round-off is not an
-        // orthant multiplier at all — the SOC dual's tail is the common case.
-        if z < -sign_tol {
-            return Err(SensError::NotOrthantComplementary {
-                row: i,
-                what: "the inequality multiplier is negative, which the nonnegative orthant \
-                       forbids; a second-order or exponential cone's dual has negative entries",
-            });
-        }
-        // Likewise a slack outside the orthant.
-        if s < -slack_tol {
-            return Err(SensError::NotOrthantComplementary {
-                row: i,
-                what: "the inequality slack is negative beyond the solve's own tolerance, so \
-                       this row is not a satisfied orthant row",
-            });
-        }
-        if (s * z).abs() > comp_tol {
-            return Err(SensError::NotOrthantComplementary {
-                row: i,
-                what: "slack and multiplier are both away from zero, so the row does not \
-                       complement; a conic block complements only as a block inner product",
-            });
-        }
+    let scales = Scales::of(prob, sol);
+    let cost: Vec<f64> = prob.c.iter().map(|c| c.abs()).collect();
+    for (row, terms) in g_rows.iter().enumerate() {
+        let extent = scales.extent(std::slice::from_ref(terms), &prob.h[row..=row]);
+        let (slack, dual) = (prob.h[row] - gx[row], sol.z[row]);
+        let [s, z, sz] = scales.relative(slack, dual, extent).unwrap_or_else(|| {
+            // Without a size for the slack there is still the cost that a
+            // negative multiplier would have to push against.
+            let force = relative_row_force(terms, &cost, dual.abs());
+            [0.0, force.copysign(dual), 0.0]
+        });
+        let what = if z < -ORTHANT_GUARD_REL {
+            // Not an orthant multiplier at all. The second-order dual's tail is
+            // the common case.
+            "the inequality multiplier is negative, which the nonnegative orthant \
+             forbids; a second-order or exponential cone's dual has negative entries"
+        } else if s < -ORTHANT_GUARD_REL {
+            "the inequality slack is negative by an appreciable part of the row's own \
+             terms, so this row is not a satisfied orthant row"
+        } else if sz > NOT_AN_OPTIMUM_REL {
+            "slack and multiplier are both away from zero, so the row does not \
+             complement; a conic block complements only as a block inner product"
+        } else {
+            continue;
+        };
+        return Err(SensError::NotOrthantComplementary { row, what });
     }
     Ok(())
 }
@@ -279,33 +289,24 @@ pub enum ConeBlockKind {
     Boundary,
 }
 
-/// Numbers a cone block is classified against, all relative to the
-/// problem-wide `primal_scale` / `dual_scale` the orthant guard already uses,
-/// so a verdict does not move when the model is rescaled.
+/// How close to a face a point must sit to be described as on it, relative to
+/// the size of its slack or of the terms the slack is the difference of. It words
+/// a refusal, and tells the exponential and power cones' degenerate rays; it
+/// decides no face, which [`crate::faces`] does.
 ///
-/// Those two scales are floored at `1.0` (see [`QpSensitivity::build`]), which
-/// makes them absolute for a model whose data is smaller than one. That is a
-/// deliberate convention inherited from the orthant guard rather than an
-/// oversight — changing it here alone would leave the two guards disagreeing
-/// about what "zero" means on the same solution.
-const CONE_APEX_REL: f64 = 1e-8;
-/// How close the face's defining function must sit to zero for the block to
-/// count as *on* that face rather than strictly inside the cone —
-/// `s₀ − ‖s₁‖` for a second-order block, `φ(s)` for a non-symmetric one. The
-/// PSD arm uses it as the eigenvalue threshold that decides the rank.
-const CONE_BOUNDARY_REL: f64 = 1e-8;
-/// Strict-complementarity screen. A boundary block whose dual has collapsed to
-/// this level is the conic analogue of a weakly active row: slack and
-/// multiplier vanish together, `dx/db` is two-valued, and there is no single
-/// answer to return.
-const CONE_STRICT_COMP_REL: f64 = 1e-8;
+/// Set by the exponential and power cones, which route to the **non-symmetric**
+/// HSDE driver. Measured across four fixtures (exponential ×2, `Power(0.6)`,
+/// `Power(0.3)`) at `tol` `1e-9` and `1e-11`, `|φ|` runs `4.1e-10` to `2.1e-9`
+/// of the slack. `1e-6` keeps a factor of ~500, while a point that is off its
+/// face sits `O(1)` above it.
+const FACE_REL: f64 = 1e-6;
 
-/// Classify one cone block and return the rows it contributes, plus the
-/// lower-triangle `(x,x)` curvature triplets its face carries.
+/// The rows one cone block contributes, plus the lower-triangle `(x,x)`
+/// curvature triplets its face carries.
 ///
-/// This is the whole of the conic arm's decision. `s` and `z` are the block's
-/// slices of the slack and the dual; `g_rows` holds the block's rows of `G` in
-/// block order.
+/// `s` and `z` are the block's slices of the slack and the dual, `g_rows` its
+/// rows of `G` in block order, and `states` what its complementary pairs are
+/// doing, which settles the face ([`crate::faces`]).
 ///
 /// The `match` below is **exhaustive over [`ConeSpec`]**, and that is the
 /// guard: a family added to `ConeSpec` without a face decomposition breaks the
@@ -318,33 +319,124 @@ const CONE_STRICT_COMP_REL: f64 = 1e-8;
 /// per-block, and [`QpSensitivity::build_conic`] applies the plain path's rule
 /// to its rows directly.
 fn cone_block_face(
-    block: usize,
-    spec: &ConeSpec,
-    s: &[f64],
-    z: &[f64],
-    g_rows: &[Vec<(usize, f64)>],
-    primal_scale: f64,
-    dual_scale: f64,
+    block: &ConeBlock<'_>,
+    states: &[PairState],
+    pairs: &BlockPairs,
 ) -> Result<ConeBlockFace, ConeError> {
+    let &ConeBlock {
+        spec, s, z, g_rows, ..
+    } = block;
     // The apex is family-independent: `s = 0` is the cone's tip whatever the
     // cone, `ds` must keep it there, so every row of the block enters and the
     // face — a single point — is flat.
-    if inf_norm_of(s) <= CONE_APEX_REL * primal_scale {
-        if dual_has_collapsed(z, dual_scale) {
-            return Err(ConeError::new(
-                block,
-                "the slack is at the cone apex and the dual has collapsed too, so the \
-                 block is weakly active: dx/db is two-valued there",
-            ));
-        }
+    if !s.is_empty() && s.iter().all(|&v| v == 0.0) {
+        // There is no slack to take a step on.
+        return if dual_is_interior(&spec, z) {
+            Ok((ConeBlockKind::Apex, g_rows.to_vec(), Vec::new()))
+        } else {
+            Err(block.refuse(APEX_COLLAPSED))
+        };
+    }
+    let apex = match spec {
+        ConeSpec::Exponential | ConeSpec::Power(_) => states[TIP] == PairState::Held,
+        _ => !states.is_empty() && states.iter().all(|&p| p == PairState::Held),
+    };
+    if apex {
         return Ok((ConeBlockKind::Apex, g_rows.to_vec(), Vec::new()));
+    }
+    if states.iter().all(|&p| p == PairState::Weak) && !states.is_empty() {
+        return Err(block.refuse(APEX_COLLAPSED));
     }
     match spec {
         ConeSpec::Nonneg(_) => unreachable!("orthant blocks are classified per row"),
-        ConeSpec::SecondOrder(_) => soc_face(block, s, z, g_rows, primal_scale, dual_scale),
-        ConeSpec::Psd(n) => psd_face(block, *n, s, z, g_rows, primal_scale, dual_scale),
-        ConeSpec::Exponential => exp_face(block, s, z, g_rows, primal_scale, dual_scale),
-        ConeSpec::Power(alpha) => power_face(block, *alpha, s, z, g_rows, primal_scale, dual_scale),
+        ConeSpec::SecondOrder(_) => soc_face(block, states),
+        ConeSpec::Psd(n) => psd_face(block, n, states, pairs),
+        ConeSpec::Exponential => smooth_facet_face(
+            block,
+            exp_facet(s),
+            states,
+            "the slack sits on the exponential cone's y = 0 (or z = 0) ray, where the \
+             boundary is not a smooth facet and has no single normal",
+        ),
+        ConeSpec::Power(alpha) => smooth_facet_face(
+            block,
+            power_facet(alpha, s),
+            states,
+            "the slack sits on the power cone's y = 0 or z = 0 face, where the boundary \
+             is not a smooth facet and has no single normal",
+        ),
+    }
+}
+
+/// The pairs of an exponential or power block, in the order
+/// [`BlockPairs::read`] lists them.
+const FACET: usize = 0;
+const TIP: usize = 1;
+
+const APEX_COLLAPSED: &str = "the slack is at the cone apex and the dual has collapsed too, or \
+     is on the dual cone's boundary, so the block is weakly active: dx/db is two-valued there";
+const BOUNDARY_COLLAPSED: &str = "the slack is on the cone boundary with a collapsed dual — the \
+     conic analogue of a weakly active row, where dx/db is two-valued";
+const OUTSIDE: &str = "the slack lies outside the cone beyond the solve tolerance, so the block \
+     has no face to differentiate along";
+const NOT_COMPLEMENTARY: &str = "the slack is strictly inside the cone yet the block does not \
+     complement, so this is not the optimum it is being read as";
+const OFF_THE_RAY: &str = "the dual is not on the ray normal to this boundary point, so the face \
+     being linearized is not the face the solution is on";
+const NO_NORMAL: &str = "the cone normal projects to zero against this block's rows, so there is \
+     no direction to differentiate along";
+
+/// One cone block at the solution.
+struct ConeBlock<'a> {
+    index: usize,
+    spec: ConeSpec,
+    s: &'a [f64],
+    z: &'a [f64],
+    g_rows: &'a [Vec<(usize, f64)>],
+    extent: Extent,
+}
+
+impl ConeBlock<'_> {
+    fn refuse(&self, what: &'static str) -> ConeError {
+        ConeError {
+            block: self.index,
+            what,
+        }
+    }
+
+    /// Refuse a slack that is outside the cone by an appreciable part of its own
+    /// length: a normal taken from it would be off by that angle. The slack is
+    /// either plainly outside, or it is mostly error, which happens next to the
+    /// apex.
+    fn must_be_on_the_boundary(
+        &self,
+        distance: f64,
+        outside: &'static str,
+    ) -> Result<(), ConeError> {
+        if distance >= -FACET_DUAL_REL * inf_norm(self.s) {
+            Ok(())
+        } else if distance < -FACE_REL * self.extent.size {
+            Err(self.refuse(outside))
+        } else {
+            Err(self.refuse(TOO_CLOSE_TO_THE_APEX))
+        }
+    }
+
+    /// Why a block whose pairs settle no face is refused, from where its slack
+    /// is: `distance` is how far inside the cone.
+    fn unsettled(&self, states: &[PairState], distance: f64) -> ConeError {
+        let near = FACE_REL * inf_norm(self.s);
+        self.refuse(if distance < -near {
+            OUTSIDE
+        } else if states.contains(&PairState::NotComplementary) {
+            if distance > near {
+                NOT_COMPLEMENTARY
+            } else {
+                OFF_THE_RAY
+            }
+        } else {
+            BOUNDARY_COLLAPSED
+        })
     }
 }
 
@@ -353,12 +445,6 @@ fn cone_block_face(
 struct ConeError {
     block: usize,
     what: &'static str,
-}
-
-impl ConeError {
-    fn new(block: usize, what: &'static str) -> Self {
-        ConeError { block, what }
-    }
 }
 
 impl From<ConeError> for SensError {
@@ -370,39 +456,19 @@ impl From<ConeError> for SensError {
     }
 }
 
-fn inf_norm_of(v: &[f64]) -> f64 {
-    v.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
-}
+/// A block's kind, the rows it holds, and the curvature of its face.
+type ConeBlockFace = (
+    ConeBlockKind,
+    Vec<Vec<(usize, f64)>>,
+    Vec<(usize, usize, f64)>,
+);
 
-fn dual_has_collapsed(z: &[f64], dual_scale: f64) -> bool {
-    inf_norm_of(z) <= CONE_STRICT_COMP_REL * dual_scale
-}
-
-/// The block contributes nothing — but only if it really is complementary. A
-/// slack strictly inside the cone with a live dual is not the optimum it is
-/// being read as, whatever the status field says.
-fn interior_face(
-    block: usize,
-    s: &[f64],
-    z: &[f64],
-    primal_scale: f64,
-    dual_scale: f64,
-) -> Result<ConeBlockFace, ConeError> {
-    let comp: f64 = s.iter().zip(z).map(|(a, b)| a * b).sum();
-    if comp.abs() > ORTHANT_GUARD_REL * primal_scale * dual_scale {
-        return Err(ConeError::new(
-            block,
-            "the slack is strictly inside the cone yet the block does not \
-             complement, so this is not the optimum it is being read as",
-        ));
-    }
-    Ok((ConeBlockKind::Interior, Vec::new(), Vec::new()))
-}
+const INTERIOR: ConeBlockFace = (ConeBlockKind::Interior, Vec::new(), Vec::new());
 
 /// `wᵀG` over one block's rows, as a sparse row in `x` coordinates. This is
 /// also `Gᵀw`, which is the form the curvature wants — the same vector either
 /// way.
-fn combine_rows(w: &[f64], g_rows: &[Vec<(usize, f64)>]) -> Vec<(usize, f64)> {
+pub(crate) fn combine_rows(w: &[f64], g_rows: &[Vec<(usize, f64)>]) -> Vec<(usize, f64)> {
     let mut acc: BTreeMap<usize, f64> = BTreeMap::new();
     for (r, row) in g_rows.iter().enumerate() {
         if w[r] == 0.0 {
@@ -689,14 +755,12 @@ fn row_rank(rows: &[Vec<(usize, f64)>], n: usize) -> usize {
 /// `ill_conditioned()` is `true` — residual `0.333` against a `1e-6` threshold,
 /// not a marginal call.
 ///
-/// **But it is the *second* clause that fires, and only after a step.** At
-/// build time `kkt_cond_estimate()` reads `3.0e10` there, comfortably under
-/// `KKT_ILL_CONDITIONED_THRESHOLD`, so a caller who checks `ill_conditioned()`
-/// straight after `build_conic` — which that accessor's own doc invites — gets
-/// `false`, and then takes the wrong step. The assembled KKT genuinely *is*
-/// well conditioned; what is wrong is that it carries a row the perturbation
-/// forces off, and only the residual can see that. So "`ill_conditioned()`
-/// covers the remainder" means *after the step*, never at build time.
+/// **It is a residual that fires, not the condition estimate.** At build time
+/// `kkt_cond_estimate()` reads `3.0e10` there, comfortably under
+/// `KKT_ILL_CONDITIONED_THRESHOLD`: the regularized KKT is well conditioned,
+/// and what is wrong is that it carries a row the perturbation forces off. The
+/// build therefore takes a trial step and keeps its residual, which is what
+/// `ill_conditioned()` reads until a real step replaces it.
 ///
 /// # What the condition does and does not promise
 ///
@@ -718,14 +782,13 @@ fn row_rank(rows: &[Vec<(usize, f64)>], n: usize) -> usize {
 /// tells the caller so (measured on the redundant-equality fixture: residual
 /// `0.8` against a `1e-6` threshold). After a step, never at build time.
 ///
-/// Found by adversarial review of #889: `min t s.t. u = b₀, v = b₁,
-/// (t,u,v) ∈ Q₃` — the parametric distance function — classifies `Apex` once
-/// `‖b‖` drops under `CONE_APEX_REL`, and returned `du/db₀ = 0.5` where primal
-/// feasibility *alone* forces `1`. The problem is smooth on both sides of that
-/// cliff: at `‖b‖ = 1.12e-8` the true derivative still exists and the boundary
-/// branch finds it. Only the classifier changed its mind — which is why the
-/// error this raises is [`SensError::ActiveSetOverdetermined`] and **not**
-/// `NonsmoothConePoint`.
+/// Found by adversarial review of #889 on `min t s.t. u = b₀, v = b₁,
+/// (t,u,v) ∈ Q₃`, the parametric distance function. Pinned at the apex it
+/// returned `du/db₀ = 0.5`, where primal feasibility *alone* forces `1`. The
+/// model is smooth everywhere but at `b = 0`, and a solve can stop at the apex
+/// for any `b` too small for it to resolve, so the refusal does not claim that
+/// there is no derivative: it is [`SensError::ActiveSetOverdetermined`] and
+/// **not** `NonsmoothConePoint`.
 fn apex_can_absorb_db(
     n: usize,
     eq_rows: &[Vec<(usize, f64)>],
@@ -740,36 +803,6 @@ fn apex_can_absorb_db(
         eq_rows.iter().chain(active_rows.iter()).cloned().collect();
     row_rank(&stacked, n) == rank_a + rank_b
 }
-
-/// A point on a face defined by one smooth concave inequality `φ(s) ≥ 0`,
-/// active at `φ(s) = 0`.
-///
-/// This is the shape the exponential and power cones present, and it is the
-/// general form the second-order case is a hand-optimized instance of: with
-/// `z = ν∇φ`, the active row is `∇φᵀG` and the Lagrangian carries `−νφ(h−Gx)`,
-/// whose `x`-Hessian is `−ν·Gᵀ∇²φ G`. Because `φ` is concave, `∇²φ ⪯ 0` and
-/// that term is positive semidefinite, exactly as the second-order case's is.
-///
-/// `hess_factors` supplies `∇²φ = −Σ κ_k v_k v_kᵀ` in factored form, which
-/// costs `k` rank-one updates rather than a dense `d × d` product. Both cones
-/// here have `k = 1`.
-struct SmoothFacet {
-    grad: Vec<f64>,
-    hess_factors: Vec<(f64, Vec<f64>)>,
-}
-
-/// How close `φ(s)` must sit to zero, relative to the block's primal scale,
-/// for the facet to count as active.
-///
-/// Separate from [`CONE_BOUNDARY_REL`] because it is calibrated against a
-/// different solver. The exponential and power cones route to the
-/// **non-symmetric** HSDE driver, whose achieved primal accuracy is well short
-/// of the symmetric one's. Measured across four fixtures (exponential ×2,
-/// `Power(0.6)`, `Power(0.3)`) at `tol` `1e-9` and `1e-11`, `|φ|/primal_scale`
-/// runs `4.1e-10` to `2.1e-9` — under `CONE_BOUNDARY_REL`'s `1e-8`, but by
-/// only a factor of five. `1e-6` keeps a factor of ~500 while a strictly
-/// interior point sits `O(1)` above it.
-const FACET_ACTIVE_REL: f64 = 1e-6;
 
 /// How far `z` may sit off the ray `ℝ₊∇φ` before the point is refused.
 ///
@@ -799,61 +832,77 @@ const FACET_ACTIVE_REL: f64 = 1e-6;
 ///
 /// Dropping the floor makes the check **scale-equivariant** — scale `(s, z)` by
 /// `c` and residual and threshold scale together — which is what a ratio of two
-/// dual-space quantities should be. It is safe only because a genuinely
-/// collapsed dual is refused *earlier and separately*: [`dual_has_collapsed`]
-/// on the second-order path and at `exp_face`/`power_face` before they delegate
-/// here, so `‖z‖∞` is meaningfully nonzero by the time this runs. Without that
-/// ordering the denominator could vanish and the test would reject round-off.
+/// dual-space quantities should be. It is safe only because a collapsed dual is
+/// refused *earlier and separately*, when the block's pairs are read
+/// ([`crate::faces`]), so `‖z‖∞` is meaningfully nonzero by the time this runs.
 ///
 /// The PSD analogue (`⟨S, Z⟩` against `‖S‖∞·‖Z‖∞`) is the same convention one
 /// degree up: its residual is quadratic in the scale, and so is its threshold.
 const FACET_DUAL_REL: f64 = 1e-3;
 
+/// The face of an exponential or power block that is not at the apex: `facet`
+/// where its pair is held, the interior where it is not.
+///
+/// A facet is one smooth concave inequality `φ(s) ≥ 0`, active at `φ(s) = 0`.
+/// It is the general form the second-order case is a hand-optimized instance
+/// of: with `z = ν∇φ`, the active row is `∇φᵀG` and the Lagrangian carries
+/// `−νφ(h−Gx)`, whose `x`-Hessian is `−ν·Gᵀ∇²φ G`. Because `φ` is concave,
+/// `∇²φ ⪯ 0` and that term is positive semidefinite, exactly as the
+/// second-order case's is.
+///
+/// Both cones have rank-one Hessians, `∇²φ = −κ·v·vᵀ`, and that is exact. The
+/// exponential cone's `φ` is the perspective of a one-dimensional function, and
+/// the power cone's is built on a geometric mean `g`, homogeneous of degree one,
+/// so its Hessian annihilates the ray through the point:
+///
+/// | cone | `φ` | `∇φ` | `κ`, `v` |
+/// |---|---|---|---|
+/// | exponential | `y·log(z/y) − x` | `(−1, log(z/y) − 1, y/z)` | `1/y`, `(0, 1, −y/z)` |
+/// | `Power(α)` | `g − |x|`, `g = yᵅz¹⁻ᵅ` | `(−sign x, αg/y, (1−α)g/z)` | `α(1−α)g`, `(0, 1/y, −1/z)` |
+///
+/// Where `y` or `z` vanishes the boundary has no tangent plane, and the block is
+/// refused with `degenerate`. There is deliberately **no** guard for the power
+/// cone's `|x| = 0` kink, and that is a statement about the cone rather than an
+/// omission. A boundary point with `x = 0` needs `g = 0`, which means `y = 0` or
+/// `z = 0`, already refused. A guard would be unreachable code that reads like
+/// coverage: see `the_power_cones_x_kink_is_not_on_the_facet`, which asserts the
+/// geometry rather than the branch.
 fn smooth_facet_face(
-    block: usize,
-    facet: &SmoothFacet,
-    z: &[f64],
-    g_rows: &[Vec<(usize, f64)>],
+    block: &ConeBlock<'_>,
+    facet: Option<Facet>,
+    states: &[PairState],
+    degenerate: &'static str,
 ) -> Result<ConeBlockFace, ConeError> {
-    let grad = &facet.grad;
-    let gn2: f64 = grad.iter().map(|v| v * v).sum();
-    if !gn2.is_finite() || gn2 <= 0.0 {
-        return Err(ConeError::new(
-            block,
-            "the face's normal is zero or not finite at this point, so there is no \
-             direction to differentiate along",
-        ));
+    let &ConeBlock { s, z, g_rows, .. } = block;
+    let small = FACE_REL * inf_norm(s);
+    let facet = match facet {
+        Some(f) if s[1] > small && s[2] > small => f,
+        _ => return Err(block.refuse(degenerate)),
+    };
+    block.must_be_on_the_boundary(facet.phi, OUTSIDE)?;
+    match (states[FACET], states[TIP]) {
+        (PairState::Free, PairState::Free) => return Ok(INTERIOR),
+        (PairState::Held, _) => {}
+        _ => return Err(block.unsettled(states, facet.phi)),
     }
-    let nu: f64 = z.iter().zip(grad).map(|(a, b)| a * b).sum::<f64>() / gn2;
-    let resid = inf_norm_of(
-        &z.iter()
-            .zip(grad)
-            .map(|(a, b)| a - nu * b)
-            .collect::<Vec<_>>(),
-    );
-    if nu <= 0.0 || resid > FACET_DUAL_REL * inf_norm_of(z) {
-        return Err(ConeError::new(
-            block,
-            "the dual is not on the ray normal to this face, so the block is not in \
-             the facet's interior — the face being linearized is not the face the \
-             solution is on",
-        ));
+    let nu = facet_multiplier(&facet, z);
+    let off: Vec<f64> = z.iter().zip(&facet.grad).map(|(a, b)| a - nu * b).collect();
+    if nu <= 0.0 || inf_norm(&off) > FACET_DUAL_REL * inf_norm(z) {
+        return Err(block.refuse(OFF_THE_RAY));
     }
-    let row = combine_rows(grad, g_rows);
+    if states[TIP] != PairState::Free {
+        return Err(block.refuse(TOO_CLOSE_TO_THE_APEX));
+    }
+    let row = combine_rows(&facet.grad, g_rows);
     if row.is_empty() {
-        return Err(ConeError::new(
-            block,
-            "the cone normal projects to zero against this block's rows, so there \
-             is no direction to differentiate along",
-        ));
+        return Err(block.refuse(NO_NORMAL));
     }
-    let terms: Vec<(f64, Vec<(usize, f64)>)> = facet
-        .hess_factors
-        .iter()
-        .map(|(kappa, v)| (nu * kappa, combine_rows(v, g_rows)))
-        .collect();
-    Ok((ConeBlockKind::Boundary, vec![row], outer_triplets(&terms)))
+    let bend = (nu * facet.kappa, combine_rows(&facet.v, g_rows));
+    Ok((ConeBlockKind::Boundary, vec![row], outer_triplets(&[bend])))
 }
+
+const TOO_CLOSE_TO_THE_APEX: &str = "the slack is on the cone boundary but too close to the apex \
+     for the solve to tell the two apart; dx/db is not single-valued there";
 
 /// The second-order cone's face, given that `s` is not at the apex.
 ///
@@ -863,59 +912,18 @@ fn smooth_facet_face(
 /// `∇²φ = −(0 ⊕ (I − ŝ₁ŝ₁ᵀ))/‖s₁‖` has rank `k − 2`, and factoring it would
 /// mean building an orthonormal basis of `ŝ₁`'s complement to say what the
 /// closed form ([`soc_boundary_curvature`]) says in `k` rank-one updates.
-///
-/// # Why the near-apex band is narrow
-///
-/// On a second-order cone "on the boundary and close to the apex" *is* "close
-/// to the apex" — `s₀ = ‖s₁‖`, so one is small exactly when the other is. The
-/// near-apex refusal therefore covers only the residue between the two relative
-/// tests (`‖s‖∞ > APEX_REL·scale` while `s₀ ≤ APEX_REL·scale`), a thin band by
-/// construction rather than by accident. It is still reachable, and
-/// `a_boundary_point_too_close_to_the_apex_is_refused` reaches it, because the
-/// alternative — a normal `(1, −s₁/s₀)` built by dividing by a number that is
-/// all round-off — is the silently-wrong class this crate refuses on principle.
-type ConeBlockFace = (
-    ConeBlockKind,
-    Vec<Vec<(usize, f64)>>,
-    Vec<(usize, usize, f64)>,
-);
-
-fn soc_face(
-    block: usize,
-    s: &[f64],
-    z: &[f64],
-    g_rows: &[Vec<(usize, f64)>],
-    primal_scale: f64,
-    dual_scale: f64,
-) -> Result<ConeBlockFace, ConeError> {
-    let s_tail = s[1..].iter().map(|x| x * x).sum::<f64>().sqrt();
+fn soc_face(block: &ConeBlock<'_>, states: &[PairState]) -> Result<ConeBlockFace, ConeError> {
+    let &ConeBlock { s, z, g_rows, .. } = block;
     let s0 = s[0];
-    let gap = s0 - s_tail;
+    let gap = s0 - s[1..].iter().map(|x| x * x).sum::<f64>().sqrt();
 
-    if gap > CONE_BOUNDARY_REL * primal_scale {
-        return interior_face(block, s, z, primal_scale, dual_scale);
+    match *states {
+        [PairState::Free] | [PairState::Free, PairState::Free] | [] => return Ok(INTERIOR),
+        [PairState::Held, PairState::Weak] => return Err(block.refuse(TOO_CLOSE_TO_THE_APEX)),
+        [PairState::Held, PairState::Free] => {}
+        _ => return Err(block.unsettled(states, gap)),
     }
-    if gap < -CONE_BOUNDARY_REL * primal_scale {
-        return Err(ConeError::new(
-            block,
-            "the slack lies outside the cone beyond the solve tolerance, so the \
-             block has no face to differentiate along",
-        ));
-    }
-    if dual_has_collapsed(z, dual_scale) {
-        return Err(ConeError::new(
-            block,
-            "the slack is on the cone boundary with a collapsed dual — the conic \
-             analogue of a weakly active row, where dx/db is two-valued",
-        ));
-    }
-    if s0 <= CONE_APEX_REL * primal_scale {
-        return Err(ConeError::new(
-            block,
-            "the slack is on the cone boundary but too close to the apex for its \
-             normal to be meaningful; dx/db is not single-valued there",
-        ));
-    }
+    block.must_be_on_the_boundary(gap, OUTSIDE)?;
 
     // The boundary normal `w = (1, −s₁/s₀)`, as one combined row `wᵀG`.
     let mut w = vec![1.0; s.len()];
@@ -939,27 +947,14 @@ fn soc_face(
     // mismatched-caller-input class [`SensError::NotOrthantComplementary`]
     // exists to refuse, one cone family over.
     let nu = z[0];
-    let dual_resid = inf_norm_of(
-        &z.iter()
-            .zip(&w)
-            .map(|(zi, wi)| zi - nu * wi)
-            .collect::<Vec<_>>(),
-    );
-    if nu <= 0.0 || dual_resid > FACET_DUAL_REL * inf_norm_of(z) {
-        return Err(ConeError::new(
-            block,
-            "the dual is not on the ray normal to this boundary point, so the face \
-             being linearized is not the face the solution is on",
-        ));
+    let off: Vec<f64> = z.iter().zip(&w).map(|(zi, wi)| zi - nu * wi).collect();
+    if nu <= 0.0 || inf_norm(&off) > FACET_DUAL_REL * inf_norm(z) {
+        return Err(block.refuse(OFF_THE_RAY));
     }
 
     let combined = combine_rows(&w, g_rows);
     if combined.is_empty() {
-        return Err(ConeError::new(
-            block,
-            "the cone normal projects to zero against this block's rows, so there \
-             is no direction to differentiate along",
-        ));
+        return Err(block.refuse(NO_NORMAL));
     }
     let curvature = soc_boundary_curvature(s, z[0], s0, g_rows);
     Ok((ConeBlockKind::Boundary, vec![combined], curvature))
@@ -968,10 +963,6 @@ fn soc_face(
 // ---------------------------------------------------------------------------
 // The positive-semidefinite cone, at constant rank.
 // ---------------------------------------------------------------------------
-
-/// Eigenvalue threshold, relative to the scale of the quantity it is applied
-/// to, below which an eigenvalue is zero and the matrix has lost a rank.
-const PSD_RANK_REL: f64 = 1e-8;
 
 /// The PSD cone's face: the **constant-rank manifold** through `S = smat(s)`.
 ///
@@ -1002,52 +993,44 @@ const PSD_RANK_REL: f64 = 1e-8;
 /// a direction along which slack and multiplier vanish together — and `dx/db`
 /// is two-valued, so the block is refused rather than answered on a guess about
 /// which side.
-#[allow(clippy::too_many_arguments)]
 fn psd_face(
-    block: usize,
+    block: &ConeBlock<'_>,
     n: usize,
-    s: &[f64],
-    z: &[f64],
-    g_rows: &[Vec<(usize, f64)>],
-    primal_scale: f64,
-    dual_scale: f64,
+    states: &[PairState],
+    pairs: &BlockPairs,
 ) -> Result<ConeBlockFace, ConeError> {
-    let (s_vals, s_vecs) = sym_spectrum(block, s, n, "primal")?;
-    let (z_vals, z_vecs) = sym_spectrum(block, z, n, "dual")?;
-    let s_tol = PSD_RANK_REL * primal_scale;
-    let z_tol = PSD_RANK_REL * dual_scale;
-
-    if s_vals.iter().any(|&v| v < -s_tol) {
-        return Err(ConeError::new(
-            block,
-            "the slack matrix has a negative eigenvalue beyond the solve tolerance, \
-             so it is outside the PSD cone and has no face to differentiate along",
-        ));
+    let &ConeBlock { s, z, g_rows, .. } = block;
+    if states.iter().all(|&p| p == PairState::Free) {
+        // `S ≻ 0`: strictly inside the cone.
+        return Ok(INTERIOR);
     }
-    if z_vals.iter().any(|&v| v < -z_tol) {
-        return Err(ConeError::new(
-            block,
+    // Ascending eigenvalues of `S` with the descending ones of `Z`.
+    let (s_vals, z_vals): (Vec<f64>, Vec<f64>) = pairs.values().unzip();
+    block.must_be_on_the_boundary(
+        s_vals[0],
+        "the slack matrix has a negative eigenvalue beyond the solve tolerance, \
+         so it is outside the PSD cone and has no face to differentiate along",
+    )?;
+    if z_vals[n - 1] < -FACET_DUAL_REL * inf_norm(z) {
+        return Err(block.refuse(
             "the dual matrix has a negative eigenvalue beyond the solve tolerance, \
              so it is outside the PSD cone's dual",
         ));
     }
-
-    let kernel: Vec<usize> = (0..n).filter(|&j| s_vals[j] <= s_tol).collect();
-    let range: Vec<usize> = (0..n).filter(|&j| s_vals[j] > s_tol).collect();
-    let q = kernel.len();
-    if q == 0 {
-        // `S ≻ 0`: strictly inside the cone.
-        return interior_face(block, s, z, primal_scale, dual_scale);
+    if states.contains(&PairState::NotComplementary) {
+        return Err(block.refuse(NOT_COMPLEMENTARY));
     }
-    let dual_range: Vec<usize> = (0..n).filter(|&j| z_vals[j] > z_tol).collect();
-    if dual_range.len() != q {
-        return Err(ConeError::new(
-            block,
+    if states.contains(&PairState::Weak) {
+        return Err(block.refuse(
             "the PSD block does not satisfy strict complementarity (rank Z ≠ n − rank S), \
              so a direction exists along which slack and multiplier vanish together and \
              dx/db is two-valued",
         ));
     }
+    let of = |state: PairState| (0..n).filter(move |&k| states[k] == state);
+    let kernel: Vec<usize> = of(PairState::Held).collect();
+    let range: Vec<usize> = of(PairState::Free).collect();
+    let q = kernel.len();
 
     // **The ranks matching is not the same as the subspaces matching.**
     //
@@ -1066,9 +1049,8 @@ fn psd_face(
     // dual-ray check; the same mismatched-caller-input class, and the same
     // reason it is worth a refusal rather than a caveat.
     let sz_inner: f64 = s.iter().zip(z).map(|(a, b)| a * b).sum();
-    if sz_inner.abs() > FACET_DUAL_REL * inf_norm_of(s) * inf_norm_of(z) {
-        return Err(ConeError::new(
-            block,
+    if sz_inner.abs() > FACET_DUAL_REL * inf_norm(s) * inf_norm(z) {
+        return Err(block.refuse(
             "the PSD block's ranks complement but its subspaces do not — ⟨S, Z⟩ is \
              not zero, so range(Z) is not inside ker(S) and the face being \
              linearized is not the face the solution is on",
@@ -1076,16 +1058,12 @@ fn psd_face(
     }
 
     // Tangent rows: `v_aᵀ dX v_b = 0` for every pair from the kernel.
+    let vector = |k: usize| &pairs.frame[k * n..(k + 1) * n];
     let mut rows = Vec::with_capacity(q * (q + 1) / 2);
     let mut buf = vec![0.0; n * (n + 1) / 2];
     for (ai, &a) in kernel.iter().enumerate() {
         for &b in &kernel[ai..] {
-            svec_sym_outer(
-                &s_vecs[a * n..(a + 1) * n],
-                &s_vecs[b * n..(b + 1) * n],
-                n,
-                &mut buf,
-            );
+            svec_sym_outer(vector(a), vector(b), n, &mut buf);
             let row = combine_rows(&buf, g_rows);
             if !row.is_empty() {
                 rows.push(row);
@@ -1093,73 +1071,29 @@ fn psd_face(
         }
     }
     if rows.is_empty() {
-        return Err(ConeError::new(
-            block,
-            "the PSD face's normals all project to zero against this block's rows, so \
-             there is no direction to differentiate along",
-        ));
+        return Err(block.refuse(NO_NORMAL));
     }
 
-    // Curvature: one rank-one update per (range, dual-range) pair.
-    let mut terms = Vec::with_capacity(range.len() * dual_range.len());
+    // Curvature: one rank-one update per (range, kernel) pair.
+    let mut terms = Vec::with_capacity(range.len() * q);
     for &l in &range {
-        for &k in &dual_range {
-            svec_sym_outer(
-                &s_vecs[l * n..(l + 1) * n],
-                &z_vecs[k * n..(k + 1) * n],
-                n,
-                &mut buf,
-            );
-            terms.push((2.0 * z_vals[k] / s_vals[l], combine_rows(&buf, g_rows)));
+        for &k in &kernel {
+            svec_sym_outer(vector(l), vector(k), n, &mut buf);
+            let weight = 2.0 * z_vals[k] / s_vals[l];
+            terms.push((weight, combine_rows(&buf, g_rows)));
         }
     }
-    let kind = if range.is_empty() {
-        // `S = 0` reached without tripping the inf-norm apex test upstream —
-        // the same face, and it carries no curvature because there is no
-        // range block for `A⁻¹` to come from.
-        ConeBlockKind::Apex
-    } else {
-        ConeBlockKind::Boundary
-    };
-    Ok((kind, rows, outer_triplets(&terms)))
+    Ok((ConeBlockKind::Boundary, rows, outer_triplets(&terms)))
 }
 
-/// Eigendecompose `smat(v)`. Returns `(values, vectors)` with eigenvector `j`
-/// at `vectors[j*n .. (j+1)*n]`, matching [`pounce_linalg::symmetric_eigen`]'s
-/// column-major output.
-fn sym_spectrum(
-    block: usize,
-    v: &[f64],
-    n: usize,
-    which: &'static str,
-) -> Result<(Vec<f64>, Vec<f64>), ConeError> {
-    let mut m = vec![0.0; n * n];
-    smat(v, n, &mut m);
-    let mut vals = vec![0.0; n];
-    let mut vecs = vec![0.0; n * n];
-    if !symmetric_eigen(&m, n, &mut vals, &mut vecs) {
-        return Err(ConeError::new(
-            block,
-            match which {
-                "primal" => {
-                    "the eigensolver did not converge on the PSD block's slack, so \
-                             its rank — and therefore its face — cannot be determined"
-                }
-                _ => {
-                    "the eigensolver did not converge on the PSD block's dual, so strict \
-                      complementarity cannot be checked"
-                }
-            },
-        ));
-    }
-    Ok((vals, vecs))
-}
+const NO_SPECTRUM: &str = "the eigensolver did not converge on the PSD block, so its rank — and \
+     therefore its face — cannot be determined";
 
 /// `svec((u vᵀ + v uᵀ)/2)` into `out`, in [`crate::cones::psd::svec`]'s
 /// ordering and `√2` scaling — so `⟨out, w⟩ = uᵀ smat(w) v` for any symmetric
 /// `smat(w)`, which is the identity both the rows and the curvature are built
 /// on.
-fn svec_sym_outer(u: &[f64], v: &[f64], n: usize, out: &mut [f64]) {
+pub(crate) fn svec_sym_outer(u: &[f64], v: &[f64], n: usize, out: &mut [f64]) {
     let r2 = std::f64::consts::SQRT_2;
     let mut k = 0;
     for j in 0..n {
@@ -1169,138 +1103,6 @@ fn svec_sym_outer(u: &[f64], v: &[f64], n: usize, out: &mut [f64]) {
             k += 1;
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// The non-symmetric cones: exponential and power.
-// ---------------------------------------------------------------------------
-
-/// The exponential cone's smooth facet.
-///
-/// `K_exp = cl { (x, y, z) : y·log(z/y) ≥ x, y > 0, z > 0 }`. Its boundary has
-/// two pieces: the smooth surface `φ(s) = y·log(z/y) − x = 0` with `y, z > 0`,
-/// and the ray `{ (x, 0, z) : x ≤ 0, z ≥ 0 }` where the cone has no tangent
-/// plane. Only the first is answered; the ray is refused.
-///
-/// ```text
-///   ∇φ  = (−1,  log(z/y) − 1,  y/z)
-///   ∇²φ = −(1/y) · v vᵀ,   v = (0, 1, −y/z)
-/// ```
-///
-/// The rank-one form of `∇²φ` is exact, not an approximation: `φ` is the
-/// perspective of a one-dimensional function, so its Hessian has rank one
-/// everywhere on the facet.
-fn exp_face(
-    block: usize,
-    s: &[f64],
-    z: &[f64],
-    g_rows: &[Vec<(usize, f64)>],
-    primal_scale: f64,
-    dual_scale: f64,
-) -> Result<ConeBlockFace, ConeError> {
-    let (sx, sy, sz) = (s[0], s[1], s[2]);
-    let eps = FACET_ACTIVE_REL * primal_scale;
-    if sy <= eps || sz <= eps {
-        return Err(ConeError::new(
-            block,
-            "the slack sits on the exponential cone's y = 0 (or z = 0) ray, where the \
-             boundary is not a smooth facet and has no single normal",
-        ));
-    }
-    let phi = sy * (sz / sy).ln() - sx;
-    if phi > eps {
-        return interior_face(block, s, z, primal_scale, dual_scale);
-    }
-    if phi < -eps {
-        return Err(ConeError::new(
-            block,
-            "the slack lies outside the cone beyond the solve tolerance, so the \
-             block has no face to differentiate along",
-        ));
-    }
-    if dual_has_collapsed(z, dual_scale) {
-        return Err(ConeError::new(
-            block,
-            "the slack is on the cone boundary with a collapsed dual — the conic \
-             analogue of a weakly active row, where dx/db is two-valued",
-        ));
-    }
-    let facet = SmoothFacet {
-        grad: vec![-1.0, (sz / sy).ln() - 1.0, sy / sz],
-        hess_factors: vec![(1.0 / sy, vec![0.0, 1.0, -sy / sz])],
-    };
-    smooth_facet_face(block, &facet, z, g_rows)
-}
-
-/// The power cone's smooth facet.
-///
-/// `K_α = { (x, y, z) : |x| ≤ y^α z^{1−α}, y, z ≥ 0 }`. The smooth piece is
-/// `φ(s) = y^α z^{1−α} − |x| = 0` with `y, z > 0`; `y = 0` and `z = 0` are the
-/// degenerate faces and are refused.
-///
-/// There is deliberately **no** guard for the `|x| = 0` kink, and that is a
-/// statement about the cone rather than an omission. `φ` is non-differentiable
-/// at `x = 0`, but a boundary point with `x = 0` needs `g = y^α z^{1−α} = 0`,
-/// which means `y = 0` or `z = 0` — already refused above. With `y, z > ε` the
-/// two sheets `x = ±g` are each smooth and never meet. A guard here would be
-/// unreachable code that reads like coverage, which is worse than no guard:
-/// see `the_power_cones_x_kink_is_not_on_the_facet`, which asserts the
-/// geometry rather than the branch.
-///
-/// With `g = y^α z^{1−α}`,
-///
-/// ```text
-///   ∇φ  = (−sign x,  α g / y,  (1−α) g / z)
-///   ∇²φ = −α(1−α) g · v vᵀ,   v = (0, 1/y, −1/z)
-/// ```
-///
-/// Rank one for the same reason the exponential cone's is: `g` is a geometric
-/// mean, homogeneous of degree one, so its Hessian annihilates the ray through
-/// the point.
-#[allow(clippy::too_many_arguments)]
-fn power_face(
-    block: usize,
-    alpha: f64,
-    s: &[f64],
-    z: &[f64],
-    g_rows: &[Vec<(usize, f64)>],
-    primal_scale: f64,
-    dual_scale: f64,
-) -> Result<ConeBlockFace, ConeError> {
-    let (sx, sy, sz) = (s[0], s[1], s[2]);
-    let eps = FACET_ACTIVE_REL * primal_scale;
-    if sy <= eps || sz <= eps {
-        return Err(ConeError::new(
-            block,
-            "the slack sits on the power cone's y = 0 or z = 0 face, where the boundary \
-             is not a smooth facet and has no single normal",
-        ));
-    }
-    let g = sy.powf(alpha) * sz.powf(1.0 - alpha);
-    let phi = g - sx.abs();
-    if phi > eps {
-        return interior_face(block, s, z, primal_scale, dual_scale);
-    }
-    if phi < -eps {
-        return Err(ConeError::new(
-            block,
-            "the slack lies outside the cone beyond the solve tolerance, so the \
-             block has no face to differentiate along",
-        ));
-    }
-    if dual_has_collapsed(z, dual_scale) {
-        return Err(ConeError::new(
-            block,
-            "the slack is on the cone boundary with a collapsed dual — the conic \
-             analogue of a weakly active row, where dx/db is two-valued",
-        ));
-    }
-    let k = alpha * (1.0 - alpha) * g;
-    let facet = SmoothFacet {
-        grad: vec![-sx.signum(), alpha * g / sy, (1.0 - alpha) * g / sz],
-        hess_factors: vec![(k, vec![0.0, 1.0 / sy, -1.0 / sz])],
-    };
-    smooth_facet_face(block, &facet, z, g_rows)
 }
 
 /// The `(x,x)` Hessian a second-order block on its boundary contributes, as
@@ -1470,22 +1272,18 @@ pub struct QpSensitivity {
     weakly_active_ineq: Vec<usize>,
     /// Variables whose bound is weakly active.
     weakly_active_bound_vars: Vec<usize>,
-    /// Lower-triangle KKT pattern (1-based), shared by the factored
-    /// (regularized) matrix and the unregularized values below.
-    kkt_airn: Vec<Index>,
-    kkt_ajcn: Vec<Index>,
-    /// Unregularized KKT values (the `δ`-free matrix) for the refinement
-    /// residual — see [`solve_refined`] (gh #284).
-    kkt_vals_true: Vec<f64>,
+    /// The assembled, equilibrated KKT behind [`Self::fact`]. A release starts
+    /// from these values.
+    kkt: Rc<Kkt>,
     /// Hager 1-norm estimate of `κ₁` of the factored KKT (gh #284).
     kkt_cond_estimate: f64,
     /// Relative KKT residual of the most recent parametric step, or `None`
     /// before any step has been taken (gh #284).
     last_residual: Option<f64>,
+    /// Relative residual of the step [`trial_step_residual`] took at build.
+    trial_residual: f64,
     /// Reusable iterative-refinement buffers.
     ir_scratch: IrScratch,
-    /// Factored (regularized) KKT values; a release starts from these.
-    kkt_vals_reg: Rc<Vec<f64>>,
     /// Per active row (inequality rows then bound rows), the value slots a
     /// release neutralizes.
     release_slots: Rc<Vec<(Vec<usize>, usize)>>,
@@ -1519,149 +1317,240 @@ pub struct QpSensitivity {
 /// is the one users hit.
 const WEAK_ACTIVE_REL: f64 = 1e-3;
 
-/// Per-row dual yardsticks for the weak-activity screen (gh#989).
+/// The active set and the weakly active constraints of a solution, as
+/// [`read_activity`] reads them.
+struct Activity {
+    /// Active orthant rows of `G`, ascending.
+    active_ineq: Vec<usize>,
+    /// Active variable bounds as `(variable, is_lower)`, at most one per
+    /// variable.
+    active_bounds: Vec<(usize, bool)>,
+    weakly_active_ineq: Vec<usize>,
+    weakly_active_bound_vars: Vec<usize>,
+}
+
+/// Read which orthant rows and variable bounds hold `sol`, and which do so only
+/// weakly.
 ///
-/// A row is weakly active when it binds in the primal **and its multiplier is
-/// negligible next to the other forces acting at the columns it touches**. The
-/// yardstick is local, not a global max: the first gh#989 fix took the max of
-/// every inequality-side multiplier, so one large `z` (a bound `x₀ ≥ 0` with
-/// `z = 1e4`) lifted the threshold for every other row (`x₁ ≥ 1` with `z = 1`
-/// was flagged weak), and on a conic build the cone-block duals set the orthant
-/// threshold.
+/// # Active
 ///
-/// For each column `j` the *force scale* is
+/// [`crate::held`]: complementarity decides, and where it cannot tell, a step
+/// towards it; never the size of the multiplier on its own. A bound contributes one row per variable, oriented by which side
+/// is active: `−eⱼᵀ` for a lower bound, `+eⱼᵀ` for an upper one (see
+/// [`assemble_kkt`]). A fixed variable (`lb == ub`) is active whatever its
+/// multiplier; it gets one row, and the larger multiplier decides the
+/// orientation, which is the side the solve actually leaned on.
+///
+/// # Weakly active (gh #219, gh #989)
+///
+/// Binding in the primal *and* negligible in the dual, i.e. non-strict
+/// complementarity. Classical post-optimal sensitivity (Fiacco) assumes this
+/// never happens; where it does, the perturbation changes the active set and
+/// `dx/db` is a one-sided derivative with another, equally valid, value on the
+/// other side. A constraint is reported when either
+///
+/// * the step splits its complementarity pair between slack and multiplier,
+///   which is a kink at the resolution the solve reached; or
+/// * it binds, and its multiplier is at most [`WEAK_ACTIVE_REL`] of the forces
+///   at the columns it touches ([`weak_scales`]).
+///
+/// The yardstick in the second is local, not a global max: the first gh#989
+/// fix took the max of every inequality-side multiplier, so one large `z` (a
+/// bound `x₀ ≥ 0` with `z = 1e4`) lifted the threshold for every other row
+/// (`x₁ ≥ 1` with `z = 1` was flagged weak), and on a conic build the
+/// cone-block duals set the orthant threshold. Both tests are invariant to the
+/// units of the variables, the rows and the objective. Only where the step has
+/// nothing to say (a multiplier that is exactly zero, as an active-set solve
+/// returns) is the slack compared with the lengths of its own columns instead.
+#[allow(clippy::too_many_arguments)]
+fn read_activity(
+    prob: &QpProblem,
+    sol: &QpSolution,
+    gx: &[f64],
+    g_rows: &[Vec<(usize, f64)>],
+    orthant_rows: &[usize],
+    active_tol: f64,
+    shares: Option<Shares>,
+) -> Activity {
+    let n = prob.n;
+    let mut is_orthant = vec![false; prob.m_ineq()];
+    for &i in orthant_rows {
+        is_orthant[i] = true;
+    }
+    // The forces a multiplier is measured against. Only orthant rows feed the
+    // `Gᵀz` term, so a cone block's duals never set an orthant threshold.
+    let forces = column_forces(prob, sol, Some(&is_orthant));
+    let (weak_forces, lengths) = weak_scales(prob, sol, &forces);
+
+    let fixed = |j: usize| prob.lb_of(j) == prob.ub_of(j);
+    let active_ineq: Vec<usize> = orthant_rows
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let z_rel = relative_row_force(&g_rows[i], &forces, sol.z[i]);
+            let extent = row_extent(&g_rows[i], prob.h[i], &sol.x);
+            let s_rel = relative(prob.h[i] - gx[i], extent);
+            is_held(z_rel, s_rel, active_tol, shares.as_ref().map(|s| s.rows[i]))
+        })
+        .collect();
+    let active_bounds: Vec<(usize, bool)> = (0..n)
+        .filter(|&j| {
+            let held = |z: f64, slack: f64, bound: f64, share: Option<f64>| {
+                let s_rel = relative(slack, bound.abs().max(sol.x[j].abs()));
+                is_held(relative(z, forces[j]), s_rel, active_tol, share)
+            };
+            let (x, lb, ub) = (sol.x[j], prob.lb_of(j), prob.ub_of(j));
+            fixed(j)
+                || held(sol.z_lb[j], x - lb, lb, shares.as_ref().map(|s| s.lower[j]))
+                || held(sol.z_ub[j], ub - x, ub, shares.as_ref().map(|s| s.upper[j]))
+        })
+        .map(|j| (j, sol.z_lb[j] >= sol.z_ub[j]))
+        .collect();
+
+    // A share that reads neither slack nor kink says the constraint binds. With
+    // no share to read, the slack has to.
+    let weak = |share: Option<f64>, slack: f64, extent: f64, negligible: bool| {
+        weak_by_share(share).unwrap_or_else(|| {
+            let binding =
+                share.is_some_and(|t| !t.is_nan()) || slack.abs() <= WEAK_ACTIVE_REL * extent;
+            binding && negligible
+        })
+    };
+    let weakly_active_ineq: Vec<usize> = orthant_rows
+        .iter()
+        .copied()
+        .filter(|&i| {
+            weak(
+                shares.as_ref().map(|s| s.rows[i]),
+                prob.h[i] - gx[i],
+                row_extent(&g_rows[i], prob.h[i], &lengths),
+                row_dual_is_negligible(g_rows, &weak_forces, &sol.z, i),
+            )
+        })
+        .collect();
+    let weakly_active_bound_vars: Vec<usize> = (0..n)
+        .filter(|&j| {
+            // `lb`/`ub` may be empty (= unbounded), and a "present" bound is
+            // one inside the `BOUND_INF` sentinel band, matching
+            // `QpProblem::has_bounds`.
+            let (lb, ub) = (prob.lb_of(j), prob.ub_of(j));
+            let dual_zero = WEAK_ACTIVE_REL * weak_forces[j];
+            let lower = shares.as_ref().map(|s| s.lower[j]);
+            let upper = shares.as_ref().map(|s| s.upper[j]);
+            let extent = |bound: f64| lengths[j].max(bound.abs());
+            (lb > -BOUND_INF && weak(lower, sol.x[j] - lb, extent(lb), sol.z_lb[j] <= dual_zero))
+                || (ub < BOUND_INF
+                    && weak(upper, ub - sol.x[j], extent(ub), sol.z_ub[j] <= dual_zero))
+        })
+        .collect();
+
+    Activity {
+        active_ineq,
+        active_bounds,
+        weakly_active_ineq,
+        weakly_active_bound_vars,
+    }
+}
+
+/// The yardsticks a multiplier and a slack are negligible against (gh#989): for
+/// column `j`
 ///
 /// ```text
-/// T_j = max( |c_j|, |(Px)_j|, ‖P[:,j]‖∞·max(‖x‖∞, 1), |(Aᵀy)_j|,
-///            Σ_{orthant rows k} |G_kj|·z_k, z_lb_j, z_ub_j )
+/// T_j = max( forces_j, √(P_jj·E) ),   L_j = max( |x_j|, √(E/P_jj) ),
+/// E = Σ |P_jk x_j x_k| + Σ |c_j x_j|
 /// ```
 ///
-/// — every term of the stationarity equation at that column (the curvature
-/// term so that a fully degenerate model, where every force collapses to
-/// `O(√μ)`, still has a yardstick). Then
-///
-/// * inequality row `i` is weakly active iff its slack is below
-///   `WEAK_ACTIVE_REL` of the primal scale and
-///   `z_i·‖G_i‖∞ ≤ WEAK_ACTIVE_REL · max_{j ∈ supp(G_i)} T_j`;
-/// * the bound on `x_j` is weakly active iff `x_j` sits on it (within
-///   `WEAK_ACTIVE_REL·max(‖x‖∞, 1)`) and its multiplier is
-///   `≤ WEAK_ACTIVE_REL · T_j`.
-///
-/// Every term scales with the objective, so the screen is invariant to
-/// rescaling it; `z_i·‖G_i‖∞` is invariant to rescaling row `i`. Only orthant
-/// rows (`orthant`, or every row when `None`) contribute to the `Gᵀz` term, so
-/// a cone block's duals never set an orthant row's threshold.
-fn weak_force_scales(prob: &QpProblem, sol: &QpSolution, orthant: Option<&[bool]>) -> Vec<f64> {
-    let n = prob.n;
-    let inf_norm = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    let x_scale = inf_norm(&sol.x).max(1.0);
-    let mut t: Vec<f64> = (0..n)
-        .map(|j| prob.c.get(j).copied().unwrap_or(0.0).abs())
-        .collect();
-    let mut px = vec![0.0; n];
-    prob.p_mul_add(&sol.x, &mut px);
-    let mut pcol = vec![0.0_f64; n];
-    for tr in &prob.p_lower {
-        let a = tr.val.abs();
-        pcol[tr.col] = pcol[tr.col].max(a);
-        pcol[tr.row] = pcol[tr.row].max(a);
-    }
-    let mut aty = vec![0.0; n];
-    if !sol.y.is_empty() {
-        prob.at_mul_add(&sol.y, &mut aty);
-    }
-    let mut gz = vec![0.0_f64; n];
-    for tr in &prob.g {
-        if orthant.is_none_or(|o| o.get(tr.row).copied().unwrap_or(false)) {
-            gz[tr.col] += tr.val.abs() * sol.z.get(tr.row).copied().unwrap_or(0.0).abs();
+/// `forces` is [`column_forces`], every term of the stationarity equation at
+/// that column. The second term is the force the objective's curvature exerts
+/// over the distance that costs `E`, the size of the objective's own terms, so
+/// that a column whose forces cancel still has a yardstick, and `L_j` counts that
+/// distance, for a column whose value is zero. `T_j` transforms like a force on
+/// `x_j` under any change of units, and `L_j` like `x_j`.
+fn weak_scales(prob: &QpProblem, sol: &QpSolution, forces: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let mut energy: f64 = prob.c.iter().zip(&sol.x).map(|(c, x)| (c * x).abs()).sum();
+    let mut diag = vec![0.0_f64; prob.n];
+    for t in &prob.p_lower {
+        energy += (t.val * sol.x[t.row] * sol.x[t.col]).abs();
+        if t.row == t.col {
+            diag[t.row] += t.val;
         }
     }
-    for j in 0..n {
-        t[j] = t[j]
-            .max(px[j].abs())
-            .max(pcol[j] * x_scale)
-            .max(aty[j].abs())
-            .max(gz[j])
-            .max(sol.z_lb.get(j).copied().unwrap_or(0.0).abs())
-            .max(sol.z_ub.get(j).copied().unwrap_or(0.0).abs());
-    }
-    t
+    let force = forces
+        .iter()
+        .zip(&diag)
+        .map(|(&f, &d)| f.max((d.max(0.0) * energy).sqrt()))
+        .collect();
+    let length = sol
+        .x
+        .iter()
+        .zip(&diag)
+        .map(|(&x, &d)| {
+            let reach = if d > 0.0 { (energy / d).sqrt() } else { 0.0 };
+            x.abs().max(reach)
+        })
+        .collect();
+    (force, length)
 }
 
 /// Whether inequality row `i`'s multiplier is negligible against the force
-/// scale at its own columns (see [`weak_force_scales`]).
+/// scale at its own columns (see [`weak_scales`]).
 fn row_dual_is_negligible(rows: &[Vec<(usize, f64)>], t: &[f64], z: &[f64], i: usize) -> bool {
-    let row = &rows[i];
-    let g_norm = row.iter().fold(0.0_f64, |m, &(_, v)| m.max(v.abs()));
-    let local = row.iter().fold(0.0_f64, |m, &(j, _)| m.max(t[j]));
-    z[i] * g_norm <= WEAK_ACTIVE_REL * local
+    relative_row_force(&rows[i], t, z[i]) <= WEAK_ACTIVE_REL
 }
 
-/// Relative margin for the orthant guard's three row-wise tests
-/// ([`SensError::NotOrthantComplementary`]).
+/// Margin for the orthant guard's two sign tests
+/// ([`SensError::NotOrthantComplementary`]), on the ratios
+/// [`Scales::relative`] returns.
 ///
-/// Deliberately loose. The guard separates two *categorically* different
-/// inputs, not two nearby numbers: a converged orthant row has `sᵢ·zᵢ ≈ μ`,
-/// which is at round-off relative to `‖s‖∞·‖z‖∞`, while a second-order-cone
-/// row on its boundary has `s₀z₀ = c·s₀²`, which is `O(1)` on the same scale.
+/// A sign is what tells a conic solution. Over a block `⟨s, z⟩ = 0`, so if no
+/// `sᵢ` and no `zᵢ` were negative every product would vanish and the point would
+/// be a solution of the orthant problem too.
 ///
 /// # The measured populations on each side
 ///
-/// Worst row of each fixture, as the ratio this constant is compared against:
+/// The larger of `−s` and `−z` over the rows of each problem:
 ///
-/// | fixture | `|sᵢzᵢ| / (‖s‖∞‖z‖∞)` | `max(−zᵢ) / ‖z‖∞` | verdict |
-/// |---|---|---|---|
-/// | `SecondOrder(3)` through `solve_socp_ipm` | **1.3e-1** | **1.2e-1** | must refuse |
-/// | convex QP, one active inequality | 1.7e-9 | 0 | must accept |
-/// | weakly-active (non-strictly-complementary) QP | 6.5e-9 | 0 | must accept |
+/// | population | ratio | verdict |
+/// |---|---|---|
+/// | the conic fixtures of `tests/conic_sens_units.rs`, in 11 unit systems each | `≥ 4.7e-2`, the same in every system | must refuse |
+/// | 24 000 random LPs and QPs at `tol` `1e-6` and `1e-8`, rows, variables and objective in units up to 12 decades apart | `≤ 1.4e-2` for all but two, at `3.7e-2` and `5.2e-2` | must accept |
 ///
-/// The gap is **7.9 orders wide** and `1e-4` sits near its centre — about five
-/// orders below anything that must be refused and about five above anything
-/// that must be accepted. The weakly-active row is the one worth checking,
-/// since non-strict complementarity is the accept-side case that comes closest
-/// to the boundary, and it is still five orders clear.
-///
-/// The asymmetry is deliberate: a false *positive* is the failure that would
-/// matter, because this guard sits on the path of every convex sensitivity
-/// build, so the threshold is placed far from the accept side.
-const ORTHANT_GUARD_REL: f64 = 1e-4;
+/// Nearly all of the second are far below it. The tail is there because the
+/// solver's tolerance is absolute, so in small units it can stop at a point that
+/// violates a row by a visible part of its terms. The two that are refused do so
+/// by 4% and 5%. A false refusal is the failure that would matter more, because
+/// this guard is on the path of every convex sensitivity build.
+const ORTHANT_GUARD_REL: f64 = 2e-2;
+
+/// How much of the objective a row's `sᵢzᵢ` may be before the point is refused
+/// as no optimum of anything. This does not look for cones, which the signs
+/// find, so it is loose: on the random problems above it reaches `9.6e-2`, on
+/// solves that stopped at that gap in small units.
+const NOT_AN_OPTIMUM_REL: f64 = 0.3;
 
 /// Above this 1-norm condition estimate of the factored KKT the parametric
 /// step is reported [`ill_conditioned`](QpSensitivity::ill_conditioned).
 ///
-/// Calibrated against gh #284's near-LICQ sweep. With the static `δ = 1e-10`
-/// flooring the smallest KKT singular value, `κ₁` saturates near `1e16` on a
-/// numerically singular KKT while the genuinely well-conditioned sensitivity
-/// cases sit at `κ₁ ≈ 3–8e9`. Iterative refinement (see the module doc)
-/// recovers a correct `dx/db` up to `κ₁ ≈ 6e13`; past that the information is
-/// below the double-precision floor and refinement cannot help. The threshold
-/// sits in the wide gap between those regimes, so it fires exactly on the
-/// unrecoverable cases and stays quiet on every case refinement rescues — no
-/// false alarm on the well-conditioned equality-only or active-set paths.
-///
-/// This condition estimate is a *build-time* screen, and by itself it has a
-/// blind spot: it is the `κ₁` of the **regularized** factor, whose smallest
-/// singular value is floored at `δ`, so on a *well-scaled* `P` (e.g. `P = I`,
-/// `‖K‖₁ ≈ O(1)`) it saturates near `‖K‖₁ / δ ≈ 3e10` no matter how nearly
-/// parallel the active rows become — never reaching this threshold even when
-/// the true KKT is numerically singular (gh #328). The per-step residual gate
-/// below closes that gap.
+/// The estimate is of the *equilibrated, regularized* matrix (see [`Kkt`]), so
+/// it does not depend on units, and its smallest singular value is floored at
+/// `δ`: at the default `δ = 1e-10` it saturates near `3e10` however singular
+/// the true KKT is (gh #328), and this threshold can only be passed with a
+/// smaller [`QpOptions::reg`]. The signal that covers the default is the
+/// residual one below.
 const KKT_ILL_CONDITIONED_THRESHOLD: f64 = 1e14;
 
 /// Relative KKT residual above which the most recent parametric step is treated
 /// as *unreliable*, so [`ill_conditioned`](QpSensitivity::ill_conditioned)
 /// fires on it (gh #328).
 ///
-/// This is the companion signal to the build-time condition estimate and covers
-/// its blind spot. When the active-constraint Jacobian is near-LICQ but `P` is
-/// well scaled, the saturating [`KKT_ILL_CONDITIONED_THRESHOLD`] never trips,
-/// yet iterative refinement against the true (`δ`-free) KKT *cannot* solve the
-/// step — it stalls at a large relative residual (`≈ 3e-2` at `κ(A) ≈ 2e5`,
-/// `≈ 0.25` at `κ(A) ≈ 2e7`). A well-solved step, by contrast, refines to
-/// round-off (`≲ 1e-8`). The two regimes are separated by many orders of
-/// magnitude, so this threshold sits comfortably in the gap: it flags exactly
-/// the steps whose returned `dx/db` does not satisfy the true KKT, and stays
-/// quiet on every accurately recovered step.
+/// Iterative refinement against the true (`δ`-free) KKT *cannot* solve a step
+/// the active set does not determine — it stalls at a large relative residual
+/// (`≈ 3e-2` at `κ(A) ≈ 2e5`, `≈ 0.25` at `κ(A) ≈ 2e7`). A well-solved step, by
+/// contrast, refines to round-off (`≲ 1e-8`). The two regimes are separated by
+/// many orders of magnitude, so this threshold sits comfortably in the gap: it
+/// flags exactly the steps whose returned `dx/db` does not satisfy the true
+/// KKT, and stays quiet on every accurately recovered step. Before any step is
+/// taken the residual is that of [`trial_step_residual`].
 const STEP_UNRELIABLE_RESIDUAL: f64 = 1e-6;
 
 /// Iterative-refinement passes for a parametric step (mirrors the HSDE
@@ -1689,6 +1578,23 @@ const HAGER_ITERS: usize = 5;
 
 fn inf_norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
+}
+
+/// Relative residual of a refined step for a `db` with no special direction:
+/// about one per row in the equilibrated units, of alternating sign and unequal
+/// size, so that near-parallel rows are asked to move apart. Zero without
+/// equality rows, `∞` if the solve fails.
+fn trial_step_residual(fact: &mut Factorization, kkt: &Kkt, n: usize, m_eq: usize) -> f64 {
+    let mut rhs = vec![0.0; kkt.dim()];
+    for i in 0..m_eq {
+        let size = 0.5 + ((i + 1) as f64 * 0.618_033_988_749_895).fract();
+        let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+        rhs[n + i] = sign * size / kkt.pattern.scale[n + i];
+    }
+    if m_eq == 0 {
+        return 0.0;
+    }
+    solve_refined(fact, kkt, &mut rhs, &mut IrScratch::default()).unwrap_or(f64::INFINITY)
 }
 
 /// Symmetric matvec `y ← K x` for lower-triangle KKT triplets (`airn`/`ajcn`
@@ -1772,34 +1678,183 @@ fn estimate_inv_norm1(fact: &mut Factorization, dim: usize) -> f64 {
     est
 }
 
-/// Solve `K u = rhs` against the cached (regularized) factor, then refine `u`
-/// against the **unregularized** KKT triplets `(airn, ajcn, vals_true)` to
-/// strip the `O(δ)` regularization bias. Overwrites `rhs` with `u` and returns
-/// the final **relative** residual `‖rhs₀ − K u‖∞ / ‖rhs₀‖∞` — the reliability
-/// signal a caller reads back as
-/// [`last_step_residual`](QpSensitivity::last_step_residual).
+/// The active-set KKT as it is factored: the lower triangle in the 1-based
+/// triplet form [`Factorization`] takes, equilibrated.
 ///
-/// The residual is normalized by `‖rhs₀‖∞` (not `1 + ‖rhs₀‖∞`) so it is a true
-/// *relative* residual, invariant to the magnitude of the perturbation. The
-/// `1 +` floor of the earlier form (gh #284) silently masked a failed solve
-/// whenever the perturbation was small: a step scaled by e.g. `1e-6` shrank
-/// both `‖r‖` and `‖rhs₀‖` by `1e-6`, but the `1 +` left the denominator at
-/// `≈ 1`, so a fully over-damped step (true relative residual `≈ 0.25`) read
-/// back as `≈ 2.5e-7` — small enough to look solved (gh #328).
-/// The assembled lower triangle of the active-set KKT, in the 1-based triplet
-/// form [`Factorization`] takes.
+/// # Why it is equilibrated
 ///
-/// `vals_reg` is what gets factored (the `δ`-stabilized, indefinite matrix);
-/// `vals_true` is the same pattern with the regularization removed and is what
-/// iterative refinement measures its residual against (gh #284). They share one
-/// sparsity pattern by construction, which is what lets a release re-use the
+/// The `±δ` that stabilizes the factor is a fixed number, so it means whatever
+/// the units of the diagonal it lands on make it mean. With `x` written in
+/// units a million times larger, `P` grows by `1e12` and a bound row's own
+/// curvature `eⱼᵀP⁻¹eⱼ` falls to `1e-12`, two orders *below* `δ = 1e-10`: the
+/// factor then held the bound by a spring softer than the objective, and
+/// refinement, which contracts by the same ratio, could not repair it.
+///
+/// `δ` has to be small against the curvature of `x`, and against the curvature
+/// `B P⁻¹ Bᵀ` a constraint row acquires when `x` is eliminated. So `S` brings
+/// the largest entry of every row to one (Ruiz), and then balances the
+/// objective block against the constraint block with one factor, which the
+/// first step cannot see: with `B` of order one and `P` of order `1e-12` every
+/// row already has a unit entry, and the whole objective is two orders below
+/// `δ`. Over random KKTs with every variable and row in its own unit, spread
+/// over twelve decades, the smallest eigenvalue of `S·K·S` stays above `1e-8`.
+///
+/// The factors are powers of two, so scaling is exact and a KKT already of
+/// order one is factored as it stands.
+#[derive(Clone)]
+struct Kkt {
+    pattern: Rc<KktPattern>,
+    /// `S·K·S`, unregularized: what refinement measures its residual against
+    /// (gh #284).
+    vals_true: Vec<f64>,
+    /// The same with `±δ` on the diagonal: what is factored.
+    vals_reg: Vec<f64>,
+}
+
+/// The part of [`Kkt`] a release leaves alone, which is what lets it re-use the
 /// symbolic factor.
 struct KktPattern {
     airn: Vec<Index>,
     ajcn: Vec<Index>,
-    vals_true: Vec<f64>,
-    vals_reg: Vec<f64>,
+    /// `S`, per row.
+    scale: Vec<f64>,
+}
+
+impl Kkt {
+    /// Equilibrate and regularize the lower triangle in `entries`, every
+    /// diagonal included. Rows below `n` are primal and take `+reg`, the rest
+    /// `−reg`. `None` when the entries are out of range.
+    fn new(
+        dim: usize,
+        n: usize,
+        entries: &BTreeMap<(usize, usize), f64>,
+        reg: f64,
+    ) -> Option<Self> {
+        let mut vals_true: Vec<f64> = entries.values().copied().collect();
+        let mut scale = vec![1.0_f64; dim];
+        // The power of two nearest `1/√b`.
+        let root = |b: f64| {
+            if b > 0.0 {
+                (-0.5 * b.log2()).round().exp2()
+            } else {
+                1.0
+            }
+        };
+        let mut apply = |step: &[f64], vals: &mut [f64]| {
+            for (&(r, c), v) in entries.keys().zip(vals.iter_mut()) {
+                *v *= step[r] * step[c];
+            }
+            for (s, d) in scale.iter_mut().zip(step) {
+                *s *= d;
+            }
+        };
+        for _ in 0..EQUILIBRATION_PASSES {
+            let mut big = vec![0.0_f64; dim];
+            for (&(r, c), v) in entries.keys().zip(&vals_true) {
+                big[r] = big[r].max(v.abs());
+                big[c] = big[c].max(v.abs());
+            }
+            let step: Vec<f64> = big.iter().map(|&b| root(b)).collect();
+            if step.iter().all(|&s| s == 1.0) {
+                break;
+            }
+            apply(&step, &mut vals_true);
+        }
+        // Each connected part has a balance of its own. One factor for all of
+        // them is set by a column nothing constrains, which the passes above
+        // already brought to one, and leaves the others where they were.
+        let part = connected_parts(dim, entries.keys().copied());
+        let mut curvature = vec![0.0_f64; dim];
+        for (&(r, _), v) in entries.keys().zip(&vals_true) {
+            if r < n {
+                curvature[part[r]] = curvature[part[r]].max(v.abs());
+            }
+        }
+        let step: Vec<f64> = (0..dim)
+            .map(|i| {
+                let balance = root(curvature[part[i]]);
+                if i < n { balance } else { 1.0 / balance }
+            })
+            .collect();
+        apply(&step, &mut vals_true);
+        if vals_true.iter().chain(&scale).any(|v| !v.is_finite()) {
+            return None;
+        }
+        let vals_reg = entries
+            .keys()
+            .zip(&vals_true)
+            .map(|(&(r, c), &v)| match (r == c, r < n) {
+                (true, true) => v + reg,
+                (true, false) => v - reg,
+                _ => v,
+            })
+            .collect();
+        Some(Self {
+            pattern: Rc::new(KktPattern {
+                airn: entries.keys().map(|&(r, _)| (r + 1) as Index).collect(),
+                ajcn: entries.keys().map(|&(_, c)| (c + 1) as Index).collect(),
+                scale,
+            }),
+            vals_true,
+            vals_reg,
+        })
+    }
+
+    fn dim(&self) -> usize {
+        self.pattern.scale.len()
+    }
+
+    fn factor(
+        &self,
+        backend: Box<dyn SparseSymLinearSolverInterface>,
+    ) -> Result<Factorization, SensError> {
+        Factorization::new(
+            self.dim() as Index,
+            self.pattern.airn.clone(),
+            self.pattern.ajcn.clone(),
+            self.vals_reg.clone(),
+            backend,
+        )
+        .map_err(|_| SensError::FactorizationFailed)
+    }
+}
+
+/// A label for each index, the same for two indices an entry links, directly or
+/// through others.
+fn connected_parts(dim: usize, entries: impl Iterator<Item = (usize, usize)>) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..dim).collect();
+    for (r, c) in entries {
+        let (a, b) = (root(&mut parent, r), root(&mut parent, c));
+        parent[a.max(b)] = a.min(b);
+    }
+    (0..dim).map(|i| root(&mut parent, i)).collect()
+}
+
+/// Passes of max-norm (Ruiz) equilibration. Each halves the spread of the
+/// entries in decades, so ten bring any spread met in practice down to one.
+const EQUILIBRATION_PASSES: usize = 10;
+
+/// Assemble the lower triangle in `entries`, factor it and solve once. Returns
+/// the solution and its relative residual.
+pub(crate) fn solve_symmetric_once(
     dim: usize,
+    n: usize,
+    entries: &BTreeMap<(usize, usize), f64>,
+    reg: f64,
+    mut rhs: Vec<f64>,
+    backend: Box<dyn SparseSymLinearSolverInterface>,
+) -> Option<(Vec<f64>, f64)> {
+    let kkt = Kkt::new(dim, n, entries, reg)?;
+    let mut fact = kkt.factor(backend).ok()?;
+    let residual = solve_refined(&mut fact, &kkt, &mut rhs, &mut IrScratch::default()).ok()?;
+    Some((rhs, residual))
 }
 
 /// Assemble the active-set KKT
@@ -1812,7 +1867,8 @@ struct KktPattern {
 ///
 /// `B_a` stacks the active inequality rows of `G` then one row per active
 /// variable bound, in the order given. Every diagonal slot is materialized
-/// (even where `P` is zero) so `vals_true` and `vals_reg` share one pattern.
+/// (even where `P` is zero) so the factored and the unregularized values share
+/// one pattern.
 ///
 /// # `H` is `P` plus the active set's own curvature
 ///
@@ -1849,72 +1905,44 @@ fn assemble_kkt(
     active_bounds: &[(usize, bool)],
     curvature: &[(usize, usize, f64)],
     reg: f64,
-) -> KktPattern {
+) -> Option<Kkt> {
     let n = prob.n;
     let m_eq = prob.m_eq();
     let n_active = active_rows.len() + active_bounds.len();
     let dim = n + m_eq + n_active;
 
-    let mut entries: BTreeMap<(usize, usize), (f64, f64)> = BTreeMap::new();
-    let mut add = |r: usize, c: usize, v: f64, reg_off: f64| {
-        let (r, c) = if r >= c { (r, c) } else { (c, r) };
-        let e = entries.entry((r, c)).or_insert((0.0, 0.0));
-        e.0 += v;
-        e.1 += reg_off;
+    let mut entries: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    let mut add = |r: usize, c: usize, v: f64| {
+        *entries.entry((r.max(c), r.min(c))).or_insert(0.0) += v;
     };
 
-    // (x,x): P plus the active set's curvature, with +δ on the diagonal for
-    // the factor only.
+    // (x,x): P plus the active set's curvature.
     for t in &prob.p_lower {
-        add(t.row, t.col, t.val, 0.0);
+        add(t.row, t.col, t.val);
     }
     for &(r, c, v) in curvature {
         debug_assert!(r >= c, "curvature triplets are the lower triangle");
-        add(r, c, v, 0.0);
+        add(r, c, v);
     }
-    for i in 0..n {
-        add(i, i, 0.0, reg);
-    }
-    // (y,x): A; (y,y): −δI (factor only).
+    // (y,x): A.
     for t in &prob.a {
-        add(n + t.row, t.col, t.val, 0.0);
-    }
-    for i in 0..m_eq {
-        add(n + i, n + i, 0.0, -reg);
+        add(n + t.row, t.col, t.val);
     }
     // Active-row block `B_a`: active inequality rows, then active bound rows.
     let abase = n + m_eq;
     for (k, row) in active_rows.iter().enumerate() {
         for &(col, val) in row {
-            add(abase + k, col, val, 0.0);
+            add(abase + k, col, val);
         }
     }
     for (k, &(j, is_lower)) in active_bounds.iter().enumerate() {
         let sign = if is_lower { -1.0 } else { 1.0 };
-        add(abase + active_rows.len() + k, j, sign, 0.0);
+        add(abase + active_rows.len() + k, j, sign);
     }
-    for k in 0..n_active {
-        add(abase + k, abase + k, 0.0, -reg);
+    for i in 0..dim {
+        add(i, i, 0.0);
     }
-
-    let nnz = entries.len();
-    let mut airn = Vec::with_capacity(nnz);
-    let mut ajcn = Vec::with_capacity(nnz);
-    let mut vals_true = Vec::with_capacity(nnz);
-    let mut vals_reg = Vec::with_capacity(nnz);
-    for ((r, c), (v_true, v_reg_off)) in entries {
-        airn.push((r + 1) as Index);
-        ajcn.push((c + 1) as Index);
-        vals_true.push(v_true);
-        vals_reg.push(v_true + v_reg_off);
-    }
-    KktPattern {
-        airn,
-        ajcn,
-        vals_true,
-        vals_reg,
-        dim,
-    }
+    Kkt::new(dim, n, &entries, reg)
 }
 
 /// For each **active row** — the inequality rows first, then the bound rows,
@@ -1994,16 +2022,36 @@ impl IrScratch {
     }
 }
 
+/// Solve `K u = rhs` against the cached (regularized) factor, then refine `u`
+/// against the **unregularized** KKT to
+/// strip the `O(δ)` regularization bias. Overwrites `rhs` with `u` and returns
+/// the final **relative** residual `‖rhs₀ − K u‖∞ / ‖rhs₀‖∞` — the reliability
+/// signal a caller reads back as
+/// [`last_step_residual`](QpSensitivity::last_step_residual).
+///
+/// The residual is normalized by `‖rhs₀‖∞` (not `1 + ‖rhs₀‖∞`) so it is a true
+/// *relative* residual, invariant to the magnitude of the perturbation. The
+/// `1 +` floor of the earlier form (gh #284) silently masked a failed solve
+/// whenever the perturbation was small: a step scaled by e.g. `1e-6` shrank
+/// both `‖r‖` and `‖rhs₀‖` by `1e-6`, but the `1 +` left the denominator at
+/// `≈ 1`, so a fully over-damped step (true relative residual `≈ 0.25`) read
+/// back as `≈ 2.5e-7` — small enough to look solved (gh #328).
+///
+/// `rhs` and `u` are in the KKT's own units; the solve and the residual are in
+/// the equilibrated ones, so the residual does not depend on which units the
+/// problem was written in.
 fn solve_refined(
     fact: &mut Factorization,
-    airn: &[Index],
-    ajcn: &[Index],
-    vals_true: &[f64],
+    kkt: &Kkt,
     rhs: &mut [f64],
     scratch: &mut IrScratch,
 ) -> Result<f64, ()> {
+    let KktPattern { airn, ajcn, scale } = &*kkt.pattern;
     let dim = rhs.len();
     scratch.ready(dim);
+    for (v, s) in rhs.iter_mut().zip(scale) {
+        *v *= s;
+    }
     let b = &mut scratch.b;
     b.copy_from_slice(rhs);
     let b = &*b;
@@ -2017,7 +2065,7 @@ fn solve_refined(
     let r = &mut scratch.r;
     let mut res = f64::INFINITY;
     for _ in 0..IR_MAX_PASSES {
-        kkt_matvec(airn, ajcn, vals_true, rhs, r);
+        kkt_matvec(airn, ajcn, &kkt.vals_true, rhs, r);
         for k in 0..dim {
             r[k] = b[k] - r[k];
         }
@@ -2035,17 +2083,23 @@ fn solve_refined(
             rhs[k] += r[k];
         }
     }
+    for (v, s) in rhs.iter_mut().zip(scale) {
+        *v *= s;
+    }
     Ok(res)
 }
 
 impl QpSensitivity {
     /// Build the active-set sensitivity for `sol` (a solution of `prob`).
     ///
-    /// The active set is read from the dual certificate: an inequality row
-    /// `i` is active when `zᵢ > active_tol`, a lower bound on `xⱼ` when
-    /// `z_lbⱼ > active_tol`, an upper bound when `z_ubⱼ > active_tol`. A
-    /// good default for `active_tol` is `1e-7` (see
-    /// [`build_default`](Self::build_default)).
+    /// A constraint is active when a full step towards complementarity from
+    /// `sol` closes its slack rather than its multiplier (see [`crate::held`]
+    /// for the rule and why a threshold on the multiplier cannot do this). A
+    /// fixed variable (`lb == ub`) is always active. `active_tol` is a floor on
+    /// the multiplier *relative to the forces it balances*: a constraint below
+    /// it is inactive whatever the step says. A good default is `1e-7` (see
+    /// [`build_default`](Self::build_default)). Neither test depends on the
+    /// units of the variables, the rows or the objective.
     ///
     /// Returns [`SensError::NotOptimal`] unless `sol` is `Optimal` or
     /// `OptimalInaccurate` (see gh #880), or
@@ -2055,7 +2109,7 @@ impl QpSensitivity {
         sol: &QpSolution,
         opts: &QpOptions,
         active_tol: f64,
-        make_backend: F,
+        mut make_backend: F,
     ) -> Result<Self, SensError>
     where
         F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
@@ -2074,80 +2128,33 @@ impl QpSensitivity {
         if !matches!(sol.status, QpStatus::Optimal | QpStatus::OptimalInaccurate) {
             return Err(SensError::NotOptimal);
         }
-        let n = prob.n;
         let reg = opts.reg;
-
-        // Active set: which inequality rows and which variable bounds bind.
-        let active_ineq: Vec<usize> = (0..prob.m_ineq())
-            .filter(|&i| sol.z[i] > active_tol)
-            .collect();
-        // A bound contributes one row per variable, oriented by which side is
-        // active: `−eⱼᵀ` for a lower bound, `+eⱼᵀ` for an upper one (see
-        // `assemble_kkt`). A variable active on both sides is a fixed variable
-        // (`lb == ub`); it gets one row, and the larger multiplier decides the
-        // orientation, which is the side the solve actually leaned on.
-        let active_bounds: Vec<(usize, bool)> = (0..n)
-            .filter(|&j| sol.z_lb[j] > active_tol || sol.z_ub[j] > active_tol)
-            .map(|j| (j, sol.z_lb[j] >= sol.z_ub[j]))
-            .collect();
-
-        // Weak activity (gh #219): binding in the primal *and* negligible in
-        // the dual, i.e. non-strict complementarity. Classical post-optimal
-        // sensitivity (Fiacco) assumes this never happens; where it does, the
-        // perturbation changes the active set and `dx/db` is a one-sided
-        // derivative with another, equally valid, value on the other side.
-        //
-        // The primal test is relative to the global primal scale; the dual
-        // test is per row, against the stationarity forces at the row's own
-        // columns (`weak_force_scales`, gh#989), which makes it invariant to
-        // rescaling the objective or the row. It is not invariant to an
-        // arbitrary rescaling of every datum (the primal floor of 1 is
-        // absolute).
-        let inf_norm = |v: &[f64]| v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-        let dual_scale = inf_norm(&sol.y)
-            .max(inf_norm(&sol.z))
-            .max(inf_norm(&sol.z_lb))
-            .max(inf_norm(&sol.z_ub))
-            .max(1.0);
         let mut gx = vec![0.0; prob.m_ineq()];
         prob.g_mul(&sol.x, &mut gx);
-        let primal_scale = inf_norm(&prob.h).max(inf_norm(&gx)).max(1.0);
+
+        let all_g_rows = group_rows_by_index(&prob.g, prob.m_ineq());
 
         // Before reading a single row as an orthant row, check that it is one.
         // `solve_socp_ipm` hands back this very `QpSolution` type and the cone
         // partition travels beside it, so without this a solved SOCP is
         // accepted here and answered wrongly in silence.
-        check_orthant_complementarity(prob, sol, &gx, primal_scale, dual_scale)?;
+        check_orthant_complementarity(prob, sol, &gx, &all_g_rows)?;
 
-        // Per-row dual yardstick (gh#989): see `weak_force_scales`.
-        let force = weak_force_scales(prob, sol, None);
-        let primal_zero = WEAK_ACTIVE_REL * primal_scale;
-        let all_g_rows = group_rows_by_index(&prob.g, prob.m_ineq());
-
-        let weakly_active_ineq: Vec<usize> = (0..prob.m_ineq())
-            .filter(|&i| {
-                (prob.h[i] - gx[i]).abs() <= primal_zero
-                    && row_dual_is_negligible(&all_g_rows, &force, &sol.z, i)
-            })
-            .collect();
-        let x_scale = inf_norm(&sol.x).max(1.0);
-        let bound_zero = WEAK_ACTIVE_REL * x_scale;
-        let weakly_active_bound_vars: Vec<usize> = (0..n)
-            .filter(|&j| {
-                // `lb`/`ub` may be empty (= unbounded), and a "present" bound
-                // is one inside the `BOUND_INF` sentinel band, matching
-                // `QpProblem::has_bounds`.
-                let (lb, ub) = (prob.lb_of(j), prob.ub_of(j));
-                let dual_zero = WEAK_ACTIVE_REL * force[j];
-                let lb_weak = lb > -BOUND_INF
-                    && (sol.x[j] - lb).abs() <= bound_zero
-                    && sol.z_lb[j] <= dual_zero;
-                let ub_weak = ub < BOUND_INF
-                    && (ub - sol.x[j]).abs() <= bound_zero
-                    && sol.z_ub[j] <= dual_zero;
-                lb_weak || ub_weak
-            })
-            .collect();
+        let orthant_rows: Vec<usize> = (0..prob.m_ineq()).collect();
+        let Activity {
+            active_ineq,
+            active_bounds,
+            weakly_active_ineq,
+            weakly_active_bound_vars,
+        } = read_activity(
+            prob,
+            sol,
+            &gx,
+            &all_g_rows,
+            &orthant_rows,
+            active_tol,
+            complementarity_shares(prob, sol, &gx, None, &[], make_backend()),
+        );
 
         let active_rows: Vec<Vec<(usize, f64)>> =
             active_ineq.iter().map(|&i| all_g_rows[i].clone()).collect();
@@ -2165,102 +2172,6 @@ impl QpSensitivity {
             // curvature, which is why this parameter did not exist before the
             // conic arm.
             Vec::new(),
-            opts.crossover,
-            make_backend,
-        )
-    }
-
-    /// The conic entry's construction path, after cone classification has
-    /// produced the active rows.
-    #[allow(clippy::too_many_arguments)]
-    fn build_from_rows<F>(
-        prob: &QpProblem,
-        sol: &QpSolution,
-        opts: &QpOptions,
-        active_tol: f64,
-        active_rows: Vec<Vec<(usize, f64)>>,
-        active_ineq: Vec<usize>,
-        cone_kinds: Vec<(usize, ConeBlockKind)>,
-        curvature: Vec<(usize, usize, f64)>,
-        orthant_rows: Vec<usize>,
-        make_backend: F,
-    ) -> Result<Self, SensError>
-    where
-        F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
-    {
-        let n = prob.n;
-        let active_bounds: Vec<(usize, bool)> = (0..n)
-            .filter(|&j| sol.z_lb[j] > active_tol || sol.z_ub[j] > active_tol)
-            .map(|j| (j, sol.z_lb[j] >= sol.z_ub[j]))
-            .collect();
-
-        // ---- weak-activity screens on a conic build -----------------------
-        //
-        // These were both `Vec::new()`, so `weakly_active_ineq()` and
-        // `weakly_active_bound_vars()` returned empty on *every* conic build
-        // while their docs promised a "deliberately conservative" screen.
-        // Round 5 of #889.
-        //
-        // The two halves are not the same story:
-        //
-        // * **Variable bounds are ordinary bounds.** A cone in the inequality
-        //   block does not change what `x_j` sitting on `lb_j` with a vanishing
-        //   multiplier means, so this screen is simply run, exactly as `build`
-        //   runs it.
-        // * **Rows are screened only where the row is an orthant row** — the
-        //   `Nonneg` blocks of a mixed partition. A *cone* block has no weak
-        //   row to report, and that is by construction rather than by omission:
-        //   `cone_block_face` **refuses** a block whose dual has collapsed at
-        //   the apex or on the boundary, which is the conic analogue of weak
-        //   activity, so no built conic sensitivity carries one. The refusal is
-        //   the report.
-        let inf_norm = |v: &[f64]| v.iter().fold(0.0_f64, |mx, x| mx.max(x.abs()));
-        let mut gx = vec![0.0; prob.m_ineq()];
-        prob.g_mul(&sol.x, &mut gx);
-        let primal_scale = inf_norm(&prob.h).max(inf_norm(&gx)).max(1.0);
-        // Per-row dual yardstick (gh#989), with only orthant rows feeding the
-        // `Gᵀz` term so a cone block's duals never set an orthant threshold.
-        let mut is_orthant = vec![false; prob.m_ineq()];
-        for &i in &orthant_rows {
-            is_orthant[i] = true;
-        }
-        let force = weak_force_scales(prob, sol, Some(&is_orthant));
-        let all_g_rows = group_rows_by_index(&prob.g, prob.m_ineq());
-        let primal_zero = WEAK_ACTIVE_REL * primal_scale;
-        let weakly_active_ineq: Vec<usize> = orthant_rows
-            .iter()
-            .copied()
-            .filter(|&i| {
-                (prob.h[i] - gx[i]).abs() <= primal_zero
-                    && row_dual_is_negligible(&all_g_rows, &force, &sol.z, i)
-            })
-            .collect();
-        let x_scale = inf_norm(&sol.x).max(1.0);
-        let bound_zero = WEAK_ACTIVE_REL * x_scale;
-        let weakly_active_bound_vars: Vec<usize> = (0..n)
-            .filter(|&j| {
-                let (lb, ub) = (prob.lb_of(j), prob.ub_of(j));
-                let dual_zero = WEAK_ACTIVE_REL * force[j];
-                let lb_weak = lb > -BOUND_INF
-                    && (sol.x[j] - lb).abs() <= bound_zero
-                    && sol.z_lb[j] <= dual_zero;
-                let ub_weak = ub < BOUND_INF
-                    && (ub - sol.x[j]).abs() <= bound_zero
-                    && sol.z_ub[j] <= dual_zero;
-                lb_weak || ub_weak
-            })
-            .collect();
-        Self::finish(
-            prob,
-            sol,
-            opts.reg,
-            active_rows,
-            active_ineq,
-            active_bounds,
-            weakly_active_ineq,
-            weakly_active_bound_vars,
-            cone_kinds,
-            curvature,
             opts.crossover,
             make_backend,
         )
@@ -2292,67 +2203,54 @@ impl QpSensitivity {
         let dim = n + m_eq + n_active;
         let active_bound_vars: Vec<usize> = active_bounds.iter().map(|&(j, _)| j).collect();
 
+        let kkt = assemble_kkt(prob, &active_rows, &active_bounds, &curvature, reg)
+            .ok_or(SensError::FactorizationFailed)?;
+        // `assert!`, not `debug_assert!`: the assembler and this function count
+        // the KKT's rows independently, and a mismatch corrupts every index into
+        // it. One comparison per build is not a cost worth trading for that.
+        // (Raised in review of #889.)
+        assert_eq!(
+            kkt.dim(),
+            dim,
+            "assemble_kkt and finish must agree on the KKT dimension"
+        );
         // An apex pins its whole block, which can leave the equality block
         // unable to absorb `db` at all. Gated on an apex being present because
         // that is the only face that pins unconditionally, and because the
-        // rank costs something; see `apex_can_absorb_db`.
-        if let Some(&(block, _)) = cone_kinds.iter().find(|&&(_, k)| k == ConeBlockKind::Apex)
-            && !apex_can_absorb_db(n, &group_rows_by_index(&prob.a, m_eq), &active_rows)
-        {
-            return Err(SensError::ActiveSetOverdetermined {
-                block,
-                what: "the block is pinned at the cone apex, which leaves the equality \
-                       rows unable to absorb an arbitrary perturbation: the active set \
-                       has no room left for dx, so the step would be a least-squares \
-                       compromise rather than a derivative. The derivative may still \
-                       exist — a solve that keeps the block off its tip will find it",
-            });
+        // rank costs something; see `apex_can_absorb_db`. The variables are
+        // taken in the KKT's own units: an entry is small only next to what else
+        // happens at its column.
+        if let Some(&(block, _)) = cone_kinds.iter().find(|&&(_, k)| k == ConeBlockKind::Apex) {
+            let scaled = |mut rows: Vec<Vec<(usize, f64)>>| {
+                for (j, v) in rows.iter_mut().flatten() {
+                    *v *= kkt.pattern.scale[*j];
+                }
+                rows
+            };
+            let eq_rows = scaled(group_rows_by_index(&prob.a, m_eq));
+            if !apex_can_absorb_db(n, &eq_rows, &scaled(active_rows.clone())) {
+                return Err(SensError::ActiveSetOverdetermined {
+                    block,
+                    what: "the block is pinned at the cone apex, which leaves the equality \
+                           rows unable to absorb an arbitrary perturbation: the active set \
+                           has no room left for dx, so the step would be a least-squares \
+                           compromise rather than a derivative. The derivative may still \
+                           exist — a solve that keeps the block off its tip will find it",
+                });
+            }
         }
-
-        let pat = assemble_kkt(prob, &active_rows, &active_bounds, &curvature, reg);
-        // `KktPattern::dim` is the assembler's own count of the same quantity
-        // this function derives independently. It existed as a field nothing
-        // read — one dead-code warning, and the reviewer of #889 asked the
-        // right question about it: a dimension check IS the natural reason for
-        // it to be there, so here it is. A mismatch means the assembler and the
-        // caller disagree about the KKT's shape, which would corrupt every
-        // index into it.
-        // `assert!`, not `debug_assert!`: the stated consequence of a mismatch
-        // is that every index into the KKT is corrupt, and a debug-only check
-        // does not protect the builds where that would happen — every wheel and
-        // every CLI binary is a release build. One `usize` comparison once per
-        // build is not a cost worth trading for it. (Raised in review of #889.)
-        assert_eq!(
-            pat.dim, dim,
-            "assemble_kkt and finish must agree on the KKT dimension"
-        );
-        let release_slots = release_slots(&pat, n + m_eq, &active_rows, &active_bounds);
-        let KktPattern {
-            airn: kkt_airn,
-            ajcn: kkt_ajcn,
-            vals_true: kkt_vals_true,
-            vals_reg: values_reg,
-            ..
-        } = pat;
-        // Kept for the release path, which starts from the unreleased values.
-        let values_reg_kept = values_reg.clone();
+        let release_slots = release_slots(&kkt.pattern, n + m_eq, &active_rows, &active_bounds);
 
         // 1-norm of the factored (regularized) KKT, for the condition estimate.
-        let kkt_norm1 = one_norm_sym(dim, &kkt_airn, &kkt_ajcn, &values_reg);
-
-        let mut fact = Factorization::new(
-            dim as Index,
-            kkt_airn.clone(),
-            kkt_ajcn.clone(),
-            values_reg,
-            make_backend(),
-        )
-        .map_err(|_| SensError::FactorizationFailed)?;
+        let kkt_norm1 = one_norm_sym(dim, &kkt.pattern.airn, &kkt.pattern.ajcn, &kkt.vals_reg);
+        let mut fact = kkt.factor(make_backend())?;
 
         // Hager estimate of κ₁ = ‖K‖₁·‖K⁻¹‖₁ (gh #284). Reuses the factor, so
         // it costs only a handful of back-solves.
         let inv_norm1 = estimate_inv_norm1(&mut fact, dim);
         let kkt_cond_estimate = kkt_norm1 * inv_norm1;
+
+        let trial_residual = trial_step_residual(&mut fact, &kkt, n, m_eq);
 
         // Oriented base multipliers, in the row order `assemble_kkt` used.
         let bound_base_mult: Vec<f64> = active_bounds
@@ -2378,13 +2276,11 @@ impl QpSensitivity {
             active_bound_vars,
             weakly_active_ineq,
             weakly_active_bound_vars,
-            kkt_airn,
-            kkt_ajcn,
-            kkt_vals_true,
+            kkt: Rc::new(kkt),
             kkt_cond_estimate,
             last_residual: None,
+            trial_residual,
             ir_scratch: IrScratch::default(),
-            kkt_vals_reg: Rc::new(values_reg_kept),
             release_slots: Rc::new(release_slots),
             release_backend: Rc::new(RefCell::new(Some(make_backend()))),
             cone_kinds,
@@ -2433,7 +2329,7 @@ impl QpSensitivity {
         sol: &QpSolution,
         opts: &QpOptions,
         active_tol: f64,
-        make_backend: F,
+        mut make_backend: F,
     ) -> Result<Self, SensError>
     where
         F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
@@ -2481,71 +2377,97 @@ impl QpSensitivity {
         let mut gx = vec![0.0; m];
         prob.g_mul(&sol.x, &mut gx);
         let slack: Vec<f64> = (0..m).map(|i| prob.h[i] - gx[i]).collect();
-        // The same two scales `build` derives for the orthant guard, so both
-        // paths agree about what "zero" means on the same solution.
-        let inf_norm = |v: &[f64]| v.iter().fold(0.0_f64, |mx, x| mx.max(x.abs()));
-        let dual_scale = inf_norm(&sol.y)
-            .max(inf_norm(&sol.z))
-            .max(inf_norm(&sol.z_lb))
-            .max(inf_norm(&sol.z_ub))
-            .max(1.0);
-        let primal_scale = inf_norm(&prob.h).max(inf_norm(&gx)).max(1.0);
-
-        let mut active_rows: Vec<Vec<(usize, f64)>> = Vec::new();
-        let mut active_ineq: Vec<usize> = Vec::new();
-        let mut kinds: Vec<(usize, ConeBlockKind)> = Vec::new();
-        let mut curvature: Vec<(usize, usize, f64)> = Vec::new();
-        // Which rows are ordinary orthant rows, so the weak-activity screen can
-        // still run over them on a mixed partition — see `build_from_rows`.
-        let mut orthant_rows: Vec<usize> = Vec::new();
+        // Which rows are ordinary orthant rows: activity and weak activity are
+        // read for those exactly as `build` reads them.
+        let mut is_orthant = vec![false; m];
+        // One step towards complementarity reads the orthant rows, the bounds and
+        // every cone block's pairs.
+        let scales = Scales::of(prob, sol);
+        let mut blocks: Vec<(usize, ConeBlock<'_>, BlockPairs)> = Vec::new();
+        let mut step_rows: Vec<StepRow> = Vec::new();
         let mut offset = 0usize;
-        for (block, spec) in cones.iter().enumerate() {
-            let dim = spec.dim();
-            let rows = &g_rows[offset..offset + dim];
-            match spec {
-                ConeSpec::Nonneg(_) => {
-                    // Orthant rows inside a mixed partition: the same rule the
-                    // plain path uses, applied to this block's slice.
-                    for r in 0..dim {
-                        orthant_rows.push(offset + r);
-                        if sol.z[offset + r] > active_tol {
-                            active_rows.push(rows[r].clone());
-                            active_ineq.push(offset + r);
-                        }
-                    }
-                }
-                _ => {
-                    let (kind, contributed, curved) = cone_block_face(
-                        block,
-                        spec,
-                        &slack[offset..offset + dim],
-                        &sol.z[offset..offset + dim],
-                        rows,
-                        primal_scale,
-                        dual_scale,
-                    )?;
-                    for (r, row) in contributed.into_iter().enumerate() {
-                        active_rows.push(row);
-                        // Provenance only; a curved face's rows are
-                        // combinations and have no one `G` row behind them.
-                        active_ineq.push(offset + r.min(dim - 1));
-                    }
-                    curvature.extend(curved);
-                    kinds.push((block, kind));
-                }
+        for (index, &spec) in cones.iter().enumerate() {
+            let span = offset..offset + spec.dim();
+            if matches!(spec, ConeSpec::Nonneg(_)) {
+                is_orthant[span.clone()].fill(true);
+            } else {
+                let block = ConeBlock {
+                    index,
+                    spec,
+                    s: &slack[span.clone()],
+                    z: &sol.z[span.clone()],
+                    g_rows: &g_rows[span.clone()],
+                    extent: scales.extent(&g_rows[span.clone()], &prob.h[span.clone()]),
+                };
+                let pairs = BlockPairs::read(&spec, block.s, block.z, block.g_rows)
+                    .ok_or_else(|| block.refuse(NO_SPECTRUM))?;
+                pairs.step_rows(&mut step_rows);
+                blocks.push((offset, block, pairs));
             }
-            offset += dim;
+            offset = span.end;
         }
-        Self::build_from_rows(
+        let shares = complementarity_shares(
             prob,
             sol,
-            opts,
-            active_tol,
+            &gx,
+            Some(&is_orthant),
+            &step_rows,
+            make_backend(),
+        );
+        let forces = column_forces(prob, sol, None);
+        let mut cone_shares = shares.as_ref().map(|s| s.cone.iter());
+
+        // The rows the cone faces contribute, each with the `G` row it is
+        // attributed to.
+        let mut face_rows: Vec<Vec<(usize, f64)>> = Vec::new();
+        let mut face_origin: Vec<usize> = Vec::new();
+        let mut kinds: Vec<(usize, ConeBlockKind)> = Vec::new();
+        let mut curvature: Vec<(usize, usize, f64)> = Vec::new();
+        for (offset, block, pairs) in &blocks {
+            let states = pairs.states(&mut cone_shares, &forces, &scales, block.extent, active_tol);
+            let (kind, contributed, curved) = cone_block_face(block, &states, pairs)?;
+            for (r, row) in contributed.into_iter().enumerate() {
+                face_rows.push(row);
+                // Provenance only; a curved face's rows are combinations and
+                // have no one `G` row behind them.
+                face_origin.push(offset + r.min(block.s.len() - 1));
+            }
+            curvature.extend(curved);
+            kinds.push((block.index, kind));
+        }
+        let orthant_rows: Vec<usize> = (0..m).filter(|&i| is_orthant[i]).collect();
+        // A cone in the inequality block does not change what a variable bound
+        // or an orthant row means, so both are read by the rule `build` uses. A
+        // cone block has no weak row to report by
+        // construction: `cone_block_face` *refuses* a block whose dual has
+        // collapsed at the apex or on the boundary, which is the conic analogue
+        // of weak activity. The refusal is the report. (Round 5 of #889.)
+        let Activity {
+            active_ineq: held_rows,
+            active_bounds,
+            weakly_active_ineq,
+            weakly_active_bound_vars,
+        } = read_activity(prob, sol, &gx, &g_rows, &orthant_rows, active_tol, shares);
+        // Block order, whichever kind of block a row came from.
+        let mut rows: Vec<(usize, Vec<(usize, f64)>)> = held_rows
+            .into_iter()
+            .map(|i| (i, g_rows[i].clone()))
+            .chain(face_origin.into_iter().zip(face_rows))
+            .collect();
+        rows.sort_by_key(|&(i, _)| i);
+        let (active_ineq, active_rows) = rows.into_iter().unzip();
+        Self::finish(
+            prob,
+            sol,
+            opts.reg,
             active_rows,
             active_ineq,
+            active_bounds,
+            weakly_active_ineq,
+            weakly_active_bound_vars,
             kinds,
             curvature,
-            orthant_rows,
+            opts.crossover,
             make_backend,
         )
     }
@@ -2619,14 +2541,7 @@ impl QpSensitivity {
         // A singular factor would have been caught at build; a back-solve
         // failure here is not recoverable, so surface a zero step.
         let mut fact = self.fact.borrow_mut();
-        match solve_refined(
-            &mut fact,
-            &self.kkt_airn,
-            &self.kkt_ajcn,
-            &self.kkt_vals_true,
-            &mut rhs,
-            &mut self.ir_scratch,
-        ) {
+        match solve_refined(&mut fact, &self.kkt, &mut rhs, &mut self.ir_scratch) {
             Ok(res) => self.last_residual = Some(res),
             Err(()) => return vec![0.0; self.n],
         }
@@ -2646,14 +2561,7 @@ impl QpSensitivity {
         rhs[self.n..self.n + self.m_eq].copy_from_slice(db);
         let rhs_plain = rhs.clone();
         let mut fact = self.fact.borrow_mut();
-        match solve_refined(
-            &mut fact,
-            &self.kkt_airn,
-            &self.kkt_ajcn,
-            &self.kkt_vals_true,
-            &mut rhs,
-            &mut self.ir_scratch,
-        ) {
+        match solve_refined(&mut fact, &self.kkt, &mut rhs, &mut self.ir_scratch) {
             Ok(res) => {
                 drop(fact);
                 self.last_residual = Some(res);
@@ -2682,14 +2590,11 @@ impl QpSensitivity {
             .collect();
         QpKktBacksolver {
             fact: Rc::clone(&self.fact),
-            airn: Rc::new(self.kkt_airn.clone()),
-            ajcn: Rc::new(self.kkt_ajcn.clone()),
-            vals_true: Rc::new(self.kkt_vals_true.clone()),
+            kkt: Rc::clone(&self.kkt),
             scratch: Rc::new(RefCell::new(IrScratch::default())),
             dim: self.dim,
             bound_rows: Rc::new(bound_rows),
             last_residual: Rc::new(Cell::new(f64::NAN)),
-            vals_reg: Rc::clone(&self.kkt_vals_reg),
             slots: Rc::clone(&self.release_slots),
             abase: self.n + self.m_eq,
             base_mult: Rc::new(self.bound_base_mult.clone()),
@@ -3154,17 +3059,19 @@ impl QpSensitivity {
         self.lp_without_crossover
     }
 
-    /// Hager 1-norm estimate of the condition number `κ₁` of the (factored,
-    /// regularized) active-set KKT.
+    /// Hager 1-norm estimate of the condition number `κ₁` of the active-set
+    /// KKT as factored: equilibrated, so that it does not depend on units, and
+    /// regularized.
     ///
     /// A large value warns that the sensitivity system is near-singular — the
     /// active-constraint gradients are nearly rank-deficient (near-LICQ) — so
     /// the parametric step may be untrustworthy even though the solve reports
     /// success (gh #284). This is the quantitative companion to the boolean
     /// [`ill_conditioned`](Self::ill_conditioned); see also the per-step
-    /// [`last_step_residual`](Self::last_step_residual). Well-conditioned
-    /// sensitivities report a modest `κ₁` (a few `×10⁹` on the badly-scaled
-    /// gh #284 QPs); a numerically singular one saturates near `1e16`.
+    /// [`last_step_residual`](Self::last_step_residual). The regularization
+    /// `δ` bounds it: at the default `δ = 1e-10` a numerically singular KKT
+    /// reads a few `×10¹⁰`, which is why
+    /// [`ill_conditioned`](Self::ill_conditioned) does not rest on it alone.
     pub fn kkt_cond_estimate(&self) -> f64 {
         self.kkt_cond_estimate
     }
@@ -3175,27 +3082,19 @@ impl QpSensitivity {
     ///
     /// `true` when **either**
     ///
-    /// * the build-time [`kkt_cond_estimate`](Self::kkt_cond_estimate) exceeds
-    ///   [`KKT_ILL_CONDITIONED_THRESHOLD`] (gh #284) — catches a numerically
-    ///   singular KKT before any step is taken; **or**
-    /// * the most recent [`parametric_step`](Self::parametric_step) refined to a
-    ///   relative KKT residual above [`STEP_UNRELIABLE_RESIDUAL`] (gh #328) —
-    ///   catches the near-LICQ case the saturating condition estimate misses
-    ///   (well-scaled `P`, near-parallel active rows), where the returned
-    ///   `dx/db` does not actually satisfy the true sensitivity system.
+    /// * a step refined to a relative KKT residual above
+    ///   [`STEP_UNRELIABLE_RESIDUAL`] (gh #328): the returned `dx/db` does not
+    ///   satisfy the sensitivity system. The step is the most recent one taken,
+    ///   or before any, a trial step for a generic `db` taken at build. The
+    ///   trial makes the flag readable straight after a build; a later step for
+    ///   a `db` the active set *can* absorb clears it; **or**
+    /// * [`kkt_cond_estimate`](Self::kkt_cond_estimate) exceeds
+    ///   [`KKT_ILL_CONDITIONED_THRESHOLD`] (gh #284).
     ///
-    /// The second clause is what makes the diagnostic honest across the whole
-    /// near-LICQ family: on a well-scaled `P` the condition estimate saturates
-    /// below its threshold (see [`KKT_ILL_CONDITIONED_THRESHOLD`]), so before
-    /// gh #328 an over-damped, ~3300×-wrong step reported `ill_conditioned =
-    /// false`. Now the stalled refinement residual fires the flag instead of
-    /// letting a silently-damped value pass. On the well-conditioned
-    /// equality-only and active-set cases both clauses stay quiet.
+    /// Neither depends on the units of the problem.
     pub fn ill_conditioned(&self) -> bool {
         self.kkt_cond_estimate > KKT_ILL_CONDITIONED_THRESHOLD
-            || self
-                .last_residual
-                .is_some_and(|r| r > STEP_UNRELIABLE_RESIDUAL)
+            || self.last_residual.unwrap_or(self.trial_residual) > STEP_UNRELIABLE_RESIDUAL
     }
 
     /// Relative KKT residual `‖rhs − K·step‖∞ / ‖rhs‖∞` achieved by the most
@@ -3252,8 +3151,8 @@ impl QpSensitivity {
     /// while the active set is unchanged; at a weakly active constraint the
     /// perturbation changes it, so `dx/db` is a genuine one-sided derivative
     /// and the opposite direction has a different — equally correct — value.
-    /// On gh #219's QP the two branches differ by 33%, and which one is
-    /// reported turns on the solver's `tol`.
+    /// On gh #219's QP the two branches differ by 33%; the one reported holds
+    /// the weakly active constraint.
     ///
     /// A non-empty result does not invalidate anything already returned: both
     /// branches are real derivatives. It means the caller should not assume the
@@ -3264,7 +3163,7 @@ impl QpSensitivity {
     ///
     /// The multiplier test is **per row** (gh#989): row `i` counts as
     /// negligible when `z_i·‖G_i‖∞ ≤ 1e-3 · max_{j∈supp(G_i)} T_j`, `T_j` being
-    /// the largest stationarity term at column `j` (see `weak_force_scales`),
+    /// the largest stationarity term at column `j` (see `weak_scales`),
     /// so a large multiplier elsewhere never lifts an unrelated row's
     /// threshold, and the screen is invariant to rescaling the objective.
     ///
@@ -3849,19 +3748,14 @@ mod tests {
     #[test]
     fn weak_activity_is_detected_independently_of_solver_tol() {
         // The point of the flag (gh #219). At this optimum `dx/db` is
-        // two-valued — (2/3, 1/3) on the minus side, (1/2, 1/2) on the plus
-        // side, 33% apart — and *which* one `parametric_step` reports turns on
-        // `tol`, an otherwise unrelated setting: the multiplier and the slack
-        // both collapse at ~√tol, so `active_tol` slices the pair differently
-        // at different `tol`.
-        //
-        // `kkt_dim` therefore flips 4 → 3 across this sweep while the geometry
-        // does not change at all. The weak-activity flag is the stable signal:
-        // it must fire at every tolerance, including the ones where the
-        // constraint *is* in the active set.
+        // two-valued: (2/3, 1/3) on the minus side, (1/2, 1/2) on the plus
+        // side, 33% apart. Which one `parametric_step` reported used to turn on
+        // `tol`: the multiplier and the slack both collapse at ~√tol, so a
+        // threshold on the multiplier put the row in the active set at 1e-8 and
+        // left it out at 1e-14. The rule reads the pair relative to itself, so
+        // the row is in the active set at every tolerance, and the flag says
+        // that the derivative is one-sided.
         let prob = weakly_active_qp(-0.5);
-        let mut saw_in_active_set = false;
-        let mut saw_out_of_active_set = false;
         for tol in [1e-8, 1e-12, 1e-14] {
             let opts = QpOptions {
                 tol,
@@ -3869,26 +3763,15 @@ mod tests {
             };
             let sol = solve_qp_ipm(&prob, &opts, backend);
             assert_eq!(sol.status, QpStatus::Optimal);
-            let sens = QpSensitivity::build(&prob, &sol, &opts, 1e-7, backend).unwrap();
-            assert_eq!(
-                sens.weakly_active_ineq(),
-                &[0],
-                "tol {tol:e}: weak activity missed (kkt_dim {})",
-                sens.kkt_dim()
+            let mut sens = QpSensitivity::build(&prob, &sol, &opts, 1e-7, backend).unwrap();
+            assert_eq!(sens.weakly_active_ineq(), &[0], "tol {tol:e}");
+            assert_eq!(sens.active_ineq(), &[0], "tol {tol:e}");
+            let dx = sens.parametric_step(&[0], &[1.0]);
+            assert!(
+                (dx[0] - 2.0 / 3.0).abs() < 1e-9 && (dx[1] - 1.0 / 3.0).abs() < 1e-9,
+                "tol {tol:e}: dx/db = {dx:?}"
             );
-            match sens.active_ineq() {
-                [] => saw_out_of_active_set = true,
-                [0] => saw_in_active_set = true,
-                other => panic!("tol {tol:e}: unexpected active set {other:?}"),
-            }
         }
-        // Guards the premise: if the sweep stopped straddling the active-set
-        // boundary the test would still pass while no longer testing anything.
-        assert!(
-            saw_in_active_set && saw_out_of_active_set,
-            "sweep no longer straddles the active-set boundary, so this test \
-             no longer demonstrates tol-independence"
-        );
     }
 
     #[test]
@@ -4315,15 +4198,12 @@ mod tests {
         // The old signals stay silent: nothing weakly active, full KKT dim.
         assert!(sens.weakly_active_ineq().is_empty());
         assert!(sens.weakly_active_bound_vars().is_empty());
-        // The new diagnostic fires.
+        // The new diagnostic fires, before any step. It is the trial step that
+        // says so: the regularized factor's condition number saturates.
         assert!(
-            sens.ill_conditioned(),
-            "near-LICQ KKT must be flagged (κ₁ = {:.3e})",
-            sens.kkt_cond_estimate()
-        );
-        assert!(
-            sens.kkt_cond_estimate() > KKT_ILL_CONDITIONED_THRESHOLD,
-            "κ₁ = {:.3e}",
+            sens.ill_conditioned() && sens.trial_residual > STEP_UNRELIABLE_RESIDUAL,
+            "near-LICQ KKT must be flagged (trial residual {:.3e}, κ₁ = {:.3e})",
+            sens.trial_residual,
             sens.kkt_cond_estimate()
         );
 
@@ -4834,9 +4714,9 @@ mod tests {
 #[derive(Clone)]
 pub struct QpKktBacksolver {
     fact: Rc<RefCell<Factorization>>,
-    airn: Rc<Vec<Index>>,
-    ajcn: Rc<Vec<Index>>,
-    vals_true: Rc<Vec<f64>>,
+    /// The *unreleased* system; a release starts from its values and
+    /// neutralizes the released rows.
+    kkt: Rc<Kkt>,
     scratch: Rc<RefCell<IrScratch>>,
     dim: usize,
     bound_rows: Rc<Vec<BoundRow>>,
@@ -4845,9 +4725,6 @@ pub struct QpKktBacksolver {
     /// solves. A `Cell` because `solve` takes `&self`.
     last_residual: Rc<Cell<f64>>,
     // --- release support ---
-    /// The factored (regularized) values of the *unreleased* system; a release
-    /// starts from these and neutralizes the released rows.
-    vals_reg: Rc<Vec<f64>>,
     /// Per active row (inequality rows then bound rows), the
     /// `(couplings, diagonal)` value slots to neutralize. Indexed by
     /// `row - abase`.
@@ -4869,7 +4746,7 @@ pub struct QpKktBacksolver {
 struct ReleasedFactor {
     key: Vec<usize>,
     fact: Factorization,
-    vals_true: Vec<f64>,
+    kkt: Kkt,
 }
 
 impl QpKktBacksolver {
@@ -4892,14 +4769,7 @@ impl SensBacksolver for QpKktBacksolver {
         lhs.copy_from_slice(rhs);
         let mut fact = self.fact.borrow_mut();
         let mut scratch = self.scratch.borrow_mut();
-        match solve_refined(
-            &mut fact,
-            &self.airn,
-            &self.ajcn,
-            &self.vals_true,
-            lhs,
-            &mut scratch,
-        ) {
+        match solve_refined(&mut fact, &self.kkt, lhs, &mut scratch) {
             Ok(res) => {
                 self.last_residual.set(res);
                 true
@@ -4988,8 +4858,7 @@ impl QpKktBacksolver {
                 return true;
             }
         }
-        let mut vals_reg = (*self.vals_reg).clone();
-        let mut vals_true = (*self.vals_true).clone();
+        let mut kkt = (*self.kkt).clone();
         for &row in key {
             let Some(k) = row
                 .checked_sub(self.abase)
@@ -4999,20 +4868,22 @@ impl QpKktBacksolver {
             };
             let (coupling, diagonal) = &self.slots[k];
             for &c in coupling {
-                vals_reg[c] = 0.0;
-                vals_true[c] = 0.0;
+                kkt.vals_reg[c] = 0.0;
+                kkt.vals_true[c] = 0.0;
             }
-            vals_reg[*diagonal] = -1.0;
-            vals_true[*diagonal] = -1.0;
+            // `−1` in the KKT's own units.
+            let own = -self.kkt.pattern.scale[row].powi(2);
+            kkt.vals_reg[*diagonal] = own;
+            kkt.vals_true[*diagonal] = own;
         }
         let mut slot = self.released.borrow_mut();
         match slot.as_mut() {
             Some(rf) => {
-                if rf.fact.refactor(&vals_reg).is_err() {
+                if rf.fact.refactor(&kkt.vals_reg).is_err() {
                     return false;
                 }
                 rf.key = key.to_vec();
-                rf.vals_true = vals_true;
+                rf.kkt = kkt;
             }
             None => {
                 let Some(backend) = self.release_backend.borrow_mut().take() else {
@@ -5021,19 +4892,13 @@ impl QpKktBacksolver {
                     // thereafter.
                     return false;
                 };
-                let Ok(fact) = Factorization::new(
-                    self.dim as Index,
-                    (*self.airn).clone(),
-                    (*self.ajcn).clone(),
-                    vals_reg,
-                    backend,
-                ) else {
+                let Ok(fact) = kkt.factor(backend) else {
                     return false;
                 };
                 *slot = Some(ReleasedFactor {
                     key: key.to_vec(),
                     fact,
-                    vals_true,
+                    kkt,
                 });
             }
         }
@@ -5097,15 +4962,7 @@ impl QpKktBacksolver {
             return false;
         };
         let mut scratch = self.scratch.borrow_mut();
-        let vals_true = rf.vals_true.clone();
-        match solve_refined(
-            &mut rf.fact,
-            &self.airn,
-            &self.ajcn,
-            &vals_true,
-            lhs,
-            &mut scratch,
-        ) {
+        match solve_refined(&mut rf.fact, &rf.kkt, lhs, &mut scratch) {
             Ok(res) => {
                 self.last_residual.set(res);
                 true

@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.flatten_util import ravel_pytree
 
 from . import solve as _pounce_solve
@@ -77,11 +78,12 @@ def _make_newton_vjp(fun, bc, n, m, k, uses_p, tol, theta_ndim):
     does not depend on ``z0`` (a root is a root), so its cotangent is an
     exact zero.
     """
-    import numpy as np
-    from ..bvp._jac import CollocationJacobian
-    from ..bvp._newton import newton_solve
+    from ..bvp._jac import CollocationJacobian, ad_blocks
+    from ..bvp._newton import (
+        NO_ROOT_HINT, STATUS_CONVERGED, newton_failure, newton_solve_scaled,
+    )
     from ..bvp._solve import ift_solve_lanes
-    from ._host import host_jit
+    from ._host import host_blocks, host_jit
     from ._ift import make_ift_root
 
     def residual_jax(z, theta, x):
@@ -89,7 +91,7 @@ def _make_newton_vjp(fun, bc, n, m, k, uses_p, tol, theta_ndim):
         Y, pp = _core.unpack_z(z, n, m)
         return _core.collocation_residual(nfun, nbc, x, Y, pp, jnp.concatenate)
 
-    # The host Newton loop and its finite-difference Jacobian evaluate fun /
+    # The host Newton loop and its Jacobian evaluate fun /
     # bc outside any enclosing jit trace; compile them once per solve, with
     # theta an argument rather than a baked-in constant, instead of
     # dispatching op by op (gh#1241).
@@ -101,26 +103,37 @@ def _make_newton_vjp(fun, bc, n, m, k, uses_p, tol, theta_ndim):
 
     fun_host = host_jit(_fun_th)
     bc_host = host_jit(_bc_th)
+    df_host, dbc_host = host_blocks(_fun_th, _bc_th)
 
     def _np_normalized(theta_np):
         nfun = lambda xx, YY, pp: np.asarray(fun_host(xx, YY, pp, theta_np),
                                              dtype=np.float64)
         nbc = lambda ya, yb, pp: np.asarray(bc_host(ya, yb, pp, theta_np),
                                             dtype=np.float64)
-        return nfun, nbc
+        blocks = ad_blocks(
+            nfun, nbc,
+            lambda xx, YY, pp: df_host(xx, YY, pp, theta_np),
+            lambda ya, yb, pp: dbc_host(ya, yb, pp, theta_np),
+        )
+        return nfun, nbc, *blocks
 
     def _host_newton(theta_np, x_np, z0_np):
         x_np = np.asarray(x_np, dtype=np.float64)
         z0_np = np.asarray(z0_np, dtype=np.float64)
-        nfun, nbc = _np_normalized(theta_np)
+        nfun, nbc, *blocks = _np_normalized(theta_np)
 
         def residual_fn(z):
             return _core.residual_of_z(z, nfun, nbc, x_np, n, m, k, np.concatenate)
 
-        jac = CollocationJacobian(nfun, nbc, x_np, n, m, k)
-        z_star, _it, _ok, _rn = newton_solve(
+        jac = CollocationJacobian(nfun, nbc, x_np, n, m, k, *blocks)
+        z_star, _it, status, rnorm = newton_solve_scaled(
             residual_fn, jac, z0_np, n, m, k, tol=float(tol),
         )
+        # The solution object has no status, and both z* and its derivative
+        # mean nothing where R(z*) != 0.
+        if status != STATUS_CONVERGED:
+            raise newton_failure("pounce.jax.solve_bvp", status, rnorm,
+                                 NO_ROOT_HINT)
         return np.asarray(z_star, dtype=np.float64)
 
     def _host_lin(z_star_np, theta_np, x_np, v_np, transpose):
@@ -188,7 +201,9 @@ def solve_bvp(
         is passed as a single callback argument); structured pytree ``theta``
         is only supported on ``method="ipm"``.
     tol : float
-        pounce convergence tolerance.
+        Convergence tolerance. ``method="newton"`` applies it to the last step,
+        relative to the largest magnitude each state takes on the mesh, and
+        ``method="ipm"`` to the residual in units of that size.
     options : dict or None
         Extra pounce options.
     second_order : bool
@@ -233,7 +248,10 @@ def solve_bvp(
     # ``jax.jit`` (the host evaluates ``g``), and ``pounce.jax.solve``
     # differentiates w.r.t. an array ``p`` only — so flattening is what
     # makes a structured ``theta`` work and the mesh differentiable.
-    q, _unravel_q = ravel_pytree((theta, x))
+    # The ``unit`` of each unknown and the factor ``row`` of each equation ride
+    # in it too, as constants.
+    def pack(unit, row):
+        return ravel_pytree((theta, x, unit, row))
 
     def f(z, q_):
         # Pure feasibility: zero objective (kept dependent on z so the
@@ -241,10 +259,11 @@ def solve_bvp(
         return 0.0 * jnp.sum(z)
 
     def g(z, q_):
-        th, xx = _unravel_q(q_)
+        th, xx, unit, row = _unravel_q(q_)
+        unit, row = jax.lax.stop_gradient((unit, row))
         nfun, nbc = _core._make_normalized(fun, bc, theta=th, uses_p=uses_p)
-        Y, pp = _core.unpack_z(z, n, m)
-        return _core.collocation_residual(nfun, nbc, xx, Y, pp, jnp.concatenate)
+        Y, pp = _core.unpack_z(unit * z, n, m)
+        return row * _core.collocation_residual(nfun, nbc, xx, Y, pp, jnp.concatenate)
 
     z0 = _core.pack_z(y, p0, jnp.concatenate)
     cl = jnp.zeros(N, dtype=jnp.float64)
@@ -266,12 +285,18 @@ def solve_bvp(
         )
         z_star = solve_root(theta, x, z0)
     elif method == "ipm":
+        # The interior-point method compares residuals with a fixed tolerance,
+        # so it is given a system in units in which they are of order one.
+        unit, row = _ipm_units(fun, bc, n, m, k, uses_p, theta, x, z0)
+        q, _unravel_q = pack(unit, row)
         if second_order:
-            solve_root = _make_root_solver_jvp(f, g, z0, N, cl, cu, opts)
-            z_star = solve_root(q)
+            solve_root = _make_root_solver_jvp(
+                f, g, lambda q_: z0 / _unravel_q(q_)[2], N, cl, cu, opts
+            )
+            z_star = unit * solve_root(q)
         else:
-            z_star = _pounce_solve(
-                q, f=f, g=g, x0=z0, n=N, m=N, cl=cl, cu=cu, options=opts,
+            z_star = unit * _pounce_solve(
+                q, f=f, g=g, x0=z0 / unit, n=N, m=N, cl=cl, cu=cu, options=opts,
             )
     else:
         raise ValueError(f"unknown method {method!r}; use 'newton' or 'ipm'.")
@@ -291,7 +316,34 @@ def solve_bvp(
     )
 
 
-def _make_root_solver_jvp(f, g, z0, N, cl, cu, opts):
+def _ipm_units(fun, bc, n, m, k, uses_p, theta, x, z0):
+    """``(unit, row)`` of :func:`pounce.bvp._units.predicted_flat_units`, as
+    constants of the trace."""
+    from ..bvp._units import predicted_flat_units
+    from ._host import host_jit
+
+    def normalized(th):
+        return _core._make_normalized(fun, bc, theta=th, uses_p=uses_p)
+
+    fun_host = host_jit(lambda xx, YY, pp, th: normalized(th)[0](xx, YY, pp))
+    bc_host = host_jit(lambda ya, yb, pp, th: normalized(th)[1](ya, yb, pp))
+
+    def host(th, x_np, z_np):
+        return predicted_flat_units(
+            lambda xx, YY, pp: np.asarray(fun_host(xx, YY, pp, th), dtype=np.float64),
+            lambda ya, yb, pp: np.asarray(bc_host(ya, yb, pp, th), dtype=np.float64),
+            np.asarray(x_np, dtype=np.float64), n, m, k,
+            np.asarray(z_np, dtype=np.float64),
+        )
+
+    shape = jax.ShapeDtypeStruct((n * m + k,), jnp.float64)
+    return jax.pure_callback(
+        host, (shape, shape), *jax.lax.stop_gradient((theta, x, z0)),
+        vmap_method="sequential",
+    )
+
+
+def _make_root_solver_jvp(f, g, z0_of, N, cl, cu, opts):
     """Build a ``custom_jvp`` collocation root-solver, differentiable to
     arbitrary order w.r.t. ``theta``.
 
@@ -311,7 +363,8 @@ def _make_root_solver_jvp(f, g, z0, N, cl, cu, opts):
     @jax.custom_jvp
     def solve_root(theta):
         return _pounce_solve(
-            theta, f=f, g=g, x0=z0, n=N, m=N, cl=cl, cu=cu, options=opts,
+            theta, f=f, g=g, x0=z0_of(theta), n=N, m=N, cl=cl, cu=cu,
+            options=opts,
         )
 
     @solve_root.defjvp

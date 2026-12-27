@@ -46,31 +46,50 @@ _BOUND_INF = 1e19
 
 
 # --------------------------------------------------------------------------
-# Sampling primitives (shared with pounce._minima).
+# Sampling primitives.
 # --------------------------------------------------------------------------
+def _lower_present(b) -> bool:
+    """Is this *lower* bound real, or the absent-bound sentinel? Directional,
+    not a magnitude band (gh #403)."""
+    return b is not None and np.isfinite(b) and b > -_BOUND_INF
+
+
+def _upper_present(b) -> bool:
+    """Is this *upper* bound real? See :func:`_lower_present`."""
+    return b is not None and np.isfinite(b) and b < _BOUND_INF
+
+
 def _box(bounds):
-    lo = np.array([b[0] for b in bounds], dtype=float)
-    hi = np.array([b[1] for b in bounds], dtype=float)
+    """``(lo, hi)`` arrays, with an absent side as ``-inf`` / ``+inf``."""
+    pairs = [(None, None) if b is None else b for b in bounds]
+    lo = np.array([b[0] if _lower_present(b[0]) else -np.inf for b in pairs])
+    hi = np.array([b[1] if _upper_present(b[1]) else np.inf for b in pairs])
     return lo, hi
 
 
 def _has_box(bounds):
-    return bounds is not None and all(
-        b is not None and b[0] is not None and b[1] is not None
-        for b in bounds
-    )
+    """Does every component have both of its bounds?"""
+    return bounds is not None and bool(np.all(np.isfinite(_box(bounds))))
 
 
 def _sample(bounds, x0, rng, jitter, sobol=None):
-    """Draw a fresh start: Sobol/uniform in the box, else jitter around x0."""
-    if _has_box(bounds):
-        lo, hi = _box(bounds)
-        if sobol is not None:
-            u = sobol.random(1)[0]
-        else:
-            u = rng.random(x0.shape)
-        return lo + (hi - lo) * u
-    return x0 + jitter * rng.standard_normal(x0.shape)
+    """Draw a fresh start: Sobol/uniform for the components with a box,
+    jitter around ``x0`` for the others, reflected at a bound they have."""
+    n = x0.size
+    lo, hi = (np.full(n, -np.inf), np.full(n, np.inf)) if bounds is None else _box(bounds)
+    boxed = np.isfinite(lo) & np.isfinite(hi)
+    out = np.empty(n)
+    if boxed.any():
+        u = sobol.random(1)[0] if sobol is not None else rng.random(n)
+        out[boxed] = lo[boxed] + (hi[boxed] - lo[boxed]) * u[boxed]
+    if not boxed.all():
+        free = x0 + jitter * rng.standard_normal(n)
+        # Clipping instead would put half the starts on the bound itself.
+        for end, inward in ((lo, 1.0), (hi, -1.0)):
+            has = np.isfinite(end)
+            free[has] = end[has] + inward * np.abs(free[has] - end[has])
+        out[~boxed] = free[~boxed]
+    return out
 
 
 def _make_sobol(n, seed, enabled):
@@ -84,21 +103,10 @@ def _make_sobol(n, seed, enabled):
 
 
 def _clip(x, bounds):
-    if not _has_box(bounds):
+    if bounds is None:
         return x
     lo, hi = _box(bounds)
     return np.clip(x, lo, hi)
-
-
-def _lower_present(b) -> bool:
-    """Is this *lower* bound real, or the absent-bound sentinel? Directional,
-    not a magnitude band (gh #403)."""
-    return b is not None and np.isfinite(b) and b > -_BOUND_INF
-
-
-def _upper_present(b) -> bool:
-    """Is this *upper* bound real? See :func:`_lower_present`."""
-    return b is not None and np.isfinite(b) and b < _BOUND_INF
 
 
 def _midpoint(bounds, x0, n):
@@ -142,8 +150,8 @@ def generate_starts(
     Args:
         n_points: How many starts to generate.
         bounds: ``[(lo, hi), ...]`` box, scipy-style. Entries (or either
-            side) may be ``None`` / ``±inf`` for unbounded.
-        x0: Anchor point. Required for the ``jitter`` strategy and for
+            side) may be ``None``, ``±inf`` or ``±1e19`` for unbounded.
+        x0: Anchor point, moved into ``bounds`` first. Required for the ``jitter`` strategy and for
             any strategy when ``bounds`` has unbounded components.
         strategy: One of
             ``"sobol"`` — scrambled Sobol sequence in the box (falls
@@ -153,8 +161,8 @@ def generate_starts(
             ``"midpoint"`` — the deterministic bounds midpoint first
             (the cold start the solver *doesn't* give you: zeros +
             clamp), then Sobol for the remainder.
-        jitter: Scale for the ``jitter`` strategy (also used as the
-            fallback when a box strategy meets unbounded components).
+        jitter: Scale for the ``jitter`` strategy. The box strategies use
+            it for the components that lack a bound on either side.
         seed: RNG seed for reproducibility.
 
     Returns:
@@ -175,6 +183,9 @@ def generate_starts(
                 "generate_starts: with unbounded components, pass x0 as the anchor"
             )
         x0 = _midpoint(bounds, None, n)
+    # From an anchor outside the bounds, every jittered start would be clipped to
+    # the same point.
+    x0 = _clip(x0, bounds)
 
     strategy = strategy.lower()
     if strategy not in ("sobol", "uniform", "jitter", "midpoint"):
@@ -280,15 +291,18 @@ def project_to_feasible(
 
     .. code-block:: text
 
-        min_{d,p,q}  σ/2 ‖D d‖² + ½ ‖W p‖² + ½ ‖W q‖² + ρ 1ᵀ(p + q)
-        s.t.         cl − p ≤ g(x) + J d + 0 ≤ cu + q
-                     max(lb − x + margin, −Δ/D) ≤ d ≤ min(ub − x − margin, Δ/D)
+        min_{d,p,q}  σ/2 ‖d/s‖² + ½ ‖W p‖² + ½ ‖W q‖² + ρ 1ᵀW(p + q)
+        s.t.         cl − p ≤ g(x) + J d ≤ cu + q
+                     max(lb − x + margin, −Δ) ≤ d ≤ min(ub − x − margin, Δ)
                      p, q ≥ 0
 
-    where ``D`` is a diagonal variable scaling, ``W`` a diagonal row
-    scaling, and ``Δ`` the trust-region radius (an ∞-norm/box region,
-    which keeps the subproblem a QP rather than a QCQP and composes
-    directly with the bound box).
+    where ``s`` is the distance from ``x`` to the violated row farthest
+    from it, ``W`` the row scaling that measures each residual as a
+    distance over ``s``, and ``Δ`` the trust-region radius (an
+    ∞-norm/box region, which keeps the subproblem a QP rather than a QCQP
+    and composes directly with the bound box). With these two scales the
+    repair does not depend on the units of the rows, nor on a common unit
+    of ``x``.
 
     Three things this buys over a plain min-norm projection:
 
@@ -303,9 +317,10 @@ def project_to_feasible(
       not automatically a better starting point. Every trial step is
       scored on the *true* nonlinear violation; a trial is accepted
       only when the actual reduction is at least ``accept_ratio``
-      times the reduction the model predicted. Otherwise ``Δ`` is
-      halved and the step retried, up to ``max_trials`` times. If
-      nothing is accepted, ``x0`` is returned unchanged.
+      times the reduction the model predicted. Otherwise ``Δ`` is cut to
+      between a tenth and a half of the failed step and the step retried,
+      up to ``max_trials`` times. If nothing is accepted, ``x0`` is
+      returned unchanged.
 
     The returned point therefore *never* has a worse nonlinear
     violation than ``x0`` — which the previous linearize-once-and-copy
@@ -314,6 +329,14 @@ def project_to_feasible(
     Parameters mirror :class:`pounce.Problem` / :func:`pounce.preflight`:
     a cyipopt-style ``problem_obj`` (only ``constraints``, ``jacobian``
     and optionally ``jacobianstructure`` are used) and bound arrays.
+    Either of ``cl`` and ``cu`` may be omitted.
+
+    ``radius`` is the first ``Δ``, in the units of ``x``. The default is
+    ``‖x‖∞``, or ten times ``s`` where that is larger.
+
+    ``tol`` is the tolerance of the QP, and the repair stops once every row
+    is within ``tol`` of being met, as a distance relative to the size of
+    ``x`` (default ``1e-10``).
 
     ``sigma`` defaults to ``1``, which makes the ``d``-term exactly the
     ``½‖x − x0‖²`` of a min-norm projection: when the linearization is
@@ -348,16 +371,19 @@ def project_to_feasible(
 
     report = ProjectionReport()
 
-    m = 0
-    if cl is not None:
-        m = np.asarray(cl, dtype=float).ravel().size
+    given = [np.asarray(b, dtype=float).ravel() for b in (cl, cu) if b is not None]
+    m = max((b.size for b in given), default=0)
     if m == 0:
         report.termination = "no constraints; box clip only"
         x = np.clip(x0, x_l, x_u)
         report.step_norm = float(np.linalg.norm(x - x0))
         return (x, report) if return_report else x
+    if any(b.size != m for b in given):
+        raise ValueError(
+            f"cl and cu differ in length: {given[0].size} and {given[1].size}"
+        )
 
-    g_l = np.asarray(cl, dtype=float).ravel()
+    g_l = np.full(m, -np.inf) if cl is None else np.asarray(cl, dtype=float).ravel()
     g_u = np.full(m, np.inf) if cu is None else np.asarray(cu, dtype=float).ravel()
     g_l = np.where(g_l <= -_BOUND_INF, -np.inf, g_l)
     g_u = np.where(g_u >= _BOUND_INF, np.inf, g_u)
@@ -365,7 +391,8 @@ def project_to_feasible(
     # Rows split by kind. Equalities go to A; one- or two-sided
     # inequalities to G. Free rows (no finite side) are dropped —
     # they constrain nothing and would only add elastic columns.
-    eq_mask = np.isfinite(g_l) & np.isfinite(g_u) & (np.abs(g_u - g_l) <= 1e-12)
+    finite = np.isfinite(g_l) & np.isfinite(g_u)
+    eq_mask = finite & np.isclose(g_l, g_u, rtol=1e-12, atol=0.0)
     lo_mask = np.isfinite(g_l) & ~eq_mask
     hi_mask = np.isfinite(g_u) & ~eq_mask
 
@@ -385,22 +412,26 @@ def project_to_feasible(
         report.accepted = True
         return (best_x, report) if return_report else best_x
 
-    # Variable scaling D: unit for now, but kept explicit so the
-    # trust region and the σ term are expressed in scaled units.
-    d_scale = np.ones(n)
-    # Row scaling W: damp rows whose Jacobian is large so one stiff row
-    # does not dominate the least-squares residual.
+    def _distances(g, row_norm):
+        """How far each row is from being met, in the units of ``x``. A row
+        that does not depend on ``x`` here has no distance."""
+        v = np.maximum(np.maximum(g_l - g, g - g_u), 0.0)
+        return np.divide(v, row_norm, out=np.zeros(m), where=row_norm > 0)
+
+    x_size = float(np.linalg.norm(x, ord=np.inf))
     for _outer in range(max(1, int(max_iter))):
         report.iterations += 1
         J = _jacobian_coo(problem_obj, x, m, n)
         report.n_jacobian_evals += 1
         row_norm = np.sqrt(np.asarray(abs(J).power(2).sum(axis=1)).ravel())
-        w = 1.0 / np.maximum(row_norm, 1.0)
-
-        if radius is None:
-            delta = max(1.0, float(np.linalg.norm(x, ord=np.inf)))
-        else:
-            delta = float(radius)
+        x_norm = float(np.linalg.norm(x, ord=np.inf))
+        # The QP is posed in the unit `unit` for `d` and `1 / w` for the rows.
+        # Its steps, residuals and multipliers are then of order one, which is
+        # what `rho` and the QP solver's own tolerances assume.
+        unit = float(np.max(_distances(g, row_norm))) or x_norm or 1.0
+        x_size = max(x_size, x_norm, unit)
+        w = 1.0 / np.where(row_norm > 0, row_norm * unit, np.maximum(np.abs(g), 1.0))
+        delta = max(x_norm, 10.0 * unit) if radius is None else float(radius)
 
         # Elastic column count: one p and one q per constrained row.
         n_p = int(np.count_nonzero(eq_mask | lo_mask))
@@ -412,10 +443,8 @@ def project_to_feasible(
         nz = n + n_p + n_q
 
         # Diagonal Hessian — never an n×n identity.
-        w_p = w[eq_mask | lo_mask]
-        w_q = w[eq_mask | hi_mask]
         P = sp.diags(
-            np.concatenate([sigma * d_scale**2, w_p**2, w_q**2]),
+            np.concatenate([np.full(n, float(sigma)), np.ones(n_p + n_q)]),
             format="csc",
         )
         c_lin = np.concatenate([np.zeros(n), rho * np.ones(n_p + n_q)])
@@ -428,20 +457,20 @@ def project_to_feasible(
             (np.ones(n_q), (np.flatnonzero(eq_mask | hi_mask), np.arange(n_q))),
             shape=(m, n_q),
         ).tocsc()
-        # Row block: g + J d + p − q, in the elastic column layout.
-        row_block = sp.hstack([J, Ep, -Eq], format="csc")
+        # Row block: W (g + J d) + p − q, in the elastic column layout.
+        row_block = sp.hstack([sp.diags(w * unit) @ J, Ep, -Eq], format="csc")
 
         A = b = G = h = None
         if eq_mask.any():
             A = row_block.tocsr()[np.flatnonzero(eq_mask)].tocsc()
-            b = (g_l - g)[eq_mask]
+            b = (w * (g_l - g))[eq_mask]
         g_blocks, h_blocks = [], []
         if hi_mask.any():
             g_blocks.append(row_block.tocsr()[np.flatnonzero(hi_mask)].tocsc())
-            h_blocks.append((g_u - g)[hi_mask])
+            h_blocks.append((w * (g_u - g))[hi_mask])
         if lo_mask.any():
             g_blocks.append(-row_block.tocsr()[np.flatnonzero(lo_mask)].tocsc())
-            h_blocks.append(-(g_l - g)[lo_mask])
+            h_blocks.append((w * (g - g_l))[lo_mask])
         if g_blocks:
             G = sp.vstack(g_blocks, format="csc")
             h = np.concatenate(h_blocks)
@@ -449,19 +478,18 @@ def project_to_feasible(
         accepted_this_outer = False
         trial_delta = delta
         for _trial in range(max(1, int(max_trials))):
-            tr = trial_delta / d_scale
-            d_lo = np.maximum(x_l - x + margin, -tr)
-            d_hi = np.minimum(x_u - x - margin, tr)
+            d_lo = np.maximum(x_l - x + margin, -trial_delta)
+            d_hi = np.minimum(x_u - x - margin, trial_delta)
             # A margin wider than the box would invert it; a degenerate
             # box just pins d to 0 for that component.
             d_hi = np.maximum(d_hi, d_lo)
-            z_lo = np.concatenate([d_lo, np.zeros(n_p + n_q)])
-            z_hi = np.concatenate([d_hi, np.full(n_p + n_q, np.inf)])
+            z_lo = np.concatenate([d_lo / unit, np.zeros(n_p + n_q)])
+            z_hi = np.concatenate([d_hi / unit, np.full(n_p + n_q, np.inf)])
 
             # `check_psd=False` is a fact here, not an optimism: `P`
-            # is built above as a diagonal with entries `sigma*D**2`
-            # and `w**2`, all non-negative, so it is PSD by
-            # construction. Letting the default fire would run a dense
+            # is built above as a diagonal with entries `sigma` and
+            # one, all non-negative, so it is PSD by construction.
+            # Letting the default fire would run a dense
             # O(k^3) eigenvalue solve on the (n + n_p + n_q) block
             # whenever that stays under the solver's 1500 threshold —
             # which on a sparse model is the single largest allocation
@@ -484,8 +512,9 @@ def project_to_feasible(
                 continue
 
             z = np.asarray(res.x, dtype=float).ravel()
-            d = z[:n]
-            report.elastic_total = float(np.sum(np.abs(z[n:])))
+            d = unit * z[:n]
+            w_pq = np.concatenate([w[eq_mask | lo_mask], w[eq_mask | hi_mask]])
+            report.elastic_total = float(np.sum(np.abs(z[n:]) / w_pq))
 
             # Predicted violation at the linearized point.
             g_lin = g + J @ d
@@ -514,7 +543,15 @@ def project_to_feasible(
                 break
 
             report.rejected_trials += 1
-            trial_delta *= 0.5
+            # Shorten the step that failed, not a radius it may never have
+            # touched, by the minimum of the parabola through what the model
+            # promised and what happened.
+            cut = 0.1
+            if np.isfinite(theta_try) and theta_try > theta - predicted:
+                cut = 0.5 * predicted / (theta_try - theta + predicted)
+            trial_delta = min(max(cut, 0.1), 0.5) * min(
+                trial_delta, float(np.linalg.norm(d, ord=np.inf)) or trial_delta
+            )
 
         if not accepted_this_outer:
             report.termination = (
@@ -523,7 +560,8 @@ def project_to_feasible(
                 else "converged (no further improvement available)"
             )
             break
-        if theta <= (tol if tol is not None else 1e-10):
+        far = float(np.max(_distances(g, row_norm)))
+        if theta == 0.0 or 0.0 < far <= (tol if tol is not None else 1e-10) * x_size:
             report.termination = "violation below tolerance"
             break
     else:

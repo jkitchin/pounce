@@ -112,5 +112,9 @@ g = jax.grad(loss)(1.3)                  # exact for the discretisation
 The forward solve and the `R_y` / `R_yᵀ` linear solves run on the host (FERAL
 sparse LU); the parameter terms are taken by framework autodiff of the
 collocation residual at the converged nodes. In JAX, `jax.jvp` / `jax.jacfwd`
-work as well as `jax.grad` / `jax.jacrev`. Gradients are validated against finite differences in the
-test suite (`python/tests/test_dae.py`).
+work as well as `jax.grad` / `jax.jacrev`. Gradients are validated against
+finite differences in the test suite (`python/tests/test_dae.py`).
+
+`tol` is relative to the largest value each variable has taken so far, so the
+answer does not depend on units. A node whose Newton iteration does not converge
+raises an error.

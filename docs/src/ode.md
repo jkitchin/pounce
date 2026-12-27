@@ -197,6 +197,11 @@ back-solve as [`pounce.jax.solve_bvp`](bvp.md). The result is the collocation
 solution on the mesh you pass, and its gradients are **exact** for that
 discretisation.
 
+`tol` is relative to the largest value each state takes on the mesh, so the
+answer does not depend on the units of `y` or `t`. If the collocation system
+cannot be solved, usually because the mesh is too coarse, `odeint` raises an
+error.
+
 ## Performance
 
 `pounce.ode` runs the *same* algorithm as `scipy.integrate.solve_ivp(method=

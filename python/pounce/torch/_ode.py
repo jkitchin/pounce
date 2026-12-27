@@ -22,8 +22,10 @@ import numpy as np
 import torch
 
 from ..bvp import _core
+from ..bvp._jac import CollocationJacobian, ad_blocks
 from ..bvp._solve import _make_spline, ift_solve_transpose
 from ..ode._solve import mesh_initial_guess
+from ._host import node_jacobians
 
 
 def _cat(parts):
@@ -105,14 +107,23 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
 
         def nbc(ya, yb, pp):
             return np.asarray(ya, dtype=np.float64) - y0v_np
-        return nfun, nbc, y0v_np
+        blocks = ad_blocks(
+            nfun, nbc,
+            lambda xx, YY, pp: node_jacobians(
+                lambda x_, Y_, _p: _vec_rhs(fun, x_, Y_, th, has_theta),
+                xx, YY, pp,
+            ),
+            lambda ya, yb, pp: (np.eye(n), np.zeros((n, n)), np.zeros((n, 0))),
+        )
+        return nfun, nbc, y0v_np, blocks
 
     class _Solve(torch.autograd.Function):
         @staticmethod
         def forward(ctx, p):
-            from ..bvp._jac import CollocationJacobian
-            from ..bvp._newton import newton_solve, STATUS_CONVERGED
-            nfun, nbc, y0v_np = _np_callables(p.detach())
+            from ..bvp._newton import (
+                STATUS_CONVERGED, newton_failure, newton_solve_scaled,
+            )
+            nfun, nbc, y0v_np, blocks = _np_callables(p.detach())
 
             def fun_np(ti, yi):
                 return nfun(np.array([ti]), np.asarray(yi)[:, None], None)[:, 0]
@@ -124,18 +135,18 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
                 return _core.residual_of_z(z, nfun, nbc, t_np, n, m, 0,
                                            np.concatenate)
 
-            jac = CollocationJacobian(nfun, nbc, t_np, n, m, 0)
-            z_star, _it, status, rnorm = newton_solve(
+            jac = CollocationJacobian(nfun, nbc, t_np, n, m, 0, *blocks)
+            z_star, _it, status, rnorm = newton_solve_scaled(
                 residual_fn, jac, z0, n, m, 0, tol=float(tol),
             )
             # A non-converged z* gives a wrong trajectory and IFT gradients
             # about a point where R(z) != 0; there is no status field on the
             # solution, so fail loudly rather than return silently-wrong data.
             if status != STATUS_CONVERGED:
-                raise RuntimeError(
-                    "pounce.torch.odeint: collocation Newton did not converge "
-                    f"(status={status}, ||R||={rnorm:.3e}). The fixed mesh `t` "
-                    "is likely too coarse to resolve the dynamics — refine it."
+                raise newton_failure(
+                    "pounce.torch.odeint", status, rnorm,
+                    "The fixed mesh `t` is likely too coarse to resolve the "
+                    "dynamics — refine it.",
                 )
             z_star = np.asarray(z_star, dtype=np.float64)
             ctx.save_for_backward(p)
@@ -146,10 +157,11 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
         def backward(ctx, grad_out):
             (p,) = ctx.saved_tensors
             z_star = ctx._z_star
-            nfun, nbc, _ = _np_callables(p.detach())
+            nfun, nbc, _, blocks = _np_callables(p.detach())
             u = ift_solve_transpose(
                 nfun, nbc, t_np, n, m, 0, z_star,
                 grad_out.detach().cpu().numpy().astype(np.float64),
+                blocks=blocks,
             )
             u_t = torch.as_tensor(u, dtype=torch.float64)
             with torch.enable_grad():

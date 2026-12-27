@@ -49,7 +49,9 @@ mod deadline;
 pub(crate) mod debug;
 mod debug_stop;
 pub(crate) mod equilibrate;
+mod faces;
 pub(crate) mod fold;
+mod held;
 pub mod hsde;
 pub mod hsde_nonsym;
 pub mod hsde_scalars;
@@ -66,6 +68,7 @@ pub mod sensitivity;
 mod sigma_verdict;
 pub(crate) mod simplex;
 pub mod sos;
+mod units;
 
 pub use active_set::{
     ActiveSetQp, back_translate, back_translate_verified, back_translate_verified_inertia,

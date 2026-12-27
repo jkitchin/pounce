@@ -1728,12 +1728,18 @@ class QpSensitivity:
     ``parametric_step`` can silently over-damp ``dx/db`` (issues #284, #328).
     Two guards address this: the solve is internally refined against the
     unregularized KKT to recover ``dx/db`` wherever the information survives in
-    double precision, and :attr:`ill_conditioned` / :attr:`kkt_cond_estimate`
-    (build-time) and :attr:`last_step_residual` (per-step) let a caller
-    *detect* when a step is untrustworthy. :attr:`ill_conditioned` fires on
-    either a numerically singular KKT (condition estimate) or a step that
-    refinement could not solve (residual), so it stays honest even when a
-    well-scaled ``P`` hides the near-singularity from the condition estimate.
+    double precision, and :attr:`ill_conditioned` and
+    :attr:`last_step_residual` let a caller *detect* when a step is
+    untrustworthy. :attr:`ill_conditioned` fires on a step that refinement
+    could not solve; before the first one it reports on a trial step taken when
+    the object is built.
+
+    Which constraints are active does not depend on the units of the problem.
+    An interior-point solution leaves an inactive constraint the multiplier
+    ``mu / slack``, so instead of comparing multipliers with a fixed number, a
+    full step towards complementarity decides: it closes the slack of an active
+    constraint and the multiplier of an inactive one. ``active_tol`` is a floor
+    on a multiplier relative to the forces it balances.
 
     Example
     -------
@@ -1808,9 +1814,10 @@ class QpSensitivity:
         smooth but badly wrong value (issue #284). A large estimate flags that
         risk.
 
-        Well-conditioned sensitivities report a modest value (a few ``×10⁹``
-        even on badly-scaled data); a numerically singular one saturates near
-        ``1e16``. See :attr:`ill_conditioned` for the thresholded boolean and
+        It is the condition number of the matrix that is factored, which is
+        equilibrated (so it does not depend on units) and regularized (so it
+        saturates: a numerically singular system reads a few ``×10¹⁰``). Use
+        :attr:`ill_conditioned` for a yes-or-no answer and
         :attr:`last_step_residual` for the achieved per-step residual.
         """
         return float(self._inner.kkt_cond_estimate)
@@ -1819,19 +1826,15 @@ class QpSensitivity:
     def ill_conditioned(self) -> bool:
         """Whether ``dx/db`` may be unreliable because the KKT is near-singular.
 
-        ``True`` when **either** the build-time :attr:`kkt_cond_estimate`
-        exceeds an internal threshold (``1e14``) — a numerically singular KKT,
-        detectable before any step (issue #284) — **or** the most recent
-        :meth:`parametric_step` refined to a large relative KKT residual (issue
-        #328). The second clause covers the blind spot of the first: on a
-        well-scaled ``P`` with a near-parallel *constraint* Jacobian the
-        condition estimate saturates below its threshold, so before #328 a step
-        over-damped by ~3300x still reported ``ill_conditioned == False``; the
-        stalled refinement residual now fires the flag instead. It stays
-        ``False`` on well-conditioned problems, including the badly-scaled
-        equality-only and active-set cases, so it does not false-alarm.
+        ``True`` when a step refined to a large relative KKT residual, which
+        means that the returned ``dx/db`` does not satisfy the sensitivity
+        system (issues #284, #328). The step is the most recent
+        :meth:`parametric_step`, or before any, a trial step for a generic
+        ``db`` taken when the object was built. Also ``True`` when
+        :attr:`kkt_cond_estimate` exceeds ``1e14``. It stays ``False`` on
+        well-conditioned problems in any units.
 
-        Because the residual clause depends on the most recent step, read this
+        Because the answer depends on the most recent step, read this
         **after** calling :meth:`parametric_step` for the perturbation you care
         about. Use it as a guard: if ``ill_conditioned`` is ``True``, treat the
         :meth:`parametric_step` result as untrustworthy (or cross-check it,
@@ -1863,8 +1866,9 @@ class QpSensitivity:
     def active_indices(self) -> ActiveSet:
         """Which constraints are in the active set at the optimum.
 
-        The active set is read from the dual certificate, using the
-        ``active_tol`` passed to the constructor.
+        A weakly active constraint counts as active. A fixed variable
+        (``lb == ub``) is always active. See the class documentation for the
+        rule.
         """
         return ActiveSet(
             inequalities=tuple(self._inner.active_inequalities),
@@ -1881,29 +1885,29 @@ class QpSensitivity:
         the active set and :meth:`parametric_step` returns a genuine *one-sided*
         derivative — the other direction has a different, equally correct value.
 
-        **The rule (gh#989).** A constraint is weakly active when it binds
-        (slack below ``1e-3`` of the primal scale; for a bound, ``x`` within
-        ``1e-3·max(‖x‖∞, 1)`` of it) **and** its multiplier is negligible next
-        to the other forces at the columns it touches: for inequality row
-        ``i``, ``z_i·‖G_i‖∞ ≤ 1e-3 · max_{j ∈ supp(G_i)} T_j``, and for a bound
-        on ``x_j``, ``z_j ≤ 1e-3 · T_j``, where ``T_j`` is the largest term of
-        the stationarity equation at column ``j`` — ``|c_j|``, ``|(Px)_j|``,
-        ``‖P[:,j]‖∞·max(‖x‖∞, 1)``, ``|(Aᵀy)_j|``, ``Σ_k |G_kj|·z_k`` and the
-        bound multipliers. The scale is per row: a large multiplier elsewhere
-        in the model (an equality multiplier, or another row's) does not lift
-        the threshold of an unrelated row, and the screen is invariant to
-        rescaling the objective or an individual row. On a conic model only
-        orthant rows are screened, and cone-block duals do not enter ``T``.
+        **The rule (gh#989).** A constraint is weakly active when a full step
+        towards complementarity splits between its slack and its multiplier,
+        neither accounting for the whole pair; or when it binds **and** its
+        multiplier is negligible next to the other forces at the columns it
+        touches: for inequality row ``i``,
+        ``z_i·|G_ij| ≤ 1e-3 · T_j`` at every ``j`` it touches, and for a bound
+        on ``x_j``, ``z_j ≤ 1e-3 · T_j``. ``T_j`` is the largest term of the
+        stationarity equation at column ``j`` (from ``c``, ``Px``, ``Aᵀy``,
+        ``Gᵀz`` and the bound multipliers), or the force the objective's
+        curvature exerts there if that is larger. The scale is per row: a large
+        multiplier elsewhere in the model does not lift the threshold of an
+        unrelated row, and the screen does not depend on the units of the
+        variables, the rows or the objective. On a conic model only orthant
+        rows are screened, and cone-block duals do not enter ``T``.
 
         Nothing returned by :meth:`parametric_step` is wrong when this is
         non-empty; both branches are real derivatives. What it means is that the
         predictor should not be assumed to extrapolate in both directions. Probe
         the direction you actually care about.
 
-        This is the check :attr:`kkt_dim` cannot provide. On the QP below the
-        two branches of ``dx/db`` differ by 33%, and which one is reported turns
-        on the solver's ``tol`` — an unrelated setting. ``kkt_dim`` flips 4 → 3
-        across that change while this flag stays on throughout.
+        On the QP below the two branches of ``dx/db`` differ by 33%. The one
+        reported holds the weakly active constraint, whatever the solver's
+        ``tol``.
 
         Example
         -------

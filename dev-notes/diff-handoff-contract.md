@@ -206,10 +206,13 @@ Status tags reflect the build-and-test sweep recorded above.
    them (this is also most of step 6). `test_problem.py` asserts them
    against HS071's known active set; `test_jax.py` 85 passed (the
    producer addition is behavior-neutral on gradients).
-   *Consumer side not done:* the JAX/torch backwards still recompute the
-   mask. That rewiring is behavior-neutral by construction (same tol,
-   same rule), so it has no test signal and was intentionally skipped —
-   do it only when a *non-AD* consumer needs the mask it can't recompute.
+   *Consumer side:* the JAX/torch backwards do not use the masks, and
+   should not. A fixed threshold on a multiplier depends on the units of
+   the objective and on where the solve stopped, and it gave wrong
+   gradients for objectives of order 1e3. They decide from a Newton step
+   towards complementarity (`active_set` in `python/pounce/_ad_common.py`,
+   `held.rs` in `pounce-convex`), which depends on neither. The masks keep
+   their documented rule for consumers that want one.
 3. **[REVISED — document, don't rename] Reconcile the multiplier naming.**
    Investigation showed the surface names are *deliberate public
    contracts*, not accidental drift, so renaming would break consumers:

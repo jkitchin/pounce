@@ -74,16 +74,51 @@ is well short of the symmetric IPM's. Measured across four fixtures
 
 | quantity | measured range | constant | margin |
 |---|---|---|---|
-| `\|φ\|/primal_scale` | `4.1e-10` … `2.1e-9` | `FACET_ACTIVE_REL = 1e-6` | ~500× |
-| `‖z − ν∇φ‖∞ / max(‖z‖∞, dual_scale)` | `2.8e-8` … `3.4e-5` | `FACET_DUAL_REL = 1e-3` | ~30× above, ~1000× below a genuine mismatch |
+| `\|φ\|/‖s‖∞` | `4.1e-10` … `2.1e-9` | `FACE_REL = 1e-6` | ~500× |
+| `‖z − ν∇φ‖∞ / ‖z‖∞` | `2.8e-8` … `3.4e-5` | `FACET_DUAL_REL = 1e-3` | ~30× above, ~1000× below a genuine mismatch |
 
 `FACET_DUAL_REL`'s first value, `1e-6`, refused **two of the four correct
 solutions**. That is the argument for measuring rather than picking a round
 number that looks safe.
 
-The apex/boundary decision is relative to the problem's `primal_scale`, the
-same quantity the orthant guard uses, so the two cannot disagree about what
-"zero" means on one solution.
+## Which face: pairs, not lengths
+
+The first version took a slack as zero below `1e-8 · max(‖h‖∞, ‖Gx‖∞, 1)` and a
+multiplier likewise. The `1` was there because of a cone at its apex with
+`h = 0`: `s` and `Gx` are then both round-off, and nothing in the primal says
+what they are small next to. But a length of one is one in one system of units.
+Fourteen fixtures, one for each face of each family, restated in 11 systems:
+the right face was refused or misread in 4 or 5 of them for every boundary
+fixture, and a wrong derivative served in up to 3.
+
+No other length fixes it, because the primal has none to offer. The multiplier
+does. A cone block in the frame that `s` and `z` share is a list of
+complementary pairs, so each pair can be read as an orthant row is
+(`src/held.rs`): take one step towards complementarity and see which half it
+removes. The number of slack halves that are zero is the face
+(`src/faces.rs`).
+
+Random models with one to three blocks, solved, then restated with every
+variable, row and block in its own units, 10 to a random power up to `±spread`.
+Old rule on the 2451 of two seeds, new rule on the 3667 of three:
+
+| spread | old: refused or another face | new |
+|---|---|---|
+| 2 | 0.1% | 0 |
+| 4 | 2.5% | 0 |
+| 6 | 24% | 0 |
+| 9 | 52% | 1 model |
+
+In ordinary units the two agree on these, but for one the old rule refused.
+
+Two things this measurement found that the fixtures had not:
+
+* **The indicator has to be computed from the right half.** `1 + dz/z` and
+  `−ds/s` are equal on paper. For a free pair of an LP, `z ≈ 1e-11` next to
+  multipliers of size one, `dz` has an error of the size of `z`, and the first
+  form is anything between 0 and 1. It refused 9 of 326 good models.
+* **A pair that binds is held whatever the step says.** Where the feasible set
+  has no interior the multipliers are not unique and the step cannot speak.
 
 ## Where a fixture went blind, three times
 

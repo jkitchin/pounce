@@ -3,7 +3,7 @@ solve, and report what iteration 0 will see.
 
 This is the Python twin of the ``pounce check-x0`` CLI subcommand (see
 ``docs/src/initialization.md``): NaN/inf evaluations are fatal (a solve
-would abort with ``Invalid_Number_Detected``), bound violations and
+would fail, usually with ``Invalid_Number_Detected``), bound violations and
 on-bound components will be moved by the interior clamp, very large
 initial constraint violation usually means a wrong or missing starting
 point, and wide derivative magnitude spread is the early signal for
@@ -275,8 +275,10 @@ def preflight(
     ``cl``/``cu`` constraint bounds (``None`` = unbounded).
 
     Returns a :class:`PreflightReport`. ``report.fatal`` is True exactly
-    when an evaluation produced NaN/inf or raised, i.e. when a solve from
-    this ``x0`` would abort with ``Invalid_Number_Detected``. Bound and
+    when an evaluation produced NaN/inf, raised, or returned the wrong number
+    of values, i.e. when a solve from this ``x0`` would fail:
+    with ``Invalid_Number_Detected`` in most cases, with
+    ``Restoration_Failed`` when it is the objective. Bound and
     constraint violations are reported but are *not* fatal: the solver
     clamps bound violations and the interior-point method accepts an
     infeasible start.
@@ -285,19 +287,33 @@ def preflight(
     n = x0.size
     eval_errors: List[str] = []
 
-    def _try(label, fn, *args):
+    def _call(label, fn, *args, size=None):
+        """What the callback returns as a flat float array, which is how the
+        solver reads it. None, with the reason recorded, when it raises or
+        returns something else, or a number of values other than ``size``."""
         try:
-            return fn(*args)
+            v = fn(*args)
         except Exception as e:  # noqa: BLE001 - report, don't crash
             eval_errors.append(f"{label} raised {type(e).__name__}: {e}")
             return None
+        try:
+            if v is None:
+                raise TypeError
+            v = list(v) if hasattr(v, "__next__") else v
+            arr = np.asarray(v, dtype=float).ravel()
+        except (TypeError, ValueError):
+            eval_errors.append(f"{label} returned {type(v).__name__}, not numbers")
+            return None
+        if size is not None and arr.size != size:
+            eval_errors.append(f"{label} returned {arr.size} values, expected {size}")
+            return None
+        return arr
 
     # --- constraint bounds first (they define m) ---
     g = None
     if hasattr(problem_obj, "constraints"):
-        g = _try("constraints(x0)", problem_obj.constraints, x0)
+        g = _call("constraints(x0)", problem_obj.constraints, x0)
     if g is not None:
-        g = np.asarray(g, dtype=float).ravel()
         m = g.size
     elif cl is not None:
         m = np.asarray(cl, dtype=float).ravel().size
@@ -309,13 +325,13 @@ def preflight(
     g_u = _as_bounds(cu, m, np.inf)
 
     # --- evaluations at x0 ---
-    fval = _try("objective(x0)", problem_obj.objective, x0)
-    objective = float(fval) if fval is not None else None
+    fval = _call("objective(x0)", problem_obj.objective, x0, size=1)
+    objective = float(fval[0]) if fval is not None else None
 
     grad = None
     if hasattr(problem_obj, "gradient"):
-        grad = _try("gradient(x0)", problem_obj.gradient, x0)
-    grad = np.asarray(grad, dtype=float).ravel() if grad is not None else np.zeros(0)
+        grad = _call("gradient(x0)", problem_obj.gradient, x0, size=n)
+    grad = grad if grad is not None else np.zeros(0)
     grad_nonfinite, grad_nonfinite_count = _nonfinite_indexed(grad, max_list)
 
     g_arr = g if g is not None else np.zeros(0)
@@ -326,31 +342,32 @@ def preflight(
     jac_nonfinite_count = 0
     jac_vals = np.zeros(0)
     if m > 0 and hasattr(problem_obj, "jacobian"):
-        jv = _try("jacobian(x0)", problem_obj.jacobian, x0)
+        if hasattr(problem_obj, "jacobianstructure"):
+            rows, cols = problem_obj.jacobianstructure()
+            rows = np.asarray(rows, dtype=int).ravel()
+            cols = np.asarray(cols, dtype=int).ravel()
+        else:
+            rows, cols = np.divmod(np.arange(m * n), n)
+        jv = _call("jacobian(x0)", problem_obj.jacobian, x0, size=rows.size)
         if jv is not None:
-            jac_vals = np.asarray(jv, dtype=float).ravel()
-            if hasattr(problem_obj, "jacobianstructure"):
-                rows, cols = problem_obj.jacobianstructure()
-                rows = np.asarray(rows, dtype=int).ravel()
-                cols = np.asarray(cols, dtype=int).ravel()
-            else:
-                rows, cols = np.divmod(np.arange(jac_vals.size), n)
+            jac_vals = jv
             bad = np.flatnonzero(~np.isfinite(jac_vals))
             jac_nonfinite_count = int(bad.size)
             jac_nonfinite = [
                 (int(rows[k]), int(cols[k]), float(jac_vals[k]))
                 for k in bad[:max_list]
-                if k < rows.size
             ]
 
     # Hessian of the Lagrangian at (x0, lambda=0, obj_factor=1).
     hess_nonfinite_count: Optional[int] = None
     if hasattr(problem_obj, "hessian"):
-        hv = _try(
-            "hessian(x0, 0, 1)", problem_obj.hessian, x0, np.zeros(m), 1.0
+        size = None
+        if hasattr(problem_obj, "hessianstructure"):
+            size = np.asarray(problem_obj.hessianstructure()[0]).size
+        hvals = _call(
+            "hessian(x0, 0, 1)", problem_obj.hessian, x0, np.zeros(m), 1.0, size=size
         )
-        if hv is not None:
-            hvals = np.asarray(hv, dtype=float).ravel()
+        if hvals is not None:
             hess_nonfinite_count = int(np.count_nonzero(~np.isfinite(hvals)))
 
     # --- x0 vs bounds + clamp preview ---
@@ -417,7 +434,7 @@ def preflight(
     fatal = bool(eval_errors) or nonfinite_total > 0 or objective is None
     if eval_errors:
         warnings.append(
-            "an evaluation callback raised at the starting point; the solver "
+            "an evaluation callback failed at the starting point; the solver "
             "cannot start from this x0"
         )
     if nonfinite_total > 0:

@@ -3082,3 +3082,50 @@ In `issue_1450_change_of_variables.rs`, add `mode="linear"` at `(0.2, 2)`
 and `(0.2, 4)` to the corrected leg for the second item, and `COOLING` at
 `+1` under `Mode::Path` to
 `a_process_model_is_corrected_onto_the_resolve_in_any_units` for the third.
+
+## Convex sensitivity: the step is lost when one model spans 18 decades of units
+
+### What is wrong
+
+`QpSensitivity` decides the active set and the cone faces without units, but
+then solves a KKT system whose scaling depends on them. The max-norm
+equilibration in `Kkt::new` has no unique answer, so another system of units
+leads to another scaled matrix, and with units far enough apart its entries
+range over more than double precision holds. The step then moves, and
+`ill_conditioned()`, which reads a residual in the scaled system, does not
+always say so.
+
+### How big
+
+3667 random conic models (LPs and QPs of 3 to 7 variables, one to three
+blocks), each restated with every variable, row and block in units of its own,
+10 to a random power up to `±spread`. A step counts as moved above 1e-3 of its
+size:
+
+| spread | moved, flagged | moved, not flagged |
+|---|---|---|
+| 2 and 4 | 0 | 0 |
+| 6 | 3 | 1 (by 2e-3) |
+| 9 | 22 | 12 (by up to 0.7) |
+
+At spread 9 the rule before this one refused half of the models or put a block
+on the wrong face, so most of these used to be hidden by a refusal.
+
+### Workaround
+
+Units that make the numbers of the model ordinary.
+
+### What was tried
+
+A logarithmic least-squares scaling (Curtis-Reid) in front of the max-norm
+passes, which has one answer in every system of units. On 1223 of the models
+the moved steps at spread 9 went from 11 to 1. But it weighs an entry that is
+round-off like any other, and one LP that is solved correctly in ordinary units
+came out wrong (flagged) in them. That is the wrong trade.
+
+### How to tell whether a fix works
+
+`crates/pounce-convex/tests/conic_sens_units.rs` restates fixtures in 11 systems
+of units. Give each variable and block units of its own there, up to `10^±9`,
+and use random models: the fixtures alone do not show it. Compare the ordinary
+units as well.

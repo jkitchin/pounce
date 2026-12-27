@@ -396,6 +396,79 @@ where
 fn solve_qp_ipm_scoped<F>(
     prob: &QpProblem,
     opts: &QpOptions,
+    mut make_backend: F,
+    mut hook: Option<&mut dyn DebugHook>,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    in_natural_units(prob, opts, |prob, opts, _| {
+        solve_qp_ipm_as_given(prob, opts, &mut make_backend, hook.take())
+    })
+}
+
+/// Solve `prob` in the units its data suggests, or as given when those are the
+/// caller's (see [`crate::units`]).
+///
+/// The answer in natural units is taken if it is optimal, or a proof that the
+/// caller's own rows cannot hold. Failing that, `prob` is solved as given, and
+/// what that reaches stands unless the first answer is more definite. A problem
+/// that solves as given is therefore never lost here.
+///
+/// `solve` gets the problem and options to use and the units they are in, if
+/// they are not the caller's. A debugger's hook belongs to the first call only.
+fn in_natural_units(
+    prob: &QpProblem,
+    opts: &QpOptions,
+    mut solve: impl FnMut(&QpProblem, &QpOptions, Option<&crate::units::Units>) -> QpSolution,
+) -> QpSolution {
+    // The screen's tolerance is a width in the caller's units, so it comes
+    // before any scaling (`solve` repeats it, at no cost, on what is left).
+    let snapped;
+    let screened = match screen_variable_box(prob) {
+        BoxScreen::Feasible => prob,
+        BoxScreen::Empty => return solve(prob, opts, None),
+        BoxScreen::Snapped(p) => {
+            snapped = p;
+            &snapped
+        }
+    };
+    let Some(units) = crate::units::Units::of(screened) else {
+        return solve(prob, opts, None);
+    };
+    tracing::debug!(?units, "convex: solving in the problem's own units");
+    let inner = QpOptions {
+        obj_constant: units.scale_objective(opts.obj_constant),
+        ..*opts
+    };
+    let first = solve(&units.scale(screened), &inner, Some(&units));
+    let resolved = units.resolve(&first.x, opts.reg);
+    let first = units.restore(first);
+    let settled = match first.status {
+        QpStatus::Optimal => resolved,
+        QpStatus::PrimalInfeasible => units.keep_rows(),
+        _ => false,
+    };
+    if settled || crate::deadline::expired() || crate::debug_stop::requested() {
+        return first;
+    }
+    let mut second = solve(prob, opts, None);
+    let rank = |s: &QpSolution| match s.status {
+        QpStatus::Optimal | QpStatus::PrimalInfeasible | QpStatus::DualInfeasible => 2,
+        QpStatus::OptimalInaccurate => 1,
+        _ => 0,
+    };
+    let iters = first.iters + second.iters;
+    if rank(&first) > rank(&second) && resolved {
+        second = first;
+    }
+    second.iters = iters;
+    second
+}
+
+fn solve_qp_ipm_as_given<F>(
+    prob: &QpProblem,
+    opts: &QpOptions,
     make_backend: F,
     hook: Option<&mut dyn DebugHook>,
 ) -> QpSolution
@@ -1823,70 +1896,91 @@ pub fn solve_qp_ipm_warm<F>(
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
+    let mut make_backend = make_backend;
     crate::deadline::with_deadline(opts.time_limit, || {
         if crate::deadline::expired() {
             return timed_out_solution(prob);
         }
-        // gh #880: see `solve_socp_ipm`. This entry forces a non-HSDE
-        // options struct today, so it cannot reach `record` — but the
-        // invariant the `record` assertion states is "every entry installs
-        // the frame", and leaving the one exception to be rediscovered is
-        // how F8 happened.
-        let mut make_backend = make_backend;
-        // The lifted reduced answer is judged again on the full problem.
-        let framed = |sol: QpSolution| {
-            let sol = demote_optimum_above_tol(prob, sol, opts);
-            if crate::deadline::expired() {
-                mark_timed_out(sol)
-            } else {
-                sol
-            }
+        in_natural_units(prob, opts, |prob, opts, units| {
+            let scaled = units.map(|u| u.scale_warm_start(warm));
+            solve_qp_ipm_warm_scoped(
+                prob,
+                opts,
+                scaled.as_ref().unwrap_or(warm),
+                &mut make_backend,
+            )
+        })
+    })
+}
+
+/// The body of [`solve_qp_ipm_warm`].
+fn solve_qp_ipm_warm_scoped<F>(
+    prob: &QpProblem,
+    opts: &QpOptions,
+    warm: &QpWarmStart,
+    make_backend: &mut F,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    // gh #880: see `solve_socp_ipm`. This entry forces a non-HSDE
+    // options struct today, so it cannot reach `record` — but the
+    // invariant the `record` assertion states is "every entry installs
+    // the frame", and leaving the one exception to be rediscovered is
+    // how F8 happened.
+    // The lifted reduced answer is judged again on the full problem.
+    let framed = |sol: QpSolution| {
+        let sol = demote_optimum_above_tol(prob, sol, opts);
+        if crate::deadline::expired() {
+            mark_timed_out(sol)
+        } else {
+            sol
+        }
+    };
+    // gh #988 (second pass): columns with `lb == ub` are *eliminated*
+    // before the direct method runs. Expanded to rows they read
+    // `x <= v` and `-x <= -v`, a pair with no interior: the slack
+    // pair is forced to zero and the infeasible-start iteration
+    // stalls (the multi-week production LP with the first weeks
+    // pinned: iteration_limit at 199 where the cold HSDE solve
+    // takes 32). Substituting the pin out leaves a well-posed
+    // problem whose warm start behaves like any other.
+    //
+    // gh #988 (review): the cold fallback runs on the *reduced* problem
+    // too, and its verdict is lifted rather than re-derived. The second
+    // pass chained reduced-warm, reduced-cold, full-warm and full-cold,
+    // up to four `max_iter` budgets for one call. The reduction is exact
+    // (`x_F = v` substituted, the dropped rows hold), so a reduced optimum
+    // is a full optimum and a reduced certificate lifts to a full one --
+    // which is checked, not assumed, before it is returned.
+    if let Some(red) = FixedColumns::eliminate(prob, opts.tol) {
+        let w = red.project_warm(warm);
+        let red_opts = QpOptions {
+            obj_constant: opts.obj_constant + red.obj_shift,
+            ..*opts
         };
-        // gh #988 (second pass): columns with `lb == ub` are *eliminated*
-        // before the direct method runs. Expanded to rows they read
-        // `x <= v` and `-x <= -v`, a pair with no interior: the slack
-        // pair is forced to zero and the infeasible-start iteration
-        // stalls (the multi-week production LP with the first weeks
-        // pinned: iteration_limit at 199 where the cold HSDE solve
-        // takes 32). Substituting the pin out leaves a well-posed
-        // problem whose warm start behaves like any other.
-        //
-        // gh #988 (review): the cold fallback runs on the *reduced* problem
-        // too, and its verdict is lifted rather than re-derived. The second
-        // pass chained reduced-warm, reduced-cold, full-warm and full-cold,
-        // up to four `max_iter` budgets for one call. The reduction is exact
-        // (`x_F = v` substituted, the dropped rows hold), so a reduced optimum
-        // is a full optimum and a reduced certificate lifts to a full one --
-        // which is checked, not assumed, before it is returned.
-        if let Some(red) = FixedColumns::eliminate(prob, opts.tol) {
-            let w = red.project_warm(warm);
-            let red_opts = QpOptions {
-                obj_constant: opts.obj_constant + red.obj_shift,
-                ..*opts
-            };
-            let rsol = solve_qp_ipm_warm_with_fallback(&red.prob, &red_opts, &w, &mut make_backend);
-            return match rsol.status {
-                QpStatus::PrimalInfeasible | QpStatus::DualInfeasible => {
-                    let spent = rsol.iters;
-                    match red.lift_certificate(prob, rsol, opts) {
-                        Some(sol) => framed(sol),
-                        None => {
-                            let mut sol = solve_qp_ipm(prob, opts, &mut make_backend);
-                            sol.iters += spent;
-                            framed(sol)
-                        }
+        let rsol = solve_qp_ipm_warm_with_fallback(&red.prob, &red_opts, &w, &mut *make_backend);
+        return match rsol.status {
+            QpStatus::PrimalInfeasible | QpStatus::DualInfeasible => {
+                let spent = rsol.iters;
+                match red.lift_certificate(prob, rsol, opts) {
+                    Some(sol) => framed(sol),
+                    None => {
+                        let mut sol = solve_qp_ipm(prob, opts, &mut *make_backend);
+                        sol.iters += spent;
+                        framed(sol)
                     }
                 }
-                _ => framed(red.lift(prob, rsol, opts.obj_constant)),
-            };
-        }
-        framed(solve_qp_ipm_warm_with_fallback(
-            prob,
-            opts,
-            warm,
-            &mut make_backend,
-        ))
-    })
+            }
+            _ => framed(red.lift(prob, rsol, opts.obj_constant)),
+        };
+    }
+    framed(solve_qp_ipm_warm_with_fallback(
+        prob,
+        opts,
+        warm,
+        &mut *make_backend,
+    ))
 }
 
 fn solve_qp_ipm_warm_inner<F>(
@@ -1976,7 +2070,7 @@ pub fn solve_socp_ipm<F>(
     prob: &QpProblem,
     cones: &[ConeSpec],
     opts: &QpOptions,
-    make_backend: F,
+    mut make_backend: F,
 ) -> QpSolution
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
@@ -1990,10 +2084,12 @@ where
         // `solve_qp_ipm_warm_inner`, which forces a non-HSDE struct and
         // cannot. Before this, `solve_socp_ipm` returned the uncertified pick
         // as a clean `Optimal` on the same model `solve_qp_ipm` demotes.
-        let (sol, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
-            solve_socp_ipm_scoped(prob, cones, opts, make_backend, None)
-        });
-        demote_uncertified_sigma_optimum(sol, sigma_uncertified)
+        in_natural_units(prob, opts, |prob, opts, _| {
+            let (sol, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
+                solve_socp_ipm_scoped(prob, cones, opts, &mut make_backend, None)
+            });
+            demote_uncertified_sigma_optimum(sol, sigma_uncertified)
+        })
     })
 }
 
@@ -2177,19 +2273,23 @@ pub fn solve_socp_ipm_debug<F>(
     cones: &[ConeSpec],
     opts: &QpOptions,
     hook: &mut dyn DebugHook,
-    make_backend: F,
+    mut make_backend: F,
 ) -> QpSolution
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
     crate::deadline::with_deadline(opts.time_limit, || {
         // gh #880: see `solve_socp_ipm`.
-        let (sol, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
-            crate::debug_stop::with_scope(|| {
-                solve_socp_ipm_scoped(prob, cones, opts, make_backend, Some(hook))
+        let mut hook = Some(hook);
+        crate::debug_stop::with_scope(|| {
+            in_natural_units(prob, opts, |prob, opts, _| {
+                let hook = hook.take().map(|h| h as &mut dyn DebugHook);
+                let (sol, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
+                    solve_socp_ipm_scoped(prob, cones, opts, &mut make_backend, hook)
+                });
+                demote_uncertified_sigma_optimum(sol, sigma_uncertified)
             })
-        });
-        demote_uncertified_sigma_optimum(sol, sigma_uncertified)
+        })
     })
 }
 
@@ -2614,18 +2714,23 @@ where
             // cascade through its own HSDE fallback, which calls
             // `solve_socp_ipm_inner` directly rather than `solve_socp_ipm`,
             // so the frame has to be here rather than one layer in.
-            let (inner, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
-                let sol = solve_socp_ipm_warm_scoped(prob, cones, warm, opts, &mut make_backend);
-                let (mut sol, spent) = settle_feasibility(prob, sol, |twin| {
-                    solve_socp_ipm_inner(twin, cones, opts, &mut make_backend, None)
+            let sol = in_natural_units(prob, opts, |prob, opts, units| {
+                let scaled = units.map(|u| u.scale_warm_start(warm));
+                let warm = scaled.as_ref().unwrap_or(warm);
+                let (inner, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
+                    let sol =
+                        solve_socp_ipm_warm_scoped(prob, cones, warm, opts, &mut make_backend);
+                    let (mut sol, spent) = settle_feasibility(prob, sol, |twin| {
+                        solve_socp_ipm_inner(twin, cones, opts, &mut make_backend, None)
+                    });
+                    sol.iters += spent;
+                    sol
                 });
-                sol.iters += spent;
-                sol
+                finite_or_failed(
+                    prob,
+                    demote_uncertified_sigma_optimum(inner, sigma_uncertified),
+                )
             });
-            let sol = finite_or_failed(
-                prob,
-                demote_uncertified_sigma_optimum(inner, sigma_uncertified),
-            );
             if crate::deadline::expired() {
                 mark_timed_out(sol)
             } else {
@@ -5866,7 +5971,7 @@ impl QpFactorization {
     /// `NumericalFailure` solution is returned.
     pub fn solve(&mut self, prob: &QpProblem) -> QpSolution {
         crate::deadline::with_deadline(self.opts.time_limit, || {
-            let sol = self.solve_inner(prob, None);
+            let sol = self.solve_scoped(prob, None);
             if crate::deadline::expired() {
                 mark_timed_out(sol)
             } else {
@@ -5885,19 +5990,7 @@ impl QpFactorization {
     }
 
     fn solve_warm_scoped(&mut self, prob: &QpProblem, warm: &QpWarmStart) -> QpSolution {
-        let (expanded_z, _) = if prob.has_bounds() {
-            // `merge_bound_duals` needs the bound-row provenance.
-            let (_, bound_rows) = expand_bounds(prob);
-            (merge_bound_duals(prob, &bound_rows, warm), ())
-        } else {
-            (warm.z.clone(), ())
-        };
-        let w = WarmStart {
-            x: warm.x.clone(),
-            y: warm.y.clone(),
-            z: expanded_z,
-        };
-        let sol = self.solve_inner(prob, Some(&w));
+        let sol = self.solve_scoped(prob, Some(warm));
         if crate::deadline::expired() {
             mark_timed_out(sol)
         } else {
@@ -5905,27 +5998,53 @@ impl QpFactorization {
         }
     }
 
-    fn solve_inner(&mut self, prob: &QpProblem, warm: Option<&WarmStart>) -> QpSolution {
+    /// Solve in the problem's natural units, which leave its sparsity pattern
+    /// alone.
+    fn solve_scoped(&mut self, prob: &QpProblem, warm: Option<&QpWarmStart>) -> QpSolution {
+        let opts = self.opts;
+        in_natural_units(prob, &opts, |prob, opts, units| {
+            let warm = warm.map(|w| units.map_or_else(|| w.clone(), |u| u.scale_warm_start(w)));
+            let warm = warm.map(|w| {
+                let z = if prob.has_bounds() {
+                    // `merge_bound_duals` needs the bound-row provenance.
+                    merge_bound_duals(prob, &expand_bounds(prob).1, &w)
+                } else {
+                    w.z
+                };
+                WarmStart { x: w.x, y: w.y, z }
+            });
+            self.solve_inner(prob, opts, warm.as_ref())
+        })
+    }
+
+    fn solve_inner(
+        &mut self,
+        prob: &QpProblem,
+        opts: &QpOptions,
+        warm: Option<&WarmStart>,
+    ) -> QpSolution {
         let (expanded, bound_rows) = if prob.has_bounds() {
             expand_bounds(prob)
         } else {
             (prob.clone(), Vec::new())
         };
+        let mismatch = || {
+            let (y, z) = (vec![0.0; prob.m_eq()], vec![0.0; prob.m_ineq()]);
+            failed_solution(prob, vec![0.0; prob.n], y, z, 0)
+        };
+        // The pattern is built around the captured cone, one entry per row.
+        if expanded.m_ineq() != self.cone.dim() {
+            return mismatch();
+        }
         // Rebuild this instance's pattern and require it to match the
         // captured one exactly (same nnz, same row/col indices).
-        let kkt = KktStructure::build(&expanded, &self.cone, self.opts.reg, self.opts.kkt_row_elim);
+        let kkt = KktStructure::build(&expanded, &self.cone, opts.reg, opts.kkt_row_elim);
         if prob.n != self.n
             || kkt.fact_dim as Index != self.fact.dim()
             || kkt.airn != self.airn
             || kkt.ajcn != self.ajcn
         {
-            return failed_solution(
-                prob,
-                vec![0.0; prob.n],
-                vec![0.0; prob.m_eq()],
-                vec![0.0; prob.m_ineq()],
-                0,
-            );
+            return mismatch();
         }
         // Reuse the live factorization (it carries the symbolic analysis;
         // `run_ipm` refactors numerically per iteration). The same factor
@@ -5934,7 +6053,7 @@ impl QpFactorization {
         let sol = run_ipm(
             &expanded,
             &self.cone,
-            &self.opts,
+            opts,
             &kkt,
             &mut self.fact,
             warm,
@@ -5946,17 +6065,9 @@ impl QpFactorization {
             let mut twin = twin.clone();
             twin.p_lower = expanded.p_lower.clone();
             twin.p_lower.iter_mut().for_each(|t| t.val = 0.0);
-            let kkt = KktStructure::build(&twin, &self.cone, self.opts.reg, self.opts.kkt_row_elim);
+            let kkt = KktStructure::build(&twin, &self.cone, opts.reg, opts.kkt_row_elim);
             debug_assert!(kkt.airn == self.airn && kkt.ajcn == self.ajcn);
-            run_ipm(
-                &twin,
-                &self.cone,
-                &self.opts,
-                &kkt,
-                &mut self.fact,
-                None,
-                None,
-            )
+            run_ipm(&twin, &self.cone, opts, &kkt, &mut self.fact, None, None)
         });
         sol.iters += spent;
         split_bound_duals(prob, &bound_rows, sol)
