@@ -516,19 +516,24 @@ populations are recorded at their definitions rather than left as round
 numbers — the first value tried for the dual-ray test refused two of four
 correct solutions.
 
-The solve does not depend on the units either. `tol` is compared with residuals
-in the model's own units, in which a cone whose rows are of size `1e-9` meets it
-at a point that is 10% off. So an answer is also checked in the problem's
-*natural* units, the ones in which its coefficients, right-hand sides and bounds
-are as close to 1 as they can all be. If it does not hold there, or the solve
-failed, the problem is solved again in those units and the answer converted
-back. The multipliers come back in the model's units, and the residuals of the
-returned point are those of the model as given.
-
 For the NLP arm's much larger sensitivity surface — fix-relax and path modes,
 the directional decision at a kink, the corrector, activity classification,
 and the covariance/identifiability statistics — see
 [Sensitivity Analysis](sensitivity.md). The two arms are not at parity today.
+
+## Units
+
+The answer does not depend on the units a model is written in. `tol` is compared
+with residuals in the model's own units, in which a cone whose rows are of size
+`1e-9` meets it at a point that is 10% off. So an answer is also checked in the
+problem's *natural* units, the ones in which its coefficients, right-hand sides
+and bounds are as close to 1 as they can all be. If it does not hold there, or
+the solve failed, the problem is solved again in those units and the answer
+converted back. The multipliers come back in the model's units, and the
+residuals of the returned point are those of the model as given. An LP or QP the
+interior-point method reports `optimal` meets `tol` in them as well, up to
+rounding. A `max_iter`
+you set is for all these solves together.
 
 ## Presolve (PaPILO-inspired)
 
@@ -562,6 +567,13 @@ A truncated reduction is still correct — every reduction it did apply is a
 sound transform with its own dual recovery — and measured across the LP and
 QP suites the truncation costs only box tightness, never a structural
 reduction.
+
+Presolve itself works in the model's units, with tolerances that are absolute
+below 1, so a row whose numbers are all near `1e-10` looks redundant to it. The
+answer it leads to is checked on the model as given, in its
+[natural units](#units) and against `tol` in its own. If it fails, the model is
+solved without presolve; the CLI then says `Presolve: the postsolved answer
+failed the check on the original model; re-solved without presolve`.
 
 Presolve is applied automatically on the CLI LP/QP route; it lives in
 `pounce-convex::presolve` for Rust callers. See

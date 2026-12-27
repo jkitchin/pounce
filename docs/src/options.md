@@ -1695,7 +1695,9 @@ The gradient has the size of the objective only where the variables are of size
 box, or its larger value at the start and the answer. If the largest of these is
 a hundredth of the gradient or less, and the complementarity exceeds `1e-7` of
 it, the objective is scaled up by its inverse. This finds an objective of `1e-4`
-behind a gradient of 1 because one variable is in units of `1e4` its size.
+behind a gradient of 1 because one variable is in units of `1e4` its size. Such
+a re-solve gets 1.5 times the first solve's iterations, any other 3 times, and
+at least 50.
 
 The re-solve is promoted only if it returns a clean verdict, is no
 worse in the model's own units, strictly improves the quantity that triggered

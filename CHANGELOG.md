@@ -358,7 +358,15 @@ changes.
   checked in units read off the problem's own data, and where it fails there
   the problem is solved again in those units. This covers `solve_qp`, `solve_socp`,
   `sos_minimize`, the active-set QP engine and its session, and the CLI. A
-  problem whose answer holds is solved as before.
+  problem whose answer holds is solved as before. A `max_iter` you set bounds
+  these solves together.
+- Presolve no longer drops rows because their numbers are small. With rows of
+  1e-10 every one of them passed as redundant, and the point without them was
+  `optimal`. The answer is checked in the problem's own units, and the problem
+  solved without presolve if it fails there. So is one that misses `tol` once
+  presolve is undone, which was reported as `optimal_inaccurate`.
+- The direction returned for an unbounded LP or QP is one also after presolve. A
+  removed variable had its value in it, not zero.
 - An unbounded LP or QP is reported unbounded also when round-off gives its
   direction a slight curvature. Both QP engines ended in `numerical_failure` or at
   the iteration limit.
@@ -386,8 +394,12 @@ changes.
   smaller numbers than the Hessian. The error of the back-solve in those rows
   was hidden by the other rows, and a step could be wrong by a factor of 1e6
   with no warning.
+- Sensitivity steps, reduced Hessians and derivatives of a nonlinear solve are
+  right when it scaled the variables itself (`hessian_diagonal_scaling`) and the
+  scale audit then solved again. They came back in the scaled variables, wrong by
+  up to 1e6 in one entry, with no warning.
 - `QpSensitivity` gives the same derivative in every system of units, also when the
-  units within one model differ by up to 18 decades.
+  units within one model differ by up to 18 decades, for every cone.
 - `curve_fit` and `curve_fit_minima` no longer spend thousands of iterations at a fit
   with large residuals. The Gauss-Newton matrix they iterated with leaves out most
   of the curvature there. They go on with the exact Hessian; a search that took 37 s
