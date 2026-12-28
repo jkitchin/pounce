@@ -578,6 +578,11 @@ Multistart / find-minima (search for several local minima, not one):
                     // .sol output (AMPL `solver in.nl out.sol`).
                     if let Some((k, v)) = parse_kv(other) {
                         set_options.push((k, v));
+                    } else if other.contains('=') {
+                        // `max_iter=`, or the `=` of `max_iter = 5`. Read as a
+                        // path it would leave the option unset without a word,
+                        // and name a `.sol` file after it.
+                        return Err(format!("malformed option '{other}' (expected KEY=VALUE)"));
                     } else if problem.is_none() {
                         problem = Some(ProblemSource::NlFile(PathBuf::from(other)));
                     } else if sol_output.is_none() {
@@ -780,17 +785,45 @@ fn unquote(v: &str) -> &str {
 }
 
 /// Parse the AMPL `pounce_options` environment variable into
-/// `(key, value)` option pairs.
+/// `(key, value)` option pairs, and the words that make no pair.
 ///
 /// AMPL passes solver directives through a `<solver>_options` env var
 /// (here `pounce_options`): a whitespace-separated list of `key=value`
-/// tokens — the same `key=value` grammar pounce accepts as positional CLI
-/// options. Tokens without an `=` (AMPL's rarer `keyword value` spelling)
-/// are skipped rather than guessed at, matching the CLI parser, which has
-/// no `key value` form either. The caller applies these *before* the
-/// command-line `key=value` options so an explicit CLI flag wins.
-pub fn options_from_env(value: &str) -> Vec<(String, String)> {
-    value.split_whitespace().filter_map(parse_kv).collect()
+/// pairs, with whitespace allowed around the `=` and inside a quoted value.
+/// Words without an `=` (AMPL's rarer `keyword value` spelling) are skipped
+/// rather than guessed at, matching the CLI parser, which has no `key value`
+/// form either; the caller names them in a warning, since the run is not
+/// configured the way they ask. It applies the pairs *before* the command-line
+/// `key=value` options so an explicit CLI flag wins.
+pub fn options_from_env(value: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let (mut pairs, mut skipped) = (Vec::new(), Vec::new());
+    let until_space = |s: &str| s.find(char::is_whitespace).unwrap_or(s.len());
+    let mut rest = value.trim_start();
+    while !rest.is_empty() {
+        let (key, tail) =
+            rest.split_at(rest.find('=').unwrap_or(rest.len()).min(until_space(rest)));
+        let after = tail.trim_start();
+        let (pair, tail) = match after.strip_prefix(":=").or(after.strip_prefix('=')) {
+            None => (None, tail),
+            Some(v) => {
+                let v = v.trim_start();
+                let quoted = v
+                    .chars()
+                    .next()
+                    .filter(|q| matches!(q, '"' | '\''))
+                    .and_then(|q| v[1..].find(q))
+                    .map(|close| close + 2);
+                let (v, tail) = v.split_at(quoted.unwrap_or_else(|| until_space(v)));
+                (parse_kv(&format!("{key}={v}")), tail)
+            }
+        };
+        match pair {
+            Some(pair) => pairs.push(pair),
+            None => skipped.push(rest[..rest.len() - tail.len()].trim_end().to_string()),
+        }
+        rest = tail.trim_start();
+    }
+    (pairs, skipped)
 }
 
 #[cfg(test)]
@@ -1342,36 +1375,82 @@ mod tests {
         // AMPL `<solver>_options` convention: a whitespace-separated list
         // of key=value tokens. Code review 2026-06 item M15.
         assert_eq!(
-            options_from_env("max_iter=100 tol=1e-8"),
-            vec![
-                ("max_iter".into(), "100".into()),
-                ("tol".into(), "1e-8".into()),
-            ]
+            env_pairs("max_iter=100 tol=1e-8"),
+            ["max_iter|100", "tol|1e-8"]
         );
         // Multiple spaces / tabs / newlines all split.
+        assert_eq!(env_pairs("a=1\tb=2\n c=3"), ["a|1", "b|2", "c|3"]);
+    }
+
+    /// The pairs of an env string that has nothing but pairs in it.
+    fn env_pairs(s: &str) -> Vec<String> {
+        let (pairs, skipped) = options_from_env(s);
+        assert!(skipped.is_empty(), "{s:?} skipped {skipped:?}");
+        pairs.iter().map(|(k, v)| format!("{k}|{v}")).collect()
+    }
+
+    /// AMPL's own solvers read all of these as one option. Split on whitespace,
+    /// none of the three words holds a pair, and the option was lost.
+    #[test]
+    fn options_from_env_allows_whitespace_around_the_equals_sign() {
+        for s in [
+            "max_iter = 5",
+            "max_iter= 5",
+            "max_iter =5",
+            "max_iter := 5",
+            "max_iter:=5",
+            " max_iter\t=\n5 ",
+        ] {
+            assert_eq!(env_pairs(s), ["max_iter|5"], "{s:?}");
+        }
         assert_eq!(
-            options_from_env("a=1\tb=2\n c=3"),
-            vec![
-                ("a".into(), "1".into()),
-                ("b".into(), "2".into()),
-                ("c".into(), "3".into()),
-            ]
+            env_pairs("tol = 1e-8 max_iter=5 mu_strategy =adaptive"),
+            ["tol|1e-8", "max_iter|5", "mu_strategy|adaptive"]
         );
     }
 
     #[test]
+    fn options_from_env_keeps_a_quoted_value_whole() {
+        assert_eq!(
+            env_pairs(r#"option_file_name="/tmp/has space/x.opt" tol = '1e-8'"#),
+            ["option_file_name|/tmp/has space/x.opt", "tol|1e-8"]
+        );
+        // A quote that nothing closes is content.
+        assert_eq!(env_pairs(r#"a="b c=1"#), [r#"a|"b"#, "c|1"]);
+        assert_eq!(env_pairs("a='é ü'"), ["a|é ü"]);
+    }
+
+    #[test]
+    fn a_malformed_option_is_no_file_name() {
+        for bad in ["max_iter=", "=5", "=", "max_iter=\"\""] {
+            for args in [vec![bad], vec!["m.nl", bad], vec!["m.nl", "max_iter", bad]] {
+                let err = Args::parse_argv(argv(&args)).unwrap_err();
+                assert!(err.contains(&format!("malformed option '{bad}'")), "{err}");
+            }
+        }
+    }
+
+    #[test]
     fn options_from_env_skips_non_kv_tokens_and_empty() {
-        // Tokens without `=` (AMPL's `keyword value` spelling) are skipped,
-        // matching the CLI grammar, which has no `key value` form either.
+        // Words without `=` (AMPL's `keyword value` spelling) are skipped,
+        // matching the CLI grammar, which has no `key value` form either, and
+        // reported to the caller.
+        let words = |s| options_from_env(s).1;
         assert_eq!(
             options_from_env("max_iter=100 bareword tol=1e-8"),
-            vec![
-                ("max_iter".into(), "100".into()),
-                ("tol".into(), "1e-8".into()),
-            ]
+            (
+                vec![
+                    ("max_iter".into(), "100".into()),
+                    ("tol".into(), "1e-8".into()),
+                ],
+                vec!["bareword".into()]
+            )
         );
-        assert!(options_from_env("").is_empty());
-        assert!(options_from_env("   \t\n ").is_empty());
-        assert!(options_from_env("just some words").is_empty());
+        assert!(env_pairs("").is_empty());
+        assert!(env_pairs("   \t\n ").is_empty());
+        assert_eq!(words("just some words"), ["just", "some", "words"]);
+        assert_eq!(words("max_iter 5"), ["max_iter", "5"]);
+        assert_eq!(words("max_iter="), ["max_iter="]);
+        assert_eq!(words("= 5"), ["= 5"]);
     }
 }

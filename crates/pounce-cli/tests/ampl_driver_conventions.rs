@@ -146,3 +146,36 @@ fn cli_key_value_overrides_pounce_options_env() {
         "env max_iter=1 leaked past the CLI override; output:\n{combined}"
     );
 }
+
+/// `max_iter = 5` is one option to AMPL's own solvers. Words that make no
+/// `KEY=VALUE` pair are still skipped, and named: the solve is not configured the
+/// way they ask. Both used to be dropped without a word.
+#[test]
+fn pounce_options_env_var_with_spaces_or_bare_words() {
+    let dir = scratch("env_spaces");
+    let stub = stub_in(&dir);
+    let run = |env: &str| {
+        let out = Command::new(pounce_exe())
+            .arg(format!("{}.nl", stub.display()))
+            .args(["solver_selection=nlp", "--no-sol"])
+            .env("pounce_options", env)
+            .output()
+            .expect("spawn pounce");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let warning = "ignored in $pounce_options (expected KEY=VALUE): ";
+
+    let (stdout, stderr) = run("tol = 1e-6 max_iter = 0");
+    assert!(stdout.contains("Maximum Number of Iterations"), "{stdout}");
+    assert!(!stderr.contains(warning), "{stderr}");
+
+    let (stdout, stderr) = run("tol=1e-6 max_iter 0");
+    assert!(stdout.contains("Optimal Solution Found"), "{stdout}");
+    assert!(
+        stderr.contains(&format!("{warning}max_iter 0\n")),
+        "{stderr}"
+    );
+}

@@ -249,11 +249,17 @@ fn real_main() -> ExitCode {
 
     // AMPL drivers pass solver directives via the `<solver>_options` env
     // var (`pounce_options`): a whitespace-separated list of `key=value`
-    // tokens. Merge them ahead of the command-line `key=value` options so
+    // pairs. Merge them ahead of the command-line `key=value` options so
     // an explicit CLI flag overrides the env var (set_options is applied
     // last-wins). Pyomo, which writes options as CLI args, is unaffected.
     if let Ok(env_opts) = std::env::var("pounce_options") {
-        let mut merged = pounce_cli::cli::options_from_env(&env_opts);
+        let (mut merged, skipped) = pounce_cli::cli::options_from_env(&env_opts);
+        if !skipped.is_empty() {
+            eprintln!(
+                "pounce: warning: ignored in $pounce_options (expected KEY=VALUE): {}",
+                skipped.join(" ")
+            );
+        }
         if !merged.is_empty() {
             merged.append(&mut args.set_options);
             args.set_options = merged;
