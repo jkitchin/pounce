@@ -74,7 +74,7 @@ export IPOPT_LINEAR_SOLVER
 	macmpec-run macmpec-rerun macmpec-check \
 	mpcc-opf-selftest mpcc-opf-run \
 	capacity-equilibria-selftest capacity-equilibria-run \
-	mpcc-opf-transmission-selftest relu-nn-selftest mpcc-compare \
+	mpcc-opf-transmission-selftest relu-nn-selftest mpcc-compare verify-successes \
 	flash-selftest flash-smoke flash-run \
 	clean-bench clean-bench-large-scale clean-bench-nl clean-bench-report \
 	pounce-bin
@@ -85,6 +85,7 @@ help:
 	@echo ""
 	@echo "  benchmark         Release sweep: rerun pounce on each suite (incremental), then composite report"
 	@echo "  benchmark-rerun   Wipe all pounce results then full rebuild (force everything)"
+	@echo "  verify-successes  Recompute the constraints at every point the runs reported solved"
 	@echo "  benchmark-report  Regenerate benchmarks/BENCHMARK_REPORT.md only (no suites rerun)"
 	@echo ""
 	@echo "The ipopt-ma57 reference is decoupled from releases — run it once and commit it:"
@@ -879,12 +880,32 @@ benchmark: pounce-bin
 # they render in a section of their own in the report.
 	-$(MAKE) macmpec-run
 	-$(MAKE) mpcc-compare
+	-$(MAKE) verify-successes
 	-$(MAKE) benchmark-report
 	@echo "Benchmark sweep complete. Report: benchmarks/BENCHMARK_REPORT.md"
 
 # Force a full rebuild — wipes every suite's outputs first, then runs
 # the incremental sweep (which now finds nothing cached).
 benchmark-rerun: clean-bench benchmark
+
+# Recompute the constraints at every point the sweep reported solved, with
+# `pounce verify` (which evaluates the model and ignores the solver's own
+# residuals). A status is the solver's claim; this is the check on it. The
+# report prints the result, and the target fails on a false success.
+VERIFIED := $(REPO_ROOT)/benchmarks/verified_successes.txt
+verify_pair = $(if $(wildcard $(REPO_ROOT)/benchmarks/$(1)/logs/$(1)),$(2) $(REPO_ROOT)/benchmarks/$(1)/logs/$(1))
+
+verify-successes:
+	rm -f $(VERIFIED)
+	$(PYTHON) $(REPO_ROOT)/benchmarks/scripts/verify_successes.py --pounce $(POUNCE_BIN) --output $(VERIFIED) \
+	  $(call verify_pair,vanderbei,$(nldir_vanderbei)) $(call verify_pair,electrolyte,$(nldir_electrolyte)) \
+	  $(call verify_pair,grid,$(nldir_grid)) $(call verify_pair,cho,$(nldir_cho)) \
+	  $(call verify_pair,large_scale,$(nldir_large_scale)) $(call verify_pair,mittelmann,$(nldir_mittelmann)) \
+	  $(call verify_pair,lbfgs,$(nldir_mittelmann)) $(call verify_pair,gas,$(nldir_gas)) \
+	  $(call verify_pair,water,$(nldir_water)) $(call verify_pair,qp,$(nldir_qp)) \
+	  $(call verify_pair,qp_convex,$(nldir_qp)) $(call verify_pair,lp,$(nldir_lp)) \
+	  $(call verify_pair,lp_convex,$(nldir_lp)) $(call verify_pair,lpopt,$(nldir_lpopt)) \
+	  $(call verify_pair,macmpec,$(nldir_macmpec))
 
 # Generate composite report from existing results JSONs.
 benchmark-report:
@@ -948,4 +969,5 @@ clean-bench-nl:
 # report's own provenance line then reads `-dirty` on a clean checkout. Restore
 # the committed copy instead; `benchmark-report` overwrites it at the end.
 clean-bench-report:
+	rm -f $(REPO_ROOT)/benchmarks/verified_successes.txt
 	git -C $(REPO_ROOT) checkout -- benchmarks/BENCHMARK_REPORT.md 2>/dev/null || true

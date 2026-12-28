@@ -31,6 +31,9 @@ changes.
   heuristics turn off once the violation is below
   `expect_infeasible_problem_ctol`. Both thresholds used to be refused as
   unimplemented. The default is still `no`, which changes nothing.
+- `make -C benchmarks verify-successes` recomputes the constraints at every
+  point a benchmark run reported solved, with `pounce verify`. The sweep runs
+  it and the report prints the result.
 
 ### Changed
 - **Models in which many small blocks share a few columns solve faster**,
@@ -83,6 +86,16 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- The NLP solver no longer reports `Solve_Succeeded` at an infeasible point
+  because the iterate ran away on nonlinear constraints. A residual within
+  rounding error of a constraint is not counted against convergence, and that
+  allowance grows with the constraint's gradient, which on a nonlinear
+  constraint grows with the iterate. Of 252 solves of small models with no
+  feasible point, 9 ended in success in 0.24.0, one of them violating a
+  constraint by `7e11`; now none does. On Vanderbei's `britgas`, whose optimum
+  is 0, unreleased code stopped at `-0.095` with a constraint violated by
+  `1.4e-4`. The gradient now counts only up to 100 times its value at the
+  starting point. gh#1394 fixed the same mistake for the size of `x`.
 - `solve_qp`, `solve_socp`, their batched forms, `QpFactorization` and the CLI's
   convex solver no longer lose accuracy when the objective is tiny in its units.
   With `x` in small units the answer was wrong by up to its own size under
@@ -392,9 +405,6 @@ changes.
 - An LP or QP answer is also judged by the sizes its own values give the model,
   which noise in a constant cannot throw off. `5e-10 <= x <= 1e-9` with a cost of
   `1e9`, beside a variable near one, ended in `numerical_failure` and is solved.
-- Presolve no longer hands the default QP driver a bound of its own making that a
-  row with a tiny coefficient implies: `HUESTIS` takes 25 iterations for 44 and
-  `BOYD1` 35 for 49.
 - The checks of an LP's answer take less time. An optimum whose multipliers show that
   the LP is bounded is no longer searched for a direction in which it is not: `nsir2`
   takes 3 s for 11. And the unit an error is reported in is worked out once for a
