@@ -36,7 +36,10 @@
 use crate::cones::ConeSpec;
 use crate::ipm::QpWarmStart;
 use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus, Triplet};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 /// Size of the largest objective term, or coefficient, below which a problem is
 /// solved in its own units. This is not the optimal value.
@@ -626,17 +629,76 @@ fn drop_rounding(g: &mut Vec<Triplet>, scales: &[RowScale]) {
     g.retain(|t| t.val.abs() > ROUNDING * largest[&key(t)]);
 }
 
+/// How many problems' units are kept: a solve goes back and forth between the
+/// problem as given, presolved, and each of these scaled.
+const KEEP: usize = 6;
+
+thread_local! {
+    /// The units last read on this thread, the latest used first.
+    static KEPT: RefCell<VecDeque<([u64; 2], Option<Units>)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// 128 bits that tell all that [`Units::read`] is given from anything else.
+fn fingerprint(prob: &QpProblem, cones: &[ConeSpec], row_noise: f64) -> [u64; 2] {
+    [0_u64, 1].map(|salt| {
+        let mut to = DefaultHasher::new();
+        (salt, prob.n, row_noise.to_bits()).hash(&mut to);
+        for ts in [&prob.p_lower, &prob.a, &prob.g] {
+            ts.len().hash(&mut to);
+            for t in ts {
+                (t.row, t.col, t.val.to_bits()).hash(&mut to);
+            }
+        }
+        for vs in [&prob.c, &prob.b, &prob.h, &prob.lb, &prob.ub] {
+            vs.len().hash(&mut to);
+            vs.iter().for_each(|v| v.to_bits().hash(&mut to));
+        }
+        for cone in cones {
+            std::mem::discriminant(cone).hash(&mut to);
+            match cone {
+                ConeSpec::Nonneg(n) | ConeSpec::SecondOrder(n) | ConeSpec::Psd(n) => {
+                    n.hash(&mut to)
+                }
+                ConeSpec::Power(alpha) => alpha.to_bits().hash(&mut to),
+                ConeSpec::Exponential => {}
+            }
+        }
+        to.finish()
+    })
+}
+
 impl Units {
     /// The natural units of `prob`, whose inequality rows are in the product of
     /// `cones`, and in the orthant beyond them. `None` if the data does not
     /// give any.
     pub(crate) fn of(prob: &QpProblem, cones: &[ConeSpec]) -> Option<Units> {
-        Self::read(prob, cones, ROW_NOISE)
+        Self::kept_or_read(prob, cones, ROW_NOISE)
     }
 
     /// [`Units::of`] with every row taken for data, however small.
     pub(crate) fn of_every_row(prob: &QpProblem, cones: &[ConeSpec]) -> Option<Units> {
-        Self::read(prob, cones, 0.0)
+        Self::kept_or_read(prob, cones, 0.0)
+    }
+
+    /// [`Units::read`], or what it gave the last time for the same data. One solve
+    /// asks for the units of each problem that it handles many times: to choose
+    /// them, for the stopping rule and for every residual that is reported.
+    fn kept_or_read(prob: &QpProblem, cones: &[ConeSpec], row_noise: f64) -> Option<Units> {
+        let key = fingerprint(prob, cones, row_noise);
+        let kept = KEPT.with_borrow_mut(|kept| {
+            let at = kept.iter().position(|(k, _)| *k == key)?;
+            let entry = kept.remove(at)?;
+            kept.push_front(entry);
+            kept.front().map(|(_, units)| units.clone())
+        });
+        kept.unwrap_or_else(|| {
+            let units = Self::read(prob, cones, row_noise);
+            KEPT.with_borrow_mut(|kept| {
+                kept.truncate(KEEP - 1);
+                kept.push_front((key, units.clone()));
+            });
+            units
+        })
     }
 
     fn read(prob: &QpProblem, cones: &[ConeSpec], row_noise: f64) -> Option<Units> {
@@ -1309,5 +1371,52 @@ impl Units {
             it.objective *= self.obj;
         }
         sol
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is kept is what is read, also where two models differ in one number
+    /// or in their cones alone, and after others have taken its place.
+    #[test]
+    fn the_units_kept_are_those_of_the_same_data() {
+        let model = |b: f64, ub: f64| QpProblem {
+            n: 2,
+            p_lower: vec![Triplet::new(0, 0, 1e-6)],
+            c: vec![1e-4, 1e3],
+            a: vec![Triplet::new(0, 0, 1e-9), Triplet::new(0, 1, 1e-3)],
+            b: vec![b],
+            g: vec![Triplet::new(0, 0, 1.0), Triplet::new(1, 1, 1e5)],
+            h: vec![1e6, 1.0],
+            lb: vec![0.0; 2],
+            ub: vec![1e9, ub],
+        };
+        let soc = [ConeSpec::SecondOrder(2)];
+        let models: Vec<QpProblem> = (0..2 * KEEP as i32)
+            .flat_map(|k| [model(10_f64.powi(k), 1.0), model(1.0, 10_f64.powi(k + 1))])
+            .collect();
+        for _ in 0..2 {
+            for prob in &models {
+                for cones in [&[][..], &soc] {
+                    for (noise, kept) in [
+                        (ROW_NOISE, Units::of(prob, cones)),
+                        (0.0, Units::of_every_row(prob, cones)),
+                        (ROW_NOISE, Units::of(prob, cones)),
+                    ] {
+                        assert_eq!(kept, Units::read(prob, cones, noise));
+                    }
+                }
+            }
+        }
+        KEPT.with_borrow(|kept| assert_eq!(kept.len(), KEEP));
+        let mut seen: Vec<[u64; 2]> = (models.iter())
+            .flat_map(|p| [fingerprint(p, &[], 0.0), fingerprint(p, &soc, 0.0)])
+            .collect();
+        let all = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), all);
     }
 }

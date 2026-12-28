@@ -1026,9 +1026,9 @@ where
 /// `tol`: with a dual residual within `tol`, a feasible zero-curvature
 /// direction already has `cᵀu >= -tol`. The
 /// direction that earned the verdict is reported in `x`, as the active-set
-/// driver does (gh#1318). Costs at most two factorizations (`P + δI`, then the
-/// constrained KKT matrix), and only on such a QP that the cheap unprojected
-/// test did not settle.
+/// driver does (gh#1318). Costs a factorization of `P + δI` and up to four of the
+/// constrained KKT matrix, and only where neither the cheap unprojected test nor,
+/// in an LP, [`multipliers_rule_out_a_ray`] settles it.
 fn inaccurate_runaway_is_unbounded<F>(
     prob: &QpProblem,
     sol: QpSolution,
@@ -1043,7 +1043,7 @@ where
         QpStatus::Optimal => sol.kkt_residuals(prob).dual_infeasibility > tol,
         _ => false,
     };
-    if !doubtful || crate::deadline::expired() {
+    if !doubtful || crate::deadline::expired() || multipliers_rule_out_a_ray(prob, &sol) {
         return sol;
     }
     // Both projections: `recession_rescue` runs the constrained one itself
@@ -1056,6 +1056,53 @@ where
         },
         None => sol,
     }
+}
+
+/// Whether the multipliers of an LP's answer show that no ray can certify it
+/// unbounded.
+///
+/// A direction `d` that keeps to the rows and bounds for ever has `Ad = 0` and
+/// `Gd ≤ 0`, so with `z ≥ 0` and the reduced costs `r = c + Aᵀy + Gᵀz` it has
+/// `cᵀd ≥ rᵀd`. With `‖d‖∞ = 1` the cost falls by no more than the sum of the
+/// `|r_j|` that `d` can go against: `d_j ≥ 0` where only a lower bound holds `x_j`,
+/// and `d_j = 0` where both do. A certificate asks for more than `1e-7`
+/// ([`crate::active_set::recession_ray_certifies`]), and what is within the
+/// rounding of `cᵀd` is no descent.
+///
+/// The search for a ray factorizes a system as large as the solve's own four
+/// times. NETLIB `dfl001` has costs of `4e7`, which leave a dual residual of
+/// `1.5e-8` by rounding alone, and spent 6 of its 24 s on it.
+///
+/// Not asked of a QP, whose reduced costs have `Px` in them: at a far-out `x` the
+/// rounding of that hides a descent.
+fn multipliers_rule_out_a_ray(prob: &QpProblem, sol: &QpSolution) -> bool {
+    if prob.p_lower.iter().any(|t| t.val != 0.0)
+        || sol.y.len() != prob.m_eq()
+        || sol.z.len() != prob.m_ineq()
+    {
+        return false;
+    }
+    let mut r = prob.c.clone();
+    for t in &prob.a {
+        r[t.col] += t.val * sol.y[t.row];
+    }
+    for t in &prob.g {
+        r[t.col] += t.val * sol.z[t.row].max(0.0);
+    }
+    let fall: f64 = (r.iter().enumerate())
+        .map(|(j, r)| {
+            let below = prob.lb_of(j) > -crate::qp::BOUND_INF;
+            let above = prob.ub_of(j) < crate::qp::BOUND_INF;
+            match (below, above) {
+                (true, true) => 0.0,
+                (true, false) => (-r).max(0.0),
+                (false, true) => r.max(0.0),
+                (false, false) => r.abs(),
+            }
+        })
+        .sum();
+    let rounding = f64::EPSILON * prob.c.iter().map(|c| c.abs()).sum::<f64>();
+    fall <= rounding.max(1e-7)
 }
 
 /// gh#984 item 3: never hand back `Optimal` beside a KKT error above `tol`.
@@ -10974,6 +11021,66 @@ mod issue1351_inaccurate_runaway_tests {
             let far = inaccurate(QpStatus::Optimal, 3.12e8);
             let out = inaccurate_runaway_is_unbounded(&model(0.0), far, tol, &mut mk);
             assert_eq!(out.status, want, "tol = {tol}");
+        }
+    }
+
+    /// An LP is asked only where its reduced costs leave room for a ray.
+    #[test]
+    fn an_lp_is_asked_only_where_its_multipliers_allow_a_ray() {
+        // `min c·x` over `x₀ + x₁ = 1`, `x₀ ≥ 0`, `x₁` as `lb` and `ub` say.
+        let lp = |c: [f64; 2], lb: f64, ub: f64| QpProblem {
+            n: 2,
+            p_lower: vec![],
+            c: c.to_vec(),
+            a: vec![Triplet::new(0, 0, 1.0), Triplet::new(0, 1, 1.0)],
+            b: vec![1.0],
+            g: vec![],
+            h: vec![],
+            lb: vec![0.0, lb],
+            ub: vec![crate::qp::POS_INF, ub],
+        };
+        let (free, none) = (crate::qp::NEG_INF, crate::qp::POS_INF);
+        // The point is `(t, 1 − t)`, and `y` is the row's multiplier.
+        let ask = |prob: &QpProblem, status, t: f64, y: f64| {
+            let mut factors = 0;
+            let mut mk = || {
+                factors += 1;
+                backend()
+            };
+            let sol = QpSolution {
+                x: vec![t, 1.0 - t],
+                y: vec![y],
+                z_lb: vec![0.0; 2],
+                z_ub: vec![0.0; 2],
+                ..inaccurate(status, 0.0)
+            };
+            let out = inaccurate_runaway_is_unbounded(prob, sol, 1e-8, &mut mk);
+            (out.status, factors > 0)
+        };
+        let (optimal, inaccurate) = (QpStatus::Optimal, QpStatus::OptimalInaccurate);
+        for status in [optimal, inaccurate] {
+            // Costs of `4e7` that a rounded multiplier misses by a few ulps, in
+            // either direction, and one whose reduced costs only hold `x` at 0.
+            let ulps = 3.0 * 4e7 * f64::EPSILON;
+            for y in [-4e7 - ulps, -4e7 + ulps] {
+                let large = lp([4e7, 4e7], free, none);
+                assert_eq!(ask(&large, status, 0.5, y), (status, false), "y = {y}");
+            }
+            let held = lp([2.0, 1.0], 0.0, none);
+            assert_eq!(ask(&held, status, 0.0, -1.0), (status, false));
+            // `d₁ = 0` between two bounds, whatever the reduced cost.
+            let boxed = lp([1.0, -3.0], 0.0, 1.0);
+            assert_eq!(ask(&boxed, status, 0.0, 0.0), (status, false));
+            // A ray along `(1, −1)`, which the reduced costs show in each of the
+            // two columns.
+            let ray = lp([-1.0, 0.0], free, 5.0);
+            for y in [0.0, 1.0] {
+                assert_eq!(
+                    ask(&ray, status, 1e9, y).0,
+                    QpStatus::DualInfeasible,
+                    "y = {y}"
+                );
+            }
         }
     }
 

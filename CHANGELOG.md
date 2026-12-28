@@ -461,6 +461,12 @@ changes.
   before, so only a time limit ended the solve. The perturbation grows now. A
   debug build panicked there, and also with `perturb_always_cd=yes` when the
   first matrix of an iterate was singular.
+- Large LPs and QPs spend less time on checking the answer. The sizes that a
+  model's data gives its variables and rows are worked out once for each solve,
+  not at every check. An LP whose multipliers already rule out that it is
+  unbounded is no longer searched for a ray, which took up to four
+  factorizations of its largest matrix. NETLIB `dfl001` took 22 s and takes 17 s.
+  Answers and iterations are the same.
 
 ## [0.24.1] - 2026-12-23
 
