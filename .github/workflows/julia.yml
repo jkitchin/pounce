@@ -59,6 +59,9 @@ jobs:
           - os: ubuntu-latest
             julia: '1'
             native: v0.23.0
+          - os: ubuntu-latest
+            julia: '1'
+            native: v0.24.1
     steps:
       - uses: actions/checkout@v5
       - name: Check out older native release
