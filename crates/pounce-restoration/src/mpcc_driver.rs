@@ -485,6 +485,17 @@ fn solve_in_pair_units(
     ));
     // An answer that is none in these units gives way to a failure found in them.
     let misled = sizes.small && stands == 0 && grounds(&given) > 0;
+    // With sizes that are guesses, one whose pairs hold in them is a point of the
+    // model all the same, and is not given up for one with a worse objective.
+    let a_point = !sizes.known
+        && model_at(&scaled, &units.enter(&given.x), sense)
+            .and_then(|at| natural_residual(&at.input(&pairs, 1e-8, 1e-4)))
+            .is_some_and(|(residual, _)| residual <= PAIR_RESIDUAL);
+    let worse = |own: &MpccOutcome| {
+        let own_f = sense * units.objective(own.statistics.final_objective);
+        let given_f = sense * given.statistics.final_objective;
+        own_f > given_f + 1e-6 * given_f.abs().max(1.0)
+    };
     let better = |own: &MpccOutcome| {
         if grounds(own) <= stands || sizes.small {
             return grounds(own) > stands;
@@ -497,7 +508,7 @@ fn solve_in_pair_units(
         holds >= grounds(&given) || (holds == 2 && lower)
     };
     let (mut out, forward) = match solve_mpcc_on_run_clock(app, scaled, pairs.clone(), report) {
-        Ok((mut own, own_forward)) if misled || better(&own) => {
+        Ok((mut own, own_forward)) if (misled || better(&own)) && !(a_point && worse(&own)) => {
             leave_units(&mut own, units, &inner);
             own.solves.splice(0..0, given.solves);
             (own, own_forward)
@@ -523,9 +534,18 @@ fn solve_in_pair_units(
 /// left alone ([`pair_units`]).
 const PAIR_PRODUCT_MIN: Number = 1e-2;
 const PAIR_SIDE_MIN: Number = 1e-3;
+/// A start this far below the largest one is a zero that a sum of terms of that
+/// size came to, not a size. Capacity models start a side at `4.4e-16` beside
+/// others near `10`; in units of that, an answer of `-322.5` with products of
+/// `1.6e-10` was not complementary, and gave way to one of `0`.
+const START_ROUNDING: Number = 64.0 * Number::EPSILON;
 /// The largest product an answer may have in units of the pairs' sides: ten
 /// times the last `τ`.
 const PAIR_PRODUCT: Number = 1e-7;
+
+/// How far from zero the smaller side of a pair may be, in units of its size,
+/// for the pair to hold.
+const PAIR_RESIDUAL: Number = 1e-4;
 
 /// Units this near to 1, in powers of two, say nothing the caller's do not.
 const NEAR_ONE: Number = 7.0;
@@ -581,7 +601,8 @@ impl PairUnits {
 /// a tenth of its size.
 ///
 /// A variable is sized by its box, else by its start; a row by its terms at the
-/// start. One that shows no size there keeps the caller's unit.
+/// start. One that shows no size there keeps the caller's unit, and so does one
+/// whose start is what rounding leaves of a zero ([`START_ROUNDING`]).
 fn pair_units(inner: &Rc<RefCell<dyn TNLP>>, pairs: &[ComplementarityPair]) -> Option<PairUnits> {
     let mut t = inner.borrow_mut();
     let info = t.get_nlp_info()?;
@@ -612,9 +633,11 @@ fn pair_units(inner: &Rc<RefCell<dyn TNLP>>, pairs: &[ComplementarityPair]) -> O
     const NONE: Number = 1e19;
     let known = |v: Number| if v > 0.0 && v.is_finite() { v } else { 1.0 };
     let boxed = |j: usize| x_l[j] > -NONE && x_u[j] < NONE;
+    let rounding = START_ROUNDING * x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     let size: Vec<Number> = (0..n)
         .map(|j| match boxed(j) {
             true => known(x_u[j] - x_l[j]),
+            false if x[j].abs() <= rounding => 1.0,
             false => known(x[j].abs()),
         })
         .collect();

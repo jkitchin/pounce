@@ -10,6 +10,7 @@
 //! * Python's `Problem(..., complementarity=...)` on the same evaluator
 //!   through `pounce.read_nl` (`common/cinterface_mpcc_python.json`, from
 //!   `common/gen_cinterface_mpcc_python.py`). `ex9_1_8` has no Python row.
+//!   `capacity_br_a` is in `mpcc_complementarity.rs` only.
 //!
 //! **What is compared.** `solution.status`, `solution.objective` and
 //! `solution.x` **to the bit**, `statistics.iteration_count`, and the whole
