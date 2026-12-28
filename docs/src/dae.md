@@ -89,7 +89,7 @@ systems are assembled sparse and factored with SuperLU rather than densified.
 
 `pounce.jax.daeint` / `pounce.torch.daeint` integrate `F(t, y, y', theta) = 0`
 on a **fixed mesh** and return the node trajectory differentiable w.r.t. the
-parameters `theta` **and** the initial condition `y0`, via the
+parameters `theta`, the initial condition `y0` **and** the mesh `t`, via the
 implicit-function theorem on the collocation system. As with
 `pounce.jax.odeint`, the mesh is fixed (keeping the solution map smooth);
 accuracy is controlled by the mesh. The default scheme is **BDF2** (`order=2`,

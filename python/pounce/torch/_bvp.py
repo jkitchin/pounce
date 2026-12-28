@@ -10,8 +10,9 @@ verbatim with the NumPy and JAX paths (:mod:`pounce.bvp._core`).
 
 ``fun(x, y, p, theta)`` / ``bc(ya, yb, p, theta)`` (drop ``p`` when there
 are no unknown parameters) must be written with torch ops. ``theta`` is a
-tensor you can backprop into; the returned ``y`` / ``p`` participate in the
-autograd graph through pounce.torch's ``solve`` Function.
+tensor you can backprop into, and so is the mesh ``x``; the returned ``y`` /
+``p`` participate in the autograd graph. A tensor that ``fun`` / ``bc`` close
+over is a constant: pass it through ``theta``.
 """
 
 from __future__ import annotations
@@ -22,7 +23,8 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
-from . import solve as _pounce_solve
+from ._diff import _make_solve_fn, _require_f64
+from ._host import warn_closed_over
 from ..bvp import _core
 from ..bvp._solve import _make_spline
 
@@ -52,9 +54,10 @@ def _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol):
 
     Forward: damped Newton on ``R(z, theta) = 0`` via FERAL's sparse LU.
     Backward: the implicit-function-theorem VJP — ``R_z^T u = grad_out`` via
-    ``SparseLU.solve_transpose``, then ``-(dR/dtheta)^T u`` through torch
-    autograd of the residual at ``z*``. Both directions stay on the ``N``
-    system (no ``2N`` saddle); first-order only. Mirrors the JAX path.
+    ``SparseLU.solve_transpose``, then ``-(dR/dtheta)^T u`` (and the same for
+    the mesh) through torch autograd of the residual at ``z*``. Both directions
+    stay on the ``N`` system (no ``2N`` saddle); first-order only. Mirrors the
+    JAX path.
     """
     import numpy as _np
     from ..bvp._jac import CollocationJacobian, ad_blocks
@@ -64,7 +67,7 @@ def _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol):
     from ..bvp._solve import ift_solve_transpose
     from ._host import boundary_jacobians, node_jacobians
 
-    x_np = _np.asarray(x.detach().cpu().numpy(), dtype=_np.float64)
+    x_np = _np.asarray(x.cpu().numpy(), dtype=_np.float64)
     z0_np = _np.asarray(z0.detach().cpu().numpy(), dtype=_np.float64)
 
     def _np_normalized(theta_t):
@@ -90,7 +93,7 @@ def _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol):
 
     class _Newton(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, theta):
+        def forward(ctx, theta, mesh):
             nfun, nbc, blocks = _np_normalized(theta.detach())
 
             def residual_fn(z):
@@ -123,17 +126,22 @@ def _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol):
                 blocks=blocks,
             )
             u_t = torch.as_tensor(u, dtype=torch.float64)
-            # dL/dtheta = -(dR/dtheta)^T u via torch autograd of the residual.
+            # dL/dtheta = -(dR/dtheta)^T u via torch autograd of the residual,
+            # and dL/dx likewise where the mesh needs one.
+            wrt_theta, wrt_mesh = ctx.needs_input_grad
             # backward() runs with grad disabled by default — re-enable it so
             # the residual graph w.r.t. theta is tracked.
             with torch.enable_grad():
-                th = theta.detach().clone().requires_grad_(True)
+                th = theta.detach().clone().requires_grad_(wrt_theta)
+                mesh = x.clone().requires_grad_(wrt_mesh)
                 z_t = torch.as_tensor(z_star, dtype=torch.float64)
                 nfun_t, nbc_t = _core._make_normalized(fun, bc, theta=th, uses_p=uses_p)
                 Yt, ppt = _core.unpack_z(z_t, n, m)
-                R = _core.collocation_residual(nfun_t, nbc_t, x, Yt, ppt, _cat)
-                (dtheta,) = torch.autograd.grad(R, th, grad_outputs=-u_t)
-            return dtheta
+                R = _core.collocation_residual(nfun_t, nbc_t, mesh, Yt, ppt, _cat)
+                wanted = [q for q in (th, mesh) if q.requires_grad]
+                grads = iter(torch.autograd.grad(R, wanted, grad_outputs=-u_t))
+            return (next(grads) if wrt_theta else None,
+                    next(grads) if wrt_mesh else None)
 
     return _Newton.apply
 
@@ -165,9 +173,10 @@ def solve_bvp(
     """Solve a BVP differentiably w.r.t. ``theta`` with PyTorch + pounce.
 
     See :func:`pounce.jax.solve_bvp` for the argument contract; this is the
-    torch-tensor equivalent. ``method="newton"`` (default) uses the fast
-    FERAL sparse-LU Newton forward with an implicit-function-theorem
-    backward; ``method="ipm"`` routes through :func:`pounce.torch.solve`.
+    torch-tensor equivalent. The mesh ``x`` is differentiable too. A tensor that
+    ``fun`` / ``bc`` close over is a constant. ``method="newton"`` (default) uses
+    the fast FERAL sparse-LU Newton forward with an implicit-function-theorem
+    backward; ``method="ipm"`` runs the solve of :func:`pounce.torch.solve`.
     """
     if theta is None:
         raise ValueError(
@@ -176,7 +185,9 @@ def solve_bvp(
             "pounce.bvp.solve_bvp."
         )
 
-    x = torch.as_tensor(np.asarray(x), dtype=torch.float64)
+    x = torch.as_tensor(x if torch.is_tensor(x) else np.asarray(x),
+                        dtype=torch.float64)
+    x_mesh = x.detach()
     y = torch.as_tensor(np.asarray(y), dtype=torch.float64)
     n, m = y.shape
     uses_p = p is not None
@@ -190,10 +201,18 @@ def solve_bvp(
     def f(z, th):
         return 0.0 * torch.sum(z)
 
-    def g(z, th):
+    def split(q):
+        """``(theta, x)`` of the parameter of the ``ipm`` solve: ``theta``, with
+        the mesh behind it where that needs a gradient."""
+        if not x.requires_grad:
+            return q, x_mesh
+        return q[:-m].reshape(theta.shape), q[-m:]
+
+    def g(z, q):
+        th, mesh = split(q)
         nfun, nbc = _core._make_normalized(fun, bc, theta=th, uses_p=uses_p)
         Y, pp = _core.unpack_z(unit * z, n, m)
-        return row * _core.collocation_residual(nfun, nbc, x, Y, pp, _cat)
+        return row * _core.collocation_residual(nfun, nbc, mesh, Y, pp, _cat)
 
     z0 = _core.pack_z(y, p0, _cat)
     cl = torch.zeros(N, dtype=torch.float64)
@@ -203,16 +222,24 @@ def solve_bvp(
     if options:
         opts.update(options)
 
+    nfun, nbc = _core._make_normalized(
+        fun, bc, theta=torch.as_tensor(theta).detach(), uses_p=uses_p)
+    warn_closed_over("solve_bvp", "theta", nfun(x_mesh, y, p0),
+                     nbc(y[:, 0], y[:, -1], p0))
+
     if method == "newton":
-        solve_root = _newton_autograd_fn(fun, bc, x, n, m, k, uses_p, z0, tol)
-        z_star = solve_root(theta)
+        solve_root = _newton_autograd_fn(
+            fun, bc, x_mesh, n, m, k, uses_p, z0, tol)
+        z_star = solve_root(theta, x)
     elif method == "ipm":
         # The interior-point method compares residuals with a fixed tolerance,
         # so it is given a system in units in which they are of order one.
-        unit, row = _ipm_units(fun, bc, x, n, m, k, uses_p, theta, z0)
-        z_star = unit * _pounce_solve(
-            theta, f=f, g=g, x0=z0 / unit, n=N, m=N, cl=cl, cu=cu, options=opts,
-        )
+        theta = torch.as_tensor(theta)
+        _require_f64("theta", theta)
+        unit, row = _ipm_units(fun, bc, x_mesh, n, m, k, uses_p, theta, z0)
+        q = torch.cat([theta.reshape(-1), x]) if x.requires_grad else theta
+        solve_root = _make_solve_fn(f, g, N, N, None, None, cl, cu, opts)
+        z_star = unit * solve_root.apply(q, z0 / unit)[0]
     else:
         raise ValueError(f"unknown method {method!r}; use 'newton' or 'ipm'.")
 
@@ -220,7 +247,7 @@ def solve_bvp(
     nfun, _ = _core._make_normalized(fun, bc, theta=theta, uses_p=uses_p)
     yp = nfun(x, Y_star, p_star)
 
-    sol = _make_spline(x, Y_star, yp)
+    sol = _make_spline(x_mesh, Y_star, yp)
 
     return TorchBVPSolution(
         y=Y_star,

@@ -49,6 +49,7 @@ import torch
 from torch.func import grad, hessian, jacrev
 
 from ._build import _TorchProblem, _DT
+from ._host import warn_closed_over
 from .._pounce import Problem
 
 from .._ad_common import active_set, bound_array
@@ -96,6 +97,85 @@ def _solve_once(
     return np.asarray(x_np, dtype=np.float64), info
 
 
+def _split_bounds(lb, ub, cl, cu):
+    """``(constants, inputs)``: the bounds as values for the solve, and the ones
+    that need a gradient as inputs of the ``autograd.Function`` (else ``None``)."""
+    bounds = (lb, ub, cl, cu)
+    needs = [isinstance(b, torch.Tensor) and b.requires_grad for b in bounds]
+    return (
+        tuple(b.detach() if r else b for b, r in zip(bounds, needs)),
+        tuple(b if r else None for b, r in zip(bounds, needs)),
+    )
+
+
+def _kkt_blocks(f, g, n, m, p, x_star, lam):
+    """``(H, J, g(x*))`` at ``(x*, λ*)``: the Hessian of the Lagrangian, the
+    constraint Jacobian and the constraint values."""
+    def lagrangian(x):
+        base = f(x, p)
+        if g is not None and m > 0:
+            base = base + torch.dot(lam, g(x, p))
+        return base
+
+    H = hessian(lagrangian)(x_star)
+    if g is not None and m > 0:
+        return H, jacrev(g, argnums=0)(x_star, p), g(x_star, p)
+    return H, torch.zeros((0, n), dtype=H.dtype), torch.zeros((0,), dtype=H.dtype)
+
+
+def _active(n, m, lb, ub, cl, cu, H, J, x_star, gx, lam, mult_xL, mult_xU):
+    """:func:`pounce._ad_common.active_set` at ``x*``. Locally constant, so read
+    off outside the graph."""
+    H, J, x_star, gx, lam, mult_xL, mult_xU = (
+        t.detach().cpu().numpy() for t in (H, J, x_star, gx, lam, mult_xL, mult_xU)
+    )
+    return active_set(
+        H, J, x_star, gx,
+        bound_array(lb, n, -np.inf), bound_array(ub, n, np.inf),
+        bound_array(cl, m, -np.inf), bound_array(cu, m, np.inf),
+        lam, mult_xL, mult_xU,
+    )
+
+
+def _bound_cotangents(
+    needs, f, g, n, m, bounds, p, x_star, lam, mult_xL, mult_xU,
+):
+    """Cotangents of the bounds ``needs`` marks, ``None`` for the others: NaN
+    where the bound holds ``x*``, zero elsewhere.
+
+    The bounds are constants of the problem, so there is no rule that would give
+    them a gradient. Where one is active ``x*`` moves with it, and leaving the
+    term out returned a wrong ``p.grad`` for a bound built from ``p``. NaN shows
+    it, as :func:`pounce.jax._diff._bound_cotangents` does; a slack bound has
+    the zero that is right for it.
+    """
+    if not any(needs):
+        return (None,) * 4
+    H, J, gx = _kkt_blocks(f, g, n, m, p, x_star, lam)
+    lower, upper, rows = _active(
+        n, m, *bounds, H, J, x_star, gx, lam, mult_xL, mult_xU)
+    # A row is held from the side it sits on; an equality from both.
+    gx = gx.detach().cpu().numpy()
+    to_lo = gx - bound_array(bounds[2], m, -np.inf)
+    to_up = bound_array(bounds[3], m, np.inf) - gx
+    held = (lower, upper, rows & (to_lo <= to_up), rows & (to_up <= to_lo))
+
+    def trip(b, mask):
+        # A scalar bound sums over the coordinates it stands for.
+        mask = mask if np.shape(mask) == tuple(b.shape) else np.any(mask)
+        return torch.where(torch.as_tensor(mask), torch.nan, torch.zeros_like(b))
+
+    return tuple(
+        trip(b, mask) if need else None for need, b, mask in zip(needs, bounds, held)
+    )
+
+
+def _values(f, g, p, x0):
+    """``f`` and ``g`` at detached arguments, for :func:`warn_closed_over`."""
+    p, x0 = p.detach(), x0.detach()
+    return f(x0, p), None if g is None else g(x0, p)
+
+
 def _kkt_backward(
     f: Callable,
     g: Callable | None,
@@ -134,29 +214,17 @@ def _kkt_backward(
             base = base + torch.dot(lam, g(x, p_))
         return base
 
-    H = hessian(lagrangian, argnums=0)(x_star, p)
+    H, J, gx = _kkt_blocks(f, g, n, m, p, x_star, lam)
     grad_L_of_p = lambda p_: grad(lagrangian, argnums=0)(x_star, p_)  # noqa: E731
     dgradL_dp = jacrev(grad_L_of_p)(p)  # shape (n, *p_shape)
 
     if g is not None and m > 0:
-        J = jacrev(g, argnums=0)(x_star, p)
         dg_dp = jacrev(lambda p_: g(x_star, p_))(p)  # (m, *p_shape)
-        gx = g(x_star, p)
     else:
-        J = torch.zeros((0, n), dtype=H.dtype)
         dg_dp = torch.zeros((0,) + tuple(p.shape), dtype=H.dtype)
-        gx = torch.zeros((0,), dtype=H.dtype)
 
-    # Locally constant, so read off outside the graph.
-    H_, J_, x_, gx_, lam_, zL_, zU_ = (
-        t.detach().cpu().numpy() for t in (H, J, x_star, gx, lam, mult_xL, mult_xU)
-    )
-    lower, upper, rows = active_set(
-        H_, J_, x_, gx_,
-        bound_array(lb, n, -np.inf), bound_array(ub, n, np.inf),
-        bound_array(cl, m, -np.inf), bound_array(cu, m, np.inf),
-        lam_, zL_, zU_,
-    )
+    lower, upper, rows = _active(
+        n, m, lb, ub, cl, cu, H, J, x_star, gx, lam, mult_xL, mult_xU)
     active = torch.as_tensor(lower | upper)
     cons_inactive = torch.as_tensor(~rows)
 
@@ -206,7 +274,7 @@ def _make_solve_fn(f, g, n, m, lb, ub, cl, cu, options):
 
     class _SolveFn(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, p, x0):
+        def forward(ctx, p, x0, *_bounds):
             x_np, info = _solve_once(f, g, p, x0, n, m, lb, ub, cl, cu, options)
             x_star = torch.as_tensor(x_np, dtype=_DT)
             lam = (
@@ -229,7 +297,10 @@ def _make_solve_fn(f, g, n, m, lb, ub, cl, cu, options):
                 f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU, v, w,
             )
             # x0 input has no sensitivity through x* at the optimum.
-            return dL_dp, None
+            return dL_dp, None, *_bound_cotangents(
+                ctx.needs_input_grad[2:], f, g, n, m, (lb, ub, cl, cu),
+                p, x_star, lam, mult_xL, mult_xU,
+            )
 
     return _SolveFn
 
@@ -251,16 +322,23 @@ def solve(
     """Parametric solve. ``x* = solve(p, f=..., g=..., x0=..., ...)``.
 
     Differentiable w.r.t. ``p`` via the implicit-function rule on the KKT
-    system at ``x*(p)``. Not differentiable w.r.t. ``x0``.
+    system at ``x*(p)``. Not differentiable w.r.t. ``x0`` or the bounds. The
+    bounds are constants of the problem: a bound tensor that requires a
+    gradient, one built out of ``p`` for example, gets NaN where it is active at
+    ``x*``, because a real part of ``dL/dp`` is missing there. Fold the bound
+    into a row of ``g`` to differentiate through it.
 
-    ``f`` and ``g`` must take ``(x, p)`` and be ``torch.func``-traceable.
-    ``p`` (and ``x0``) must be float64.
+    ``f`` and ``g`` must take ``(x, p)`` and be ``torch.func``-traceable. A
+    tensor they close over is a constant too, and one that requires a gradient
+    gives a warning: pass it through ``p``. ``p`` (and ``x0``) must be float64.
     """
     p = torch.as_tensor(p, dtype=_DT) if not isinstance(p, torch.Tensor) else p
     _require_f64("p", p)
     x0 = torch.as_tensor(x0, dtype=_DT) if not isinstance(x0, torch.Tensor) else x0
-    fn = _make_solve_fn(f, g, n, m, lb, ub, cl, cu, options)
-    x_star, _lam = fn.apply(p, x0)
+    warn_closed_over("solve", "p", *_values(f, g, p, x0))
+    constants, inputs = _split_bounds(lb, ub, cl, cu)
+    fn = _make_solve_fn(f, g, n, m, *constants, options)
+    x_star, _lam = fn.apply(p, x0, *inputs)
     return x_star
 
 
@@ -312,7 +390,7 @@ def _solve_once_warm(
 def _make_solve_with_warm_fn(f, g, n, m, lb, ub, cl, cu, options):
     class _WarmSolveFn(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, p, x0, lam_warm, zL_warm, zU_warm, mu_warm):
+        def forward(ctx, p, x0, lam_warm, zL_warm, zU_warm, mu_warm, *_bounds):
             x_np, lam_out, zL_out, zU_out, mu_out, _info = _solve_once_warm(
                 f, g, p, x0, n, m, lb, ub, cl, cu, options,
                 np.asarray(lam_warm.detach().cpu()),
@@ -343,7 +421,10 @@ def _make_solve_with_warm_fn(f, g, n, m, lb, ub, cl, cu, options):
             dL_dp = _kkt_backward(
                 f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU, v, w,
             )
-            return dL_dp, None, None, None, None, None
+            return dL_dp, None, None, None, None, None, *_bound_cotangents(
+                ctx.needs_input_grad[6:], f, g, n, m, (lb, ub, cl, cu),
+                p, x_star, lam, mult_xL, mult_xU,
+            )
 
     return _WarmSolveFn
 
@@ -377,7 +458,8 @@ def solve_with_warm(
       4-tuple — the returned arity matches the input.
 
     Differentiable w.r.t. ``p`` only; cotangents on the warm duals / μ
-    are dropped (zero), matching how :func:`solve` handles ``x0``.
+    are dropped (zero), matching how :func:`solve` handles ``x0``. A bound that
+    requires a gradient gets NaN where it is active, as in :func:`solve`.
     """
     p = torch.as_tensor(p, dtype=_DT) if not isinstance(p, torch.Tensor) else p
     _require_f64("p", p)
@@ -402,9 +484,11 @@ def solve_with_warm(
             float("nan") if mu_seed is None else float(mu_seed), dtype=_DT,
         )
 
-    fn = _make_solve_with_warm_fn(f, g, n, m, lb, ub, cl, cu, options)
+    warn_closed_over("solve_with_warm", "p", *_values(f, g, p, x0))
+    constants, inputs = _split_bounds(lb, ub, cl, cu)
+    fn = _make_solve_with_warm_fn(f, g, n, m, *constants, options)
     x_star, lam_out, zL_out, zU_out, mu_out = fn.apply(
-        p, x0, lam_warm, zL_warm, zU_warm, mu_warm,
+        p, x0, lam_warm, zL_warm, zU_warm, mu_warm, *inputs,
     )
     lam_out = lam_out.detach()
     if want_mu:
@@ -500,7 +584,7 @@ def _solve_batch_threadpool(
 def _make_vmap_solve_parallel_fn(f, g, n, m, lb, ub, cl, cu, options, workers):
     class _ParallelSolveFn(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, p_batch, x0_batch):
+        def forward(ctx, p_batch, x0_batch, *_bounds):
             p_np = np.asarray(p_batch.detach().cpu(), dtype=np.float64)
             x0_np = np.asarray(x0_batch.detach().cpu(), dtype=np.float64)
             x_out, lam_out, zL_out, zU_out = _solve_batch_threadpool(
@@ -525,7 +609,18 @@ def _make_vmap_solve_parallel_fn(f, g, n, m, lb, ub, cl, cu, options, workers):
                 )
                 for i in range(B)
             ]
-            return torch.stack(grads, dim=0), None
+            # One set of bounds for the batch: its cotangents add up.
+            needs = ctx.needs_input_grad[2:]
+            by_solve = [
+                _bound_cotangents(
+                    needs, f, g, n, m, (lb, ub, cl, cu),
+                    p_batch[i], x_star[i], lam[i], mxL[i], mxU[i],
+                )
+                for i in range(B)
+            ]
+            return torch.stack(grads, dim=0), None, *(
+                None if c[0] is None else sum(c) for c in zip(*by_solve)
+            )
 
     return _ParallelSolveFn
 
@@ -555,7 +650,8 @@ def vmap_solve_parallel(
 
     Differentiable w.r.t. ``p_batch`` via per-element implicit function
     theorem. ``x0`` may be a single ``(n,)`` vector (broadcast) or a
-    ``(B, n)`` batch.
+    ``(B, n)`` batch. A bound that requires a gradient gets NaN where it is
+    active, as in :func:`solve`.
     """
     p_batch = torch.as_tensor(p_batch, dtype=_DT)
     _require_f64("p_batch", p_batch)
@@ -563,6 +659,10 @@ def vmap_solve_parallel(
     x0_arr = torch.as_tensor(x0, dtype=_DT)
     if x0_arr.ndim == 1:
         x0_arr = x0_arr.expand(B, n).contiguous()
-    fn = _make_vmap_solve_parallel_fn(f, g, n, m, lb, ub, cl, cu, options, workers)
-    x_star, _lam = fn.apply(p_batch, x0_arr)
+    if B > 0:
+        warn_closed_over(
+            "vmap_solve_parallel", "p", *_values(f, g, p_batch[0], x0_arr[0]))
+    constants, inputs = _split_bounds(lb, ub, cl, cu)
+    fn = _make_vmap_solve_parallel_fn(f, g, n, m, *constants, options, workers)
+    x_star, _lam = fn.apply(p_batch, x0_arr, *inputs)
     return x_star
