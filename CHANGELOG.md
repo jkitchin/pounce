@@ -33,6 +33,12 @@ changes.
   unimplemented. The default is still `no`, which changes nothing.
 
 ### Changed
+- **Models in which many small blocks share a few columns solve faster**,
+  portfolio problems with a factor model for instance: 1.4 to 1.6 times on ones
+  with 300 to 3000 assets, on one thread, with the same iterations and results.
+  FERAL goes from 0.28.1 to 0.29.0, and `feral_early_assembly` has a new value
+  `auto`, now the default. It acts only where it saves time, and also lowers
+  peak memory there. `feral_early_assembly=off` brings the old default back.
 - **FERAL 0.27.0 → 0.28.1: the same results, faster on large models.** On a
   78,484-bus AC OPF with `kkt_system=auto feral_refine=no` the solve takes
   about 18% less time. FERAL's new `merge_zero_fill` rule stays off, because

@@ -799,19 +799,20 @@ pub struct FeralConfig {
     /// `feral_ordering_preprocess` option or `POUNCE_FERAL_ORDERING_PREPROCESS`.
     pub ordering_preprocess: OrderingPreprocess,
     /// Contribution-block assembly scheme
-    /// ([`feral::NumericParams::early_assembly`], feral#231). Default
+    /// ([`feral::NumericParams::early_assembly`], feral#231).
     /// [`EarlyAssembly::Off`] holds every child's block until its parent is
     /// assembled. [`EarlyAssembly::WideParents`] folds the children of a
     /// parent whose blocks outweigh its front twice over into that front as
     /// they arrive: a QP with many inequality rows over a few shared
     /// variables puts thousands of leaves under one small front, and the
-    /// classic scheme holds all their blocks at once. Factors are
-    /// bit-identical either way, and feral bounds `WideParents`' peak live
-    /// heap at `Off`'s plus bookkeeping; its cost is time (2.6-4.1% of the
-    /// factorization on small fronts under 1,000-2,600 tiny children).
-    /// feral's sequential and Schur drivers honour it; its parallel
-    /// task-graph driver ignores it. Override via the `feral_early_assembly`
-    /// option or `POUNCE_FERAL_EARLY_ASSEMBLY`.
+    /// classic scheme holds all their blocks at once.
+    /// [`EarlyAssembly::Auto`], the default here and in feral since 0.29.0,
+    /// does so only where the blocks add up to at least 8 times the front,
+    /// which also saves time (feral#278). Factors are bit-identical under
+    /// every setting, and feral bounds the peak live heap of both at `Off`'s
+    /// plus bookkeeping. feral's sequential and Schur drivers honour it; its
+    /// parallel task-graph driver ignores it. Override via the
+    /// `feral_early_assembly` option or `POUNCE_FERAL_EARLY_ASSEMBLY`.
     pub early_assembly: EarlyAssembly,
     /// Diagonal scaling strategy passed to
     /// [`feral::Solver::with_scaling`]. Default
@@ -931,7 +932,7 @@ impl Default for FeralConfig {
             pivtol: 1e-8,
             ordering: OrderingMethod::Auto,
             ordering_preprocess: OrderingPreprocess::Auto,
-            early_assembly: EarlyAssembly::Off,
+            early_assembly: EarlyAssembly::Auto,
             scaling: ScalingStrategy::Auto,
             parallel: None,
             min_par_flops: None,
@@ -1035,7 +1036,7 @@ impl FeralConfig {
                 .ok()
                 .as_deref()
                 .and_then(parse_early_assembly)
-                .unwrap_or(EarlyAssembly::Off),
+                .unwrap_or(EarlyAssembly::Auto),
             scaling: std::env::var("POUNCE_FERAL_SCALING")
                 .ok()
                 .as_deref()
@@ -1232,6 +1233,7 @@ pub fn parse_ordering_preprocess(s: &str) -> Option<OrderingPreprocess> {
 /// Parse a `feral_early_assembly` tag. `None` for an unrecognized one.
 pub fn parse_early_assembly(s: &str) -> Option<EarlyAssembly> {
     match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(EarlyAssembly::Auto),
         "off" => Some(EarlyAssembly::Off),
         "wide_parents" | "wide-parents" => Some(EarlyAssembly::WideParents),
         _ => None,
@@ -4012,6 +4014,7 @@ mod tests {
     #[test]
     fn parse_early_assembly_accepts_documented_tags() {
         for (tag, expected) in [
+            ("auto", EarlyAssembly::Auto),
             ("off", EarlyAssembly::Off),
             ("OFF", EarlyAssembly::Off),
             ("wide_parents", EarlyAssembly::WideParents),

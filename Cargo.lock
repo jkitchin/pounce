@@ -320,9 +320,9 @@ dependencies = [
 
 [[package]]
 name = "feral"
-version = "0.28.1"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "625aa10f3093fde4f5f77114afb4b6d378908e5eacd6df7c1f326ffcbcca8deb"
+checksum = "8575cfa75941ac6f59bae091e232be56a6b99cea81bbca13d37cfd6c9b5a631d"
 dependencies = [
  "feral-amd",
  "feral-amf",
