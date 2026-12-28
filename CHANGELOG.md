@@ -9,6 +9,8 @@ changes.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-28
+
 ### Added
 - `kkt_system=condensed` (experimental, off by default) eliminates slacks
   and constraint multipliers and factors a matrix in the variables only,
@@ -86,20 +88,15 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
-- A model with complementarity pairs keeps its answer where the sizes of its
-  variables are only guessed from the start. Unreleased code replaced it by a worse
-  one, 0 for -322.5 on a capacity expansion model: it took `4.4e-16`, a zero that
-  rounding left, for a size, and did not compare the two objectives.
 - The NLP solver no longer reports `Solve_Succeeded` at an infeasible point
   because the iterate ran away on nonlinear constraints. A residual within
   rounding error of a constraint is not counted against convergence, and that
   allowance grows with the constraint's gradient, which on a nonlinear
   constraint grows with the iterate. Of 252 solves of small models with no
   feasible point, 9 ended in success in 0.24.0, one of them violating a
-  constraint by `7e11`; now none does. On Vanderbei's `britgas`, whose optimum
-  is 0, unreleased code stopped at `-0.095` with a constraint violated by
-  `1.4e-4`. The gradient now counts only up to 100 times its value at the
-  starting point. gh#1394 fixed the same mistake for the size of `x`.
+  constraint by `7e11`; now none does. The gradient counts only up to 100 times
+  its value at the starting point. gh#1394 fixed the same mistake for the size
+  of `x`.
 - `solve_qp`, `solve_socp`, their batched forms, `QpFactorization` and the CLI's
   convex solver no longer lose accuracy when the objective is tiny in its units.
   With `x` in small units the answer was wrong by up to its own size under
@@ -409,10 +406,6 @@ changes.
 - An LP or QP answer is also judged by the sizes its own values give the model,
   which noise in a constant cannot throw off. `5e-10 <= x <= 1e-9` with a cost of
   `1e9`, beside a variable near one, ended in `numerical_failure` and is solved.
-- The checks of an LP's answer take less time. An optimum whose multipliers show that
-  the LP is bounded is no longer searched for a direction in which it is not: `nsir2`
-  takes 3 s for 11. And the unit an error is reported in is worked out once for a
-  problem, not each time. No answer changes.
 - An unbounded LP or QP with a small objective is no longer `optimal`, nor
   infeasible in mixed units. A correct verdict was dropped where the direction was
   off a bound by round-off, and the active-set engine and the simplex reported the
@@ -29730,7 +29723,8 @@ release.
 - Zenodo metadata (`.zenodo.json`) and `CITATION.cff` for
   archival on every GitHub Release.
 
-[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.24.1...HEAD
+[Unreleased]: https://github.com/jkitchin/pounce/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/jkitchin/pounce/releases/tag/v0.25.0
 [0.24.1]: https://github.com/jkitchin/pounce/releases/tag/v0.24.1
 [0.24.0]: https://github.com/jkitchin/pounce/releases/tag/v0.24.0
 [0.23.0]: https://github.com/jkitchin/pounce/releases/tag/v0.23.0

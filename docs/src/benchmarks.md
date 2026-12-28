@@ -43,16 +43,16 @@ the same arm64 Mac mini with a 300 s limit per problem. From 0.15.0 on,
 the Ipopt totals in these reports are identical (apart from a small change
 in the LP set), so each column covers the same problems.
 
-| Suite (total s) | [0.15][r015] | [0.16][r016] | [0.17][r017] | [0.18][r018] | [0.21][r021] | [0.23][r023] | [0.24][r024] |
-|---|---|---|---|---|---|---|---|
-| Vanderbei | 276 | 284 | 287 | 295 | 253 | **252** | 259 |
-| Mittelmann | 1063 | 1065 | 1081 | 1106 | 952 | **866** | 891 |
-| large-scale | 257 | 261 | 240 | 232 | 221 | **211** | 218 |
-| grid | 49 | 51 | 50 | 48 | 44 | **29** | **29** |
-| QP | 94 | 103 | 97 | 105 | 59 | **54** | **54** |
-| LP | 316 | 316 | 320 | 145 | 90 | **86** | 87 |
-| CHO | 3.1 | 3.1 | 3.1 | 3.0 | 2.8 | **2.0** | **2.0** |
-| Strict Optimal (of 1345) | 1309 | 1309 | 1310 | 1307 | 1309 | 1309 | 1309 |
+| Suite (total s) | [0.15][r015] | [0.16][r016] | [0.17][r017] | [0.18][r018] | [0.21][r021] | [0.23][r023] | [0.24][r024] | [0.25][r025] |
+|---|---|---|---|---|---|---|---|---|
+| Vanderbei | 276 | 284 | 287 | 295 | 253 | 252 | 259 | **182** |
+| Mittelmann | 1063 | 1065 | 1081 | 1106 | 952 | 866 | 891 | **810** |
+| large-scale | 257 | 261 | 240 | 232 | 221 | 211 | 218 | **209** |
+| grid | 49 | 51 | 50 | 48 | 44 | **29** | **29** | **29** |
+| QP | 94 | 103 | 97 | 105 | 59 | 54 | 54 | **52** |
+| LP | 316 | 316 | 320 | 145 | 90 | **86** | 87 | 91 |
+| CHO | 3.1 | 3.1 | 3.1 | 3.0 | 2.8 | 2.0 | 2.0 | **1.9** |
+| Strict Optimal (of 1345) | 1309 | 1309 | 1310 | 1307 | 1309 | 1309 | 1309 | 1310 |
 
 Water, gas and electrolyte each take under a second and have not changed
 noticeably. 0.19 and 0.20 shipped without a sweep. Before 0.15 the suites
@@ -64,7 +64,8 @@ Read the table for its direction, not its exact percentages:
 - each release is one run, so a few percent on any one suite is within
   noise. 0.24 is 1–3% slower than 0.23 on every suite, including those no
   0.24 change touches; run back to back on models from those suites, the
-  two binaries take the same time;
+  two binaries take the same time. 0.25's 30% on Vanderbei is not noise: a few
+  models dominate it (`scurly30` 24.9 to 5.8 s, `sensors` 17.4 to 9.3 s);
 - releases before 0.23 did not record their thread settings; 0.23 ran
   with `RAYON_NUM_THREADS` set to the machine's 14 cores, which should
   match the earlier default but cannot be checked for them;
@@ -79,3 +80,4 @@ Read the table for its direction, not its exact percentages:
 [r021]: https://github.com/jkitchin/pounce/blob/bb43ee06fbc2dacb1bcf1e2f6c7f2e9ee0be37bf/benchmarks/BENCHMARK_REPORT.md
 [r023]: https://github.com/jkitchin/pounce/blob/6e17d711ee0d9d04c67e5216f4901bfc086ba9e8/benchmarks/BENCHMARK_REPORT.md
 [r024]: https://github.com/jkitchin/pounce/blob/174adae1fa223cfbc29e2cebaa1cb37512519f81/benchmarks/BENCHMARK_REPORT.md
+[r025]: https://github.com/jkitchin/pounce/blob/9b6faa5617fa75d5c5a68e827f59a5ef0b3041cc/benchmarks/BENCHMARK_REPORT.md

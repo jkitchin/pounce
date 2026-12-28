@@ -3182,3 +3182,32 @@ of two roundings.
 `1e-15`, together with `rows_that_cancelled_say_nothing` and
 `a_multiple_of_a_cancelled_row_says_nothing`
 (`crates/pounce-convex/tests/mixed_units.rs`).
+
+## `sos_minimize`: an `optimal` bound above the minimum
+
+Without boxes, a polynomial with large constants or a very steep valley can get
+an `optimal` status with a bound above its global minimum. The bound is not
+`certified`, and the docs say that such a bound can be slightly too high. These
+are not slight. Measured at `eea53aab`, minimum 0 in each:
+
+| polynomial | order | `tol` | bound |
+|---|---|---|---|
+| `(x − 50)⁴ + (y + 30)²` | 2 | 1e-8 | 0.108 |
+| the same | 2 | 1e-6 | 5.93 |
+| `1000(y − x²)² + (3 − x)²` | 3 | 1e-6 | 0.255 |
+
+On 200 solves (13 polynomials with known minima, four sets of units, two
+tolerances) 22 bounds were more than 2e-3 too high, against 92 in 0.24.1. In
+some of the 22 cases 0.24.1 gave no bound.
+
+### What was tried
+
+Scaling the variables to where the objective is low (#1478, #1480) fixed the
+valleys `y = x²` and `y = x³`. It does nothing for the constants: `50⁴` is 6e6,
+and an SDP residual of `tol` times that is the error seen.
+
+### How to tell whether a fix works
+
+No bound in that set may be `optimal` and above the minimum by more than the
+solve can resolve. Withholding `optimal` there would do, as long as the 172
+bounds that are right stay `optimal`.
