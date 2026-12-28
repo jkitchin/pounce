@@ -464,7 +464,12 @@ impl PdPerturbationHandler {
             self.test_status = TrialStatus::NoTest;
         }
 
+        // An abandoned probe stays abandoned for the rest of the system: with `NoTest` there
+        // is no arm to run, whatever is still undetermined. Entering the `match` there left
+        // the perturbations as they were, so the caller factored the same singular matrix
+        // again.
         let undet = probe_intact
+            && !matches!(self.test_status, TrialStatus::NoTest)
             && (matches!(self.hess_degenerate, DegenType::NotYetDetermined)
                 || matches!(self.jac_degenerate, DegenType::NotYetDetermined));
         if undet {
@@ -492,7 +497,12 @@ impl PdPerturbationHandler {
                 }
                 TrialStatus::DcGt0DxEq0 => {
                     debug_assert!(self.delta_x_curr == 0.0 && self.delta_c_curr > 0.0);
-                    debug_assert!(matches!(self.jac_degenerate, DegenType::NotYetDetermined));
+                    // With `perturb_always_cd` the Jacobian is taken as not degenerate from
+                    // the start (`set_perturb_always_cd`) and every probe begins here.
+                    debug_assert!(
+                        self.perturb_always_cd
+                            || matches!(self.jac_degenerate, DegenType::NotYetDetermined)
+                    );
                     if !self.perturb_always_cd {
                         self.delta_c_curr = 0.0;
                         self.delta_d_curr = 0.0;
@@ -545,9 +555,7 @@ impl PdPerturbationHandler {
                         return None;
                     }
                 }
-                TrialStatus::NoTest => {
-                    debug_assert!(false, "perturb_for_singular: NoTest in undetermined branch");
-                }
+                TrialStatus::NoTest => unreachable!("`undet` excludes NoTest"),
             }
         } else if self.delta_c_curr > 0.0 {
             // Already perturbed C; treat as wrong-inertia.
@@ -1217,6 +1225,47 @@ mod tests {
         let _ = h.consider_new_system(0.1, None).unwrap();
         assert_eq!(h.hess_degenerate, DegenType::NotDegenerate);
         assert_eq!(h.jac_degenerate, DegenType::NotDegenerate);
+    }
+
+    /// With `perturb_always_cd` the first `Singular` of a solve comes while only the
+    /// Hessian's degeneracy is open: `δ_c` stays and a `δ_x` step is added to it.
+    #[test]
+    fn a_singular_first_factor_with_perturb_always_cd_steps_delta_x() {
+        let mut h = PdPerturbationHandler::new();
+        h.set_perturb_always_cd(true);
+        let d = h.consider_new_system(0.1, None).unwrap();
+        assert!(d.delta_c > 0.0 && d.delta_x == 0.0);
+        assert_eq!(h.test_status, TrialStatus::DcGt0DxEq0);
+        let e = h.perturb_for_singular(0.1, None).unwrap();
+        assert!(e.delta_x > 0.0);
+        assert_eq!((e.delta_c, e.delta_d), (d.delta_c, d.delta_d));
+        assert_eq!(h.test_status, TrialStatus::DcGt0DxGt0);
+    }
+
+    /// A probe abandoned at one `Singular` is still abandoned at the next, while a degeneracy
+    /// flag is undetermined: every `Singular` must change the matrix that was singular.
+    #[test]
+    fn repeated_singular_after_an_abandoned_probe_keeps_climbing() {
+        for always_cd in [false, true] {
+            let mut h = PdPerturbationHandler::new();
+            h.set_perturb_always_cd(always_cd);
+            let mut last = h.consider_new_system(0.1, None).unwrap();
+            if !always_cd {
+                last = h.perturb_for_singular(0.1, None).unwrap();
+            }
+            assert_eq!(h.test_status, TrialStatus::DcGt0DxEq0);
+            let d = h.perturb_for_wrong_inertia(0.1, None).unwrap();
+            assert!(d.delta_x > last.delta_x);
+            last = d;
+            for k in 0..4 {
+                let d = h.perturb_for_singular(0.1, None).unwrap();
+                assert!(
+                    d.delta_x > last.delta_x && d.delta_c > 0.0,
+                    "always_cd={always_cd}, Singular {k}: {last:?} -> {d:?}"
+                );
+                last = d;
+            }
+        }
     }
 
     #[test]
