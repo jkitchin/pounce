@@ -909,7 +909,10 @@ Three things bound what this can do:
   side (less any constant inside the constraint) over its gradient. Past
   that it forgives at most `1e-4`, or `constr_viol_tol` if you set that
   smaller. Contradictory constraints whose iterates run off to `1e15`
-  are therefore still reported as violated. Very wide placeholder bounds
+  are therefore still reported as violated. On a nonlinear constraint the
+  same holds for its gradient: once that has grown more than 100 times past
+  its value at the starting point, the constraint gets only the rounding of
+  its own data. Very wide placeholder bounds
   (`±1e15`) do count as data; leave such variables unbounded instead.
 
 Set `primal_noise_floor_kappa = 0` to switch the floor off and restore

@@ -1082,6 +1082,21 @@ def unreferenced_lines(unreferenced):
     return out
 
 
+def verified_lines():
+    """The independent feasibility check on the counts above."""
+    path = os.path.join(SCRIPT_DIR, 'verified_successes.txt')
+    lines = ["**Independent check.** `Solve_Succeeded` is the solver's own claim. "
+             "`make -C benchmarks verify-successes` recomputes every constraint "
+             "and bound at the reported points, with the L-BFGS and forced-engine "
+             "runs included:", ""]
+    if os.path.exists(path):
+        with open(path) as f:
+            lines += ["```", f.read().rstrip(), "```", ""]
+    else:
+        lines += ["*not run for this report.*", ""]
+    return lines
+
+
 def generate_report(suites, output_path, baseline=None, profile_dirs=None,
                     head_to_head=None, env_stamps=None, unreferenced=None):
     """Generate the unified benchmark report."""
@@ -1156,6 +1171,7 @@ def generate_report(suites, output_path, baseline=None, profile_dirs=None,
     lines.append("> never folded into the pass rate. See the \"Acceptable (not Optimal)\" and")
     lines.append("> \"Different Local Minima\" sections below.")
     lines.append("")
+    lines.extend(verified_lines())
 
     # Performance / data profiles (Dolan–Moré) over suites with a reference.
     lines.extend(generate_profiles(profile_dirs or []))

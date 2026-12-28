@@ -274,3 +274,4 @@ docs/linkedin-v*.org
 # The gh#776 startup-column comparison harness is source; its .jsonl results
 # stay ignored.
 !/benchmarks/startup_column/*.py
+/benchmarks/verified_successes.txt
