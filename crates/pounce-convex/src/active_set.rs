@@ -3715,6 +3715,10 @@ fn max_feasible_step(prob: &QpProblem, x: &[f64], d: &[f64]) -> Option<f64> {
     Some(alpha)
 }
 
+/// How far a ray `d`, `‖d‖∞ = 1`, may leave the rows and bounds, and by how much
+/// at least the objective must fall along it.
+pub(crate) const RAY_SLACK: f64 = 1e-7;
+
 pub(crate) fn ray_certifies_unbounded(prob: &QpProblem, d: &[f64]) -> bool {
     if d.len() != prob.n {
         return false;
@@ -3726,7 +3730,7 @@ pub(crate) fn ray_certifies_unbounded(prob: &QpProblem, d: &[f64]) -> bool {
     // Scale-relative slack. Deliberately looser than `tol`: the ray comes out of
     // a finite-precision null-space computation, so demanding `tol` here would
     // reject genuine certificates.
-    let slack = 1e-7 * dn;
+    let slack = RAY_SLACK * dn;
     // Each row's slack is additionally scaled by that row's own size when it is
     // below 1. An absolute slack makes a row with coefficients under `1e-7`
     // invisible: `1e-12·x₁ ≤ 1` passed `u = (0, 1)` as a recession direction,

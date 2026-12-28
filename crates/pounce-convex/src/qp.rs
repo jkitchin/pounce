@@ -868,8 +868,11 @@ pub(crate) fn report_units(prob: &QpProblem) -> (f64, f64) {
     let u = cost_unit(prob);
     if u > 0.0 {
         let d = u.max(COST_UNIT_FLOOR);
-        let value = || crate::units::Units::of(prob, &[]).map_or(d, |units| units.objective());
-        let g = if d < 1.0 { value().clamp(d, 1.0) } else { d };
+        let g = if crate::units::asks_for_objective(u) {
+            crate::units::objective_size(prob).map_or(d, |size| size.clamp(d, 1.0))
+        } else {
+            d
+        };
         (d, g)
     } else {
         (1.0, 1.0)

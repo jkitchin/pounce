@@ -626,12 +626,80 @@ fn drop_rounding(g: &mut Vec<Triplet>, scales: &[RowScale]) {
     g.retain(|t| t.val.abs() > ROUNDING * largest[&key(t)]);
 }
 
+/// The objective's sizes of the last few problems on this thread. One answer has
+/// its error reported several times, each time in this unit, and the fit takes
+/// longer than an iteration: 11 of them were made for `pilot87`.
+struct Objectives {
+    last: [Option<(u64, Option<f64>)>; 4],
+    next: usize,
+}
+
+impl Objectives {
+    fn note(&mut self, of: u64, size: Option<f64>) {
+        if self.of(of).is_none() {
+            self.last[self.next] = Some((of, size));
+            self.next = (self.next + 1) % self.last.len();
+        }
+    }
+
+    fn of(&self, of: u64) -> Option<Option<f64>> {
+        (self.last.iter().flatten())
+            .find(|(key, _)| *key == of)
+            .map(|(_, size)| *size)
+    }
+}
+
+thread_local! {
+    static OBJECTIVES: std::cell::RefCell<Objectives> =
+        const { std::cell::RefCell::new(Objectives { last: [None; 4], next: 0 }) };
+}
+
+/// Whether the error of an answer is reported in the unit that
+/// [`objective_size`] gives: only where the coefficients' own unit is below one.
+pub(crate) fn asks_for_objective(cost_unit: f64) -> bool {
+    cost_unit > 0.0 && cost_unit < 1.0
+}
+
+/// [`Units::objective`] of an LP or QP, `None` where it has no units. Fitted once
+/// for a problem that is asked about again.
+pub(crate) fn objective_size(prob: &QpProblem) -> Option<f64> {
+    let known = OBJECTIVES.with_borrow(|last| last.of(fingerprint(prob)));
+    known.unwrap_or_else(|| Units::of(prob, &[]).map(|units| units.objective()))
+}
+
+/// A hash of every number in `prob`.
+fn fingerprint(prob: &QpProblem) -> u64 {
+    use std::hash::Hasher;
+    let mut hash = std::hash::DefaultHasher::new();
+    hash.write_usize(prob.n);
+    for ts in [&prob.p_lower, &prob.a, &prob.g] {
+        hash.write_usize(ts.len());
+        for t in ts {
+            hash.write_usize(t.row);
+            hash.write_usize(t.col);
+            hash.write_u64(t.val.to_bits());
+        }
+    }
+    for v in [&prob.c, &prob.b, &prob.h, &prob.lb, &prob.ub] {
+        hash.write_usize(v.len());
+        v.iter().for_each(|v| hash.write_u64(v.to_bits()));
+    }
+    hash.finish()
+}
+
 impl Units {
     /// The natural units of `prob`, whose inequality rows are in the product of
     /// `cones`, and in the orthant beyond them. `None` if the data does not
     /// give any.
     pub(crate) fn of(prob: &QpProblem, cones: &[ConeSpec]) -> Option<Units> {
-        Self::read(prob, cones, ROW_NOISE)
+        let units = Self::read(prob, cones, ROW_NOISE);
+        if cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_)))
+            && asks_for_objective(crate::qp::cost_unit(prob))
+        {
+            let size = units.as_ref().map(|units| units.objective());
+            OBJECTIVES.with_borrow_mut(|last| last.note(fingerprint(prob), size));
+        }
+        units
     }
 
     /// [`Units::of`] with every row taken for data, however small.
@@ -1309,5 +1377,37 @@ impl Units {
             it.objective *= self.obj;
         }
         sol
+    }
+}
+
+#[cfg(test)]
+mod objective_size_tests {
+    use super::*;
+
+    /// The remembered size is the one a fit gives, for each of more problems
+    /// than are remembered, and a problem that differs in one number is another.
+    #[test]
+    fn an_objective_size_is_remembered_for_its_own_problem() {
+        let problem = |cost: f64| QpProblem {
+            n: 2,
+            p_lower: vec![],
+            c: vec![cost, 2.0 * cost],
+            a: vec![Triplet::new(0, 0, 1.0), Triplet::new(0, 1, 1.0)],
+            b: vec![1e3],
+            g: vec![],
+            h: vec![],
+            lb: vec![0.0; 2],
+            ub: vec![],
+        };
+        let costs = [1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7];
+        let fresh = |p: &QpProblem| Units::read(p, &[], ROW_NOISE).map(|u| u.objective());
+        for _ in 0..2 {
+            for p in costs.map(problem) {
+                assert_eq!(objective_size(&p), fresh(&p));
+                assert_eq!(objective_size(&p), fresh(&p));
+            }
+        }
+        let sizes = costs.map(|c| objective_size(&problem(c)));
+        assert!(sizes.windows(2).all(|w| w[0] != w[1]), "{sizes:?}");
     }
 }
