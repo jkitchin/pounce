@@ -26,6 +26,7 @@ pub mod qp_assembly;
 pub(crate) mod qp_presolve;
 pub mod result;
 pub mod sqp_alg;
+pub(crate) mod step_qp_solver;
 pub mod warm_start;
 
 #[cfg(test)]

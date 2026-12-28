@@ -27,8 +27,12 @@
 //! its bypass solver) under `hessian_approximation=limited-memory`, and in
 //! `AugRestoSystemSolver` in the restoration phase (where the context's
 //! `prefix` is `"resto."`). The FERAL-specific Schur and block-parallel KKT
-//! paths stand down, as they do for `custom`. The active-set SQP's QP
-//! subproblem is not an augmented system and keeps the default backend.
+//! paths stand down, as they do for `custom`.
+//!
+//! The active-set SQP's QP subproblem is not an augmented system. A provider
+//! that can solve it supplies a whole QP solver, through
+//! [`LinearSolverProvider::qp_solver`] (gh#1483); without one, POUNCE's own
+//! runs on the default backend.
 //!
 //! A provider that returns a solver whose
 //! [`owns_refinement`](crate::kkt::aug_system_solver::AugSystemSolver::owns_refinement)
@@ -41,6 +45,10 @@ use pounce_common::exception::SolverException;
 use pounce_common::options_list::OptionsList;
 use pounce_common::reg_options::RegisteredOptions;
 use pounce_linsol::SparseSymLinearSolverInterface;
+use pounce_qp::{
+    ParametricActiveSetSolver, QpError, QpOptions, QpProblem, QpSolution, QpSolver, QpWarmStart,
+    WorkingSet,
+};
 use std::cell::RefCell;
 use std::sync::RwLock;
 
@@ -68,8 +76,8 @@ pub trait LinearSolverProvider: Send + Sync {
 
     /// Publish [`KktMetadata`](crate::custom_linsol::KktMetadata) (the KKT
     /// layout and the model's integer var/con metadata in KKT row order) into
-    /// [`AugSolverContext::metadata`], on the same terms as
-    /// `linear_solver=custom`.
+    /// [`AugSolverContext::metadata`] and [`QpSolverContext::metadata`], on
+    /// the same terms as `linear_solver=custom`.
     fn wants_metadata(&self) -> bool {
         true
     }
@@ -82,6 +90,25 @@ pub trait LinearSolverProvider: Send + Sync {
         &self,
         ctx: &AugSolverContext<'_>,
     ) -> Result<Box<dyn AugSystemSolver>, String>;
+
+    /// Build a solver for the step QPs of the active-set phases (gh#1483):
+    /// `algorithm=active-set-sqp`, `crossover=yes` and `ipm_sqp_handover=yes`.
+    /// `Ok(None)`, the default, leaves them to POUNCE's
+    /// [`ParametricActiveSetSolver`] on the default backend.
+    ///
+    /// Called once per SQP solve and once per crossover or handover attempt,
+    /// so each call must return an independent solver. That one solver gets
+    /// every QP of the solve or attempt, second-order corrections included,
+    /// and can keep a symbolic analysis from one to the next. See
+    /// [`QpSolver`] for what it must return and for the hooks that decide
+    /// whether it takes presolved QPs and cold starts.
+    ///
+    /// An `Err` is reported and never answered with another solver. It fails
+    /// an SQP solve at its first QP. A crossover or handover attempt declines
+    /// instead, and the interior-point result stands.
+    fn qp_solver(&self, _ctx: &QpSolverContext<'_>) -> Result<Option<Box<dyn QpSolver>>, String> {
+        Ok(None)
+    }
 
     /// Check the resolved options before the solve starts. An `Err` is
     /// reported and the solve refused with `Invalid_Option`, before any
@@ -128,6 +155,35 @@ impl AugSolverContext<'_> {
         backend: Box<dyn SparseSymLinearSolverInterface>,
     ) -> Box<dyn AugSystemSolver> {
         Box::new((self.standard)(backend))
+    }
+}
+
+/// What a provider is given to build a QP solver with.
+pub struct QpSolverContext<'a> {
+    /// The application's options, including the provider's own.
+    pub options: &'a OptionsList,
+    /// Pass it to the `OptionsList` getters. Always `""` today: no QP is
+    /// solved in the restoration phase.
+    pub prefix: &'a str,
+    /// The KKT layout and integer metadata of the current solve, already
+    /// filled (when [`LinearSolverProvider::wants_metadata`]).
+    ///
+    /// It describes the interior point's `[x | s | y_c | y_d]` system. The
+    /// step QP's variables are the `x` rows, in order. Its rows are the
+    /// equalities and then the inequalities, so QP row `i` is KKT row
+    /// `n_x + n_s + i`. A presolved QP is smaller
+    /// ([`QpSolver::begin_presolved`]). A stabilized or limited-memory one has
+    /// extra variables, and the latter extra rows, after these.
+    pub metadata: &'a KktMetadataCell,
+    default_backend: RefCell<&'a mut dyn FnMut() -> Box<dyn SparseSymLinearSolverInterface>>,
+}
+
+impl QpSolverContext<'_> {
+    /// A fresh instance of the sparse backend POUNCE's own QP solver would
+    /// run on, for a provider that keeps one, or that wraps
+    /// [`ParametricActiveSetSolver`].
+    pub fn default_backend(&self) -> Box<dyn SparseSymLinearSolverInterface> {
+        (self.default_backend.borrow_mut())()
     }
 }
 
@@ -230,6 +286,84 @@ impl std::fmt::Debug for ProviderSelection {
             .field("provider", &self.provider.name())
             .field("prefix", &self.prefix)
             .finish_non_exhaustive()
+    }
+}
+
+/// The solver for one SQP solve's or crossover attempt's step QPs: the
+/// selected provider's, when it has one, and otherwise POUNCE's own on a
+/// backend from `make_backend`.
+pub(crate) fn step_qp_solver(
+    selection: Option<&ProviderSelection>,
+    make_backend: &mut dyn FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+) -> Box<dyn QpSolver> {
+    if let Some(sel) = selection {
+        let built = sel.provider.qp_solver(&QpSolverContext {
+            options: &sel.options,
+            prefix: &sel.prefix,
+            metadata: &sel.metadata,
+            default_backend: RefCell::new(&mut *make_backend),
+        });
+        match built {
+            Ok(Some(solver)) => {
+                tracing::debug!(target: "pounce::sqp::qp",
+                    "step QPs go to the QP solver of linear_solver={}", sel.provider.name());
+                return solver;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let msg = format!(
+                    "pounce: linear_solver={}: could not build the QP solver: {e}",
+                    sel.provider.name()
+                );
+                eprintln!("{msg}");
+                tracing::error!(target: "pounce::linsol", "{msg}");
+                return Box::new(FailedProviderQpSolver(msg));
+            }
+        }
+    }
+    Box::new(ParametricActiveSetSolver::new(make_backend()))
+}
+
+/// Stands in for a QP solver the provider failed to build, as
+/// [`FailedProviderSolver`] does for an augmented-system solver. Its error is
+/// one the SQP never retries.
+struct FailedProviderQpSolver(String);
+
+impl FailedProviderQpSolver {
+    fn error<T>(&self) -> Result<T, QpError> {
+        Err(QpError::UnsupportedFeature(self.0.clone()))
+    }
+}
+
+impl QpSolver for FailedProviderQpSolver {
+    fn solve(
+        &mut self,
+        _qp: &QpProblem,
+        _ws: Option<&QpWarmStart>,
+        _opts: &QpOptions,
+    ) -> Result<QpSolution, QpError> {
+        self.error()
+    }
+    fn solve_parametric(
+        &mut self,
+        _qp_prev: &QpProblem,
+        _sol_prev: &QpSolution,
+        _qp_new: &QpProblem,
+        _opts: &QpOptions,
+    ) -> Result<QpSolution, QpError> {
+        self.error()
+    }
+    fn solve_with_working_set(
+        &mut self,
+        _qp: &QpProblem,
+        _working: &WorkingSet,
+        _opts: &QpOptions,
+    ) -> Result<QpSolution, QpError> {
+        self.error()
+    }
+    /// So that no interior-point seed is computed for it.
+    fn handles_cold_start(&self) -> bool {
+        true
     }
 }
 

@@ -4097,6 +4097,54 @@ impl IpoptApplication {
         crate::linear_solver_provider::find_provider(&v)
     }
 
+    /// [`Self::linear_solver_provider`] with what its contexts need, as an
+    /// [`AlgorithmBuilder`] carries it.
+    fn provider_selection(&self) -> Option<crate::linear_solver_provider::ProviderSelection> {
+        self.linear_solver_provider().map(|provider| {
+            crate::linear_solver_provider::ProviderSelection {
+                provider,
+                options: self.options.clone(),
+                prefix: String::new(),
+                metadata: Arc::clone(&self.custom_kkt_metadata),
+            }
+        })
+    }
+
+    /// gh#1175: publish the KKT layout and the model's integer metadata, in
+    /// KKT order, for the custom linear solver or provider of this solve.
+    /// Called for every solve, and clears the cell when nothing `wanted` it,
+    /// so a re-solve never reads the previous model's layout.
+    fn publish_kkt_metadata(&self, adapter: &pounce_nlp::tnlp_adapter::TNLPAdapter, wanted: bool) {
+        let meta = wanted.then(|| {
+            let mut var = pounce_nlp::tnlp::MetaData::default();
+            let mut con = pounce_nlp::tnlp::MetaData::default();
+            if !adapter
+                .tnlp()
+                .borrow_mut()
+                .get_var_con_metadata(&mut var, &mut con)
+            {
+                var = Default::default();
+                con = Default::default();
+            }
+            let (meta, dropped) = crate::custom_linsol::KktMetadata::from_model(
+                adapter.classification(),
+                &var.integers,
+                &con.integers,
+            );
+            for key in dropped {
+                tracing::warn!(
+                    target: "pounce::linsol",
+                    key = %key,
+                    "integer metadata does not have the model's length; not passed to the custom linear solver"
+                );
+            }
+            meta
+        });
+        if let Ok(mut g) = self.custom_kkt_metadata.lock() {
+            *g = meta;
+        }
+    }
+
     /// The message [`Self::unimplemented_linear_solver`] earns, shared by
     /// every frontend so they cannot drift apart.
     pub fn unimplemented_linear_solver_message(value: &str) -> String {
@@ -4386,6 +4434,14 @@ impl IpoptApplication {
         }
         let nlp_rc: Rc<RefCell<dyn IpoptNlp>> = Rc::new(RefCell::new(orig_nlp));
 
+        // Before the driver is built: a provider's QP solver may read it at
+        // construction (gh#1483).
+        self.publish_kkt_metadata(
+            &adapter.borrow(),
+            self.linear_solver_provider()
+                .is_some_and(|p| p.wants_metadata()),
+        );
+
         let mut sqp_adapter = crate::sqp::IpoptNlpAdapter::new(Rc::clone(&nlp_rc));
 
         // A restart keeps the driver it has: the backend factory is one-shot,
@@ -4401,6 +4457,7 @@ impl IpoptApplication {
                 // interior-point convergence check, so an active-set solve stuck in
                 // its first QP ran until something outside POUNCE killed it.
                 builder.sqp.deadline = Some(self.solve_deadline());
+                builder.aug_system_provider = self.provider_selection();
                 // Prefer a caller-installed factory, exactly as `optimize_constrained`
                 // does, so an embedder that plugs its own backend gets it on both
                 // arms. `take()` matches the IPM's one-shot semantics rather than
@@ -5133,6 +5190,7 @@ impl IpoptApplication {
         };
         let snapshot = self.algorithm_builder_snapshot();
         let qp_opts = snapshot.sqp_qp.clone();
+        let provider = self.provider_selection();
         let data = Rc::clone(&alg.data);
         let nlp = Rc::clone(nlp_handle);
         // One factory serves every backend the attempts build: a factory is
@@ -5192,13 +5250,17 @@ impl IpoptApplication {
             // Declared bounds, for the reason `maybe_crossover` gives.
             let mut adapter =
                 crate::sqp::IpoptNlpAdapter::new_with_declared_bounds(Rc::clone(&nlp));
-            let (mut rep, mut accepted) = crate::crossover::run(
+            let (mut rep, mut accepted) = crate::crossover::run_with_qp_solver(
                 &mut adapter,
                 &seed,
                 &x,
                 &sqp_opts,
                 &qp_opts,
-                || (backend.borrow_mut())(crate::alg_builder::LinearSolverChoice::Feral),
+                || {
+                    crate::linear_solver_provider::step_qp_solver(provider.as_ref(), &mut || {
+                        (backend.borrow_mut())(crate::alg_builder::LinearSolverChoice::Feral)
+                    })
+                },
                 |step4_opts| {
                     let mut b = snapshot.clone();
                     b.algorithm = crate::alg_builder::AlgorithmChoice::ActiveSetSqp;
@@ -5498,7 +5560,8 @@ impl IpoptApplication {
         // report an empty active set.
         let mut adapter =
             crate::sqp::IpoptNlpAdapter::new_with_declared_bounds(Rc::clone(nlp_handle));
-        let (report, accepted) = crate::crossover::run(
+        let provider = self.provider_selection();
+        let (report, accepted) = crate::crossover::run_with_qp_solver(
             &mut adapter,
             &seed,
             &xopts,
@@ -5507,12 +5570,15 @@ impl IpoptApplication {
             || {
                 let mut f = self.make_backend_factory();
                 // `make_backend_factory` honours the choice it is passed, so
-                // this asks for FERAL by name: crossover runs on FERAL
-                // whatever `linear_solver` says. Step 4's driver does too, by
-                // default rather than by name: `algorithm_builder_snapshot`
-                // does not carry `linear_solver`, so its builder keeps
-                // `AlgorithmBuilder`'s default, FERAL.
-                f(crate::alg_builder::LinearSolverChoice::Feral)
+                // this asks for FERAL by name: crossover's own QP solver runs
+                // on FERAL whatever `linear_solver` says. A provider's QP
+                // solver replaces it (gh#1483). Step 4's driver is built
+                // without either, `algorithm_builder_snapshot` carrying
+                // neither `linear_solver` nor the provider, and is then given
+                // step 3's solver.
+                crate::linear_solver_provider::step_qp_solver(provider.as_ref(), &mut || {
+                    f(crate::alg_builder::LinearSolverChoice::Feral)
+                })
             },
             |step4_opts| {
                 let mut b = self.algorithm_builder_snapshot();
@@ -7975,36 +8041,12 @@ impl IpoptApplication {
             let a = adapter.borrow();
             let cls = a.classification();
             self.x_elimination = Some((cls.x_not_fixed_map.clone(), cls.n_full_x as usize));
-            // gh#1175: the custom linear solver's layout and the model's
-            // integer metadata in KKT order. Published for every solve (and
-            // cleared when there is no custom solver) so a re-solve never
-            // reads the previous model's layout.
             let wants_meta = builder.custom_linear_solver.is_some()
                 || builder
                     .aug_system_provider
                     .as_ref()
                     .is_some_and(|sel| sel.provider.wants_metadata());
-            let meta = wants_meta.then(|| {
-                let mut var = pounce_nlp::tnlp::MetaData::default();
-                let mut con = pounce_nlp::tnlp::MetaData::default();
-                if !a.tnlp().borrow_mut().get_var_con_metadata(&mut var, &mut con) {
-                    var = Default::default();
-                    con = Default::default();
-                }
-                let (meta, dropped) =
-                    crate::custom_linsol::KktMetadata::from_model(cls, &var.integers, &con.integers);
-                for key in dropped {
-                    tracing::warn!(
-                        target: "pounce::linsol",
-                        key = %key,
-                        "integer metadata does not have the model's length; not passed to the custom linear solver"
-                    );
-                }
-                meta
-            });
-            if let Ok(mut g) = self.custom_kkt_metadata.lock() {
-                *g = meta;
-            }
+            self.publish_kkt_metadata(&a, wants_meta);
         }
         let mapped = self.model_blocks.as_ref().and_then(|(v, c)| {
             let cls = adapter.borrow().classification().clone();
@@ -9263,14 +9305,7 @@ impl IpoptApplication {
         builder.custom_linear_solver = self.custom_linear_solver().and_then(Result::ok);
         // A registered augmented-system provider (`linear_solver=<its name>`).
         // It shares the metadata cell with `custom`: one solve, one layout.
-        builder.aug_system_provider = self.linear_solver_provider().map(|provider| {
-            crate::linear_solver_provider::ProviderSelection {
-                provider,
-                options: self.options.clone(),
-                prefix: String::new(),
-                metadata: Arc::clone(&self.custom_kkt_metadata),
-            }
-        });
+        builder.aug_system_provider = self.provider_selection();
 
         // `linear_system_scaling` — symmetric scaling of the augmented
         // KKT matrix before factorization. Port of

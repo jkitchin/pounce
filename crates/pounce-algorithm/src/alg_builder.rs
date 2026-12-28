@@ -569,7 +569,8 @@ pub struct AlgorithmBuilder {
     /// A registered [`LinearSolverProvider`](crate::linear_solver_provider::LinearSolverProvider)
     /// selected by `linear_solver=<name>`: every augmented-system solver this
     /// builder assembles comes from it (wrapped as the standard one is), and
-    /// the FERAL-specific Schur and block-parallel KKT paths stand down.
+    /// the FERAL-specific Schur and block-parallel KKT paths stand down. An
+    /// SQP takes its QP solver from it, if it has one (gh#1483).
     pub aug_system_provider: Option<crate::linear_solver_provider::ProviderSelection>,
     /// Shared tally of successful linear-solver quality escalations, handed
     /// to the assembled
@@ -1738,10 +1739,13 @@ impl AlgorithmBuilder {
         }
         // The QP subproblem KKT is not the interior point's augmented
         // system, so the custom solver gets no layout or metadata here.
-        let backend = match &self.custom_linear_solver {
-            Some(custom) => custom.without_metadata().make_backend(),
-            None => factory(self.linear_solver),
-        };
+        let qp_solver = crate::linear_solver_provider::step_qp_solver(
+            self.aug_system_provider.as_ref(),
+            &mut || match &self.custom_linear_solver {
+                Some(custom) => custom.without_metadata().make_backend(),
+                None => factory(self.linear_solver),
+            },
+        );
         // The cold step QP's interior-point seed factors with the same
         // configured backend (gh#1219 §3.6). The seed and its PSD certificate
         // need inertia, so a custom solver that cannot report it keeps the
@@ -1762,9 +1766,8 @@ impl AlgorithmBuilder {
             }
             None => Box::new(move || factory(choice)),
         };
-        let qp_solver = pounce_qp::ParametricActiveSetSolver::new(backend);
         Some(
-            crate::sqp::SqpAlgorithm::new(qp_solver, self.sqp.clone())
+            crate::sqp::SqpAlgorithm::with_qp_solver(qp_solver, self.sqp.clone())
                 .with_qp_options(self.sqp_qp.clone())
                 .with_seed_backend(seed_backend),
         )

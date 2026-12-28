@@ -19,8 +19,8 @@ use crate::kkt::{
 use crate::negcurv::SecondOrder;
 use crate::options::{AntiCyclingChoice, QpOptions};
 use crate::problem::{
-    HessianInertia, ParametricSource, QpProblem, QpSolution, QpStats, QpWarmStart,
-    SecondOrderVerdict,
+    HessianInertia, ParametricSource, QpProblem, QpReduction, QpSolution, QpSolverDiagnostics,
+    QpStats, QpWarmStart, SecondOrderVerdict,
 };
 use crate::working_set::{BoundStatus, ConsStatus, WorkingSet};
 use pounce_common::types::{NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF};
@@ -62,6 +62,25 @@ const PIN_REPAIR_MIN_ROWS: usize = 4;
 /// the previous one and the parametric homotopy of §4.2 can reuse
 /// the cached factorization across consecutive QPs without
 /// rebuilding it.
+///
+/// [`ParametricActiveSetSolver`] is POUNCE's own implementation. An
+/// embedding build can supply another for the SQP's step QPs and for
+/// crossover through `pounce-algorithm`'s `LinearSolverProvider::qp_solver`
+/// (gh#1483). The methods with default bodies are for that caller: each
+/// default is correct for a solver that treats every QP on its own.
+///
+/// # What an implementation must return
+///
+/// The caller takes a returned status as true of the QP it posed.
+///
+/// * [`QpStatus::Optimal`](crate::QpStatus::Optimal) means a KKT point to
+///   [`QpOptions::feas_tol`] and [`QpOptions::opt_tol`], with
+///   `Hx + g + Aᵀλ_g − λ_x = 0`: a row's multiplier is negative at its lower
+///   bound and positive at its upper, and a variable's the reverse.
+/// * [`QpSolution::working`] is the active set at that point. The next QP is
+///   warm-started from it.
+/// * Running out of [`QpOptions::time_limit`] or [`QpOptions::max_iter`] is a
+///   status on an `Ok` solution, `TimeLimit` or `MaxIter`, not an error.
 pub trait QpSolver {
     /// Solve a single QP. `ws == None` ⇒ cold start (phase-1
     /// elastic mode infers the initial working set when the
@@ -124,6 +143,63 @@ pub trait QpSolver {
         working: &crate::working_set::WorkingSet,
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError>;
+
+    /// [`Self::solve_with_working_set`], for a caller with another way to
+    /// start this QP: `Ok(None)` says `working` is not worth starting from,
+    /// and the caller then tries that other way. The default never declines.
+    fn solve_with_working_set_if_feasible(
+        &mut self,
+        qp: &QpProblem,
+        working: &crate::working_set::WorkingSet,
+        opts: &QpOptions,
+    ) -> Result<Option<QpSolution>, QpError> {
+        self.solve_with_working_set(qp, working, opts).map(Some)
+    }
+
+    /// Whether this solver finds its own way into a large QP that comes with
+    /// no usable working set.
+    ///
+    /// `false`, the default, suits an active-set method. The SQP then solves
+    /// such a QP with POUNCE's convex interior point first and hands this
+    /// solver the active set that identifies (gh#1061), which factors on
+    /// POUNCE's own sparse backend. `true` turns that off: a cold QP comes to
+    /// [`Self::solve`] with no warm start and a warm one to
+    /// [`Self::solve_with_working_set`], and POUNCE factors nothing.
+    fn handles_cold_start(&self) -> bool {
+        false
+    }
+
+    /// The QPs that follow, until [`Self::end_presolved`], are reductions of
+    /// the one the caller holds (the SQP's `sqp_qp_presolve`), related to it
+    /// by `reduction`. Returns whether this solver will take them; on `false`
+    /// the caller poses the unreduced QP instead.
+    ///
+    /// A solver that keeps something per variable or row of the model, such
+    /// as a block label, maps it to the reduced QP here. The default takes
+    /// every reduction.
+    fn begin_presolved(&mut self, _reduction: &QpReduction<'_>) -> bool {
+        true
+    }
+
+    /// The reduction [`Self::begin_presolved`] accepted no longer applies.
+    /// Not called after one it declined.
+    fn end_presolved(&mut self) {}
+
+    /// The QPs that follow are built from other matrices, by another part of
+    /// the caller. Drop anything recognized by the address of a matrix: a new
+    /// matrix can have the address of a freed one.
+    ///
+    /// Called between crossover's step-3 QP and the SQP that follows it. The
+    /// SQP builds new matrices at every iteration without saying so, so a
+    /// solver that keeps something from one QP to the next should compare
+    /// patterns or values, not addresses.
+    fn forget_matrices(&mut self) {}
+
+    /// Counters for the caller's log, across every solve since this solver
+    /// was built. The default reports none.
+    fn diagnostics(&self) -> QpSolverDiagnostics {
+        QpSolverDiagnostics::default()
+    }
 }
 
 /// The sparse parametric active-set QP solver (§4.2 of the design
@@ -154,11 +230,6 @@ pub struct ParametricActiveSetSolver {
     /// the pattern the backend analysed last. Not taken from or given to
     /// the elastic phase-1 passes (`pin_repair`), whose QP is another one.
     schur_layout: Option<crate::schur::SchurLayout>,
-    /// State a caller keeps with this solver from one solve to the next,
-    /// opaque here. The SQP step QP's doubleton presolve keeps its
-    /// elimination plan in it (gh#1345 P5), so consecutive step QPs, solved
-    /// on one solver, reduce to the same variables and rows.
-    caller_cache: Option<Box<dyn std::any::Any>>,
 }
 
 /// What identifies the factor `factor_pinned_primal` left cached: the active
@@ -234,14 +305,7 @@ impl ParametricActiveSetSolver {
             pin_prunes: true,
             pinned_factor: None,
             schur_layout: None,
-            caller_cache: None,
         }
-    }
-
-    /// The caller's state kept with this solver across solves (see the
-    /// field). The solver never reads or clears it.
-    pub fn caller_cache_mut(&mut self) -> &mut Option<Box<dyn std::any::Any>> {
-        &mut self.caller_cache
     }
 
     /// Forget the pinned hint's cached factor (see `factor_pinned_primal`),
@@ -6610,6 +6674,27 @@ impl QpSolver for ParametricActiveSetSolver {
         self.linsol.set_stabilized_columns(opts.stabilized_columns);
         let out = self.solve_with_working_set_scoped(qp, working, opts);
         soften_deadline(qp, None, out)
+    }
+
+    fn solve_with_working_set_if_feasible(
+        &mut self,
+        qp: &QpProblem,
+        working: &crate::working_set::WorkingSet,
+        opts: &QpOptions,
+    ) -> Result<Option<QpSolution>, QpError> {
+        // The inherent method, which takes precedence over this one.
+        ParametricActiveSetSolver::solve_with_working_set_if_feasible(self, qp, working, opts)
+    }
+
+    fn forget_matrices(&mut self) {
+        self.discard_pinned_factor();
+    }
+
+    fn diagnostics(&self) -> QpSolverDiagnostics {
+        QpSolverDiagnostics {
+            rank_guard_calls: self.rank_guard_calls(),
+            linsol_times: self.linsol_time_split(),
+        }
     }
 }
 

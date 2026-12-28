@@ -71,8 +71,9 @@
 
 pub use pounce_qp::{
     AntiCyclingChoice, BoundStatus, ConsStatus, ElasticReformulation, HessianInertia, KktTriplet,
-    LinearSolver, ParametricActiveSetSolver, QpAlgorithm, QpError, QpOptions, QpProblem,
-    QpSolution, QpSolver, QpStats, QpStatus, QpWarmStart, QpsModel, WorkingSet, parse_qps,
+    LinearSolver, LinsolTimes, ParametricActiveSetSolver, QpAlgorithm, QpError, QpOptions,
+    QpProblem, QpReduction, QpSolution, QpSolver, QpSolverDiagnostics, QpStats, QpStatus,
+    QpWarmStart, QpsModel, WorkingSet, parse_qps,
 };
 
 /// The borrowed triplet storage [`QpProblem`] is built from.

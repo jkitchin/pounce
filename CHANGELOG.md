@@ -10,6 +10,16 @@ changes.
 ## [Unreleased]
 
 ### Added
+- A registered `LinearSolverProvider` can solve the QPs of the active-set phases
+  too (gh#1483): `crossover=yes`, `ipm_sqp_handover=yes` and
+  `algorithm=active-set-sqp`. It returns a `QpSolver` from the new optional
+  method `qp_solver`; without one, POUNCE's active-set solver on FERAL is used
+  as before. The solver is offered the variable and row maps of an
+  `sqp_qp_presolve` reduction before it gets the reduced QP and can decline
+  it, and it can ask for cold QPs as they are, without POUNCE's
+  interior-point seed.
+- `algorithm=active-set-sqp` publishes the KKT layout and the integer metadata
+  to a registered provider, as the interior point does (gh#1483).
 - `kkt_system=condensed` (experimental, off by default) eliminates slacks
   and constraint multipliers and factors a matrix in the variables only,
   falling back to the augmented system where that does not work.
@@ -36,6 +46,9 @@ changes.
   it and the report prints the result.
 
 ### Changed
+- `ParametricActiveSetSolver::caller_cache_mut` is removed from `pounce-qp`
+  (gh#1483). It held the SQP's presolve plan, which the SQP now keeps itself,
+  so that it works with any `QpSolver`.
 - **Models in which many small blocks share a few columns solve faster**,
   portfolio problems with a factor model for instance: 1.4 to 1.6 times on ones
   with 300 to 3000 assets, on one thread, with the same iterations and results.
