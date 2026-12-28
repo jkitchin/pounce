@@ -424,14 +424,19 @@ impl PolyProblem {
         /// Scales within a factor `2²` of the caller's units stay `1`: the
         /// conditioning does not need them.
         const NEAR_ENOUGH: f64 = 2.0;
-        /// Steps outwards, and the factors a step tries on two variables.
+        /// Steps outwards, and the factors a step tries on two variables. A
+        /// step along the valley `y = xᵏ` is `(2, 2ᵏ)`: a shorter one leaves it.
         const MAX_GROWTH: usize = 12;
-        const GROW: [(f64, f64); 8] = [
+        const GROW: [(f64, f64); 12] = [
             (2.0, 1.0),
             (1.0, 2.0),
             (2.0, 2.0),
             (2.0, 4.0),
             (4.0, 2.0),
+            (2.0, 8.0),
+            (8.0, 2.0),
+            (2.0, 16.0),
+            (16.0, 2.0),
             (-1.0, 1.0),
             (1.0, -1.0),
             (-1.0, -1.0),
@@ -2666,6 +2671,31 @@ mod tests {
                         assert!(r.lower_bound.abs() < 1e-3, "{at}: {}", r.lower_bound);
                     }
                 }
+            }
+        }
+    }
+
+    /// The same on `100(y − x³)² + (1 − x)²`, whose valley takes steps of
+    /// `(2, 8)`. With none longer than `(2, 4)` the bounds were up to `0.18`, for
+    /// a minimum of `0`, or missing.
+    #[test]
+    fn the_scale_follows_a_cubic_valley() {
+        let valley = PolyProblem::new(poly(&[
+            ([0, 0], 1.0),
+            ([1, 0], -2.0),
+            ([2, 0], 1.0),
+            ([0, 2], 100.0),
+            ([3, 1], -200.0),
+            ([6, 0], 100.0),
+        ]));
+        for units in [[1.0, 1.0], [1e-3, 1e-3], [1e3, 1e-2], [10.0, 1e3]] {
+            let prob = in_units(&valley, &units);
+            for tol in [1e-6, 1e-8] {
+                let at = format!("units {units:?}, tol {tol}");
+                let opts = QpOptions { tol, ..sos_opts() };
+                let r = sos_minimize_opts(&prob, Some(3), &opts, backend);
+                assert_eq!(r.status, QpStatus::Optimal, "{at}");
+                assert!(r.lower_bound.abs() < 1e-3, "{at}: {}", r.lower_bound);
             }
         }
     }
