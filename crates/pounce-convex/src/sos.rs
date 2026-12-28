@@ -411,6 +411,12 @@ impl PolyProblem {
     /// counting. The repetition can settle on a balance of terms that do not
     /// matter, so it runs from the plain fit and from the caller's own units,
     /// and the scale whose sampled points reach the lower objective is taken.
+    ///
+    /// Balanced coefficients need not put the minimizer near one. The large
+    /// terms of the Rosenbrock function, `100(y − x²)²`, are balanced by every
+    /// `r_y = r_x²`, and the small ones chose `r = (1/4, 1/16)`, where the
+    /// minimizer `(1, 1)` is at `(4, 16)` and its moments of degree 6 at `16⁶`.
+    /// So the scale then grows for as long as that reaches a lower objective.
     /// Scales are rounded to powers of two, which leave coefficients exact.
     fn unboxed_scales(&self, shift: &[f64], scale: &[f64], boxed: &[bool]) -> Vec<f64> {
         /// `|log r|` at most this: `r⁸` stays finite.
@@ -418,6 +424,18 @@ impl PolyProblem {
         /// Scales within a factor `2²` of the caller's units stay `1`: the
         /// conditioning does not need them.
         const NEAR_ENOUGH: f64 = 2.0;
+        /// Steps outwards, and the factors a step tries on two variables.
+        const MAX_GROWTH: usize = 12;
+        const GROW: [(f64, f64); 8] = [
+            (2.0, 1.0),
+            (1.0, 2.0),
+            (2.0, 2.0),
+            (2.0, 4.0),
+            (4.0, 2.0),
+            (-1.0, 1.0),
+            (1.0, -1.0),
+            (-1.0, -1.0),
+        ];
         let n = self.n_vars;
         let free: Vec<usize> = (0..n).filter(|&j| !boxed[j]).collect();
         let nf = free.len();
@@ -496,10 +514,17 @@ impl PolyProblem {
             }
             t.iter().map(|v| v.clamp(-MAX_LOG, MAX_LOG)).collect()
         };
+        let value = |x: &[f64]| -> f64 {
+            if ineq.iter().all(|g| g.eval(x) >= 0.0) {
+                objective.eval(x)
+            } else {
+                f64::INFINITY
+            }
+        };
         // The lowest objective over sign patterns at a few multiples of the
-        // scale, at points that satisfy the inequalities.
-        let reached = |t: &[f64]| -> f64 {
-            let mut best = f64::INFINITY;
+        // scale, at points that satisfy the inequalities, and where it is.
+        let reached = |t: &[f64]| -> (f64, Vec<f64>) {
+            let mut best = (f64::INFINITY, vec![0.0; n]);
             for mult in [0.25, 0.5, 1.0, 2.0] {
                 for signs in 0..(1usize << nf.min(5)) {
                     let mut x = vec![0.0; n];
@@ -507,8 +532,9 @@ impl PolyProblem {
                         let up = signs >> (i % 5) & 1 == 0;
                         x[j] = if up { mult } else { -mult } * t[i].exp();
                     }
-                    if ineq.iter().all(|g| g.eval(&x) >= 0.0) {
-                        best = best.min(objective.eval(&x));
+                    let f = value(&x);
+                    if f < best.0 {
+                        best = (f, x);
                     }
                 }
             }
@@ -517,11 +543,44 @@ impl PolyProblem {
         let ones: Vec<Vec<f64>> = polys.iter().map(|p| vec![1.0; p.len()]).collect();
         let balanced = refit(fit(&ones));
         let as_given = refit(vec![0.0; nf]);
-        let t = if reached(&as_given) < reached(&balanced) {
-            as_given
+        let (from_balanced, from_given) = (reached(&balanced), reached(&as_given));
+        let (mut t, (mut lowest, mut x)) = if from_given.0 < from_balanced.0 {
+            (as_given, from_given)
         } else {
-            balanced
+            (balanced, from_balanced)
         };
+        // Follow the objective outwards from the best sample. Two variables move
+        // at a time, since on `y = x²` neither can move alone. The samples say
+        // nothing about an equality.
+        for _ in 0..MAX_GROWTH {
+            if !eq.is_empty() || !lowest.is_finite() {
+                break;
+            }
+            let mut next = None;
+            for (a, &i) in free.iter().enumerate() {
+                for &j in &free[a..] {
+                    for (fi, fj) in GROW {
+                        let mut y = x.clone();
+                        y[i] *= fi;
+                        if j != i {
+                            y[j] *= fj;
+                        }
+                        let f = value(&y);
+                        if f < lowest {
+                            lowest = f;
+                            next = Some(y);
+                        }
+                    }
+                }
+            }
+            match next {
+                Some(y) => x = y,
+                None => break,
+            }
+        }
+        for (i, &j) in free.iter().enumerate() {
+            t[i] = t[i].max(x[j].abs().ln()).min(MAX_LOG);
+        }
         let mut r = vec![1.0; n];
         for (i, &j) in free.iter().enumerate() {
             let two_to = (t[i] / std::f64::consts::LN_2).round();
@@ -2573,6 +2632,39 @@ mod tests {
                         (x - x0).abs() < 1e-3,
                         "{name} {units:?}: x[{j}] = {x}, not {x0}"
                     );
+                }
+            }
+        }
+    }
+
+    /// `100(y − x²)² + (a − x)²`: every `r_y = r_x²` balances the large terms,
+    /// and the scale the small ones chose put the minimizer `(1, 1)` at
+    /// `(4, 16)`. The third relaxation then returned no bound at the default
+    /// tolerance, and `Optimal` at `0.072`, above the minimum of `0`, at a
+    /// tolerance of `1e-6`. In other units the scale has to grow along the
+    /// valley, on which neither variable can move alone.
+    #[test]
+    fn the_scale_follows_a_curved_valley() {
+        for a in [1.0, 1.7] {
+            let rosenbrock = PolyProblem::new(poly(&[
+                ([0, 0], a * a),
+                ([1, 0], -2.0 * a),
+                ([2, 0], 1.0),
+                ([0, 2], 100.0),
+                ([2, 1], -200.0),
+                ([4, 0], 100.0),
+            ]));
+            assert_eq!(rosenbrock.equilibrated().1.scale, [1.0, 1.0]);
+            for units in [[1.0, 1.0], [1e-3, 1e-3], [1e2, 1e-2]] {
+                let prob = in_units(&rosenbrock, &units);
+                for order in [2, 3] {
+                    for tol in [1e-6, 1e-8] {
+                        let at = format!("a {a}, units {units:?}, order {order}, tol {tol}");
+                        let opts = QpOptions { tol, ..sos_opts() };
+                        let r = sos_minimize_opts(&prob, Some(order), &opts, backend);
+                        assert_eq!(r.status, QpStatus::Optimal, "{at}");
+                        assert!(r.lower_bound.abs() < 1e-3, "{at}: {}", r.lower_bound);
+                    }
                 }
             }
         }
