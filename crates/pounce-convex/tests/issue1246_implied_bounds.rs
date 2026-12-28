@@ -205,11 +205,12 @@ fn a_tiny_coefficient_does_not_remove_a_declared_bound() {
 }
 
 /// `x + 1e-6·y + z = 1` over `x, y, z ≥ 0` gives `y ≤ 1e6`, a bound that is not
-/// the user's. The default driver is better off without it: HUESTIS of
-/// Maros-Meszaros takes 25 iterations for 44. The direct driver runs off
-/// without some like it, and keeps them.
+/// the user's, and both drivers keep it. Without such bounds HUESTIS of
+/// Maros-Meszaros saves the default driver 19 iterations, a fraction of a
+/// second, but BOYD2 goes from two minutes to more than five, because its
+/// factorizations fill in. The direct driver runs off without some like it.
 #[test]
-fn a_tiny_coefficient_removes_a_derived_bound_but_for_the_direct_driver() {
+fn a_tiny_coefficient_does_not_remove_a_derived_bound_either() {
     let prob = QpProblem {
         n: 3,
         p_lower: (0..3).map(|j| Triplet::new(j, j, 1.0)).collect(),
@@ -235,7 +236,7 @@ fn a_tiny_coefficient_removes_a_derived_bound_but_for_the_direct_driver() {
             panic!("feasible");
         };
         let kept: Vec<bool> = (0..3).map(|j| ps.reduced.ub_of(j) < 1e20).collect();
-        assert_eq!(kept, [false, !use_hsde, false], "hsde {use_hsde}");
+        assert_eq!(kept, [false, true, false], "hsde {use_hsde}");
     }
     same_answer(&prob);
 }
