@@ -399,6 +399,19 @@ def _error_estimate(prob, t, y, h, K, lu_real, refine_from=None):
     return lu_real.solve(rhs)
 
 
+def _check_start(t0, scale, **values):
+    """Reject a start that no step size can be derived from: a state or a
+    derivative that is not finite, or an error scale ``atol + rtol*|y|`` of 0.
+    Each of them makes the step NaN, and a NaN step never ends."""
+    for name, v in values.items():
+        if not np.all(np.isfinite(v)):
+            raise ValueError(f"{name} is not finite at the start, t={t0}: {v}")
+    if not np.all(scale > 0):
+        raise ValueError(
+            "`atol` must be positive for a component of `y0` that is zero: "
+            "its error tolerance `atol + rtol*abs(y)` is 0 there.")
+
+
 def _select_initial_step(prob, t0, y0, f0, s, rtol, atol, span):
     """Hairer-Wanner / SciPy initial step heuristic (error-estimator order 3).
     The trial point stays inside the span, where ``f`` is defined."""
@@ -412,6 +425,10 @@ def _select_initial_step(prob, t0, y0, f0, s, rtol, atol, span):
         return 0.0
     y1 = y0 + s * h0 * f0
     f1 = prob.f(t0 + s * h0, y1)
+    if not np.all(np.isfinite(f1)):
+        # The trial point is outside the domain of ``f``: no second derivative
+        # to read there. Start well short of it; the controller takes it on.
+        return 1e-3 * h0
     d2 = np.linalg.norm((f1 - f0) / scale) / np.sqrt(n) / h0
     if d1 <= 1e-15 and d2 <= 1e-15:
         h1 = max(1e-6, h0 * 1e-3)
@@ -443,6 +460,7 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
     t = t0
     y = y0.copy()
     f0 = prob.f(t, y)
+    _check_start(t, atol + rtol * np.abs(y), y0=y, **{"The value of `fun`": f0})
     J = prob.jac(t, y, f0)
 
     if first_step is not None:
@@ -519,7 +537,7 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
                     h *= 0.5
                     rejected = True
                 need_factor = True
-                if h < _min_step(t, span):
+                if not h >= _min_step(t, span):
                     status, message = -1, _ODE_MESSAGES[-1].format(t=t)
                     break
                 continue
@@ -546,7 +564,7 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
                 h *= 0.5            # J is fresh; the step really is too big
                 rejected = True
             need_factor = True      # J or h changed -> refactor next pass
-            if h < _min_step(t, span):
+            if not h >= _min_step(t, span):
                 status, message = -1, _ODE_MESSAGES[-1].format(t=t)
                 break
             continue
@@ -562,12 +580,12 @@ def integrate(fun, t0, t1, y0, *, rtol=1e-3, atol=1e-6, first_step=None,
             err = _error_estimate(prob, t, y, hs, K, lu_real, refine_from=err)
             enorm = np.sqrt(np.mean((err / scale) ** 2))
 
-        if enorm > 1:
+        if not enorm <= 1:          # a NaN estimate is no pass
             h *= max(_MIN_FACTOR, _SAFETY * enorm ** _ERR_EXP)
             need_factor = True      # h shrank -> refactor
             nrej += 1
             rejected = True
-            if h < _min_step(t, span):
+            if not h >= _min_step(t, span):
                 status, message = -1, _ODE_MESSAGES[-1].format(t=t)
                 break
             if not jac_current:

@@ -263,6 +263,8 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
     t = t0
     y = y0.copy()
     F0 = prob.F(t, y, yp)
+    R._check_start(t, atol + rtol * np.abs(y), y0=y, yp0=yp,
+                   **{"The value of `F`": F0})
     Fy, Fyp = prob.jacs(t, y, yp, F0)
 
     if first_step is not None:
@@ -323,7 +325,7 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
                     h *= 0.5
                     rejected = True
                 need_factor = True
-                if h < R._min_step(t, span):
+                if not h >= R._min_step(t, span):
                     status, message = -1, R._ODE_MESSAGES[-1].format(t=t)
                     break
                 continue
@@ -345,7 +347,7 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
                 h *= 0.5
                 rejected = True
             need_factor = True
-            if h < R._min_step(t, span):
+            if not h >= R._min_step(t, span):
                 status, message = -1, R._ODE_MESSAGES[-1].format(t=t)
                 break
             continue
@@ -355,12 +357,12 @@ def integrate_dae(Ffun, t0, t1, y0, yp0, *, rtol=1e-3, atol=1e-6,
         scale = atol + rtol * np.maximum(np.abs(y), np.abs(y_new))
         enorm = np.sqrt(np.mean((err / scale) ** 2))
 
-        if enorm > 1:
+        if not enorm <= 1:          # a NaN estimate is no pass
             h *= max(R._MIN_FACTOR, R._SAFETY * enorm ** R._ERR_EXP)
             need_factor = True
             nrej += 1
             rejected = True
-            if h < R._min_step(t, span):
+            if not h >= R._min_step(t, span):
                 status, message = -1, R._ODE_MESSAGES[-1].format(t=t)
                 break
             if not jac_current:
