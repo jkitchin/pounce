@@ -36,10 +36,7 @@
 use crate::cones::ConeSpec;
 use crate::ipm::QpWarmStart;
 use crate::qp::{BOUND_INF, QpProblem, QpSolution, QpStatus, Triplet};
-use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::collections::BTreeMap;
 
 /// Size of the largest objective term, or coefficient, below which a problem is
 /// solved in its own units. This is not the optimal value.
@@ -629,42 +626,65 @@ fn drop_rounding(g: &mut Vec<Triplet>, scales: &[RowScale]) {
     g.retain(|t| t.val.abs() > ROUNDING * largest[&key(t)]);
 }
 
-/// How many problems' units are kept: a solve goes back and forth between the
-/// problem as given, presolved, and each of these scaled.
-const KEEP: usize = 6;
-
-thread_local! {
-    /// The units last read on this thread, the latest used first.
-    static KEPT: RefCell<VecDeque<([u64; 2], Option<Units>)>> = const { RefCell::new(VecDeque::new()) };
+/// The objective's sizes of the last few problems on this thread. One answer has
+/// its error reported several times, each time in this unit, and the fit takes
+/// longer than an iteration: 11 of them were made for `pilot87`.
+struct Objectives {
+    last: [Option<(u64, Option<f64>)>; 4],
+    next: usize,
 }
 
-/// 128 bits that tell all that [`Units::read`] is given from anything else.
-fn fingerprint(prob: &QpProblem, cones: &[ConeSpec], row_noise: f64) -> [u64; 2] {
-    [0_u64, 1].map(|salt| {
-        let mut to = DefaultHasher::new();
-        (salt, prob.n, row_noise.to_bits()).hash(&mut to);
-        for ts in [&prob.p_lower, &prob.a, &prob.g] {
-            ts.len().hash(&mut to);
-            for t in ts {
-                (t.row, t.col, t.val.to_bits()).hash(&mut to);
-            }
+impl Objectives {
+    fn note(&mut self, of: u64, size: Option<f64>) {
+        if self.of(of).is_none() {
+            self.last[self.next] = Some((of, size));
+            self.next = (self.next + 1) % self.last.len();
         }
-        for vs in [&prob.c, &prob.b, &prob.h, &prob.lb, &prob.ub] {
-            vs.len().hash(&mut to);
-            vs.iter().for_each(|v| v.to_bits().hash(&mut to));
+    }
+
+    fn of(&self, of: u64) -> Option<Option<f64>> {
+        (self.last.iter().flatten())
+            .find(|(key, _)| *key == of)
+            .map(|(_, size)| *size)
+    }
+}
+
+thread_local! {
+    static OBJECTIVES: std::cell::RefCell<Objectives> =
+        const { std::cell::RefCell::new(Objectives { last: [None; 4], next: 0 }) };
+}
+
+/// Whether the error of an answer is reported in the unit that
+/// [`objective_size`] gives: only where the coefficients' own unit is below one.
+pub(crate) fn asks_for_objective(cost_unit: f64) -> bool {
+    cost_unit > 0.0 && cost_unit < 1.0
+}
+
+/// [`Units::objective`] of an LP or QP, `None` where it has no units. Fitted once
+/// for a problem that is asked about again.
+pub(crate) fn objective_size(prob: &QpProblem) -> Option<f64> {
+    let known = OBJECTIVES.with_borrow(|last| last.of(fingerprint(prob)));
+    known.unwrap_or_else(|| Units::of(prob, &[]).map(|units| units.objective()))
+}
+
+/// A hash of every number in `prob`.
+fn fingerprint(prob: &QpProblem) -> u64 {
+    use std::hash::Hasher;
+    let mut hash = std::hash::DefaultHasher::new();
+    hash.write_usize(prob.n);
+    for ts in [&prob.p_lower, &prob.a, &prob.g] {
+        hash.write_usize(ts.len());
+        for t in ts {
+            hash.write_usize(t.row);
+            hash.write_usize(t.col);
+            hash.write_u64(t.val.to_bits());
         }
-        for cone in cones {
-            std::mem::discriminant(cone).hash(&mut to);
-            match cone {
-                ConeSpec::Nonneg(n) | ConeSpec::SecondOrder(n) | ConeSpec::Psd(n) => {
-                    n.hash(&mut to)
-                }
-                ConeSpec::Power(alpha) => alpha.to_bits().hash(&mut to),
-                ConeSpec::Exponential => {}
-            }
-        }
-        to.finish()
-    })
+    }
+    for v in [&prob.c, &prob.b, &prob.h, &prob.lb, &prob.ub] {
+        hash.write_usize(v.len());
+        v.iter().for_each(|v| hash.write_u64(v.to_bits()));
+    }
+    hash.finish()
 }
 
 impl Units {
@@ -672,33 +692,19 @@ impl Units {
     /// `cones`, and in the orthant beyond them. `None` if the data does not
     /// give any.
     pub(crate) fn of(prob: &QpProblem, cones: &[ConeSpec]) -> Option<Units> {
-        Self::kept_or_read(prob, cones, ROW_NOISE)
+        let units = Self::read(prob, cones, ROW_NOISE);
+        if cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_)))
+            && asks_for_objective(crate::qp::cost_unit(prob))
+        {
+            let size = units.as_ref().map(|units| units.objective());
+            OBJECTIVES.with_borrow_mut(|last| last.note(fingerprint(prob), size));
+        }
+        units
     }
 
     /// [`Units::of`] with every row taken for data, however small.
     pub(crate) fn of_every_row(prob: &QpProblem, cones: &[ConeSpec]) -> Option<Units> {
-        Self::kept_or_read(prob, cones, 0.0)
-    }
-
-    /// [`Units::read`], or what it gave the last time for the same data. One solve
-    /// asks for the units of each problem that it handles many times: to choose
-    /// them, for the stopping rule and for every residual that is reported.
-    fn kept_or_read(prob: &QpProblem, cones: &[ConeSpec], row_noise: f64) -> Option<Units> {
-        let key = fingerprint(prob, cones, row_noise);
-        let kept = KEPT.with_borrow_mut(|kept| {
-            let at = kept.iter().position(|(k, _)| *k == key)?;
-            let entry = kept.remove(at)?;
-            kept.push_front(entry);
-            kept.front().map(|(_, units)| units.clone())
-        });
-        kept.unwrap_or_else(|| {
-            let units = Self::read(prob, cones, row_noise);
-            KEPT.with_borrow_mut(|kept| {
-                kept.truncate(KEEP - 1);
-                kept.push_front((key, units.clone()));
-            });
-            units
-        })
+        Self::read(prob, cones, 0.0)
     }
 
     fn read(prob: &QpProblem, cones: &[ConeSpec], row_noise: f64) -> Option<Units> {
@@ -1375,48 +1381,33 @@ impl Units {
 }
 
 #[cfg(test)]
-mod tests {
+mod objective_size_tests {
     use super::*;
 
-    /// What is kept is what is read, also where two models differ in one number
-    /// or in their cones alone, and after others have taken its place.
+    /// The remembered size is the one a fit gives, for each of more problems
+    /// than are remembered, and a problem that differs in one number is another.
     #[test]
-    fn the_units_kept_are_those_of_the_same_data() {
-        let model = |b: f64, ub: f64| QpProblem {
+    fn an_objective_size_is_remembered_for_its_own_problem() {
+        let problem = |cost: f64| QpProblem {
             n: 2,
-            p_lower: vec![Triplet::new(0, 0, 1e-6)],
-            c: vec![1e-4, 1e3],
-            a: vec![Triplet::new(0, 0, 1e-9), Triplet::new(0, 1, 1e-3)],
-            b: vec![b],
-            g: vec![Triplet::new(0, 0, 1.0), Triplet::new(1, 1, 1e5)],
-            h: vec![1e6, 1.0],
+            p_lower: vec![],
+            c: vec![cost, 2.0 * cost],
+            a: vec![Triplet::new(0, 0, 1.0), Triplet::new(0, 1, 1.0)],
+            b: vec![1e3],
+            g: vec![],
+            h: vec![],
             lb: vec![0.0; 2],
-            ub: vec![1e9, ub],
+            ub: vec![],
         };
-        let soc = [ConeSpec::SecondOrder(2)];
-        let models: Vec<QpProblem> = (0..2 * KEEP as i32)
-            .flat_map(|k| [model(10_f64.powi(k), 1.0), model(1.0, 10_f64.powi(k + 1))])
-            .collect();
+        let costs = [1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7];
+        let fresh = |p: &QpProblem| Units::read(p, &[], ROW_NOISE).map(|u| u.objective());
         for _ in 0..2 {
-            for prob in &models {
-                for cones in [&[][..], &soc] {
-                    for (noise, kept) in [
-                        (ROW_NOISE, Units::of(prob, cones)),
-                        (0.0, Units::of_every_row(prob, cones)),
-                        (ROW_NOISE, Units::of(prob, cones)),
-                    ] {
-                        assert_eq!(kept, Units::read(prob, cones, noise));
-                    }
-                }
+            for p in costs.map(problem) {
+                assert_eq!(objective_size(&p), fresh(&p));
+                assert_eq!(objective_size(&p), fresh(&p));
             }
         }
-        KEPT.with_borrow(|kept| assert_eq!(kept.len(), KEEP));
-        let mut seen: Vec<[u64; 2]> = (models.iter())
-            .flat_map(|p| [fingerprint(p, &[], 0.0), fingerprint(p, &soc, 0.0)])
-            .collect();
-        let all = seen.len();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), all);
+        let sizes = costs.map(|c| objective_size(&problem(c)));
+        assert!(sizes.windows(2).all(|w| w[0] != w[1]), "{sizes:?}");
     }
 }

@@ -2044,12 +2044,13 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
     r.add_string_option(
         "feral_early_assembly",
         "Contribution-block assembly scheme for the FERAL backend.",
-        "off",
+        "auto",
         &[
-            ("off", "Hold every child's contribution block until its parent is assembled (the classic multifrontal scheme). Pounce default."),
+            ("auto", "As wide_parents, but only under a parent whose children's blocks add up to at least 8 times its front, where it also saves time. Pounce default."),
+            ("off", "Hold every child's contribution block until its parent is assembled (the classic multifrontal scheme)."),
             ("wide_parents", "Fold the children of a parent whose blocks outweigh its front twice over into that front as they arrive. Bounds the transient memory of wide elimination trees, such as a QP with many inequality rows over a few shared variables."),
         ],
-        "Factors are bit-identical under either setting, and FERAL bounds wide_parents' peak live heap at off's plus bookkeeping; its cost is time, 2.6-4.1% of the factorization on small fronts with 1,000-2,600 tiny children. FERAL's parallel task-graph driver ignores it. Pounce reads this option only when set explicitly. Falls back to the POUNCE_FERAL_EARLY_ASSEMBLY environment variable.",
+        "Factors are bit-identical under every setting, and FERAL bounds the peak live heap of auto and wide_parents at off's plus bookkeeping. wide_parents can cost up to 5% of the factorization time on many parents whose blocks barely outweigh them. FERAL's parallel task-graph driver ignores it. Pounce reads this option only when set explicitly. Falls back to the POUNCE_FERAL_EARLY_ASSEMBLY environment variable.",
     )?;
     r.add_string_option(
         "feral_scaling",

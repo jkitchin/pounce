@@ -33,6 +33,12 @@ changes.
   unimplemented. The default is still `no`, which changes nothing.
 
 ### Changed
+- **Models in which many small blocks share a few columns solve faster**,
+  portfolio problems with a factor model for instance: 1.4 to 1.6 times on ones
+  with 300 to 3000 assets, on one thread, with the same iterations and results.
+  FERAL goes from 0.28.1 to 0.29.0, and `feral_early_assembly` has a new value
+  `auto`, now the default. It acts only where it saves time, and also lowers
+  peak memory there. `feral_early_assembly=off` brings the old default back.
 - **FERAL 0.27.0 → 0.28.1: the same results, faster on large models.** On a
   78,484-bus AC OPF with `kkt_system=auto feral_refine=no` the solve takes
   about 18% less time. FERAL's new `merge_zero_fill` rule stays off, because
@@ -389,6 +395,10 @@ changes.
 - Presolve no longer hands the default QP driver a bound of its own making that a
   row with a tiny coefficient implies: `HUESTIS` takes 25 iterations for 44 and
   `BOYD1` 35 for 49.
+- The checks of an LP's answer take less time. An optimum whose multipliers show that
+  the LP is bounded is no longer searched for a direction in which it is not: `nsir2`
+  takes 3 s for 11. And the unit an error is reported in is worked out once for a
+  problem, not each time. No answer changes.
 - An unbounded LP or QP with a small objective is no longer `optimal`, nor
   infeasible in mixed units. A correct verdict was dropped where the direction was
   off a bound by round-off, and the active-set engine and the simplex reported the
@@ -461,12 +471,6 @@ changes.
   before, so only a time limit ended the solve. The perturbation grows now. A
   debug build panicked there, and also with `perturb_always_cd=yes` when the
   first matrix of an iterate was singular.
-- Large LPs and QPs spend less time on checking the answer. The sizes that a
-  model's data gives its variables and rows are worked out once for each solve,
-  not at every check. An LP whose multipliers already rule out that it is
-  unbounded is no longer searched for a ray, which took up to four
-  factorizations of its largest matrix. NETLIB `dfl001` took 22 s and takes 17 s.
-  Answers and iterations are the same.
 
 ## [0.24.1] - 2026-12-23
 
