@@ -78,6 +78,22 @@ const UNJUSTIFIED_RESIDUAL_MAX: Number = 1e-4;
 /// terms that partly cancel.
 const X_NOISE_REFERENCE_ROW_HEADROOM: Number = 100.0;
 
+/// How far a row's gradient may grow past its value at the starting point and
+/// still raise that row's placement floor. An affine row never grows; past
+/// this a nonlinear one is following the iterate, not the model (`britgas`:
+/// gradients of `2e6` at an iterate of `9e7`).
+const ROW_GRADIENT_NOISE_HEADROOM: Number = 100.0;
+
+/// What one block of rows looked like at the starting point, for the primal
+/// noise floor. See [`IpoptCalculatedQuantities::anchor_primal_noise_reference`].
+#[derive(Clone, Debug, Default)]
+struct RowNoiseAnchor {
+    /// `max_j |∂g_i/∂x_j|`.
+    gradient: Vec<Number>,
+    /// `|b_i - k_i|`, the size of the row's data (its larger side).
+    data: Vec<Number>,
+}
+
 /// Headroom on the representability floor `calculate_safe_slack` puts under a
 /// slack so that `Σ = z/s` stays inside the double range (gh#655).
 ///
@@ -172,6 +188,10 @@ pub struct IpoptCalculatedQuantities {
     /// Most residual the placement floor forgives past that size:
     /// `min(UNJUSTIFIED_RESIDUAL_MAX, constr_viol_tol)`, set with it.
     unjustified_residual_max: Number,
+    /// Per-row counterpart of `x_noise_reference`, for the equality and the
+    /// inequality block. `None` until the same call.
+    c_noise_anchor: Option<RowNoiseAnchor>,
+    d_noise_anchor: Option<RowNoiseAnchor>,
 }
 
 /// Helper: convert `Box<dyn Vector>` to `Rc<dyn Vector>`. Cheap; the
@@ -369,6 +389,8 @@ impl IpoptCalculatedQuantities {
             curr_grad_lag_s_cache: RefCell::new(Cache::new(1)),
             x_noise_reference: None,
             unjustified_residual_max: UNJUSTIFIED_RESIDUAL_MAX,
+            c_noise_anchor: None,
+            d_noise_anchor: None,
         }
     }
 
@@ -1645,6 +1667,7 @@ impl IpoptCalculatedQuantities {
             let floor = self.primal_residual_noise_floor(
                 &*self.curr_jac_c(),
                 &*c,
+                self.c_noise_anchor.as_ref(),
                 mag.as_deref(),
                 c.dim() as usize,
                 kappa,
@@ -1675,6 +1698,7 @@ impl IpoptCalculatedQuantities {
             let floor = self.primal_residual_noise_floor(
                 &*self.curr_jac_d(),
                 &*dms,
+                self.d_noise_anchor.as_ref(),
                 mag.as_deref(),
                 dms.dim() as usize,
                 kappa,
@@ -1714,6 +1738,15 @@ impl IpoptCalculatedQuantities {
     /// Read at the **start** because a nonlinear row's gradient can vanish as
     /// `x` diverges, which would hand the divergence its own justification.
     ///
+    /// The size of `x` is only half of the product. On a nonlinear row the
+    /// *gradient* moves with the iterate too, and a cap on `x` alone let it
+    /// raise the floor by itself: `xyz = 5` with `xyz = 5.5` was certified at
+    /// `‖x‖ = 1e11`, violated by `7e11`. So each row's gradient at the start
+    /// is recorded as well, and the floor follows it no further than
+    /// [`ROW_GRADIENT_NOISE_HEADROOM`]. A row whose own data is large
+    /// (`|b_i - k_i|`) needs no such allowance: the rounding of that data is
+    /// forgiven whatever the gradient was.
+    ///
     /// `constr_viol_tol` is the solve's feasibility tolerance. Where it is
     /// tighter than [`UNJUSTIFIED_RESIDUAL_MAX`] it takes that limit's place.
     ///
@@ -1735,7 +1768,7 @@ impl IpoptCalculatedQuantities {
             }
         }
         // `magnitude` is `|b_i - k_i|`, one entry per row of `jac`.
-        let mut fold = |jac: &dyn Matrix, magnitude: &dyn Vector| {
+        let mut fold = |jac: &dyn Matrix, magnitude: &dyn Vector, anchor: &mut RowNoiseAnchor| {
             let mut rows = magnitude.make_new();
             jac.compute_row_amax(&mut *rows, true);
             let (Some(rows), Some(mag)) = (
@@ -1747,13 +1780,22 @@ impl IpoptCalculatedQuantities {
             if !rows.is_initialized() || !mag.is_initialized() {
                 return;
             }
-            for (a, b) in rows.expanded_values().iter().zip(mag.expanded_values()) {
+            let (rows, mag) = (rows.expanded_values(), mag.expanded_values());
+            anchor.data.resize(rows.len(), 0.0);
+            for (data, b) in anchor.data.iter_mut().zip(&mag) {
+                if b.is_finite() {
+                    *data = data.max(b.abs());
+                }
+            }
+            anchor.gradient = rows.clone();
+            for (a, b) in rows.iter().zip(mag) {
                 let implied = X_NOISE_REFERENCE_ROW_HEADROOM * b.abs() / a;
                 if *a > 0.0 && implied.is_finite() {
                     reference = reference.max(implied);
                 }
             }
         };
+        let (mut c_anchor, mut d_anchor) = (RowNoiseAnchor::default(), RowNoiseAnchor::default());
         // `c` is already the residual, right-hand side subtracted.
         let c = self.curr_c();
         if c.dim() > 0 {
@@ -1761,7 +1803,7 @@ impl IpoptCalculatedQuantities {
             let mut k = c.make_new();
             k.copy(&*c);
             jac.mult_vector(-1.0, &*x, 1.0, &mut *k);
-            fold(&*jac, &*k);
+            fold(&*jac, &*k, &mut c_anchor);
         }
         let d = self.curr_d();
         if d.dim() > 0 {
@@ -1778,10 +1820,12 @@ impl IpoptCalculatedQuantities {
                 let mut mag = d.make_new();
                 mag.set(0.0);
                 p.mult_vector(1.0, &*gap, 0.0, &mut *mag);
-                fold(&*jac, &*mag);
+                fold(&*jac, &*mag, &mut d_anchor);
             }
         }
         self.x_noise_reference = Some(reference);
+        self.c_noise_anchor = Some(c_anchor);
+        self.d_noise_anchor = Some(d_anchor);
         self.unjustified_residual_max = UNJUSTIFIED_RESIDUAL_MAX.min(constr_viol_tol);
     }
 
@@ -1793,6 +1837,7 @@ impl IpoptCalculatedQuantities {
         &self,
         jac: &dyn Matrix,
         residual: &dyn Vector,
+        anchor: Option<&RowNoiseAnchor>,
         magnitude: Option<&[Number]>,
         dim: usize,
         kappa: Number,
@@ -1801,28 +1846,48 @@ impl IpoptCalculatedQuantities {
         // contributions carry the caller's `kappa` and nothing else changes
         // for the relative measures that share that helper.
         let rescale = kappa / ROW_NOISE_KAPPA;
-        // The part of `‖x‖_∞` the model's data accounts for. Past it the floor
-        // stops at `unjustified_residual_max` (gh#1394).
+        let quantum = kappa * Number::EPSILON;
+        let finite_or_zero = |v: Number| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        // The part of `‖x‖_∞` the model's data accounts for (gh#1394).
         let x_amax = self.curr_iv().x.amax();
-        let justified = match self.x_noise_reference {
-            Some(reference) if x_amax > reference => reference / x_amax,
-            _ => 1.0,
+        let x_justified = match self.x_noise_reference {
+            Some(reference) => x_amax.min(reference),
+            None => x_amax,
+        };
+        // What the placement floor `uncapped` of row `i` may forgive.
+        let justified = |i: usize, uncapped: Number| -> Number {
+            let by_x = uncapped * (x_justified / x_amax);
+            // Past what the data accounts for, a residual a feasibility
+            // tolerance would pass is still taken for rounding.
+            let unjustified = uncapped.min(self.unjustified_residual_max);
+            let Some((g0, data)) = anchor.and_then(|a| Some((a.gradient.get(i)?, a.data.get(i)?)))
+            else {
+                return by_x.max(unjustified);
+            };
+            let by_gradient = quantum * ROW_GRADIENT_NOISE_HEADROOM * g0 * x_amax;
+            if uncapped <= by_gradient {
+                return by_x.max(unjustified);
+            }
+            // The row's gradient has run away with the iterate, so its size
+            // says nothing about the model and buys nothing: `britgas` stopped
+            // at `-0.19` (optimum `0`) on a violation of `4e-5` here.
+            (by_gradient * (x_justified / x_amax)).max(uncapped.min(quantum * data))
         };
         let placement = self.row_noise_floor(jac, residual);
-        let finite_or_zero = |v: Number| if v.is_finite() && v > 0.0 { v } else { 0.0 };
         (0..dim)
             .map(|i| {
-                let from_placement = placement
-                    .as_ref()
-                    .and_then(|p| p.get(i))
-                    .copied()
-                    .unwrap_or(0.0);
-                let uncapped = from_placement * rescale;
-                let from_placement =
-                    (uncapped * justified).max(uncapped.min(self.unjustified_residual_max));
+                // An empty row's floor is infinite, "abstain"; here it has to
+                // read as `0`, before anything is capped (see the caller).
+                let uncapped = finite_or_zero(
+                    placement
+                        .as_ref()
+                        .and_then(|p| p.get(i))
+                        .map_or(0.0, |&p| p * rescale),
+                );
+                let from_placement = justified(i, uncapped);
                 let from_formation = magnitude
                     .and_then(|m| m.get(i))
-                    .map_or(0.0, |&m| kappa * Number::EPSILON * m);
+                    .map_or(0.0, |&m| quantum * m);
                 finite_or_zero(from_placement).max(finite_or_zero(from_formation))
             })
             .collect()
