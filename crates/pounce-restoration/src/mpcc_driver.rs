@@ -1008,6 +1008,14 @@ fn solve_mpcc_on_run_clock(
         cap
     };
     let halted = || stopped.borrow().is_some() || timed_out.borrow().is_some();
+    // The caller's own stop. It ends the run where it lands, with nothing
+    // handed over; a time limit instead ends the *stage*, which still offers
+    // the converged points it holds: a point the ladder accepts when the
+    // solve after it fails is no worse when that solve runs out of time
+    // (gh#1482: on a 500-bus security-constrained OPF the coupled solve
+    // converged to products of 1e-8 in 17 s, the limit landed in one of the
+    // 74 s of finishes after it, and the run reported no answer).
+    let user_stopped = || stopped.borrow().is_some();
 
     // The finish: one exact-product solve warm-started at a relaxed answer
     // (`G·H <= 0` where the equality would over-determine the model -- same
@@ -1202,8 +1210,11 @@ fn solve_mpcc_on_run_clock(
                         Some(relaxed.warm()),
                         &mut solves,
                     );
-                    if halted() {
+                    if user_stopped() {
                         break 'ladder;
+                    }
+                    if halted() {
+                        break 'exact_stage vec![relaxed];
                     }
                     let relaxed = if converged(tight.status) {
                         tight
@@ -1213,11 +1224,14 @@ fn solve_mpcc_on_run_clock(
                     let fb = finish_budget(iterations_of(&solves, MpccStage::Exact));
                     let finish =
                         finish_from(app, stage, &relaxed, fb, FinishStart::Warm, &mut solves);
-                    if halted() {
+                    if user_stopped() {
                         break 'ladder;
                     }
                     path_verdict = finish.clone();
                     cands.push(keep_finish(finish, relaxed, stage.label(), report));
+                    if halted() {
+                        break 'exact_stage cands;
+                    }
                 } else if relaxed.status == ApplicationReturnStatus::InfeasibleProblemDetected
                     && !relaxed.x.is_empty()
                 {
@@ -1309,8 +1323,11 @@ fn solve_mpcc_on_run_clock(
                         break;
                     }
                 }
-                if halted() {
+                if user_stopped() {
                     break 'ladder;
+                }
+                if halted() {
+                    break 'exact_stage cands;
                 }
                 let c = cold_verdict(&cold);
                 exact = exact_stage_verdict(path_verdict, c);
@@ -1391,7 +1408,7 @@ fn solve_mpcc_on_run_clock(
                             Some(first.warm()),
                             &mut solves,
                         );
-                        if halted() {
+                        if user_stopped() {
                             break 'ladder;
                         }
                         let at_floor = wrapper
@@ -1414,7 +1431,7 @@ fn solve_mpcc_on_run_clock(
                                     start,
                                     &mut solves,
                                 );
-                                if halted() {
+                                if user_stopped() {
                                     break 'ladder;
                                 }
                                 let done = f
@@ -1426,7 +1443,7 @@ fn solve_mpcc_on_run_clock(
                                 if done || closer_finish(f.as_ref(), fin.as_ref()) {
                                     fin = f;
                                 }
-                                if done {
+                                if done || halted() {
                                     break;
                                 }
                             }
@@ -1448,10 +1465,15 @@ fn solve_mpcc_on_run_clock(
                                 coupled_kept = true;
                                 coupled_finish = Some(fin);
                                 resume_below = 0.0;
-                                last = Some(c);
+                                last = Some(c.clone());
                             }
                         }
-                        if !kept {
+                        if !kept && halted() {
+                            // Out of time: the stage offers the tightest
+                            // relaxation that converged, and no rung starts.
+                            resume_below = 0.0;
+                            last = Some(if converged(c.status) { c } else { first });
+                        } else if !kept {
                             report(&format!(
                                 "pounce: complementarity: the coupled continuation did not reach \
                                  an exact answer; resuming the schedule at τ = {:.0e}.",
@@ -1537,7 +1559,7 @@ fn solve_mpcc_on_run_clock(
                     last_point_its = c.statistics.iteration_count.max(0) as usize;
                     last = Some(c);
                 }
-                if halted() {
+                if user_stopped() || (halted() && last.is_none()) {
                     break;
                 }
                 match last {
@@ -1561,6 +1583,7 @@ fn solve_mpcc_on_run_clock(
                         // converged by then leaves the schedule's answer.
                         let finish = match coupled_finish.take() {
                             Some(f) => f,
+                            None if halted() => None,
                             None => {
                                 let budget =
                                     finish_budget(iterations_of(&solves, MpccStage::Continuation));
@@ -1574,7 +1597,7 @@ fn solve_mpcc_on_run_clock(
                                 )
                             }
                         };
-                        if halted() {
+                        if user_stopped() {
                             break;
                         }
                         // With the exact stage not run, the finish -- an
@@ -1611,6 +1634,12 @@ fn solve_mpcc_on_run_clock(
                 first = Some(c.clone());
             }
         }
+        // What the narration says comes next.
+        let next = if halted() {
+            "out of time"
+        } else {
+            "trying the next formulation"
+        };
         for c in candidates {
             if accepts(c.status, c.max_abs_product, tol) {
                 // Converged and physical; the certificate decides whether it
@@ -1626,7 +1655,7 @@ fn solve_mpcc_on_run_clock(
                         report(&format!(
                             "pounce: complementarity: {} converged ({:?}) to a strongly \
                              stationary point within the sqrt(tol) band only (residual {:.1e}); \
-                             kept, trying the next formulation for a tighter one.",
+                             kept, {next} for a tighter one.",
                             stage.label(),
                             c.status,
                             cert.as_ref().map_or(Number::NAN, |ct| ct.residual),
@@ -1667,8 +1696,7 @@ fn solve_mpcc_on_run_clock(
                 {
                     report(&format!(
                         "pounce: complementarity: {} converged ({:?}) to a weakly stationary \
-                         point only; kept, trying the next formulation for a strongly \
-                         stationary one.",
+                         point only; kept, {next} for a strongly stationary one.",
                         stage.label(),
                         c.status,
                     ));
@@ -1679,7 +1707,7 @@ fn solve_mpcc_on_run_clock(
                 }
                 report(&format!(
                     "pounce: complementarity: {} converged ({:?}) to a point that is not \
-                     stationary (residual {:.1e}); trying the next formulation.",
+                     stationary (residual {:.1e}); {next}.",
                     stage.label(),
                     c.status,
                     cert.as_ref().map_or(Number::NAN, |ct| ct.residual),
@@ -1690,8 +1718,7 @@ fn solve_mpcc_on_run_clock(
                 continue;
             }
             report(&format!(
-                "pounce: complementarity: {} did not ({:?}, violation = {:.1e}); trying the next \
-                 formulation.",
+                "pounce: complementarity: {} did not ({:?}, violation = {:.1e}); {next}.",
                 stage.label(),
                 c.status,
                 c.max_abs_product

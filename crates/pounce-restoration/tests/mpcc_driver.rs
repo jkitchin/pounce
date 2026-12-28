@@ -2716,3 +2716,98 @@ fn a_certificate_is_read_in_the_units_of_the_model() {
         );
     }
 }
+
+/// A time limit does not discard a converged relaxation (gh#1482). When an
+/// exact finish *fails*, the driver answers with the relaxed point it started
+/// from, whose products are at most `1e-8`; when the same finish *ran out of
+/// time*, the run left the ladder with that point unreported and answered
+/// `Maximum_WallTime_Exceeded` (500-bus security-constrained OPF: converged
+/// at 17 s, limit at 30 s, no answer).
+///
+/// The limit is spent in every lowered solve of the run in turn, by a
+/// callback that sleeps past it, in each arm that holds relaxed points: the
+/// coupled continuation, the schedule, and the exact stage alone. Wherever it
+/// lands:
+///
+/// * after a converged relaxation inside the product tolerance, the run
+///   answers, certified S, no worse than that relaxation;
+/// * before any, it reports the time limit and no answer;
+/// * no solve starts after the one that ran out.
+///
+/// The user's own stop in the same place still ends the run with nothing
+/// (`a_stop_anywhere_in_the_ladder_ends_it`).
+#[test]
+fn a_time_limit_keeps_the_converged_relaxation_it_lands_after() {
+    let solve = |opts: &str, nap: Option<(usize, u64)>, limit: Option<Number>| {
+        let starts = Rc::new(RefCell::new(Vec::new()));
+        let model = Stopping {
+            inner: qpec_small([0.0, 0.5, 0.5], Rc::default()),
+            calls: Rc::default(),
+            stop_at: usize::MAX,
+            once: false,
+            nap,
+            starts: Rc::clone(&starts),
+        };
+        let mut app = app();
+        app.options_mut().read_from_str(opts, true).unwrap();
+        if let Some(t) = limit {
+            app.options_mut()
+                .set_numeric_value("max_wall_time", t, true, false)
+                .unwrap();
+        }
+        let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
+        let out = solve_mpcc(&mut app, tnlp, qpec_pairs(), &mut |_| {}).unwrap();
+        let starts = starts.borrow().clone();
+        (out, starts)
+    };
+    let continuation = "complementarity_strategy continuation\n";
+    let schedule = format!("{continuation}complementarity_continuation schedule\n");
+    for (arm, opts) in [
+        ("coupled", continuation),
+        ("schedule", &schedule),
+        ("exact", "complementarity_strategy exact\n"),
+    ] {
+        let (free, starts) = solve(opts, None, None);
+        // At least one pass per solve (a solve can take a second pass inside
+        // it), so every solve is landed in.
+        assert!(starts.len() >= free.solves.len(), "{arm}: {:?}", free.solves);
+        let (mut answered, mut empty) = (0, 0);
+        for first_call in &starts {
+            let (out, _) = solve(opts, Some((*first_call, 400)), Some(0.3));
+            let ctx = format!("{arm}, limit at callback {first_call}: {:?}", out.solves);
+            let k = out.solves.len() - 1;
+            if out.solves[k].status != ApplicationReturnStatus::MaximumWallTimeExceeded {
+                // Spent in the second pass of a solve whose first had already
+                // converged: the solve keeps its answer, and so does the run.
+                assert!(out.accepted_by.is_some(), "{ctx}");
+                continue;
+            }
+            // The last converged solve before it, if its point is one the
+            // ladder accepts (`constr_viol_tol`).
+            let held = out.solves[..k]
+                .iter()
+                .rev()
+                .find(|s| s.status == ApplicationReturnStatus::SolveSucceeded)
+                .filter(|s| s.max_abs_product <= 1e-6);
+            if held.is_some() {
+                answered += 1;
+                assert_eq!(out.status, ApplicationReturnStatus::SolveSucceeded, "{ctx}");
+                assert!(out.accepted_by.is_some(), "{ctx}");
+                assert_eq!(out.certificate.unwrap().class, StationarityClass::S);
+                assert!(out.max_abs_product <= 1e-6, "{ctx}");
+            } else if out.accepted_by.is_none() {
+                empty += 1;
+                assert_eq!(
+                    out.status,
+                    ApplicationReturnStatus::MaximumWallTimeExceeded,
+                    "{ctx}"
+                );
+            }
+        }
+        assert!(
+            answered > 0 && empty > 0,
+            "{arm}: {answered} landings answered and {empty} did not; both must be reached: {:?}",
+            free.solves
+        );
+    }
+}
