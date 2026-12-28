@@ -44,3 +44,18 @@ fn a_success_is_at_the_optimum_at_every_tolerance() {
         assert!(obj.abs() <= 10.0 * tol, "{name}: objective {obj:e}");
     }
 }
+
+/// The active-set engine solves it only after presolve, which must not stand
+/// aside for the row of `1e-320` as it does for one that may be rounding.
+#[test]
+fn presolve_reads_the_row_below_every_unit() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let out = Command::new(env!("CARGO_BIN_EXE_pounce"))
+        .arg(dir.join("feasible_x0_sentinel_bound.nl"))
+        .args(["--no-sol", "solver_selection=qp-active-set"])
+        .output()
+        .expect("spawn pounce");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("Optimal Solution Found"), "{text}");
+}

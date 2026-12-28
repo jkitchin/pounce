@@ -3082,3 +3082,95 @@ In `issue_1450_change_of_variables.rs`, add `mode="linear"` at `(0.2, 2)`
 and `(0.2, 4)` to the corrected leg for the second item, and `COOLING` at
 `+1` under `Mode::Path` to
 `a_process_model_is_corrected_onto_the_resolve_in_any_units` for the third.
+
+## Convex solver: how much noise in place of a zero is ignored
+
+### What is wrong
+
+The size of each variable and row is read off the data (`Units::of` in
+`crates/pounce-convex/src/units.rs`), and a right-hand side that is noise in place
+of a zero is no size. One that is `1e-8` or less of its row's terms does not
+count, and for a limit on one variable alone one of `1e-11` or less. One that is
+larger is data, though the model's author may mean a zero. An answer is then
+judged by the sizes it gives the model itself (`Units::at_point`), and rows that
+contradict one another by `1e-8` or less of their terms there are forgiven. Rows
+whose terms are all near zero at that point have next to none.
+
+### How big
+
+The 75 smallest models of Maros-Meszaros with noise in all zero right-hand sides of
+their equations, with and without presolve: up to `1e-10` all come out as they did
+before units were read off the data. With `1e-9` `QSC205` is infeasible, and it is,
+by `9e-11`: one of its rows sets a sum of terms that are not negative to less than
+zero.
+
+Lower bounds of `1e-9` in place of zero do the same to models with a row that holds
+only for zeros. `QSC205` is infeasible by `1e-9` then. Without presolve so are
+`QBORE3D` and `QRECIPE`, which the NLP solver used to answer after the convex one had
+failed. Exact arithmetic confirms all four. The others that were solved still are,
+with bounds of `1e-6` too.
+
+A few models take many more iterations for the same answer. `QSIERRA` with lower
+bounds of `1e-6` takes 472 for 25 with presolve: the answer is off by `1.4e-6`, just
+over what is accepted, and the solve in natural units does not end. `QFORPLAN` takes
+367 for 27 with both `qp_hsde=no` and `qp_presolve=no`.
+
+### Workaround
+
+Set a right-hand side or a bound that means zero to zero.
+
+### How to tell whether a fix works
+
+`constants_that_are_rounding_say_nothing`, `a_tiny_constant_that_is_data_is_kept`,
+`a_tiny_limit_on_one_variable_is_kept` and `a_contradiction_within_rounding_is_none`
+(`crates/pounce-convex/tests/mixed_units.rs`), then all of `benchmarks/qp` with the
+options at their defaults, with `qp_presolve=no` and with `qp_hsde=no`.
+
+## Convex solver: a tiny row of round numbers may be data or rounding
+
+### What is wrong
+
+A combination of rows less itself leaves a row of size `1e-17` beside rows of
+size one. A model in very mixed units has such rows too, and they are data. What
+a cancellation leaves is the exact difference of two nearly equal numbers. It has
+few significant bits, and multiplied by a number since, its entries are in ratios
+of small whole numbers. A row 13 decades below its columns' largest numbers that
+shows either is cleared before any engine or presolve sees it
+(`without_rows_left_over` in `crates/pounce-convex/src/units.rs`).
+
+`1.5e-15·x₁ ≤ 2.5e-15·x₂` is data that shows the second. So does a tiny row whose
+numbers are written with six significant digits or fewer, or that has a single
+number in it. Nothing in the model tells these from a remainder.
+Up to `1e-14` they are cleared, so a row of data is ignored. Between `1e-14` and
+`1e-8` (`Units::doubtful_rows`) the solve in the caller's units goes first. If its
+point satisfies the row in units of its own the re-solve holds it, else not, and
+"infeasible" from it stands. Presolve makes no reductions in such a model.
+
+### How big
+
+Only for data of up to six digits, or in rows of one number, that is also 13
+decades below everything else in its columns. Of 25 random rows of four numbers
+beside a row of size one, at `1e-17`, `1e-15` and `3e-14` each, all were ignored
+with one to five digits, 21 to 25 with six and none with seven or more. None was
+at `1e-12` and `1e-9`. Where the answer does not satisfy such a row the CLI prints
+a note and Python's `scaling_warning` has it (`QpSolution::ignored_rows_note`):
+in all of these cases, and in none where the row was held. Of 1800 random LPs and QPs with every
+variable, row and the objective in units of its own, 4 to 9 decades each way, none
+has a wrong optimum.
+
+### Workaround
+
+Write the row in larger units.
+
+### What was tried
+
+Judging by size alone, which went wrong in both directions: as rounding, 17 of 60
+rows of data were not held; as data, a cancelled row fixed a variable at the ratio
+of two roundings.
+
+### How to tell whether a fix works
+
+`rows_of_the_size_of_rounding` with coefficients of two digits and a row unit of
+`1e-15`, together with `rows_that_cancelled_say_nothing` and
+`a_multiple_of_a_cancelled_row_says_nothing`
+(`crates/pounce-convex/tests/mixed_units.rs`).

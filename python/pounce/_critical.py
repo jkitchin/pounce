@@ -416,7 +416,7 @@ def find_saddles(
     max_step = units.length(max_step, 0.2)
     # Dedup in the same per-dimension scaled metric find_minima uses, so a
     # single `dedup` tolerance means the same thing across routes.
-    L, _ = _scale_from_bounds(bounds, n)
+    L, has_box = _scale_from_bounds(bounds, n)
     if distance is None:
         def sdist(a, b):
             return float(np.linalg.norm((a - b) / L))
@@ -436,9 +436,7 @@ def find_saddles(
         return True
 
     def sample():
-        if bounds is not None and all(
-            b is not None and b[0] is not None and b[1] is not None for b in bounds
-        ):
+        if has_box:
             lo = np.array([b[0] for b in bounds], float)
             hi = np.array([b[1] for b in bounds], float)
             return lo + (hi - lo) * rng.random(n)

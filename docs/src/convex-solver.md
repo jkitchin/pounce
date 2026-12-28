@@ -532,8 +532,26 @@ the solve failed, the problem is solved again in those units and the answer
 converted back. The multipliers come back in the model's units, and the
 residuals of the returned point are those of the model as given. An LP or QP the
 interior-point method reports `optimal` meets `tol` in them as well, up to
-rounding. A `max_iter`
-you set is for all these solves together.
+rounding. The default `max_iter` of 200 is for each of these solves; any other
+value is for all of them together.
+
+Not every size is a unit. Subtracting rows that should cancel leaves one of size
+`1e-17`, which says nothing about the model. The numbers in it have only a few
+significant bits, or are in ratios of small whole numbers. A row recognized by
+that, more than 13 decades below its columns' largest numbers, is ignored by every
+engine and by presolve. Any other row that small is data and is held. Data
+this small that is written with six digits or fewer can be taken for a remainder.
+The CLI prints a note, and Python's `scaling_warning` says so, where the answer
+does not satisfy it (`dev-notes/known-limitations.md`); write it in larger units.
+
+A right-hand side that is `1e-8` or less of the terms in its row is noise in place
+of a zero as far as sizes go. For a bound, or an inequality with one variable, the
+limit is `1e-11`. Both stay in the model.
+
+Units found in data with noise in it can still be off. An LP or QP answer is
+therefore also judged by sizes that no constant has a say in: those its own values
+give the rows and the objective. A point that is optimal by them is not overruled
+by an "infeasible" found in other units.
 
 ## Presolve (PaPILO-inspired)
 

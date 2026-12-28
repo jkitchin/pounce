@@ -173,6 +173,29 @@ convex arm's relax factor back to zero and two of its three tests go red at
 Full record of the measurement it exists for:
 `dev-notes/qp-bound-relax-iteration-cost.md`.
 
+### The same rule once more: zeros that are not zero
+
+`#1471` read the size of every variable and row off the data, and two of 138
+Maros-Meszaros models came back infeasible. The sweep showed nothing, since every
+zero right-hand side in the corpus is a zero. In the `.mat` files of the benchmark
+many are `1e-16`.
+
+| fixture | source | n | m | iters | with `#1471` |
+|---|---|---|---|---|---|
+| `convex_qp_qbore3d` | Maros–Mészáros `QBORE3D` | 315 | 233 | 20 | infeasible |
+| `convex_qp_qscsd8` | Maros–Mészáros `QSCSD8` | 2750 | 397 | 13 | infeasible on arm64, 460 on x86-64 |
+
+```sh
+cd benchmarks/qp && python3 generate_nl.py QBORE3D QSCSD8
+cp nl/QBORE3D.nl ../../crates/pounce-cli/tests/fixtures/convex_qp_qbore3d.nl
+cp nl/QSCSD8.nl ../../crates/pounce-cli/tests/fixtures/convex_qp_qscsd8.nl
+```
+
+`crates/pounce-cli/tests/maros_meszaros_rounded_constants.rs` pins status, optimum
+and a limit on the iterations with presolve and without, and on either driver.
+They are no substitute for `benchmarks/qp`: `DTOC3`, 15 000 variables, went from
+14 iterations to 213 in the same way and is too large for a fixture.
+
 ## gh#1407: no convex fixture was wide
 
 The convex arm factors a different matrix on models with many more columns

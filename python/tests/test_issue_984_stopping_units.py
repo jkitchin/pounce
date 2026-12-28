@@ -154,3 +154,19 @@ def test_review_well_scaled_kkt_error_is_not_reported_as_zero():
     # The excuse on a row of magnitude ~1e3 is ~1e-11, nothing like the
     # global 5.7e-5 of the second pass.
     assert abs(res["primal_infeasibility"] - res["primal_infeasibility_raw"]) <= 1e-10, res
+
+
+def test_a_tiny_row_that_is_not_held_is_reported():
+    """Data of six digits beside numbers 1e15 as large passes for what rounding
+    leaves of a cancelled row; with seven it does not."""
+    for row, held in (([1.5e-15, 2.5e-15], False), ([0.1234567e-15, 0.7654321e-15], True)):
+        r = solve_qp(
+            c=[-1.0, -1.0],
+            G=[row, [1.0, 1.0]],
+            h=[0.5e-15, 5.5],
+            lb=[0.0, 0.0],
+            ub=[3.0, 3.0],
+        )
+        assert r.status == "optimal"
+        assert (np.dot(row, r.x) <= 0.5e-15 * (1 + 1e-6)) == held
+        assert ("not held" in (r.scaling_warning or "")) == (not held)

@@ -5,6 +5,7 @@
 fails in the others, so every check here is made on ``u``.
 """
 import json
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -79,6 +80,31 @@ def test_saddles(units):
         u = p.x / X
         assert np.linalg.norm(camel_grad(u)) < 1e-3, u
         assert index(u) == 1, u
+
+
+@pytest.mark.parametrize("end", [None, np.inf, 1e20], ids=str)
+@pytest.mark.parametrize("sides", ["both", "one"])
+def test_an_infinite_bound_is_no_bound(end, sides):
+    """It was a box of infinite size, by which the variable was divided."""
+    def fun(x):
+        return (x[0] ** 2 - 1) ** 2 + x[1] ** 2
+
+    def grad(x):
+        return np.array([4 * x[0] * (x[0] ** 2 - 1), 2 * x[1]])
+
+    def hess(x):
+        return np.array([[12 * x[0] ** 2 - 4, 0.0], [0.0, 2.0]])
+
+    low = -3.0 if sides == "one" else (None if end is None else -end)
+    model = dict(fun=fun, x0=np.array([0.3, 0.2]), grad=grad, hess=hess,
+                 bounds=[(low, end), (-2.0, 2.0)], seed=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        saddles = pounce.find_saddles(**model, n_saddles=1)
+        every = pounce.find_critical_points(**model, n_points=3)
+    np.testing.assert_allclose(saddles.points[0].x, 0.0, atol=1e-6)
+    found = sorted((p.index, round(float(p.x[0]), 5) + 0.0) for p in every.points)
+    assert found == [(0, -1.0), (0, 1.0), (1, 0.0)]
 
 
 @pytest.mark.parametrize("units", UNITS)

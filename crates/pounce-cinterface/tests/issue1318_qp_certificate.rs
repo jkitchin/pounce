@@ -406,6 +406,59 @@ fn check_mode_never_resolves() {
     assert!(farkas_ray(&qp).is_none());
 }
 
+/// `min x1 + 2 x2`, `x >= 1`, `x1 + x2 <= 2 - 2e-9`. Presolve calls it
+/// infeasible and has no ray for it, and the re-solve finds that it is optimal
+/// to `tol`: that is then what the solve returns and every getter describes.
+#[test]
+fn an_optimum_from_the_resolve_replaces_the_verdict() {
+    for method in ["ipm", "active-set"] {
+        let qp = Qp::new(2, 0, 1, 0);
+        assert_eq!(qp.objective(&[], &[1.0, 2.0]), TRUE);
+        assert_eq!(
+            qp.inequalities(&[(0, 0, 1.0), (0, 1, 1.0)], &[2.0 - 2e-9]),
+            TRUE
+        );
+        assert_eq!(qp.bounds(Some(&[1.0, 1.0]), None), TRUE);
+        assert_eq!(qp.str_opt("method", method), TRUE);
+        assert_eq!(qp.str_opt("qp_presolve", "yes"), TRUE);
+        assert_eq!(qp.solve(), POUNCE_QP_STATUS_OPTIMAL, "{method}");
+        assert!(qp.solution().x.iter().all(|x| (x - 1.0).abs() < 1e-7));
+        let c = qp.certificate();
+        assert_eq!(
+            (c.kind, c.verified, c.source, c.contradicted_by),
+            (POUNCE_QP_CERT_NONE, -1, -1, -1)
+        );
+        // The scalars of the solve that gave the answer.
+        assert!(c.tau > 0.0, "{method}: tau {}", c.tau);
+        let v = report(&qp, method);
+        assert_eq!(v["solution"]["status"], "SolveSucceeded");
+        assert_eq!(v["solution"]["engine"], "cvx-qp");
+        assert_eq!(
+            v["solution"]["replaced_verdict"],
+            "InfeasibleProblemDetected"
+        );
+
+        // Nothing is solved again under `check`, and the verdict stands.
+        assert_eq!(qp.str_opt("qp_certificate", "check"), TRUE);
+        assert_eq!(qp.solve(), POUNCE_QP_STATUS_PRIMAL_INFEASIBLE, "{method}");
+        let v = report(&qp, method);
+        assert!(v["solution"].get("replaced_verdict").is_none());
+    }
+}
+
+fn report(qp: &Qp, name: &str) -> serde_json::Value {
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("issue1318_{pid}_{name}.json"));
+    let p = qp_c::cs(path.to_str().unwrap());
+    assert_eq!(
+        unsafe { PounceQpWriteSolveReport(qp.h, p.as_ptr(), std::ptr::null()) },
+        TRUE
+    );
+    let v = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    std::fs::remove_file(&path).ok();
+    v
+}
+
 #[test]
 fn no_mode_reports_none_and_leaves_the_solution() {
     let with = infeasible(&[("method", "active-set")]);

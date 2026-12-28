@@ -310,17 +310,30 @@ def _dense_hess(hess: Callable) -> Callable:
     return dense
 
 
-def _normalize_callables(args, jac, hess):
+def _as_args(fun, args):
+    """``args`` as a tuple. Anything but a tuple is one argument, as in SciPy,
+    except the entries of a list that ``fun`` takes one by one."""
+    if isinstance(args, tuple):
+        return args
+    if isinstance(args, list):
+        try:
+            inspect.signature(fun).bind(None, *args)
+        except (TypeError, ValueError):
+            return (args,)
+        return tuple(args)
+    return (args,)
+
+
+def _normalize_callables(fun, args, jac, hess):
     """``(args, jac, hess)`` with SciPy's spellings mapped to the ones the
     solver paths know: a tuple, ``None``/``True``/callable, ``None``/callable.
 
-    A lone ``args`` value is one argument. A finite-difference string means
-    "no analytic derivative", which for ``hess`` is the limited-memory Hessian,
-    as is a ``HessianUpdateStrategy``. Anything else that is not callable is
-    refused here: the solver would only call it, fail at every point and end
-    with ``Invalid_Number_Detected``.
+    A finite-difference string means "no analytic derivative", which for
+    ``hess`` is the limited-memory Hessian, as is a ``HessianUpdateStrategy``.
+    Anything else that is not callable is refused here: the solver would only
+    call it, fail at every point and end with ``Invalid_Number_Detected``.
     """
-    args = tuple(args) if isinstance(args, (tuple, list)) else (args,)
+    args = _as_args(fun, args)
     if isinstance(jac, (bool, np.bool_)):
         jac = bool(jac)
     elif isinstance(jac, str) and jac in _FD_STRINGS:
@@ -1497,7 +1510,7 @@ def minimize(
     x0 = np.atleast_1d(_to_array(x0))
     if x0.ndim != 1:
         raise ValueError(f"'x0' must only have one dimension; got shape {x0.shape}")
-    args, jac, hess = _normalize_callables(args, jac, hess)
+    args, jac, hess = _normalize_callables(fun, args, jac, hess)
     # A non-finite starting point must never reach the solver. Every
     # convergence test is a comparison against a tolerance, and comparisons
     # against NaN are False -- including the ones that would have rejected the
@@ -1842,7 +1855,7 @@ def _prepare_nlp(
     ``route_tol``, ``disp``); everything left is translated and applied.
     """
     eval_counters: dict[str, int] = {"nfev": 0, "njev": 0, "nhev": 0}
-    args, jac, hess = _normalize_callables(args, jac, hess)
+    args, jac, hess = _normalize_callables(fun, args, jac, hess)
 
     # A user-supplied ``hess`` equals the Lagrangian Hessian (so the IPM can use
     # it directly) when unconstrained or when *every* constraint is linear — then

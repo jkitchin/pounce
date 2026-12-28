@@ -2265,6 +2265,24 @@ def test_minimize_differences_the_gradient_when_asked(jac):
     _solves([2, 1], jac=jac)
 
 
+def test_minimize_takes_a_list_as_one_argument_or_as_several():
+    """SciPy passes a list as it is. Its entries go to a function that takes
+    them one by one, which SciPy refuses."""
+    def one(x, a):
+        return (x[0] - a[0]) ** 2 + (x[1] - a[1]) ** 2
+
+    def two(x, a, b):
+        return (x[0] - a) ** 2 + (x[1] - b) ** 2
+
+    for fun, args in ((one, [5.0, 1.0]), (one, ([5.0, 1.0],)), (two, [5.0, 1.0]),
+                      (two, (5.0, 1.0))):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = pounce.minimize(fun, np.zeros(2), args=args)
+        assert r.success, r.message
+        np.testing.assert_allclose(r.x, [5, 1], atol=1e-5)
+
+
 @pytest.mark.parametrize("args", [(3.0,), [3.0], 3.0, np.array(3.0)])
 def test_minimize_takes_one_extra_argument_unwrapped(args):
     _solves([5, 1], args=args)

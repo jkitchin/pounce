@@ -358,13 +358,44 @@ changes.
   checked in units read off the problem's own data, and where it fails there
   the problem is solved again in those units. This covers `solve_qp`, `solve_socp`,
   `sos_minimize`, the active-set QP engine and its session, and the CLI. A
-  problem whose answer holds is solved as before. A `max_iter` you set bounds
-  these solves together.
+  problem whose answer holds is solved as before. A `max_iter` other than the
+  default 200 bounds these solves together.
 - Presolve no longer drops rows because their numbers are small. With rows of
   1e-10 every one of them passed as redundant, and the point without them was
   `optimal`. The answer is checked in the problem's own units, and the problem
   solved without presolve if it fails there. So is one that misses `tol` once
   presolve is undone, which was reported as `optimal_inaccurate`.
+- An LP or QP row that holds only rounding, as a combination of rows that should
+  have cancelled leaves, no longer changes the answer. Presolve, on by default in
+  the CLI, read `5.6e-17 x = 3e-17` as a value for `x` and `0 = -5.6e-17` as a
+  contradiction: a third of such models came back with another optimum or as
+  infeasible. Without presolve about 1 in 100 did in ordinary units and 1 in 10
+  in mixed ones. Data so small that it passes for such a row is reported where the
+  answer does not satisfy it: by the CLI, and in `scaling_warning` in Python.
+- A right-hand side that is `1e-8` or less of the terms in its row says nothing
+  about the units of a model, and rows that contradict one another by no more than
+  that do not make it infeasible. Many Maros-Meszaros models have `1e-16` where a
+  zero is meant.
+- An LP or QP reported infeasible or unbounded without a certificate that checks is
+  solved again without presolve, and an optimum found there is now the answer. The
+  CLI, `solve_qp` and the C handle only warned that the verdict was contradicted, and
+  returned it. The first verdict is kept in `replaced_verdict` (JSON report and
+  `QpResult`). That second solve now runs at a `tol` of at most `1e-8`. At a looser
+  one it called models optimal that are infeasible by less than `tol`, and the
+  warning cast doubt on correct verdicts.
+- An LP or QP answer is also judged by the sizes its own values give the model,
+  which noise in a constant cannot throw off. `5e-10 <= x <= 1e-9` with a cost of
+  `1e9`, beside a variable near one, ended in `numerical_failure` and is solved.
+- Presolve no longer hands the default QP driver a bound of its own making that a
+  row with a tiny coefficient implies: `HUESTIS` takes 25 iterations for 44 and
+  `BOYD1` 35 for 49.
+- An unbounded LP or QP with a small objective is no longer `optimal`, nor
+  infeasible in mixed units. A correct verdict was dropped where the direction was
+  off a bound by round-off, and the active-set engine and the simplex reported the
+  remaining slope as a multiplier on a bound that is infinite.
+- The active-set engine takes a variable bound of `1e20` for none, as the
+  interior-point method does. It ended an unbounded model in a failure or as
+  `optimal_inaccurate`.
 - The direction returned for an unbounded LP or QP is one also after presolve. A
   removed variable had its value in it, not zero.
 - An unbounded LP or QP is reported unbounded also when round-off gives its
@@ -378,6 +409,7 @@ changes.
   tolerances, and slopes and saddles were returned as minima. The box and the
   slopes on it now set the units of the search. `psd_tol` has no fixed default
   any more: `None` means 1e-6 in those units.
+- `find_saddles` accepts infinite bounds. It started from NaN.
 - Complementarity pairs whose two sides are both small in the model's units are
   complementary in the answer. A product of 1e-9 passed the test with each side
   at a third of its size, and the objective was that of the problem without the
@@ -416,9 +448,10 @@ changes.
   of the curvature there. They go on with the exact Hessian; a search that took 37 s
   takes 0.6 s. Fits that converged within 100 iterations are unchanged.
 - `curve_fit_minima` no longer returns saddles of the sum of squares as fits.
-- `minimize` takes `args`, bounds and constraints in every form SciPy's does, and works
-  out the sparsity pattern of a sparse constraint Jacobian from more than the
-  start, where an entry can happen to be zero.
+- `minimize` takes `args`, bounds and constraints in every form SciPy's does, and
+  `args` as a list of several arguments, which SciPy refuses. It works out the
+  sparsity pattern of a sparse constraint Jacobian from more than the start,
+  where an entry can happen to be zero.
 - A warm start of a problem in which every variable is fixed is answered. It
   panicked.
 - `JaxProblem.close()` returns once the threads of a factorization it held are gone.

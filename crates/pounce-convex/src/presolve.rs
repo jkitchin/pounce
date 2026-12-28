@@ -230,6 +230,7 @@
 use crate::cones::ConeSpec;
 use crate::ipm::QpOptions;
 use crate::qp::{BOUND_INF, CROSSED_BOX_TOL, QpProblem, QpSolution, QpStatus, Triplet};
+use crate::units::{Units, without_rows_left_over};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -1489,6 +1490,13 @@ const FORCING_PIN_TOL: f64 = BOUND_FEAS_TOL;
 /// question asked of a row that kept its coefficients, and sits far above
 /// accumulated `f64` cancellation yet far below any real conflict.
 pub(crate) const EMPTY_ROW_TOL: f64 = 1e-9;
+
+/// Whether a row given without a variable in it is out by more than
+/// [`EMPTY_ROW_TOL`], as the solve without presolve judges it. A combination of
+/// rows less itself can leave `0 = 5.6e-17`.
+fn empty_row_violated(by: f64) -> bool {
+    by > EMPTY_ROW_TOL * (1.0 + by.abs())
+}
 /// How close `x_i` must be to a box bound to count it *active* when
 /// recovering bound multipliers. Looser than [`BOUND_FEAS_TOL`] because an
 /// interior-point solve only drives a variable to within ~1e-8 of a bound,
@@ -1766,6 +1774,13 @@ pub enum ImpliedBounds {
     /// Remove them: the default, since every finite side is a barrier term
     /// and a KKT row the solver gains nothing from.
     Drop,
+    /// Remove them, but not one that only a tiny coefficient implies
+    /// ([`RELAX_MIN_COEF_RATIO`]), derived or declared. For the direct driver
+    /// ([`presolve_for`]), which such a bound can keep from running off:
+    /// without them it solves neither `HUES-MOD` nor `HUESTIS` of
+    /// Maros-Meszaros. The default driver takes 25 iterations for 44 on
+    /// `HUESTIS` when they are gone, and 35 for 49 on `BOYD1`.
+    DropFirm,
     /// Hand the solver every bound side the fixpoint produced, and skip
     /// implied-free substitution ([`implied_free_once`]), which leans on the
     /// same implications.
@@ -1806,8 +1821,9 @@ pub fn presolve_until_with(
 
 /// [`presolve_until_with`] for a solve of the reduced problem under `opts`.
 ///
-/// It differs in one pass: with [`QpOptions::crossover`] set the LP is not
-/// folded (gh#1395). Crossover runs on the reduced problem and promises a
+/// It differs in two passes. For the direct driver a few more bounds stay
+/// ([`ImpliedBounds::DropFirm`]). And with [`QpOptions::crossover`] set the LP is
+/// not folded (gh#1395). Crossover runs on the reduced problem and promises a
 /// vertex, and the fold's lift gives every member of a class the class value,
 /// so a vertex of the folded LP comes back as a class average. The other
 /// reductions fix a column at a bound, substitute one affinely, or drop a row
@@ -1818,11 +1834,20 @@ pub fn presolve_for(
     implied: ImpliedBounds,
     opts: &QpOptions,
 ) -> PresolveOutcome {
+    let implied = match implied {
+        ImpliedBounds::Drop if !opts.use_hsde => ImpliedBounds::DropFirm,
+        _ => implied,
+    };
     presolve_rederiving(prob, deadline, implied, !opts.crossover)
 }
 
 /// The fixpoint, run again without the speculative fixings when it claims
 /// infeasibility. `fold` allows the LP fold.
+///
+/// A row that is what rounding left of a cancelled one is cleared first, and
+/// nothing is reduced where others may be. The reductions divide by their
+/// coefficients: `5.6e-17·x = 3e-17` fixed `x`, and of 363 random models with
+/// such a row 118 came back with another optimum, or infeasible.
 fn presolve_rederiving(
     prob: &QpProblem,
     deadline: Option<std::time::Instant>,
@@ -1831,6 +1856,11 @@ fn presolve_rederiving(
 ) -> PresolveOutcome {
     if let Some(verdict) = reversed_box(prob) {
         return verdict;
+    }
+    let cleared = without_rows_left_over(prob, &[]);
+    let prob = cleared.as_ref().unwrap_or(prob);
+    if Units::has_doubtful_rows(prob) {
+        return PresolveOutcome::Reduced(Presolve::of_nothing(prob));
     }
     match presolve_fixpoint(
         prob,
@@ -2096,7 +2126,7 @@ fn presolve_fixpoint_within(
             // that only narrowed boxes leaves alone. On a 200 x 250 000 LP
             // whose rows are thousands long, 30 such rounds each regrouped
             // every row and column to find that out again (gh#1407).
-            let attempt = if implied != ImpliedBounds::Drop
+            let attempt = if implied == ImpliedBounds::Keep
                 || substitution_layers >= MAX_SUBSTITUTION_LAYERS
             {
                 ImpliedFree::NoneInThisBox
@@ -2146,9 +2176,9 @@ fn presolve_fixpoint_within(
         // Hand the solver only the bound sides the rows do not already imply
         // (gh#1246). Skipped once the deadline has passed, like any further layer.
         let out_of_time = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
-        if implied == ImpliedBounds::Drop
+        if implied != ImpliedBounds::Keep
             && !out_of_time()
-            && let Some(mut relaxed) = relax_implied_bounds(&*current, &declared)
+            && let Some(mut relaxed) = relax_implied_bounds(&*current, &declared, implied)
         {
             let next = relaxed.take_reduced();
             track.adopt(&mut relaxed, &current, &next, false);
@@ -2190,7 +2220,7 @@ fn presolve_fixpoint_within(
     // the interior-point route (see `crate::fold`), not for a solve that ends
     // in crossover (gh#1395, see `presolve_for`), and not past the deadline.
     if fold
-        && implied == ImpliedBounds::Drop
+        && implied != ImpliedBounds::Keep
         && !deadline.is_some_and(|d| std::time::Instant::now() >= d)
         && let Some(mut folded) = fold_once(&current, deadline)
     {
@@ -3102,6 +3132,8 @@ impl DeclaredSides {
 /// return a point that violates the user's box by far more than it violates any
 /// row. Bounding the ratio keeps that excursion within a few orders of the row
 /// residual; PaPILO applies the same kind of guard to its bound deductions.
+/// A derived bound is not the user's, and nothing is lost with it
+/// ([`ImpliedBounds::Drop`]).
 const RELAX_MIN_COEF_RATIO: f64 = 1e-3;
 
 /// Remove every finite bound side of `prob` that its rows already imply
@@ -3145,7 +3177,11 @@ const RELAX_MIN_COEF_RATIO: f64 = 1e-3;
 /// with the removed sides restored. A removed side carries no multiplier in
 /// the reduced solve; if `x` lands on it, the row that implied it is active
 /// and carries the force, so a zero bound multiplier is a valid one.
-fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Presolve> {
+fn relax_implied_bounds(
+    prob: &QpProblem,
+    declared: &DeclaredSides,
+    which: ImpliedBounds,
+) -> Option<Presolve> {
     let n = prob.n;
     if n == 0 || !prob.has_bounds() {
         return None;
@@ -3261,6 +3297,7 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
     // Does some row imply `x_k ≤ ub[k]` (`is_upper`) or `x_k ≥ lb[k]`?
     let implied = |k: usize,
                    is_upper: bool,
+                   firm: bool,
                    lb: &[f64],
                    ub: &[f64],
                    min_fin: &[f64],
@@ -3271,7 +3308,7 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
         let bound = if is_upper { ub[k] } else { lb[k] };
         let tol = BOUND_FEAS_TOL * (1.0 + bound.abs());
         for &(r, a) in col_rows(k) {
-            if a.abs() < RELAX_MIN_COEF_RATIO * row_max[r] {
+            if firm && a.abs() < RELAX_MIN_COEF_RATIO * row_max[r] {
                 continue;
             }
             let (cmin, cmax) = contrib(a, lb[k], ub[k]);
@@ -3334,8 +3371,9 @@ fn relax_implied_bounds(prob: &QpProblem, declared: &DeclaredSides) -> Option<Pr
                 {
                     continue;
                 }
+                let firm = is_declared || which == ImpliedBounds::DropFirm;
                 if !implied(
-                    k, is_upper, &lb, &ub, &min_fin, &max_fin, &min_inf, &max_inf,
+                    k, is_upper, firm, &lb, &ub, &min_fin, &max_fin, &min_inf, &max_inf,
                 ) {
                     continue;
                 }
@@ -3427,6 +3465,8 @@ pub fn presolve_conic(prob: &QpProblem, cones: &[ConeSpec]) -> PresolveOutcome {
         "the cone partition must cover every inequality row; an uncovered \
          tail is silently unprotected here and unattributable in reduced_cones"
     );
+    let cleared = without_rows_left_over(prob, cones);
+    let prob = cleared.as_ref().unwrap_or(prob);
     // Protect the rows of every non-orthant cone. The orthant `≤`-row
     // reductions (empty-row infeasibility, activity-redundancy drop, forcing,
     // bound tightening, parallel/duplicate) are sound only for the nonnegative
@@ -3607,7 +3647,7 @@ fn presolve_once(
     for row in 0..m_eq {
         match eq_nnz[row] {
             0 => {
-                if prob.b[row] != 0.0 {
+                if empty_row_violated(prob.b[row].abs()) {
                     return infeasible(
                         "empty equality row",
                         format!("equality row {row} is `0 = {:e}`", prob.b[row]),
@@ -3702,7 +3742,7 @@ fn presolve_once(
     let mut ineq_dropped = vec![false; m_ineq];
     for row in 0..m_ineq {
         if !is_soc_row(row) && ineq_nnz[row] == 0 {
-            if prob.h[row] < 0.0 {
+            if empty_row_violated(-prob.h[row]) {
                 return infeasible(
                     "empty inequality row",
                     format!("inequality row {row} is `0 <= {:e}`", prob.h[row]),
@@ -4960,6 +5000,30 @@ impl PresolveStats {
 }
 
 impl Presolve {
+    /// The presolve that leaves `prob` as it is.
+    fn of_nothing(prob: &QpProblem) -> Presolve {
+        Presolve {
+            reduced: prob.clone(),
+            layer_obj_offset: 0.0,
+            orig_n: prob.n,
+            orig_m_eq: prob.m_eq(),
+            orig_m_ineq: prob.m_ineq(),
+            kept_cols: (0..prob.n).collect(),
+            kept_eq: (0..prob.m_eq()).collect(),
+            kept_ineq: (0..prob.m_ineq()).collect(),
+            tightened: Vec::new(),
+            undo: None,
+            tail: None,
+            orig: Orig::Owned(prob.clone()),
+            red_shape: None,
+            stack: Vec::new(),
+            chain: Vec::new(),
+            discarded_infeasibility: None,
+            exit: FixpointExit::Fixpoint,
+            ray: false,
+        }
+    }
+
     /// An infeasibility claim the full catalog raised that the confirming
     /// re-derivation would not reproduce, so [`presolve`] discarded it and
     /// returned this reduction instead (gh #523).

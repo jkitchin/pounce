@@ -1684,8 +1684,9 @@ typedef struct {
  *  checked certificate (another status, qp_certificate=no, or a verdict
  *  with no ray); source POUNCE_QP_CERT_SOURCE_*, -1 without one;
  *  contradicted_by, the POUNCE_QP_STATUS_* of an
- *  unreduced re-solve that reached an optimum against the verdict (treat
- *  the verdict as doubtful), else -1; value, b'y + h'z - lb'z_lb +
+ *  unreduced re-solve that ended at reduced accuracy against the verdict,
+ *  too far off to replace it (treat the verdict as doubtful), else -1 (one
+ *  that reaches an optimum replaces the verdict, and kind is NONE); value, b'y + h'z - lb'z_lb +
  *  ub'z_ub (Farkas) or c'd (recession), negative for a certificate;
  *  margin, the check's ratio (+inf when exact); residual, the Farkas
  *  ray's ||A'y + G'z - z_lb + z_ub||inf; cone_violation; and the
@@ -1754,7 +1755,7 @@ Bool PounceQpSetNumOption(PounceQp qp, const char* key, ipnumber value);
  *  unknown; qp_presolve, qp_hsde, qp_equilibrate, qp_crossover: yes |
  *  no; qp_certificate: yes (default; check the verdict's ray, re-solve
  *  unreduced when it does not check and presolve or active-set produced
- *  it) | check (never re-solve) | no (report none). FALSE on an unknown
+ *  it, and return the optimum if that finds one) | check (never re-solve) | no (report none). FALSE on an unknown
  *  key or value. */
 Bool PounceQpSetStrOption(PounceQp qp, const char* key, const char* value);
 

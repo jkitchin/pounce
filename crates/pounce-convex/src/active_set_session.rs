@@ -451,6 +451,8 @@ impl ActiveSetSession {
             obj_constant: self.opts.obj_constant + obj_offset,
             ..self.opts
         };
+        let cleared = crate::units::without_rows_left_over(prob, &[]);
+        let prob = cleared.as_ref().unwrap_or(prob);
         // The screen's tolerance is a width in the caller's units.
         let snapped;
         let prob = match screen_variable_box(prob) {
@@ -474,7 +476,7 @@ impl ActiveSetSession {
             };
             units.restore(self.solve_engine_as_given(&units.scale(prob), &opts, allow_reuse))
         };
-        let ordinary = units.ordinary(prob);
+        let ordinary = units.ordinary(prob) || units.doubtful_rows();
         let mut first = solve(!ordinary, opts.max_iter);
         if is_final(first.status) || crate::deadline::expired() {
             return first;

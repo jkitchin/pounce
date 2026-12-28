@@ -629,17 +629,31 @@ therefore lifted a second time by `Presolve::postsolve_farkas`, which runs
 the same postsolve with the objective removed and every bound-activity
 test replaced by "the bound is finite"; all 14 then verify. A verdict
 **presolve** reaches by itself (15 of the 29) has no ray to lift, so the
-unreduced model is re-solved for one — the verdict and every reported
-number stay the first solve's. That re-solve is the cost of the feature:
+unreduced model is re-solved for one, and where that finds a ray, the verdict
+and every reported number stay the first solve's. That re-solve is the cost of
+the feature:
 up to ~7 s on NETLIB-infeas (`gosh`, against a 0.2 s verdict), and more
 on a model where one IPM iteration is expensive. `qp_certificate=check`
 skips it (a presolve verdict then reports no certificate);
-`qp_certificate=no` reports none at all. If the re-solve reaches an
-*optimum* instead, the verdict is left as it is but flagged: a CLI warning,
+`qp_certificate=no` reports none at all. Bounds at `±1e20` are read as absent,
+as everywhere else on the convex arm.
+
+**A verdict that a second solve refutes.** If the re-solve reaches an *optimum*
+instead of a ray, the verdict was false, and the optimum is the answer: its
+status, point, multipliers and objective are reported, with the iterations and
+time of both solves. The CLI says so in a `Verdict "infeasible" dropped: …`
+line, and the first verdict is kept in `solution.replaced_verdict` (JSON) and
+`QpResult.replaced_verdict` (Python). A verdict whose certificate verifies is
+never questioned. The re-solve runs at a `tol` of at most `1e-8`: a looser one
+calls a model that is infeasible by less than it optimal, which refutes
+nothing. An answer at *reduced accuracy* replaces an infeasible verdict only if
+its point meets every row to `1e-8` of the row's terms, and an unbounded one
+only if its multipliers meet every column to the same. Otherwise the verdict
+stands and is flagged as doubtful: a CLI warning,
 `solution.certificate_contradicted_by` in the JSON, and
 `QpResult.certificate_contradicted_by` with a `RuntimeWarning` in Python.
-That is the strongest sign of a false verdict the search can see. Bounds
-at `±1e20` are read as absent, as everywhere else on the convex arm.
+Under `qp_certificate=check` or `no` nothing is solved again, so a false
+verdict is not found out.
 
 **Where it appears.** The CLI prints `Certificate: Farkas (primal
 infeasibility), verified, margin …` under the result line and writes

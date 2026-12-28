@@ -255,10 +255,15 @@ class QpResult:
         ``"unreduced_resolve"`` (see ``qp_certificate`` on :func:`solve_qp`).
     certificate_contradicted_by:
         ``None``, unless the unreduced re-solve that :func:`solve_qp` runs
-        for a certificate reached an optimum (``"optimal"`` or
-        ``"optimal_inaccurate"``) against the infeasible or unbounded
-        verdict. ``status`` is not changed, but the verdict should then be
-        treated as doubtful; a ``RuntimeWarning`` says so too.
+        for a certificate ended ``"optimal_inaccurate"`` against the
+        infeasible or unbounded verdict, too far off to replace it. The
+        verdict should then be treated as doubtful; a ``RuntimeWarning`` says
+        so too.
+    replaced_verdict:
+        ``None``, unless that re-solve reached an optimum. The verdict,
+        ``"primal_infeasible"`` or ``"dual_infeasible"``, was then false: it
+        is kept here, and everything else in the result is the optimum's
+        (``iters`` counts both solves).
     presolve:
         ``None`` unless the solve ran with ``qp_presolve=True``. Then a dict:
         ``outcome`` is ``"reduced"`` (solved the reduced problem and
@@ -300,6 +305,7 @@ class QpResult:
     certificate_scale: Optional[float] = None
     certificate: Optional[dict] = None
     certificate_contradicted_by: Optional[str] = None
+    replaced_verdict: Optional[str] = None
     presolve: Optional[dict] = None
     crossover: Optional[dict] = None
 
@@ -1070,6 +1076,7 @@ def _to_result(d: dict) -> QpResult:
         certificate_scale=d.get("certificate_scale"),
         certificate=d.get("certificate"),
         certificate_contradicted_by=d.get("certificate_contradicted_by"),
+        replaced_verdict=d.get("replaced_verdict"),
         presolve=d.get("presolve"),
         crossover=d.get("crossover"),
     )
@@ -1342,8 +1349,9 @@ def solve_qp(
     infeasible or unbounded verdict: ``"yes"`` reports the certificate and,
     when the verdict's own ray does not pass the check (a ``qp_presolve=True``
     verdict reached by presolve itself has no ray), re-solves the unreduced
-    problem for one; ``"check"`` never re-solves; ``"no"`` reports none. It
-    never changes ``status``.
+    problem for one; ``"check"`` never re-solves; ``"no"`` reports none. If
+    the re-solve reaches an optimum instead, the verdict was false and the
+    optimum is returned (see ``QpResult.replaced_verdict``).
 
     The returned :class:`QpResult` carries the final KKT ``residuals``;
     pass ``collect_iterates=True`` to also capture the per-iteration

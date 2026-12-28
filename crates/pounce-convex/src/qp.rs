@@ -92,14 +92,24 @@ impl QpProblem {
         self.h.len()
     }
 
-    /// Lower bound of variable `i` (`-∞` when `lb` is empty).
+    /// Lower bound of variable `i`, `-∞` where it has none: when `lb` is empty,
+    /// or for `-1e20` and less.
     pub fn lb_of(&self, i: usize) -> f64 {
-        self.lb.get(i).copied().unwrap_or(NEG_INF)
+        match self.lb.get(i) {
+            Some(v) if *v <= -BOUND_INF => NEG_INF,
+            Some(v) => *v,
+            None => NEG_INF,
+        }
     }
 
-    /// Upper bound of variable `i` (`+∞` when `ub` is empty).
+    /// Upper bound of variable `i`, `+∞` where it has none: when `ub` is empty,
+    /// or for `1e20` and more.
     pub fn ub_of(&self, i: usize) -> f64 {
-        self.ub.get(i).copied().unwrap_or(POS_INF)
+        match self.ub.get(i) {
+            Some(v) if *v >= BOUND_INF => POS_INF,
+            Some(v) => *v,
+            None => POS_INF,
+        }
     }
 
     /// Whether the problem carries any finite variable bound.
@@ -441,7 +451,7 @@ pub(crate) fn breakdown_status(near_opt: bool) -> QpStatus {
 }
 
 /// Result of an IPM solve: the primal/dual solution and status.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QpSolution {
     pub status: QpStatus,
     /// Primal solution `x` (length `n`).
@@ -1329,6 +1339,25 @@ impl QpSolution {
              residuals are dual {:.1e}, complementarity {:.1e} (kkt_error_raw). \
              Rescale the objective if you need them absolute.",
             raw.dual_infeasibility, raw.complementarity
+        ))
+    }
+
+    /// A note for an LP or QP with rows so small beside the others that they were
+    /// taken for what rounding leaves of rows that cancel, where the point does
+    /// not satisfy them. Data in round numbers can pass for that.
+    pub fn ignored_rows_note(&self, prob: &QpProblem) -> Option<String> {
+        if !matches!(self.status, QpStatus::Optimal | QpStatus::OptimalInaccurate) {
+            return None;
+        }
+        let rows = match crate::units::rows_not_held(prob, self) {
+            0 => return None,
+            1 => "1 row is".to_string(),
+            n => format!("{n} rows are"),
+        };
+        Some(format!(
+            "scaling note: {rows} not held. The numbers there are 13 decades \
+             below the others of their columns and look like what rounding \
+             leaves of rows that cancel. If they are data, use larger units."
         ))
     }
 

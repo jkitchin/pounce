@@ -18,8 +18,8 @@
 
 use numpy::IntoPyArray;
 use pounce_convex::pipeline::{
-    EngineSwitches, PipelineError, PresolveReport, check_ipm_inertia, demote_unverified_optimal,
-    solve_presolved_with_ray,
+    EngineSwitches, PipelineError, PresolveReport, certificate_solve_options, check_ipm_inertia,
+    demote_unverified_optimal, solve_presolved_with_ray,
 };
 use pounce_convex::{
     ActiveSetOverrides, HessianInertia, resolve_presolved_failure, solve_qp_active_set_inertia,
@@ -262,6 +262,7 @@ fn solution_dict_hsde<'py>(
     let cert = prob.and_then(|p| pounce_convex::certificate(p, cones, &sol));
     attach_certificate(py, &d, cert)?;
     d.set_item("certificate_contradicted_by", py.None())?;
+    d.set_item("replaced_verdict", py.None())?;
     d.set_item("obj", sol.obj)?;
     d.set_item("iters", sol.iters)?;
 
@@ -300,6 +301,7 @@ fn solution_dict_hsde<'py>(
             if let Some(warn) = sol
                 .scaling_diagnostic(p)
                 .or_else(|| sol.unit_scaling_note(p, tol))
+                .or_else(|| sol.ignored_rows_note(p))
             {
                 d.set_item("scaling_warning", warn)?;
             }
@@ -373,10 +375,9 @@ fn attach_certificate(
 }
 
 /// [`attach_certificate`], plus `certificate_contradicted_by`: the status
-/// string of an unreduced re-solve that reached an optimum against the
-/// infeasible or unbounded verdict, else `None`. A contradiction also raises
-/// a `RuntimeWarning`, since it is the strongest evidence of a false verdict
-/// the certificate search can see (gh#1181 review).
+/// string of an unreduced re-solve that ended at reduced accuracy against the
+/// infeasible or unbounded verdict, too far off to replace it, else `None`.
+/// The verdict is then doubtful, and a `RuntimeWarning` says so.
 fn attach_outcome(
     py: Python<'_>,
     d: &Bound<'_, PyDict>,
@@ -392,9 +393,9 @@ fn attach_outcome(
                 py,
                 &py.get_type_bound::<pyo3::exceptions::PyRuntimeWarning>(),
                 &format!(
-                    "solve_qp: the {status:?} verdict is contradicted: re-solving \
-                     without presolve, for a certificate, reached {:?}. The status \
-                     is not changed; treat it as doubtful.",
+                    "solve_qp: the {status:?} verdict is doubtful: it has no \
+                     certificate that checks, and solving again without presolve \
+                     ended {:?}, at a point too far off to replace it.",
                     status_str(s)
                 ),
                 1,
@@ -406,8 +407,8 @@ fn attach_outcome(
 }
 
 /// `qp_certificate=`: `"yes"` (default) re-solves the unreduced problem for a
-/// ray when the verdict's own does not check; `"check"` never re-solves;
-/// `"no"` reports none. Returns `(report, may_resolve)`.
+/// ray when the verdict's own does not check, and reports the optimum if it
+/// finds one instead; `"check"` never re-solves; `"no"` reports none. Returns `(report, may_resolve)`.
 fn parse_certificate_mode(v: Option<&str>) -> PyResult<(bool, bool)> {
     match v.unwrap_or("yes") {
         "yes" => Ok((true, true)),
@@ -750,6 +751,7 @@ pub fn solve_qp<'py>(
         if !want_cert {
             return pounce_convex::CertificateOutcome {
                 certificate: None,
+                optimum: None,
                 contradicted_by: None,
             };
         }
@@ -757,18 +759,17 @@ pub fn solve_qp<'py>(
         let mut outcome =
             pounce_convex::certificate_or_resolve(&prob.inner, &[], sol, lift, || {
                 let left = o.time_limit.map(|l| l.saturating_sub(t0.elapsed()));
-                (may_resolve
-                    && differs
-                    && inertia != HessianInertia::Indefinite
-                    && left.is_none_or(|l| !l.is_zero()))
-                .then(|| {
-                    let ro = QpOptions {
-                        time_limit: left,
-                        collect_iterates: false,
-                        ..o
-                    };
-                    solve_qp_ipm(&prob.inner, &ro, ipm_backend(&prob.inner, ro.tol))
-                })
+                if !(may_resolve && differs && inertia != HessianInertia::Indefinite) {
+                    return None;
+                }
+                let ro = certificate_solve_options(&o, sol.iters, left)?;
+                pounce_convex::hsde_scalars::clear();
+                pounce_convex::crossover::clear_report();
+                Some(solve_qp_ipm(
+                    &prob.inner,
+                    &ro,
+                    ipm_backend(&prob.inner, ro.tol),
+                ))
             });
         outcome.certificate = outcome.certificate.map(|c| match c {
             pounce_convex::Certificate::PrimalInfeasible(f) => {
@@ -788,7 +789,7 @@ pub fn solve_qp<'py>(
     match method {
         "ipm" => {
             check_ipm_inertia(inertia).map_err(pipeline_err)?;
-            let (sol, hs, pre, cross, cert) = py.allow_threads(|| {
+            let (sol, hs, pre, cross, cert, replaced) = py.allow_threads(|| {
                 pounce_convex::hsde_scalars::clear();
                 pounce_convex::crossover::clear_report();
                 let (sol, pre, lift) = match &warm {
@@ -817,12 +818,24 @@ pub fn solve_qp<'py>(
                 // Taken before the certificate's re-solve can overwrite them.
                 let hs = pounce_convex::hsde_scalars::take();
                 let cross = pounce_convex::crossover::take_report();
-                let cert = certify(&sol, lift, presolve_on || warm.is_some());
-                (sol, hs, pre, cross, cert)
+                let mut cert = certify(&sol, lift, presolve_on || warm.is_some());
+                match cert.optimum.take() {
+                    None => (sol, hs, pre, cross, cert, None),
+                    // The re-solve's answer comes with its own.
+                    Some(optimum) => (
+                        optimum,
+                        pounce_convex::hsde_scalars::take(),
+                        pre,
+                        pounce_convex::crossover::take_report(),
+                        cert,
+                        Some(sol.status),
+                    ),
+                }
             });
             let d = solution_dict_hsde(py, sol, Some(&prob.inner), &[], hs, o.tol)?;
             attach_engine_reports(py, &d, pre, cross)?;
             attach_outcome(py, &d, cert)?;
+            d.set_item("replaced_verdict", replaced.map(status_str))?;
             Ok(d)
         }
         "active-set" => {
@@ -835,7 +848,7 @@ pub fn solve_qp<'py>(
                 ));
             }
             let ov = ActiveSetOverrides::default();
-            let (sol, pre, cert) = py.allow_threads(|| {
+            let (sol, hs, pre, cross, cert, replaced) = py.allow_threads(|| {
                 let t0 = std::time::Instant::now();
                 let (sol, pre, lift) = if presolve_on {
                     let (sol, pre, lift) = solve_presolved_with_ray(&prob.inner, &o, |p, po| {
@@ -855,12 +868,23 @@ pub fn solve_qp<'py>(
                         solve_qp_active_set_inertia(&prob.inner, &o, &ov, inertia, &mut backend);
                     (sol, None, None)
                 };
-                let cert = certify(&sol, lift, true);
-                (sol, pre, cert)
+                let mut cert = certify(&sol, lift, true);
+                match cert.optimum.take() {
+                    None => (sol, None, pre, None, cert, None),
+                    Some(optimum) => (
+                        optimum,
+                        pounce_convex::hsde_scalars::take(),
+                        pre,
+                        pounce_convex::crossover::take_report(),
+                        cert,
+                        Some(sol.status),
+                    ),
+                }
             });
-            let d = solution_dict(py, sol, Some(&prob.inner), &[], o.tol)?;
-            attach_engine_reports(py, &d, pre, None)?;
+            let d = solution_dict_hsde(py, sol, Some(&prob.inner), &[], hs, o.tol)?;
+            attach_engine_reports(py, &d, pre, cross)?;
             attach_outcome(py, &d, cert)?;
+            d.set_item("replaced_verdict", replaced.map(status_str))?;
             Ok(d)
         }
         other => Err(PyValueError::new_err(format!(

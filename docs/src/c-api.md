@@ -726,7 +726,7 @@ range. The names and meanings are the CLI's and Python's.
 | `qp_hsde` | `yes`, `no` | homogeneous self-dual embedding on the IPM (`no`: the direct driver) |
 | `qp_equilibrate` | `yes`, `no` | Ruiz equilibration |
 | `qp_crossover` | `yes`, `no` | crossover after the IPM |
-| `qp_certificate` | `yes` (default), `check`, `no` | the certificate behind an infeasible or unbounded verdict: check the verdict's ray, and re-solve unreduced when it does not check (`yes`), only check (`check`), or none (`no`); see `PounceQpGetCertificate` below |
+| `qp_certificate` | `yes` (default), `check`, `no` | the certificate behind an infeasible or unbounded verdict: check the verdict's ray, and re-solve unreduced when it does not check (`yes`; an optimum found then replaces the verdict), only check (`check`), or none (`no`); see `PounceQpGetCertificate` below |
 
 An option the selected engine would drop is refused at the solve
 (`POUNCE_ERR_OPTIONS`), not ignored:
@@ -872,8 +872,11 @@ the options it ran with (as an `IpoptProblem`'s last solve survives
   `cone_violation` are the Farkas ray's, `hessian_residual`,
   `equality_residual`, `bound_violation` and `cone_violation` the recession
   ray's (the other kind's read `NaN`). `contradicted_by` is the
-  `POUNCE_QP_STATUS_*` an unreduced re-solve reached when it found an optimum
-  against the verdict — treat the verdict as doubtful —, else -1. These fields
+  `POUNCE_QP_STATUS_*` of an unreduced re-solve that ended at reduced accuracy
+  against the verdict, too far off to replace it — treat the verdict as
+  doubtful —, else -1. One that reaches an optimum does replace the verdict:
+  `PounceQpSolve` returns its status, every getter describes its answer, and
+  the report names the first verdict in `solution.replaced_verdict`. These fields
   were appended to the struct; a program built against the earlier header
   passes the earlier `struct_size` and gets the fields up to `kappa`.
 - `PounceQpGetCertificateRay(qp, y, z, z_lb, z_ub, d)` copies the checked

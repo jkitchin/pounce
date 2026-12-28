@@ -81,6 +81,9 @@ def _scale_from_bounds(bounds, n):
     ):
         lo = np.array([b[0] for b in bounds], float)
         hi = np.array([b[1] for b in bounds], float)
+        # An infinite end is no end, as None is. The solver takes 1e19 for one.
+        if not np.all(np.maximum(np.abs(lo), np.abs(hi)) < 1e19):
+            return np.ones(n), False
         L = hi - lo
         L[L <= 0] = 1.0
         return L, True
