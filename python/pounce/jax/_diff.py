@@ -55,6 +55,7 @@ of the multipliers, so the gradient does not depend on the units of ``x``,
 
 from __future__ import annotations
 
+import functools
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
@@ -67,6 +68,11 @@ from ._build import _JaxProblem
 from .._pounce import Problem
 
 from .._ad_common import active_set, bound_array
+
+#: One compilation per ``(n, m)``. Outside a ``jit`` of the caller's, JAX
+#: compiles every operation on its own, and this has more than the rest of the
+#: backward pass: the first gradient took twice as long.
+_active_set = jax.jit(functools.partial(active_set, xp=jnp))
 
 
 _BOUND_NAMES = ("lb", "ub", "cl", "cu")
@@ -161,15 +167,14 @@ def _kkt_blocks(f, g, n, m, lb, ub, cl, cu, p, x_star, lam, mult_xL, mult_xU):
     else:
         J = jnp.zeros((m, n))
         gx = jnp.zeros((m,))
-    lower, upper, rows = active_set(
+    lower, upper, rows = _active_set(
         *(
             jax.lax.stop_gradient(a)
             for a in (
                 H, J, x_star, gx, *_full_bounds(n, m, lb, ub, cl, cu),
                 lam, mult_xL, mult_xU,
             )
-        ),
-        xp=jnp,
+        )
     )
     return H, J, lower, upper, rows
 
