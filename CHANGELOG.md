@@ -455,8 +455,8 @@ changes.
   units within one model differ by up to 18 decades, for every cone.
 - `curve_fit` and `curve_fit_minima` no longer spend thousands of iterations at a fit
   with large residuals. The Gauss-Newton matrix they iterated with leaves out most
-  of the curvature there. They go on with the exact Hessian; a search that took 37 s
-  takes 0.6 s. Fits that converged within 100 iterations are unchanged.
+  of the curvature there. After 100 iterations they go on with the exact Hessian; a
+  search that took 37 s takes 0.6 s.
 - `curve_fit_minima` no longer returns saddles of the sum of squares as fits.
 - `minimize` takes `args`, bounds and constraints in every form SciPy's does, and
   `args` as a list of several arguments, which SciPy refuses. It works out the
