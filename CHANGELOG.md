@@ -86,6 +86,13 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- `fair_metadata.elapsed_seconds` in the JSON solve report is the wall time of
+  the run. It was the time taken to assemble the report, about a microsecond,
+  from the CLI, Python, the C API and the browser build alike. It covers every
+  solve the run made: a model with declared complementarity pairs, a
+  second-opinion ladder, a convex fallback or a `--minima` search makes
+  several, and `statistics.total_wallclock_time_secs` times only the reported
+  one.
 - The NLP solver no longer reports `Solve_Succeeded` at an infeasible point
   because the iterate ran away on nonlinear constraints. A residual within
   rounding error of a constraint is not counted against convergence, and that

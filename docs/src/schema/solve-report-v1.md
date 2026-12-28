@@ -88,7 +88,7 @@ prefix; minor / patch (additive) changes do not.
 | `result_id` | string | Format: `<unix_nanos>-<process_id>`. Monotonically ordered within a process, globally unique across processes. No external UUID library needed. |
 | `created_at_iso` | string | Solve start time as ISO-8601 UTC: `YYYY-MM-DDTHH:MM:SS.sssZ`. |
 | `created_at_unix_nanos` | integer | Same instant as Unix nanoseconds since 1970-01-01 UTC. Provided alongside the ISO string for consumers that prefer integer arithmetic. |
-| `elapsed_seconds` | float | Wallclock seconds the solve took (matches `statistics.total_wallclock_time_secs` modulo float precision). |
+| `elapsed_seconds` | float | Wallclock seconds the whole run took: every internal re-solve, the second-opinion ladder, every lowered solve and check of a model with declared complementarity pairs, both arms of a convex fallback, and every solve of a `--minima` search. At least `statistics.total_wallclock_time_secs`, which on such a run is the reported solve's alone. Through 0.24.1 this was the time taken to assemble the report, about a microsecond. |
 | `solver` | object | See below. |
 | `license` | string | SPDX identifier. Always `"EPL-2.0"` for this version. |
 | `input` | object | See `Input descriptor` below. |

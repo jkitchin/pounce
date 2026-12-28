@@ -309,6 +309,10 @@ def test_the_solve_report_carries_the_complementarity_block(tmp_path):
     assert cc["polish"]["taken"] is True, cc
     assert block["polish_threshold"] == cc["polish_threshold"] > 0.0, cc
     assert all(s["seconds"] >= 0.0 for s in block["solves"])
+    # The whole run, not the reported solve and not the writing of the report.
+    assert report["fair_metadata"]["elapsed_seconds"] >= sum(
+        s["seconds"] for s in block["solves"]
+    )
 
 
 def test_the_solve_report_carries_the_b_stationarity_check(tmp_path):
@@ -344,7 +348,10 @@ def test_a_solve_report_without_pairs_has_no_complementarity_block(tmp_path):
 
     path = tmp_path / "report.json"
     qpec_problem().solve(np.zeros(3), report_path=str(path))
-    assert "complementarity" not in json.loads(path.read_text())
+    report = json.loads(path.read_text())
+    assert "complementarity" not in report
+    attempt = report["statistics"]["total_wallclock_time_secs"]
+    assert report["fair_metadata"]["elapsed_seconds"] >= attempt > 0.0
 
 
 class SmallRelu:

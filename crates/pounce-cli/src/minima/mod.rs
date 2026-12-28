@@ -49,6 +49,7 @@ pub fn run(
         cfg.seed
     );
 
+    let t0 = std::time::Instant::now();
     let result = {
         let mut solver = IpoptLocalSolve::new(app);
         match find_minima(base, &mut solver, cfg) {
@@ -59,6 +60,7 @@ pub fn run(
             }
         }
     };
+    let wall_secs = t0.elapsed().as_secs_f64();
     for w in &result.warnings {
         eprintln!("pounce: --minima {w}");
     }
@@ -100,6 +102,7 @@ pub fn run(
                 stop: result.stop,
                 n_solves: result.n_solves,
                 n_kkt_rejected: result.n_kkt_rejected,
+                wall_secs,
             },
             minima,
             n,
@@ -244,11 +247,12 @@ fn sibling_sol_path(sol_path: &Path, rank: usize) -> PathBuf {
 }
 
 /// The search's stop reason and counters, as reported in the JSON `minima`
-/// block.
+/// block, and its wall time.
 struct MinimaCounts {
     stop: Stop,
     n_solves: usize,
     n_kkt_rejected: usize,
+    wall_secs: Number,
 }
 
 /// Build the JSON report (standard best-solution report + `minima` section)
@@ -273,6 +277,7 @@ fn write_json_report(
         },
     };
     let mut builder = ReportBuilder::new(args.json_detail, input);
+    builder.set_run_wallclock_secs(counts.wall_secs);
     builder.problem.n_variables = n as Index;
     builder.problem.n_constraints = m as Index;
     builder.problem.n_objectives = 1;

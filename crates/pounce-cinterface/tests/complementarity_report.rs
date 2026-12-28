@@ -554,6 +554,44 @@ fn clearing_the_pairs_then_solving_drops_the_block() {
     );
 }
 
+/// `fair_metadata.elapsed_seconds` is the driver's whole run, and not the time
+/// since: a caller writes the report whenever it likes. With pairs it covers
+/// every lowered solve; without, the one solve the statistics time.
+#[test]
+fn elapsed_seconds_is_the_solves_not_the_reports() {
+    for pairs in [true, false] {
+        let m = Model::qpec([0.0, 0.5, 0.5]);
+        if !pairs {
+            assert_eq!(unsafe { ClearPounceComplementarityPairs(m.prob) }, 1);
+        }
+        let t0 = std::time::Instant::now();
+        let (status, _) = m.solve();
+        let called = t0.elapsed().as_secs_f64();
+        assert_eq!(status, 0);
+        let elapsed = || {
+            let r = write_report(m.prob, "summary").expect("a report");
+            let floor = match r.get("complementarity") {
+                Some(cc) => {
+                    let solves = cc["solves"].as_array().expect("solves");
+                    assert!(solves.len() > 1, "precondition: {solves:?}");
+                    solves.iter().map(|s| real(s.get("seconds"))).sum()
+                }
+                None => real(r["statistics"].get("total_wallclock_time_secs")),
+            };
+            assert_eq!(r.get("complementarity").is_some(), pairs);
+            let elapsed = real(r["fair_metadata"].get("elapsed_seconds"));
+            assert!(
+                floor > 0.0 && elapsed >= floor && elapsed <= called,
+                "pairs {pairs}: {elapsed} is outside [{floor}, {called}]"
+            );
+            elapsed
+        };
+        let first = elapsed();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(elapsed(), first, "pairs {pairs}: the wait was counted");
+    }
+}
+
 /// A refused solve (pairs with a staged SQP working set) leaves no solve to
 /// report, even right after a driver solve on the same handle.
 #[test]
