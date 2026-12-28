@@ -414,8 +414,8 @@ impl PolyProblem {
     ///
     /// Balanced coefficients need not put the minimizer near one. The large
     /// terms of the Rosenbrock function, `100(y − x²)²`, are balanced by every
-    /// `r_y = r_x²`, and the small ones chose `r = (1/4, 1/16)`, where the
-    /// minimizer `(1, 1)` is at `(4, 16)` and its moments of degree 6 at `16⁶`.
+    /// `r_y = r_x²`, and the small ones chose `r = (1, 1/16)`, where the
+    /// minimizer `(1, 1)` is at `(1, 16)` and its moments of degree 6 at `16⁶`.
     /// So the scale then grows for as long as that reaches a lower objective.
     /// Scales are rounded to powers of two, which leave coefficients exact.
     fn unboxed_scales(&self, shift: &[f64], scale: &[f64], boxed: &[bool]) -> Vec<f64> {
@@ -2639,7 +2639,7 @@ mod tests {
 
     /// `100(y − x²)² + (a − x)²`: every `r_y = r_x²` balances the large terms,
     /// and the scale the small ones chose put the minimizer `(1, 1)` at
-    /// `(4, 16)`. The third relaxation then returned no bound at the default
+    /// `(1, 16)`. The third relaxation then returned no bound at the default
     /// tolerance, and `Optimal` at `0.072`, above the minimum of `0`, at a
     /// tolerance of `1e-6`. In other units the scale has to grow along the
     /// valley, on which neither variable can move alone.
