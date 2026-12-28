@@ -86,6 +86,10 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- A model with complementarity pairs keeps its answer where the sizes of its
+  variables are only guessed from the start. Unreleased code replaced it by a worse
+  one, 0 for -322.5 on a capacity expansion model: it took `4.4e-16`, a zero that
+  rounding left, for a size, and did not compare the two objectives.
 - The NLP solver no longer reports `Solve_Succeeded` at an infeasible point
   because the iterate ran away on nonlinear constraints. A residual within
   rounding error of a constraint is not counted against convergence, and that
