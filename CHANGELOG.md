@@ -504,10 +504,10 @@ changes.
 - `fast_step_computation=yes` computes a new search direction at every iteration.
   From the second iteration on it returned the first one again, and most solves
   failed.
-- `solve_ivp` and `solve_dae` no longer hang when the right-hand side returns NaN or
-  infinity: the integration ends with a failure status, as in SciPy. A NaN or empty
-  `y0`, a non-finite `t_span`, and tolerances or step sizes that are not positive
-  are refused with a `ValueError`.
+- `solve_ivp` no longer hangs when the right-hand side is NaN at the start, or on a
+  NaN in `y0` or `rtol` or an infinite `t_span`. It raises a `ValueError` for these,
+  and both it and `solve_dae` do for other invalid input. A NaN that comes up later
+  ends the integration with a failure status, as before.
 - `pounce.torch.odeint`, `daeint` and `solve_bvp` give the gradient with respect to
   the mesh, as the JAX versions do. `odeint` and `daeint` left it out without a word,
   so the gradient of a free final time was wrong, and `solve_bvp` raised.
