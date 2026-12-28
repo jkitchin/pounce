@@ -65,6 +65,19 @@ fn x_of(r: &Run) -> Vec<f64> {
         .collect()
 }
 
+/// Some variables of this model start at a zero that rounding left, `2.2e-16`,
+/// beside others near 10. Taken for a size it made the right answer miss its
+/// pairs, and the driver replaced -46.33 by a strongly stationary point at 0.
+#[test]
+fn a_start_that_is_rounding_does_not_cost_the_answer() {
+    let r = run("capacity_br_a.nl", &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let f = r.json.as_ref().unwrap()["solution"]["objective"]
+        .as_f64()
+        .unwrap();
+    assert!((f + 46.0 + 1.0 / 3.0).abs() < 1e-6, "{f}: {}", r.stderr);
+}
+
 /// `qpec_small` (two pairs, the second biactive at the answer `(1, 1, 0)`):
 /// read from `.nl`, solved, and certified strongly stationary.
 #[test]
