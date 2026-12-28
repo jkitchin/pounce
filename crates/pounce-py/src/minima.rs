@@ -25,6 +25,7 @@ use pounce_minima::{
 use pounce_nlp::tnlp::TNLP;
 
 use crate::problem::{PyProblem, extract_f64_vec};
+use crate::tnlp_bridge::Interrupt;
 
 /// [`IpoptLocalSolve`] for a Python `Problem`. When the problem exposes no
 /// `hessian`, `PyProblem::prepare` already set `limited-memory` (and pinned
@@ -34,6 +35,7 @@ use crate::problem::{PyProblem, extract_f64_vec};
 struct PyLocalSolve<'a> {
     inner: IpoptLocalSolve<'a>,
     has_hessian: bool,
+    interrupt: Interrupt,
 }
 
 impl LocalSolve for PyLocalSolve<'_> {
@@ -55,7 +57,7 @@ impl LocalSolve for PyLocalSolve<'_> {
     }
 
     fn should_stop(&self) -> bool {
-        self.inner.should_stop()
+        self.interrupt.is_set() || self.inner.should_stop()
     }
 }
 
@@ -167,6 +169,7 @@ pub fn find_minima<'py>(
     }
     let (mut app, bridge) = pb.prepare(py, Some(x0), None, None, None)?;
     drop(pb);
+    let interrupt = bridge.borrow().state.interrupt.clone();
     let base: Rc<RefCell<dyn TNLP>> = bridge;
 
     // The first Python exception a hook raises; it ends the search and is
@@ -218,10 +221,12 @@ pub fn find_minima<'py>(
         let mut solver = PyLocalSolve {
             inner: IpoptLocalSolve::new(&mut app),
             has_hessian,
+            interrupt: interrupt.clone(),
         };
         find_minima_with(&base, &mut solver, &cfg, hooks)
-            .map_err(|e| PyValueError::new_err(format!("find_minima: {e}")))?
     };
+    interrupt.raise()?;
+    let result = result.map_err(|e| PyValueError::new_err(format!("find_minima: {e}")))?;
     if let Some(e) = raised.into_inner() {
         return Err(e);
     }

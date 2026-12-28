@@ -95,7 +95,7 @@ Everything else is conditional or optional, on cyipopt's rules:
 | `constraints` / `jacobian` | required when `m > 0` |
 | `jacobianstructure` | **optional.** Omit it and the Jacobian is dense `(m, n)`: `jacobian(x)` then returns all `m*n` entries, row-major. Supply it to declare a sparse pattern — worth doing for anything but a small dense block. |
 | `hessian` + `hessianstructure` | **optional, both or neither.** Without them the solve runs `hessian_approximation=limited-memory` (L-BFGS). |
-| `intermediate` | optional per-iteration callback; return `False` to stop. Its `obj_value` is the objective in the problem's own units, whatever `obj_scaling_factor` or NLP scaling the solve applies, and NaN during restoration, where the algorithm works on the restoration problem. Inside it, `Problem.get_current_iterate()` returns the current `x`, `mult_x_L`, `mult_x_U`, `g` and `mult_g` as a dict, the values `solve` would report if it ended there, as cyipopt's method of that name does (`scaled=True` gives them in the scaled problem). It returns `None` outside the callback and during restoration. Its `inf_pr` is the report's `iterations[*].inf_pr_internal` (the scaled slack-form residual the filter and convergence test read), **not** the report's `inf_pr`; on a badly scaled model they differ (by up to 1.74 on the column design example, gh#990). Called with keyword arguments when its signature names them all (or takes `**kwargs`); otherwise -- a cyipopt-style catch-all `intermediate(self, *args)`, or cyipopt's parameter list under other names -- positionally, in cyipopt's order (`alg_mod, iter_count, obj_value, inf_pr, inf_du, mu, d_norm, regularization_size, alpha_du, alpha_pr, ls_trials`). The convention is read once from the signature, so a callback body that itself raises `TypeError` runs once and is reported, never retried. A callback that **raises** ends the solve with `info["status_msg"] == "Callback_Error"` (`info["status"] == -198`) and the exception text in `info["callback_error"]`, from `Problem.solve` and from `solve_problem_batch` / `solve_nlp_batch` alike; only a deliberate `return False` reports `User_Requested_Stop` (gh#986). `Callback_Error` is a front-end status (the engine saw a stop request): the Pyomo interfaces map it to an error termination with the iterate still loadable, the pip GAMS link to an internal error. |
+| `intermediate` | optional per-iteration callback; return `False` to stop. Its `obj_value` is the objective in the problem's own units, whatever `obj_scaling_factor` or NLP scaling the solve applies, and NaN during restoration, where the algorithm works on the restoration problem. Inside it, `Problem.get_current_iterate()` returns the current `x`, `mult_x_L`, `mult_x_U`, `g` and `mult_g` as a dict, the values `solve` would report if it ended there, as cyipopt's method of that name does (`scaled=True` gives them in the scaled problem). It returns `None` outside the callback and during restoration. Its `inf_pr` is the report's `iterations[*].inf_pr_internal` (the scaled slack-form residual the filter and convergence test read), **not** the report's `inf_pr`; on a badly scaled model they differ (by up to 1.74 on the column design example, gh#990). Called with keyword arguments when its signature names them all (or takes `**kwargs`); otherwise -- a cyipopt-style catch-all `intermediate(self, *args)`, or cyipopt's parameter list under other names -- positionally, in cyipopt's order (`alg_mod, iter_count, obj_value, inf_pr, inf_du, mu, d_norm, regularization_size, alpha_du, alpha_pr, ls_trials`). The convention is read once from the signature, so a callback body that itself raises `TypeError` runs once and is reported, never retried. A callback that **raises** ends the solve with `info["status_msg"] == "Callback_Error"` (`info["status"] == -198`) and the exception text in `info["callback_error"]`, from `Problem.solve` and from `solve_problem_batch` / `solve_nlp_batch` alike; only a deliberate `return False` reports `User_Requested_Stop` (gh#986). A `KeyboardInterrupt`, a `SystemExit` or any other exception that is not an `Exception` ends the solve from every method of the problem object and is raised by `solve`; an ordinary exception in one of the evaluation methods counts as a failed evaluation, from which the solver backs off. `Callback_Error` is a front-end status (the engine saw a stop request): the Pyomo interfaces map it to an error termination with the iterate still loadable, the pip GAMS link to an internal error. |
 
 `pounce.preflight(problem_obj, x0, ...)` evaluates the same object once
 and reports what the solver's first iteration will see, under exactly
@@ -852,7 +852,7 @@ minimize(fun, x0, args=(), jac=None, hess=None, bounds=None,
 | `tol` | ✅ | accepted directly (scipy `gtol` / `ftol` / `xtol` are synonyms) |
 | `options` / `**options` | ✅ | pass options as keyword args (legacy `options={…}` dict still works); keys are pounce/Ipopt names, with scipy synonyms mapped: `maxiter`→`max_iter`, `gtol`/`ftol`/`xtol`→`tol`, `disp`→`print_level`, `maxcor`→`limited_memory_max_history` |
 | `method` | ✅ | `scipy.optimize.minimize(fun, x0, method=pounce.minimize, …)` works — pounce satisfies scipy's custom-method contract |
-| `hessp` | ❌ | no Hessian-vector-product mode |
+| `hessp` | ❌ | no Hessian-vector-product mode; raises `ValueError` |
 
 **Conventions that match SciPy** (so constraints port directly):
 
@@ -1281,6 +1281,13 @@ merely stays slack keeps its correct gradient, and a fixed bound is
 unaffected whether or not it binds. If you need `dx*/d(bound)`, fold
 the bound into a constraint row of `g` instead, where the implicit-diff
 rule sees it.
+
+`pounce.torch` does the same: a bound tensor that requires a gradient gets
+`NaN` where it is active and zero where it is slack. `TorchProblem`, whose
+bounds are fixed when it is built, and the QP layers refuse such a tensor for
+`lb` / `ub`. Only what comes in through `p` is differentiated; a tensor that
+`f` or `g` closes over is a constant, and PyTorch users get a warning if it
+requires a gradient.
 
 Forward mode applies the same rule a whole bound array at a time: a
 bound array JAX knows to be constant contributes nothing, but if *any*

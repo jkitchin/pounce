@@ -54,9 +54,41 @@ use crate::nl_problem::NativeTnlp;
 use crate::problem::UserScaling;
 use pounce_nlp::constant_derivatives::DerivativeProofs;
 use pounce_nlp::tnlp::{Linearity, MetaData};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
+
+/// What ends a solve from inside a callback: a `KeyboardInterrupt`, a
+/// `SystemExit`, or any other exception that is not an `Exception`. Such an
+/// exception asks the program to stop, so it must not count as a failed
+/// evaluation, which the solver backtracks from and carries on. It waits here
+/// until the solve has returned, and is raised then. Clones share one slot.
+#[derive(Clone, Default)]
+pub(crate) struct Interrupt(std::sync::Arc<std::sync::Mutex<Option<PyErr>>>);
+
+impl Interrupt {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<PyErr>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.slot().is_some()
+    }
+
+    /// Raise the exception, if there is one.
+    pub(crate) fn raise(&self) -> PyResult<()> {
+        self.slot().take().map_or(Ok(()), Err)
+    }
+
+    /// Keep `e` if it is one of these; give any other back.
+    fn catch(&self, e: PyErr) -> Result<(), PyErr> {
+        if Python::with_gil(|py| e.is_instance_of::<PyException>(py)) {
+            return Err(e);
+        }
+        self.slot().get_or_insert(e);
+        Ok(())
+    }
+}
 
 /// One-shot initialization payload assembled by `Problem.solve`.
 pub(crate) struct PyTnlpInit {
@@ -116,6 +148,9 @@ pub(crate) struct PyTnlpInit {
     /// the per-instance `info` is built; the batch keeps the other end of
     /// this handle.
     pub callback_error_sink: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    /// Set by the first callback that a Ctrl-C (or `sys.exit()`) ends. From then
+    /// on every evaluation fails without calling Python.
+    pub interrupt: Interrupt,
     /// gh#986 review item 12: how `intermediate` is called, decided once
     /// from its signature on the first call: `Some(true)` positionally
     /// (cyipopt's order), `Some(false)` with keywords, `None` not yet known.
@@ -292,18 +327,26 @@ fn copy_pyarray_into(val: &Py<PyAny>, out: &mut [Number], what: &str) -> PyResul
     })
 }
 
-/// [`copy_pyarray_into`], logging a failure rather than dropping it. The usual
-/// way to get one is a callback that returns the wrong number of entries, and for
-/// `jacobian(x)` that is a realistic mistake since gh#765: an object with no
-/// `jacobianstructure` declares a dense `(m, n)` Jacobian, so returning only the
-/// structural nonzeros mismatches. Without the log the solve just ends in
-/// `Invalid_Number_Detected` with nothing said about why.
-fn copy_or_log(val: &Py<PyAny>, out: &mut [Number], what: &str) -> bool {
-    match copy_pyarray_into(val, out, what) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::error!(target: "pounce::py", "pounce-py: {what}(): {e}");
-            false
+impl PyTnlp {
+    /// Run the Python evaluation `eval`, unless a callback was interrupted
+    /// before. `None` is a failed evaluation: what failed is logged, because the
+    /// solve would otherwise just end in `Invalid_Number_Detected` with nothing
+    /// said about why. A callback that returns the wrong number of entries is one
+    /// way to get there, and for `jacobian(x)` that is a realistic mistake since
+    /// gh#765: an object with no `jacobianstructure` declares a dense `(m, n)`
+    /// Jacobian, so returning only the structural nonzeros mismatches.
+    fn evaluate<T>(&self, what: &str, eval: impl FnOnce(&Py<PyAny>) -> PyResult<T>) -> Option<T> {
+        if self.state.interrupt.is_set() {
+            return None;
+        }
+        match eval(&self.state.py_obj) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if let Err(e) = self.state.interrupt.catch(e) {
+                    tracing::error!(target: "pounce::py", "pounce-py: {what}(): {e}");
+                }
+                None
+            }
         }
     }
 }
@@ -391,33 +434,20 @@ impl TNLP for PyTnlp {
         if let Some(nt) = self.state.native.as_mut() {
             return nt.tnlp.eval_f(x, new_x);
         }
-        match call1(&self.state.py_obj, "objective", x) {
-            Ok(v) => Python::with_gil(|py| match scalar_value(v.bind(py)) {
-                Ok(f) => Some(f),
-                Err(e) => {
-                    tracing::error!(target: "pounce::py", "pounce-py: objective(): {e}");
-                    None
-                }
-            }),
-            Err(e) => {
-                tracing::error!(target: "pounce::py", "pounce-py: objective(): {e}");
-                None
-            }
-        }
+        self.evaluate("objective", |obj| {
+            let v = call1(obj, "objective", x)?;
+            Python::with_gil(|py| scalar_value(v.bind(py)))
+        })
     }
 
     fn eval_grad_f(&mut self, x: &[Number], new_x: bool, grad_f: &mut [Number]) -> bool {
         if let Some(nt) = self.state.native.as_mut() {
             return nt.tnlp.eval_grad_f(x, new_x, grad_f);
         }
-        let res = match call1(&self.state.py_obj, "gradient", x) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(target: "pounce::py", "pounce-py: gradient(): {e}");
-                return false;
-            }
-        };
-        copy_or_log(&res, grad_f, "gradient")
+        self.evaluate("gradient", |obj| {
+            copy_pyarray_into(&call1(obj, "gradient", x)?, grad_f, "gradient")
+        })
+        .is_some()
     }
 
     fn eval_g(&mut self, x: &[Number], new_x: bool, g: &mut [Number]) -> bool {
@@ -427,14 +457,10 @@ impl TNLP for PyTnlp {
         if let Some(nt) = self.state.native.as_mut() {
             return nt.tnlp.eval_g(x, new_x, g);
         }
-        let res = match call1(&self.state.py_obj, "constraints", x) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(target: "pounce::py", "pounce-py: constraints(): {e}");
-                return false;
-            }
-        };
-        copy_or_log(&res, g, "constraints")
+        self.evaluate("constraints", |obj| {
+            copy_pyarray_into(&call1(obj, "constraints", x)?, g, "constraints")
+        })
+        .is_some()
     }
 
     fn eval_jac_g(&mut self, x: Option<&[Number]>, new_x: bool, mode: SparsityRequest<'_>) -> bool {
@@ -455,17 +481,12 @@ impl TNLP for PyTnlp {
             // `jacobian` in the unconstrained case, so calling it would raise
             // a spurious AttributeError on every iteration.
             SparsityRequest::Values { values } if values.is_empty() => true,
-            SparsityRequest::Values { values } => {
-                let xx = x.unwrap_or(&[]);
-                let res = match call1(&self.state.py_obj, "jacobian", xx) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::error!(target: "pounce::py", "pounce-py: jacobian(): {e}");
-                        return false;
-                    }
-                };
-                copy_or_log(&res, values, "jacobian")
-            }
+            SparsityRequest::Values { values } => self
+                .evaluate("jacobian", |obj| {
+                    let res = call1(obj, "jacobian", x.unwrap_or(&[]))?;
+                    copy_pyarray_into(&res, values, "jacobian")
+                })
+                .is_some(),
         }
     }
 
@@ -505,21 +526,17 @@ impl TNLP for PyTnlp {
             SparsityRequest::Values { values } => {
                 let xx = x.unwrap_or(&[]);
                 let lam = lambda.unwrap_or(&[]);
-                let res = Python::with_gil(|py| -> PyResult<Py<PyAny>> {
-                    let x_arr = PyArray1::<Number>::from_slice_bound(py, xx);
-                    let lam_arr = PyArray1::<Number>::from_slice_bound(py, lam);
-                    let bound = self.state.py_obj.bind(py);
-                    let res = bound.call_method1("hessian", (x_arr, lam_arr, obj_factor))?;
-                    Ok(res.unbind())
-                });
-                let res = match res {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::error!(target: "pounce::py", "pounce-py: hessian(): {e}");
-                        return false;
-                    }
-                };
-                copy_or_log(&res, values, "hessian")
+                self.evaluate("hessian", |obj| {
+                    let res = Python::with_gil(|py| -> PyResult<Py<PyAny>> {
+                        let x_arr = PyArray1::<Number>::from_slice_bound(py, xx);
+                        let lam_arr = PyArray1::<Number>::from_slice_bound(py, lam);
+                        let bound = obj.bind(py);
+                        let res = bound.call_method1("hessian", (x_arr, lam_arr, obj_factor))?;
+                        Ok(res.unbind())
+                    })?;
+                    copy_pyarray_into(&res, values, "hessian")
+                })
+                .is_some()
             }
         }
     }
@@ -634,7 +651,13 @@ impl TNLP for PyTnlp {
         // Optional. If the user object has no `intermediate` method we
         // just keep going; any exception aborts the iteration with a
         // user-stop status (consistent with cyipopt).
+        if self.state.interrupt.is_set() {
+            return false;
+        }
         let r: PyResult<Option<bool>> = Python::with_gil(|py| {
+            // A model evaluated natively runs no Python code that would notice
+            // a Ctrl-C.
+            py.check_signals()?;
             let bound = self.state.py_obj.bind(py);
             if !bound.hasattr("intermediate")? {
                 return Ok(None);
@@ -697,6 +720,9 @@ impl TNLP for PyTnlp {
             // leaves a trace instead of masquerading as a silent
             // `User_Requested_Stop`.
             Err(e) => {
+                let Err(e) = self.state.interrupt.catch(e) else {
+                    return false;
+                };
                 tracing::error!(
                     target: "pounce::py",
                     "pounce-py: intermediate() raised, so the solve is stopped \

@@ -48,7 +48,7 @@ use std::sync::Arc;
 use crate::nl_problem::PyNlProblem;
 use crate::option_values;
 use crate::problem::{PyProblem, extract_f64_vec, status_message};
-use crate::tnlp_bridge::PyTnlp;
+use crate::tnlp_bridge::{Interrupt, PyTnlp};
 
 /// Parallel callback batches currently running with the GIL released
 /// (gh#1271).
@@ -603,6 +603,8 @@ pub fn solve_problem_batch<'py>(
     // the bridge itself moves onto its worker.
     let mut sinks: Vec<std::sync::Arc<std::sync::Mutex<Option<String>>>> =
         Vec::with_capacity(problems.len());
+    // One for the batch: what interrupts an instance ends them all.
+    let interrupt = Interrupt::default();
     for (i, (p, x0)) in problems.iter().zip(&x0s).enumerate() {
         let pb = p.borrow();
         let (n, _m) = pb.dims();
@@ -610,6 +612,7 @@ pub fn solve_problem_batch<'py>(
         let mut init = pb.build_tnlp_init(py, x0_vec, None, None, None)?;
         let sink = std::sync::Arc::new(std::sync::Mutex::new(None));
         init.callback_error_sink = Some(std::sync::Arc::clone(&sink));
+        init.interrupt = interrupt.clone();
         sinks.push(sink);
         bridges.push(PyTnlp::new(init));
     }
@@ -633,6 +636,7 @@ pub fn solve_problem_batch<'py>(
             (false, Some(ws)) => solve_batch_seq_warm(bridges, ws, configure),
         }
     });
+    interrupt.raise()?;
 
     results
         .iter()

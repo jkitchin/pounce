@@ -108,3 +108,26 @@ def test_preflight_is_fatal_where_the_solve_fails(name):
     assert pounce.preflight(model, np.ones(2), **_BOUNDS).fatal
     want = "Restoration_Failed" if name == "objective" else "Invalid_Number_Detected"
     assert _solve(model)[1]["status_msg"] == want
+
+
+@pytest.mark.parametrize("H", [2 * np.eye(3), np.full((2, 3), 2.0), np.array([2.0, 2.0])])
+def test_minimize_rejects_a_hessian_of_the_wrong_shape(H):
+    """The solver reads the lower triangle, which a larger matrix has too: it was
+    used without a word."""
+    r = pounce.minimize(
+        lambda x: float(x @ x), [1.0, 2.0], jac=lambda x: 2 * x, hess=lambda x: H,
+        options={"solver_selection": "nlp"})
+    assert not r.success
+
+
+def test_minimize_takes_a_scalar_hessian_for_one_variable():
+    r = pounce.minimize(
+        lambda x: float((x[0] - 1) ** 2), [3.0], jac=lambda x: 2 * (x - 1),
+        hess=lambda x: 2.0, options={"solver_selection": "nlp"})
+    assert r.success and abs(r.x[0] - 1) < 1e-6
+
+
+def test_minimize_says_that_hessp_is_not_supported():
+    with pytest.raises(ValueError, match="does not support 'hessp'"):
+        pounce.minimize(lambda x: float(x @ x), [1.0], hessp=lambda x, p: 2 * p)
+    assert pounce.minimize(lambda x: float(x @ x), [1.0], hessp=None).success
