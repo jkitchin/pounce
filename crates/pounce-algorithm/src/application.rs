@@ -4457,6 +4457,9 @@ impl IpoptApplication {
                 // interior-point convergence check, so an active-set solve stuck in
                 // its first QP ran until something outside POUNCE killed it.
                 builder.sqp.deadline = Some(self.solve_deadline());
+                // `linear_solver=custom` or a provider. A library that does not
+                // load was refused by `optimize_tnlp`.
+                builder.custom_linear_solver = self.custom_linear_solver().and_then(Result::ok);
                 builder.aug_system_provider = self.provider_selection();
                 // Prefer a caller-installed factory, exactly as `optimize_constrained`
                 // does, so an embedder that plugs its own backend gets it on both

@@ -14,7 +14,8 @@
 //! * with a fixed variable, its row is gone and the labels still line up;
 //! * `custom_linear_solver_options` reaches `create` verbatim;
 //! * `linear_solver=custom` without a loadable library refuses the solve
-//!   with `Invalid_Option` instead of falling back.
+//!   with `Invalid_Option` instead of falling back;
+//! * `algorithm=active-set-sqp` solves its QPs on the custom solver too.
 //!
 //! HS071's rows are `[x₀x₁x₂x₃ >= 25 (inequality), Σxᵢ² = 40 (equality)]`,
 //! so `n_s = n_d = 1` and `n_c = 1`.
@@ -512,6 +513,28 @@ fn custom_without_a_loadable_library_refuses_the_solve() {
 }
 
 /// Every refusal, in the shared check order, and a refusal changes nothing.
+/// `algorithm=active-set-sqp` factors its QPs on the custom solver, which
+/// gets neither a layout nor metadata there: a QP's KKT matrix is not the
+/// interior point's system.
+#[test]
+fn the_active_set_sqp_solves_its_qps_on_the_custom_solver() {
+    let Some(lib) = solver_lib() else { return };
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let probe = Probe::new(lib);
+    probe.reset();
+    let p = hs071(5.0);
+    str_opt(p, "algorithm", "active-set-sqp");
+    str_opt(p, "linear_solver", "custom");
+    str_opt(p, "custom_linear_solver_lib", lib.to_str().unwrap());
+    label(p);
+    let (st, x) = solve(p);
+    unsafe { FreeIpoptProblem(p) };
+    assert_optimum(st, x);
+    assert!(probe.factors() > 0, "the QPs did not reach the solver");
+    assert_eq!(probe.layout(), [-1; 4]);
+    assert_eq!(probe.metadata("block"), None);
+}
+
 #[test]
 fn metadata_setters_refuse_in_check_order() {
     let p = hs071(5.0);

@@ -239,8 +239,13 @@ summed) on a pattern fixed at `initialize_structure`. When
 eigenvalues and pounce runs its usual inertia correction on it. A
 `linear_solver=custom` whose library cannot be loaded refuses the solve
 with `Invalid_Option`; it never falls back to another solver. The custom
-solver serves the interior point, its restoration phase and the active-set
-SQP's QP subproblems; crossover keeps using FERAL.
+solver serves the interior point, its restoration phase and the QP subproblems
+of `algorithm=active-set-sqp`. Those QPs need `provides_inertia`: without the
+inertia an active-set method can stop at a saddle point and call it optimal,
+so for a solver that does not report it they are solved with FERAL, with a
+warning. Their matrix changes pattern as the active set changes, and each new
+pattern goes to a new instance (`destroy`, then `create`). Crossover and
+`ipm_sqp_handover` keep using FERAL.
 
 **Block labels.** Metadata set with
 
@@ -379,8 +384,8 @@ wrappers pass the answer through. It defaults to `false`.
 #### A QP solver for the active-set phases
 
 `crossover=yes`, `ipm_sqp_handover=yes` and `algorithm=active-set-sqp` solve
-their step QPs with POUNCE's active-set solver on FERAL, whatever
-`linear_solver` says. A provider that can solve those QPs itself, with a
+their step QPs with POUNCE's active-set solver, on FERAL (or, for
+`active-set-sqp`, on a `linear_solver=custom` library). A provider that can solve those QPs itself, with a
 structured active-set method for instance, returns its solver from
 `qp_solver`:
 

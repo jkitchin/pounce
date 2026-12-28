@@ -1737,33 +1737,38 @@ impl AlgorithmBuilder {
         if !matches!(self.algorithm, AlgorithmChoice::ActiveSetSqp) {
             return None;
         }
-        // The QP subproblem KKT is not the interior point's augmented
-        // system, so the custom solver gets no layout or metadata here.
+        // An active-set QP tells a minimum from a saddle by the inertia of its
+        // KKT matrix. Without it one stops at the saddle and calls it optimal:
+        // the fixture `mu_fallback_point_floor` ended `Solve_Succeeded` at
+        // 5.2e3, with a minimum at -3.8e7. So a custom solver that does not
+        // report inertia leaves these QPs, and their interior-point seed and
+        // its PSD certificate, to FERAL.
+        let custom = self.custom_linear_solver.as_ref().and_then(|c| {
+            if !c.provides_inertia() {
+                tracing::warn!(
+                    target: "pounce::linsol",
+                    solver = %c.name(),
+                    "the custom linear solver does not report inertia, which the active-set \
+                     SQP's QPs need; they are solved with FERAL"
+                );
+                return None;
+            }
+            // Their KKT is not the interior point's augmented system, so the
+            // custom solver gets no layout or metadata here.
+            Some(c.without_metadata())
+        });
         let qp_solver = crate::linear_solver_provider::step_qp_solver(
             self.aug_system_provider.as_ref(),
-            &mut || match &self.custom_linear_solver {
-                Some(custom) => custom.without_metadata().make_backend(),
+            &mut || match &custom {
+                Some(custom) => custom.make_backend(),
                 None => factory(self.linear_solver),
             },
         );
         // The cold step QP's interior-point seed factors with the same
-        // configured backend (gh#1219 §3.6). The seed and its PSD certificate
-        // need inertia, so a custom solver that cannot report it keeps the
-        // seed on FERAL — configured from the same options — rather than
-        // silently switching the seed off.
+        // configured backend (gh#1219 §3.6).
         let choice = self.linear_solver;
-        let seed_backend: crate::sqp::SeedBackendFactory = match &self.custom_linear_solver {
-            Some(custom) => {
-                let custom = custom.without_metadata();
-                Box::new(move || {
-                    let b = custom.make_backend();
-                    if b.provides_inertia() {
-                        b
-                    } else {
-                        factory(LinearSolverChoice::Feral)
-                    }
-                })
-            }
+        let seed_backend: crate::sqp::SeedBackendFactory = match custom {
+            Some(custom) => Box::new(move || custom.make_backend()),
             None => Box::new(move || factory(choice)),
         };
         Some(

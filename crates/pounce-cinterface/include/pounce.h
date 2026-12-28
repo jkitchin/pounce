@@ -1033,8 +1033,9 @@ int ClearPounceMetaData(IpoptProblem ipopt_problem);
  *
  * from any frontend (options file, AddIpoptStrOption, CLI, Python, the
  * CasADi plugin). It serves the interior point, its restoration phase and
- * the active-set SQP's QP subproblems. The library is loaded once per path
- * and never unloaded.
+ * the QP subproblems of algorithm=active-set-sqp. Those need
+ * provides_inertia; without it they are solved with FERAL. The library is
+ * loaded once per path and never unloaded.
  *
  * Call sequence per instance: create(options) -> [set_layout] ->
  * [set_metadata]* -> initialize_structure -> { factor -> solve+ }* ->
@@ -1045,7 +1046,7 @@ int ClearPounceMetaData(IpoptProblem ipopt_problem);
  * triangle; each entry stands for itself and its mirror. A (row, col) pair
  * may repeat, and repeated values are summed. The pattern is fixed from
  * initialize_structure until destroy; factor receives the values in the
- * same order.
+ * same order. A QP subproblem whose pattern changes gets a new instance.
  *
  * Layout: on the interior-point systems the rows are ordered
  * [ x (n_x) | slacks (n_s) | equality duals (n_c) | inequality duals (n_d) ],

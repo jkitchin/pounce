@@ -99,6 +99,12 @@ changes.
   an optional `set_values` method; existing backends need no change.
 
 ### Fixed
+- `algorithm=active-set-sqp` solves its QPs with the `linear_solver=custom`
+  library, as the documentation said. They ran on FERAL. A library that does
+  not report inertia (`provides_inertia`) is not used for them, since without
+  it an active-set method can stop at a saddle point and report it as optimal:
+  they stay on FERAL, now with a warning. Every new matrix pattern goes to a
+  new instance of the library, as `pounce.h` promises.
 - A model with complementarity pairs keeps its answer where the sizes of its
   variables are only guessed from the start. Unreleased code replaced it by a worse
   one, 0 for -322.5 on a capacity expansion model: it took `4.4e-16`, a zero that
