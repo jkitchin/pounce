@@ -1028,7 +1028,8 @@ where
 /// direction that earned the verdict is reported in `x`, as the active-set
 /// driver does (gh#1318). Costs at most two factorizations (`P + δI`, then the
 /// constrained KKT matrix), and only on such a QP that the cheap unprojected
-/// test did not settle.
+/// test did not settle, or an LP whose multipliers do not rule a ray out
+/// ([`multipliers_rule_out_a_ray`]).
 fn inaccurate_runaway_is_unbounded<F>(
     prob: &QpProblem,
     sol: QpSolution,
@@ -1046,6 +1047,9 @@ where
     if !doubtful || crate::deadline::expired() {
         return sol;
     }
+    if sol.status == QpStatus::Optimal && multipliers_rule_out_a_ray(prob, &sol) {
+        return sol;
+    }
     // Both projections: `recession_rescue` runs the constrained one itself
     // when the `null(P)` one does not certify (gh#1034).
     match crate::active_set::recession_rescue(prob, &sol.x, None, make_backend) {
@@ -1056,6 +1060,85 @@ where
         },
         None => sol,
     }
+}
+
+/// Whether the multipliers of `sol` show that no ray of the LP `prob` lets the
+/// objective fall by as much as
+/// [`ray_certifies_unbounded`](crate::active_set::ray_certifies_unbounded) asks
+/// for. `false` says nothing, and is all that is said of a QP.
+///
+/// With any `y` and any `z ≥ 0` let `r = c + Aᵀy + Gᵀz`. A ray `d`, `‖d‖∞ = 1`,
+/// has `Ad = 0` and `Gd ≤ 0`, so `cᵀd ≥ rᵀd`, and `d_j` moves away from a finite
+/// bound only. The part of `r_j` of the sign that lets `rᵀd` fall, summed over
+/// the columns, bounds the fall. Any multipliers will do, so those of `sol` are
+/// first improved by a few passes over the rows, each of which takes out of that
+/// part what it can.
+///
+/// The search this saves factors a matrix of its own, up to twice. On `nsir2`
+/// (5717 variables) that took 8 s after a solve of 2.5 s, and this under 1 ms.
+fn multipliers_rule_out_a_ray(prob: &QpProblem, sol: &QpSolution) -> bool {
+    const PASSES: usize = 20;
+    if prob.p_lower.iter().any(|t| t.val != 0.0)
+        || (sol.y.len(), sol.z.len()) != (prob.m_eq(), prob.m_ineq())
+    {
+        return false;
+    }
+    let me = prob.m_eq();
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); me + prob.m_ineq()];
+    for (first, ts) in [(0, &prob.a), (me, &prob.g)] {
+        for t in ts {
+            rows[first + t.row].push((t.col, t.val));
+        }
+    }
+    let mut multipliers: Vec<f64> = (sol.y.iter().copied())
+        .chain(sol.z.iter().map(|z| z.max(0.0)))
+        .collect();
+    let falls = |j: usize, r: f64| {
+        let down = prob.lb_of(j) == crate::qp::NEG_INF;
+        let up = prob.ub_of(j) == crate::qp::POS_INF;
+        if (r > 0.0 && down) || (r < 0.0 && up) {
+            r
+        } else {
+            0.0
+        }
+    };
+    let residual = |multipliers: &[f64]| {
+        let mut r = prob.c.clone();
+        for (row, m) in rows.iter().zip(multipliers) {
+            for (j, v) in row {
+                r[*j] += v * m;
+            }
+        }
+        r
+    };
+    for _ in 0..PASSES {
+        // Afresh each time, so that no rounding builds up in it.
+        let mut r = residual(&multipliers);
+        let fall: f64 = r.iter().enumerate().map(|(j, r)| falls(j, *r).abs()).sum();
+        if fall <= crate::active_set::RAY_SLACK {
+            return true;
+        }
+        if !fall.is_finite() || crate::deadline::expired() {
+            return false;
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let size: f64 = row.iter().map(|(_, v)| v * v).sum();
+            if size == 0.0 {
+                continue;
+            }
+            let along: f64 = row.iter().map(|(j, v)| v * falls(*j, r[*j])).sum();
+            let mut to = multipliers[i] - along / size;
+            if i >= me {
+                to = to.max(0.0);
+            }
+            let by = to - multipliers[i];
+            multipliers[i] = to;
+            for (j, v) in row {
+                r[*j] += v * by;
+            }
+        }
+    }
+    false
 }
 
 /// gh#984 item 3: never hand back `Optimal` beside a KKT error above `tol`.
@@ -10975,6 +11058,95 @@ mod issue1351_inaccurate_runaway_tests {
             let out = inaccurate_runaway_is_unbounded(&model(0.0), far, tol, &mut mk);
             assert_eq!(out.status, want, "tol = {tol}");
         }
+    }
+
+    /// `min c'x` over `x0 - x1 <= 1`, `x >= 0`, with `x1` free to grow.
+    fn lp(c: [f64; 2]) -> QpProblem {
+        QpProblem {
+            n: 2,
+            p_lower: vec![],
+            c: c.to_vec(),
+            a: vec![],
+            b: vec![],
+            g: vec![Triplet::new(0, 0, 1.0), Triplet::new(0, 1, -1.0)],
+            h: vec![1.0],
+            lb: vec![0.0; 2],
+            ub: vec![],
+        }
+    }
+
+    fn lp_point(z: f64) -> QpSolution {
+        QpSolution {
+            x: vec![1.0, 0.0],
+            z: vec![z],
+            z_lb: vec![0.0; 2],
+            z_ub: vec![0.0; 2],
+            ..inaccurate(QpStatus::Optimal, 0.0)
+        }
+    }
+
+    /// Any `1 <= z <= 2` proves `min -x0 + 2 x1` bounded. Multipliers a little
+    /// outside are brought there, and from far off nothing is said.
+    #[test]
+    fn multipliers_of_a_bounded_lp_rule_a_ray_out() {
+        for (z, want) in [
+            (1.0, true),
+            (1.0 - 3e-7, true),
+            (0.99, true),
+            (2.01, true),
+            (-1.0, false),
+            (1e6, false),
+        ] {
+            let out = multipliers_rule_out_a_ray(&lp([-1.0, 2.0]), &lp_point(z));
+            assert_eq!(out, want, "z = {z}");
+        }
+    }
+
+    /// Along `(1, 1)` the objective `-x0 + (1 - fall) x1` falls by `fall`. No
+    /// multipliers rule that out, down to the least a certificate asks for.
+    #[test]
+    fn multipliers_never_rule_out_a_ray_that_is_there() {
+        for fall in [1.0, 1e-3, 1.01e-7] {
+            let p = lp([-1.0, 1.0 - fall]);
+            assert!(crate::active_set::recession_ray_certifies(&p, &[1.0, 1.0]));
+            for z in [1.0, 1.0 - fall, 1.0 - 0.5 * fall, 0.0, 9.0] {
+                assert!(
+                    !multipliers_rule_out_a_ray(&p, &lp_point(z)),
+                    "fall = {fall}, z = {z}"
+                );
+            }
+        }
+    }
+
+    /// Free variables and equality rows: `min x0 + x1` over `x0 + x1 = 1` is
+    /// bounded, `min x0` over it is not.
+    #[test]
+    fn multipliers_of_an_equality_row() {
+        let p = |c: [f64; 2]| QpProblem {
+            a: vec![Triplet::new(0, 0, 1.0), Triplet::new(0, 1, 1.0)],
+            b: vec![1.0],
+            g: vec![],
+            h: vec![],
+            lb: vec![],
+            ..lp(c)
+        };
+        let s = QpSolution {
+            y: vec![0.3],
+            z: vec![],
+            ..lp_point(0.0)
+        };
+        assert!(multipliers_rule_out_a_ray(&p([1.0, 1.0]), &s));
+        assert!(!multipliers_rule_out_a_ray(&p([1.0, 0.0]), &s));
+    }
+
+    /// Nothing is claimed of a QP: rounding in `P` can bound what the model it
+    /// stands for does not.
+    #[test]
+    fn multipliers_say_nothing_of_a_qp() {
+        let mut p = lp([-1.0, 2.0]);
+        assert!(multipliers_rule_out_a_ray(&p, &lp_point(1.0)));
+        p.p_lower = vec![Triplet::new(0, 0, 1.0)];
+        assert!(!multipliers_rule_out_a_ray(&p, &lp_point(1.0)));
     }
 
     /// Any other status passes through untouched even on the unbounded model.
