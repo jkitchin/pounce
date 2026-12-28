@@ -6825,7 +6825,7 @@ fn failed_solution(
     }
 }
 
-fn timed_out_solution(prob: &QpProblem) -> QpSolution {
+pub(crate) fn timed_out_solution(prob: &QpProblem) -> QpSolution {
     QpSolution {
         status: QpStatus::TimeLimit,
         x: vec![0.0; prob.n],

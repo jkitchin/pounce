@@ -26,15 +26,19 @@ use pounce_convex::{
 };
 use pounce_convex::{
     ConeSpec, QpFactorization, QpOptions, QpProblem, QpSensitivity, QpSolution, QpStatus,
-    QpWarmStart, SensError, Triplet, solve_qp_batch_parallel, solve_qp_batch_parallel_warm,
-    solve_qp_ipm, solve_qp_ipm_warm, solve_socp_ipm,
+    QpWarmStart, SensError, StopCheck, Triplet, solve_qp_batch_parallel,
+    solve_qp_batch_parallel_warm, solve_qp_ipm, solve_qp_ipm_warm, solve_socp_ipm, with_stop_check,
 };
 use pounce_feral::FeralSolverInterface;
 use pounce_linsol::SparseSymLinearSolverInterface;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::nlp_batch::run_watched;
+use crate::tnlp_bridge::Interrupt;
 
 fn backend() -> Box<dyn SparseSymLinearSolverInterface> {
     Box::new(FeralSolverInterface::new())
@@ -50,6 +54,29 @@ fn ipm_backend(
 ) -> impl Fn() -> Box<dyn SparseSymLinearSolverInterface> + Copy {
     let free = p.free_column_fraction();
     move || Box::new(FeralSolverInterface::for_convex_ipm(tol, free))
+}
+
+/// Run `solve` with the GIL released, on this thread. A convex solve runs no
+/// Python code, so nothing in it would notice a Ctrl-C: it looks for signals
+/// itself, and what a handler raises ends it and is raised here.
+pub(crate) fn run_solve<R: Send>(py: Python<'_>, solve: impl FnOnce() -> R + Send) -> PyResult<R> {
+    let interrupt = Interrupt::default();
+    let seen = interrupt.clone();
+    let check: StopCheck = Arc::new(move || seen.poll_signals());
+    let out = py.allow_threads(|| with_stop_check(Some(check), solve));
+    interrupt.raise()?;
+    Ok(out)
+}
+
+/// [`run_solve`] for a `batch` that runs on the Rayon pool, where Python runs no
+/// signal handler (see [`run_watched`]).
+fn run_batch<R: Send>(py: Python<'_>, batch: impl FnOnce() -> R + Send) -> PyResult<R> {
+    let interrupt = Interrupt::default();
+    let seen = interrupt.clone();
+    let check: StopCheck = Arc::new(move || seen.is_set());
+    let out = run_watched(py, &interrupt, || with_stop_check(Some(check), batch));
+    interrupt.raise()?;
+    Ok(out)
 }
 
 /// Transparent `Send` shim used to move a non-`Send` value (a factorization /
@@ -789,7 +816,7 @@ pub fn solve_qp<'py>(
     match method {
         "ipm" => {
             check_ipm_inertia(inertia).map_err(pipeline_err)?;
-            let (sol, hs, pre, cross, cert, replaced) = py.allow_threads(|| {
+            let (sol, hs, pre, cross, cert, replaced) = run_solve(py, || {
                 pounce_convex::hsde_scalars::clear();
                 pounce_convex::crossover::clear_report();
                 let (sol, pre, lift) = match &warm {
@@ -831,7 +858,7 @@ pub fn solve_qp<'py>(
                         Some(sol.status),
                     ),
                 }
-            });
+            })?;
             let d = solution_dict_hsde(py, sol, Some(&prob.inner), &[], hs, o.tol)?;
             attach_engine_reports(py, &d, pre, cross)?;
             attach_outcome(py, &d, cert)?;
@@ -848,7 +875,7 @@ pub fn solve_qp<'py>(
                 ));
             }
             let ov = ActiveSetOverrides::default();
-            let (sol, hs, pre, cross, cert, replaced) = py.allow_threads(|| {
+            let (sol, hs, pre, cross, cert, replaced) = run_solve(py, || {
                 let t0 = std::time::Instant::now();
                 let (sol, pre, lift) = if presolve_on {
                     let (sol, pre, lift) = solve_presolved_with_ray(&prob.inner, &o, |p, po| {
@@ -880,7 +907,7 @@ pub fn solve_qp<'py>(
                         Some(sol.status),
                     ),
                 }
-            });
+            })?;
             let d = solution_dict_hsde(py, sol, Some(&prob.inner), &[], hs, o.tol)?;
             attach_engine_reports(py, &d, pre, cross)?;
             attach_outcome(py, &d, cert)?;
@@ -950,11 +977,11 @@ pub fn solve_socp<'py>(
             prob.inner.m_ineq()
         )));
     }
-    let (sol, hs) = py.allow_threads(|| {
+    let (sol, hs) = run_solve(py, || {
         pounce_convex::hsde_scalars::clear();
         let sol = solve_socp_ipm(&prob.inner, &specs, &o, backend);
         (sol, pounce_convex::hsde_scalars::take())
-    });
+    })?;
     // Conic slack lives in a non-orthant cone: skip the orthant residuals.
     solution_dict_hsde(py, sol, Some(&prob.inner), &specs, hs, o.tol)
 }
@@ -1001,10 +1028,10 @@ pub fn solve_qp_batch<'py>(
         }
         None => None,
     };
-    let sols = py.allow_threads(|| match &warms {
+    let sols = run_batch(py, || match &warms {
         Some(w) => solve_qp_batch_parallel_warm(&inners, w, &o, serial_backend),
         None => solve_qp_batch_parallel(&inners, &o, serial_backend),
-    });
+    })?;
     sols.into_iter()
         .zip(inners.iter())
         .map(|(s, p)| solution_dict(py, s, Some(p), &[], o.tol))
@@ -1043,9 +1070,9 @@ pub fn solve_qp_multi_rhs<'py>(
         time_limit_duration(time_limit, "solve_qp_multi_rhs")?,
     );
     let base_inner = base.inner.clone();
-    let sols = py.allow_threads(|| {
+    let sols = run_batch(py, || {
         pounce_convex::solve_qp_multi_rhs_parallel(&base_inner, &cs, &o, serial_backend)
-    });
+    })?;
     // Each solve shares the base structure but uses its own objective `cs[k]`;
     // attach residuals against that instance (a clone with `c` swapped in).
     sols.into_iter()
@@ -1118,13 +1145,13 @@ impl PyQpFactorization {
         // `self.inner` holds non-`Send` linear-solver trait objects, so wrap the
         // exclusive borrow in `SendGuard` to cross the GIL-release boundary.
         let guard = SendGuard::new(&mut self.inner);
-        let sol = py.allow_threads(move || {
+        let sol = run_solve(py, move || {
             let inner = guard.into_inner();
             match &warm {
                 Some(w) => inner.solve_warm(qp, w),
                 None => inner.solve(qp),
             }
-        });
+        })?;
         solution_dict(py, sol, Some(&prob.inner), &[], self.tol)
     }
 }
@@ -1175,23 +1202,22 @@ impl PyQpSensitivity {
         // solve is optimal; otherwise the closure returns just the status and
         // the caller raises below (no panic-on-`None` unwrap).
         type Payload = (Vec<f64>, f64, Result<QpSensitivity, SensError>);
-        let (status, payload): (QpStatus, Option<Payload>) = py
-            .allow_threads(|| {
-                let sol = solve_qp_ipm(qp, &o, ipm_backend(qp, o.tol));
-                // gh #880: `OptimalInaccurate` now also carries the `σ`
-                // cascade's "could not certify" verdict, and that population
-                // built a payload before. See `QpSensitivity::build`.
-                let payload = matches!(sol.status, QpStatus::Optimal | QpStatus::OptimalInaccurate)
-                    .then(|| {
-                        (
-                            sol.x.clone(),
-                            sol.obj,
-                            QpSensitivity::build(qp, &sol, &o, active_tol, backend),
-                        )
-                    });
-                SendGuard::new((sol.status, payload))
-            })
-            .into_inner();
+        let (status, payload): (QpStatus, Option<Payload>) = run_solve(py, || {
+            let sol = solve_qp_ipm(qp, &o, ipm_backend(qp, o.tol));
+            // gh #880: `OptimalInaccurate` now also carries the `σ`
+            // cascade's "could not certify" verdict, and that population
+            // built a payload before. See `QpSensitivity::build`.
+            let payload = matches!(sol.status, QpStatus::Optimal | QpStatus::OptimalInaccurate)
+                .then(|| {
+                    (
+                        sol.x.clone(),
+                        sol.obj,
+                        QpSensitivity::build(qp, &sol, &o, active_tol, backend),
+                    )
+                });
+            SendGuard::new((sol.status, payload))
+        })?
+        .into_inner();
         let (x, obj, build_res) = match payload {
             Some(p) => p,
             None => {

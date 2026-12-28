@@ -104,7 +104,20 @@ def _initial_state(y0):
             "Integrate the real and imaginary parts as separate components, or "
             "use scipy.integrate.solve_ivp."
         )
-    return y0.astype(float).ravel()
+    y0 = y0.astype(float).ravel()
+    if not np.all(np.isfinite(y0)):
+        raise ValueError("All components of the initial state `y0` must be finite.")
+    if y0.size == 0:
+        raise ValueError("The initial state `y0` is empty.")
+    return y0
+
+
+def _span(t_span):
+    """``(t0, t1)`` as finite floats; an endless span has no last step."""
+    t0, t1 = float(t_span[0]), float(t_span[1])
+    if not (np.isfinite(t0) and np.isfinite(t1)):
+        raise ValueError(f"`t_span` must be finite, got ({t0}, {t1}).")
+    return t0, t1
 
 
 def _check_t_eval(t_eval, t0, t1):
@@ -120,6 +133,36 @@ def _check_t_eval(t_eval, t0, t1):
     if (t1 > t0 and np.any(d <= 0)) or (t1 < t0 and np.any(d >= 0)):
         raise ValueError("Values in `t_eval` are not properly sorted.")
     return t_eval
+
+
+def _check_steps_and_tols(first_step, max_step, rtol, atol, n, span):
+    """Validate the step sizes and the tolerances, as SciPy does, and return
+    ``(rtol, atol)``. A zero or a negative one would otherwise reach the step
+    controller, where it divides by zero or never ends."""
+    if not max_step > 0:
+        raise ValueError("`max_step` must be positive.")
+    if first_step is not None:
+        if not first_step > 0:
+            raise ValueError("`first_step` must be positive.")
+        if first_step > span:
+            raise ValueError("`first_step` exceeds bounds.")
+    rtol_min = 100 * np.finfo(float).eps
+    if np.any(np.isnan(rtol)) or np.any(np.isnan(atol)):
+        raise ValueError("`rtol` and `atol` must not be NaN.")
+    if np.any(np.asarray(rtol) < rtol_min):
+        warnings.warn(
+            f"At least one element of `rtol` is too small. "
+            f"Setting `rtol = np.maximum(rtol, {rtol_min})`.",
+            UserWarning, stacklevel=3,
+        )
+        rtol = np.maximum(rtol, rtol_min)
+    atol = np.asarray(atol, dtype=float)
+    if atol.ndim > 0 and atol.shape != (n,):
+        raise ValueError(
+            f"`atol` has wrong shape: got {atol.shape}, expected a scalar or ({n},).")
+    if np.any(atol < 0):
+        raise ValueError("`atol` must be positive.")
+    return rtol, (atol if atol.ndim else float(atol))
 
 
 def _wrap_events_args(events, args):
@@ -288,9 +331,11 @@ def solve_ivp(
             UserWarning, stacklevel=2,
         )
 
-    t0, t1 = float(t_span[0]), float(t_span[1])
+    t0, t1 = _span(t_span)
     y0 = _initial_state(y0)
     t_eval = _check_t_eval(t_eval, t0, t1)
+    rtol, atol = _check_steps_and_tols(
+        first_step, max_step, rtol, atol, y0.size, abs(t1 - t0))
 
     if args is not None:
         _fun = fun
@@ -362,7 +407,8 @@ def solve_ivp(
             _project_output_points(res, dae_prob, t0, y0, t_eval)
     # Like SciPy's solve_ivp, a numerical failure (step underflow, step cap)
     # is reported as status < 0 / success = False with the partial trajectory
-    # accumulated so far — never raised.
+    # accumulated so far — never raised. Bad input is: a right-hand side that is
+    # not finite at t0 is a ValueError there and here.
     return OdeResult(
         t=res["t"],
         y=res["y"],
@@ -435,9 +481,11 @@ def solve_dae(
     """
     from . import _dae
 
-    t0, t1 = float(t_span[0]), float(t_span[1])
+    t0, t1 = _span(t_span)
     y0 = _initial_state(y0)
     t_eval = _check_t_eval(t_eval, t0, t1)
+    rtol, atol = _check_steps_and_tols(
+        first_step, max_step, rtol, atol, y0.size, abs(t1 - t0))
     if yp0 is not None:
         yp0 = np.asarray(yp0, dtype=float).ravel()
 

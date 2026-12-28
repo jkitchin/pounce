@@ -52,11 +52,14 @@
 //! which instances get cancelled depend on rayon's scheduling and so on the
 //! machine; it is kept for the sequential entry points too, so the meaning of
 //! the option does not change when a caller switches between them. A caller
-//! who wants a budget for the *batch* has to enforce it around the call.
+//! who wants a budget for the *batch* has to enforce it around the call, for
+//! which [`with_stop_check`](crate::with_stop_check) serves: the parallel entry
+//! points pass the caller's check on to the threads they run on.
 
-use crate::ipm::{QpOptions, QpWarmStart, solve_qp_ipm, solve_qp_ipm_warm};
+use crate::ipm::{QpOptions, QpWarmStart, solve_qp_ipm, solve_qp_ipm_warm, timed_out_solution};
 use crate::qp::{QpProblem, QpSolution};
 use pounce_linsol::SparseSymLinearSolverInterface;
+use pounce_qp::stop_check::{self, StopCheck, with_stop_check};
 use rayon::prelude::*;
 
 /// Solve a batch of convex QPs in parallel, returning one solution per
@@ -114,10 +117,27 @@ pub fn solve_qp_batch_parallel<F>(
 where
     F: Fn() -> Box<dyn SparseSymLinearSolverInterface> + Sync,
 {
+    let check = stop_check::current();
     probs
         .par_iter()
-        .map(|prob| solve_qp_ipm(prob, opts, &make_backend))
+        .map(|prob| on_worker(&check, prob, || solve_qp_ipm(prob, opts, &make_backend)))
         .collect()
+}
+
+/// `solve` the instance `prob` of a batch under the `check` of the batch's
+/// caller, unless that says stop before the instance has begun.
+fn on_worker(
+    check: &Option<StopCheck>,
+    prob: &QpProblem,
+    solve: impl FnOnce() -> QpSolution,
+) -> QpSolution {
+    with_stop_check(check.clone(), || {
+        if stop_check::stop_requested() {
+            timed_out_solution(prob)
+        } else {
+            solve()
+        }
+    })
 }
 
 /// Warm-started parallel batch: like [`solve_qp_batch_parallel`] but each
@@ -146,10 +166,15 @@ where
         warms.len(),
         probs.len()
     );
+    let check = stop_check::current();
     probs
         .par_iter()
         .zip(warms.par_iter())
-        .map(|(prob, warm)| solve_qp_ipm_warm(prob, opts, warm, &make_backend))
+        .map(|(prob, warm)| {
+            on_worker(&check, prob, || {
+                solve_qp_ipm_warm(prob, opts, warm, &make_backend)
+            })
+        })
         .collect()
 }
 

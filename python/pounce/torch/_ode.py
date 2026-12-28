@@ -2,15 +2,15 @@
 
 Eager-mode mirror of :func:`pounce.jax.odeint`: integrates
 ``dy/dt = f(t, y, theta)`` on a fixed mesh ``t`` and returns the trajectory
-differentiably w.r.t. the ODE parameters ``theta`` **and** the initial
-condition ``y0``.
+differentiably w.r.t. the ODE parameters ``theta``, the initial condition
+``y0`` **and** the mesh ``t``.
 
 An IVP on a fixed mesh is a boundary value problem with ``bc(ya, yb) =
 ya - y0``, so this reuses pounce's Hermite--Simpson collocation core
 (:mod:`pounce.bvp._core`) and the implicit-function-theorem back-solve
 (``R_z^T u = grad_out`` via FERAL's sparse LU) shared with the BVP layer.
-``f`` must be written with torch ops; ``theta`` / ``y0`` are tensors you can
-backprop into.
+``f`` must be written with torch ops; ``theta`` / ``y0`` / ``t`` are tensors you
+can backprop into.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from ..bvp import _core
 from ..bvp._jac import CollocationJacobian, ad_blocks
 from ..bvp._solve import _make_spline, ift_solve_transpose
 from ..ode._solve import mesh_initial_guess
-from ._host import node_jacobians
+from ._host import node_jacobians, warn_closed_over
 
 
 def _cat(parts):
@@ -38,7 +38,7 @@ class TorchODESolution:
 
     ``t`` ``(m,)`` and ``y`` ``(n, m)`` (SciPy ``solve_ivp`` layout). ``y``
     is in the autograd graph; ``.backward()`` on a downstream scalar fills
-    ``theta.grad`` / ``y0.grad``. ``yp`` (``dy/dt`` at the nodes) and ``sol``
+    ``theta.grad`` / ``y0.grad`` / ``t.grad``. ``yp`` (``dy/dt`` at the nodes) and ``sol``
     (a cubic-Hermite interpolant) are **non-differentiable** diagnostics —
     both detached, so only ``y`` should appear in a loss.
     """
@@ -64,8 +64,9 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
     See :func:`pounce.jax.odeint` for the argument contract; this is the
     torch-tensor equivalent. ``fun(t, y, theta) -> dy/dt`` (or ``fun(t, y)``
     when ``theta`` is ``None``) is written with torch ops. ``y0`` ``(n,)``
-    and ``theta`` are tensors; the returned ``y`` ``(n, m)`` is
-    differentiable w.r.t. both.
+    ``theta`` and ``t`` are tensors; the returned ``y`` ``(n, m)`` is
+    differentiable w.r.t. each. A tensor that ``fun`` closes over is a constant:
+    pass it through ``theta``.
     """
     y0 = torch.as_tensor(np.asarray(y0) if not torch.is_tensor(y0) else y0,
                          dtype=torch.float64).reshape(-1)
@@ -90,6 +91,10 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
         ntheta = 0
 
     combined = torch.cat([theta_flat, y0])
+    x_mesh = tt.detach()
+    warn_closed_over("odeint", "theta", _vec_rhs(
+        fun, x_mesh[:1], y0.detach()[:, None],
+        theta.detach() if has_theta else None, has_theta))
 
     def _split(p):
         th = p[:ntheta].reshape(theta_shape) if has_theta else None
@@ -119,7 +124,7 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
 
     class _Solve(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, p):
+        def forward(ctx, p, mesh):
             from ..bvp._newton import (
                 STATUS_CONVERGED, newton_failure, newton_solve_scaled,
             )
@@ -158,6 +163,7 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
             (p,) = ctx.saved_tensors
             z_star = ctx._z_star
             nfun, nbc, _, blocks = _np_callables(p.detach())
+            wrt_p, wrt_mesh = ctx.needs_input_grad
             u = ift_solve_transpose(
                 nfun, nbc, t_np, n, m, 0, z_star,
                 grad_out.detach().cpu().numpy().astype(np.float64),
@@ -165,26 +171,29 @@ def odeint(fun, y0, t, theta=None, *, tol=1e-8):
             )
             u_t = torch.as_tensor(u, dtype=torch.float64)
             with torch.enable_grad():
-                pp = p.detach().clone().requires_grad_(True)
+                pp = p.detach().clone().requires_grad_(wrt_p)
+                mesh = x_mesh.clone().requires_grad_(wrt_mesh)
                 th, y0v = _split(pp)
                 z_t = torch.as_tensor(z_star, dtype=torch.float64)
                 Yt = z_t[: n * m].reshape(n, m)
                 nfun_t = lambda xx, YY, q: _vec_rhs(fun, xx, YY, th, has_theta)
                 nbc_t = lambda ya, yb, q: ya - y0v
                 R = _core.collocation_residual(
-                    nfun_t, nbc_t, tt, Yt, z_t[n * m:], _cat)
-                (dp,) = torch.autograd.grad(R, pp, grad_outputs=-u_t)
-            return dp
+                    nfun_t, nbc_t, mesh, Yt, z_t[n * m:], _cat)
+                wanted = [q for q in (pp, mesh) if q.requires_grad]
+                grads = iter(torch.autograd.grad(R, wanted, grad_outputs=-u_t))
+            return (next(grads) if wrt_p else None,
+                    next(grads) if wrt_mesh else None)
 
-    z_star = _Solve.apply(combined)
+    z_star = _Solve.apply(combined, tt)
     Y_star = z_star.reshape(n, m)
     th, _ = _split(combined)
     # yp / sol are non-differentiable diagnostics (detached): yp is recomputed
     # outside the autograd.Function boundary, so attached it would carry a
     # spurious direct df/dtheta term inconsistent with the true converged
     # sensitivity (which flows only through Y_star).
-    yp = _vec_rhs(fun, tt, Y_star.detach(), th.detach() if has_theta else th,
+    yp = _vec_rhs(fun, x_mesh, Y_star.detach(), th.detach() if has_theta else th,
                   has_theta)
-    sol = _make_spline(tt, Y_star.detach(), yp)
+    sol = _make_spline(x_mesh, Y_star.detach(), yp)
 
     return TorchODESolution(t=tt, y=Y_star, yp=yp, sol=sol)

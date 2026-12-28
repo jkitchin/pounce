@@ -471,6 +471,55 @@ changes.
   before, so only a time limit ended the solve. The perturbation grows now. A
   debug build panicked there, and also with `perturb_always_cd=yes` when the
   first matrix of an iterate was singular.
+- Ctrl-C stops a solve that is in a Python callback, as `sys.exit()` there does:
+  the solve ends and the exception is raised. The solver used to take the
+  exception for a failed evaluation, back off from the point and go on, so that
+  `minimize` ran to its end and `find_minima` started its next solve. This covers
+  `Problem.solve`, `Solver`, `minimize`, `find_minima` and `solve_nlp_batch`.
+- Ctrl-C also stops a solve that runs no Python code on the main thread, which
+  used to finish first: a parallel `solve_nlp_batch`, any solve of an `NlProblem`,
+  and the convex solvers (`solve_qp`, `solve_qp_batch`, `solve_qp_multi_rhs`,
+  `solve_socp`, `sos_minimize`, `QpFactorization` and `QpSensitivity`). An
+  exception that a signal handler raises, such as a timeout, ends the solve in the
+  same way. In Rust, `pounce_convex::with_stop_check` ends convex solves from
+  outside, and `NlTnlp::set_stop_check` those of a `.nl` model.
+- `solve_bvp` refuses a right-hand side of the wrong shape with a `ValueError`, as
+  SciPy does, and accepts a list of rows. One of shape `(1, m)` was taken for the
+  derivative of every state: `solve_bvp(..., adaptive=False)`,
+  `solve_bvp_constrained` and the JAX and PyTorch versions returned the solution of
+  another problem as converged. The other shapes gave an `IndexError` or a
+  broadcasting error. The JAX and PyTorch versions also check the number of
+  boundary conditions.
+- `$pounce_options` accepts spaces around the `=` and in a quoted value, as AMPL's
+  own solvers do. `max_iter = 5` was ignored without a word. Words that form no
+  `KEY=VALUE` pair are still ignored, now with a warning. On the command line,
+  an option without a value (`max_iter=`) is an error; it was read as the name of
+  the `.sol` file to write.
+- `sens_jacobian` of a constraint has the right sign on a `maximize` model. It is
+  the derivative of `m.dual[con]`, and came back negated.
+- `presolve_auxiliary_coupling=aggressive` returns the right multipliers. Those of
+  the eliminated constraints had the wrong sign when the objective contains the
+  eliminated variables, and the bound multipliers of variables that the model fixes
+  left out the eliminated constraints.
+- `fast_step_computation=yes` computes a new search direction at every iteration.
+  From the second iteration on it returned the first one again, and most solves
+  failed.
+- `solve_ivp` no longer hangs when the right-hand side is NaN at the start, or on a
+  NaN in `y0` or `rtol` or an infinite `t_span`. It raises a `ValueError` for these,
+  and both it and `solve_dae` do for other invalid input. A NaN that comes up later
+  ends the integration with a failure status, as before.
+- `pounce.torch.odeint`, `daeint` and `solve_bvp` give the gradient with respect to
+  the mesh, as the JAX versions do. `odeint` and `daeint` left it out without a word,
+  so the gradient of a free final time was wrong, and `solve_bvp` raised.
+- In `pounce.torch`, a bound that requires a gradient gets NaN where it is active, as
+  in JAX. It got no gradient at all, which made that of a parameter it was built from
+  wrong. `TorchProblem` and the QP layers refuse such a bound.
+- The `pounce.torch` layers warn when a callable closes over a tensor that requires a
+  gradient. Such a tensor is a constant to the solve and gets none; pass it through
+  `theta` or `p`. The documentation of `solve_bvp` said that it got one.
+- `minimize` refuses a Hessian of the wrong shape. Of a matrix that was too large it
+  used the leading block. It takes a scalar for a problem in one variable, and says
+  that `hessp` is not supported.
 
 ## [0.24.1] - 2026-12-23
 

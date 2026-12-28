@@ -38,6 +38,7 @@ import torch
 from .. import _pounce
 from ..qp import _check_psd, _reject_nonfinite, _validate_p_shape
 from ._build import _DT
+from ._host import require_constant
 
 __all__ = ["solve_qp", "solve_qp_batch", "solve_socp", "QpLayer"]
 
@@ -144,6 +145,7 @@ def _expand_bounds(G, h, lb, ub, n):
 
     Returns ``(G_full, h_full)`` as dense tensors. ``x_i ≤ ub_i`` and
     ``−x_i ≤ −lb_i``."""
+    require_constant("QP layer", lb=lb, ub=ub)
     rows = []
     rhs = []
     if G is not None and G.shape[0] > 0:

@@ -101,6 +101,7 @@ pub use sigma_verdict::take_last_sigma_demotion;
 // with the SQP subproblem reader there; re-exported so the public path is
 // unchanged for callers who reach it through this crate.
 pub use pounce_qp::ActiveSetOverrides;
+pub use pounce_qp::stop_check::{StopCheck, with_stop_check};
 // The caller's claim about the inertia of `P`, for
 // [`solve_qp_active_set_inertia`]. Defined in `pounce-qp` next to the
 // `QpProblem` field it fills; re-exported so a caller reaching the active-set

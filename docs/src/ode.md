@@ -156,8 +156,8 @@ own DAE.
 For gradient-based work — fitting ODE parameters, neural ODEs, optimal
 control — use the autodiff frontends. They integrate on a **fixed mesh**
 `t` (make it fine enough to resolve the dynamics) and return the trajectory
-differentiably w.r.t. the parameters `theta` *and* the initial condition
-`y0`:
+differentiably w.r.t. the parameters `theta`, the initial condition `y0`
+*and* the mesh `t` itself, a free final time for instance:
 
 ```python
 import jax, jax.numpy as jnp
@@ -185,8 +185,10 @@ cheap way to get a Gauss–Newton Jacobian: it costs one solve per parameter,
 where `jax.jacrev` costs one per residual. Both compose with `jax.vmap` and
 `jax.jit`.
 
-The PyTorch mirror is `pounce.torch.odeint`, with `theta`/`y0` as tensors and
-`.backward()` filling `theta.grad` / `y0.grad`. Both return a solution whose
+The PyTorch mirror is `pounce.torch.odeint`, with `theta`/`y0`/`t` as tensors
+and `.backward()` filling their `.grad`. A tensor that `f` closes over is a
+constant to the solve and gets no gradient from it, with a warning if it
+requires one: pass it through `theta`. Both return a solution whose
 `y` is `(n, m)` in SciPy layout and carries the autodiff graph; `sol` is a
 (detached) cubic-Hermite interpolant for plotting.
 

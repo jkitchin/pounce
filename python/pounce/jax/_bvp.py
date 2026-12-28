@@ -37,6 +37,7 @@ from jax.flatten_util import ravel_pytree
 from . import solve as _pounce_solve
 from ..bvp import _core
 from ..bvp._solve import _make_spline
+from ._host import trace_only
 
 
 @dataclass
@@ -241,6 +242,12 @@ def solve_bvp(
     p0 = jnp.asarray(p, dtype=jnp.float64).ravel() if uses_p else jnp.zeros(0)
     k = int(p0.shape[0])
     N = _core.num_unknowns(n, m, k)
+
+    # Raise for a wrong shape here: from inside the host callback the solve runs
+    # in, JAX reports any exception as an internal error of its own.
+    nfun, nbc = _core._make_normalized(fun, bc, theta=theta, uses_p=uses_p)
+    trace_only(nfun, x, y, p0)
+    trace_only(nbc, y[:, 0], y[:, -1], p0)
 
     # The ipm path hands the solve one flat parameter vector carrying both
     # ``theta`` (any pytree) and the mesh ``x``. Closing ``g`` over ``x``

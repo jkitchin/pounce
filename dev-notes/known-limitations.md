@@ -3115,6 +3115,14 @@ bounds of `1e-6` takes 472 for 25 with presolve: the answer is off by `1.4e-6`, 
 over what is accepted, and the solve in natural units does not end. `QFORPLAN` takes
 367 for 27 with both `qp_hsde=no` and `qp_presolve=no`.
 
+Two LPs of NETLIB do without any noise. `bnl2` takes 68 for 32, 0.8 s for 0.4 s: its
+presolved answer is off by `1e-5` in natural units, where `1e-6` is accepted, and it
+is solved again without presolve. Its objective was right to 9 digits. `pilot87`
+takes 136 for 79, 9 s for 6 s, and gets `301.710347333`, as HiGHS and NETLIB have it,
+where it stopped at `301.710599`. With `tol=1e-9` it takes 200 s for 58 s: the convex
+solver ends at the optimum after 379 iterations, where it used to give up after 200
+and leave the model to the NLP solver.
+
 ### Workaround
 
 Set a right-hand side or a bound that means zero to zero.

@@ -193,11 +193,13 @@ impl PdSearchDirCalc {
         cq: &IpoptCqHandle,
         nlp: &Rc<RefCell<dyn IpoptNlp>>,
     ) -> bool {
-        let improve_solution = data.borrow().delta.is_some();
-
-        if improve_solution && self.fast_step_computation {
-            return true;
-        }
+        // `delta` is the previous iteration's step here: nothing clears it when
+        // a trial point is accepted, and no μ oracle stores a step of its own in
+        // it. The refinement below takes it from that start to the current
+        // system's solution. Without refinement there is only the direct solve,
+        // so `fast_step_computation` always does that one. (Upstream skips the
+        // solve where `HaveDeltas()`, which `AcceptTrialPoint` resets.)
+        let improve_solution = data.borrow().delta.is_some() && !self.fast_step_computation;
 
         let curr = {
             let d = data.borrow();

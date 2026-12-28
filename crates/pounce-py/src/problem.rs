@@ -29,7 +29,7 @@ use pounce_sensitivity::SensSolve;
 use pounce_solve_report::{
     InputDescriptor, ReportBuilder, ReportDetail, status_to_solve_result_num, write_report_file,
 };
-use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyException, PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use std::cell::RefCell;
@@ -37,7 +37,7 @@ use std::rc::Rc;
 
 use crate::nl_problem::PyNlProblem;
 use crate::option_values;
-use crate::tnlp_bridge::{PyTnlp, PyTnlpInit, call0, decode_structure, flat_array};
+use crate::tnlp_bridge::{Interrupt, PyTnlp, PyTnlpInit, call0, decode_structure, flat_array};
 use pounce_nlp::tnlp::SparsityRequest;
 
 /// One pounce problem instance. Holds the user object and bound
@@ -603,6 +603,7 @@ impl PyProblem {
         });
         let app = app_back.into_inner();
         let bridge = bridge_back.into_inner();
+        bridge.borrow().state.interrupt.raise()?;
         let mpcc_outcome = match mpcc_result {
             Some(Err(e)) => {
                 return Err(PyValueError::new_err(format!(
@@ -1750,6 +1751,7 @@ impl PyProblem {
             final_status_code: 0,
             callback_error: None,
             callback_error_sink: None,
+            interrupt: Interrupt::default(),
             intermediate_positional: None,
         })
     }
@@ -1830,6 +1832,7 @@ impl PyProblem {
             final_status_code: 0,
             callback_error: None,
             callback_error_sink: None,
+            interrupt: Interrupt::default(),
             intermediate_positional: None,
         })
     }
@@ -2092,6 +2095,7 @@ fn verdict_name(v: BlockVerdict) -> &'static str {
     }
 }
 
+/// The `info` of a finished solve, or the exception that interrupted it.
 pub(crate) fn build_info_dict<'py>(
     py: Python<'py>,
     bridge: &PyTnlp,
@@ -2099,6 +2103,7 @@ pub(crate) fn build_info_dict<'py>(
     stats: &SolveStatistics,
     warm_start: Option<WarmStartDiagnostics>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    bridge.state.interrupt.raise()?;
     let info = PyDict::new_bound(py);
     // gh#606: what the warm-start initializer made of the seeds this
     // call supplied. Absent on a cold solve, so a caller can tell
@@ -2327,8 +2332,11 @@ fn check_dense_jacobian_length(obj: &Py<PyAny>, x0: &[Number], m: usize, n: usiz
             Some(flat) => Ok(flat.len()),
             None => v.len(),
         };
-        let Ok(len) = bound.call_method1("jacobian", (x,)).and_then(entries) else {
-            return Ok(());
+        let len = match bound.call_method1("jacobian", (x,)).and_then(entries) {
+            Ok(len) => len,
+            Err(e) if e.is_instance_of::<PyException>(py) => return Ok(()),
+            // A Ctrl-C is not the solve's to report.
+            Err(e) => return Err(e),
         };
         if len == m * n {
             return Ok(());

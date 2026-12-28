@@ -295,16 +295,21 @@ _FD_STRINGS = ("2-point", "3-point", "cs")
 
 
 def _dense_hess(hess: Callable) -> Callable:
-    """``hess`` returning an ndarray where SciPy also accepts a sparse matrix
-    or a ``LinearOperator``."""
+    """``hess`` returning an ``(n, n)`` ndarray where SciPy also accepts a sparse
+    matrix or a ``LinearOperator``."""
 
     def dense(x, *args):
         H = hess(x, *args)
         if sparse.issparse(H):
-            return H.toarray()
-        if isinstance(H, LinearOperator):
-            return np.asarray(H @ np.eye(H.shape[1]))
-        return _to_array(H)
+            H = H.toarray()
+        elif isinstance(H, LinearOperator):
+            H = np.asarray(H @ np.eye(H.shape[1]))
+        else:
+            H = np.atleast_2d(_to_array(H))
+        if H.shape != (np.size(x),) * 2:
+            # The solver reads the lower triangle, which a larger matrix has too.
+            raise ValueError(f"hess returned shape {H.shape} for {np.size(x)} variables")
+        return H
 
     dense._pounce_dense_hess = True  # type: ignore[attr-defined]
     return dense
@@ -1430,10 +1435,11 @@ def minimize(
 ) -> OptimizeResult:
     """scipy.optimize.minimize-style facade over pounce.
 
-    The signature mirrors scipy's ``_custom`` callable-method contract: ``hessp``
-    and unknown options arrive via ``**options`` and are filtered out before
-    being forwarded to Ipopt. This makes ``pounce.minimize`` a drop-in target
-    for ``scipy.optimize.minimize(method=pounce.minimize, ...)``.
+    The signature mirrors scipy's ``_custom`` callable-method contract, which
+    passes the arguments the caller left out as ``None`` through ``**options``;
+    those are dropped. ``hessp`` is not supported: pass ``hess``. This makes
+    ``pounce.minimize`` a drop-in target for
+    ``scipy.optimize.minimize(method=pounce.minimize, ...)``.
 
     ``args``, ``jac`` and ``hess`` take SciPy's forms: a single extra argument
     need not be wrapped in a tuple, ``"2-point"``, ``"3-point"`` and ``"cs"``
@@ -1938,6 +1944,10 @@ def _prepare_nlp(
     for k, v in options.items():
         if v is None:
             continue
+        if k == "hessp":
+            raise ValueError(
+                "pounce.minimize does not support 'hessp' (Hessian-vector products); "
+                "pass 'hess', or neither for a limited-memory Hessian")
         ipopt_k, ipopt_v = _translate_option(k, v)
         translated[ipopt_k] = ipopt_v
     # Validate ``tol`` / ``max_iter`` with the SAME shared guard the convex

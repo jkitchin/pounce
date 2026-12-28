@@ -62,6 +62,7 @@ from .._ad_common import (
 )
 from ._build import _DT, _basis_block, _seed_matrix, _t, _to_np
 from ._diff import _kkt_backward, _require_f64
+from ._host import require_constant, warn_closed_over
 
 from .._ad_common import ACTIVE_TOL as _ACTIVE_TOL
 
@@ -595,6 +596,7 @@ class TorchProblem:
     ):
         if m > 0 and g is None:
             raise ValueError("g must be provided when m > 0")
+        require_constant("TorchProblem", lb=lb, ub=ub, cl=cl, cu=cu)
         self._f = f
         self._g = g
         self._n = n
@@ -639,6 +641,11 @@ class TorchProblem:
         lam_probes = (
             [_t(rng.standard_normal(m)) for _ in range(self._n_probes)]
             if m > 0 else []
+        )
+
+        warn_closed_over(
+            "TorchProblem", "p", f(x_probes[0], p_probes[0]),
+            g(x_probes[0], p_probes[0]) if m > 0 else None,
         )
 
         if jac_pattern is not None:

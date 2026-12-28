@@ -1648,8 +1648,7 @@ class Jacobian:
         return self._session.primal_row(
             self._session.var_entry(td.name), f"sens_jacobian({td.name})")
 
-    @staticmethod
-    def _convention_sign(td):
+    def _convention_sign(self, td):
         """Sign taking a raw sensitivity row into the convention of the
         quantity the user reads off the model.
 
@@ -1665,12 +1664,16 @@ class Jacobian:
         this, `sens_jacobian(m.con, wrt=m.p)` disagrees in sign with a
         finite difference of `m.dual[m.con]` taken across a re-solve.
 
+        On a `maximize` model the marginal is that of the objective as
+        written, and lambda belongs to the negated objective the engine
+        minimized, so the two minus signs cancel (`objective_sign`).
+
         The same sign serves both multiplier blocks: `pack_lambda_for_user`
         scatters y_c and y_d into the one `lambda` array with no sign
         change between them, so an inequality's dual is on the same
         footing as an equality's.
         """
-        return -1.0 if td.ctype is Constraint else 1.0
+        return -self._session.obj_sign if td.ctype is Constraint else 1.0
 
     def _value(self, td, pd):
         col = self._session.column(_param_pin(self._session, pd))

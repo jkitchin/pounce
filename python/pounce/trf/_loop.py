@@ -309,10 +309,9 @@ def trf_minimize(
         sensitivity module, Aspen EO), and the ZOC/FOC variant is built around
         the assumption that it is available.
     bounds, constraints:
-        Passed through to :func:`pounce.minimize`. ``constraints`` uses the
-        scipy dict form ``{'type': 'eq'|'ineq', 'fun': ..., 'jac': ...}``; note
-        that ``scipy.optimize.NonlinearConstraint`` is *not* accepted by
-        ``pounce.minimize``.
+        Passed through to :func:`pounce.minimize`. ``constraints`` takes the
+        scipy dict form ``{'type': 'eq'|'ineq', 'fun': ..., 'jac': ...}``, a
+        ``LinearConstraint``, a ``NonlinearConstraint``, or a list of these.
     basis:
         ``"zero"`` (default), ``"quadratic"``, or any object implementing the
         :class:`~pounce.trf.Basis` protocol. ``"zero"`` makes the surrogate a

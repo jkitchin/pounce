@@ -120,6 +120,47 @@ def test_the_variable_jacobian_does_not_know_which_sense_asked():
         assert sens_jacobian(m.x, wrt=m.p) == pytest.approx(1.0, abs=1e-7)
 
 
+@pytest.mark.parametrize("sense", [pyo.maximize, pyo.minimize])
+def test_the_multiplier_jacobian_is_that_of_the_dual_the_model_carries(sense):
+    """`sens_jacobian(of=<Constraint>)` differentiates `m.dual[con]`, on both
+    arms, for an equality and for a strictly active inequality of each side.
+    It had the opposite sign on the maximize arm.
+
+    max 3x + 2y + z - x^2 - y^2 - z^2 with x + y == p, z <= q, z >= -5 and
+    y >= p/2 + 1/4 (active): the finite difference is a re-solve.
+    """
+    def solve(p=1.0, q=0.2, declare=False):
+        m = pyo.ConcreteModel()
+        m.dual = pyo.Suffix(direction=pyo.Suffix.IMPORT)
+        m.p = pyo.Param(initialize=p, mutable=True)
+        m.q = pyo.Param(initialize=q, mutable=True)
+        m.x, m.y, m.z = pyo.Var(), pyo.Var(), pyo.Var()
+        f = 3 * m.x + 2 * m.y + m.z - m.x ** 2 - m.y ** 2 - m.z ** 2
+        m.obj = pyo.Objective(expr=f if sense == pyo.maximize else -f, sense=sense)
+        m.eq = pyo.Constraint(expr=m.x + m.y == m.p)
+        m.cap = pyo.Constraint(expr=m.z + m.p * 0.1 <= m.q)
+        m.floor = pyo.Constraint(expr=m.y - m.p ** 2 / 2 >= 0.25)
+        if declare:
+            declare_sens_param(m.p)
+            declare_sens_param(m.q)
+        return _solve(m)
+
+    m, h = solve(declare=True), 1e-4
+    seen = 0
+    for name in ("eq", "cap", "floor"):
+        con = m.component(name)
+        assert m.dual[con] == pytest.approx(
+            (s := solve()).dual[s.component(name)], abs=1e-6)
+        for par, key in ((m.p, "p"), (m.q, "q")):
+            base = {"p": 1.0, "q": 0.2}
+            hi = solve(**{**base, key: base[key] + h})
+            lo = solve(**{**base, key: base[key] - h})
+            fd = (hi.dual[hi.component(name)] - lo.dual[lo.component(name)]) / (2 * h)
+            assert sens_jacobian(con, wrt=par) == pytest.approx(fd, abs=1e-5)
+            seen += abs(fd) > 0.1
+    assert seen >= 3, "the finite differences must tell the two signs apart"
+
+
 # ── the same sign, one layer down ────────────────────────────────────
 
 @pytest.mark.parametrize("sense,expect", [(pyo.maximize, 6.0),

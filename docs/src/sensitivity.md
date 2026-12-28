@@ -334,7 +334,9 @@ wrong until recently and in a way nothing could see (gh#906):
 `pounce.read_nl`
 negates a `maximize` objective before the engine is given it, and the
 conversion back was missing, so `df/dp` came back at the right magnitude
-with the wrong sign, silently. `of=` a **Var** was never affected --
+with the wrong sign, silently. `of=` a **Constraint** had the same fault
+until later: it is `d/dp` of `m.dual[con]`, which also belongs to the
+objective as written. `of=` a **Var** was never affected --
 POUNCE reaches the same stationary point either way, so `dx*/dp` does
 not depend on the sense. `pyomo-pounce/tests/test_objective_sense.py`
 and the maximize legs in `python/tests/test_sensitivity_core.py` pin

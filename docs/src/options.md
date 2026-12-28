@@ -37,7 +37,10 @@ directory holding an options file written for some other run.
 
 Command-line `KEY=VALUE` pairs — and `$pounce_options`, AMPL's
 `<solver>_options` channel — override values loaded from the options
-file, never the reverse.
+file, never the reverse. In `$pounce_options` there may be spaces around
+the `=`, as in `max_iter = 5`. Words there that form no `KEY=VALUE` pair
+(`max_iter 5`) are ignored with a warning; on the command line an option
+without a value (`max_iter=`) is an error.
 
 An options file that was *named* but cannot be read is an error, not a
 shrug:

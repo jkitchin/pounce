@@ -100,26 +100,54 @@ def num_unknowns(n, m, k):
     return n * m + k
 
 
-def _make_normalized(fun, bc, theta, uses_p):
+def _of_shape(name, value, shape):
+    """``value``, which the callable ``name`` returned, if it has ``shape``.
+
+    A wrong shape is refused here because the collocation formulas broadcast: a
+    right-hand side of shape ``(1, m)`` was taken for that of every state, and
+    the solve converged to the solution of another problem.
+    """
+    got = getattr(value, "shape", None)
+    if got is None:
+        raise ValueError(
+            f"`{name}` must return an array of shape {shape}; got "
+            f"{type(value).__name__}.")
+    if tuple(got) != shape:
+        raise ValueError(f"`{name}` must return shape {shape}; got {tuple(got)}.")
+    return value
+
+
+def _make_normalized(fun, bc, theta, uses_p, array=lambda value: value):
     """Return ``(nfun, nbc)`` with ``theta`` closed in and a uniform
     ``(x, Y, p)`` / ``(ya, yb, p)`` call shape.
 
     ``theta is None`` selects the SciPy-style no-``theta`` signatures;
     otherwise ``theta`` is threaded as the trailing argument. ``uses_p``
-    decides whether ``p`` is forwarded to the user callables.
+    decides whether ``p`` is forwarded to the user callables. ``array``
+    converts what ``fun`` returns. ``nfun`` raises ``ValueError`` if that does
+    not have the shape of ``Y``, and with a ``theta``, where the system is always
+    square, ``nbc`` does if ``bc`` does not return ``n + k`` residuals.
     """
     if theta is None:
         if uses_p:
-            nfun = lambda x, Y, p: fun(x, Y, p)
+            rhs = lambda x, Y, p: fun(x, Y, p)
             nbc = lambda ya, yb, p: bc(ya, yb, p)
         else:
-            nfun = lambda x, Y, p: fun(x, Y)
+            rhs = lambda x, Y, p: fun(x, Y)
             nbc = lambda ya, yb, p: bc(ya, yb)
     else:
         if uses_p:
-            nfun = lambda x, Y, p: fun(x, Y, p, theta)
-            nbc = lambda ya, yb, p: bc(ya, yb, p, theta)
+            rhs = lambda x, Y, p: fun(x, Y, p, theta)
+            ends = lambda ya, yb, p: bc(ya, yb, p, theta)
         else:
-            nfun = lambda x, Y, p: fun(x, Y, theta)
-            nbc = lambda ya, yb, p: bc(ya, yb, theta)
+            rhs = lambda x, Y, p: fun(x, Y, theta)
+            ends = lambda ya, yb, p: bc(ya, yb, theta)
+
+        def nbc(ya, yb, p):
+            return _of_shape(
+                "bc", ends(ya, yb, p), (ya.shape[0] + p.shape[0],))
+
+    def nfun(x, Y, p):
+        return _of_shape("fun", array(rhs(x, Y, p)), tuple(Y.shape))
+
     return nfun, nbc

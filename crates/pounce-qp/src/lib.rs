@@ -60,6 +60,7 @@ pub mod problem;
 pub mod qps;
 pub mod schur;
 pub mod solver;
+pub mod stop_check;
 pub mod working_set;
 
 #[cfg(test)]

@@ -612,3 +612,56 @@ def test_small_mass_entry_is_not_an_algebraic_row(cap):
     assert r.success
     np.testing.assert_allclose(r.y[:, 0], [1.0, 1.0])
     np.testing.assert_allclose(r.y[:, -1], np.exp(-1), atol=1e-5)
+
+
+# --- bad input: every one of these hung, or divided by zero in the step control
+
+_BAD_INPUT = [
+    (dict(first_step=0), "first_step"),
+    (dict(first_step=3.0), "first_step"),
+    (dict(max_step=-1.0), "max_step"),
+    (dict(max_step=0.0), "max_step"),
+    (dict(atol=-1.0), "atol"),
+    (dict(atol=[1e-6] * 3), "atol"),
+    (dict(atol=0.0, y0=[0.0, 1.0]), "atol"),
+    (dict(rtol=np.nan), "NaN"),
+    (dict(y0=[np.nan, 1.0]), "finite"),
+    (dict(y0=[]), "empty"),
+    (dict(t_span=(0.0, np.inf)), "finite"),
+]
+
+
+@pytest.mark.parametrize("bad, match", _BAD_INPUT)
+def test_bad_input_raises_a_value_error(bad, match):
+    kw = {"t_span": (0.0, 1.0), "y0": [1.0, 2.0], **bad}
+    with pytest.raises(ValueError, match=match):
+        po.solve_ivp(lambda t, y: -y, **kw)
+    with pytest.raises(ValueError, match=match):
+        po.solve_dae(lambda t, y, yp: yp + y, **kw)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_rhs_not_finite_at_the_start_raises(value):
+    """SciPy raises a ValueError here too. NaN made the step NaN, which no
+    comparison in the step loop ever ended."""
+    with pytest.raises(ValueError, match="not finite at the start"):
+        po.solve_ivp(lambda t, y: y * value, (0.0, 1.0), [1.0])
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_rhs_not_finite_past_the_start_is_a_failure_status(value):
+    """At t0 the value is finite and nowhere else: the trial point of the
+    initial step rule used to give a step of 0 and a ZeroDivisionError."""
+    r = po.solve_ivp(lambda t, y: y * (value if t > 0 else 1.0), (0.0, 1.0), [1.0])
+    assert r.status == -1 and not r.success
+    r = po.solve_ivp(lambda t, y: y * (value if t > 0.5 else -1.0), (0.0, 1.0), [1.0])
+    assert r.status == -1 and not r.success
+    assert 0.4 < r.t[-1] <= 0.5
+    np.testing.assert_allclose(r.y[0], np.exp(-r.t), rtol=1e-2)
+
+
+def test_too_small_rtol_is_raised_with_a_warning():
+    with pytest.warns(UserWarning, match="rtol"):
+        r = po.solve_ivp(lambda t, y: -y, (0.0, 1.0), [1.0], rtol=0.0, atol=1e-10)
+    assert r.success
+    np.testing.assert_allclose(r.y[0, -1], np.exp(-1.0), rtol=1e-9)

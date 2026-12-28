@@ -33,7 +33,9 @@ import numpy as np
 from .._pounce import Problem
 from . import _core
 from ._jac import CollocationJacobian, _FD_EPS
-from ._solve import BVPResult, _make_spline, _ipm_status, _TERMINATION_MESSAGES
+from ._solve import (
+    BVPResult, _as_floats, _ipm_status, _make_spline, _TERMINATION_MESSAGES,
+)
 from ._units import in_units, off_by, predict, unit
 
 
@@ -295,7 +297,8 @@ def solve_bvp_constrained(
     k = p0.shape[0]
     N = _core.num_unknowns(n, m, k)
 
-    nfun, nbc = _core._make_normalized(fun, bc, theta=None, uses_p=uses_p)
+    nfun, nbc = _core._make_normalized(
+        fun, bc, theta=None, uses_p=uses_p, array=_as_floats)
     bc0 = np.asarray(nbc(y[:, 0], y[:, -1], p0), dtype=np.float64)
     if bc0.ndim != 1:
         raise ValueError(f"`bc` must return a 1-D residual; got shape {bc0.shape}.")

@@ -233,6 +233,78 @@ def test_solve_bvp_validates_inputs():
         pounce.solve_bvp(fun, bc, x, y0, S=np.eye(2))
 
 
+# What a right-hand side of shape (n, m) may come out as by mistake. The third
+# broadcasts: without a refinement of the mesh it solved another problem.
+WRONG_SHAPE = {
+    "transposed": lambda f: f.T,
+    "one node": lambda f: f[:, 0],
+    "one row": lambda f: f[:1],
+    "one column": lambda f: f[:, :1],
+    "short": lambda f: f[:, :-1],
+    "flat": lambda f: f.reshape(-1),
+}
+
+
+def _solve_on(path, change=lambda f: f, ends=lambda b: b):
+    """``y'' = -y, y(0) = 0, y(1) = 1`` through ``path``, with ``change`` applied
+    to what ``fun`` returns and ``ends`` to what ``bc`` returns."""
+    layer, _, method = path.partition(" ")
+    x, y0 = np.linspace(0, 1, 6), np.zeros((2, 6))
+    if layer in ("jax", "torch"):
+        xp = pytest.importorskip(layer)
+        if layer == "jax":
+            xp.config.update("jax_enable_x64", True)
+            import jax.numpy as xp
+            from pounce.jax import solve_bvp
+            as_array = xp.asarray
+        else:
+            from pounce.torch import solve_bvp
+
+            def as_array(a):
+                return xp.as_tensor(a, dtype=xp.float64)
+        return solve_bvp(
+            lambda x, y, th: change(xp.stack([y[1], -th * y[0]])),
+            lambda ya, yb, th: ends(xp.stack([ya[0], yb[0] - th])),
+            as_array(x), as_array(y0), theta=as_array(1.0), method=method)
+    options = {"adaptive": layer == "adaptive", "method": method}
+    solve = pounce.solve_bvp
+    if layer == "constrained":
+        solve, options = pounce.solve_bvp_constrained, {}
+    return solve(lambda x, y: change(np.array([y[1], -y[0]])),
+                 lambda ya, yb: ends(np.array([ya[0], yb[0] - 1])), x, y0, **options)
+
+
+BVP_PATHS = ["adaptive newton", "adaptive ipm", "fixed newton", "fixed ipm",
+             "constrained", "jax newton", "jax ipm", "torch newton", "torch ipm"]
+
+
+@pytest.mark.parametrize("path", BVP_PATHS)
+def test_fun_of_the_wrong_shape_is_refused(path):
+    y = np.asarray(_solve_on(path).y)
+    assert y[1, 0] == pytest.approx(1 / np.sin(1), rel=1e-3)
+    for change in WRONG_SHAPE.values():
+        with pytest.raises(ValueError, match=r"`fun` must return shape \(2, 6\)"):
+            _solve_on(path, change)
+    if path != "constrained":    # there, fewer conditions leave a free control
+        with pytest.raises(ValueError, match="`bc` must return"):
+            _solve_on(path, ends=lambda b: b[:1])
+
+
+def test_fun_may_return_a_list_as_in_scipy():
+    for path in BVP_PATHS[:5]:
+        res = _solve_on(path, list)
+        assert res.success and res.y[1, 0] == pytest.approx(1 / np.sin(1), rel=1e-3)
+    with pytest.raises(ValueError, match=r"`fun` must return shape \(2, 6\); got \(\)"):
+        _solve_on("adaptive newton", lambda f: None)
+
+
+def test_jax_fun_that_cannot_be_traced_still_solves():
+    """The shape check traces ``fun``. One that branches on a value runs on the
+    host only, where it was accepted all along."""
+    y = _solve_on("jax newton", lambda f: f if float(f[0, 0]) < 1e9 else 0 * f).y
+    assert float(y[1, 0]) == pytest.approx(1 / np.sin(1), rel=1e-3)
+
+
 # --------------------------------------------------------------------------
 # Constrained / optimal-control BVP (pounce-unique)
 # --------------------------------------------------------------------------

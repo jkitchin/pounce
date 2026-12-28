@@ -17,6 +17,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::qp::run_solve;
+
 fn backend() -> Box<dyn SparseSymLinearSolverInterface> {
     Box::new(FeralSolverInterface::new())
 }
@@ -91,7 +93,7 @@ pub fn sos_minimize<'py>(
         }
         opts.max_iter = m;
     }
-    let sol = py.allow_threads(|| core_sos_minimize(&prob, order, &opts, backend));
+    let sol = run_solve(py, || core_sos_minimize(&prob, order, &opts, backend))?;
 
     let d = PyDict::new_bound(py);
     d.set_item("lower_bound", sol.lower_bound)?;

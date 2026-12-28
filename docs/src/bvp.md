@@ -97,9 +97,12 @@ res.p           # ≈ [π]
 The differentiable frontends take `fun(x, y, p, theta)` / `bc(ya, yb, p,
 theta)` (drop `p` when there are no unknown parameters), where `theta` is
 the autodiff knob, and return a solution whose `y` / `p` participate in the
-autodiff graph. Everything `fun` / `bc` close over is differentiable: a
+autodiff graph. Everything you want a derivative for goes through `theta`: a
 physical coefficient, a boundary value, or the sensitivity of a solved-for
-unknown parameter.
+unknown parameter. A value that `fun` / `bc` close over is a constant to the
+solve: under JAX, differentiating through one is an error, and PyTorch warns that
+a closed-over tensor that requires a gradient gets none. The mesh `x` is
+differentiable too.
 
 ```python
 import jax, jax.numpy as jnp

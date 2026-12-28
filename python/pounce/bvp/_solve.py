@@ -220,6 +220,10 @@ def ift_solve_transpose_lanes(callables_of, x, n, m, k, z_star, theta, v, theta_
                            theta_ndim, transpose=True)
 
 
+def _as_floats(a):
+    return np.asarray(a, dtype=np.float64)
+
+
 def _to_numpy(a):
     """Concrete NumPy view of a NumPy / JAX / detached-Torch array."""
     try:
@@ -559,7 +563,8 @@ def solve_bvp(
     p0 = np.asarray(p, dtype=np.float64).ravel() if uses_p else np.zeros(0)
     k = p0.shape[0]
 
-    nfun, nbc = _core._make_normalized(fun, bc, theta=None, uses_p=uses_p)
+    nfun, nbc = _core._make_normalized(
+        fun, bc, theta=None, uses_p=uses_p, array=_as_floats)
 
     # Sanity-check the boundary-residual count: collocation contributes
     # n*(m-1) equations, so bc must supply the remaining n + k.
@@ -771,7 +776,8 @@ def _solve_bvp_adaptive(
     n = y.shape[0]
     uses_p = p is not None
     p_cur = (np.asarray(p, dtype=np.float64).ravel() if uses_p else None)
-    nfun, nbc = _core._make_normalized(fun, bc, theta=None, uses_p=uses_p)
+    nfun, nbc = _core._make_normalized(
+        fun, bc, theta=None, uses_p=uses_p, array=_as_floats)
 
     if verbose >= 2:
         _print_progress_header()

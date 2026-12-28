@@ -44,7 +44,7 @@ use pounce_common::types::{Index, Number, lower_bound_present, upper_bound_prese
 use pounce_nlp::constant_derivatives::{DerivativeProof, DerivativeProofs};
 use pounce_nlp::quadratic::{QuadraticStructure, SquareTerm};
 use pounce_nlp::tnlp::{
-    BoundsInfo, IDX_NAMES, IndexStyle, IpoptCq, IpoptData, Linearity, MetaData, NlpInfo,
+    BoundsInfo, IDX_NAMES, IndexStyle, IpoptCq, IpoptData, IterStats, Linearity, MetaData, NlpInfo,
     ScalingRequest, Solution, SparsityRequest, StartingPoint, TNLP,
 };
 use std::cell::RefCell;
@@ -4247,6 +4247,18 @@ pub struct NlTnlp {
     /// reset it, so native solves keep the parallel walks. The two walks give
     /// bit-identical values, so this changes speed, never answers.
     serial_eval: bool,
+    /// Asked at every iteration of a solve; see [`NlTnlp::set_stop_check`].
+    stop_check: Option<StopCheck>,
+}
+
+/// The function given to [`NlTnlp::set_stop_check`]. Clones share it.
+#[derive(Clone)]
+struct StopCheck(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for StopCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StopCheck")
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -5721,6 +5733,18 @@ impl NlTnlp {
         self.serial_eval
     }
 
+    /// End a solve of this model early: `check` is called at every iteration,
+    /// and once it returns `true` the solve stops with `User_Requested_Stop`. A
+    /// solve that has not started by then does not start. `check` must go on
+    /// returning `true` from there.
+    pub fn set_stop_check(&mut self, check: impl Fn() -> bool + Send + Sync + 'static) {
+        self.stop_check = Some(StopCheck(Arc::new(check)));
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop_check.as_ref().is_some_and(|check| check.0())
+    }
+
     /// Build the TNLP, panicking if AMPL external-function resolution fails.
     ///
     /// Kept for the many infallible call sites (tests) that operate on `.nl`
@@ -6453,6 +6477,7 @@ impl NlTnlp {
             hvp_live: Vec::new(),
             curvature_scaling: None,
             serial_eval: false,
+            stop_check: None,
         };
         me.veto_ill_conditioned_peels();
         me
@@ -7518,9 +7543,19 @@ impl NlTnlp {
 
 impl TNLP for NlTnlp {
     /// An `.nl` model carries no callback: the CLI and the browser build
-    /// read the iteration log, not `IterStats` (gh#965).
+    /// read the iteration log, not `IterStats` (gh#965). It asks for the call
+    /// only to end the solve from there.
     fn wants_intermediate_callback(&self) -> bool {
-        false
+        self.stop_requested()
+    }
+
+    fn intermediate_callback(
+        &mut self,
+        _stats: IterStats,
+        _ip_data: &IpoptData,
+        _ip_cq: &IpoptCq,
+    ) -> bool {
+        !self.stop_requested()
     }
 
     /// The second derivatives come from the parsed expressions. An imported
@@ -7530,6 +7565,9 @@ impl TNLP for NlTnlp {
     }
 
     fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        if self.stop_requested() {
+            return None;
+        }
         Some(NlpInfo {
             n: self.prob.n as Index,
             m: self.prob.m as Index,
@@ -8376,6 +8414,61 @@ pub fn load_nl_as_tnlp(path: &Path) -> Result<Rc<RefCell<dyn TNLP>>, String> {
 
 #[cfg(test)]
 mod tests {
+    /// The model asks to be called back only once the check says stop, so that a
+    /// solve without one does not pay for the iteration statistics (gh#965).
+    #[test]
+    fn stop_check_ends_a_running_solve_and_prevents_a_new_one() {
+        use super::{BinOp, Expr, NlProblem, NlProblemParts, NlTnlp};
+        use pounce_nlp::return_codes::AlgorithmMode;
+        use pounce_nlp::tnlp::{IpoptCq, IpoptData, IterStats, TNLP};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let square = Expr::Binary(BinOp::Mul, Box::new(Expr::Var(0)), Box::new(Expr::Var(0)));
+        let prob = NlProblem::from_expressions(NlProblemParts {
+            minimize: true,
+            objective: square,
+            obj_constant: 0.0,
+            constraints: Vec::new(),
+            x_l: vec![-1.0],
+            x_u: vec![1.0],
+            x0: vec![0.5],
+            g_l: Vec::new(),
+            g_u: Vec::new(),
+            var_names: Vec::new(),
+            con_names: Vec::new(),
+        })
+        .expect("model builds");
+        let mut t = NlTnlp::new(prob);
+        let stats = IterStats {
+            mode: AlgorithmMode::RegularMode,
+            iter: 0,
+            obj_value: 0.0,
+            inf_pr: 0.0,
+            inf_du: 0.0,
+            mu: 0.0,
+            d_norm: 0.0,
+            regularization_size: 0.0,
+            alpha_du: 0.0,
+            alpha_pr: 0.0,
+            ls_trials: 0,
+        };
+        let goes_on = |t: &mut NlTnlp| {
+            t.intermediate_callback(stats, &IpoptData::default(), &IpoptCq::default())
+        };
+        assert!(!t.wants_intermediate_callback(), "no check");
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&stop);
+        t.set_stop_check(move || seen.load(Ordering::Relaxed));
+        let mut copy = t.clone();
+        assert!(!t.wants_intermediate_callback() && t.get_nlp_info().is_some());
+        assert!(goes_on(&mut t));
+        stop.store(true, Ordering::Relaxed);
+        for t in [&mut t, &mut copy] {
+            assert!(t.wants_intermediate_callback() && !goes_on(t));
+            assert!(t.get_nlp_info().is_none());
+        }
+    }
+
     /// gh#1271: `set_serial_eval(true)` closes all three parallel gates on a
     /// model large enough to open every one of them, and `Clone` carries the
     /// flag, so the Python batch path's `clone_tnlp` must reset it (it does).
