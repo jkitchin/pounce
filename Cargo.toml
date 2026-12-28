@@ -420,13 +420,20 @@ pounce-cinterface = { path = "crates/pounce-cinterface", version = "0.24.1" }
 # (`kkt_system=auto feral_refine=no`, one thread) goes from 326 and 305 s to
 # 252 and 263 s with the same iterations and objective.
 #
-# 0.28.1 is the current pin. If you ever need to develop against an unreleased
+# 0.29.0 (feral#278) assembles faster where many small fronts share a few
+# columns, and adds `EarlyAssembly::Auto`, its default and ours. feral states
+# that factors are bit-identical. Measured against 0.28.1 with
+# `feral_early_assembly` off: the sweep moves 0 of 338 lines, both legs; factor
+# model portfolios of 300, 1000 and 3000 assets (one thread, whole solve) go from
+# 108, 308 and 1197 ms to 74, 216 and 746 ms with the same iterations and objective.
+#
+# 0.29.0 is the current pin. If you ever need to develop against an unreleased
 # feral again, add an UNCOMMITTED `[patch.crates-io]` redirecting feral to the
 # git rev — e.g.
 #   [patch.crates-io]
 #   feral = { git = "https://github.com/jkitchin/feral.git", rev = "<sha>" }
 # Do NOT commit that patch (it re-introduces the publish blocker).
-feral = { version = "0.28.1" }
+feral = { version = "0.29.0" }
 # Dense linear algebra for the debugger's numerical rank diagnosis
 # (SVD of the active-constraint Jacobian). Pure-Rust, MIT; we pull only
 # the dense `std` core — no rayon/sparse/rand/npy.

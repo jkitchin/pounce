@@ -9,8 +9,8 @@
 //! tree, and each leaf sends that parent a 48 × 48 contribution block. The
 //! classic multifrontal scheme (`feral_early_assembly = off`) holds all 6,000
 //! blocks until the parent is assembled: 56.4 MB packed, on every
-//! factorization. `wide_parents` folds them into the parent's front as they
-//! arrive. Measured on arm64 macOS, the solve's peak live heap above its
+//! factorization. `wide_parents`, and `auto`, the default, fold them into the
+//! parent's front as they arrive. Measured on arm64 macOS, the solve's peak live heap above its
 //! inputs is 128.6 MB under `off` and 75.9 MB under `wide_parents`, with the
 //! same iterations and bit-identical `x`.
 
@@ -123,24 +123,31 @@ fn wide_parents_does_not_hold_every_contribution_block() {
     let _ = solve(&qp, EarlyAssembly::Off);
     let (off, off_peak) = solve(&qp, EarlyAssembly::Off);
     let (wide, wide_peak) = solve(&qp, EarlyAssembly::WideParents);
+    let (default, default_peak) = solve(&qp, FeralConfig::default().early_assembly);
 
     assert_eq!(off.status, QpStatus::Optimal);
-    assert_eq!(wide.status, QpStatus::Optimal);
-    // Factors are bit-identical, so the whole trajectory is.
-    assert_eq!(wide.iters, off.iters);
-    assert_eq!(wide.obj.to_bits(), off.obj.to_bits());
-    assert!(
-        wide.x
-            .iter()
-            .zip(&off.x)
-            .all(|(a, b)| a.to_bits() == b.to_bits())
-    );
-
     // Holding every leaf's block takes M · N(N+1)/2 f64s at the parent's
-    // assembly; `wide_parents` must save most of that.
+    // assembly; `wide_parents` must save most of that, and so must the
+    // default, which has to be `auto` for it.
     let held_blocks = M * N * (N + 1) / 2 * std::mem::size_of::<f64>();
-    assert!(
-        wide_peak + held_blocks / 2 < off_peak,
-        "peak above inputs: off {off_peak} B, wide_parents {wide_peak} B; blocks {held_blocks} B"
-    );
+    for (name, sol, peak) in [
+        ("wide_parents", wide, wide_peak),
+        ("default", default, default_peak),
+    ] {
+        assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+        // Factors are bit-identical, so the whole trajectory is.
+        assert_eq!(sol.iters, off.iters, "{name}");
+        assert_eq!(sol.obj.to_bits(), off.obj.to_bits(), "{name}");
+        assert!(
+            sol.x
+                .iter()
+                .zip(&off.x)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{name}"
+        );
+        assert!(
+            peak + held_blocks / 2 < off_peak,
+            "peak above inputs: off {off_peak} B, {name} {peak} B; blocks {held_blocks} B"
+        );
+    }
 }
