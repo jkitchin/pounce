@@ -51,6 +51,15 @@ def host_jit(fn):
     return call
 
 
+def trace_only(fn, *args):
+    """Trace ``fn`` without running it, for the errors it raises about shapes. A
+    function that is not traceable is left alone."""
+    try:
+        jax.eval_shape(fn, *args)
+    except _UNTRACEABLE:
+        pass
+
+
 def host_blocks(fun, bc):
     """Compiled exact Jacobian blocks of a collocation system.
 

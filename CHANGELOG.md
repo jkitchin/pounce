@@ -477,6 +477,13 @@ changes.
   `minimize` ran to its end and `find_minima` started its next solve. This covers
   `Problem.solve`, `Solver`, `minimize`, `find_minima` and `solve_nlp_batch`, and
   a `.nl` model that has an `intermediate` callback.
+- `solve_bvp` refuses a right-hand side of the wrong shape with a `ValueError`, as
+  SciPy does, and accepts a list of rows. One of shape `(1, m)` was taken for the
+  derivative of every state: `solve_bvp(..., adaptive=False)`,
+  `solve_bvp_constrained` and the JAX and PyTorch versions returned the solution of
+  another problem as converged. The other shapes gave an `IndexError` or a
+  broadcasting error. The JAX and PyTorch versions also check the number of
+  boundary conditions.
 - `$pounce_options` accepts spaces around the `=` and in a quoted value, as AMPL's
   own solvers do. `max_iter = 5` was ignored without a word. Words that form no
   `KEY=VALUE` pair are still ignored, now with a warning. On the command line,
