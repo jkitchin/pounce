@@ -19,6 +19,8 @@
 //! sparsity backend pooling (`share_structure=`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(target_os = "emscripten"))]
+use std::sync::mpsc::RecvTimeoutError;
 
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -48,6 +50,8 @@ use std::sync::Arc;
 use crate::nl_problem::PyNlProblem;
 use crate::option_values;
 use crate::problem::{PyProblem, extract_f64_vec, status_message};
+#[cfg(not(target_os = "emscripten"))]
+use crate::tnlp_bridge::SIGNAL_POLL;
 use crate::tnlp_bridge::{Interrupt, PyTnlp};
 
 /// Parallel callback batches currently running with the GIL released
@@ -91,6 +95,45 @@ impl Drop for CallbackBatchInFlight {
 /// where a nested `par_iter` would steal work that then waits for the GIL.
 pub(crate) fn python_eval_must_be_serial() -> bool {
     CALLBACK_BATCHES_IN_FLIGHT.load(Ordering::SeqCst) > 0 || rayon::current_thread_index().is_some()
+}
+
+/// Run a parallel `batch` with the GIL released and return its result.
+///
+/// The instances run on the Rayon pool, where Python never runs a signal
+/// handler, so nothing in the batch notices a Ctrl-C. The calling thread would
+/// only wait: it hands the batch to another thread, and looks for signals until
+/// that one is done. The batch has to watch `interrupt` itself.
+pub(crate) fn run_watched<R: Send>(
+    py: Python<'_>,
+    interrupt: &Interrupt,
+    batch: impl FnOnce() -> R + Send,
+) -> R {
+    // A batch started inside a callback of another one is on a pool worker,
+    // which must work on the batch: if every worker only waited, none would be
+    // left to run it. The outer batch looks for the signals.
+    #[cfg(not(target_os = "emscripten"))]
+    if rayon::current_thread_index().is_none() {
+        return py.allow_threads(|| {
+            std::thread::scope(|s| {
+                let (done, wait) = std::sync::mpsc::channel::<()>();
+                let worker = s.spawn(move || {
+                    // Dropped at the end, by a panic too, which ends the wait.
+                    let _done = done;
+                    batch()
+                });
+                while wait.recv_timeout(SIGNAL_POLL) == Err(RecvTimeoutError::Timeout) {
+                    // Not `poll_signals`: the instances call that too, and would
+                    // use up its turns on threads where it finds nothing.
+                    interrupt.look_for_signals();
+                }
+                worker
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            })
+        });
+    }
+    let _ = interrupt;
+    py.allow_threads(batch)
 }
 
 /// Options decoded from the user dict, in the three value classes the
@@ -461,13 +504,31 @@ pub fn solve_nlp_batch<'py>(
         .iter()
         .map(|p| p.borrow().equality_mask())
         .collect();
-    let tnlps: Vec<_> = problems.iter().map(|p| p.borrow().clone_tnlp()).collect();
+    // Nothing below runs Python code, which is what notices a Ctrl-C. A
+    // sequential batch runs on this thread and looks for signals itself; a
+    // parallel one is watched, and only reads the result.
+    let interrupt = Interrupt::default();
+    let tnlps: Vec<_> = problems
+        .iter()
+        .map(|p| {
+            let mut tnlp = p.borrow().clone_tnlp();
+            let interrupt = interrupt.clone();
+            tnlp.set_stop_check(move || {
+                if parallel {
+                    interrupt.is_set()
+                } else {
+                    interrupt.poll_signals()
+                }
+            });
+            tnlp
+        })
+        .collect();
     let warm_starts = warms.map(|w| decode_warms(py, w, &dims)).transpose()?;
 
     // The evaluators are native Rust (`NlTnlp: Send`) — no Python
     // callbacks — so the whole batch runs with the GIL released and
     // only plain-data results come back.
-    let results: Vec<NlpBatchResult> = py.allow_threads(move || {
+    let batch = move || -> Vec<NlpBatchResult> {
         let configure = |_i: usize, app: &mut IpoptApplication| {
             configure_worker(app, &opts, parallel, pool.as_ref())
         };
@@ -477,7 +538,13 @@ pub fn solve_nlp_batch<'py>(
             (true, Some(ws)) => solve_batch_par_warm(tnlps, ws, configure),
             (false, Some(ws)) => solve_batch_seq_warm(tnlps, ws, configure),
         }
-    });
+    };
+    let results = if parallel {
+        run_watched(py, &interrupt, batch)
+    } else {
+        py.allow_threads(batch)
+    };
+    interrupt.raise()?;
 
     results
         .iter()
@@ -625,7 +692,7 @@ pub fn solve_problem_batch<'py>(
     // the GIL and the count would only cost the walks their speed. If this
     // thread is itself a pool worker, the worker check covers it.
     let _in_flight = parallel.then(CallbackBatchInFlight::enter);
-    let results: Vec<NlpBatchResult> = py.allow_threads(move || {
+    let batch = move || -> Vec<NlpBatchResult> {
         let configure = |i: usize, app: &mut IpoptApplication| {
             configure_worker(app, &per_instance[i], parallel, pool.as_ref())
         };
@@ -635,7 +702,12 @@ pub fn solve_problem_batch<'py>(
             (true, Some(ws)) => solve_batch_par_warm(bridges, ws, configure),
             (false, Some(ws)) => solve_batch_seq_warm(bridges, ws, configure),
         }
-    });
+    };
+    let results = if parallel {
+        run_watched(py, &interrupt, batch)
+    } else {
+        py.allow_threads(batch)
+    };
     interrupt.raise()?;
 
     results

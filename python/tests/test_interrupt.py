@@ -1,13 +1,24 @@
-"""Ctrl-C (or ``sys.exit()``) inside a callback ends the solve.
+"""Ctrl-C (or ``sys.exit()``) ends the solve.
 
-Such an exception was taken for a failed evaluation: the line search backed off
-from the point, and the solve ran on to its end and returned a result.
+Inside a callback, such an exception was taken for a failed evaluation: the line
+search backed off from the point, and the solve ran on to its end and returned a
+result. Outside one, as in a parallel batch, nothing looked for the signal.
 """
+
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 import pounce
+
+DEB7 = (Path(__file__).resolve().parents[2]
+        / "crates" / "pounce-cli" / "tests" / "fixtures" / "deb7.nl")
 
 
 class Model:
@@ -139,3 +150,130 @@ def test_minimize_and_find_minima():
         pounce.find_minima(f, [0.5, 0.4], bounds=[(-2, 2)] * 2, n_minima=4,
                            method="multistart", seed=1)
     assert calls[0] == 200
+
+
+@pytest.fixture
+def alarm():
+    """``alarm(seconds)`` has a signal handler raise ``TimeoutError`` then."""
+    if not hasattr(signal, "setitimer"):
+        pytest.skip("no interval timer on this platform")
+
+    def handler(signum, frame):
+        raise TimeoutError("time is up")
+
+    old = signal.signal(signal.SIGALRM, handler)
+    yield lambda seconds: signal.setitimer(signal.ITIMER_REAL, seconds)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, old)
+
+
+@pytest.mark.skipif(not DEB7.exists(), reason="deb7.nl fixture missing")
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("wrap", [False, True], ids=["NlProblem", "Problem(nl)"])
+def test_signal_ends_a_batch_that_runs_no_python(alarm, wrap, parallel):
+    """Nothing in such a batch notices a signal by itself: the exception used to
+    wait for the last instance."""
+    nl = pounce.read_nl(str(DEB7))
+    x0 = np.asarray(nl.x0)
+    problems = [nl.variant(x0=x0 * (1 + 1e-4 * i)) for i in range(80)]
+    x0s = None
+    if wrap:
+        problems, x0s = [pounce.Problem(p) for p in problems], [x0] * 80
+    alarm(0.2)
+    start = time.perf_counter()
+    with pytest.raises(TimeoutError, match="time is up"):
+        pounce.solve_nlp_batch(problems, x0s, {"max_iter": 300}, parallel=parallel)
+    # The whole batch takes several times this long on four cores.
+    assert time.perf_counter() - start < 3
+
+
+def test_signal_ends_a_parallel_batch_of_callbacks(alarm):
+    """The callbacks run on other threads, where Python runs no handler."""
+
+    class Slow(Model):
+        def objective(self, x):
+            time.sleep(0.2)
+            return super().objective(x)
+
+    alarm(0.3)
+    start = time.perf_counter()
+    with pytest.raises(TimeoutError, match="time is up"):
+        pounce.solve_nlp_batch([_problem(Slow("none", None)) for _ in range(3)], [X0] * 3)
+    # At 20 or more objective calls, one instance alone takes longer.
+    assert time.perf_counter() - start < 2.5
+
+
+def _convex(kind):
+    """A convex solve of ``kind`` that takes seconds. It gets models that are
+    built already: while Python builds one, a signal is noticed anyway."""
+    from pounce.qp import _build
+    rng = np.random.default_rng(0)
+
+    def model(n, m):
+        return _build(np.eye(n), rng.normal(size=n), None, None,
+                      rng.normal(size=(m, n)), 0.1 + rng.random(m), None, None)
+
+    rust = pounce._pounce
+    if kind == "ipm":
+        prob = model(900, 1200)
+        return lambda: rust.solve_qp(prob)
+    if kind == "active-set":
+        prob = model(300, 500)
+        return lambda: rust.solve_qp(prob, method="active-set")
+    if kind == "socp":
+        prob = model(900, 1200)
+        return lambda: rust.solve_socp(prob, [("nonneg", 1195), ("soc", 5)])
+    problems = [model(120, 160) for _ in range(8)] * 60
+    if kind == "batch":
+        return lambda: rust.solve_qp_batch(problems)
+    cs = [rng.normal(size=120) for _ in range(480)]
+    return lambda: rust.solve_qp_multi_rhs(problems[0], cs)
+
+
+@pytest.mark.filterwarnings("ignore:a large dense")
+@pytest.mark.parametrize("kind", ["ipm", "active-set", "socp", "batch", "multi_rhs"])
+def test_signal_ends_a_convex_solve(alarm, kind):
+    solve = _convex(kind)
+    alarm(0.2)
+    start = time.perf_counter()
+    with pytest.raises(TimeoutError, match="time is up"):
+        solve()
+    assert time.perf_counter() - start < 2.5
+
+
+def test_a_handler_that_returns_leaves_the_batch_alone(alarm):
+    ticks = []
+    signal.signal(signal.SIGALRM, lambda signum, frame: ticks.append(signum))
+    models = [Model("none", None) for _ in range(3)]
+    for m in models:
+        slow = m.gradient
+        m.gradient = lambda x, slow=slow: (time.sleep(0.02), slow(x))[1]
+    signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
+    results = pounce.solve_nlp_batch([_problem(m) for m in models], [X0] * 3)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    assert ticks and [info["status"] for _, info in results] == [0, 0, 0]
+
+
+def test_batch_inside_a_callback_of_a_batch():
+    """The inner batch starts on a worker of the pool it runs on. If that worker
+    only waited for it, as the main thread does, none might be left to run it."""
+    code = """
+import numpy as np, pounce
+
+class Quad:
+    def objective(self, x): return float(np.sum((x - 1) ** 2))
+    def gradient(self, x): return 2 * (x - 1)
+
+def solve(obj, k):
+    return pounce.solve_nlp_batch(
+        [pounce.Problem(2, 0, obj) for _ in range(k)], [np.zeros(2)] * k)
+
+class Outer(Quad):
+    def objective(self, x):
+        assert all(info["status"] == 0 for _, info in solve(Quad(), 3))
+        return super().objective(x)
+
+assert all(info["status"] == 0 for _, info in solve(Outer(), 4))
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60,
+                   env={**os.environ, "RAYON_NUM_THREADS": "2"})

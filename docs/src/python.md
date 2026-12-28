@@ -777,6 +777,11 @@ large instances. For the batch, `print_level` defaults to 0 (N workers
 interleaving iteration tables is noise); pass an explicit
 `print_level` to override.
 
+Ctrl-C ends the whole batch: every running instance stops at its next
+iteration, the others do not start, and `KeyboardInterrupt` is raised instead of
+any result. The same goes for whatever a signal handler of your own raises, a
+timeout for example.
+
 **Warm-start chaining (MPC / B&B).** Feed one batch's results into the
 next solve of a nearby batch:
 

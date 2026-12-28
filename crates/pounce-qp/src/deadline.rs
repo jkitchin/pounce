@@ -184,12 +184,13 @@ pub(crate) fn wall_deadline() -> Option<Instant> {
     DEADLINE.with(Cell::get)
 }
 
-/// The wall-clock deadline has passed.
+/// The wall-clock deadline has passed, or the caller asked to stop
+/// ([`crate::stop_check`]).
 pub(crate) fn time_passed() -> bool {
     DEADLINE.with(|slot| {
         slot.get()
             .is_some_and(|deadline| Instant::now() >= deadline)
-    })
+    }) || crate::stop_check::stop_requested()
 }
 
 /// The working-set change budget is used up.

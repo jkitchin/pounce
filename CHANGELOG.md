@@ -475,8 +475,14 @@ changes.
   the solve ends and the exception is raised. The solver used to take the
   exception for a failed evaluation, back off from the point and go on, so that
   `minimize` ran to its end and `find_minima` started its next solve. This covers
-  `Problem.solve`, `Solver`, `minimize`, `find_minima` and `solve_nlp_batch`, and
-  a `.nl` model that has an `intermediate` callback.
+  `Problem.solve`, `Solver`, `minimize`, `find_minima` and `solve_nlp_batch`.
+- Ctrl-C also stops a solve that runs no Python code on the main thread, which
+  used to finish first: a parallel `solve_nlp_batch`, any solve of an `NlProblem`,
+  and the convex solvers (`solve_qp`, `solve_qp_batch`, `solve_qp_multi_rhs`,
+  `solve_socp`, `sos_minimize`, `QpFactorization` and `QpSensitivity`). An
+  exception that a signal handler raises, such as a timeout, ends the solve in the
+  same way. In Rust, `pounce_convex::with_stop_check` ends convex solves from
+  outside, and `NlTnlp::set_stop_check` those of a `.nl` model.
 - `solve_bvp` refuses a right-hand side of the wrong shape with a `ValueError`, as
   SciPy does, and accepts a list of rows. One of shape `(1, m)` was taken for the
   derivative of every state: `solve_bvp(..., adaptive=False)`,

@@ -34,12 +34,14 @@ pub(crate) fn with_deadline<T>(limit: Option<Duration>, f: impl FnOnce() -> T) -
     })
 }
 
+/// The deadline has passed, or the caller asked to stop
+/// ([`pounce_qp::stop_check`], which the active-set solver asks as well).
 #[inline]
 pub(crate) fn expired() -> bool {
     DEADLINE.with(|slot| {
         slot.get()
             .is_some_and(|deadline| Instant::now() >= deadline)
-    })
+    }) || pounce_qp::stop_check::stop_requested()
 }
 
 pub(crate) fn remaining() -> Option<Duration> {
