@@ -78,6 +78,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use pounce_common::exception::SolverException;
@@ -1320,6 +1321,45 @@ impl PresolveTnlp {
             );
         }
         Some(out)
+    }
+
+    /// Phase 0 takes a variable the model itself fixed (`x_l == x_u`) as a
+    /// constant, so a row it drops can still touch one. The solver never saw
+    /// that row: the reduced cost it reports there lacks the row's `Jᵀλ`.
+    /// Every other variable of a dropped row is one of a frame's `fixed_vars`,
+    /// whose stationarity went into the λ themselves.
+    fn charge_dropped_rows_to_fixed_variables(
+        &self,
+        frames: &[reduction_frame::ReductionFrame],
+        lambda_full: &[Number],
+        (irow, jcol, values, one_based): (&[Index], &[Index], &[Number], bool),
+        z_l: &mut [Number],
+        z_u: &mut [Number],
+    ) {
+        let s = self.state.as_ref().expect("inited");
+        let mut dropped = vec![false; lambda_full.len()];
+        for &r in frames.iter().flat_map(|f| &f.dropped_rows) {
+            dropped[r] = true;
+        }
+        let mut eliminated = vec![false; z_l.len()];
+        for &i in frames.iter().flat_map(|f| &f.fixed_vars) {
+            eliminated[i] = true;
+        }
+        let base = Index::from(one_based);
+        let mut charge: BTreeMap<usize, Number> = BTreeMap::new();
+        for ((&i, &j), &v) in irow.iter().zip(jcol).zip(values) {
+            let (i, j) = ((i - base) as usize, (j - base) as usize);
+            if dropped[i] && !eliminated[j] && s.decl_x_l[j] == s.decl_x_u[j] {
+                *charge.entry(j).or_default() += v * lambda_full[i];
+            }
+        }
+        for (j, d) in charge {
+            let reduced_cost = z_l[j] - z_u[j] + d;
+            if reduced_cost.is_finite() {
+                z_l[j] = reduced_cost.max(0.0);
+                z_u[j] = (-reduced_cost).max(0.0);
+            }
+        }
     }
 
     /// The original problem's duals when the solver handed back the warm
@@ -2889,7 +2929,7 @@ impl TNLP for PresolveTnlp {
         // `recover_dropped_multipliers` folds the entire stationarity residual
         // into λ under the documented assumption `z_l = z_u = 0` there, so
         // forwarding the IPM's clamp multipliers unchanged would double-count
-        // that contribution and break `∇f − Jᵀλ − z_l + z_u = 0`.
+        // that contribution and break `∇f + Jᵀλ − z_l + z_u = 0`.
         let mut z_l_full = sol.z_l.to_vec();
         let mut z_u_full = sol.z_u.to_vec();
         if !frames.is_empty() && m_inner > 0 {
@@ -2962,15 +3002,19 @@ impl TNLP for PresolveTnlp {
                     }
                 }
                 for frame in &frames {
+                    // The frame solves `∇f − Jᵀλ = 0`. The multipliers here are
+                    // those of `∇f + Jᵀλ − z_l + z_u = 0`, so they change sign
+                    // on the way in and on the way out.
+                    let minus_lambda: Vec<Number> = lambda_full.iter().map(|l| -l).collect();
                     if let Ok(lam_dropped) = frame.recover_dropped_multipliers_cols(
                         &grad_f,
                         &jac_cols,
                         n_cols,
                         &orig_to_compact,
-                        &lambda_full,
+                        &minus_lambda,
                     ) {
                         for (idx, &r) in frame.dropped_rows.iter().enumerate() {
-                            lambda_full[r] = lam_dropped[idx];
+                            lambda_full[r] = -lam_dropped[idx];
                         }
                         // The recovered λ now carries this frame's fixed-var
                         // stationarity; drop the IPM's clamp multipliers there.
@@ -2984,6 +3028,13 @@ impl TNLP for PresolveTnlp {
                         }
                     }
                 }
+                self.charge_dropped_rows_to_fixed_variables(
+                    &frames,
+                    &lambda_full,
+                    (&jac_irow_inner, &jac_jcol_inner, &jac_values, one_based),
+                    &mut z_l_full,
+                    &mut z_u_full,
+                );
             }
         }
         let lambda_lifted = lambda_full.clone();
@@ -3943,7 +3994,7 @@ mod tests {
     /// documented assumption `z_l = z_u = 0` at those variables; if
     /// `finalize_solution` forwards the clamp multipliers unchanged the
     /// contribution is double-counted and the reported point violates
-    /// `∇f − Jᵀλ − z_l + z_u = 0`. The fix zeros `z_l`/`z_u` at every
+    /// `∇f + Jᵀλ − z_l + z_u = 0`. The fix zeros `z_l`/`z_u` at every
     /// frame's `fixed_vars` once their λ has been recovered.
     #[test]
     fn phase0_finalize_zeroes_bound_multipliers_at_fixed_vars() {
@@ -4016,6 +4067,152 @@ mod tests {
             vec![0.0, 0.0],
             "z_u must be zeroed at aux-fixed vars (H10)"
         );
+    }
+
+    /// `min (x0-1)^2 + (x1-2)^2 + (x3-2)^2 + x2^2/4  s.t.  2 x0 + x2 = 2`, `x2`
+    /// fixed at 1 by its bounds, with `x0 + x1 + x3 = 1.5` as a second row where
+    /// `coupled`: one row for two free variables, which stays.
+    /// Records `(lambda, z_l, z_u)` as handed back.
+    struct ObjectiveCoupledRow {
+        coupled: bool,
+        rec: Rc<RefCell<Option<[Vec<Number>; 3]>>>,
+    }
+    impl TNLP for ObjectiveCoupledRow {
+        fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+            Some(NlpInfo {
+                n: 4,
+                m: if self.coupled { 2 } else { 1 },
+                nnz_jac_g: if self.coupled { 5 } else { 2 },
+                nnz_h_lag: 4,
+                index_style: IndexStyle::C,
+            })
+        }
+        fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+            b.x_l.copy_from_slice(&[-1e19, -1e19, 1.0, -1e19]);
+            b.x_u.copy_from_slice(&[1e19, 1e19, 1.0, 1e19]);
+            b.g_l[0] = 2.0;
+            b.g_u[0] = 2.0;
+            if self.coupled {
+                b.g_l[1] = 1.5;
+                b.g_u[1] = 1.5;
+            }
+            true
+        }
+        fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+            if sp.init_x {
+                sp.x.fill(0.0);
+            }
+            true
+        }
+        fn eval_f(&mut self, x: &[Number], _new_x: bool) -> Option<Number> {
+            let q = |x: Number, at: Number| (x - at) * (x - at);
+            Some(q(x[0], 1.0) + q(x[1], 2.0) + q(x[3], 2.0) + 0.25 * x[2] * x[2])
+        }
+        fn eval_grad_f(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+            for (g, (x, at)) in g.iter_mut().zip(x.iter().zip([1.0, 2.0, 0.0, 2.0])) {
+                *g = 2.0 * (x - at);
+            }
+            g[2] *= 0.25;
+            true
+        }
+        fn eval_g(&mut self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+            g[0] = 2.0 * x[0] + x[2];
+            if self.coupled {
+                g[1] = x[0] + x[1] + x[3];
+            }
+            true
+        }
+        fn eval_jac_g(
+            &mut self,
+            _x: Option<&[Number]>,
+            _new_x: bool,
+            mode: SparsityRequest<'_>,
+        ) -> bool {
+            let nnz = if self.coupled { 5 } else { 2 };
+            match mode {
+                SparsityRequest::Structure { irow, jcol } => {
+                    irow.copy_from_slice(&[0, 0, 1, 1, 1][..nnz]);
+                    jcol.copy_from_slice(&[0, 2, 0, 1, 3][..nnz]);
+                }
+                SparsityRequest::Values { values } => {
+                    values.copy_from_slice(&[2.0, 1.0, 1.0, 1.0, 1.0][..nnz]);
+                }
+            }
+            true
+        }
+        fn get_constraints_linearity(&mut self, types: &mut [Linearity]) -> bool {
+            types.fill(Linearity::Linear);
+            true
+        }
+        fn finalize_solution(&mut self, sol: Solution<'_>, _d: &IpoptData, _q: &IpoptCq) {
+            *self.rec.borrow_mut() =
+                Some([sol.lambda.to_vec(), sol.z_l.to_vec(), sol.z_u.to_vec()]);
+        }
+    }
+
+    /// Where the objective reaches an eliminated block, the point handed back
+    /// satisfies the solver's own stationarity, `∇f + Jᵀλ − z_l + z_u = 0`, in
+    /// every variable. The row's multiplier came back for `∇f − Jᵀλ = 0`: of
+    /// the wrong sign with no other row, and of the wrong size with a kept one.
+    /// The reduced cost of a variable the model fixes lacked the row's
+    /// multiplier. A block the objective does not reach has multipliers of 0,
+    /// so `safe` coupling never showed either.
+    #[test]
+    fn phase0_recovers_the_duals_of_an_objective_coupled_block() {
+        for (coupled, x, lambda, want) in [
+            // -1 + 2 l0 = 0;  z2 = 0.5 + l0
+            (
+                false,
+                [0.5, 2.0, 1.0, 2.0],
+                vec![],
+                [vec![0.5], vec![0.0, 0.0, 1.0, 0.0], vec![0.0; 4]],
+            ),
+            // -3 + l1 = 0;  -1 + 2 l0 + l1 = 0;  z2 = 0.5 + l0, now an upper one
+            (
+                true,
+                [0.5, 0.5, 1.0, 0.5],
+                vec![3.0],
+                [vec![-1.0, 3.0], vec![0.0; 4], vec![0.0, 0.0, 0.5, 0.0]],
+            ),
+        ] {
+            let rec = Rc::new(RefCell::new(None));
+            let inner: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(ObjectiveCoupledRow {
+                coupled,
+                rec: Rc::clone(&rec),
+            }));
+            let mut wrapped = PresolveTnlp::new(
+                inner,
+                PresolveOptions {
+                    enabled: true,
+                    auxiliary: true,
+                    auxiliary_coupling: AuxiliaryCouplingPolicy::Aggressive,
+                    ..PresolveOptions::defaults()
+                },
+            );
+            let info = wrapped.get_nlp_info().expect("init ok");
+            assert_eq!(info.m as usize, lambda.len(), "Phase 0 dropped row 0");
+            wrapped.finalize_solution(
+                Solution {
+                    status: pounce_nlp::alg_types::SolverReturn::Success,
+                    x: &x,
+                    // The reduced cost of the fixed `x2` in the reduced model.
+                    z_l: &[0.0, 0.0, 0.5, 0.0],
+                    z_u: &[0.0; 4],
+                    g: &vec![1.5; lambda.len()],
+                    lambda: &lambda,
+                    obj_value: 0.0,
+                },
+                &IpoptData::default(),
+                &IpoptCq::default(),
+            );
+            let got = rec.borrow().clone().expect("inner finalize ran");
+            for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+                assert!(
+                    (g - w).abs() < 1e-12,
+                    "coupled={coupled}: {got:?}, want {want:?}"
+                );
+            }
+        }
     }
 
     /// min x^2 s.t. x + y = 3, x/y in [0, 5]. The row tightens both
