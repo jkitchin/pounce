@@ -1750,7 +1750,7 @@ marks every fallback.
 
 ## MPCC: what the schedule costs as a second opinion
 
-*Measured against `4f5e1766`, the last build whose default continuation was
+*Measured against `4f5e1760`, the last build whose default continuation was
 `coupled` alone. Recorded 2026-12-28.*
 
 **Scope.** Models with declared pairs under the default
