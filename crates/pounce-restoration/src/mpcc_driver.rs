@@ -1213,9 +1213,13 @@ fn solve_mpcc_on_run_clock(
     //
     // Kept only if it converged with every product in tolerance, tightened the
     // residual and certifies as a tight answer; `keep_finish` then applies the
-    // objective test every finish passes. Tried only from a point that is
-    // itself a tight answer: at a weakly stationary one the smaller side is no
-    // evidence of the right branch.
+    // objective test every finish passes. One that test would drop is refused
+    // here, so that the exact product still gets its turn (MacMPEC
+    // `bem-milanc30-s`: the branch ends 0.3% worse, the exact product does
+    // not), unless the two agree within the relaxed point's own gap: near a
+    // zero objective that is noise, and no reason for another solve. Tried only
+    // from a point that is itself a tight answer: at a weakly stationary one
+    // the smaller side is no evidence of the right branch.
     let branch_finish = |app: &mut IpoptApplication,
                          stage: MpccStage,
                          relaxed: &Captured,
@@ -1241,9 +1245,15 @@ fn solve_mpcc_on_run_clock(
         if halted() {
             return BranchFinish::NotTried;
         }
+        let worse = |c: &Captured| {
+            let (f, f_relaxed) = (min_obj(c), min_obj(relaxed));
+            finish_drifted(f, f_relaxed, relaxed.slack)
+                && !answers_agree(f, f_relaxed, relaxed.slack, relaxed.gap)
+        };
         if accepts(c.status, c.max_abs_product, tol)
             && residual(&c.x).is_some_and(|(r, _)| polish_tightened(r, r_old, solver_tol))
             && tight(&c.x)
+            && !worse(&c)
         {
             BranchFinish::Answered(Box::new(c))
         } else if c.status == ApplicationReturnStatus::MaximumIterationsExceeded {
