@@ -2735,14 +2735,22 @@ fn a_certificate_is_read_in_the_units_of_the_model() {
 /// * before any, it reports the time limit and no answer;
 /// * no solve starts after the one that ran out.
 ///
+/// The fourth arm is a model whose pair is settled at `τ = 1` already
+/// (`min (x - 1)^2 + (y + 1)^2`, `0 <= x ⟂ y >= 0`: the relaxation's answer
+/// has `y = 0`), so that a limit landing in the coupled solve itself has a
+/// point to keep. On `qpec_small` the only one before it has a product near 1.
+///
 /// The user's own stop in the same place still ends the run with nothing
 /// (`a_stop_anywhere_in_the_ladder_ends_it`).
 #[test]
 fn a_time_limit_keeps_the_converged_relaxation_it_lands_after() {
-    let solve = |opts: &str, nap: Option<(usize, u64)>, limit: Option<Number>| {
+    let settled = || qpec_linked([1.0, -1.0], [2.0, 2.0], [1.0, 0.0], -1.0);
+    let small = || (qpec_small([0.0, 0.5, 0.5], Rc::default()), qpec_pairs());
+    let solve = |arm: &str, opts: &str, nap: Option<(usize, u64)>, limit: Option<Number>| {
         let starts = Rc::new(RefCell::new(Vec::new()));
+        let (inner, pairs) = if arm == "settled" { settled() } else { small() };
         let model = Stopping {
-            inner: qpec_small([0.0, 0.5, 0.5], Rc::default()),
+            inner,
             calls: Rc::default(),
             stop_at: usize::MAX,
             once: false,
@@ -2757,7 +2765,7 @@ fn a_time_limit_keeps_the_converged_relaxation_it_lands_after() {
                 .unwrap();
         }
         let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
-        let out = solve_mpcc(&mut app, tnlp, qpec_pairs(), &mut |_| {}).unwrap();
+        let out = solve_mpcc(&mut app, tnlp, pairs, &mut |_| {}).unwrap();
         let starts = starts.borrow().clone();
         (out, starts)
     };
@@ -2767,8 +2775,9 @@ fn a_time_limit_keeps_the_converged_relaxation_it_lands_after() {
         ("coupled", continuation),
         ("schedule", &schedule),
         ("exact", "complementarity_strategy exact\n"),
+        ("settled", continuation),
     ] {
-        let (free, starts) = solve(opts, None, None);
+        let (free, starts) = solve(arm, opts, None, None);
         // At least one pass per solve (a solve can take a second pass inside
         // it), so every solve is landed in.
         assert!(
@@ -2778,7 +2787,7 @@ fn a_time_limit_keeps_the_converged_relaxation_it_lands_after() {
         );
         let (mut answered, mut empty) = (0, 0);
         for first_call in &starts {
-            let (out, _) = solve(opts, Some((*first_call, 400)), Some(0.3));
+            let (out, _) = solve(arm, opts, Some((*first_call, 400)), Some(0.3));
             let ctx = format!("{arm}, limit at callback {first_call}: {:?}", out.solves);
             let k = out.solves.len() - 1;
             if out.solves[k].status != ApplicationReturnStatus::MaximumWallTimeExceeded {
