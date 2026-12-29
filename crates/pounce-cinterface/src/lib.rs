@@ -2902,7 +2902,7 @@ pub struct PounceComplementaritySolve {
     pub iterations: Index,
     pub max_abs_product: Number,
     pub seconds: Number,
-    /// Appended after 0.24.1 (gh#1481): see `MIN_SIZE` below.
+    /// Appended after 0.25.0 (gh#1481): see `MIN_SIZE` below.
     pub objective: Number,
 }
 

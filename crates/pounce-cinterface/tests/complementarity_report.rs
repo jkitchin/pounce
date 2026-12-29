@@ -19,7 +19,7 @@
 //!    the block, less the wall-clock `seconds`, must equal the one Python's
 //!    `Problem.solve(report_path=...)` wrote for the same model, start and
 //!    options. `common/cc_python_report_blocks.json` holds those blocks
-//!    (Python 0.24.1 extension built from this tree, `seconds` removed;
+//!    (Python 0.25.0 extension built from this tree, `seconds` removed;
 //!    Python's `"full"` and `"summary"` blocks were identical). The CLI
 //!    writes the block through the same `report_info()`; its trajectory on
 //!    `qpec_small.nl` differs (159 iterations against 158, S1-I5), which is

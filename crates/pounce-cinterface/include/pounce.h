@@ -1253,7 +1253,7 @@ typedef struct {
     ipnumber seconds;
     /** The declared model's objective at its point (not the relaxation's
      *  or the penalty's); NaN when it returned no point or the model does
-     *  not evaluate there. Appended after 0.24.1. */
+     *  not evaluate there. Appended after 0.25.0. */
     ipnumber objective;
 } PounceComplementaritySolve;
 

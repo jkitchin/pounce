@@ -22,7 +22,7 @@ expected = [
 # Older release headers do not declare these optional extension types.
 header = read(joinpath(include_dir, "pounce.h"), String)
 if occursin("PounceComplementarityStats", header)
-    # PounceComplementaritySolve grew `objective` after 0.24.1: against an
+    # PounceComplementaritySolve grew `objective` after 0.25.0: against an
     # older header its declared fields must match, and its sizeof is where the
     # appended field begins (the growth rule, as for PounceQpCertificate below).
     solve = match(r"ipindex\s+relaxed;.*?\}\s*PounceComplementaritySolve;"s, header)

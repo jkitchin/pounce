@@ -228,7 +228,7 @@ struct _CComplementaritySolve
     iterations::Cint
     max_abs_product::Cdouble
     seconds::Cdouble
-    # Appended after 0.24.1. A native without it writes only the fields above
+    # Appended after 0.25.0. A native without it writes only the fields above
     # (the extensible-struct growth rule), so it keeps the NaN
     # `_sized_complementarity_solve` gives it.
     objective::Cdouble

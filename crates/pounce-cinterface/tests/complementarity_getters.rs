@@ -27,7 +27,7 @@
 //!
 //! Every value is held, to the bit, against Python's `info["complementarity"]`
 //! for the same model, start and options (`pounce.Problem(complementarity=)`
-//! on the same callbacks; regenerated on 0.24.1 for gh#1481 and gh#1482). The `PY_*` constants
+//! on the same callbacks; regenerated on 0.25.0 for gh#1481 and gh#1482). The `PY_*` constants
 //! were generated from it; the callback frontends share the driver, so they
 //! agree exactly (S1-I5 measured the same for the solve itself). Seconds
 //! are wall time and are only checked to be finite and non-negative.
