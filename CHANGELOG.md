@@ -14,6 +14,16 @@ changes.
   report has its `objective`, and `PounceComplementaritySolve` in the C API
   (`ComplementaritySolve` in Pounce.jl) has the same field. It is what shows
   that one formulation found a better point than another.
+- A registered `LinearSolverProvider` can solve the QPs of the active-set phases
+  too (gh#1483): `crossover=yes`, `ipm_sqp_handover=yes` and
+  `algorithm=active-set-sqp`. It returns a `QpSolver` from the new optional
+  method `qp_solver`; without one, POUNCE's active-set solver on FERAL is used
+  as before. The solver is offered the variable and row maps of an
+  `sqp_qp_presolve` reduction before it gets the reduced QP and can decline
+  it, and it can ask for cold QPs as they are, without POUNCE's
+  interior-point seed.
+- `algorithm=active-set-sqp` publishes the KKT layout and the integer metadata
+  to a registered provider, as the interior point does (gh#1483).
 
 ### Changed
 - **Models with complementarity pairs reach better local optima by default**
@@ -27,6 +37,9 @@ changes.
   in 22% fewer iterations. On MacMPEC 3 answers are better and none worse. A
   model the second route does not help can take longer: CALIPSO's rocket goes
   from 13 s to 21 s.
+- `ParametricActiveSetSolver::caller_cache_mut` is removed from `pounce-qp`
+  (gh#1483). It held the SQP's presolve plan, which the SQP now keeps itself,
+  so that it works with any `QpSolver`.
 
 ### Fixed
 - A time limit no longer throws away the answer to a model with
@@ -46,6 +59,15 @@ changes.
   second-opinion ladder, a convex fallback or a `--minima` search makes
   several, and `statistics.total_wallclock_time_secs` times only the reported
   one.
+- `algorithm=active-set-sqp` solves its QPs with the `linear_solver=custom`
+  library, as the documentation said. They ran on FERAL. A library that does
+  not report inertia (`provides_inertia`) is not used for them, since without
+  it an active-set method can stop at a saddle point and report it as optimal:
+  they stay on FERAL, now with a warning. Every new matrix pattern goes to a
+  new instance of the library, as `pounce.h` promises.
+- With `sqp_qp_presolve=yes`, crossover and `ipm_sqp_handover` no longer hand
+  the active-set run the presolve plan of a first QP whose reduced solve
+  failed. The SQP already dropped such a plan between its own step QPs.
 
 ## [0.25.0] - 2026-12-28
 

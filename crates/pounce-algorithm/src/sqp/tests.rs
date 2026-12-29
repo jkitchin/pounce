@@ -11,6 +11,7 @@ use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
 use crate::sqp::result::{SqpError, SqpStatus};
 use crate::sqp::sqp_alg::SqpAlgorithm;
+use crate::sqp::step_qp_solver::StepQpSolver;
 use pounce_common::types::{Index, NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linalg::dense_vector::{DenseVector, DenseVectorSpace};
 use pounce_linalg::expansion_matrix::{ExpansionMatrix, ExpansionMatrixSpace};
@@ -1857,6 +1858,165 @@ fn issue_1206_step4_starts_from_the_step3_working_set() {
     );
 }
 
+/// `min ½(x₂ − 1)² + ¼x₂⁴  s.t.  2e6 x₁ − x₀ = 0,  x₁ − 4e-6 x₂ = 0`, on which
+/// a replayed presolve plan and a fresh one differ at the same point. A fresh
+/// one reaches row 0 first, finds its pivots too far apart and skips it, then
+/// eliminates `x₁` by row 1: `x₀` and `x₂` survive. A replay of that plan
+/// starts with row 1, after which row 0 is `8 x₂ − x₀ = 0` and qualifies:
+/// only `x₂` survives. The quartic keeps step 3's point (`x₂ = 1`) from being
+/// accepted, so step 4 runs.
+struct PlanGrowsOnReplayNlp;
+
+impl SqpProblemSpec for PlanGrowsOnReplayNlp {
+    fn n(&self) -> usize {
+        3
+    }
+    fn m(&self) -> usize {
+        2
+    }
+    fn x_init(&self) -> Vec<f64> {
+        vec![0.0; 3]
+    }
+    fn variable_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+        (vec![NLP_LOWER_BOUND_INF; 3], vec![NLP_UPPER_BOUND_INF; 3])
+    }
+    fn constraint_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+        (vec![0.0; 2], vec![0.0; 2])
+    }
+    fn eval_f(&mut self, x: &[f64]) -> f64 {
+        0.5 * (x[2] - 1.0).powi(2) + 0.25 * x[2].powi(4)
+    }
+    fn eval_grad_f(&mut self, x: &[f64]) -> Vec<f64> {
+        vec![0.0, 0.0, x[2] - 1.0 + x[2].powi(3)]
+    }
+    fn eval_c(&mut self, x: &[f64]) -> Vec<f64> {
+        vec![2e6 * x[1] - x[0], x[1] - 4e-6 * x[2]]
+    }
+    fn eval_jac_c(&mut self, _x: &[f64]) -> Triplet {
+        Triplet {
+            n_rows: 2,
+            n_cols: 3,
+            irow: vec![1, 1, 2, 2],
+            jcol: vec![1, 2, 2, 3],
+            vals: vec![-1.0, 2e6, 1.0, -4e-6],
+        }
+    }
+    fn eval_hess_lag(&mut self, x: &[f64], _lambda_g: &[f64]) -> Triplet {
+        Triplet {
+            n_rows: 3,
+            n_cols: 3,
+            irow: vec![3],
+            jcol: vec![3],
+            vals: vec![1.0 + 3.0 * x[2] * x[2]],
+        }
+    }
+}
+
+/// Step 4 replays the presolve plan of step 3's QP only if that QP's reduced
+/// solve was kept, which is the SQP's own rule from one step QP to the next.
+/// One that fell back to the unreduced QP leaves no plan, and step 4 plans
+/// afresh.
+#[test]
+fn step4_replays_the_step3_plan_only_if_its_solve_was_kept() {
+    use crate::crossover::{CrossoverOptions, CrossoverPhase, CrossoverSeed};
+    use pounce_qp::{QpError, QpProblem, QpReduction, QpSolution, QpWarmStart, WorkingSet};
+
+    /// POUNCE's solver, logging the survivors of every reduction it is given
+    /// and, if asked, failing every solve of the first one.
+    struct Logged {
+        inner: ParametricActiveSetSolver,
+        fail_first: bool,
+        reduced: bool,
+        survivors: Rc<RefCell<Vec<Vec<usize>>>>,
+    }
+    impl Logged {
+        fn check(&self) -> Result<(), QpError> {
+            if self.fail_first && self.reduced && self.survivors.borrow().len() == 1 {
+                return Err(QpError::LinearSolverFailure("told to fail".into()));
+            }
+            Ok(())
+        }
+    }
+    impl QpSolver for Logged {
+        fn solve(
+            &mut self,
+            qp: &QpProblem,
+            ws: Option<&QpWarmStart>,
+            opts: &QpOptions,
+        ) -> Result<QpSolution, QpError> {
+            self.check()?;
+            self.inner.solve(qp, ws, opts)
+        }
+        fn solve_parametric(
+            &mut self,
+            qp_prev: &QpProblem,
+            sol_prev: &QpSolution,
+            qp_new: &QpProblem,
+            opts: &QpOptions,
+        ) -> Result<QpSolution, QpError> {
+            self.inner.solve_parametric(qp_prev, sol_prev, qp_new, opts)
+        }
+        fn solve_with_working_set(
+            &mut self,
+            qp: &QpProblem,
+            working: &WorkingSet,
+            opts: &QpOptions,
+        ) -> Result<QpSolution, QpError> {
+            self.check()?;
+            self.inner.solve_with_working_set(qp, working, opts)
+        }
+        fn begin_presolved(&mut self, r: &QpReduction<'_>) -> bool {
+            self.survivors.borrow_mut().push(r.survivors.to_vec());
+            self.reduced = true;
+            true
+        }
+        fn end_presolved(&mut self) {
+            self.reduced = false;
+        }
+    }
+
+    let feral =
+        || ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+    for (fail_first, step4) in [(false, vec![2]), (true, vec![0, 2])] {
+        let survivors = Rc::new(RefCell::new(Vec::new()));
+        let solver: Box<dyn QpSolver> = Box::new(Logged {
+            inner: feral(),
+            fail_first,
+            reduced: false,
+            survivors: Rc::clone(&survivors),
+        });
+        let (report, accepted) = crate::crossover::run_with_qp_solver(
+            &mut PlanGrowsOnReplayNlp,
+            &CrossoverSeed {
+                x: vec![0.0; 3],
+                lambda_g: vec![0.0; 2],
+                lambda_x: vec![0.0; 3],
+            },
+            &CrossoverOptions {
+                enabled: true,
+                ..CrossoverOptions::default()
+            },
+            &SqpOptions {
+                qp_presolve: true,
+                ..SqpOptions::default()
+            },
+            &QpOptions::sqp_subproblem(),
+            || solver.into(),
+            |o| Some(SqpAlgorithm::new(feral(), o)),
+        );
+        let eqp = report.eqp.as_ref().expect("step 3 ran");
+        assert_eq!(eqp.outcome, Ok(QpStatus::Optimal), "{report:?}");
+        assert_eq!(report.phase, Some(CrossoverPhase::ActiveSet), "{report:?}");
+        let x2 = accepted.expect("step 4 converges").x[2];
+        assert!((x2 - 0.682_327_803_828_019_3).abs() < 1e-6, "{x2}");
+        assert_eq!(
+            survivors.borrow()[..2],
+            [vec![0, 2], step4],
+            "step 3's and step 4's first reduction, fail_first = {fail_first}"
+        );
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────
 // gh#1206: stabilized SQP subproblem and adaptive proximal term.
 // ─────────────────────────────────────────────────────────────────
@@ -2774,6 +2934,82 @@ fn ipm_seed_uses_the_configured_backend() {
     );
 }
 
+/// gh#1483: a QP solver that says it handles cold starts gets its first step
+/// QP cold, and POUNCE factors nothing for it. One that does not say so gets
+/// the interior point's working set instead.
+#[test]
+fn a_qp_solver_that_handles_cold_starts_gets_no_ipm_seed() {
+    use pounce_qp::{QpError, QpOptions, QpProblem, QpSolution, QpSolver, QpWarmStart, WorkingSet};
+    use std::cell::Cell;
+
+    /// POUNCE's solver under another answer to `handles_cold_start`, counting
+    /// the cold solves it is asked for.
+    struct Supplied {
+        inner: ParametricActiveSetSolver,
+        handles: bool,
+        cold: Rc<Cell<usize>>,
+    }
+    impl QpSolver for Supplied {
+        fn solve(
+            &mut self,
+            qp: &QpProblem,
+            ws: Option<&QpWarmStart>,
+            opts: &QpOptions,
+        ) -> Result<QpSolution, QpError> {
+            self.cold.set(self.cold.get() + usize::from(ws.is_none()));
+            self.inner.solve(qp, ws, opts)
+        }
+        fn solve_parametric(
+            &mut self,
+            qp_prev: &QpProblem,
+            sol_prev: &QpSolution,
+            qp_new: &QpProblem,
+            opts: &QpOptions,
+        ) -> Result<QpSolution, QpError> {
+            self.inner.solve_parametric(qp_prev, sol_prev, qp_new, opts)
+        }
+        fn solve_with_working_set(
+            &mut self,
+            qp: &QpProblem,
+            working: &WorkingSet,
+            opts: &QpOptions,
+        ) -> Result<QpSolution, QpError> {
+            self.inner.solve_with_working_set(qp, working, opts)
+        }
+        fn handles_cold_start(&self) -> bool {
+            self.handles
+        }
+    }
+
+    for handles in [true, false] {
+        let cold = Rc::new(Cell::new(0));
+        let seed_backends = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&seed_backends);
+        let solver = Supplied {
+            inner: ParametricActiveSetSolver::new(Box::new(
+                pounce_feral::FeralSolverInterface::new(),
+            )),
+            handles,
+            cold: Rc::clone(&cold),
+        };
+        let opts = SqpOptions {
+            qp_ipm_cold_start_min_dim: Some(0),
+            ..SqpOptions::default()
+        };
+        let res = SqpAlgorithm::with_qp_solver(Box::new(solver), opts)
+            .with_seed_backend(Box::new(move || {
+                counted.set(counted.get() + 1);
+                Box::new(pounce_feral::FeralSolverInterface::new())
+            }))
+            .optimize(&mut SimplexProjNlp)
+            .unwrap();
+        assert_eq!(res.status, SqpStatus::Optimal);
+        assert_eq!(cold.get() > 0, handles, "cold solves: {}", cold.get());
+        assert_eq!(seed_backends.get() == 0, handles, "handles = {handles}");
+        assert_eq!(res.n_qp_working_set_changes > 0, handles);
+    }
+}
+
 /// A nonconvex NLP under the exact Hessian. Where the Hessian is not PSD the
 /// certificate declines and the step QP is solved from cold exactly as
 /// before, so the answer cannot change; where an iterate's Hessian happens to
@@ -2936,8 +3172,9 @@ fn a_warm_step_qp_over_its_budget_is_seeded() {
         ..QpOptions::sqp_subproblem()
     };
     let solve = |last_seed: Option<usize>| {
-        let mut solver =
-            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let mut solver: StepQpSolver =
+            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()))
+                .into();
         let seed = IpmSeed::default();
         seed.last_iters.set(last_seed);
         let sol = solve_subproblem_qp(
@@ -3005,8 +3242,8 @@ fn a_step_qp_fallback_chain_shares_one_time_budget() {
         time_limit: Some(budget),
         ..QpOptions::sqp_subproblem()
     };
-    let mut solver =
-        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+    let mut solver: StepQpSolver =
+        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new())).into();
     let seed = IpmSeed::default();
     *seed.backend.borrow_mut() = Some(Box::new(|| -> Box<dyn SparseSymLinearSolverInterface> {
         std::thread::sleep(Duration::from_millis(250));
@@ -3076,8 +3313,9 @@ fn an_inaccurate_ipm_seed_still_seeds_the_step_qp() {
     );
     let opts = QpOptions::sqp_subproblem();
     let solve = |cap: Option<usize>| {
-        let mut solver =
-            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let mut solver: StepQpSolver =
+            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()))
+                .into();
         let seed = IpmSeed {
             max_iter: cap,
             ..IpmSeed::default()
@@ -4354,8 +4592,8 @@ fn issue1344_rescue_step_qps_carry_the_presolve_flag() {
     let (xl, xu) = nlp.variable_bounds();
     let (bl, bu) = nlp.constraint_bounds();
     let h = nlp.eval_hess_lag(&x, &[0.0, 0.0]);
-    let mut solver =
-        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+    let mut solver: StepQpSolver =
+        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new())).into();
     let opts = QpOptions::sqp_subproblem();
     for presolve in [false, true] {
         let (tried, convex) = convexified_step_qp(

@@ -99,6 +99,10 @@ jobs:
             manylinux: ""
             rust_target: x86_64-pc-windows-msvc
             binary_name: pounce.exe
+            # rustc 1.101.0 crashes on this target compiling numpy 0.22.1
+            # ("place local already assigned to"), which kept 0.25.0's wheel
+            # from building. Drop the pin when a later stable builds it.
+            toolchain: 1.100.1
     steps:
       - uses: actions/checkout@v5
 
@@ -106,8 +110,9 @@ jobs:
         with:
           python-version: "3.11"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.toolchain || 'stable' }}
           targets: ${{ matrix.rust_target }}
 
       - name: Key the build cache on the runner image

@@ -709,6 +709,26 @@ impl QpPresolve {
         ))
     }
 
+    /// Per original variable, its reduced one; `None` for a fixed variable.
+    pub(crate) fn var_map(&self) -> Vec<Option<usize>> {
+        self.rep.iter().map(|&(col, _, _)| col).collect()
+    }
+
+    /// Per reduced variable, the original variable it is named after.
+    pub(crate) fn survivors(&self) -> &[usize] {
+        &self.survivor
+    }
+
+    /// Per reduced row, its original row.
+    pub(crate) fn kept_rows(&self) -> &[usize] {
+        &self.kept
+    }
+
+    /// Original row count.
+    pub(crate) fn n_rows(&self) -> usize {
+        self.m
+    }
+
     /// Reduced dimensions `(n, m)`.
     pub(crate) fn reduced_dims(&self) -> (usize, usize) {
         (self.survivor.len(), self.kept.len())
@@ -878,9 +898,14 @@ impl QpPresolve {
 mod tests {
     use super::*;
     use crate::sqp::sqp_alg::solve_subproblem_qp;
+    use crate::sqp::step_qp_solver::StepQpSolver;
     use pounce_qp::{HessianInertia, ParametricActiveSetSolver, QpOptions, QpStatus};
 
     const INF: Number = NLP_UPPER_BOUND_INF;
+
+    fn feral_solver() -> StepQpSolver {
+        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new())).into()
+    }
 
     /// A step QP shaped like the issue's collocation toy: per interval `k`
     /// a start state `a_k`, an end copy `e_k` and a control `u_k`, the
@@ -966,15 +991,14 @@ mod tests {
     }
 
     fn solve(data: &SqpQpData) -> (QpSolution, u32) {
-        let mut solver =
-            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let mut solver = feral_solver();
         let opts = QpOptions {
             max_iter: 1000,
             ..QpOptions::sqp_subproblem()
         };
         let sol = solve_subproblem_qp(&mut solver, data, data.as_qp(), None, &opts, None, "test")
             .unwrap();
-        (sol, solver.rank_guard_calls())
+        (sol, solver.diagnostics().rank_guard_calls)
     }
 
     /// The KKT conditions of `data`'s unlifted QP at `sol`, to `tol`:
@@ -1071,8 +1095,7 @@ mod tests {
             *b = -0.05;
         }
         let bu = bl.clone();
-        let mut solver =
-            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let mut solver = feral_solver();
         let opts = QpOptions::sqp_subproblem();
         let qp = data.as_qp_with_row_bounds(&bl, &bu);
         let sol = solve_subproblem_qp(&mut solver, &data, qp, None, &opts, None, "soc").unwrap();
@@ -1574,8 +1597,7 @@ mod tests {
     /// leaves no plan on the solver, and a plan an earlier QP left is dropped.
     #[test]
     fn a_reduction_whose_solve_falls_back_leaves_no_plan() {
-        let mut solver =
-            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let mut solver = feral_solver();
         let opts = QpOptions {
             max_iter: 1000,
             ..QpOptions::sqp_subproblem()
@@ -1591,7 +1613,7 @@ mod tests {
             "test",
         )
         .unwrap();
-        assert!(crate::sqp::sqp_alg::presolve_plan(&mut solver).is_some());
+        assert!(solver.presolve_plan().is_some());
 
         // x0 = 1.2 x1 (eliminated), and x0 + x2 <= -1 with every x >= 0.
         let mut infeasible = doubletons(3, &[(0, 1.0, 1, -1.2), (0, 1.0, 2, 1.0)]);
@@ -1613,7 +1635,7 @@ mod tests {
         );
         assert!(!matches!(&sol, Ok(s) if s.status == QpStatus::Optimal));
         assert!(
-            crate::sqp::sqp_alg::presolve_plan(&mut solver).is_none(),
+            solver.presolve_plan().is_none(),
             "a plan whose reduced solve fell back was kept"
         );
     }
@@ -1624,8 +1646,7 @@ mod tests {
     /// its lifted step is the unreduced QP's KKT point.
     #[test]
     fn consecutive_step_qps_on_one_solver_replay_the_plan() {
-        let mut solver =
-            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let mut solver = feral_solver();
         let opts = QpOptions {
             max_iter: 1000,
             ..QpOptions::sqp_subproblem()
@@ -1646,7 +1667,7 @@ mod tests {
             "test",
         )
         .unwrap();
-        let plan1 = crate::sqp::sqp_alg::presolve_plan(&mut solver).expect("no plan kept");
+        let plan1 = solver.presolve_plan().cloned().expect("no plan kept");
 
         let moved = grad_push(&[(0, 12.0, 1, -1.0)]);
         let sol = solve_subproblem_qp(
@@ -1661,7 +1682,7 @@ mod tests {
         .unwrap();
         assert_eq!(sol.status, QpStatus::Optimal);
         assert_kkt(&moved, &sol, 1e-8);
-        let plan2 = crate::sqp::sqp_alg::presolve_plan(&mut solver).unwrap();
+        let plan2 = solver.presolve_plan().cloned().unwrap();
         assert_eq!(plan2, plan1, "the second step QP did not replay the plan");
     }
 }

@@ -62,7 +62,7 @@
 //! **SQP** over `pounce-qp`'s working-set interface, so:
 //!
 //! - Step 3 is expressed as one `pounce-qp`
-//!   [`QpSolver::solve_with_working_set`] against the NLP linearization at
+//!   [`pounce_qp::QpSolver::solve_with_working_set`] against the NLP linearization at
 //!   the interior iterate, warm-started with `A`. That call factorizes the
 //!   hinted active set to recover a primal, then pivots — which is exactly
 //!   "solve the EQP over `A`, and fix `A` where the tolerance test got it
@@ -111,8 +111,7 @@
 use pounce_common::types::{NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linsol::SparseSymLinearSolverInterface;
 use pounce_qp::{
-    BoundStatus, ConsStatus, ParametricActiveSetSolver, QpError, QpOptions, QpSolver, QpStatus,
-    WorkingSet,
+    BoundStatus, ConsStatus, ParametricActiveSetSolver, QpError, QpOptions, QpStatus, WorkingSet,
 };
 
 use crate::sqp::iterates::SqpIterates;
@@ -123,6 +122,7 @@ use crate::sqp::qp_assembly::{SqpQpData, Triplet};
 use crate::sqp::qp_presolve::{QpPresolve, lifted_is_kkt, reduced_outcome_is_final};
 use crate::sqp::result::{SqpResult, SqpStatus};
 use crate::sqp::sqp_alg::{SqpAlgorithm, check_kkt};
+use crate::sqp::step_qp_solver::StepQpSolver;
 use crate::sqp::warm_start::classify_working_set;
 
 /// Primal tolerance used to read the active set off the **crossed-over**
@@ -538,18 +538,8 @@ fn count_active(w: &WorkingSet) -> (usize, usize) {
 
 /// Run the crossover phase (paper §7 steps 2-4).
 ///
-/// `seed` is the converged interior iterate. `make_backend` supplies the
-/// sparse symmetric linear solver for the active-set engine — the same
-/// factory the IPM used, so crossover inherits the caller's `linear_solver`
-/// choice. Step 4 continues on step 3's QP solver (gh#1360), so it must be
-/// the backend the driver `make_sqp` builds would factor with; the
-/// application's callers give both FERAL. `make_sqp` builds the step-4
-/// driver; it is a closure rather than a
-/// value because step 4 needs its own iteration budget and `ν₀`, and it is
-/// never called at all on the step-3 path.
-///
-/// Returns the report always, and the replacement solution only when it was
-/// accepted.
+/// [`run_with_qp_solver`] on POUNCE's own QP solver, [`ParametricActiveSetSolver`].
+/// `make_backend` supplies its sparse symmetric linear solver.
 pub fn run<N, B, S>(
     nlp: &mut N,
     seed: &CrossoverSeed,
@@ -557,11 +547,47 @@ pub fn run<N, B, S>(
     sqp_opts: &SqpOptions,
     qp_opts: &QpOptions,
     mut make_backend: B,
-    mut make_sqp: S,
+    make_sqp: S,
 ) -> (CrossoverReport, Option<SqpResult>)
 where
     N: SqpProblemSpec,
     B: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+    S: FnMut(SqpOptions) -> Option<SqpAlgorithm>,
+{
+    run_with_qp_solver(
+        nlp,
+        seed,
+        opts,
+        sqp_opts,
+        qp_opts,
+        || ParametricActiveSetSolver::new(make_backend()).into(),
+        make_sqp,
+    )
+}
+
+/// Run the crossover phase (paper §7 steps 2-4).
+///
+/// `seed` is the converged interior iterate. `make_qp_solver` supplies the
+/// solver of the step-3 QP; it is not called when there is nothing to
+/// identify. `make_sqp` builds the step-4 driver; it is a closure rather than
+/// a value because step 4 needs its own iteration budget and `ν₀`, and it is
+/// never called at all on the step-3 path. The driver it returns solves on
+/// step 3's QP solver (gh#1360), whatever it was built with.
+///
+/// Returns the report always, and the replacement solution only when it was
+/// accepted.
+pub(crate) fn run_with_qp_solver<N, Q, S>(
+    nlp: &mut N,
+    seed: &CrossoverSeed,
+    opts: &CrossoverOptions,
+    sqp_opts: &SqpOptions,
+    qp_opts: &QpOptions,
+    make_qp_solver: Q,
+    mut make_sqp: S,
+) -> (CrossoverReport, Option<SqpResult>)
+where
+    N: SqpProblemSpec,
+    Q: FnOnce() -> StepQpSolver,
     S: FnMut(SqpOptions) -> Option<SqpAlgorithm>,
 {
     let n = nlp.n();
@@ -703,50 +729,55 @@ where
         schur_lean_backsolves: true,
         ..qp_opts.clone()
     };
-    let mut qp_solver = ParametricActiveSetSolver::new(make_backend());
+    let mut qp_solver = make_qp_solver();
     let eqp_started = std::time::Instant::now();
     // The step-3 solve on `d` from working set `w`, both in `d`'s NLP
     // dimensions; the result is in them too.
-    let mut solve3 = |d: &SqpQpData, w: &WorkingSet, eqp_opts: &QpOptions| {
-        let qp = d.as_qp();
-        let stabilized = d
-            .stabilized_start(w, qp.bl, qp.bu)
-            .zip(d.as_standard_qp(qp.bl, qp.bu));
-        match stabilized {
-            Some((start, standard)) => match qp_solver.solve(
-                &qp,
-                Some(&start),
-                &QpOptions {
-                    stabilized_columns: d.stabilized_columns(),
-                    ..eqp_opts.clone()
+    let solve3 =
+        |qp_solver: &mut StepQpSolver, d: &SqpQpData, w: &WorkingSet, eqp_opts: &QpOptions| {
+            let qp = d.as_qp();
+            let stabilized = d
+                .stabilized_start(w, qp.bl, qp.bu)
+                .zip(d.as_standard_qp(qp.bl, qp.bu));
+            match stabilized {
+                Some((start, standard)) => match qp_solver.solve(
+                    &qp,
+                    Some(&start),
+                    &QpOptions {
+                        stabilized_columns: d.stabilized_columns(),
+                        ..eqp_opts.clone()
+                    },
+                ) {
+                    Ok(sol) if sol.status == QpStatus::Optimal => Ok(d.unlift_solution(sol)),
+                    // A stabilized QP that does not solve falls back to the
+                    // standard one.
+                    _ => qp_solver.solve_with_working_set(&standard, w, eqp_opts),
                 },
-            ) {
-                Ok(sol) if sol.status == QpStatus::Optimal => Ok(d.unlift_solution(sol)),
-                // A stabilized QP that does not solve falls back to the
-                // standard one.
-                _ => qp_solver.solve_with_working_set(&standard, w, eqp_opts),
-            },
-            None => qp_solver.solve_with_working_set(&qp, w, eqp_opts),
-        }
-    };
+                None => qp_solver.solve_with_working_set(&qp, w, eqp_opts),
+            }
+        };
     // `sqp_qp_presolve` (gh#1344): solve the doubleton-reduced QP and map
     // its solution back. A reduced solve that is not final (see
     // `reduced_outcome_is_final`) is followed by the unreduced one, on what
-    // is left of the time limit.
+    // is left of the time limit. So is a reduction the solver declines.
     let presolved = sqp_opts
         .qp_presolve
         .then(|| QpPresolve::build(&qp_data, &qp_data.bl, &qp_data.bu))
-        .flatten();
-    // gh#1345 P5: step 4's first step QP is step 3's QP re-centred, so its
-    // reduction replays step 3's plan (handed to step 4's solver below).
-    let step3_plan = presolved.as_ref().map(|(pre, _)| pre.plan().clone());
+        .flatten()
+        .filter(|(pre, _)| qp_solver.begin_presolved(pre));
     let eqp = match presolved {
         Some((pre, reduced)) => {
             let (kr, mr) = pre.reduced_dims();
             tracing::debug!(target: "pounce::crossover",
                 "step 3: presolve n={n}→{kr}, m={m}→{mr}");
-            let sol = solve3(&reduced, &pre.reduce_working_set(&working), &eqp_opts)
-                .map(|sol| pre.lift_solution(&qp_data, sol));
+            let sol = solve3(
+                &mut qp_solver,
+                &reduced,
+                &pre.reduce_working_set(&working),
+                &eqp_opts,
+            )
+            .map(|sol| pre.lift_solution(&qp_data, sol));
+            qp_solver.end_presolved();
             let sound = match &sol {
                 Ok(s) if s.status == QpStatus::Optimal => {
                     lifted_is_kkt(&qp_data, &qp_data.bl, &qp_data.bu, s, &eqp_opts)
@@ -754,6 +785,10 @@ where
                 _ => true,
             };
             if sound && reduced_outcome_is_final(&sol) {
+                // gh#1345 P5: step 4's first step QP is step 3's QP
+                // re-centred, so its reduction replays this plan. As in the
+                // SQP, a reduction whose solve is not kept leaves none.
+                qp_solver.set_presolve_plan(Some(pre.plan().clone()));
                 sol
             } else {
                 tracing::debug!(target: "pounce::crossover",
@@ -765,24 +800,40 @@ where
                         .map(|t| t.saturating_sub(eqp_started.elapsed())),
                     ..eqp_opts.clone()
                 };
-                solve3(&qp_data, &working, &left)
+                solve3(&mut qp_solver, &qp_data, &working, &left)
             }
         }
-        None => solve3(&qp_data, &working, &eqp_opts),
+        None => solve3(&mut qp_solver, &qp_data, &working, &eqp_opts),
     };
-    // `solve3`'s borrow of `qp_solver` ends at its last use above; an explicit
-    // `drop` of a closure, which has no `Drop`, is a no-op clippy rejects.
     n_qp_solves += 1;
+    let diagnostics = qp_solver.diagnostics();
     let eqp_report = EqpReport {
         outcome: eqp.as_ref().map(|sol| sol.status).map_err(Clone::clone),
         working_set_changes: eqp.as_ref().map_or(0, |s| s.stats.n_working_set_changes),
         refactors: eqp.as_ref().map_or(0, |s| s.stats.n_refactor),
         schur_updates: eqp.as_ref().map_or(0, |s| s.stats.n_schur_updates),
-        rank_guard_calls: qp_solver.rank_guard_calls(),
+        rank_guard_calls: diagnostics.rank_guard_calls,
         time: eqp_started.elapsed(),
-        linsol_times: qp_solver.linsol_time_split(),
+        linsol_times: diagnostics.linsol_times,
     };
     tracing::debug!(target: "pounce::crossover", "crossover step 3 QP: {eqp_report:?}");
+    // A solver that cannot answer at all (gh#1483: a provider failed to build
+    // it, or it returned a solution of the wrong size) ends the attempt.
+    // Step 4 would run on the same solver, and from an iterate that already
+    // passes its KKT test it would be accepted without solving a QP.
+    if let Err(QpError::UnsupportedFeature(_) | QpError::DimensionMismatch(_)) = &eqp {
+        return (
+            CrossoverReport::declined(CrossoverDecline::QpFailed).with_eqp(&eqp_report),
+            None,
+        );
+    }
+
+    // A solver from outside has solved nothing if step 3's QP did not end
+    // optimal and step 4 then stops at its first KKT test, before any QP.
+    // Such an attempt is declined below. POUNCE's own solver is not held to
+    // this.
+    let supplied_unsolved =
+        qp_solver.is_supplied() && !matches!(&eqp, Ok(sol) if sol.status == QpStatus::Optimal);
 
     let mut step3_failure = match &eqp {
         Ok(sol) if sol.status == QpStatus::TimeLimit => CrossoverDecline::TimeLimit,
@@ -947,9 +998,6 @@ where
     // that factor. Everything the solver keeps is checked against the QP it
     // is next given, so a different pattern costs what it did before.
     sqp.adopt_qp_solver(qp_solver);
-    if let Some(plan) = step3_plan {
-        sqp.seed_presolve_plan(plan);
-    }
     iter.working = Some(step3_working.unwrap_or(working));
     let res = match sqp.optimize_with_warm_start(nlp, Some(iter)) {
         Ok(r) => r,
@@ -962,6 +1010,12 @@ where
         }
     };
     n_qp_solves += res.n_qp_solves;
+    if supplied_unsolved && res.n_qp_solves == 0 {
+        return (
+            CrossoverReport::declined(step3_failure).with_eqp(&eqp_report),
+            None,
+        );
+    }
     if res.status != SqpStatus::Optimal {
         let reason = if matches!(
             res.status,

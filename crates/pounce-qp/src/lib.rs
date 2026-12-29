@@ -77,8 +77,8 @@ pub use kkt::{
 pub use negcurv::SecondOrder;
 pub use options::{ActiveSetOverrides, AntiCyclingChoice, QpAlgorithm, QpOptions};
 pub use problem::{
-    HessianInertia, ParametricSource, QpProblem, QpSolution, QpStats, QpWarmStart,
-    SecondOrderVerdict,
+    HessianInertia, ParametricSource, QpProblem, QpReduction, QpSolution, QpSolverDiagnostics,
+    QpStats, QpWarmStart, SecondOrderVerdict,
 };
 pub use qps::{QpsModel, parse_qps};
 pub use solver::{ParametricActiveSetSolver, QpSolver, SOFT_DROP_MIN_DIM};
