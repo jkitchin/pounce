@@ -148,6 +148,8 @@ pub struct ComplementaritySolve {
     pub iterations: usize,
     #[serde(default)]
     pub seconds: Option<f64>,
+    #[serde(default)]
+    pub objective: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

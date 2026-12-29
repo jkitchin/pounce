@@ -291,6 +291,12 @@ pub struct ComplementaritySolveInfo {
     /// before the field existed.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub seconds: Option<f64>,
+    /// The declared model's objective at the solve's point (not the
+    /// relaxation's or the penalty's). Absent when the solve returned no
+    /// point or the model does not evaluate there, and on reports written
+    /// before the field existed. Additive.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub objective: Option<f64>,
 }
 
 /// Which stationarity class the reported point satisfies.
@@ -1678,6 +1684,7 @@ mod tests {
                 iterations: 0,
                 max_abs_product: None,
                 seconds: Some(0.01),
+                objective: None,
             }],
             total_iterations: 0,
             max_abs_product: None,

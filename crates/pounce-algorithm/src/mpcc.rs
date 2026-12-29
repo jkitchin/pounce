@@ -174,6 +174,79 @@ pub fn exact_stage_budget(answered: bool, continuation_iterations: usize) -> Opt
     })
 }
 
+/// The iteration limit of the schedule run as a second opinion on the coupled
+/// continuation: [`SCHEDULE_OPINION_FACTOR`] times what the coupled route
+/// spent, at least [`EXACT_BUDGET_FLOOR`], over all its rungs together.
+///
+/// Where the schedule finds a better point it costs about what the coupled
+/// route did, and where it does not it can cost many times more. On NOSBENCH
+/// (91 models) all 41 answers it improves need at most 4.7 times the coupled
+/// route's iterations, and 38 of them at most 2.9; on 13 random ReLU networks
+/// it takes 7.8 times as many in sum and improves one.
+pub const SCHEDULE_OPINION_FACTOR: usize = 5;
+
+/// See [`SCHEDULE_OPINION_FACTOR`].
+pub fn schedule_opinion_budget(coupled_iterations: usize) -> usize {
+    SCHEDULE_OPINION_FACTOR
+        .saturating_mul(coupled_iterations)
+        .max(EXACT_BUDGET_FLOOR)
+}
+
+/// The most of that budget `cap` one rung may take: half. A rung that takes it
+/// all is crawling, and the second opinion ends there. Where one found a better
+/// point (NOSBENCH, MacMPEC) its longest rung took at most 1.8 times the coupled
+/// route's iterations, against the 2.5 allowed here; the vented drum's `τ = 0.1`
+/// rung took all 5 times it was once given (2465 iterations) and was not done.
+pub fn opinion_rung_budget(cap: usize) -> usize {
+    cap / 2
+}
+
+/// The coupled solve's iteration limit: this many times the `τ = 1` solve's
+/// iterations, at least [`COUPLED_BUDGET_FLOOR`]. Where it converges it takes a
+/// few dozen (`relu_nn`: 33 to 114); one that reaches the limit is crawling
+/// (3100 iterations on IEEE 300 transmission cases, against 900 for the whole
+/// schedule), and the schedule takes over from the `τ = 1` point.
+pub const COUPLED_BUDGET_FACTOR: usize = 5;
+/// See [`COUPLED_BUDGET_FACTOR`].
+pub const COUPLED_BUDGET_FLOOR: usize = 200;
+
+/// [`COUPLED_BUDGET_FACTOR`] when the coupled solve is the whole continuation;
+/// one times the `τ = 1` solve when the schedule follows it anyway
+/// (`second_opinion`), since a slow coupled solve then only delays the cheaper
+/// route. Over 91 NOSBENCH models, 178 MacMPEC, 13 random ReLU networks and 15
+/// volt-var OPFs every coupled solve that ended better than the schedule, or
+/// that the schedule did not reach, was inside this limit; on the NOSBENCH
+/// `MFTOPT` family it took 700 to 2000 iterations to a worse point than the
+/// schedule found in 300.
+pub fn coupled_budget(first_iterations: usize, second_opinion: bool) -> usize {
+    let factor = if second_opinion {
+        1
+    } else {
+        COUPLED_BUDGET_FACTOR
+    };
+    factor
+        .saturating_mul(first_iterations)
+        .max(COUPLED_BUDGET_FLOOR)
+}
+
+/// The iteration limit of each exact-stage solve behind the continuation, or
+/// `None` to leave the caller's: [`exact_stage_budget`] on what was `spent`, at
+/// least `floor`. With both of the continuation's routes behind the answer
+/// (`two_routes`) the exact stage is a third opinion and gets
+/// [`FINISH_BUDGET_FLOOR`] alone: every model of MacMPEC, NOSBENCH and 13 ReLU
+/// networks where it still beat both took at most 307 iterations.
+pub fn exact_opinion_budget(
+    two_routes: bool,
+    answered: bool,
+    spent: usize,
+    floor: usize,
+) -> Option<usize> {
+    if two_routes {
+        return Some(FINISH_BUDGET_FLOOR);
+    }
+    exact_stage_budget(answered, spent).map(|b| b.max(floor))
+}
+
 /// The continuation finish's iteration budget: what the schedule spent, at
 /// least [`FINISH_BUDGET_FLOOR`].
 pub fn finish_budget(schedule_iterations: usize) -> usize {
@@ -2520,6 +2593,50 @@ mod tests {
             let (fr, slack) = scholtes4_relaxed(c, 1e-8);
             assert!(answers_agree(c * 3e-11, fr, slack, 0.0), "scholtes4 x{c}");
         }
+    }
+
+    /// Both routes: with the schedule to follow, the coupled solve gets what
+    /// the first rung took; alone it gets five times that. The floor holds in
+    /// both.
+    #[test]
+    fn the_coupled_solve_gets_less_when_the_schedule_follows_it() {
+        assert_eq!(coupled_budget(40, true), COUPLED_BUDGET_FLOOR);
+        assert_eq!(coupled_budget(40, false), COUPLED_BUDGET_FLOOR);
+        assert_eq!(coupled_budget(300, true), 300);
+        assert_eq!(coupled_budget(300, false), 300 * COUPLED_BUDGET_FACTOR);
+    }
+
+    /// Behind two routes the exact stage's limit does not follow what they
+    /// spent; behind one it does, above the floor; behind none there is none.
+    #[test]
+    fn the_exact_stage_is_a_third_opinion_behind_two_routes() {
+        let own = exact_stage_budget(true, 1000);
+        assert!(own > Some(FINISH_BUDGET_FLOOR));
+        assert_eq!(
+            exact_opinion_budget(true, true, 1000, 0),
+            Some(FINISH_BUDGET_FLOOR)
+        );
+        assert_eq!(exact_opinion_budget(false, true, 1000, 0), own);
+        assert_eq!(exact_opinion_budget(false, true, 1, 700), Some(700));
+        assert_eq!(exact_opinion_budget(false, false, 1000, 700), None);
+    }
+
+    /// Both branches: a cheap coupled route gets the floor, a dear one the
+    /// factor. 40 iterations is the crossover.
+    #[test]
+    fn the_second_opinions_budget_has_a_floor_and_follows_the_coupled_route() {
+        assert_eq!(schedule_opinion_budget(0), EXACT_BUDGET_FLOOR);
+        assert_eq!(schedule_opinion_budget(40), EXACT_BUDGET_FLOOR);
+        assert_eq!(schedule_opinion_budget(41), 41 * SCHEDULE_OPINION_FACTOR);
+        assert_eq!(schedule_opinion_budget(usize::MAX), usize::MAX);
+    }
+
+    /// Two rungs that use their whole limit are the whole second opinion.
+    #[test]
+    fn one_rung_of_the_second_opinion_gets_half_its_budget() {
+        let cap = schedule_opinion_budget(493);
+        assert_eq!((cap, opinion_rung_budget(cap)), (2465, 1232));
+        assert!(2 * opinion_rung_budget(cap) <= cap);
     }
 
     #[test]

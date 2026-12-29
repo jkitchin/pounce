@@ -3,122 +3,120 @@
     "strategy": "both",
     "accepted_by": "Scholtes continuation",
     "reported": "answer",
-    "summary": "pounce: complementarity: answered by the Scholtes continuation formulation (6 lowered solves, 139 iterations in all, violation = 6.6e-12); 2 pairs, 1 biactive; stationarity: S (strongly stationary).",
+    "summary": "pounce: complementarity: answered by the Scholtes continuation formulation (14 lowered solves, 158 iterations in all, violation = 0.0e0); 2 pairs, 1 biactive; stationarity: S (strongly stationary).",
     "solves": [
       {
         "stage": "Scholtes continuation",
         "tau": 1.0,
         "status": "Solve_Succeeded",
         "iterations": 15,
-        "max_abs_product": 8.257983751122374e-05
+        "max_abs_product": 8.257983751122374e-05,
+        "objective": 4.805602201577998e-09
       },
       {
         "stage": "Scholtes continuation",
         "tau": 1e-08,
         "status": "Solve_Succeeded",
         "iterations": 36,
-        "max_abs_product": 4.995737420965263e-09
+        "max_abs_product": 4.995737420965263e-09,
+        "objective": 1.0578226116516174e-12
       },
       {
         "stage": "Scholtes continuation",
         "status": "Solve_Succeeded",
-        "iterations": 24,
-        "max_abs_product": 6.590727983521438e-12
+        "iterations": 2,
+        "max_abs_product": 0.0,
+        "objective": 1.9885335543771156e-17
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.1,
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 5.8921322429318756e-09,
+        "objective": 2.4633800130813167e-17
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.01,
+        "status": "Solve_Succeeded",
+        "iterations": 6,
+        "max_abs_product": 5.652549653449507e-08,
+        "objective": 4.854924277964478e-14
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.001,
+        "status": "Solve_Succeeded",
+        "iterations": 7,
+        "max_abs_product": 9.870498461279796e-09,
+        "objective": 3.520547944830211e-17
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.0001,
+        "status": "Solve_Succeeded",
+        "iterations": 6,
+        "max_abs_product": 7.775007766323643e-08,
+        "objective": 8.114942171182728e-14
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-05,
+        "status": "Solve_Succeeded",
+        "iterations": 8,
+        "max_abs_product": 8.871344030664798e-08,
+        "objective": 1.1053718018001761e-13
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-06,
+        "status": "Solve_Succeeded",
+        "iterations": 9,
+        "max_abs_product": 2.8012028361791325e-07,
+        "objective": 3.670152409812132e-13
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-07,
+        "status": "Solve_Succeeded",
+        "iterations": 10,
+        "max_abs_product": 4.8178350940193504e-08,
+        "objective": 2.2407152179597527e-13
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-08,
+        "status": "Solve_Succeeded",
+        "iterations": 12,
+        "max_abs_product": 4.988211659927647e-09,
+        "objective": 2.600431871994635e-13
       },
       {
         "stage": "exact product",
         "tau": 1e-06,
         "status": "Solve_Succeeded",
         "iterations": 32,
-        "max_abs_product": 4.997549451896263e-07
+        "max_abs_product": 4.997549451896263e-07,
+        "objective": 2.547193689201775e-09
       },
       {
         "stage": "exact product",
         "tau": 1e-08,
         "status": "Solve_Succeeded",
         "iterations": 12,
-        "max_abs_product": 4.9944261837507575e-09
+        "max_abs_product": 4.9944261837507575e-09,
+        "objective": 1.6298306518887531e-13
       },
       {
         "stage": "exact product",
-        "status": "Solve_Succeeded",
-        "iterations": 20,
-        "max_abs_product": 2.2900878390410384e-23
-      }
-    ],
-    "total_iterations": 139,
-    "max_abs_product": 6.590727983521438e-12,
-    "certificate": {
-      "class": "S",
-      "n_pairs": 2,
-      "n_biactive": 1,
-      "n_neither": 0,
-      "multipliers_unique": true,
-      "residual": 9.035978839861492e-24,
-      "resid_tol": 0.000202,
-      "tight": true,
-      "primal_violation": 0.0,
-      "feasible": true
-    },
-    "escapes": 0,
-    "lifted": 0,
-    "natural_residual": 6.590727963384779e-12,
-    "polish_threshold": 1e-07
-  },
-  "qpec_polish": {
-    "strategy": "both",
-    "accepted_by": "Scholtes continuation",
-    "reported": "answer",
-    "summary": "pounce: complementarity: answered by the Scholtes continuation formulation (7 lowered solves, 145 iterations in all, violation = 0.0e0); 2 pairs, 1 biactive; stationarity: S (strongly stationary).",
-    "solves": [
-      {
-        "stage": "Scholtes continuation",
-        "tau": 1.0,
-        "status": "Solve_Succeeded",
-        "iterations": 16,
-        "max_abs_product": 8.216223207532317e-05
-      },
-      {
-        "stage": "Scholtes continuation",
-        "tau": 1e-08,
-        "status": "Solve_Succeeded",
-        "iterations": 37,
-        "max_abs_product": 4.995563324117214e-09
-      },
-      {
-        "stage": "Scholtes continuation",
-        "status": "Solved_To_Acceptable_Level",
-        "iterations": 3,
-        "max_abs_product": 4.81122317973673e-11
-      },
-      {
-        "stage": "exact product",
-        "tau": 1e-06,
-        "status": "Solve_Succeeded",
-        "iterations": 25,
-        "max_abs_product": 4.99799254750961e-07
-      },
-      {
-        "stage": "exact product",
-        "tau": 1e-08,
-        "status": "Solve_Succeeded",
-        "iterations": 13,
-        "max_abs_product": 4.9947914513732744e-09
-      },
-      {
-        "stage": "exact product",
-        "status": "Solved_To_Acceptable_Level",
-        "iterations": 49,
-        "max_abs_product": 2.22044604925538e-16
-      },
-      {
-        "stage": "branch polish",
         "status": "Solve_Succeeded",
         "iterations": 2,
-        "max_abs_product": 0.0
+        "max_abs_product": 2.220446051017251e-16,
+        "objective": 3.1661542691759488e-18
       }
     ],
-    "total_iterations": 145,
+    "total_iterations": 158,
     "max_abs_product": 0.0,
     "certificate": {
       "class": "S",
@@ -126,7 +124,7 @@
       "n_biactive": 1,
       "n_neither": 0,
       "multipliers_unique": true,
-      "residual": 4.1359030627651384e-24,
+      "residual": 6.617444900424222e-24,
       "resid_tol": 0.000202,
       "tight": true,
       "primal_violation": 0.0,
@@ -135,9 +133,201 @@
     "escapes": 0,
     "lifted": 0,
     "natural_residual": 0.0,
+    "polish_threshold": 1e-07
+  },
+  "corner_polish": {
+    "strategy": "both",
+    "fallback": "l1 penalty",
+    "reported": "weak_fallback",
+    "summary": "pounce: complementarity: no formulation produced a strongly stationary answer (21 lowered solves, 2512 iterations in all); reporting the l1 penalty formulation's weakly stationary point (violation = 0.0e0); 1 pair, 1 biactive; stationarity: W only (a biactive pair has a wrong-sign multiplier: a branch may still descend).",
+    "solves": [
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1.0,
+        "status": "Solve_Succeeded",
+        "iterations": 39,
+        "max_abs_product": 0.9999999967738746,
+        "objective": -1.41421356009188
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-08,
+        "status": "Solve_Succeeded",
+        "iterations": 27,
+        "max_abs_product": 1.0006922762650916e-08,
+        "objective": -0.0001414702990582342
+      },
+      {
+        "stage": "Scholtes continuation",
+        "status": "Solve_Succeeded",
+        "iterations": 10,
+        "max_abs_product": 0.0,
+        "objective": 0.0
+      },
+      {
+        "stage": "Scholtes continuation",
+        "status": "Solved_To_Acceptable_Level",
+        "iterations": 105,
+        "max_abs_product": 1.0437688969493017e-27,
+        "objective": 2.4526919760817496e-15
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.1,
+        "status": "Solve_Succeeded",
+        "iterations": 8,
+        "max_abs_product": 0.09999999787268511,
+        "objective": -0.4472135907413183
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.01,
+        "status": "Solve_Succeeded",
+        "iterations": 8,
+        "max_abs_product": 0.009999999848243409,
+        "objective": -0.1414213551624109
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.001,
+        "status": "Solve_Succeeded",
+        "iterations": 11,
+        "max_abs_product": 0.0009999999608765254,
+        "objective": -0.0447213586751683
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.0001,
+        "status": "Solve_Succeeded",
+        "iterations": 9,
+        "max_abs_product": 9.999998714350538e-05,
+        "objective": -0.0141421347128223
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-05,
+        "status": "Solve_Succeeded",
+        "iterations": 16,
+        "max_abs_product": 9.999103536052045e-06,
+        "objective": -0.004471935495061206
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-06,
+        "status": "Solve_Succeeded",
+        "iterations": 10,
+        "max_abs_product": 9.999933718316863e-07,
+        "objective": -0.0014142088755425674
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-07,
+        "status": "Solve_Succeeded",
+        "iterations": 9,
+        "max_abs_product": 9.999959325397701e-08,
+        "objective": -0.0004472126859872761
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-08,
+        "status": "Solve_Succeeded",
+        "iterations": 10,
+        "max_abs_product": 9.999871391045542e-09,
+        "objective": -0.00014142044683174737
+      },
+      {
+        "stage": "Scholtes continuation",
+        "status": "Solve_Succeeded",
+        "iterations": 11,
+        "max_abs_product": 0.0,
+        "objective": 0.0
+      },
+      {
+        "stage": "Scholtes continuation",
+        "status": "Solved_To_Acceptable_Level",
+        "iterations": 539,
+        "max_abs_product": 6.128706522670892e-27,
+        "objective": 1.6590066145123152e-14
+      },
+      {
+        "stage": "exact product",
+        "tau": 1e-06,
+        "status": "Solve_Succeeded",
+        "iterations": 37,
+        "max_abs_product": 1.000001505399389e-06,
+        "objective": -0.0014142146268488187
+      },
+      {
+        "stage": "exact product",
+        "tau": 1e-08,
+        "status": "Solve_Succeeded",
+        "iterations": 11,
+        "max_abs_product": 9.999452270328139e-09,
+        "objective": -0.00014141747951435101
+      },
+      {
+        "stage": "exact product",
+        "status": "Solve_Succeeded",
+        "iterations": 15,
+        "max_abs_product": 0.0,
+        "objective": 0.0
+      },
+      {
+        "stage": "exact product",
+        "status": "Solved_To_Acceptable_Level",
+        "iterations": 543,
+        "max_abs_product": 1.252867748320827e-27,
+        "objective": -5.005732210817568e-14
+      },
+      {
+        "stage": "exact product",
+        "status": "Solved_To_Acceptable_Level",
+        "iterations": 877,
+        "max_abs_product": 2.221888561173142e-30,
+        "objective": -2.1080268315053022e-15
+      },
+      {
+        "stage": "l1 penalty",
+        "status": "Solve_Succeeded",
+        "iterations": 207,
+        "max_abs_product": 5.036626201608361e-09,
+        "objective": -0.00010036559372134037
+      },
+      {
+        "stage": "branch polish",
+        "status": "Solve_Succeeded",
+        "iterations": 10,
+        "max_abs_product": 0.0,
+        "objective": 0.0
+      }
+    ],
+    "total_iterations": 2512,
+    "max_abs_product": 0.0,
+    "certificate": {
+      "class": "W",
+      "n_pairs": 1,
+      "n_biactive": 1,
+      "n_neither": 0,
+      "multipliers_unique": false,
+      "residual": 1.3322676295501878e-15,
+      "resid_tol": 0.00030300000000000005,
+      "tight": true,
+      "primal_violation": 0.0,
+      "feasible": true
+    },
+    "b_stationarity": {
+      "verdict": "B",
+      "reason": null,
+      "n_biactive": 1,
+      "branches_solved": 2,
+      "enumerated": true
+    },
+    "escapes": 0,
+    "lifted": 0,
+    "natural_residual": 0.0,
     "polish": {
       "taken": true,
-      "residual_before": 9.64671485001639e-07,
+      "residual_before": 5.01827968613411e-05,
       "residual_after": 0.0,
       "reason": null
     },
@@ -154,114 +344,131 @@
         "tau": 1.0,
         "status": "Solve_Succeeded",
         "iterations": 6,
-        "max_abs_product": 0.9999999949704398
+        "max_abs_product": 0.9999999949704398,
+        "objective": -0.999999994979688
       },
       {
         "stage": "Scholtes continuation",
         "tau": 1e-08,
         "status": "Solve_Succeeded",
         "iterations": 29,
-        "max_abs_product": 1.0001317801711096e-08
+        "max_abs_product": 1.0001317801711096e-08,
+        "objective": -0.0001000040828571626
       },
       {
         "stage": "Scholtes continuation",
         "status": "Solved_To_Acceptable_Level",
         "iterations": 18,
-        "max_abs_product": 0.0
+        "max_abs_product": 0.0,
+        "objective": 1.8181818229910998e-09
       },
       {
         "stage": "Scholtes continuation",
         "tau": 0.1,
         "status": "Solve_Succeeded",
         "iterations": 6,
-        "max_abs_product": 0.09999999841512747
+        "max_abs_product": 0.09999999841512747,
+        "objective": -0.31622776100503086
       },
       {
         "stage": "Scholtes continuation",
         "tau": 0.01,
         "status": "Solve_Succeeded",
         "iterations": 6,
-        "max_abs_product": 0.009999999498819327
+        "max_abs_product": 0.009999999498819327,
+        "objective": -0.09999999498819304
       },
       {
         "stage": "Scholtes continuation",
         "tau": 0.001,
         "status": "Solve_Succeeded",
         "iterations": 6,
-        "max_abs_product": 0.0009999998415127808
+        "max_abs_product": 0.0009999998415127808,
+        "objective": -0.031622771589877155
       },
       {
         "stage": "Scholtes continuation",
         "tau": 0.0001,
         "status": "Solve_Succeeded",
         "iterations": 6,
-        "max_abs_product": 9.999994988196722e-05
+        "max_abs_product": 9.999994988196722e-05,
+        "objective": -0.009999994988194453
       },
       {
         "stage": "Scholtes continuation",
         "tau": 1e-05,
         "status": "Solve_Succeeded",
         "iterations": 7,
-        "max_abs_product": 9.999984151312216e-06
+        "max_abs_product": 9.999984151312216e-06,
+        "objective": -0.00316227264836615
       },
       {
         "stage": "Scholtes continuation",
         "tau": 1e-06,
         "status": "Solve_Succeeded",
         "iterations": 7,
-        "max_abs_product": 9.999981734797942e-07
+        "max_abs_product": 9.999981734797942e-07,
+        "objective": -0.0009999981778307835
       },
       {
         "stage": "Scholtes continuation",
         "tau": 1e-07,
         "status": "Solve_Succeeded",
         "iterations": 6,
-        "max_abs_product": 9.999942541896481e-08
+        "max_abs_product": 9.999942541896481e-08,
+        "objective": -0.00031622594843209285
       },
       {
         "stage": "Scholtes continuation",
         "tau": 1e-08,
         "status": "Solve_Succeeded",
         "iterations": 6,
-        "max_abs_product": 9.999818225903267e-09
+        "max_abs_product": 9.999818225903267e-09,
+        "objective": -9.999818203401784e-05
       },
       {
         "stage": "Scholtes continuation",
         "status": "Solve_Succeeded",
         "iterations": 26,
-        "max_abs_product": 3.267363419834431e-31
+        "max_abs_product": 3.267363419834431e-31,
+        "objective": 2.000000000153338e-09
       },
       {
         "stage": "exact product",
         "tau": 1e-06,
         "status": "Solve_Succeeded",
         "iterations": 28,
-        "max_abs_product": 9.99994988349828e-07
+        "max_abs_product": 9.99994988349828e-07,
+        "objective": -0.0009999949882679392
       },
       {
         "stage": "exact product",
         "tau": 1e-08,
         "status": "Solve_Succeeded",
         "iterations": 9,
-        "max_abs_product": 9.999818186776793e-09
+        "max_abs_product": 9.999818186776793e-09,
+        "objective": -9.999818183838369e-05
       },
       {
         "stage": "exact product",
         "status": "Solved_To_Acceptable_Level",
         "iterations": 25,
-        "max_abs_product": 3.877822696628012e-30
+        "max_abs_product": 3.877822696628012e-30,
+        "objective": 1.999999992256963e-09
       },
       {
         "stage": "exact product",
         "status": "Solve_Succeeded",
         "iterations": 29,
-        "max_abs_product": 7.519823629714613e-34
+        "max_abs_product": 7.519823629714613e-34,
+        "objective": 1.818181788982038e-09
       },
       {
         "stage": "l1 penalty",
         "status": "Solve_Succeeded",
         "iterations": 83,
-        "max_abs_product": 2.5995325169830677e-09
+        "max_abs_product": 2.5995325169830677e-09,
+        "objective": -5.073497740974923e-05
       }
     ],
     "total_iterations": 303,
@@ -300,59 +507,68 @@
         "tau": 1.0,
         "status": "Solve_Succeeded",
         "iterations": 36,
-        "max_abs_product": 0.9999999999991596
+        "max_abs_product": 0.9999999999991596,
+        "objective": 1.9999999999991596
       },
       {
         "stage": "Scholtes continuation",
         "tau": 0.1,
         "status": "Infeasible_Problem_Detected",
         "iterations": 7,
-        "max_abs_product": 0.9966336342418958
+        "max_abs_product": 0.9966336342418958,
+        "objective": 1.9966336342330175
       },
       {
         "stage": "Scholtes continuation",
         "tau": 0.1,
         "status": "Infeasible_Problem_Detected",
         "iterations": 7,
-        "max_abs_product": 0.9966752508799669
+        "max_abs_product": 0.9966752508799669,
+        "objective": 1.9966752508608967
       },
       {
         "stage": "Scholtes continuation",
         "tau": 0.1,
         "status": "Infeasible_Problem_Detected",
         "iterations": 25,
-        "max_abs_product": 0.6991503359108203
+        "max_abs_product": 0.6991503359108203,
+        "objective": 1.6991503359104219
       },
       {
         "stage": "Scholtes continuation",
         "status": "Infeasible_Problem_Detected",
         "iterations": 11,
-        "max_abs_product": 0.9999183334051946
+        "max_abs_product": 0.9999183334051946,
+        "objective": 1.9999183333589623
       },
       {
         "stage": "exact product",
         "tau": 1e-06,
         "status": "Infeasible_Problem_Detected",
         "iterations": 13,
-        "max_abs_product": 0.9999999973697551
+        "max_abs_product": 0.9999999973697551,
+        "objective": 1.999999997369755
       },
       {
         "stage": "exact product",
         "status": "Infeasible_Problem_Detected",
         "iterations": 16,
-        "max_abs_product": 0.9999308264489406
+        "max_abs_product": 0.9999308264489406,
+        "objective": 1.99993082640603
       },
       {
         "stage": "exact product",
         "status": "Infeasible_Problem_Detected",
         "iterations": 13,
-        "max_abs_product": 0.9999999973697536
+        "max_abs_product": 0.9999999973697536,
+        "objective": 1.9999999973697538
       },
       {
         "stage": "l1 penalty",
         "status": "Infeasible_Problem_Detected",
         "iterations": 62,
-        "max_abs_product": 1.000000000050117
+        "max_abs_product": 1.000000000050117,
+        "objective": 2.0000000000501172
       }
     ],
     "total_iterations": 190,
@@ -378,50 +594,120 @@
     "strategy": "both",
     "accepted_by": "Scholtes continuation",
     "reported": "answer",
-    "summary": "pounce: complementarity: answered by the Scholtes continuation formulation (6 lowered solves, 61 iterations in all, violation = 0.0e0); 1 pair, 1 biactive; stationarity: not determined (the model or its multiplier set is too large to certify).",
+    "summary": "pounce: complementarity: answered by the Scholtes continuation formulation (14 lowered solves, 51 iterations in all, violation = 0.0e0); 1 pair, 1 biactive; stationarity: not determined (the model or its multiplier set is too large to certify).",
     "solves": [
       {
         "stage": "Scholtes continuation",
         "tau": 1.0,
         "status": "Solve_Succeeded",
         "iterations": 7,
-        "max_abs_product": 1.2558589689073487e-17
+        "max_abs_product": 1.2558589689073487e-17,
+        "objective": 1.5210833408433188e-06
       },
       {
         "stage": "Scholtes continuation",
         "tau": 1e-08,
         "status": "Solve_Succeeded",
         "iterations": 25,
-        "max_abs_product": 0.0
+        "max_abs_product": 0.0,
+        "objective": 5.518181818284464e-07
       },
       {
         "stage": "Scholtes continuation",
-        "status": "Solved_To_Acceptable_Level",
-        "iterations": 19,
-        "max_abs_product": 0.0
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 0.0,
+        "objective": 6.05982683922391e-07
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.1,
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 1.2559105299419409e-17,
+        "objective": 1.521083460725213e-06
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.01,
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 1.2559105300833458e-17,
+        "objective": 1.5210834607257773e-06
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.001,
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 1.2559105300833245e-17,
+        "objective": 1.521083460725777e-06
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 0.0001,
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 1.2559105300831114e-17,
+        "objective": 1.5210834607257767e-06
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-05,
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 1.2559105300809824e-17,
+        "objective": 1.521083460725771e-06
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-06,
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 1.2559105300596887e-17,
+        "objective": 1.5210834607257142e-06
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-07,
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 1.2559105298467519e-17,
+        "objective": 1.5210834607251477e-06
+      },
+      {
+        "stage": "Scholtes continuation",
+        "tau": 1e-08,
+        "status": "Solve_Succeeded",
+        "iterations": 1,
+        "max_abs_product": 1.2559105277173812e-17,
+        "objective": 1.5210834607194828e-06
       },
       {
         "stage": "exact product",
         "tau": 1e-06,
         "status": "Solve_Succeeded",
         "iterations": 9,
-        "max_abs_product": 1.2559104188439193e-17
+        "max_abs_product": 1.2559104188439193e-17,
+        "objective": 1.521083460456682e-06
       },
       {
         "stage": "exact product",
         "tau": 1e-08,
         "status": "Solve_Succeeded",
         "iterations": 1,
-        "max_abs_product": 1.2559105277173815e-17
+        "max_abs_product": 1.2559105277173815e-17,
+        "objective": 1.5210834607194828e-06
       },
       {
         "stage": "exact product",
         "status": "Solve_Succeeded",
         "iterations": 0,
-        "max_abs_product": 1.2559105277173815e-17
+        "max_abs_product": 0.0,
+        "objective": 1.51857755716295e-06
       }
     ],
-    "total_iterations": 61,
+    "total_iterations": 51,
     "max_abs_product": 0.0,
     "certificate": {
       "class": "not_searched",
@@ -444,7 +730,7 @@
     },
     "escapes": 0,
     "lifted": 0,
-    "natural_residual": 0.0,
+    "natural_residual": 9.090909142176429e-10,
     "polish_threshold": 1e-07
   }
 }

@@ -290,17 +290,19 @@ iterations by a third, with no answer changed:
   - **`τ = 1` stays an ordinary solve.** Solving the smoothest relaxation
     fully is what reaches the better basin. Coupled from the start, MacMPEC
     `bilevel1` settles on 5 where the schedule finds 0.
-  - **Its finish has three starts.** The exact product is degenerate at the
-    coupled endpoint, and which start converges from it differs by model:
-    the warm point at `μ = 1e-6`, the warm point as it ended, the point with
-    fresh duals, 100 iterations each.
+  - **Its finish starts on the branch.** See the next rule. Where the branch
+    does not answer, the exact product is tried from three starts, since which
+    one converges differs by model: the warm point at `μ = 1e-6`, the warm
+    point as it ended, the point with fresh duals, 100 iterations each. A
+    branch solve that ran out of iterations is followed by the first only.
   - **Its answer passes the schedule's own test or is dropped.** Converged,
     every product in tolerance, a tight S certificate; otherwise the schedule
     resumes at `τ = 0.1` from the `τ = 1` solve. The coupled solve runs on a
-    budget (five times the `τ = 1` solve's iterations, at least 200), so one
-    that crawls hands over early.
+    budget (the `τ = 1` solve's iterations, at least 200; five times them under
+    `complementarity_continuation=coupled`), so one that crawls hands over
+    early.
 
-  Against the schedule, on the same build:
+  `coupled` alone against `schedule` alone, on the build that introduced it:
 
   | suite | answers | cost |
   |---|---|---|
@@ -311,6 +313,40 @@ iterations by a third, with no answer changed:
   | OPF transmission (59) | unchanged | wall 240 s → 270 s (+12%): the coupled solve reaches its budget and hands over |
   | CALIPSO declared (12) | one start better (ball-in-cup), one worse (bunny-hop, 0.13%) | iterations −9% |
 
+- **The schedule is a second opinion.** Neither way of tightening `τ` finds the
+  better local optimum everywhere. Solving each relaxation in full lets a pair
+  change sides that the coupled solve, tightening on every barrier update, has
+  already committed; on some ReLU networks the coupled solve ends better. So once
+  the coupled continuation has answered, the schedule resumes from the same
+  `τ = 1` point and the lower objective is kept. It may take five times the
+  coupled route's iterations, at least 200, over all its steps together and half
+  of that on any one, and is dropped if it has not reached `τ = 1e-8` by then. Only a better point is
+  finished. With two routes behind the answer the exact-product stage is a
+  third opinion: 500 iterations a solve, and no cold solve.
+
+  Against `coupled` followed by the exact stage, the default before this:
+
+  | suite | answers | iterations |
+  |---|---|---|
+  | NOSBENCH (91) | 41 better, none worse; models over 1% above the best known: 26 → 0 | 115,493 → 89,510 |
+  | MacMPEC (180) | 3 better, none worse, 3 more solved within 60 s | 78,331 → 76,858 |
+  | random ReLU networks (13) | unchanged | 10,430 → 8,814 |
+  | OPF volt-var/volt-watt (15) | unchanged | 13,551 → 13,800 |
+  | CALIPSO declared (12) | unchanged | 3,562 → 4,210; the rocket alone doubles, 13 s → 21 s |
+
+  "Best known" is the best verified point among POUNCE, three CCOpt settings and
+  an Ipopt homotopy, and 1% is of `max(1e-3, |f|)`. The rows count every change
+  on this page that came with the second opinion:
+  the finish on the branch and the smaller exact-stage budgets pay for it.
+- **A relaxed point is finished on its branch.** The exact product has no
+  interior and unbounded multipliers, and an interior-point solve of it can
+  crawl from a point that is already the answer to `1e-8`. So a relaxed point
+  that certifies as a tight answer is finished with each pair's smaller side
+  fixed at zero instead, which is an ordinary NLP. The result is kept only if it
+  passes the test every finish passes; otherwise the exact product is tried as
+  before. On a 500-bus security-constrained OPF three exact finishes took 300
+  iterations and 36 s without converging, and the branch 10 iterations and
+  0.7 s.
 - **A failed relaxation step is retried warm.** It restarts from the previous
   step's point and barrier parameter, with twice that step's iterations,
   rather than from `mu_init`'s 0.1. Skipping straight to the finish was tried
@@ -340,9 +376,16 @@ pounce model.nl complementarity_strategy=exact
 ```
 
 `complementarity_continuation` picks how the continuation tightens `τ`:
-`coupled` (the default, above) or `schedule` (one warm-started solve per
-`τ`). On the OPF transmission suite `schedule` is 12% faster to the same
-answers.
+
+| value | runs |
+| --- | --- |
+| `both` (default) | the coupled solve, then the schedule on a budget; the lower objective wins |
+| `coupled` | the coupled solve, and the schedule only where that does not answer |
+| `schedule` | one warm-started solve per `τ` |
+
+A time limit that lands after a relaxation has converged to `τ = 1e-8` returns
+that point. It is an answer to tolerance; what the limit cuts is the finish and
+the other routes.
 
 The penalty still runs under every setting if nothing answers, and the
 verdict reported then is still an exact-product solve's — with
@@ -453,7 +496,7 @@ iterations. That is why `yes` is not the default.
 The CLI prints one summary line on stderr, e.g. for `qpec_small`:
 
 ```text
-pounce: complementarity: answered by the Scholtes continuation formulation (11 lowered solves, 171 iterations in all, violation = 0.0e0); 2 pairs, 1 biactive; stationarity: S (strongly stationary).
+pounce: complementarity: answered by the Scholtes continuation formulation (14 lowered solves, 159 iterations in all, violation = 0.0e0); 2 pairs, 1 biactive; stationarity: S (strongly stationary).
 ```
 
 `violation` is the largest complementarity violation at the reported point:

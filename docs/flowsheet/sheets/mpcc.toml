@@ -55,10 +55,11 @@ trace = ["complementarity.strategy"]
 id = "continuation"
 label = "Scholtes continuation"
 kind = "engine"
-desc = """Solves the relaxation G·H <= τ starting at τ = 1, tightens τ toward 1e-8, then finishes with an exact solve (G·H = 0, or <= 0 when the equality leaves too few degrees of freedom). By default τ falls with the barrier parameter inside one solve; complementarity_continuation=schedule runs one warm-started solve per τ instead, and is also the fallback when the coupled solve does not answer."""
+desc = """Solves the relaxation G·H <= τ starting at τ = 1, tightens τ toward 1e-8, then finishes with an exact solve (G·H = 0, or <= 0 when the equality leaves too few degrees of freedom). By default τ first falls with the barrier parameter inside one solve, then a schedule of one warm-started solve per τ runs on a budget as a second opinion and the lower objective is kept; complementarity_continuation=coupled or schedule runs one of them. The exact finish is tried first with each pair's smaller side fixed at zero."""
 code = [
   "crates/pounce-algorithm/src/mpcc.rs::SCHOLTES_SCHEDULE",
   "crates/pounce-algorithm/src/mpcc.rs::finish_budget",
+  "crates/pounce-algorithm/src/mpcc.rs::schedule_opinion_budget",
 ]
 docs = ["complementarity.md#what-pounce-does-with-them"]
 options = ["complementarity_continuation"]
@@ -69,10 +70,10 @@ trace = ["complementarity.strategy in ['both', 'continuation']"]
 id = "exact"
 label = "Exact product stage"
 kind = "engine"
-desc = """Two solves from your own start: a relaxed path (G·H <= 1e-6, a warm step to 1e-8, then an exact finish) and the exact product G·H = 0 solved cold, with G·H <= 0 as its fallback. Once an answer is in hand this stage runs on an iteration budget, and the cold solve is skipped once the continuation and the relaxed path both hold exact answers that agree."""
+desc = """Two solves from your own start: a relaxed path (G·H <= 1e-6, a warm step to 1e-8, then an exact finish) and the exact product G·H = 0 solved cold, with G·H <= 0 as its fallback. Once an answer is in hand this stage runs on an iteration budget, and the cold solve is skipped once two exact answers are in hand, or once both of the continuation's routes are behind one."""
 code = [
   "crates/pounce-algorithm/src/mpcc.rs::EXACT_STAGE_TAU",
-  "crates/pounce-algorithm/src/mpcc.rs::exact_stage_budget",
+  "crates/pounce-algorithm/src/mpcc.rs::exact_opinion_budget",
   "crates/pounce-algorithm/src/mpcc.rs::skips_cold_solve",
 ]
 docs = ["complementarity.md#what-pounce-does-with-them"]

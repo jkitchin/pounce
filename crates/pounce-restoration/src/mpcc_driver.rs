@@ -35,10 +35,11 @@ use pounce_algorithm::mpcc::{
     FINISH_BUDGET_FLOOR, MpccStage, POLISH_TRIGGER, RUNG_RETRY_FLOOR, Reported, SAFE_DEFAULTS,
     SCHOLTES_SCHEDULE, STAGES, StationarityClass, Strategy, TOUCHED_OPTIONS, accepts, answers,
     answers_agree, b_check_budget, branch_bounds, budgeted_max_iter, certify,
-    check_b_stationarity_until, compared, complementarity_gap, converged, exact_stage_budget,
-    finish_budget, finish_drifted, kept_if_nothing_better, largest_product, natural_residual,
-    polish_class, polish_objective_ok, polish_tightened, relaxation_slack, replaces_answer,
-    skips_cold_solve, warm_rung_max_iter, warm_start_assignments,
+    check_b_stationarity_until, compared, complementarity_gap, converged, coupled_budget,
+    exact_opinion_budget, finish_budget, finish_drifted, kept_if_nothing_better, largest_product,
+    natural_residual, opinion_rung_budget, polish_class, polish_objective_ok, polish_tightened,
+    relaxation_slack, replaces_answer, schedule_opinion_budget, skips_cold_solve,
+    warm_rung_max_iter, warm_start_assignments,
 };
 use pounce_common::types::{Index, Number};
 use pounce_nlp::SolveStatistics;
@@ -73,6 +74,11 @@ pub struct MpccSolveRecord {
     /// Wall-clock seconds of the whole `optimize_tnlp` call, retries and
     /// second opinions inside it included.
     pub seconds: Number,
+    /// The declared model's objective at the solve's point, in the model's
+    /// own sense (not the relaxation's or the penalty's); infinite when the
+    /// solve returned no point or the model does not evaluate there. Which
+    /// stage found the better branch is read off this column (gh#1481).
+    pub objective: Number,
 }
 
 /// What the branch re-solve of a nearly biactive answer did
@@ -183,6 +189,7 @@ impl MpccOutcome {
                     iterations: r.iterations,
                     max_abs_product: finite(r.max_abs_product),
                     seconds: finite(r.seconds),
+                    objective: finite(r.objective),
                 })
                 .collect(),
             total_iterations: self.total_iterations,
@@ -284,13 +291,6 @@ impl Captured {
 const COUPLED_TAU_PER_MU: Number = 1.0;
 /// See [`COUPLED_TAU_PER_MU`].
 const COUPLED_MAX_CUT: Number = 0.1;
-/// The coupled solve's budget: this many times the first rung's iterations,
-/// at least [`COUPLED_BUDGET_FLOOR`]. Where it converges it takes a few dozen
-/// iterations (`relu_nn`: 33 to 114); one that reaches the budget is crawling,
-/// and the schedule takes over from the first rung.
-const COUPLED_BUDGET_FACTOR: usize = 5;
-/// See [`COUPLED_BUDGET_FACTOR`].
-const COUPLED_BUDGET_FLOOR: usize = 200;
 
 /// Whether finish attempt `a` came closer than `b`: one that returned a
 /// point beats one that did not, a converged one beats one that did not, and
@@ -331,6 +331,55 @@ const COUPLED_FINISH_STARTS: [FinishStart; 3] = [
 /// from the coupled endpoint takes a few dozen iterations; one that does not
 /// runs to its limit.
 const COUPLED_FINISH_BUDGET: usize = 100;
+
+/// What the finish on a relaxed point's branch came to.
+enum BranchFinish {
+    /// Kept: a tight answer on the branch, every product zero.
+    Answered(Box<Captured>),
+    /// It ran out of its budget. The exact product, the harder problem from
+    /// the same point, then converges on few models and only on its first
+    /// start: on 91 NOSBENCH models, 2 of 14, none on the second or third.
+    OutOfBudget,
+    /// It failed quickly, or its point is no tight answer: the relaxed
+    /// point's smaller sides do not name the branch, and the exact product,
+    /// which leaves it open, is worth its full set of starts.
+    Refused,
+    /// The relaxed point is not itself a tight answer, or the run halted.
+    NotTried,
+}
+
+/// The narration of a continuation whose first relaxation did not solve.
+fn first_rung_failed(stage: MpccStage, status: ApplicationReturnStatus) -> String {
+    format!(
+        "pounce: complementarity: {} did not solve its first relaxation (τ = {:.0e}, {status:?}); \
+         trying the next formulation.",
+        stage.label(),
+        SCHOLTES_SCHEDULE[0],
+    )
+}
+
+/// Iterations of the attempt that produced `c`'s point.
+fn point_iterations(c: &Captured) -> usize {
+    c.statistics.iteration_count.max(0) as usize
+}
+
+/// The start of a branch solve warm from `c`: the whole point, with the
+/// product rows' multipliers zeroed. Those come from whichever lowering
+/// produced the point (an exact product's can take either sign), and on the
+/// branch, with one side of each pair held at zero, the rows are inactive and
+/// their multiplier is 0. `m_inner` is the row the products start at.
+///
+/// Warm rather than from `x` alone: the branch can be nonconvex, and from `x`
+/// the solve is pushed `bound_push` off its bounds and may settle in another
+/// well (a capacity best response from CapacityEquilibriaBenchmarks.jl moved
+/// 5.5e-5 above its global optimum to remove a residual of 1.6e-8).
+fn branch_start(c: &Captured, m_inner: usize) -> StartOverride {
+    let mut start = c.warm();
+    if let Some(rows) = start.lambda.get_mut(m_inner..) {
+        rows.fill(0.0);
+    }
+    start
+}
 
 /// Solve `inner` with `pairs` declared complementary; see the module docs.
 /// `report` receives one line per stage transition (what the console shows
@@ -878,12 +927,12 @@ fn solve_mpcc_on_run_clock(
         .options()
         .get_string_value("algorithm", "")
         .map_or(true, |(v, _)| v == "interior-point");
-    let coupled = interior_point
-        && app
-            .options()
-            .get_string_value("complementarity_continuation", "")
-            .map(|(v, _)| v != "schedule")
-            .unwrap_or(true);
+    let route = app
+        .options()
+        .get_string_value("complementarity_continuation", "")
+        .map_or_else(|_| "both".to_string(), |(v, _)| v);
+    let coupled = interior_point && route != "schedule";
+    let both_routes = coupled && route == "both";
 
     // One lowered solve: options already set by the caller of `run`.
     let run = |app: &mut IpoptApplication,
@@ -985,6 +1034,11 @@ fn solve_mpcc_on_run_clock(
             gap,
             exact_lowering: matches!(lowering, Lowering::Eq | Lowering::Ineq),
         };
+        let objective = if cap.x.is_empty() {
+            Number::INFINITY
+        } else {
+            objective_at(&inner, &cap.x)
+        };
         solves.push(MpccSolveRecord {
             stage,
             // The `τ` the solve ended at: a coupled solve's last.
@@ -994,6 +1048,7 @@ fn solve_mpcc_on_run_clock(
             budget_iterations: statistics.budget_iteration_count().max(0) as usize,
             max_abs_product: cap.max_abs_product,
             seconds,
+            objective,
         });
         match status {
             ApplicationReturnStatus::UserRequestedStop => {
@@ -1118,9 +1173,255 @@ fn solve_mpcc_on_run_clock(
         cert_cache.borrow_mut().push((x.to_vec(), c.clone()));
         c
     };
+    // One branch NLP: `bounds` pinned, `stage` recorded, every option back to
+    // the caller's afterwards. The exact finish, the polish and the B-escape
+    // all run through it, so a change to how a branch solve is set up is made
+    // once.
+    let branch_solve = |app: &mut IpoptApplication,
+                        stage: MpccStage,
+                        bounds,
+                        start: StartOverride,
+                        warm: Option<(Number, usize)>,
+                        solves: &mut Vec<MpccSolveRecord>|
+     -> Captured {
+        wrapper.borrow_mut().set_branch(Some(bounds));
+        baseline(app);
+        if let Some((final_mu, budget)) = warm {
+            for a in warm_start_assignments(final_mu) {
+                let _ = app.options_mut().read_from_str(&a, true);
+            }
+            set_budget(app, budget);
+        }
+        let c = run(app, stage, Lowering::Ineq, Some(start), solves);
+        wrapper.borrow_mut().set_branch(None);
+        restore(app);
+        c
+    };
+
+    // The finish of a relaxed point, tried first on its branch: each pair's
+    // smaller side pinned at zero, warm from the point.
+    //
+    // The exact product `G·H = 0` (or `<= 0`) has no interior and its rows'
+    // gradients vanish or align with an active bound at every feasible point,
+    // so its multipliers are unbounded and an interior-point solve of it can
+    // crawl from a point that is already the answer to 1e-8. The branch is an
+    // ordinary NLP. On a 500-bus security-constrained OPF the three exact
+    // attempts took 300 iterations and 36 s from the coupled endpoint without
+    // converging; the branch took 10 iterations and 0.7 s (gh#1482). Over 91
+    // NOSBENCH models, 13 random ReLU networks and 15 volt-var OPFs, 188 of 225
+    // such finishes were kept.
+    //
+    // Kept only if it converged with every product in tolerance, tightened the
+    // residual and certifies as a tight answer; `keep_finish` then applies the
+    // objective test every finish passes. Tried only from a point that is
+    // itself a tight answer: at a weakly stationary one the smaller side is no
+    // evidence of the right branch.
+    let branch_finish = |app: &mut IpoptApplication,
+                         stage: MpccStage,
+                         relaxed: &Captured,
+                         solves: &mut Vec<MpccSolveRecord>|
+     -> BranchFinish {
+        let tight = |x: &[Number]| {
+            certify_cached(x).is_some_and(|ct| ct.feasible && answers(ct.class) && ct.tight)
+        };
+        let residual = |x: &[Number]| {
+            let mp = model_at(&inner, x, sense)?;
+            let inp = mp.input(&pairs, solver_tol, tol);
+            natural_residual(&inp).map(|(r, held)| (r, branch_bounds(&inp, &held)))
+        };
+        if !accepts(relaxed.status, relaxed.max_abs_product, tol) || !tight(&relaxed.x) {
+            return BranchFinish::NotTried;
+        }
+        let Some((r_old, bounds)) = residual(&relaxed.x) else {
+            return BranchFinish::NotTried;
+        };
+        let warm = Some((relaxed.statistics.final_mu, COUPLED_FINISH_BUDGET));
+        let start = branch_start(relaxed, wrapper.borrow().m_inner());
+        let c = branch_solve(app, stage, bounds, start, warm, solves);
+        if halted() {
+            return BranchFinish::NotTried;
+        }
+        if accepts(c.status, c.max_abs_product, tol)
+            && residual(&c.x).is_some_and(|(r, _)| polish_tightened(r, r_old, solver_tol))
+            && tight(&c.x)
+        {
+            BranchFinish::Answered(Box::new(c))
+        } else if c.status == ApplicationReturnStatus::MaximumIterationsExceeded {
+            BranchFinish::OutOfBudget
+        } else {
+            BranchFinish::Refused
+        }
+    };
+
+    // The exact finish of a converged relaxed point: on its branch, and where
+    // that does not answer, the exact product from each of `starts` in turn, on
+    // `budget` iterations each, until one converges. `None` if nothing ran.
+    let finish_relaxed = |app: &mut IpoptApplication,
+                          stage: MpccStage,
+                          relaxed: &Captured,
+                          budget: usize,
+                          starts: &[FinishStart],
+                          solves: &mut Vec<MpccSolveRecord>|
+     -> Option<Captured> {
+        // A finish's own multipliers can diverge: the exact product's are
+        // unbounded, and a branch whose rows are dependent leaves them free (a
+        // NOSBENCH cart returned a certified point with a gap of 2e22, which
+        // read as agreeing with any objective). The relaxed point's are
+        // bounded, and the finish refines that point, so its gap is no larger.
+        let bounded = |mut c: Captured| {
+            c.gap = c.gap.min(relaxed.gap);
+            c
+        };
+        let starts = match branch_finish(app, stage, relaxed, solves) {
+            BranchFinish::Answered(c) => return Some(bounded(*c)),
+            BranchFinish::OutOfBudget => &starts[..starts.len().min(1)],
+            BranchFinish::Refused | BranchFinish::NotTried => starts,
+        };
+        let mut fin: Option<Captured> = None;
+        for &start in starts {
+            if halted() {
+                break;
+            }
+            let f = finish_from(app, stage, relaxed, budget, start, solves);
+            let done = f
+                .as_ref()
+                .is_some_and(|f| accepts(f.status, f.max_abs_product, tol));
+            // Kept: the attempt that came closest, not the last one (it
+            // becomes the verdict when nothing answers under `strategy =
+            // continuation`).
+            if done || closer_finish(f.as_ref(), fin.as_ref()) {
+                fin = f;
+            }
+            if done {
+                break;
+            }
+        }
+        fin.map(bounded)
+    };
+
+    // The Scholtes schedule from `from` down: one solve per `τ` below `from`'s,
+    // each warm from the last, ending at the first that does not converge.
+    // Returns the last converged rung and its `τ` (`from` itself if none did).
+    //
+    // `cap` is the iteration limit of a second opinion, over all its rungs
+    // together; `None` when the schedule is the continuation's own route.
+    let schedule = |app: &mut IpoptApplication,
+                    stage: MpccStage,
+                    from: Option<(Captured, Number)>,
+                    cap: Option<usize>,
+                    solves: &mut Vec<MpccSolveRecord>|
+     -> Option<(Captured, Number)> {
+        let begun = solves.len();
+        // What a second opinion may spend on its next solve
+        // ([`opinion_rung_budget`]), and whether it is over: out of budget, or
+        // its last solve took all that one may.
+        let allowance = |solves: &[MpccSolveRecord]| {
+            let spent: usize = solves[begun..].iter().map(|s| s.iterations).sum();
+            cap.map(|c| c.saturating_sub(spent).min(opinion_rung_budget(c)))
+        };
+        let over = |solves: &[MpccSolveRecord]| {
+            allowance(solves) == Some(0)
+                || cap.is_some_and(|c| {
+                    let last = solves[begun..].last();
+                    last.is_some_and(|s| s.iterations >= opinion_rung_budget(c))
+                })
+        };
+        // Iterations of the last converged rung (its retry budget), and of the
+        // attempt that produced its point, not of every attempt in its call
+        // ([`warm_rung_max_iter`]).
+        let mut last_point_its = from.as_ref().map_or(0, |(c, _)| point_iterations(c));
+        let mut last_its = last_point_its;
+        let above = from.as_ref().map_or(Number::INFINITY, |&(_, t)| t);
+        let mut last = from;
+        for &tau in SCHOLTES_SCHEDULE
+            .iter()
+            .filter(|&&t| t < above * (1.0 - 1e-12))
+        {
+            if over(solves) {
+                break;
+            }
+            baseline(app);
+            // Read after `baseline`: a budget is set only while the fallback
+            // that rescues a capped rung will run.
+            let fallback_live = app.is_mu_strategy_fallback_enabled();
+            let warm = last.as_ref().map(|(c, _)| {
+                for a in warm_start_assignments(c.statistics.final_mu) {
+                    let _ = app.options_mut().read_from_str(&a, true);
+                }
+                // `max_iter` only: unlike a finish's budget, this keeps
+                // `mu_strategy_fallback` live, which re-solves a crawling rung
+                // cold and is what rescued the q98 rung. A second opinion has
+                // its own limit, set below.
+                if cap.is_none()
+                    && let Some(it) =
+                        warm_rung_max_iter(fallback_live, last_point_its, caller_max_iter)
+                {
+                    let _ = app
+                        .options_mut()
+                        .read_from_str(&format!("max_iter {it}\n"), true);
+                }
+                c.warm()
+            });
+            if let Some(b) = allowance(solves) {
+                set_budget(app, b);
+            }
+            let mut c = run(app, stage, Lowering::Relaxed(tau), warm, solves);
+            if halted() {
+                break;
+            }
+            if !converged(c.status) {
+                let Some((prev, _)) = &last else { break };
+                if over(solves) {
+                    break;
+                }
+                // One weaker rung before giving up on the schedule: the
+                // previous stage's x only, no dual warm start, but the barrier
+                // where that stage left it rather than back at `mu_init`'s 0.1,
+                // and a budget of twice what that stage took (MacMPEC
+                // `siouxfls`: the cold retry of its failed `1e-7` rung cost 727
+                // iterations). Skipping straight to the finish instead was
+                // measured and dropped: on CALIPSO's rocket the later rungs
+                // reach a better branch (1531.73 against 1533.81) that the skip
+                // loses.
+                baseline(app);
+                // The override carries no duals; a caller's
+                // `warm_start_init_point yes` would ask for them and refuse the
+                // start.
+                let _ = app
+                    .options_mut()
+                    .read_from_str("warm_start_init_point no\n", true);
+                if let Some(mu) = warm_start_assignments(prev.statistics.final_mu)
+                    .into_iter()
+                    .find(|a| a.starts_with("mu_init"))
+                {
+                    let _ = app.options_mut().read_from_str(&mu, true);
+                }
+                let retry = (2 * last_its).max(RUNG_RETRY_FLOOR);
+                set_budget(app, allowance(solves).map_or(retry, |b| b.min(retry)));
+                let primal = StartOverride {
+                    x: prev.x.clone(),
+                    ..Default::default()
+                };
+                c = run(app, stage, Lowering::Relaxed(tau), Some(primal), solves);
+                if halted() || !converged(c.status) {
+                    break;
+                }
+            }
+            last_its = solves.last().map_or(0, |s| s.budget_iterations);
+            last_point_its = point_iterations(&c);
+            last = Some((c, tau));
+        }
+        last
+    };
+
     let mut stages_run = 0;
+    // What the continuation spent on the answer it holds, the second opinion
+    // apart: what the exact stage's budgets are proportional to.
+    let mut continuation_spent = 0;
     // Whether the coupled continuation supplied the continuation's answer.
     let mut coupled_kept = false;
+    // Whether the continuation reached the last `τ` by both its routes.
+    let mut two_routes = false;
     'ladder: for &stage in STAGES.iter() {
         // An answer from a compared stage ends the ladder before the first
         // stage that is not compared (the penalty).
@@ -1169,11 +1470,12 @@ fn solve_mpcc_on_run_clock(
                 // schedule's budget allowed (`relu_nn` digits_128x3: 285
                 // iterations needed, 200 given).
                 let exp_floor: usize = if coupled_kept { FINISH_BUDGET_FLOOR } else { 0 };
-                let budget = exact_stage_budget(
+                let budget = exact_opinion_budget(
+                    two_routes,
                     accepted.is_some(),
-                    iterations_of(&solves, MpccStage::Continuation),
-                )
-                .map(|b| b.max(exp_floor));
+                    continuation_spent,
+                    exp_floor,
+                );
                 if let Some(b) = budget {
                     set_budget(app, b);
                 }
@@ -1222,8 +1524,8 @@ fn solve_mpcc_on_run_clock(
                         relaxed
                     };
                     let fb = finish_budget(iterations_of(&solves, MpccStage::Exact));
-                    let finish =
-                        finish_from(app, stage, &relaxed, fb, FinishStart::Warm, &mut solves);
+                    let warm = [FinishStart::Warm];
+                    let finish = finish_relaxed(app, stage, &relaxed, fb, &warm, &mut solves);
                     if user_stopped() {
                         break 'ladder;
                     }
@@ -1290,13 +1592,30 @@ fn solve_mpcc_on_run_clock(
                         break 'exact_stage cands;
                     }
                 }
+                // Two opinions as well: both of the continuation's routes
+                // reached the last `τ` and the better answer is exact. The
+                // relaxed path not answering takes nothing from them (on
+                // NOSBENCH it often reports the relaxation infeasible from the
+                // model's own start, after hundreds of iterations).
+                if two_routes
+                    && accepted
+                        .as_ref()
+                        .is_some_and(|(_, c, _, _)| c.exact_lowering)
+                {
+                    report(
+                        "pounce: complementarity: both routes of the continuation are behind an \
+                         exact answer; skipping the cold exact product.",
+                    );
+                    exact = exact_stage_verdict(path_verdict, None);
+                    break 'exact_stage cands;
+                }
                 let answered = accepted.is_some() || path_answer.is_some();
-                let cold_budget = exact_stage_budget(
+                let cold_budget = exact_opinion_budget(
+                    two_routes,
                     answered,
-                    iterations_of(&solves, MpccStage::Continuation)
-                        + iterations_of(&solves, MpccStage::Exact),
-                )
-                .map(|b| b.max(exp_floor));
+                    continuation_spent + iterations_of(&solves, MpccStage::Exact),
+                    exp_floor,
+                );
                 // `G·H <= 0` also runs when the equality solve fails, not
                 // only when it is refused: the two have the same feasible
                 // set, but the equality makes every product row an equality
@@ -1334,19 +1653,13 @@ fn solve_mpcc_on_run_clock(
                 cands.extend(cold);
                 cands
             }
-            MpccStage::Continuation => {
-                let mut last: Option<Captured> = None;
-                // Iterations the last converged rung took (its retry budget).
-                let mut last_its = 0;
-                // Iterations of the attempt that produced the last rung's
-                // point, not every attempt in its call ([`warm_rung_max_iter`]).
-                let mut last_point_its = 0;
-                // The coupled continuation (`complementarity_continuation =
-                // coupled`): the first rung as an ordinary relaxation, then
-                // one solve with τ tied to μ ([`Lowering::Coupled`]) from the
-                // second τ to the last, then the exact finish. Kept on the
-                // test the schedule's own answer passes; otherwise the
-                // schedule resumes at its second rung, warm from the first.
+            MpccStage::Continuation => 'continuation: {
+                // The coupled continuation (`complementarity_continuation`
+                // `both` or `coupled`): the first rung as an ordinary
+                // relaxation, then one solve with τ tied to μ
+                // ([`Lowering::Coupled`]) from the second τ to the last, then
+                // the exact finish. Kept if it is a tight answer; otherwise the
+                // schedule takes over at its second rung, warm from the first.
                 //
                 // The first rung stays ordinary on purpose: solving the
                 // smoothest relaxation fully is what reaches the better
@@ -1355,8 +1668,7 @@ fn solve_mpcc_on_run_clock(
                 // schedule spends (on `relu_nn`, τ = 0.1 and 0.01 alone are
                 // 60% of its iterations).
                 let last_tau = SCHOLTES_SCHEDULE[SCHOLTES_SCHEDULE.len() - 1];
-                let mut resume_below = Number::INFINITY;
-                let mut coupled_finish: Option<Option<Captured>> = None;
+                let mut from: Option<(Captured, Number)> = None;
                 if coupled {
                     let (factor, max_cut) = (COUPLED_TAU_PER_MU, COUPLED_MAX_CUT);
                     baseline(app);
@@ -1372,246 +1684,197 @@ fn solve_mpcc_on_run_clock(
                     }
                     if !converged(first.status) {
                         // The schedule stops at a first rung that does not
-                        // converge (below: no earlier rung to retry from), so
-                        // this does too, rather than solving it again.
-                        resume_below = 0.0;
-                    } else {
-                        baseline(app);
-                        for a in warm_start_assignments(first.statistics.final_mu) {
-                            let _ = app.options_mut().read_from_str(&a, true);
-                        }
-                        // The barrier restarts where τ = factor·μ puts it:
-                        // warm at the first rung's tiny μ, the coupled solve
-                        // crawls (digits_128x3: 251 iterations against 66).
-                        let mu0 = (SCHOLTES_SCHEDULE[1] / factor).clamp(1e-9, 1e-1);
-                        let _ = app
-                            .options_mut()
-                            .read_from_str(&format!("mu_init {mu0:e}\n"), true);
-                        // On a budget: where the coupled solve crawls (IEEE 300
-                        // transmission cases: 3100 iterations to the floor,
-                        // against 900 for the whole schedule) the schedule is
-                        // the cheaper route, and it resumes from here.
-                        let first_its = first.statistics.iteration_count.max(0) as usize;
-                        set_budget(
-                            app,
-                            (COUPLED_BUDGET_FACTOR * first_its).max(COUPLED_BUDGET_FLOOR),
-                        );
-                        let c = run(
+                        // converge (no earlier rung to retry from), so this
+                        // does too, rather than solving it again.
+                        report(&first_rung_failed(stage, first.status));
+                        break 'continuation Vec::new();
+                    }
+                    baseline(app);
+                    for a in warm_start_assignments(first.statistics.final_mu) {
+                        let _ = app.options_mut().read_from_str(&a, true);
+                    }
+                    // The barrier restarts where τ = factor·μ puts it:
+                    // warm at the first rung's tiny μ, the coupled solve
+                    // crawls (digits_128x3: 251 iterations against 66).
+                    let mu0 = (SCHOLTES_SCHEDULE[1] / factor).clamp(1e-9, 1e-1);
+                    let _ = app
+                        .options_mut()
+                        .read_from_str(&format!("mu_init {mu0:e}\n"), true);
+                    // On a budget: where the coupled solve crawls (IEEE 300
+                    // transmission cases: 3100 iterations to the floor,
+                    // against 900 for the whole schedule) the schedule is
+                    // the cheaper route, and it takes over from here.
+                    set_budget(app, coupled_budget(point_iterations(&first), both_routes));
+                    let c = run(
+                        app,
+                        stage,
+                        Lowering::Coupled {
+                            tau0: SCHOLTES_SCHEDULE[1],
+                            floor: last_tau,
+                            factor,
+                            max_cut,
+                        },
+                        Some(first.warm()),
+                        &mut solves,
+                    );
+                    if user_stopped() {
+                        break 'ladder;
+                    }
+                    let at_floor = wrapper
+                        .borrow()
+                        .current_tau()
+                        .is_some_and(|t| t <= last_tau * (1.0 + 1e-9));
+                    if halted() {
+                        // Out of time: the stage offers the tightest relaxation
+                        // that converged, and nothing else starts.
+                        let held = if converged(c.status) { c } else { first };
+                        break 'continuation vec![held];
+                    }
+                    if converged(c.status) && at_floor {
+                        // Where the branch does not answer, which start
+                        // converges on the exact product from the coupled
+                        // endpoint differs by model: three, each on a short
+                        // budget, the first that converges kept.
+                        let finish = finish_relaxed(
                             app,
                             stage,
-                            Lowering::Coupled {
-                                tau0: SCHOLTES_SCHEDULE[1],
-                                floor: last_tau,
-                                factor,
-                                max_cut,
-                            },
-                            Some(first.warm()),
+                            &c,
+                            COUPLED_FINISH_BUDGET,
+                            &COUPLED_FINISH_STARTS,
                             &mut solves,
                         );
                         if user_stopped() {
                             break 'ladder;
                         }
-                        let at_floor = wrapper
-                            .borrow()
-                            .current_tau()
-                            .is_some_and(|t| t <= last_tau * (1.0 + 1e-9));
-                        let mut kept = false;
-                        if converged(c.status) && at_floor {
-                            // The exact product is degenerate at the coupled
-                            // endpoint, and which start converges from it
-                            // differs by model: three, each on a short budget,
-                            // the first that converges kept.
-                            let mut fin = None;
-                            for start in COUPLED_FINISH_STARTS {
-                                let f = finish_from(
+                        // Kept if the candidate (the finish, or the relaxed
+                        // point it falls back to) converged with every product
+                        // in tolerance and certifies as a tight answer.
+                        let held = keep_finish(finish.clone(), c, stage.label(), report);
+                        let tight = accepts(held.status, held.max_abs_product, tol)
+                            && certify_cached(&held.x)
+                                .is_some_and(|ct| answers(ct.class) && ct.tight);
+                        if tight || halted() {
+                            coupled_kept = true;
+                            continuation_spent = iterations_of(&solves, stage);
+                            // With the exact stage not run, the finish -- an
+                            // exact solve -- is the verdict when nothing
+                            // answers, never the relaxed solve.
+                            if !strategy.runs(MpccStage::Exact) {
+                                exact = finish;
+                            }
+                            let mut cands = vec![held];
+                            if !both_routes || halted() {
+                                break 'continuation cands;
+                            }
+                            // The second opinion: the schedule, resumed from
+                            // the first rung. Solving each relaxation in full
+                            // before tightening it lets a pair change sides
+                            // that the coupled solve, tightening on every
+                            // barrier update, has already committed: the
+                            // schedule was better on 41 of 91 NOSBENCH models
+                            // and worse on none (gh#1481). On 13 random ReLU
+                            // networks it was better on 1 and worse on 6, and
+                            // its second and third rungs cost several times the
+                            // whole coupled route, so it runs on a budget
+                            // ([`schedule_opinion_budget`],
+                            // [`opinion_rung_budget`]).
+                            let cap = schedule_opinion_budget(
+                                solves
+                                    .iter()
+                                    .filter(|s| s.stage == stage)
+                                    .map(|s| s.iterations)
+                                    .sum(),
+                            );
+                            let begun = solves.len();
+                            let from = Some((first, SCHOLTES_SCHEDULE[0]));
+                            let second = schedule(app, stage, from, Some(cap), &mut solves);
+                            if user_stopped() {
+                                break 'ladder;
+                            }
+                            let spent: usize = solves[begun..].iter().map(|s| s.iterations).sum();
+                            let Some((b, _)) = second.filter(|&(_, t)| t <= last_tau) else {
+                                report(&format!(
+                                    "pounce: complementarity: the schedule, run as a second \
+                                     opinion on the coupled continuation, did not reach τ = \
+                                     {last_tau:.0e} ({spent} iterations of {cap}); keeping the \
+                                     coupled answer."
+                                ));
+                                break 'continuation cands;
+                            };
+                            two_routes = true;
+                            let (f_a, f_b) = (min_obj(&cands[0]), min_obj(&b));
+                            let a = &cands[0];
+                            let same = answers_agree(f_a, f_b, a.slack + b.slack, a.gap + b.gap);
+                            report(&format!(
+                                "pounce: complementarity: the schedule, run as a second opinion \
+                                 on the coupled continuation, {} (minimized objective {f_b:.6e} \
+                                 against {f_a:.6e}, {spent} iterations).",
+                                if same {
+                                    "agrees"
+                                } else if f_b < f_a {
+                                    "found a better point"
+                                } else {
+                                    "found no better point"
+                                }
+                            ));
+                            // Only a better point is worth its exact finish.
+                            if !same && f_b < f_a {
+                                let warm = [FinishStart::Warm];
+                                let finish = finish_relaxed(
                                     app,
                                     stage,
-                                    &c,
+                                    &b,
                                     COUPLED_FINISH_BUDGET,
-                                    start,
+                                    &warm,
                                     &mut solves,
                                 );
                                 if user_stopped() {
                                     break 'ladder;
                                 }
-                                let done = f
-                                    .as_ref()
-                                    .is_some_and(|f| accepts(f.status, f.max_abs_product, tol));
-                                // Kept: the attempt that came closest, not the
-                                // last one (it becomes the verdict when nothing
-                                // answers under `strategy = continuation`).
-                                if done || closer_finish(f.as_ref(), fin.as_ref()) {
-                                    fin = f;
-                                }
-                                if done || halted() {
-                                    break;
-                                }
+                                cands.push(keep_finish(finish, b, stage.label(), report));
                             }
-                            // Kept on the test the schedule's own answer
-                            // passes below: the candidate (the finish, or the
-                            // relaxed point it falls back to) converged with
-                            // every product in tolerance and certifies tight S.
-                            let mut sink = |_: &str| {};
-                            let cand =
-                                keep_finish(fin.clone(), c.clone(), stage.label(), &mut sink);
-                            let answers_tight = accepts(cand.status, cand.max_abs_product, tol)
-                                && certify_cached(&cand.x)
-                                    .is_some_and(|ct| answers(ct.class) && ct.tight);
-                            if answers_tight {
-                                // The schedule loop below is skipped
-                                // (`resume_below = 0`), so its retry budgets
-                                // are not read.
-                                kept = true;
-                                coupled_kept = true;
-                                coupled_finish = Some(fin);
-                                resume_below = 0.0;
-                                last = Some(c.clone());
-                            }
-                        }
-                        if !kept && halted() {
-                            // Out of time: the stage offers the tightest
-                            // relaxation that converged, and no rung starts.
-                            resume_below = 0.0;
-                            last = Some(if converged(c.status) { c } else { first });
-                        } else if !kept {
-                            report(&format!(
-                                "pounce: complementarity: the coupled continuation did not reach \
-                                 an exact answer; resuming the schedule at τ = {:.0e}.",
-                                SCHOLTES_SCHEDULE[1]
-                            ));
-                            resume_below = SCHOLTES_SCHEDULE[0];
-                            last_its = first.statistics.iteration_count.max(0) as usize;
-                            last_point_its = last_its;
-                            last = Some(first);
+                            break 'continuation cands;
                         }
                     }
+                    report(&format!(
+                        "pounce: complementarity: the coupled continuation did not reach an \
+                         exact answer; resuming the schedule at τ = {:.0e}.",
+                        SCHOLTES_SCHEDULE[1]
+                    ));
+                    from = Some((first, SCHOLTES_SCHEDULE[0]));
                 }
-                for &tau in SCHOLTES_SCHEDULE
-                    .iter()
-                    .filter(|&&t| t < resume_below * (1.0 - 1e-12))
-                {
-                    baseline(app);
-                    // Read after `baseline`: a budget is set only while the
-                    // fallback that rescues a capped rung will run.
-                    let fallback_live = app.is_mu_strategy_fallback_enabled();
-                    let warm = last.as_ref().map(|c| {
-                        for a in warm_start_assignments(c.statistics.final_mu) {
-                            let _ = app.options_mut().read_from_str(&a, true);
-                        }
-                        // `max_iter` only: unlike a finish's budget, this keeps
-                        // `mu_strategy_fallback` live, which re-solves a
-                        // crawling rung cold and is what rescued the q98 rung.
-                        if let Some(it) =
-                            warm_rung_max_iter(fallback_live, last_point_its, caller_max_iter)
-                        {
-                            let _ = app
-                                .options_mut()
-                                .read_from_str(&format!("max_iter {it}\n"), true);
-                        }
-                        c.warm()
-                    });
-                    let mut c = run(app, stage, Lowering::Relaxed(tau), warm, &mut solves);
+                let last = schedule(app, stage, from, None, &mut solves);
+                if user_stopped() {
+                    break 'ladder;
+                }
+                let Some((relaxed, _)) = last else {
                     if halted() {
-                        break;
+                        break 'ladder;
                     }
-                    if !converged(c.status) {
-                        let Some(prev) = &last else { break };
-                        // One weaker rung before giving up on the schedule:
-                        // the previous stage's x only, no dual warm start,
-                        // but the barrier where that stage left it rather
-                        // than back at `mu_init`'s 0.1, and a budget of twice
-                        // what that stage took (MacMPEC `siouxfls`: the cold
-                        // retry of its failed `1e-7` rung cost 727
-                        // iterations). Skipping straight to the finish instead
-                        // was measured and dropped: on CALIPSO's rocket the
-                        // later rungs reach a better branch (1531.73 against
-                        // 1533.81) that the skip loses.
-                        baseline(app);
-                        // The override carries no duals; a caller's
-                        // `warm_start_init_point yes` would ask for them and
-                        // refuse the start.
-                        let _ = app
-                            .options_mut()
-                            .read_from_str("warm_start_init_point no\n", true);
-                        if let Some(mu) = warm_start_assignments(prev.statistics.final_mu)
-                            .into_iter()
-                            .find(|a| a.starts_with("mu_init"))
-                        {
-                            let _ = app.options_mut().read_from_str(&mu, true);
-                        }
-                        set_budget(app, (2 * last_its).max(RUNG_RETRY_FLOOR));
-                        let primal = StartOverride {
-                            x: prev.x.clone(),
-                            ..Default::default()
-                        };
-                        c = run(
-                            app,
-                            stage,
-                            Lowering::Relaxed(tau),
-                            Some(primal),
-                            &mut solves,
-                        );
-                        if halted() || !converged(c.status) {
-                            break;
-                        }
+                    if let Some(s) = solves.last() {
+                        report(&first_rung_failed(stage, s.status));
                     }
-                    last_its = solves.last().map_or(0, |s| s.budget_iterations);
-                    last_point_its = c.statistics.iteration_count.max(0) as usize;
-                    last = Some(c);
+                    break 'continuation Vec::new();
+                };
+                // The finish. On a budget ([`FINISH_BUDGET_FLOOR`], or what the
+                // schedule spent if more): one that has not converged by then
+                // leaves the schedule's own answer, which satisfies every
+                // product to the last τ; accepted on the same test.
+                let finish = (!halted())
+                    .then(|| {
+                        let budget = finish_budget(iterations_of(&solves, stage));
+                        let warm = [FinishStart::Warm];
+                        finish_relaxed(app, stage, &relaxed, budget, &warm, &mut solves)
+                    })
+                    .flatten();
+                if user_stopped() {
+                    break 'ladder;
                 }
-                if user_stopped() || (halted() && last.is_none()) {
-                    break;
+                continuation_spent = iterations_of(&solves, stage);
+                if !strategy.runs(MpccStage::Exact) {
+                    exact = finish.clone();
                 }
-                match last {
-                    None => {
-                        report(&format!(
-                            "pounce: complementarity: {} did not solve its first relaxation \
-                             (τ = {:.0e}, {:?}); trying the next formulation.",
-                            stage.label(),
-                            SCHOLTES_SCHEDULE[0],
-                            solves.last().map(|s| s.status),
-                        ));
-                        Vec::new()
-                    }
-                    Some(relaxed) => {
-                        // The finish: exact product from the end of the
-                        // schedule; `G·H <= 0` where the equality would
-                        // over-determine the model (same feasible set).
-                        //
-                        // On a budget ([`FINISH_BUDGET_FLOOR`], or what the
-                        // schedule spent if more): a finish that has not
-                        // converged by then leaves the schedule's answer.
-                        let finish = match coupled_finish.take() {
-                            Some(f) => f,
-                            None if halted() => None,
-                            None => {
-                                let budget =
-                                    finish_budget(iterations_of(&solves, MpccStage::Continuation));
-                                finish_from(
-                                    app,
-                                    stage,
-                                    &relaxed,
-                                    budget,
-                                    FinishStart::Warm,
-                                    &mut solves,
-                                )
-                            }
-                        };
-                        if user_stopped() {
-                            break;
-                        }
-                        // With the exact stage not run, the finish -- an
-                        // exact-product solve -- is the verdict when nothing
-                        // answers, never the relaxed solve below.
-                        if !strategy.runs(MpccStage::Exact) {
-                            exact = finish.clone();
-                        }
-                        // A finish that does not converge leaves the
-                        // continuation's own answer, which satisfies every
-                        // product to the last τ; accepted on the same test.
-                        vec![keep_finish(finish, relaxed, stage.label(), report)]
-                    }
-                }
+                vec![keep_finish(finish, relaxed, stage.label(), report)]
             }
             // Not in STAGES: run only from a reported point, below.
             MpccStage::Branch | MpccStage::Polish => Vec::new(),
@@ -1757,32 +2020,6 @@ fn solve_mpcc_on_run_clock(
         *stopped.borrow_mut() = Some(c);
     }
 
-    // One branch NLP: `bounds` pinned, `stage` recorded, every option back to
-    // the caller's afterwards. The polish and the B-escape both run through
-    // it, so a change to how a branch solve is set up is made once.
-    let branch_solve = |app: &mut IpoptApplication,
-                        stage: MpccStage,
-                        bounds,
-                        start: StartOverride,
-                        warm: Option<(Number, usize)>,
-                        solves: &mut Vec<MpccSolveRecord>|
-     -> Captured {
-        wrapper.borrow_mut().set_branch(Some(bounds));
-        app.set_in_retry_sequence(true);
-        baseline(app);
-        if let Some((final_mu, budget)) = warm {
-            for a in warm_start_assignments(final_mu) {
-                let _ = app.options_mut().read_from_str(&a, true);
-            }
-            set_budget(app, budget);
-        }
-        let c = run(app, stage, Lowering::Ineq, Some(start), solves);
-        wrapper.borrow_mut().set_branch(None);
-        app.set_in_retry_sequence(false);
-        restore(app);
-        c
-    };
-
     // The polish ([`natural_residual`]). Every stage stops at a product near
     // the last `τ`, so a pair nearly biactive at the answer keeps both sides
     // near `sqrt(τ)`. A reported point whose largest `min(|G|, |H|)` exceeds
@@ -1807,21 +2044,10 @@ fn solve_mpcc_on_run_clock(
             });
         if let Some((r_old, bounds)) = found.filter(|(r, _)| *r > POLISH_TRIGGER * solver_tol) {
             // Warm from the whole point at the barrier it ended on, as a
-            // finish is: the branch can be nonconvex, and from `x` alone the
-            // re-solve is pushed `bound_push` off its bounds and may settle in
-            // another well (a capacity best response from
-            // CapacityEquilibriaBenchmarks.jl moved 5.5e-5 above its global
-            // optimum to remove a residual of 1.6e-8). The product rows'
-            // multipliers are zeroed: they come from whichever lowering
-            // produced the answer (an exact product's can take either sign),
-            // and on the branch, with one side of each pair held at zero, those
-            // rows are inactive and their multiplier is 0.
-            let mut start = chosen.warm();
-            let m_inner = wrapper.borrow().m_inner();
-            if let Some(rows) = start.lambda.get_mut(m_inner..) {
-                rows.fill(0.0);
-            }
+            // finish is ([`branch_start`]).
+            let start = branch_start(chosen, wrapper.borrow().m_inner());
             let budget = finish_budget(converged_iterations(solves.iter()));
+            app.set_in_retry_sequence(true);
             let c = branch_solve(
                 app,
                 MpccStage::Polish,
@@ -1830,6 +2056,7 @@ fn solve_mpcc_on_run_clock(
                 Some((chosen.statistics.final_mu, budget)),
                 &mut solves,
             );
+            app.set_in_retry_sequence(false);
             if !halted() {
                 let f_old = sense * objective_at(&inner, &chosen.x);
                 let f_new = sense * objective_at(&inner, &c.x);
@@ -1957,7 +2184,9 @@ fn solve_mpcc_on_run_clock(
                 x: chosen.x.clone(),
                 ..Default::default()
             };
+            app.set_in_retry_sequence(true);
             let c = branch_solve(app, MpccStage::Branch, bounds, start, None, &mut solves);
+            app.set_in_retry_sequence(false);
             b_check = Some(bc);
             if halted() {
                 break;
@@ -2441,6 +2670,7 @@ mod tests {
             budget_iterations: its,
             max_abs_product: 0.0,
             seconds: 0.0,
+            objective: 0.0,
         }
     }
 

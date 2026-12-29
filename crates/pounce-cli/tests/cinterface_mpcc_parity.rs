@@ -25,14 +25,14 @@
 //! Before this test the C API had only been compared with the CLI through
 //! hand-written callbacks (`pounce-cinterface/tests/common/qpec.rs`, the
 //! `QpecSmall` of `python/tests/test_complementarity.py`), and on
-//! `qpec_small` those took 139 iterations against the CLI's 191 while C and
-//! Python agreed bit for bit. Bisected (§9 S1-I8 of
+//! `qpec_small` those then took 139 iterations against the CLI's 191 while C
+//! and Python agreed bit for bit. Bisected (§9 S1-I8 of
 //! `dev-notes/issue-1147-c-api-capabilities-plan.md`), the cause is the
 //! model, not the frontend: AMPL writes a row's constant into its bound, so
 //! the `.nl` reader hands the solver `2 y1 - x >= 1`, where the hand-written
 //! model says `2 y1 - 1 - x >= 0`. The two are the same set; their `g`, and
 //! the products the driver forms from it, differ in the last bits, and the
-//! third Scholtes solve of this degenerate model goes 47 iterations one way
+//! third Scholtes solve of this degenerate model went 47 iterations one way
 //! and 24 the other. With the `.nl` evaluator behind the callbacks the C API
 //! reproduces the CLI exactly on every fixture and option set below; no
 //! option the CLI sets, and no optional TNLP answer (scaling suffixes,
@@ -52,7 +52,8 @@
 //! `NlTnlp` negates a maximize objective, so its callbacks — and therefore
 //! the C API and Python — minimize `-f` and report `-f*`; the CLI reports in
 //! the model's sense. `design_cent_3` is a maximize model; its C objective is
-//! the CLI's negated, bit for bit.
+//! the CLI's negated, bit for bit, and so is each lowered solve's `objective`
+//! in the block.
 //!
 //! **Python parity is pinned on Linux x86_64 only.** The CLI and the C API
 //! run on the same machine in this test, so `assert_cli_exact` holds to the
@@ -247,7 +248,14 @@ impl Row {
             c["statistics"]["iteration_count"], cli["statistics"]["iteration_count"],
             "{name}: iteration_count"
         );
-        assert_eq!(block(c), block(cli), "{name}: complementarity block");
+        // Each lowered solve's objective is in its frontend's sense too.
+        let mut c_block = block(c);
+        for s in c_block["solves"].as_array_mut().unwrap() {
+            if let Some(f) = s["objective"].as_f64() {
+                s["objective"] = Value::from(sense * f);
+            }
+        }
+        assert_eq!(c_block, block(cli), "{name}: complementarity block");
         self
     }
 
@@ -367,15 +375,15 @@ impl Row {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn qpec_small_s_stationary_polish_taken() {
+fn qpec_small_s_stationary_answer() {
     let r = row("qpec_small", &[], false);
     r.assert_cli_exact().assert_python_exact("qpec_small");
     assert_eq!(r.at("/certificate/class"), "S");
     assert_eq!(r.at("/reported"), "answer");
     assert_eq!(r.at("/strategy"), "both");
-    assert_eq!(r.at("/polish/taken"), true);
-    // The trajectory the hand-written callbacks could not reproduce (139).
-    assert_eq!(r.at("/total_iterations"), 191);
+    assert_eq!(r.at("/polish"), Value::Null, "polish not run");
+    // The trajectory the hand-written callbacks do not reproduce (158).
+    assert_eq!(r.at("/total_iterations"), 159);
 }
 
 #[test]
@@ -479,6 +487,19 @@ fn qpec_small_continuation_schedule() {
     );
     r.assert_cli_exact()
         .assert_python_exact("qpec_small_schedule");
+    assert_eq!(r.at("/certificate/class"), "S");
+}
+
+/// The coupled continuation without the schedule as its second opinion.
+#[test]
+fn qpec_small_continuation_coupled() {
+    let r = row(
+        "qpec_small",
+        &["complementarity_continuation=coupled"],
+        false,
+    );
+    r.assert_cli_exact()
+        .assert_python_exact("qpec_small_coupled");
     assert_eq!(r.at("/certificate/class"), "S");
 }
 

@@ -546,7 +546,8 @@ point (`POUNCE_CC_CLASS_S`, `_W`, `_NONE`, `_NOT_SEARCHED`, or `_ABSENT` when
 the model could not be evaluated there), the B-stationarity check
 (`POUNCE_CC_B_VERDICT_*`), escapes, lifted pairs, the natural residual and
 the polish. `GetPounceComplementaritySolve` reads lowered solve `k`
-(`0 <= k < n_solves`: stage, `tau`, status, iterations, violation, seconds)
+(`0 <= k < n_solves`: stage, `tau`, status, iterations, violation, seconds,
+objective)
 into a `PounceComplementaritySolve`. `GetPounceComplementarityText` copies
 the summary line (`POUNCE_CC_TEXT_SUMMARY`), the polish's reason for not
 taking its point (`POUNCE_CC_TEXT_POLISH_REASON`) or the B-check's reason
@@ -578,8 +579,8 @@ C API reproduces the CLI bit for bit, report block included.
   hand-written model says `2 y1 - 1 - x >= 0`. The feasible set is the
   same, but `g` and the products the driver forms from it differ in the
   last bits, and on a degenerate model that moves the iteration count
-  (`qpec_small`: 191 iterations in all from the `.nl` form, 139 from the
-  hand-written one, same answer). To reproduce the CLI, pass the rows as
+  (`qpec_small` under `complementarity_strategy=exact`: 127 iterations in all
+  from the `.nl` form, 73 from the hand-written one, same answer). To reproduce the CLI, pass the rows as
   the `.nl` file writes them. Neither form is more correct.
 - **The nonlinear variables, under `hessian_approximation=limited-memory`.**
   The `.nl` header says which variables enter nonlinearly and the CLI
@@ -590,7 +591,7 @@ C API reproduces the CLI bit for bit, report block included.
 
 A maximize objective is a third, cosmetic, difference: the `.nl` reader
 negates it, so the CLI reports `f*` where a callback that minimizes `-f`
-reports `-f*`.
+reports `-f*`. Each lowered solve's `objective` follows the same sense.
 
 ## Solve report
 

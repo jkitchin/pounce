@@ -2895,12 +2895,13 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
     r.add_string_option(
         "complementarity_continuation",
         "How the Scholtes continuation tightens its relaxation G*H <= tau (pounce extension; not in upstream Ipopt).",
-        "coupled",
+        "both",
         &[
+            ("both", "coupled, then the schedule on a limited budget as a second opinion; the lower objective wins"),
             ("coupled", "solve tau = 1 as an ordinary relaxation, then tighten tau with the barrier parameter inside one solve, falling back to the schedule when that does not answer"),
             ("schedule", "one warm-started solve per tau in 1, 1e-1, ..., 1e-8"),
         ],
-        "Only read when the model declares complementarity pairs and the continuation runs (complementarity_strategy both or continuation). coupled ties tau to mu (tau = max(1e-8, mu), at most a tenfold cut per barrier update), so the relaxation tightens as the barrier falls instead of each tighter rung starting outside its relaxation and climbing back. Its answer is kept only if it passes the same acceptance as the schedule's (converged, every product in tolerance, a tight S certificate); otherwise the schedule resumes from the first rung. schedule is the behaviour before this option.",
+        "Only read when the model declares complementarity pairs and the continuation runs (complementarity_strategy both or continuation). coupled ties tau to mu (tau = max(1e-8, mu), at most a tenfold cut per barrier update), so the relaxation tightens as the barrier falls instead of each tighter rung starting outside its relaxation and climbing back. Its answer is kept only if it passes the same acceptance as the schedule's (converged, every product in tolerance, a tight S certificate); otherwise the schedule resumes from the first rung. both also runs the schedule from the first rung when the coupled answer is kept, on at most five times the coupled route's iterations (at least 200), and keeps the lower objective: neither route dominates, the schedule ending better on 41 of 91 NOSBENCH models and the coupled solve on 6 of 13 random ReLU networks. Set coupled or schedule to pay for one route.",
     )?;
 
     r.add_string_option(

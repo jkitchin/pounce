@@ -13,6 +13,7 @@
 //! |----------------|-----------------------------------------|-----------------|
 //! | `S`            | `QpecSmall` (`common/qpec.rs`)          | answer          |
 //! | `W`            | `ralph1` (`fixtures_mpcc/ralph1.nl`)    | weak fallback   |
+//! | `W`, polished  | `corner`                                | weak fallback   |
 //! | `none`         | `infeasible_pair` (`fixtures_mpcc/`)    | verdict         |
 //! | `not searched` | 605 active bounds, a duplicate row      | answer          |
 
@@ -235,6 +236,27 @@ impl Model {
             &[INF, INF, INF],
             &[(2, 0)],
             vec![2.0, 2.0],
+        )
+    }
+
+    /// `min -2x + 3y`, `x, y >= 0`, row 0 `-y >= 0`, and
+    /// `0 <= x ⟂ 2x - 2y >= 0` (row 1), from the origin, which is the only
+    /// feasible point. The penalty stage supplies the point reported, complementary
+    /// only to `min(G, H) ≈ 5e-5`, so the branch polish runs and is taken.
+    pub fn corner() -> Model {
+        let lin = Linear {
+            c: vec![-2.0, 3.0],
+            jac: vec![(0, 1, -1.0), (1, 0, 2.0), (1, 1, -2.0)],
+            m: 2,
+        };
+        Model::linear(
+            lin,
+            &[0.0, 0.0],
+            &[INF, INF],
+            &[0.0, 0.0],
+            &[INF, INF],
+            &[(1, 0)],
+            vec![0.0, 0.0],
         )
     }
 

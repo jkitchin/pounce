@@ -1251,6 +1251,10 @@ typedef struct {
     ipnumber max_abs_product;
     /** Wall-clock seconds; NaN when unmeasured. */
     ipnumber seconds;
+    /** The declared model's objective at its point (not the relaxation's
+     *  or the penalty's); NaN when it returned no point or the model does
+     *  not evaluate there. Appended after 0.24.1. */
+    ipnumber objective;
 } PounceComplementaritySolve;
 
 /**
