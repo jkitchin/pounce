@@ -71,12 +71,15 @@ end
     @test Pounce._check_native_version(v"0.24.0-rc1") === nothing
     @test Pounce._check_native_version(v"0.24.0") === nothing
     @test Pounce._check_native_version(v"0.24.99") === nothing
+    @test Pounce._check_native_version(v"0.25.0-rc1") === nothing
+    @test Pounce._check_native_version(v"0.25.0") === nothing
+    @test Pounce._check_native_version(v"0.25.99") === nothing
     for version in (
         v"0.14.9",
         v"0.15.0-rc1",
-        v"0.25.0-0",
-        v"0.25.0-rc1",
-        v"0.25.0",
+        v"0.26.0-0",
+        v"0.26.0-rc1",
+        v"0.26.0",
         v"1.0.0",
     )
         @test_throws ErrorException Pounce._check_native_version(version)

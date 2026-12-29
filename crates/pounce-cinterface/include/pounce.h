@@ -38,9 +38,9 @@
  * Version
  * ----------------------------------------------------------------- */
 #define POUNCE_VERSION_MAJOR 0
-#define POUNCE_VERSION_MINOR 24
-#define POUNCE_VERSION_PATCH 1
-#define POUNCE_VERSION "0.24.1"
+#define POUNCE_VERSION_MINOR 25
+#define POUNCE_VERSION_PATCH 0
+#define POUNCE_VERSION "0.25.0"
 
 /* -----------------------------------------------------------------
  * Error codes: one namespace for every POUNCE extension

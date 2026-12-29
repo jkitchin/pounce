@@ -185,7 +185,7 @@ Most HPC sites run Apptainer/Singularity rather than Docker; it pulls the
 same image and runs it as your own user:
 
 ```sh
-apptainer pull pounce.sif docker://ghcr.io/jkitchin/pounce:0.24.1
+apptainer pull pounce.sif docker://ghcr.io/jkitchin/pounce:0.25.0
 apptainer run pounce.sif problem.nl
 ```
 
@@ -466,8 +466,8 @@ suites, the NETLIB/Meszaros LPs, the Maros-Meszaros QPs (each also through
 the convex arm), an L-BFGS leg and a curated subset of Mittelmann's `lpopt` LPs, and checks
 complementarity solves against MacMPEC's best-known objectives. Every suite
 feeds one report, [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md),
-with provenance (versions, git SHA, linear solvers, threads). At 0.24.0
-POUNCE reaches strict Optimal on 1309 of 1345 problems, against 1260 for
+with provenance (versions, git SHA, linear solvers, threads). At 0.25.0
+POUNCE reaches strict Optimal on 1310 of 1345 problems, against 1260 for
 Ipopt-MA57.
 
 ```sh
