@@ -765,9 +765,6 @@ where
         .then(|| QpPresolve::build(&qp_data, &qp_data.bl, &qp_data.bu))
         .flatten()
         .filter(|(pre, _)| qp_solver.begin_presolved(pre));
-    // gh#1345 P5: step 4's first step QP is step 3's QP re-centred, so its
-    // reduction replays step 3's plan (handed to step 4's solver below).
-    let step3_plan = presolved.as_ref().map(|(pre, _)| pre.plan().clone());
     let eqp = match presolved {
         Some((pre, reduced)) => {
             let (kr, mr) = pre.reduced_dims();
@@ -788,6 +785,10 @@ where
                 _ => true,
             };
             if sound && reduced_outcome_is_final(&sol) {
+                // gh#1345 P5: step 4's first step QP is step 3's QP
+                // re-centred, so its reduction replays this plan. As in the
+                // SQP, a reduction whose solve is not kept leaves none.
+                qp_solver.set_presolve_plan(Some(pre.plan().clone()));
                 sol
             } else {
                 tracing::debug!(target: "pounce::crossover",
@@ -996,7 +997,6 @@ where
     // On step 3's solver it pins on step 3's layout and the reset reuses
     // that factor. Everything the solver keeps is checked against the QP it
     // is next given, so a different pattern costs what it did before.
-    qp_solver.set_presolve_plan(step3_plan);
     sqp.adopt_qp_solver(qp_solver);
     iter.working = Some(step3_working.unwrap_or(working));
     let res = match sqp.optimize_with_warm_start(nlp, Some(iter)) {
