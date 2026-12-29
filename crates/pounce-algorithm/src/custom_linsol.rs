@@ -248,6 +248,12 @@ impl CustomLinearSolver {
         &self.name
     }
 
+    /// Whether the library reports the number of negative eigenvalues.
+    pub fn provides_inertia(&self) -> bool {
+        // SAFETY: validated in `from_vtable`, lives for the process.
+        unsafe { &*self.vt.0 }.provides_inertia != 0
+    }
+
     /// Attach the cell the application publishes KKT metadata through.
     pub fn with_metadata(mut self, cell: KktMetadataCell) -> Self {
         self.metadata = Some(cell);
@@ -266,21 +272,26 @@ impl CustomLinearSolver {
 
     /// A fresh backend instance (one `create` call).
     pub fn make_backend(&self) -> Box<dyn SparseSymLinearSolverInterface> {
-        // SAFETY: validated in `from_vtable`; `create` is non-null.
-        let t = unsafe { &*self.vt.0 };
-        let state = match t.create {
-            // SAFETY: the options pointer is a live NUL-terminated string.
-            Some(f) => unsafe { f(self.options.as_ptr()) },
-            None => std::ptr::null_mut(),
-        };
         Box::new(CustomBackend {
             vt: self.vt,
-            state,
+            state: create_instance(self.vt, &self.options),
+            has_structure: false,
+            options: self.options.clone(),
             name: self.name.clone(),
             metadata: self.metadata.clone(),
             values: Vec::new(),
             neg_evals: 0,
         })
+    }
+}
+
+/// One `create` call; NULL if the library returns that.
+fn create_instance(vt: VtPtr, options: &CStr) -> *mut c_void {
+    // SAFETY: validated in `from_vtable`; `create` is non-null.
+    match unsafe { &*vt.0 }.create {
+        // SAFETY: the options pointer is a live NUL-terminated string.
+        Some(f) => unsafe { f(options.as_ptr()) },
+        None => std::ptr::null_mut(),
     }
 }
 
@@ -328,10 +339,14 @@ pub fn load(path: &str, _options: &str) -> Result<CustomLinearSolver, String> {
     ))
 }
 
-/// One solver instance behind the vtable.
+/// A solver behind the vtable: one instance at a time, a new one for every
+/// new matrix pattern (see [`Self::start_pattern`]).
 pub struct CustomBackend {
     vt: VtPtr,
     state: *mut c_void,
+    /// `state` has been given its pattern.
+    has_structure: bool,
+    options: CString,
     name: String,
     metadata: Option<KktMetadataCell>,
     values: Vec<Number>,
@@ -340,18 +355,34 @@ pub struct CustomBackend {
 
 impl Drop for CustomBackend {
     fn drop(&mut self) {
-        // SAFETY: validated vtable; `destroy` is non-null; state came from
-        // `create` and is destroyed once.
-        let t = unsafe { &*self.vt.0 };
-        if !self.state.is_null()
-            && let Some(f) = t.destroy
-        {
-            unsafe { f(self.state) };
-        }
+        self.destroy_instance();
     }
 }
 
 impl CustomBackend {
+    fn destroy_instance(&mut self) {
+        let state = std::mem::replace(&mut self.state, std::ptr::null_mut());
+        if !state.is_null()
+            && let Some(f) = self.t().destroy
+        {
+            // SAFETY: validated vtable; `state` came from `create`, and the
+            // field no longer holds it, so it is destroyed once.
+            unsafe { f(state) };
+        }
+    }
+
+    /// Make `state` an instance that has no pattern yet. `pounce.h` fixes an
+    /// instance's pattern from `initialize_structure` until `destroy`, so a
+    /// solver may allocate there without freeing. The interior point keeps to
+    /// one pattern. An active-set QP changes it with the working set.
+    fn start_pattern(&mut self) {
+        if self.has_structure {
+            self.destroy_instance();
+            self.state = create_instance(self.vt, &self.options);
+        }
+        self.has_structure = true;
+    }
+
     fn t(&self) -> &PounceLinearSolverVTable {
         // SAFETY: validated in `from_vtable`, lives for the process.
         unsafe { &*self.vt.0 }
@@ -408,6 +439,7 @@ impl SparseSymLinearSolverInterface for CustomBackend {
         ia: &[Index],
         ja: &[Index],
     ) -> ESymSolverStatus {
+        self.start_pattern();
         if self.state.is_null() {
             tracing::warn!(
                 target: "pounce::linsol",

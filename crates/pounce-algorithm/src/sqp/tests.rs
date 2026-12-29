@@ -11,6 +11,7 @@ use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
 use crate::sqp::result::{SqpError, SqpStatus};
 use crate::sqp::sqp_alg::SqpAlgorithm;
+use crate::sqp::step_qp_solver::StepQpSolver;
 use pounce_common::types::{Index, NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linalg::dense_vector::{DenseVector, DenseVectorSpace};
 use pounce_linalg::expansion_matrix::{ExpansionMatrix, ExpansionMatrixSpace};
@@ -2774,6 +2775,82 @@ fn ipm_seed_uses_the_configured_backend() {
     );
 }
 
+/// gh#1483: a QP solver that says it handles cold starts gets its first step
+/// QP cold, and POUNCE factors nothing for it. One that does not say so gets
+/// the interior point's working set instead.
+#[test]
+fn a_qp_solver_that_handles_cold_starts_gets_no_ipm_seed() {
+    use pounce_qp::{QpError, QpOptions, QpProblem, QpSolution, QpSolver, QpWarmStart, WorkingSet};
+    use std::cell::Cell;
+
+    /// POUNCE's solver under another answer to `handles_cold_start`, counting
+    /// the cold solves it is asked for.
+    struct Supplied {
+        inner: ParametricActiveSetSolver,
+        handles: bool,
+        cold: Rc<Cell<usize>>,
+    }
+    impl QpSolver for Supplied {
+        fn solve(
+            &mut self,
+            qp: &QpProblem,
+            ws: Option<&QpWarmStart>,
+            opts: &QpOptions,
+        ) -> Result<QpSolution, QpError> {
+            self.cold.set(self.cold.get() + usize::from(ws.is_none()));
+            self.inner.solve(qp, ws, opts)
+        }
+        fn solve_parametric(
+            &mut self,
+            qp_prev: &QpProblem,
+            sol_prev: &QpSolution,
+            qp_new: &QpProblem,
+            opts: &QpOptions,
+        ) -> Result<QpSolution, QpError> {
+            self.inner.solve_parametric(qp_prev, sol_prev, qp_new, opts)
+        }
+        fn solve_with_working_set(
+            &mut self,
+            qp: &QpProblem,
+            working: &WorkingSet,
+            opts: &QpOptions,
+        ) -> Result<QpSolution, QpError> {
+            self.inner.solve_with_working_set(qp, working, opts)
+        }
+        fn handles_cold_start(&self) -> bool {
+            self.handles
+        }
+    }
+
+    for handles in [true, false] {
+        let cold = Rc::new(Cell::new(0));
+        let seed_backends = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&seed_backends);
+        let solver = Supplied {
+            inner: ParametricActiveSetSolver::new(Box::new(
+                pounce_feral::FeralSolverInterface::new(),
+            )),
+            handles,
+            cold: Rc::clone(&cold),
+        };
+        let opts = SqpOptions {
+            qp_ipm_cold_start_min_dim: Some(0),
+            ..SqpOptions::default()
+        };
+        let res = SqpAlgorithm::with_qp_solver(Box::new(solver), opts)
+            .with_seed_backend(Box::new(move || {
+                counted.set(counted.get() + 1);
+                Box::new(pounce_feral::FeralSolverInterface::new())
+            }))
+            .optimize(&mut SimplexProjNlp)
+            .unwrap();
+        assert_eq!(res.status, SqpStatus::Optimal);
+        assert_eq!(cold.get() > 0, handles, "cold solves: {}", cold.get());
+        assert_eq!(seed_backends.get() == 0, handles, "handles = {handles}");
+        assert_eq!(res.n_qp_working_set_changes > 0, handles);
+    }
+}
+
 /// A nonconvex NLP under the exact Hessian. Where the Hessian is not PSD the
 /// certificate declines and the step QP is solved from cold exactly as
 /// before, so the answer cannot change; where an iterate's Hessian happens to
@@ -2936,8 +3013,9 @@ fn a_warm_step_qp_over_its_budget_is_seeded() {
         ..QpOptions::sqp_subproblem()
     };
     let solve = |last_seed: Option<usize>| {
-        let mut solver =
-            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let mut solver: StepQpSolver =
+            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()))
+                .into();
         let seed = IpmSeed::default();
         seed.last_iters.set(last_seed);
         let sol = solve_subproblem_qp(
@@ -3005,8 +3083,8 @@ fn a_step_qp_fallback_chain_shares_one_time_budget() {
         time_limit: Some(budget),
         ..QpOptions::sqp_subproblem()
     };
-    let mut solver =
-        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+    let mut solver: StepQpSolver =
+        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new())).into();
     let seed = IpmSeed::default();
     *seed.backend.borrow_mut() = Some(Box::new(|| -> Box<dyn SparseSymLinearSolverInterface> {
         std::thread::sleep(Duration::from_millis(250));
@@ -3076,8 +3154,9 @@ fn an_inaccurate_ipm_seed_still_seeds_the_step_qp() {
     );
     let opts = QpOptions::sqp_subproblem();
     let solve = |cap: Option<usize>| {
-        let mut solver =
-            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+        let mut solver: StepQpSolver =
+            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()))
+                .into();
         let seed = IpmSeed {
             max_iter: cap,
             ..IpmSeed::default()
@@ -4354,8 +4433,8 @@ fn issue1344_rescue_step_qps_carry_the_presolve_flag() {
     let (xl, xu) = nlp.variable_bounds();
     let (bl, bu) = nlp.constraint_bounds();
     let h = nlp.eval_hess_lag(&x, &[0.0, 0.0]);
-    let mut solver =
-        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+    let mut solver: StepQpSolver =
+        ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new())).into();
     let opts = QpOptions::sqp_subproblem();
     for presolve in [false, true] {
         let (tried, convex) = convexified_step_qp(

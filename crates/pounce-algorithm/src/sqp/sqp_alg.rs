@@ -1,6 +1,7 @@
 //! `SqpAlgorithm` — active-set SQP outer loop. Consumes an
 //! `SqpProblemSpec` for evaluation; delegates the QP subproblem
-//! solve to `pounce_qp::ParametricActiveSetSolver`.
+//! solve to a `pounce_qp::QpSolver`: `ParametricActiveSetSolver`, unless a
+//! `LinearSolverProvider` supplies another (gh#1483).
 //!
 //! Outer loop (Nocedal-Wright §18 standard SQP):
 //! 1. Evaluate `f, ∇f, c, ∇c, ∇²L` at `x_k`.
@@ -24,14 +25,15 @@ use crate::sqp::line_search::{inf_norm, l1_merit_line_search};
 use crate::sqp::options::{SqpGlobalization, SqpHessianSource, SqpOptions};
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
-use crate::sqp::qp_presolve::{PresolvePlan, QpPresolve, lifted_is_kkt, reduced_outcome_is_final};
+use crate::sqp::qp_presolve::{QpPresolve, lifted_is_kkt, reduced_outcome_is_final};
 use crate::sqp::result::{SqpError, SqpResult, SqpStatus};
+use crate::sqp::step_qp_solver::StepQpSolver;
 use pounce_common::types::{Index, NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linalg::triplet::GenTMatrix;
 use pounce_linsol::SparseSymLinearSolverInterface;
 use pounce_qp::{
-    BoundStatus, ConsStatus, HessianInertia, ParametricActiveSetSolver, QpOptions, QpSolver,
-    QpStatus, WorkingSet,
+    BoundStatus, ConsStatus, HessianInertia, ParametricActiveSetSolver, QpOptions, QpStatus,
+    WorkingSet,
 };
 
 /// Header for the `sqp_print_level >= 1` iteration table.
@@ -158,7 +160,7 @@ pub type SqpIterationHook = Box<dyn FnMut(&SqpIterationInfo<'_>) -> bool>;
 pub struct SqpAlgorithm {
     curvature_probe: Option<SqpCurvatureProbe>,
     iteration_hook: Option<SqpIterationHook>,
-    qp_solver: ParametricActiveSetSolver,
+    qp_solver: StepQpSolver,
     qp_opts: QpOptions,
     opts: SqpOptions,
     /// `opts.hessian` resolved for the current solve's `n` (see
@@ -170,7 +172,8 @@ pub struct SqpAlgorithm {
     /// `opts.globalization = L1Elastic`.
     filter: SqpFilter,
     /// Whether this solve's cold step QPs are seeded by the convex interior
-    /// point; set per solve from `opts.qp_ipm_cold_start_min_dim`.
+    /// point; set per solve from `opts.qp_ipm_cold_start_min_dim`, and off for
+    /// a QP solver that handles a cold start itself.
     ipm_cold_start: bool,
     /// The last interior-point seed's iteration count, which sets a warm
     /// step QP's budget (see [`solve_subproblem_qp`]).
@@ -218,26 +221,30 @@ impl SqpAlgorithm {
         }
     }
 
-    /// Start this run's step QPs from `plan`, the doubleton presolve plan of
-    /// a QP solved before it (crossover's step 3, gh#1345 P5); the first
-    /// step QP replays it if it still holds.
-    pub(crate) fn seed_presolve_plan(&mut self, plan: PresolvePlan) {
-        set_presolve_plan(&mut self.qp_solver, plan);
-    }
-
     /// Solve this run's step QPs on `solver`, a QP solver that has already
     /// solved a QP of the same model (crossover's step 3, gh#1360), in place
     /// of the one this driver was built with. It keeps what that solve left:
     /// the linear solver's symbolic analysis and the Schur layout, so a first
     /// step QP of the same pattern neither re-analyses nor pins on another
-    /// pattern. `solver` must factor with the backend this driver would
-    /// have used.
-    pub(crate) fn adopt_qp_solver(&mut self, mut solver: ParametricActiveSetSolver) {
-        solver.discard_pinned_factor();
+    /// pattern; and the doubleton presolve plan, which the first step QP
+    /// replays if it still holds (gh#1345 P5).
+    pub(crate) fn adopt_qp_solver(&mut self, mut solver: StepQpSolver) {
+        solver.forget_matrices();
         self.qp_solver = solver;
     }
 
     pub fn new(qp_solver: ParametricActiveSetSolver, opts: SqpOptions) -> Self {
+        Self::with_step_qp_solver(qp_solver.into(), opts)
+    }
+
+    /// [`Self::new`] on any [`pounce_qp::QpSolver`], such as the one a
+    /// [`LinearSolverProvider`](crate::linear_solver_provider::LinearSolverProvider)
+    /// supplies (gh#1483).
+    pub fn with_qp_solver(qp_solver: Box<dyn pounce_qp::QpSolver>, opts: SqpOptions) -> Self {
+        Self::with_step_qp_solver(qp_solver.into(), opts)
+    }
+
+    pub(crate) fn with_step_qp_solver(qp_solver: StepQpSolver, opts: SqpOptions) -> Self {
         Self {
             qp_solver,
             qp_opts: QpOptions::sqp_subproblem(),
@@ -350,7 +357,8 @@ impl SqpAlgorithm {
         self.ipm_cold_start = self
             .opts
             .qp_ipm_cold_start_min_dim
-            .is_some_and(|d| nlp.n() + nlp.m() >= d);
+            .is_some_and(|d| nlp.n() + nlp.m() >= d)
+            && !self.qp_solver.handles_cold_start();
         self.ipm_seed.last_iters.set(None);
         let res = self.optimize_inner(nlp, warm);
         (
@@ -2986,7 +2994,7 @@ fn negative_curvature_at_kkt_point(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn convexified_step_qp<N: SqpProblemSpec>(
     nlp: &mut N,
-    solver: &mut ParametricActiveSetSolver,
+    solver: &mut StepQpSolver,
     qp_opts: &QpOptions,
     deadline: Option<&pounce_common::timing::Deadline>,
     seed: Option<&IpmSeed>,
@@ -3179,7 +3187,7 @@ const REFLECTED_SHIFT_FLOOR: Number = 1e-6;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn trust_region_step_qp<N: SqpProblemSpec>(
     nlp: &mut N,
-    solver: &mut ParametricActiveSetSolver,
+    solver: &mut StepQpSolver,
     qp_opts: &QpOptions,
     deadline: Option<&pounce_common::timing::Deadline>,
     seed: Option<&IpmSeed>,
@@ -3351,7 +3359,7 @@ pub(crate) fn step_qp_iter_budget(current: u32, n: usize, m: usize) -> u32 {
 /// have named the Schur path's `O(m·nnz(A))` reset assembly at once (gh#1061:
 /// 2.2 s per Schur-path refactorization against 0.57 s off it).
 fn solve_step_qp(
-    solver: &mut ParametricActiveSetSolver,
+    solver: &mut StepQpSolver,
     data: &SqpQpData,
     warm: Option<&WorkingSet>,
     opts: &QpOptions,
@@ -3377,23 +3385,11 @@ fn solve_step_qp(
 /// feasibly is also given a budget: [`WARM_ITERS_PER_SEED_ITER`] active-set
 /// iterations per iteration the last seed took. A warm solve that would need
 /// more is costing more than seeding it, and is seeded instead.
-/// The presolve plan kept on `solver` by the last reduction solved on it
-/// (gh#1345 P5).
-pub(crate) fn presolve_plan(solver: &mut ParametricActiveSetSolver) -> Option<PresolvePlan> {
-    solver
-        .caller_cache_mut()
-        .as_ref()
-        .and_then(|c| c.downcast_ref::<PresolvePlan>())
-        .cloned()
-}
-
-/// Keep `plan` on `solver` for the next step QP to replay.
-pub(crate) fn set_presolve_plan(solver: &mut ParametricActiveSetSolver, plan: PresolvePlan) {
-    *solver.caller_cache_mut() = Some(Box::new(plan));
-}
-
+///
+/// A solver that declines a reduction ([`pounce_qp::QpSolver::begin_presolved`])
+/// is given the unreduced QP.
 pub(crate) fn solve_subproblem_qp(
-    solver: &mut ParametricActiveSetSolver,
+    solver: &mut StepQpSolver,
     data: &SqpQpData,
     qp: pounce_qp::QpProblem<'_>,
     warm: Option<&WorkingSet>,
@@ -3414,7 +3410,8 @@ pub(crate) fn solve_subproblem_qp(
     let mut unreduced_opts = None;
     if data.presolve()
         && let Some((pre, reduced, replayed)) =
-            QpPresolve::build_replaying(data, qp.bl, qp.bu, presolve_plan(solver).as_ref())
+            QpPresolve::build_replaying(data, qp.bl, qp.bu, solver.presolve_plan())
+        && solver.begin_presolved(&pre)
     {
         let (kr, mr) = pre.reduced_dims();
         tracing::debug!(target: "pounce::sqp::qp",
@@ -3429,20 +3426,21 @@ pub(crate) fn solve_subproblem_qp(
             seed,
             kind,
         );
+        solver.end_presolved();
         let sol = sol.map(|s| pre.lift_solution(data, s));
         let sound = match &sol {
             Ok(s) if s.status == QpStatus::Optimal => lifted_is_kkt(data, qp.bl, qp.bu, s, opts),
             _ => true,
         };
         if sound && reduced_outcome_is_final(&sol) {
-            set_presolve_plan(solver, pre.plan().clone());
+            solver.set_presolve_plan(Some(pre.plan().clone()));
             return sol;
         }
         // A reduction whose solve is not kept is not replayed either: the
         // next step QP plans afresh rather than pay for the same failed
         // reduced solve again (a replay can hold a pivot down to
         // `REPLAY_PIVOT_RATIO`, which a fresh plan would have dropped).
-        *solver.caller_cache_mut() = None;
+        solver.set_presolve_plan(None);
         tracing::debug!(target: "pounce::sqp::qp",
             "{kind}: presolved QP ended {:?} (lifted KKT point: {sound}); solving it unreduced",
             sol.as_ref().map(|s| s.status));
@@ -3455,8 +3453,7 @@ pub(crate) fn solve_subproblem_qp(
     }
     let opts = unreduced_opts.as_ref().unwrap_or(opts);
     let started = std::time::Instant::now();
-    let guards_before = solver.rank_guard_calls();
-    let split_before = solver.linsol_time_split();
+    let before = solver.diagnostics();
     // `opts.time_limit` is this subproblem's budget, not each stage's: the
     // chain below (stabilized → standard, warm → seed → warm again, seed →
     // cold) used to hand every stage the full limit afresh, so one step QP
@@ -3496,7 +3493,7 @@ pub(crate) fn solve_subproblem_qp(
                  phase1={}",
                 qp.n, qp.m, warm.is_some(), data.stabilization().unwrap_or(0.0), s.status,
                 elapsed, s.stats.n_working_set_changes, s.stats.n_refactor,
-                s.stats.n_schur_updates, solver.rank_guard_calls() - guards_before,
+                s.stats.n_schur_updates, rank_guards_since(solver, &before),
                 s.stats.used_phase1),
             Err(e) => tracing::debug!(target: "pounce::sqp::qp",
                 "{kind} (n={}, m={}, stabilized): error {e:?} after {elapsed:.3?}", qp.n, qp.m),
@@ -3576,8 +3573,11 @@ pub(crate) fn solve_subproblem_qp(
         (None, None) => solver.solve(&qp, None, &left(opts)),
     };
     let elapsed = started.elapsed();
-    let rank_guard_calls = solver.rank_guard_calls() - guards_before;
-    let t = solver.linsol_time_split().since(&split_before);
+    let rank_guard_calls = rank_guards_since(solver, &before);
+    let t = solver
+        .diagnostics()
+        .linsol_times
+        .since(&before.linsol_times);
     let other = elapsed.saturating_sub(t.factor + t.resolve + t.rank_test);
     match &sol {
         Ok(s) => tracing::debug!(target: "pounce::sqp::qp",
@@ -3597,6 +3597,14 @@ pub(crate) fn solve_subproblem_qp(
     Ok(data.unlift_solution(sol?))
 }
 
+/// Rank tests `solver` ran since `before`, for the log.
+fn rank_guards_since(solver: &StepQpSolver, before: &pounce_qp::QpSolverDiagnostics) -> u32 {
+    solver
+        .diagnostics()
+        .rank_guard_calls
+        .saturating_sub(before.rank_guard_calls)
+}
+
 /// A step QP solved by the convex interior point and finished by the
 /// active-set solver from the working set that solution identifies, or `None`
 /// to fall back to the active-set path as before (see
@@ -3611,7 +3619,7 @@ pub(crate) fn solve_subproblem_qp(
 /// comes back, so the step, its multipliers and its working set are the
 /// active-set method's own; the interior point only chose where it starts.
 fn ipm_seeded_step_qp(
-    solver: &mut ParametricActiveSetSolver,
+    solver: &mut StepQpSolver,
     qp: &pounce_qp::QpProblem,
     hess_inf: Number,
     opts: &QpOptions,

@@ -3,6 +3,7 @@
 //! the QP solver never copies the Hessian or Jacobian.
 
 use crate::error::{QpError, QpStatus};
+use crate::factor::LinsolTimes;
 use crate::working_set::WorkingSet;
 use pounce_common::Number;
 use pounce_linalg::triplet::{GenTMatrix, SymTMatrix};
@@ -110,6 +111,60 @@ impl<'a> QpProblem<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// How a reduced QP relates to the one it was reduced from, by variable and
+/// row. Handed to [`QpSolver::begin_presolved`](crate::QpSolver::begin_presolved).
+///
+/// The reduction fixes variables and merges variables linked by two-variable
+/// equality rows, which it removes. Every group of merged variables is one
+/// reduced variable, named after one of its members, its *survivor*.
+///
+/// A stabilized subproblem ([`QpOptions::stabilized_columns`](crate::QpOptions::stabilized_columns))
+/// has one residual column more per row, after the variables counted here.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct QpReduction<'a> {
+    /// Original variable → reduced variable; `None` for a fixed one. Its
+    /// length is the original variable count.
+    pub var_map: &'a [Option<usize>],
+    /// Reduced variable → its survivor, an original variable.
+    pub survivors: &'a [usize],
+    /// Reduced row → original row, ascending. The original rows not listed
+    /// were removed.
+    pub kept_rows: &'a [usize],
+    /// The original row count.
+    pub n_rows: usize,
+}
+
+impl<'a> QpReduction<'a> {
+    /// A reduction from its maps, for testing a solver's
+    /// [`begin_presolved`](crate::QpSolver::begin_presolved).
+    pub fn new(
+        var_map: &'a [Option<usize>],
+        survivors: &'a [usize],
+        kept_rows: &'a [usize],
+        n_rows: usize,
+    ) -> Self {
+        Self {
+            var_map,
+            survivors,
+            kept_rows,
+            n_rows,
+        }
+    }
+
+    /// The original variables each reduced variable stands for, ascending:
+    /// [`Self::var_map`] inverted. Fixed variables are in no group.
+    pub fn var_groups(&self) -> Vec<Vec<usize>> {
+        let mut groups = vec![Vec::new(); self.survivors.len()];
+        for (v, col) in self.var_map.iter().enumerate() {
+            if let Some(col) = *col {
+                groups[col].push(v);
+            }
+        }
+        groups
     }
 }
 
@@ -228,6 +283,20 @@ impl QpStats {
         self.n_refactor = total.n_refactor;
         self.n_schur_updates = total.n_schur_updates;
     }
+}
+
+/// Counters a [`QpSolver`](crate::QpSolver) reports for the caller's log
+/// ([`QpSolver::diagnostics`](crate::QpSolver::diagnostics)), across every
+/// solve since it was built. Nothing is decided from them.
+///
+/// Outside this crate, start from `default()` and set the fields you have.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct QpSolverDiagnostics {
+    /// Linear-independence rank tests run.
+    pub rank_guard_calls: u32,
+    /// Where the linear algebra spent its time.
+    pub linsol_times: LinsolTimes,
 }
 
 /// [`crate::negcurv::SecondOrder`] reduced to a verdict, for

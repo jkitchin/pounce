@@ -239,8 +239,13 @@ summed) on a pattern fixed at `initialize_structure`. When
 eigenvalues and pounce runs its usual inertia correction on it. A
 `linear_solver=custom` whose library cannot be loaded refuses the solve
 with `Invalid_Option`; it never falls back to another solver. The custom
-solver serves the interior point, its restoration phase and the active-set
-SQP's QP subproblems; crossover keeps using FERAL.
+solver serves the interior point, its restoration phase and the QP subproblems
+of `algorithm=active-set-sqp`. Those QPs need `provides_inertia`: without the
+inertia an active-set method can stop at a saddle point and call it optimal,
+so for a solver that does not report it they are solved with FERAL, with a
+warning. Their matrix changes pattern as the active set changes, and each new
+pattern goes to a new instance (`destroy`, then `create`). Crossover and
+`ipm_sqp_handover` keep using FERAL.
 
 **Block labels.** Metadata set with
 
@@ -321,7 +326,9 @@ limited-memory low-rank wrapper, which it puts around the provider's solver as
 it does around the standard one; and in restoration, inside
 `AugRestoSystemSolver`, where `ctx.prefix` is `"resto."`. The FERAL-only Schur
 and block-parallel paths stand down. The active-set SQP's QP subproblem is not
-an augmented system and keeps the default backend. Registration is refused
+an augmented system: it goes to the provider only if the provider also supplies
+a [QP solver](#a-qp-solver-for-the-active-set-phases), and to the default
+backend otherwise. Registration is refused
 for a name `linear_solver` already has, or for options that collide with
 registered ones. An `Err` from the provider's `validate` refuses the solve
 with `Invalid_Option`. An `Err` from `aug_system_solver` fails it at the
@@ -373,6 +380,60 @@ and treat the system as singular. A solver whose
 request and trusted: there is no residual refinement, and an "improve this
 solution" request becomes a fresh solve. The low-rank and restoration
 wrappers pass the answer through. It defaults to `false`.
+
+#### A QP solver for the active-set phases
+
+`crossover=yes`, `ipm_sqp_handover=yes` and `algorithm=active-set-sqp` solve
+their step QPs with POUNCE's active-set solver, on FERAL (or, for
+`active-set-sqp`, on a `linear_solver=custom` library). A provider that can solve those QPs itself, with a
+structured active-set method for instance, returns its solver from
+`qp_solver`:
+
+```rust
+impl LinearSolverProvider for Structured {
+    // ... name, register_options and aug_system_solver as above
+
+    fn qp_solver(&self, ctx: &QpSolverContext<'_>)
+        -> Result<Option<Box<dyn QpSolver>>, String> {
+        // ctx.options, ctx.metadata, ctx.default_backend(): as above.
+        Ok(Some(Box::new(MyQpSolver::new(ctx.metadata.clone()))))
+    }
+}
+```
+
+`QpSolver` is the trait in the `pounce-qp` crate that POUNCE's own solver
+implements; its documentation states the sign convention and what each status
+promises. `qp_solver` is called once per SQP solve and once per crossover or
+handover attempt. The solver it returns gets every step QP of that solve or
+attempt, second-order corrections included, so it can keep a symbolic analysis
+from one QP to the next. The default, `Ok(None)`, keeps POUNCE's solver.
+
+* **Metadata.** `ctx.metadata` describes the interior point's
+  `[x | slacks | equality duals | inequality duals]` system, on all three
+  paths. QP variable `j` is its row `j`, and QP row `i` is its row
+  `n_x + n_s + i`.
+* **Cold starts.** On a large model (variables plus rows at least 5000), a step
+  QP without a usable working set is first solved by POUNCE's convex interior
+  point, on the default backend, and your solver gets the active set that
+  identifies. Return `true` from `handles_cold_start` to get such a QP as it
+  is. No factorization of POUNCE's own is then made for the step QPs.
+* **Presolved QPs.** Under
+  [`sqp_qp_presolve=yes`](crossover.md#coupled-copies-of-a-variable-sqp_qp_presolve-gh1344)
+  the solver is offered each reduction in `begin_presolved`, with the map from
+  the model's variables and rows to the reduced ones, before it is given the
+  reduced QP. A solver that cannot follow it returns `false` and gets the
+  unreduced QP.
+
+An `Err` from `qp_solver`, like a solution of the wrong size, is not answered
+with another solver. `active-set-sqp` ends in `Internal_Error`. A crossover or
+handover declines, and the interior-point result stands. It declines as well
+when the solver was built but solved none of the attempt's QPs.
+
+A status is taken as true. If your solver calls a step QP `Infeasible`,
+`active-set-sqp` can end and report the model infeasible, so return
+`NumericalError` when it only failed to find a feasible point. `Optimal` on a
+nonconvex QP must mean a local minimum: from a saddle point the SQP can stop
+and report it as solved.
 
 ## Sessions
 
