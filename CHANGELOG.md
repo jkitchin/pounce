@@ -33,6 +33,9 @@ changes.
   it an active-set method can stop at a saddle point and report it as optimal:
   they stay on FERAL, now with a warning. Every new matrix pattern goes to a
   new instance of the library, as `pounce.h` promises.
+- With `sqp_qp_presolve=yes`, crossover and `ipm_sqp_handover` no longer hand
+  the active-set run the presolve plan of a first QP whose reduced solve
+  failed. The SQP already dropped such a plan between its own step QPs.
 
 ## [0.25.0] - 2026-12-28
 
