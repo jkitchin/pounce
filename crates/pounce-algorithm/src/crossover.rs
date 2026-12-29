@@ -62,7 +62,7 @@
 //! **SQP** over `pounce-qp`'s working-set interface, so:
 //!
 //! - Step 3 is expressed as one `pounce-qp`
-//!   [`QpSolver::solve_with_working_set`] against the NLP linearization at
+//!   [`pounce_qp::QpSolver::solve_with_working_set`] against the NLP linearization at
 //!   the interior iterate, warm-started with `A`. That call factorizes the
 //!   hinted active set to recover a primal, then pivots — which is exactly
 //!   "solve the EQP over `A`, and fix `A` where the tolerance test got it
@@ -111,8 +111,7 @@
 use pounce_common::types::{NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 use pounce_linsol::SparseSymLinearSolverInterface;
 use pounce_qp::{
-    BoundStatus, ConsStatus, ParametricActiveSetSolver, QpError, QpOptions, QpSolver, QpStatus,
-    WorkingSet,
+    BoundStatus, ConsStatus, ParametricActiveSetSolver, QpError, QpOptions, QpStatus, WorkingSet,
 };
 
 use crate::sqp::iterates::SqpIterates;
@@ -561,7 +560,7 @@ where
         opts,
         sqp_opts,
         qp_opts,
-        || Box::new(ParametricActiveSetSolver::new(make_backend())),
+        || ParametricActiveSetSolver::new(make_backend()).into(),
         make_sqp,
     )
 }
@@ -577,7 +576,7 @@ where
 ///
 /// Returns the report always, and the replacement solution only when it was
 /// accepted.
-pub fn run_with_qp_solver<N, Q, S>(
+pub(crate) fn run_with_qp_solver<N, Q, S>(
     nlp: &mut N,
     seed: &CrossoverSeed,
     opts: &CrossoverOptions,
@@ -588,7 +587,7 @@ pub fn run_with_qp_solver<N, Q, S>(
 ) -> (CrossoverReport, Option<SqpResult>)
 where
     N: SqpProblemSpec,
-    Q: FnOnce() -> Box<dyn QpSolver>,
+    Q: FnOnce() -> StepQpSolver,
     S: FnMut(SqpOptions) -> Option<SqpAlgorithm>,
 {
     let n = nlp.n();
@@ -730,7 +729,7 @@ where
         schur_lean_backsolves: true,
         ..qp_opts.clone()
     };
-    let mut qp_solver = StepQpSolver::from(make_qp_solver());
+    let mut qp_solver = make_qp_solver();
     let eqp_started = std::time::Instant::now();
     // The step-3 solve on `d` from working set `w`, both in `d`'s NLP
     // dimensions; the result is in them too.
@@ -827,6 +826,13 @@ where
             None,
         );
     }
+
+    // A solver from outside has solved nothing if step 3's QP did not end
+    // optimal and step 4 then stops at its first KKT test, before any QP.
+    // Such an attempt is declined below. POUNCE's own solver is not held to
+    // this.
+    let supplied_unsolved =
+        qp_solver.is_supplied() && !matches!(&eqp, Ok(sol) if sol.status == QpStatus::Optimal);
 
     let mut step3_failure = match &eqp {
         Ok(sol) if sol.status == QpStatus::TimeLimit => CrossoverDecline::TimeLimit,
@@ -1004,6 +1010,12 @@ where
         }
     };
     n_qp_solves += res.n_qp_solves;
+    if supplied_unsolved && res.n_qp_solves == 0 {
+        return (
+            CrossoverReport::declined(step3_failure).with_eqp(&eqp_report),
+            None,
+        );
+    }
     if res.status != SqpStatus::Optimal {
         let reason = if matches!(
             res.status,

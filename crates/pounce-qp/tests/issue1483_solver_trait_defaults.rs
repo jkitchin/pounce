@@ -71,12 +71,7 @@ fn with_qp<R>(f: impl FnOnce(&QpProblem) -> R) -> R {
 fn the_defaults_suit_a_solver_that_treats_every_qp_alone() {
     let mut solver = Minimal(own_solver());
     assert!(!solver.handles_cold_start());
-    let reduction = QpReduction {
-        var_map: &[Some(0)],
-        survivors: &[0],
-        kept_rows: &[],
-        n_rows: 0,
-    };
+    let reduction = QpReduction::new(&[Some(0)], &[0], &[], 0);
     assert!(solver.begin_presolved(&reduction));
     solver.end_presolved();
     solver.forget_matrices();
@@ -131,11 +126,6 @@ fn pounces_solver_keeps_its_own_behavior_behind_the_trait() {
 #[test]
 fn a_reduction_groups_every_variable_it_did_not_fix() {
     // x₁ is fixed, x₀ and x₃ are merged into x₃, x₂ stands alone.
-    let reduction = QpReduction {
-        var_map: &[Some(1), None, Some(0), Some(1)],
-        survivors: &[2, 3],
-        kept_rows: &[1],
-        n_rows: 2,
-    };
+    let reduction = QpReduction::new(&[Some(1), None, Some(0), Some(1)], &[2, 3], &[1], 2);
     assert_eq!(reduction.var_groups(), vec![vec![2], vec![0, 3]]);
 }

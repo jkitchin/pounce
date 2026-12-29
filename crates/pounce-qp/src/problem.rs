@@ -124,6 +124,7 @@ impl<'a> QpProblem<'a> {
 /// A stabilized subproblem ([`QpOptions::stabilized_columns`](crate::QpOptions::stabilized_columns))
 /// has one residual column more per row, after the variables counted here.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct QpReduction<'a> {
     /// Original variable → reduced variable; `None` for a fixed one. Its
     /// length is the original variable count.
@@ -137,7 +138,23 @@ pub struct QpReduction<'a> {
     pub n_rows: usize,
 }
 
-impl QpReduction<'_> {
+impl<'a> QpReduction<'a> {
+    /// A reduction from its maps, for testing a solver's
+    /// [`begin_presolved`](crate::QpSolver::begin_presolved).
+    pub fn new(
+        var_map: &'a [Option<usize>],
+        survivors: &'a [usize],
+        kept_rows: &'a [usize],
+        n_rows: usize,
+    ) -> Self {
+        Self {
+            var_map,
+            survivors,
+            kept_rows,
+            n_rows,
+        }
+    }
+
     /// The original variables each reduced variable stands for, ascending:
     /// [`Self::var_map`] inverted. Fixed variables are in no group.
     pub fn var_groups(&self) -> Vec<Vec<usize>> {
@@ -271,7 +288,10 @@ impl QpStats {
 /// Counters a [`QpSolver`](crate::QpSolver) reports for the caller's log
 /// ([`QpSolver::diagnostics`](crate::QpSolver::diagnostics)), across every
 /// solve since it was built. Nothing is decided from them.
+///
+/// Outside this crate, start from `default()` and set the fields you have.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct QpSolverDiagnostics {
     /// Linear-independence rank tests run.
     pub rank_guard_calls: u32,

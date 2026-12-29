@@ -19,17 +19,29 @@ pub(crate) struct StepQpSolver {
     /// solve was kept (gh#1345 P5). Consecutive step QPs, solved on one
     /// solver, replay it and so reduce to the same variables and rows.
     plan: Option<PresolvePlan>,
+    /// Not POUNCE's own solver. Crossover does not accept an attempt in which
+    /// such a solver solved nothing.
+    supplied: bool,
 }
 
+/// A solver from outside: a provider's, or an embedder's.
 impl From<Box<dyn QpSolver>> for StepQpSolver {
     fn from(solver: Box<dyn QpSolver>) -> Self {
-        Self { solver, plan: None }
+        Self {
+            solver,
+            plan: None,
+            supplied: true,
+        }
     }
 }
 
 impl From<ParametricActiveSetSolver> for StepQpSolver {
     fn from(solver: ParametricActiveSetSolver) -> Self {
-        (Box::new(solver) as Box<dyn QpSolver>).into()
+        Self {
+            solver: Box::new(solver),
+            plan: None,
+            supplied: false,
+        }
     }
 }
 
@@ -71,6 +83,11 @@ impl StepQpSolver {
         Ok(sol)
     }
 
+    /// Whether this is someone else's solver rather than POUNCE's own.
+    pub(crate) fn is_supplied(&self) -> bool {
+        self.supplied
+    }
+
     pub(crate) fn handles_cold_start(&self) -> bool {
         self.solver.handles_cold_start()
     }
@@ -86,12 +103,12 @@ impl StepQpSolver {
     /// Offer the solver the reduction `pre`; see [`QpSolver::begin_presolved`].
     pub(crate) fn begin_presolved(&mut self, pre: &QpPresolve) -> bool {
         let var_map = pre.var_map();
-        let taken = self.solver.begin_presolved(&QpReduction {
-            var_map: &var_map,
-            survivors: pre.survivors(),
-            kept_rows: pre.kept_rows(),
-            n_rows: pre.n_rows(),
-        });
+        let taken = self.solver.begin_presolved(&QpReduction::new(
+            &var_map,
+            pre.survivors(),
+            pre.kept_rows(),
+            pre.n_rows(),
+        ));
         if !taken {
             tracing::debug!(target: "pounce::sqp::qp",
                 "the QP solver declined the presolved QP; solving it unreduced");

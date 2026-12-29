@@ -512,7 +512,6 @@ fn custom_without_a_loadable_library_refuses_the_solve() {
     }
 }
 
-/// Every refusal, in the shared check order, and a refusal changes nothing.
 /// `algorithm=active-set-sqp` factors its QPs on the custom solver, which
 /// gets neither a layout nor metadata there: a QP's KKT matrix is not the
 /// interior point's system.
@@ -535,6 +534,7 @@ fn the_active_set_sqp_solves_its_qps_on_the_custom_solver() {
     assert_eq!(probe.metadata("block"), None);
 }
 
+/// Every refusal, in the shared check order, and a refusal changes nothing.
 #[test]
 fn metadata_setters_refuse_in_check_order() {
     let p = hs071(5.0);

@@ -41,6 +41,7 @@
 use crate::custom_linsol::KktMetadataCell;
 use crate::kkt::aug_system_solver::AugSystemSolver;
 use crate::kkt::std_aug_system_solver::StdAugSystemSolver;
+use crate::sqp::step_qp_solver::StepQpSolver;
 use pounce_common::exception::SolverException;
 use pounce_common::options_list::OptionsList;
 use pounce_common::reg_options::RegisteredOptions;
@@ -105,7 +106,8 @@ pub trait LinearSolverProvider: Send + Sync {
     ///
     /// An `Err` is reported and never answered with another solver. It fails
     /// an SQP solve at its first QP. A crossover or handover attempt declines
-    /// instead, and the interior-point result stands.
+    /// instead, and the interior-point result stands. An attempt in which the
+    /// solver was built but solved no QP declines too.
     fn qp_solver(&self, _ctx: &QpSolverContext<'_>) -> Result<Option<Box<dyn QpSolver>>, String> {
         Ok(None)
     }
@@ -295,7 +297,7 @@ impl std::fmt::Debug for ProviderSelection {
 pub(crate) fn step_qp_solver(
     selection: Option<&ProviderSelection>,
     make_backend: &mut dyn FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
-) -> Box<dyn QpSolver> {
+) -> StepQpSolver {
     if let Some(sel) = selection {
         let built = sel.provider.qp_solver(&QpSolverContext {
             options: &sel.options,
@@ -307,7 +309,7 @@ pub(crate) fn step_qp_solver(
             Ok(Some(solver)) => {
                 tracing::debug!(target: "pounce::sqp::qp",
                     "step QPs go to the QP solver of linear_solver={}", sel.provider.name());
-                return solver;
+                return solver.into();
             }
             Ok(None) => {}
             Err(e) => {
@@ -317,11 +319,11 @@ pub(crate) fn step_qp_solver(
                 );
                 eprintln!("{msg}");
                 tracing::error!(target: "pounce::linsol", "{msg}");
-                return Box::new(FailedProviderQpSolver(msg));
+                return (Box::new(FailedProviderQpSolver(msg)) as Box<dyn QpSolver>).into();
             }
         }
     }
-    Box::new(ParametricActiveSetSolver::new(make_backend()))
+    ParametricActiveSetSolver::new(make_backend()).into()
 }
 
 /// Stands in for a QP solver the provider failed to build, as

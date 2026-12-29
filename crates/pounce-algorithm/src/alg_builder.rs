@@ -1772,7 +1772,7 @@ impl AlgorithmBuilder {
             None => Box::new(move || factory(choice)),
         };
         Some(
-            crate::sqp::SqpAlgorithm::with_qp_solver(qp_solver, self.sqp.clone())
+            crate::sqp::SqpAlgorithm::with_step_qp_solver(qp_solver, self.sqp.clone())
                 .with_qp_options(self.sqp_qp.clone())
                 .with_seed_backend(seed_backend),
         )

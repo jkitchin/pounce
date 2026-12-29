@@ -76,7 +76,18 @@ const PIN_REPAIR_MIN_ROWS: usize = 4;
 /// * [`QpStatus::Optimal`](crate::QpStatus::Optimal) means a KKT point to
 ///   [`QpOptions::feas_tol`] and [`QpOptions::opt_tol`], with
 ///   `Hx + g + Aᵀλ_g − λ_x = 0`: a row's multiplier is negative at its lower
-///   bound and positive at its upper, and a variable's the reverse.
+///   bound and positive at its upper, and a variable's the reverse. On an
+///   indefinite `H` it must also be a local minimum of the QP, not only a
+///   first-order point: the SQP can stop at a saddle point otherwise, and
+///   report it as solved.
+/// * [`QpStatus::Infeasible`](crate::QpStatus::Infeasible) is a claim that no
+///   point meets the bounds and rows, and [`QpSolution::x`] is then a point of
+///   least violation. If that point does not reduce the violation much,
+///   `active-set-sqp` ends and reports the *model* infeasible. A solver that
+///   merely failed to find a feasible point returns `NumericalError`.
+/// * [`QpStatus::Unbounded`](crate::QpStatus::Unbounded) comes with
+///   [`QpSolution::unbounded_ray`], a feasible direction of descent without
+///   end. The SQP tests the ray on the model before it reports it unbounded.
 /// * [`QpSolution::working`] is the active set at that point. The next QP is
 ///   warm-started from it.
 /// * Running out of [`QpOptions::time_limit`] or [`QpOptions::max_iter`] is a

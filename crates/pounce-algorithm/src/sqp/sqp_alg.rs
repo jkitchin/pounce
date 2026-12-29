@@ -234,15 +234,19 @@ impl SqpAlgorithm {
     }
 
     pub fn new(qp_solver: ParametricActiveSetSolver, opts: SqpOptions) -> Self {
-        Self::with_qp_solver(Box::new(qp_solver), opts)
+        Self::with_step_qp_solver(qp_solver.into(), opts)
     }
 
     /// [`Self::new`] on any [`pounce_qp::QpSolver`], such as the one a
     /// [`LinearSolverProvider`](crate::linear_solver_provider::LinearSolverProvider)
     /// supplies (gh#1483).
     pub fn with_qp_solver(qp_solver: Box<dyn pounce_qp::QpSolver>, opts: SqpOptions) -> Self {
+        Self::with_step_qp_solver(qp_solver.into(), opts)
+    }
+
+    pub(crate) fn with_step_qp_solver(qp_solver: StepQpSolver, opts: SqpOptions) -> Self {
         Self {
-            qp_solver: qp_solver.into(),
+            qp_solver,
             qp_opts: QpOptions::sqp_subproblem(),
             hessian: opts.hessian,
             opts,

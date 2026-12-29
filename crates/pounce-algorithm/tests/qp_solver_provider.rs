@@ -29,7 +29,7 @@ use pounce_nlp::tnlp::{
 };
 use pounce_qp::{
     ParametricActiveSetSolver, QpError, QpOptions, QpProblem, QpReduction, QpSolution, QpSolver,
-    QpWarmStart, WorkingSet,
+    QpStatus, QpWarmStart, WorkingSet,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -256,6 +256,8 @@ impl LinearSolverProvider for Provider {
                 ("none", "no solver"),
                 ("fail", "an error"),
                 ("misfit", "a solver whose solutions are one variable short"),
+                ("error", "a solver that fails every QP"),
+                ("infeasible", "a solver that calls every QP infeasible"),
             ],
             "",
         )?;
@@ -299,6 +301,8 @@ impl LinearSolverProvider for Provider {
                 id,
                 presolve,
                 misfit: kind == "misfit",
+                error: kind == "error",
+                infeasible: kind == "infeasible",
                 inner: ParametricActiveSetSolver::new(ctx.default_backend()),
             }))),
         }
@@ -309,6 +313,8 @@ struct Recorder {
     id: usize,
     presolve: bool,
     misfit: bool,
+    error: bool,
+    infeasible: bool,
     inner: ParametricActiveSetSolver,
 }
 
@@ -321,11 +327,18 @@ impl Recorder {
             warm,
         });
     }
-    fn answer(&self, mut sol: QpSolution) -> QpSolution {
+    fn answer(&self, mut sol: QpSolution) -> Result<QpSolution, QpError> {
+        if self.error {
+            return Err(QpError::LinearSolverFailure("out of memory".into()));
+        }
+        if self.infeasible {
+            sol.status = QpStatus::Infeasible;
+            sol.x.fill(0.0);
+        }
         if self.misfit {
             sol.x.pop();
         }
-        sol
+        Ok(sol)
     }
 }
 
@@ -339,7 +352,7 @@ impl QpSolver for Recorder {
         opts: &QpOptions,
     ) -> Result<QpSolution, QpError> {
         self.log(qp, ws.is_some());
-        self.inner.solve(qp, ws, opts).map(|s| self.answer(s))
+        self.inner.solve(qp, ws, opts).and_then(|s| self.answer(s))
     }
     fn solve_parametric(
         &mut self,
@@ -359,7 +372,7 @@ impl QpSolver for Recorder {
         self.log(qp, true);
         self.inner
             .solve_with_working_set(qp, working, opts)
-            .map(|s| self.answer(s))
+            .and_then(|s| self.answer(s))
     }
     fn begin_presolved(&mut self, r: &QpReduction<'_>) -> bool {
         log(Event::Begin {
@@ -649,10 +662,11 @@ fn a_broken_qp_solver_fails_the_sqp() {
 }
 
 /// In crossover and handover the same solver declines the attempt, and the
-/// interior point's answer stands.
+/// interior point's answer stands. So does one that solves no QP: from the
+/// converged point step 4 passes its first KKT test and would be accepted.
 #[test]
 fn a_broken_qp_solver_declines_crossover_and_handover() {
-    for broken in ["fail", "misfit"] {
+    for broken in ["fail", "misfit", "error", "infeasible"] {
         let mut app = app(&[
             ("crossover", "yes"),
             ("ipm_sqp_handover", "yes"),

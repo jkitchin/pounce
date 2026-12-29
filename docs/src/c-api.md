@@ -426,7 +426,14 @@ from one QP to the next. The default, `Ok(None)`, keeps POUNCE's solver.
 
 An `Err` from `qp_solver`, like a solution of the wrong size, is not answered
 with another solver. `active-set-sqp` ends in `Internal_Error`. A crossover or
-handover declines, and the interior-point result stands.
+handover declines, and the interior-point result stands. It declines as well
+when the solver was built but solved none of the attempt's QPs.
+
+A status is taken as true. If your solver calls a step QP `Infeasible`,
+`active-set-sqp` can end and report the model infeasible, so return
+`NumericalError` when it only failed to find a feasible point. `Optimal` on a
+nonconvex QP must mean a local minimum: from a saddle point the SQP can stop
+and report it as solved.
 
 ## Sessions
 
