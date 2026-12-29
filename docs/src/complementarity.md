@@ -328,8 +328,8 @@ iterations by a third, with no answer changed:
 
   | suite | answers | iterations |
   |---|---|---|
-  | NOSBENCH (91) | 41 better, none worse; models over 1% above the best known: 26 → 0 | 115,493 → 89,510 |
-  | MacMPEC (180) | 3 better, none worse, 3 more solved within 60 s | 78,331 → 76,858 |
+  | NOSBENCH (91) | 41 better, none worse; models over 1% above the best known: 26 → 0 | 115,493 → 90,180 |
+  | MacMPEC (180) | 3 better, none worse, 3 more solved within 60 s | 78,331 → 77,453 |
   | random ReLU networks (13) | unchanged | 10,430 → 8,814 |
   | OPF volt-var/volt-watt (15) | unchanged | 13,551 → 13,800 |
   | CALIPSO declared (12) | unchanged | 3,562 → 4,210; the rocket alone doubles, 13 s → 21 s |

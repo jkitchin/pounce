@@ -25,7 +25,7 @@ use pounce_restoration::resto_alg_builder::RestoAlgorithmBuilder;
 use pounce_restoration::resto_inner_solver::{
     InnerBackendFactoryFactory, make_default_restoration_factory_provider,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const INF: Number = 1e19;
@@ -2984,6 +2984,154 @@ fn the_schedule_is_a_second_opinion_on_the_coupled_continuation() {
         "{:?}",
         both.solves
     );
+}
+
+/// `min W(x) + y^2 + 2y`, `0 <= x ⟂ y >= 0`, where `W` has a minimum of 0 at 1
+/// and a second one, of `rise`, at 3. From 0 every solve goes to the first. In
+/// the `at`-th lowered solve the model shows a parabola around the second
+/// instead, so that solve alone converges there: a stationary point of the
+/// model, and a worse one by `rise`.
+fn two_wells(rise: Number, lured: Rc<Cell<bool>>) -> (Dense, Vec<ComplementarityPair>) {
+    // `W`, its slope and its curvature. The rise is the cubic step whose slope
+    // is zero at both ends.
+    let wells = move |x: Number| -> [Number; 3] {
+        let (a, b) = (x - 1.0, x - 3.0);
+        if lured.get() {
+            return [rise + b * b, 2.0 * b, 2.0];
+        }
+        let s = a / 2.0;
+        [
+            a * a * b * b + rise * s * s * (3.0 - 2.0 * s),
+            2.0 * a * b * (a + b) + rise * 3.0 * s * (1.0 - s),
+            2.0 * (a * a + 4.0 * a * b + b * b) + rise * 1.5 * (1.0 - 2.0 * s),
+        ]
+    };
+    let (mut model, pairs) = qpec_linked([1.0, -1.0], [2.0, 2.0], [1.0, 0.0], -1.0);
+    let (f, grad, hess) = (wells.clone(), wells.clone(), wells);
+    model.f = Box::new(move |x| f(x[0])[0] + x[1] * (x[1] + 2.0));
+    model.grad = Box::new(move |x| vec![grad(x[0])[1], 2.0 * (x[1] + 1.0)]);
+    model.hess = Box::new(move |x| {
+        let mut h = vec![vec![vec![0.0; 2]; 2]; 3];
+        (h[0][0][0], h[0][1][1]) = (hess(x[0])[2], 2.0);
+        h
+    });
+    (model, pairs)
+}
+
+/// [`two_wells`] with the lure on for the `at`-th lowered solve only. A solve
+/// asks for the Hessian's structure as it begins, before the model's value at
+/// its start; the driver's own checks between solves open with the model's
+/// size.
+struct Lured {
+    inner: MuAtStart,
+    at: usize,
+    lured: Rc<Cell<bool>>,
+}
+
+impl TNLP for Lured {
+    fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        self.lured.set(false);
+        self.inner.get_nlp_info()
+    }
+    fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+        self.inner.get_bounds_info(b)
+    }
+    fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+        self.inner.get_starting_point(sp)
+    }
+    fn eval_f(&mut self, x: &[Number], n: bool) -> Option<Number> {
+        self.inner.eval_f(x, n)
+    }
+    fn eval_grad_f(&mut self, x: &[Number], n: bool, g: &mut [Number]) -> bool {
+        self.inner.eval_grad_f(x, n, g)
+    }
+    fn eval_g(&mut self, x: &[Number], n: bool, g: &mut [Number]) -> bool {
+        self.inner.eval_g(x, n, g)
+    }
+    fn eval_jac_g(&mut self, x: Option<&[Number]>, n: bool, mode: SparsityRequest<'_>) -> bool {
+        self.inner.eval_jac_g(x, n, mode)
+    }
+    fn eval_h(
+        &mut self,
+        x: Option<&[Number]>,
+        n: bool,
+        s: Number,
+        lam: Option<&[Number]>,
+        nl: bool,
+        mode: SparsityRequest<'_>,
+    ) -> bool {
+        if x.is_none() {
+            let begun = self.inner.mu0.borrow().len() + 1;
+            self.lured.set(begun == self.at);
+        }
+        self.inner.eval_h(x, n, s, lam, nl, mode)
+    }
+    fn finalize_solution(&mut self, sol: Solution<'_>, d: &IpoptData, q: &IpoptCq) {
+        self.inner.finalize_solution(sol, d, q)
+    }
+    fn wants_intermediate_callback(&self) -> bool {
+        true
+    }
+    fn intermediate_callback(&mut self, st: IterStats, d: &IpoptData, q: &IpoptCq) -> bool {
+        self.inner.intermediate_callback(st, d, q)
+    }
+}
+
+/// The coupled route on [`Lured`].
+fn lured(rise: Number, at: usize) -> MpccOutcome {
+    let lured = Rc::new(Cell::new(false));
+    let (inner, pairs) = two_wells(rise, lured.clone());
+    let mu0 = Rc::default();
+    let model = Lured {
+        inner: MuAtStart { inner, mu0 },
+        at,
+        lured,
+    };
+    let coupled = [
+        ("complementarity_strategy", "continuation"),
+        ("complementarity_continuation", "coupled"),
+    ];
+    run_tnlp_with(model, pairs, None, &coupled).0
+}
+
+/// A finish on the relaxed point's branch that converges somewhere worse, one
+/// leg per outcome. The relaxed objective is 2e-9 and the finish ends at
+/// `rise`.
+///
+/// * Worse by more than the relaxed point's slack and gap: refused, and the
+///   exact product is solved. It used to be taken as the finish and then
+///   dropped for the relaxed point, the exact product never tried (MacMPEC
+///   `bem-milanc30-s`).
+/// * Worse by more than the slack but within the gap: that is noise, so there
+///   is no further solve, and the better of the two, the relaxed point, is the
+///   answer.
+/// * Within the slack: the finish is the answer.
+#[test]
+fn a_branch_finish_that_ends_worse_leaves_the_exact_product_its_turn() {
+    let finishes = |out: &MpccOutcome| -> Vec<Number> {
+        let exact = out.solves.iter().filter(|s| s.tau.is_none());
+        exact.map(|s| s.objective).collect()
+    };
+    for (rise, exact_solves, x) in [(0.5, 2, 1.0), (1.1e-8, 1, 1.0), (5e-9, 1, 3.0)] {
+        // The third solve is the finish: two solves of the relaxation first.
+        let out = lured(rise, 3);
+        let f = finishes(&out);
+        assert_eq!(
+            out.solves.len(),
+            2 + exact_solves,
+            "{rise}: {:?}",
+            out.solves
+        );
+        assert_eq!(f.len(), exact_solves, "{rise}: {:?}", out.solves);
+        assert!(
+            (f[0] - rise).abs() < 1e-6 * rise,
+            "precondition: {rise}: {f:?}"
+        );
+        assert!((out.x[0] - x).abs() < 1e-6, "{rise}: {:?}", out.x);
+        // The relaxed point's product is about 1e-9, an exact finish's zero.
+        let relaxed = out.max_abs_product > 1e-12;
+        assert_eq!(relaxed, rise == 1.1e-8, "{rise}: {}", out.max_abs_product);
+    }
 }
 
 /// `Dense` whose objective gradient is wrong by an amount that changes at

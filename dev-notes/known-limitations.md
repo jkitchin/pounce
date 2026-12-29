@@ -1771,8 +1771,8 @@ suite measured.
 | OPF volt-var/volt-watt (15) | 13,551 | 13,800 (+2%), same objectives |
 
 Elsewhere the finish on the branch and the smaller exact-stage budgets pay for
-it: NOSBENCH 115,493 → 89,510 iterations with 41 of 91 answers better, MacMPEC
-78,331 → 76,858 with 3 better, 13 random ReLU networks 10,430 → 8,814.
+it: NOSBENCH 115,493 → 90,180 iterations with 41 of 91 answers better, MacMPEC
+78,331 → 77,453 with 3 better, 13 random ReLU networks 10,430 → 8,814.
 
 ### Already tried, did not work
 
