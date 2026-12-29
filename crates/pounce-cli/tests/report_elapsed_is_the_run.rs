@@ -13,6 +13,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use pounce_cli::solve_report::SolveReport;
@@ -21,8 +22,12 @@ use pounce_cli::solve_report::SolveReport;
 /// already checked against the reported solve's time and the process's.
 fn run(file: &str, args: &[&str]) -> SolveReport {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let stem = file.replace(['/', '.'], "_");
-    let json = std::env::temp_dir().join(format!("pounce_elapsed_{}_{stem}", std::process::id()));
+    // One file per call: the tests run in parallel, and two of them solve the
+    // same fixture. Named after it, one's clean-up deleted the other's report.
+    static CALL: AtomicUsize = AtomicUsize::new(0);
+    let call = CALL.fetch_add(1, Ordering::Relaxed);
+    let json =
+        std::env::temp_dir().join(format!("pounce_elapsed_{}_{call}.json", std::process::id()));
     let t0 = Instant::now();
     let out = Command::new(env!("CARGO_BIN_EXE_pounce"))
         .arg(tests.join(file))
