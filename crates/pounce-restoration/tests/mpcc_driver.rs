@@ -11,6 +11,7 @@ use pounce_algorithm::application::{
 };
 use pounce_algorithm::mpcc::{
     EXACT_STAGE_TAU, MpccStage, Reported, SCHOLTES_SCHEDULE, StationarityClass, TOUCHED_OPTIONS,
+    opinion_rung_budget, schedule_opinion_budget,
 };
 use pounce_common::types::{Index, Number};
 use pounce_nlp::mpcc::ComplementarityPair;
@@ -19,12 +20,12 @@ use pounce_nlp::tnlp::{
     BoundsInfo, IndexStyle, IpoptCq, IpoptData, IterStats, NlpInfo, Solution, SparsityRequest,
     StartingPoint, TNLP,
 };
-use pounce_restoration::mpcc_driver::{MpccOutcome, solve_mpcc};
+use pounce_restoration::mpcc_driver::{MpccOutcome, MpccSolveRecord, solve_mpcc};
 use pounce_restoration::resto_alg_builder::RestoAlgorithmBuilder;
 use pounce_restoration::resto_inner_solver::{
     InnerBackendFactoryFactory, make_default_restoration_factory_provider,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const INF: Number = 1e19;
@@ -2714,5 +2715,649 @@ fn a_certificate_is_read_in_the_units_of_the_model() {
             (value + 7.9397).abs() < 1e-3 || (value + 5.5569).abs() < 1e-3,
             "{ux:?}: no local minimum has the value {value}: {lines:#?}"
         );
+    }
+}
+
+/// A time limit does not discard a converged relaxation (gh#1482). When an
+/// exact finish *fails*, the driver answers with the relaxed point it started
+/// from, whose products are at most `1e-8`; when the same finish *ran out of
+/// time*, the run left the ladder with that point unreported and answered
+/// `Maximum_WallTime_Exceeded` (500-bus security-constrained OPF: converged
+/// at 17 s, limit at 30 s, no answer).
+///
+/// The limit is spent in every lowered solve of the run in turn, by a
+/// callback that sleeps past it, in each arm that holds relaxed points: the
+/// coupled continuation, the schedule, and the exact stage alone. Wherever it
+/// lands:
+///
+/// * after a converged relaxation inside the product tolerance, the run
+///   answers, certified S, no worse than that relaxation;
+/// * before any, it reports the time limit and no answer;
+/// * no solve starts after the one that ran out.
+///
+/// The fourth arm is a model whose pair is settled at `τ = 1` already
+/// (`min (x - 1)^2 + (y + 1)^2`, `0 <= x ⟂ y >= 0`: the relaxation's answer
+/// has `y = 0`), so that a limit landing in the coupled solve itself has a
+/// point to keep. On `qpec_small` the only one before it has a product near 1.
+///
+/// The user's own stop in the same place still ends the run with nothing
+/// (`a_stop_anywhere_in_the_ladder_ends_it`).
+#[test]
+fn a_time_limit_keeps_the_converged_relaxation_it_lands_after() {
+    let settled = || qpec_linked([1.0, -1.0], [2.0, 2.0], [1.0, 0.0], -1.0);
+    let small = || (qpec_small([0.0, 0.5, 0.5], Rc::default()), qpec_pairs());
+    let solve = |arm: &str, opts: &str, nap: Option<(usize, u64)>, limit: Option<Number>| {
+        let starts = Rc::new(RefCell::new(Vec::new()));
+        let (inner, pairs) = if arm == "settled" { settled() } else { small() };
+        let model = Stopping {
+            inner,
+            calls: Rc::default(),
+            stop_at: usize::MAX,
+            once: false,
+            nap,
+            starts: Rc::clone(&starts),
+        };
+        let mut app = app();
+        app.options_mut().read_from_str(opts, true).unwrap();
+        if let Some(t) = limit {
+            app.options_mut()
+                .set_numeric_value("max_wall_time", t, true, false)
+                .unwrap();
+        }
+        let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(model));
+        let out = solve_mpcc(&mut app, tnlp, pairs, &mut |_| {}).unwrap();
+        let starts = starts.borrow().clone();
+        (out, starts)
+    };
+    let continuation = "complementarity_strategy continuation\n";
+    let schedule = format!("{continuation}complementarity_continuation schedule\n");
+    for (arm, opts) in [
+        ("coupled", continuation),
+        ("schedule", &schedule),
+        ("exact", "complementarity_strategy exact\n"),
+        ("settled", continuation),
+    ] {
+        let (free, starts) = solve(arm, opts, None, None);
+        // At least one pass per solve (a solve can take a second pass inside
+        // it), so every solve is landed in.
+        assert!(
+            starts.len() >= free.solves.len(),
+            "{arm}: {:?}",
+            free.solves
+        );
+        let (mut answered, mut empty) = (0, 0);
+        for first_call in &starts {
+            let (out, _) = solve(arm, opts, Some((*first_call, 400)), Some(0.3));
+            let ctx = format!("{arm}, limit at callback {first_call}: {:?}", out.solves);
+            let k = out.solves.len() - 1;
+            if out.solves[k].status != ApplicationReturnStatus::MaximumWallTimeExceeded {
+                // Spent in the second pass of a solve whose first had already
+                // converged: the solve keeps its answer, and so does the run.
+                assert!(out.accepted_by.is_some(), "{ctx}");
+                continue;
+            }
+            // The last converged solve before it, if its point is one the
+            // ladder accepts (`constr_viol_tol`).
+            let held = out.solves[..k]
+                .iter()
+                .rev()
+                .find(|s| s.status == ApplicationReturnStatus::SolveSucceeded)
+                .filter(|s| s.max_abs_product <= 1e-6);
+            if held.is_some() {
+                answered += 1;
+                assert_eq!(out.status, ApplicationReturnStatus::SolveSucceeded, "{ctx}");
+                assert!(out.accepted_by.is_some(), "{ctx}");
+                assert_eq!(out.certificate.unwrap().class, StationarityClass::S);
+                assert!(out.max_abs_product <= 1e-6, "{ctx}");
+            } else if out.accepted_by.is_none() {
+                empty += 1;
+                assert_eq!(
+                    out.status,
+                    ApplicationReturnStatus::MaximumWallTimeExceeded,
+                    "{ctx}"
+                );
+            }
+        }
+        assert!(
+            answered > 0 && empty > 0,
+            "{arm}: {answered} landings answered and {empty} did not; both must be reached: {:?}",
+            free.solves
+        );
+    }
+}
+
+/// A QPEC with a separable objective and one linear row:
+///
+/// ```text
+/// min Σ q_i/2·(x_i - t_i)^2   s.t.  a·x >= b,  0 <= x_{2k} ⟂ x_{2k+1} >= 0
+/// ```
+fn qpec_linked<const N: usize>(
+    t: [Number; N],
+    q: [Number; N],
+    a: [Number; N],
+    b: Number,
+) -> (Dense, Vec<ComplementarityPair>) {
+    let p = N / 2;
+    let sides = move |x: &[Number]| (0..p).map(|k| x[2 * k + 1]).collect::<Vec<_>>();
+    let mut g_l = vec![0.0; p + 1];
+    g_l[p] = b;
+    let model = Dense {
+        n: N,
+        m: p + 1,
+        x_l: (0..N)
+            .map(|i| if i % 2 == 0 { 0.0 } else { -INF })
+            .collect(),
+        x_u: vec![INF; N],
+        g_l,
+        g_u: vec![INF; p + 1],
+        x0: vec![0.0; N],
+        f: Box::new(move |x| (0..N).map(|i| 0.5 * q[i] * (x[i] - t[i]).powi(2)).sum()),
+        grad: Box::new(move |x| (0..N).map(|i| q[i] * (x[i] - t[i])).collect()),
+        g: Box::new(move |x| {
+            let mut g = sides(x);
+            g.push((0..N).map(|i| a[i] * x[i]).sum());
+            g
+        }),
+        jac: Box::new(move |_| {
+            let mut j = vec![vec![0.0; N]; p + 1];
+            for k in 0..p {
+                j[k][2 * k + 1] = 1.0;
+            }
+            j[p] = a.to_vec();
+            j
+        }),
+        hess: Box::new(move |_| {
+            let mut h = vec![vec![vec![0.0; N]; N]; p + 2];
+            for i in 0..N {
+                h[0][i][i] = q[i];
+            }
+            h
+        }),
+        finalized: Rc::default(),
+    };
+    let pairs = (0..p)
+        .map(|k| ComplementarityPair { row: k, var: 2 * k })
+        .collect();
+    (model, pairs)
+}
+
+/// The two-pair model on which the coupled solve and the schedule end at
+/// different strongly stationary points, the schedule's the better.
+fn schedule_wins() -> (Dense, Vec<ComplementarityPair>) {
+    qpec_linked(
+        [4.0, 2.0, 0.0, 0.0],
+        [1.0, 3.0, 2.0, 1.0],
+        [2.0, 0.0, 1.0, -2.0],
+        3.0,
+    )
+}
+
+/// The same with the coupled solve's the better.
+fn coupled_wins() -> (Dense, Vec<ComplementarityPair>) {
+    qpec_linked(
+        [5.0, 1.0, 2.0, -1.0],
+        [3.0, 1.0, 2.0, 3.0],
+        [-1.0, 2.0, -1.0, 1.0],
+        1.0,
+    )
+}
+
+fn continuation_solves(out: &MpccOutcome) -> Vec<&MpccSolveRecord> {
+    out.solves
+        .iter()
+        .filter(|s| s.stage == MpccStage::Continuation)
+        .collect()
+}
+
+/// gh#1481: under the default `complementarity_continuation = both` the
+/// schedule runs as a second opinion on the coupled continuation and the
+/// better point is the answer. One model per outcome of the comparison: the
+/// schedule better (its point is finished and reported), the coupled solve
+/// better, and the two agreeing (in neither is the schedule's point finished).
+/// `coupled` alone stops at the worse point of the first and `schedule` alone
+/// at the worse point of the second, which is what makes them the fixtures.
+#[test]
+fn the_schedule_is_a_second_opinion_on_the_coupled_continuation() {
+    let solve = |(model, pairs): (Dense, Vec<ComplementarityPair>), how: Option<&str>| {
+        let mut strings = vec![("complementarity_strategy", "continuation")];
+        strings.extend(how.map(|h| ("complementarity_continuation", h)));
+        let (out, lines) = run_tnlp_with(model, pairs, None, &strings);
+        assert!(out.accepted_by.is_some(), "{how:?}: {lines:#?}");
+        (out, lines)
+    };
+    let f = |out: &MpccOutcome| out.statistics.final_objective;
+    let rungs = SCHOLTES_SCHEDULE.len();
+    for (name, model, said, better, finished) in [
+        (
+            "schedule wins",
+            schedule_wins as fn() -> _,
+            "found a better point",
+            "schedule",
+            1,
+        ),
+        (
+            "coupled wins",
+            coupled_wins as fn() -> _,
+            "found no better point",
+            "coupled",
+            0,
+        ),
+    ] {
+        let (coupled, _) = solve(model(), Some("coupled"));
+        let (schedule, _) = solve(model(), Some("schedule"));
+        let (both, lines) = solve(model(), None);
+        let (win, lose) = if better == "schedule" {
+            (f(&schedule), f(&coupled))
+        } else {
+            (f(&coupled), f(&schedule))
+        };
+        assert!(win < lose - 1e-2, "{name}: {win} against {lose}");
+        assert!((f(&both) - win).abs() < 1e-5, "{name}: {}", f(&both));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("second opinion") && l.contains(said)),
+            "{name}: {lines:#?}"
+        );
+        // The coupled route's own solves, then the rungs below the first,
+        // then the winner's finish and nothing else.
+        assert_eq!(
+            continuation_solves(&both).len(),
+            continuation_solves(&coupled).len() + (rungs - 1) + finished,
+            "{name}: {:?}",
+            both.solves
+        );
+    }
+    let model = || (qpec_small([0.0, 0.5, 0.5], Rc::default()), qpec_pairs());
+    let (coupled, _) = solve(model(), Some("coupled"));
+    let (both, lines) = solve(model(), None);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("second opinion") && l.contains(", agrees")),
+        "{lines:#?}"
+    );
+    assert_eq!(f(&both), f(&coupled), "the coupled answer is kept");
+    assert_eq!(
+        continuation_solves(&both).len(),
+        continuation_solves(&coupled).len() + (rungs - 1),
+        "{:?}",
+        both.solves
+    );
+}
+
+/// `min W(x) + y^2 + 2y`, `0 <= x ⟂ y >= 0`, where `W` has a minimum of 0 at 1
+/// and a second one, of `rise`, at 3. From 0 every solve goes to the first. In
+/// the `at`-th lowered solve the model shows a parabola around the second
+/// instead, so that solve alone converges there: a stationary point of the
+/// model, and a worse one by `rise`.
+fn two_wells(rise: Number, lured: Rc<Cell<bool>>) -> (Dense, Vec<ComplementarityPair>) {
+    // `W`, its slope and its curvature. The rise is the cubic step whose slope
+    // is zero at both ends.
+    let wells = move |x: Number| -> [Number; 3] {
+        let (a, b) = (x - 1.0, x - 3.0);
+        if lured.get() {
+            return [rise + b * b, 2.0 * b, 2.0];
+        }
+        let s = a / 2.0;
+        [
+            a * a * b * b + rise * s * s * (3.0 - 2.0 * s),
+            2.0 * a * b * (a + b) + rise * 3.0 * s * (1.0 - s),
+            2.0 * (a * a + 4.0 * a * b + b * b) + rise * 1.5 * (1.0 - 2.0 * s),
+        ]
+    };
+    let (mut model, pairs) = qpec_linked([1.0, -1.0], [2.0, 2.0], [1.0, 0.0], -1.0);
+    let (f, grad, hess) = (wells.clone(), wells.clone(), wells);
+    model.f = Box::new(move |x| f(x[0])[0] + x[1] * (x[1] + 2.0));
+    model.grad = Box::new(move |x| vec![grad(x[0])[1], 2.0 * (x[1] + 1.0)]);
+    model.hess = Box::new(move |x| {
+        let mut h = vec![vec![vec![0.0; 2]; 2]; 3];
+        (h[0][0][0], h[0][1][1]) = (hess(x[0])[2], 2.0);
+        h
+    });
+    (model, pairs)
+}
+
+/// [`two_wells`] with the lure on for the `at`-th lowered solve only. A solve
+/// asks for the Hessian's structure as it begins, before the model's value at
+/// its start; the driver's own checks between solves open with the model's
+/// size.
+struct Lured {
+    inner: MuAtStart,
+    at: usize,
+    lured: Rc<Cell<bool>>,
+}
+
+impl TNLP for Lured {
+    fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        self.lured.set(false);
+        self.inner.get_nlp_info()
+    }
+    fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+        self.inner.get_bounds_info(b)
+    }
+    fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+        self.inner.get_starting_point(sp)
+    }
+    fn eval_f(&mut self, x: &[Number], n: bool) -> Option<Number> {
+        self.inner.eval_f(x, n)
+    }
+    fn eval_grad_f(&mut self, x: &[Number], n: bool, g: &mut [Number]) -> bool {
+        self.inner.eval_grad_f(x, n, g)
+    }
+    fn eval_g(&mut self, x: &[Number], n: bool, g: &mut [Number]) -> bool {
+        self.inner.eval_g(x, n, g)
+    }
+    fn eval_jac_g(&mut self, x: Option<&[Number]>, n: bool, mode: SparsityRequest<'_>) -> bool {
+        self.inner.eval_jac_g(x, n, mode)
+    }
+    fn eval_h(
+        &mut self,
+        x: Option<&[Number]>,
+        n: bool,
+        s: Number,
+        lam: Option<&[Number]>,
+        nl: bool,
+        mode: SparsityRequest<'_>,
+    ) -> bool {
+        if x.is_none() {
+            let begun = self.inner.mu0.borrow().len() + 1;
+            self.lured.set(begun == self.at);
+        }
+        self.inner.eval_h(x, n, s, lam, nl, mode)
+    }
+    fn finalize_solution(&mut self, sol: Solution<'_>, d: &IpoptData, q: &IpoptCq) {
+        self.inner.finalize_solution(sol, d, q)
+    }
+    fn wants_intermediate_callback(&self) -> bool {
+        true
+    }
+    fn intermediate_callback(&mut self, st: IterStats, d: &IpoptData, q: &IpoptCq) -> bool {
+        self.inner.intermediate_callback(st, d, q)
+    }
+}
+
+/// The coupled route on [`Lured`].
+fn lured(rise: Number, at: usize) -> MpccOutcome {
+    let lured = Rc::new(Cell::new(false));
+    let (inner, pairs) = two_wells(rise, lured.clone());
+    let mu0 = Rc::default();
+    let model = Lured {
+        inner: MuAtStart { inner, mu0 },
+        at,
+        lured,
+    };
+    let coupled = [
+        ("complementarity_strategy", "continuation"),
+        ("complementarity_continuation", "coupled"),
+    ];
+    run_tnlp_with(model, pairs, None, &coupled).0
+}
+
+/// A finish on the relaxed point's branch that converges somewhere worse, one
+/// leg per outcome. The relaxed objective is 2e-9 and the finish ends at
+/// `rise`.
+///
+/// * Worse by more than the relaxed point's slack and gap: refused, and the
+///   exact product is solved. It used to be taken as the finish and then
+///   dropped for the relaxed point, the exact product never tried (MacMPEC
+///   `bem-milanc30-s`).
+/// * Worse by more than the slack but within the gap: that is noise, so there
+///   is no further solve, and the better of the two, the relaxed point, is the
+///   answer.
+/// * Within the slack: the finish is the answer.
+#[test]
+fn a_branch_finish_that_ends_worse_leaves_the_exact_product_its_turn() {
+    let finishes = |out: &MpccOutcome| -> Vec<Number> {
+        let exact = out.solves.iter().filter(|s| s.tau.is_none());
+        exact.map(|s| s.objective).collect()
+    };
+    for (rise, exact_solves, x) in [(0.5, 2, 1.0), (1.1e-8, 1, 1.0), (5e-9, 1, 3.0)] {
+        // The third solve is the finish: two solves of the relaxation first.
+        let out = lured(rise, 3);
+        let f = finishes(&out);
+        assert_eq!(
+            out.solves.len(),
+            2 + exact_solves,
+            "{rise}: {:?}",
+            out.solves
+        );
+        assert_eq!(f.len(), exact_solves, "{rise}: {:?}", out.solves);
+        assert!(
+            (f[0] - rise).abs() < 1e-6 * rise,
+            "precondition: {rise}: {f:?}"
+        );
+        assert!((out.x[0] - x).abs() < 1e-6, "{rise}: {:?}", out.x);
+        // The relaxed point's product is about 1e-9, an exact finish's zero.
+        let relaxed = out.max_abs_product > 1e-12;
+        assert_eq!(relaxed, rise == 1.1e-8, "{rise}: {}", out.max_abs_product);
+    }
+}
+
+/// `Dense` whose objective gradient is wrong by an amount that changes at
+/// every evaluation from the `from`-th solve on, so no solve after it reaches
+/// its tolerance: each runs until its iteration limit. With `lasts` the noise
+/// stops after that many evaluations of a solve, which then converges late.
+struct Noisy {
+    inner: MuAtStart,
+    from: usize,
+    lasts: usize,
+    solve: usize,
+    evals: usize,
+}
+
+impl TNLP for Noisy {
+    fn get_nlp_info(&mut self) -> Option<NlpInfo> {
+        self.inner.get_nlp_info()
+    }
+    fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
+        self.inner.get_bounds_info(b)
+    }
+    fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
+        self.inner.get_starting_point(sp)
+    }
+    fn eval_f(&mut self, x: &[Number], n: bool) -> Option<Number> {
+        self.inner.eval_f(x, n)
+    }
+    fn eval_grad_f(&mut self, x: &[Number], n: bool, g: &mut [Number]) -> bool {
+        let ok = self.inner.eval_grad_f(x, n, g);
+        let solve = self.inner.mu0.borrow().len();
+        if solve != self.solve {
+            (self.solve, self.evals) = (solve, 0);
+        }
+        if solve >= self.from && self.evals < self.lasts {
+            self.evals += 1;
+            let sign = if self.evals % 2 == 0 { 1.0 } else { -1.0 };
+            g.iter_mut().for_each(|v| *v += 0.1 * sign);
+        }
+        ok
+    }
+    fn eval_g(&mut self, x: &[Number], n: bool, g: &mut [Number]) -> bool {
+        self.inner.eval_g(x, n, g)
+    }
+    fn eval_jac_g(&mut self, x: Option<&[Number]>, n: bool, mode: SparsityRequest<'_>) -> bool {
+        self.inner.eval_jac_g(x, n, mode)
+    }
+    fn eval_h(
+        &mut self,
+        x: Option<&[Number]>,
+        n: bool,
+        s: Number,
+        lam: Option<&[Number]>,
+        nl: bool,
+        mode: SparsityRequest<'_>,
+    ) -> bool {
+        self.inner.eval_h(x, n, s, lam, nl, mode)
+    }
+    fn finalize_solution(&mut self, sol: Solution<'_>, d: &IpoptData, q: &IpoptCq) {
+        self.inner.finalize_solution(sol, d, q)
+    }
+    fn wants_intermediate_callback(&self) -> bool {
+        true
+    }
+    fn intermediate_callback(&mut self, st: IterStats, d: &IpoptData, q: &IpoptCq) -> bool {
+        self.inner.intermediate_callback(st, d, q)
+    }
+}
+
+/// `schedule_wins` with every solve from the `from`-th on [`Noisy`].
+fn noisy_from(from: usize, strings: &[(&str, &str)]) -> (MpccOutcome, Vec<String>) {
+    noisy(from, usize::MAX, strings)
+}
+
+fn noisy(from: usize, lasts: usize, strings: &[(&str, &str)]) -> (MpccOutcome, Vec<String>) {
+    let (inner, pairs) = schedule_wins();
+    let model = Noisy {
+        inner: MuAtStart {
+            inner,
+            mu0: Rc::default(),
+        },
+        from,
+        lasts,
+        solve: 0,
+        evals: 0,
+    };
+    run_tnlp_with(model, pairs, None, strings)
+}
+
+/// The second opinion's two iteration limits, one leg each. Running out of
+/// either costs nothing but itself: the coupled answer is reported. The coupled
+/// route takes 34 iterations here, so the budget is its floor, 200.
+///
+/// * One rung may take half ([`opinion_rung_budget`]): the second rung never
+///   converges, stops at 100 and is not retried. Without that limit it takes
+///   everything the first left.
+/// * All rungs together take no more than the whole
+///   ([`schedule_opinion_budget`]): every rung converges late, none reaches
+///   half, and the one the budget runs out in gets exactly what is left.
+#[test]
+fn the_second_opinion_stops_at_its_budget_and_keeps_the_coupled_answer() {
+    let cont = [("complementarity_strategy", "continuation")];
+    let check = |out: &MpccOutcome, lines: &[String]| -> (Vec<usize>, usize) {
+        let its: Vec<_> = continuation_solves(out)
+            .iter()
+            .map(|s| s.iterations)
+            .collect();
+        let (coupled, opinion) = its.split_at(3);
+        let cap = schedule_opinion_budget(coupled.iter().sum());
+        assert_eq!(cap, 200, "{its:?}");
+        let spent: usize = opinion.iter().sum();
+        let said = format!("({spent} iterations of {cap})");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("did not reach τ = 1e-8") && l.contains(&said)),
+            "{said}: {lines:#?}"
+        );
+        assert_eq!(out.accepted_by, Some(MpccStage::Continuation));
+        let f = out.statistics.final_objective;
+        assert!((f - 17.0).abs() < 1e-6, "the coupled answer: {f}");
+        (opinion.to_vec(), cap)
+    };
+
+    let (out, lines) = noisy_from(5, &cont);
+    let (its, cap) = check(&out, &lines);
+    assert_eq!(its.len(), 2, "no retry: {its:?}");
+    assert!(its[0] > 0 && its[0] < opinion_rung_budget(cap), "{its:?}");
+    assert_eq!(its[1], opinion_rung_budget(cap), "{its:?}");
+
+    let (out, lines) = noisy(4, 60, &cont);
+    let (its, cap) = check(&out, &lines);
+    assert!(its.len() > 2, "{its:?}");
+    assert!(
+        its.iter().all(|&n| n < opinion_rung_budget(cap)),
+        "no rung reaches its own limit: {its:?}"
+    );
+    assert_eq!(its.iter().sum::<usize>(), cap, "{its:?}");
+}
+
+/// gh#1482: a relaxed point is finished on its branch, and the exact product
+/// is tried only where the branch does not answer. The three outcomes of the
+/// branch solve, each deciding how many solves the coupled finish takes:
+///
+/// * it answers (`schedule_wins`): one solve, the products exactly zero;
+/// * it runs out of iterations: one exact attempt more, not three (over 91
+///   NOSBENCH models the later two starts never recovered such a point);
+/// * it converges to a point the finish refuses (a biactive corner the branch
+///   leaves weakly stationary): every exact start in turn, until one
+///   converges -- here the second.
+#[test]
+fn a_relaxed_point_is_finished_on_its_branch_first() {
+    let opts = [
+        ("complementarity_strategy", "continuation"),
+        ("complementarity_continuation", "coupled"),
+    ];
+    // The solves between the coupled one and whatever follows the finish.
+    let finish = |out: &MpccOutcome| -> Vec<(ApplicationReturnStatus, usize, Number)> {
+        continuation_solves(out)[2..]
+            .iter()
+            .take_while(|s| s.tau.is_none())
+            .map(|s| (s.status, s.iterations, s.max_abs_product))
+            .collect()
+    };
+    let ok = ApplicationReturnStatus::SolveSucceeded;
+    let capped = ApplicationReturnStatus::MaximumIterationsExceeded;
+
+    let (model, pairs) = schedule_wins();
+    let (out, _) = run_tnlp_with(model, pairs, None, &opts);
+    let fin = finish(&out);
+    assert_eq!(fin.len(), 1, "answered: {fin:?}");
+    assert_eq!((fin[0].0, fin[0].2), (ok, 0.0), "answered: {fin:?}");
+
+    let (out, lines) = noisy_from(3, &opts);
+    let fin = finish(&out);
+    assert_eq!(fin.len(), 2, "out of budget: {fin:?} {lines:#?}");
+    for f in &fin {
+        assert_eq!((f.0, f.1), (capped, 100), "out of budget: {fin:?}");
+    }
+    // Neither finish answered; the relaxed point they started from does.
+    assert_eq!(out.accepted_by, Some(MpccStage::Continuation));
+    assert!(out.max_abs_product > 0.0 && out.max_abs_product <= 1e-8 * (1.0 + 1e-6));
+
+    let (model, pairs) = qpec_linked([0.0, 2.0], [2.0, 4.0], [1.0, -2.0], 0.0);
+    let (out, _) = run_tnlp_with(model, pairs, None, &opts);
+    let fin = finish(&out);
+    assert_eq!(fin.len(), 3, "refused: {fin:?}");
+    assert_eq!(fin[0].0, ok, "the branch itself solves: {fin:?}");
+    assert_ne!(fin[1].0, ok, "the first exact start fails: {fin:?}");
+    assert_eq!(fin[2].0, ok, "the second converges: {fin:?}");
+}
+
+/// The exact stage behind a continuation both of whose routes answered: when
+/// its relaxed path does not answer there is no cold exact product after it.
+/// With one route (the `coupled` setting) the cold product still runs. The path
+/// is made to fail in both; it starts at the thirteenth solve and at the
+/// fourth.
+#[test]
+fn two_routes_of_the_continuation_leave_the_exact_stage_one_solve() {
+    let skipping = "both routes of the continuation are behind an exact answer";
+    for (how, from, cold) in [("both", 13, false), ("coupled", 4, true)] {
+        let (out, lines) = noisy_from(from, &[("complementarity_continuation", how)]);
+        assert!(
+            continuation_solves(&out)
+                .iter()
+                .all(|s| s.status == ApplicationReturnStatus::SolveSucceeded),
+            "{how}: {:?}",
+            out.solves
+        );
+        let exact: Vec<_> = out
+            .solves
+            .iter()
+            .filter(|s| s.stage == MpccStage::Exact)
+            .map(|s| (s.tau, s.status))
+            .collect();
+        assert_eq!(exact[0].0, Some(EXACT_STAGE_TAU), "{how}: {exact:?}");
+        assert_ne!(
+            exact[0].1,
+            ApplicationReturnStatus::SolveSucceeded,
+            "{how}: {exact:?}"
+        );
+        assert_eq!(exact.len() > 1, cold, "{how}: {exact:?}");
+        assert_eq!(
+            lines.iter().any(|l| l.contains(skipping)),
+            !cold,
+            "{how}: {lines:#?}"
+        );
+        assert_eq!(out.accepted_by, Some(MpccStage::Continuation), "{how}");
     }
 }

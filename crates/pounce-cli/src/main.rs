@@ -3315,7 +3315,13 @@ fn real_main() -> ExitCode {
         // which formulation answered, every lowered solve, the true total
         // iteration count, and the stationarity certificate.
         if let Some(out) = &mpcc_outcome {
-            builder.set_complementarity(out.report_info());
+            let mut info = out.report_info();
+            // The driver solves the internal minimization; `solution.objective`
+            // is in the model's own sense, so these are too.
+            for s in &mut info.solves {
+                s.objective = s.objective.map(|f| nl_dual_sign * f);
+            }
+            builder.set_complementarity(info);
         }
         if let Some(info) = &convex_fallback_info {
             // gh #1183 review: the run also paid for the convex attempt the

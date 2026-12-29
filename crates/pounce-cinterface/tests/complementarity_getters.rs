@@ -10,6 +10,7 @@
 //! |----------------|-----------------------------------------|-----------------|
 //! | `S`            | `QpecSmall` (`common/qpec.rs`)          | answer          |
 //! | `W`            | `ralph1` (`fixtures_mpcc/ralph1.nl`)    | weak fallback   |
+//! | `W`, polished  | `corner`                                | weak fallback   |
 //! | `none`         | `infeasible_pair` (`fixtures_mpcc/`)    | verdict         |
 //! | `not searched` | 605 active bounds, a duplicate row      | answer          |
 //!
@@ -26,8 +27,7 @@
 //!
 //! Every value is held, to the bit, against Python's `info["complementarity"]`
 //! for the same model, start and options (`pounce.Problem(complementarity=)`
-//! on the same callbacks; Python 0.16.0 extension; `PY_INFEASIBLE`
-//! regenerated on 0.20.0 for gh#776's cold `<= 0` solve). The `PY_*` constants
+//! on the same callbacks; regenerated on 0.25.0 for gh#1481 and gh#1482). The `PY_*` constants
 //! were generated from it; the callback frontends share the driver, so they
 //! agree exactly (S1-I5 measured the same for the solve itself). Seconds
 //! are wall time and are only checked to be finite and non-negative.
@@ -89,16 +89,12 @@ struct PyRef {
 /// Python, `PY_QPEC`.
 const PY_QPEC: PyRef = PyRef {
     status: 0,
-    iter_count: 12,
-    x: &[
-        1.0000000061040115,
-        1.0000000030553011,
-        5.5115660435885625e-12,
-    ],
+    iter_count: 1,
+    x: &[1.000000003988517, 1.0000000019942585, 0.0],
     accepted_by: Some("Scholtes continuation"),
     fallback: None,
-    total_iterations: 139,
-    max_abs_product: 6.590727983521438e-12,
+    total_iterations: 158,
+    max_abs_product: 0.0,
     solves: &[
         (
             "Scholtes continuation",
@@ -114,100 +110,220 @@ const PY_QPEC: PyRef = PyRef {
             36,
             4.995737420965263e-09,
         ),
-        ("Scholtes continuation", None, 0, 24, 6.590727983521438e-12),
-        ("exact product", Some(1e-06), 0, 32, 4.997549451896263e-07),
-        ("exact product", Some(1e-08), 0, 12, 4.9944261837507575e-09),
-        ("exact product", None, 0, 20, 2.2900878390410384e-23),
-    ],
-    class: "S",
-    cert: (2, 1, 0, true, true, true),
-    residual: 9.035978839861492e-24,
-    resid_tol: 0.000202,
-    primal_violation: 0.0,
-    b: None,
-    escapes: 0,
-    lifted: 0,
-    natural_residual: 6.590727963384779e-12,
-    polish: None,
-    polish_threshold: 1e-07,
-    summary: "pounce: complementarity: answered by the Scholtes continuation formulation (6 lowered solves, 139 iterations in all, violation = 6.6e-12); 2 pairs, 1 biactive; stationarity: S (strongly stationary).",
-};
-
-/// Python, `PY_QPEC_ZERO`.
-const PY_QPEC_ZERO: PyRef = PyRef {
-    status: 0,
-    iter_count: 1,
-    x: &[1.0000000039876262, 1.0000000019938131, 0.0],
-    accepted_by: Some("Scholtes continuation"),
-    fallback: None,
-    total_iterations: 145,
-    max_abs_product: 0.0,
-    solves: &[
+        ("Scholtes continuation", None, 0, 2, 0.0),
         (
             "Scholtes continuation",
-            Some(1.0),
+            Some(0.1),
             0,
-            16,
-            8.216223207532317e-05,
+            1,
+            5.8921322429318756e-09,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.01),
+            0,
+            6,
+            5.652549653449507e-08,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.001),
+            0,
+            7,
+            9.870498461279796e-09,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.0001),
+            0,
+            6,
+            7.775007766323643e-08,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-05),
+            0,
+            8,
+            8.871344030664798e-08,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-06),
+            0,
+            9,
+            2.8012028361791325e-07,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-07),
+            0,
+            10,
+            4.8178350940193504e-08,
         ),
         (
             "Scholtes continuation",
             Some(1e-08),
             0,
-            37,
-            4.995563324117214e-09,
+            12,
+            4.988211659927647e-09,
         ),
-        ("Scholtes continuation", None, 1, 3, 4.81122317973673e-11),
-        ("exact product", Some(1e-06), 0, 25, 4.99799254750961e-07),
-        ("exact product", Some(1e-08), 0, 13, 4.9947914513732744e-09),
-        ("exact product", None, 1, 49, 2.22044604925538e-16),
-        ("branch polish", None, 0, 2, 0.0),
+        ("exact product", Some(1e-06), 0, 32, 4.997549451896263e-07),
+        ("exact product", Some(1e-08), 0, 12, 4.9944261837507575e-09),
+        ("exact product", None, 0, 2, 2.220446051017251e-16),
     ],
     class: "S",
     cert: (2, 1, 0, true, true, true),
-    residual: 4.1359030627651384e-24,
+    residual: 6.617444900424222e-24,
     resid_tol: 0.000202,
     primal_violation: 0.0,
     b: None,
     escapes: 0,
     lifted: 0,
     natural_residual: 0.0,
-    polish: Some((true, 9.64671485001639e-07, 0.0)),
+    polish: None,
     polish_threshold: 1e-07,
-    summary: "pounce: complementarity: answered by the Scholtes continuation formulation (7 lowered solves, 145 iterations in all, violation = 0.0e0); 2 pairs, 1 biactive; stationarity: S (strongly stationary).",
+    summary: "pounce: complementarity: answered by the Scholtes continuation formulation (14 lowered solves, 158 iterations in all, violation = 0.0e0); 2 pairs, 1 biactive; stationarity: S (strongly stationary).",
+};
+
+/// Python, `PY_CORNER`.
+const PY_CORNER: PyRef = PyRef {
+    status: 0,
+    iter_count: 10,
+    x: &[0.0, 0.0],
+    accepted_by: None,
+    fallback: Some("l1 penalty"),
+    total_iterations: 2512,
+    max_abs_product: 0.0,
+    solves: &[
+        (
+            "Scholtes continuation",
+            Some(1.0),
+            0,
+            39,
+            0.9999999967738746,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-08),
+            0,
+            27,
+            1.0006922762650916e-08,
+        ),
+        ("Scholtes continuation", None, 0, 10, 0.0),
+        (
+            "Scholtes continuation",
+            None,
+            1,
+            105,
+            1.0437688969493017e-27,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.1),
+            0,
+            8,
+            0.09999999787268511,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.01),
+            0,
+            8,
+            0.009999999848243409,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.001),
+            0,
+            11,
+            0.0009999999608765254,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.0001),
+            0,
+            9,
+            9.999998714350538e-05,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-05),
+            0,
+            16,
+            9.999103536052045e-06,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-06),
+            0,
+            10,
+            9.999933718316863e-07,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-07),
+            0,
+            9,
+            9.999959325397701e-08,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-08),
+            0,
+            10,
+            9.999871391045542e-09,
+        ),
+        ("Scholtes continuation", None, 0, 11, 0.0),
+        ("Scholtes continuation", None, 1, 539, 6.128706522670892e-27),
+        ("exact product", Some(1e-06), 0, 37, 1.000001505399389e-06),
+        ("exact product", Some(1e-08), 0, 11, 9.999452270328139e-09),
+        ("exact product", None, 0, 15, 0.0),
+        ("exact product", None, 1, 543, 1.252867748320827e-27),
+        ("exact product", None, 1, 877, 2.221888561173142e-30),
+        ("l1 penalty", None, 0, 207, 5.036626201608361e-09),
+        ("branch polish", None, 0, 10, 0.0),
+    ],
+    class: "W",
+    cert: (1, 1, 0, false, true, true),
+    residual: 1.3322676295501878e-15,
+    resid_tol: 0.00030300000000000005,
+    primal_violation: 0.0,
+    b: Some(("B", 1, 2, true)),
+    escapes: 0,
+    lifted: 0,
+    natural_residual: 0.0,
+    polish: Some((true, 5.01827968613411e-05, 0.0)),
+    polish_threshold: 1e-07,
+    summary: "pounce: complementarity: no formulation produced a strongly stationary answer (21 lowered solves, 2512 iterations in all); reporting the l1 penalty formulation's weakly stationary point (violation = 0.0e0); 1 pair, 1 biactive; stationarity: W only (a biactive pair has a wrong-sign multiplier: a branch may still descend).",
 };
 
 /// Python, `PY_QPEC_EXACT`.
 const PY_QPEC_EXACT: PyRef = PyRef {
     status: 0,
-    iter_count: 16,
-    x: &[
-        1.0000000000018847,
-        1.0000000000009424,
-        2.945323339678135e-12,
-    ],
+    iter_count: 1,
+    x: &[1.000000001591516, 1.0000000007957581, 0.0],
     accepted_by: Some("exact product"),
     fallback: None,
-    total_iterations: 91,
-    max_abs_product: 2.2900878390410384e-23,
+    total_iterations: 73,
+    max_abs_product: 2.220446051017251e-16,
     solves: &[
         ("exact product", Some(1e-06), 0, 32, 4.997549451896263e-07),
         ("exact product", Some(1e-08), 0, 12, 4.9944261837507575e-09),
-        ("exact product", None, 0, 20, 2.2900878390410384e-23),
+        ("exact product", None, 0, 2, 2.220446051017251e-16),
         ("exact product", None, 1, 27, 0.0),
     ],
     class: "S",
     cert: (2, 1, 0, true, true, true),
-    residual: 2.4233807008389483e-27,
+    residual: 1.6543612251060553e-24,
     resid_tol: 0.000202,
     primal_violation: 0.0,
     b: None,
     escapes: 0,
     lifted: 0,
-    natural_residual: 2.945323339678135e-12,
+    natural_residual: 2.220446049250313e-16,
     polish: None,
     polish_threshold: 1e-07,
-    summary: "pounce: complementarity: answered by the exact product formulation (4 lowered solves, 91 iterations in all, violation = 2.3e-23); 2 pairs, 1 biactive; stationarity: S (strongly stationary).",
+    summary: "pounce: complementarity: answered by the exact product formulation (4 lowered solves, 73 iterations in all, violation = 2.2e-16); 2 pairs, 1 biactive; stationarity: S (strongly stationary).",
 };
 
 /// Python, PY_RALPH1: status 0, iter_count 26.
@@ -354,17 +470,17 @@ const PY_INFEASIBLE: PyRef = PyRef {
 
 /// Python, `PY_NOT_SEARCHED`.
 const PY_NOT_SEARCHED: PyRef = PyRef {
-    status: 1,
-    iter_count: 19,
+    status: 0,
+    iter_count: 25,
     x: &[
-        1.8181818181807997e-09,
-        1.8181818181812233e-09,
-        0.0,
-        9.090909090908234e-10,
+        1.8181818181816414e-09,
+        1.8181818233081313e-09,
+        9.090909142176429e-10,
+        9.090909090909253e-10,
     ],
     accepted_by: Some("Scholtes continuation"),
     fallback: None,
-    total_iterations: 61,
+    total_iterations: 51,
     max_abs_product: 0.0,
     solves: &[
         (
@@ -375,10 +491,66 @@ const PY_NOT_SEARCHED: PyRef = PyRef {
             1.2558589689073487e-17,
         ),
         ("Scholtes continuation", Some(1e-08), 0, 25, 0.0),
-        ("Scholtes continuation", None, 1, 19, 0.0),
+        ("Scholtes continuation", None, 0, 1, 0.0),
+        (
+            "Scholtes continuation",
+            Some(0.1),
+            0,
+            1,
+            1.2559105299419409e-17,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.01),
+            0,
+            1,
+            1.2559105300833458e-17,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.001),
+            0,
+            1,
+            1.2559105300833245e-17,
+        ),
+        (
+            "Scholtes continuation",
+            Some(0.0001),
+            0,
+            1,
+            1.2559105300831114e-17,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-05),
+            0,
+            1,
+            1.2559105300809824e-17,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-06),
+            0,
+            1,
+            1.2559105300596887e-17,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-07),
+            0,
+            1,
+            1.2559105298467519e-17,
+        ),
+        (
+            "Scholtes continuation",
+            Some(1e-08),
+            0,
+            1,
+            1.2559105277173812e-17,
+        ),
         ("exact product", Some(1e-06), 0, 9, 1.2559104188439193e-17),
         ("exact product", Some(1e-08), 0, 1, 1.2559105277173815e-17),
-        ("exact product", None, 0, 0, 1.2559105277173815e-17),
+        ("exact product", None, 0, 0, 0.0),
     ],
     class: "not_searched",
     cert: (1, 1, 0, false, true, true),
@@ -388,10 +560,10 @@ const PY_NOT_SEARCHED: PyRef = PyRef {
     b: Some(("B", 1, 2, true)),
     escapes: 0,
     lifted: 0,
-    natural_residual: 0.0,
+    natural_residual: 9.090909142176429e-10,
     polish: None,
     polish_threshold: 1e-07,
-    summary: "pounce: complementarity: answered by the Scholtes continuation formulation (6 lowered solves, 61 iterations in all, violation = 0.0e0); 1 pair, 1 biactive; stationarity: not determined (the model or its multiplier set is too large to certify).",
+    summary: "pounce: complementarity: answered by the Scholtes continuation formulation (14 lowered solves, 51 iterations in all, violation = 0.0e0); 1 pair, 1 biactive; stationarity: not determined (the model or its multiplier set is too large to certify).",
 };
 
 /// Solve `m` and hold every getter to Python's report of the same run.
@@ -516,15 +688,13 @@ fn class_s_answer_matches_python() {
     assert_eq!(text(m.prob, POUNCE_CC_TEXT_B_REASON), None);
 }
 
-/// The polish branch: from the origin `QpecSmall`'s exact stage ends at
-/// `min(G, H) ≈ 1e-6`, above `10·tol`, so the branch re-solve runs and is
-/// taken (`python/tests/test_complementarity.py::
-/// test_the_solve_report_carries_the_complementarity_block`). A taken polish
-/// has no reason.
+/// The polish branch, on `Model::corner`. A taken polish has no reason. (It was
+/// `QpecSmall` from the origin until gh#1482: that relaxed point is now
+/// finished on its branch, which leaves the polish nothing to do.)
 #[test]
 fn polish_taken_matches_python() {
-    let m = Model::qpec([0.0, 0.0, 0.0]);
-    let s = solve_and_match(&m, &PY_QPEC_ZERO);
+    let m = Model::corner();
+    let s = solve_and_match(&m, &PY_CORNER);
     assert_eq!((s.polish_ran, s.polish_taken), (1, 1));
     assert!(s.natural_residual <= 1e-7, "{:e}", s.natural_residual);
     assert!(s.polish_residual_before > s.polish_threshold);

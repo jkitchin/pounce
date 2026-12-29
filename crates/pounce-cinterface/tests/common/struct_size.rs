@@ -14,7 +14,8 @@
 //!   a getter never writes past this release's size, so a caller built
 //!   against a newer header keeps its newer fields. A getter that wrote the
 //!   whole caller-sized region would pass (c) and fail here;
-//! * (e) for a struct that grew (`PounceQpCertificate`, gh#1318), the first
+//! * (e) for a struct that grew (`PounceQpCertificate`, gh#1318;
+//!   `PounceComplementaritySolve`, gh#1481), the first
 //!   layout's size is accepted and gets exactly those bytes, the same as
 //!   (c)'s, and nothing past them: a caller built against the older header
 //!   keeps working.
@@ -52,11 +53,16 @@ macro_rules! extensible {
         }
     )*};
 }
-extensible!(
-    PounceComplementarityStats,
-    PounceComplementaritySolve,
-    PounceQpResiduals
-);
+extensible!(PounceComplementarityStats, PounceQpResiduals);
+impl Extensible for PounceComplementaritySolve {
+    fn struct_size(&mut self) -> &mut Index {
+        &mut self.struct_size
+    }
+    /// Up to `seconds`: gh#1481 appended `objective`.
+    fn first_layout() -> usize {
+        std::mem::offset_of!(PounceComplementaritySolve, objective)
+    }
+}
 impl Extensible for PounceQpCertificate {
     fn struct_size(&mut self) -> &mut Index {
         &mut self.struct_size

@@ -228,6 +228,18 @@ struct _CComplementaritySolve
     iterations::Cint
     max_abs_product::Cdouble
     seconds::Cdouble
+    # Appended after 0.25.0. A native without it writes only the fields above
+    # (the extensible-struct growth rule), so it keeps the NaN
+    # `_sized_complementarity_solve` gives it.
+    objective::Cdouble
+end
+
+function _sized_complementarity_solve()
+    return _CComplementaritySolve(
+        Cint(sizeof(_CComplementaritySolve)),
+        ntuple(_ -> UInt8(0), 32),
+        Cint(0), 0.0, Cint(0), Cint(0), 0.0, 0.0, NaN,
+    )
 end
 
 # Initialize the complete isbits value, including struct_size, before every call.
@@ -264,7 +276,7 @@ function GetPounceComplementaritySolve(prob::IpoptProblem, k::Integer)
     _require_completed_solve(prob)
     1 <= k <= typemax(Cint) ||
         throw(ArgumentError("Solve index must be positive and fit Cint"))
-    out = Ref(_sized_c(_CComplementaritySolve))
+    out = Ref(_sized_complementarity_solve())
     ok = ccall(
         symbol,
         Bool,

@@ -88,7 +88,7 @@ prefix; minor / patch (additive) changes do not.
 | `result_id` | string | Format: `<unix_nanos>-<process_id>`. Monotonically ordered within a process, globally unique across processes. No external UUID library needed. |
 | `created_at_iso` | string | Solve start time as ISO-8601 UTC: `YYYY-MM-DDTHH:MM:SS.sssZ`. |
 | `created_at_unix_nanos` | integer | Same instant as Unix nanoseconds since 1970-01-01 UTC. Provided alongside the ISO string for consumers that prefer integer arithmetic. |
-| `elapsed_seconds` | float | Wallclock seconds the solve took (matches `statistics.total_wallclock_time_secs` modulo float precision). |
+| `elapsed_seconds` | float | Wallclock seconds the whole run took: every internal re-solve, the second-opinion ladder, every lowered solve and check of a model with declared complementarity pairs, both arms of a convex fallback, and every solve of a `--minima` search. At least `statistics.total_wallclock_time_secs`, which on such a run is the reported solve's alone. Through 0.25.0 this was the time taken to assemble the report, about a microsecond. |
 | `solver` | object | See below. |
 | `license` | string | SPDX identifier. Always `"EPL-2.0"` for this version. |
 | `input` | object | See `Input descriptor` below. |
@@ -472,7 +472,7 @@ one whose point was reported; `total_iterations` is what the run cost.
 | `fallback` | string \| omitted | The formulation whose weakly stationary point was reported when none answered. |
 | `reported` | string | `answer`, `weak_fallback`, `feasible_uncertified` or `verdict` (no point qualified; the exact product's status is reported). |
 | `summary` | string | The driver's one-line account, as printed on the console. |
-| `solves` | array of object | Every lowered solve, in order: `stage`, `tau` (relaxation, omitted for an exact solve), `status` (upstream name), `iterations`, `max_abs_product` (its complementarity violation, as below; `null` when the solve returned no point), `seconds` (its wall-clock time; omitted on reports written before the field existed). |
+| `solves` | array of object | Every lowered solve, in order: `stage`, `tau` (relaxation, omitted for an exact solve), `status` (upstream name), `iterations`, `max_abs_product` (its complementarity violation, as below; `null` when the solve returned no point), `seconds` (its wall-clock time; omitted on reports written before the field existed), `objective` (the declared model's objective at its point, not the relaxation's or the penalty's; omitted when the solve returned no point and on reports written before the field existed). |
 | `total_iterations` | integer | Iterations summed over `solves`. |
 | `max_abs_product` | float \| null | The reported point's complementarity violation: the largest `|G·H|` over one-sided pairs, and the largest positive part of a mixed pair's two products (which are legitimately nonzero at a bound). |
 | `certificate` | object \| omitted | Stationarity class of the reported point; omitted only if the model could not be evaluated there. Fields: `class` (`S`, `W`, `none`, `not_searched`), `n_pairs`, `n_biactive`, `n_neither`, `multipliers_unique`, `residual` (`null` when no multipliers were computed), `resid_tol` (`null` if non-finite), `tight` (residual within the tight floor rather than only the acceptance band), `primal_violation` (largest row or bound violation, model units), `feasible` (`primal_violation <= constr_viol_tol`; an infeasible point classifies `none`). |

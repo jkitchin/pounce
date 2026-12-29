@@ -10,6 +10,10 @@ changes.
 ## [Unreleased]
 
 ### Added
+- Every lowered solve in the `complementarity.solves` block of the JSON solve
+  report has its `objective`, and `PounceComplementaritySolve` in the C API
+  (`ComplementaritySolve` in Pounce.jl) has the same field. It is what shows
+  that one formulation found a better point than another.
 - A registered `LinearSolverProvider` can solve the QPs of the active-set phases
   too (gh#1483): `crossover=yes`, `ipm_sqp_handover=yes` and
   `algorithm=active-set-sqp`. It returns a `QpSolver` from the new optional
@@ -22,11 +26,39 @@ changes.
   to a registered provider, as the interior point does (gh#1483).
 
 ### Changed
+- **Models with complementarity pairs reach better local optima by default**
+  (gh#1481). The continuation tightens its relaxation with the barrier
+  parameter in one solve, and that stopped at a worse point than one solve per
+  relaxation level on 41 of 91 NOSBENCH models. Now the second route runs after
+  the first, on a limited budget, and the better answer is kept.
+  `complementarity_continuation` has a new value `both` for this, now the
+  default; `coupled` is the old one. On NOSBENCH no answer is more than 1%
+  above the best that POUNCE, CCOpt or an Ipopt homotopy found, where 26 were,
+  in 22% fewer iterations. On MacMPEC 3 answers are better and none worse. A
+  model the second route does not help can take longer: CALIPSO's rocket goes
+  from 13 s to 21 s.
 - `ParametricActiveSetSolver::caller_cache_mut` is removed from `pounce-qp`
   (gh#1483). It held the SQP's presolve plan, which the SQP now keeps itself,
   so that it works with any `QpSolver`.
 
 ### Fixed
+- A time limit no longer throws away the answer to a model with
+  complementarity pairs (gh#1482). A solve that had converged to products of
+  `1e-8` and ran out of time while tightening them further reported
+  `Maximum_WallTime_Exceeded` and no answer; now it returns that point.
+- Models with complementarity pairs no longer spend most of their iterations on
+  a last solve that cannot converge (gh#1482). A point converged to `1e-8` is now
+  finished with the smaller side of each pair fixed at zero, an ordinary
+  problem, and the exact product `G·H = 0` is tried only if that fails. A
+  500-bus security-constrained OPF with 2 contingencies that hit a 120 s limit
+  finishes in 57 s, and with 10 contingencies in 700 s.
+- `fair_metadata.elapsed_seconds` in the JSON solve report is the wall time of
+  the run. It was the time taken to assemble the report, about a microsecond,
+  from the CLI, Python, the C API and the browser build alike. It covers every
+  solve the run made: a model with declared complementarity pairs, a
+  second-opinion ladder, a convex fallback or a `--minima` search makes
+  several, and `statistics.total_wallclock_time_secs` times only the reported
+  one.
 - `algorithm=active-set-sqp` solves its QPs with the `linear_solver=custom`
   library, as the documentation said. They ran on FERAL. A library that does
   not report inertia (`provides_inertia`) is not used for them, since without

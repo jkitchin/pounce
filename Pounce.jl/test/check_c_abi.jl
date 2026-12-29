@@ -22,13 +22,26 @@ expected = [
 # Older release headers do not declare these optional extension types.
 header = read(joinpath(include_dir, "pounce.h"), String)
 if occursin("PounceComplementarityStats", header)
-    for (name, T) in (
-        ("PounceComplementarityStats", Pounce._CComplementarityStats),
-        ("PounceComplementaritySolve", Pounce._CComplementaritySolve),
+    # PounceComplementaritySolve grew `objective` after 0.25.0: against an
+    # older header its declared fields must match, and its sizeof is where the
+    # appended field begins (the growth rule, as for PounceQpCertificate below).
+    solve = match(r"ipindex\s+relaxed;.*?\}\s*PounceComplementaritySolve;"s, header)
+    solve_grown = solve !== nothing && occursin("ipnumber objective;", solve.match)
+    for (name, T, n) in (
+        (
+            "PounceComplementarityStats",
+            Pounce._CComplementarityStats,
+            fieldcount(Pounce._CComplementarityStats),
+        ),
+        (
+            "PounceComplementaritySolve",
+            Pounce._CComplementaritySolve,
+            fieldcount(Pounce._CComplementaritySolve) - !solve_grown,
+        ),
     )
         push!(expressions, "sizeof($name)")
-        push!(expected, sizeof(T))
-        for (i, field) in enumerate(fieldnames(T))
+        push!(expected, n == fieldcount(T) ? sizeof(T) : fieldoffset(T, n + 1))
+        for (i, field) in enumerate(fieldnames(T)[1:n])
             push!(expressions, "offsetof($name, $field)")
             push!(expected, fieldoffset(T, i))
         end

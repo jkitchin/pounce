@@ -27,9 +27,9 @@
 //! **trajectory** — point to the bit, iteration counts — is held against
 //! Python's `pounce.Problem(complementarity=)` on the same callbacks
 //! (`python/tests/test_complementarity.py::QpecSmall`), not against the
-//! CLI: from the same start the CLI's run diverges at its fourth lowered
-//! solve (191 iterations in all against the callback frontends' 139). Both
-//! callback frontends agree with each other exactly, and the CLI's `.nl`
+//! CLI: from the same start the CLI's run diverges along the way (159
+//! iterations in all against the callback frontends' 158). Both callback
+//! frontends agree with each other exactly, and the CLI's `.nl`
 //! model reports structure (linearity, derivative proofs) a callback model
 //! cannot, which is where that difference lives; S1-I8 measures parity
 //! over the declared-pair corpus.
@@ -274,11 +274,7 @@ fn assert_answer(s: &Solved) {
 /// 2)])`, `print_level 0`, from [`START`]): the accepted continuation's.
 /// Bit-equal here means the bridge received the point the driver reported
 /// and no other stage's.
-const PY_X: [Number; N] = [
-    1.0000000061040115,
-    1.0000000030553011,
-    5.5115660435885625e-12,
-];
+const PY_X: [Number; N] = [1.000000003988517, 1.0000000019942585, 0.0];
 
 #[test]
 fn pairs_route_the_solve_through_the_driver() {
@@ -296,19 +292,20 @@ fn pairs_route_the_solve_through_the_driver() {
     );
     // `g` and the objective are the user's, at the reported point
     // (Python's `info["g"]` and `info["obj_val"]`).
-    assert_eq!(s.g, [6.590727963384779e-12, 6.115034700826527e-09]);
-    assert_eq!(s.obj, 4.6593851948345574e-17);
+    assert_eq!(s.g, [0.0, 3.988517072173181e-09]);
+    assert_eq!(s.obj, 1.9885335543771156e-17);
     // The driver's lowered solves, each a fresh solve from iteration 0
-    // (ten here: the continuation's rungs and finishes, then the exact
-    // product's); a plain solve is one.
-    assert_eq!(p.starts, 10, "lowered solves seen by the callback");
+    // (the two continuations' rungs and branch finishes, then the exact
+    // product's), 26 starts here, as Python's callback sees; a plain solve
+    // is one.
+    assert_eq!(p.starts, 26, "lowered solves seen by the callback");
     assert_eq!(p.resto_fires, 0);
     // `GetIpoptIterCount` is the reported solve's count (Python's
     // `info["iter_count"]`), not the run's total (its
     // `complementarity["total_iterations"]`).
     let iters = unsafe { GetIpoptIterCount(prob) };
-    assert_eq!(iters, 12);
-    assert_eq!(p.fires - p.starts, 139, "total iterations, as Python's");
+    assert_eq!(iters, 1);
+    assert_eq!(p.fires - p.starts, 158, "total iterations, as Python's");
     // The report writes (its `complementarity` block is S1-I7's test).
     let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cc_solve_report.json");
     let path = cstr(&file.to_string_lossy());
@@ -320,13 +317,13 @@ fn pairs_route_the_solve_through_the_driver() {
     let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
     let json: serde_json::Value =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{file:?}: {e}"));
-    assert_eq!(json["statistics"]["iteration_count"].as_i64(), Some(12));
+    assert_eq!(json["statistics"]["iteration_count"].as_i64(), Some(1));
     // Pairs persist across solves on the handle, like `nonlinear_vars`.
     assert_eq!(unsafe { GetPounceComplementarityPairCount(prob) }, 2);
     let mut p2 = Probe::default();
     let s2 = solve(prob, &mut p2);
     assert_eq!(s2.status, SOLVE_SUCCEEDED);
-    assert_eq!(p2.starts, 10);
+    assert_eq!(p2.starts, 26);
     assert_eq!(s2.x, s.x);
     free(prob);
 }
@@ -424,7 +421,7 @@ fn a_staged_working_set_with_pairs_is_refused_before_any_callback() {
     let mut p = Probe::default();
     let s = solve(prob, &mut p);
     assert_eq!(s.status, SOLVE_SUCCEEDED);
-    assert_eq!(p.starts, 10);
+    assert_eq!(p.starts, 26);
     free(prob);
 }
 
@@ -787,51 +784,40 @@ fn a_stop_request_inside_a_lowered_solve_ends_the_run() {
 /// `(option, value, reported x, iterations the callback sees)`, each
 /// against Python on the same callbacks from [`START`]: `x` is Python's
 /// reported point to the bit, and the count is Python's
-/// `complementarity["total_iterations"]` — except under `schedule`, where
-/// the callback sees 210 against the driver's 208: lowered solves there run
-/// a gh#983 scale-audit re-solve inside one `optimize_tnlp`, and a discarded
-/// candidate's iterations fire the callback but are not the solve's. Each non-default row moves `x` or the count, so a C option the
-/// driver never read fails its row; the default-valued rows are controls.
-const PY_OPTION_ROWS: [(&str, &str, [Number; N], usize); 7] = [
-    ("complementarity_strategy", "both", PY_X, 139),
+/// `complementarity["total_iterations"]`. Each non-default row moves `x` or
+/// the count, so a C option the driver never read fails its row; the
+/// default-valued rows are controls.
+const PY_OPTION_ROWS: [(&str, &str, [Number; N], usize); 8] = [
+    ("complementarity_strategy", "both", PY_X, 158),
     (
         "complementarity_strategy",
         "exact",
-        [
-            1.0000000000018847,
-            1.0000000000009424,
-            2.945323339678135e-12,
-        ],
-        91,
+        [1.000000001591516, 1.0000000007957581, 0.0],
+        73,
     ),
     // The continuation alone answers at the same point `both` keeps.
-    ("complementarity_strategy", "continuation", PY_X, 75),
-    ("complementarity_continuation", "coupled", PY_X, 139),
+    ("complementarity_strategy", "continuation", PY_X, 112),
+    ("complementarity_continuation", "both", PY_X, 158),
+    // Without the schedule as a second opinion: the same point, sooner.
+    ("complementarity_continuation", "coupled", PY_X, 99),
     (
         "complementarity_continuation",
         "schedule",
-        [
-            1.0000000000018847,
-            1.0000000000009424,
-            2.945323339678135e-12,
-        ],
-        210,
+        [1.0000000015935893, 1.0000000007967946, 0.0],
+        122,
     ),
-    ("complementarity_lift", "no", PY_X, 139),
+    ("complementarity_lift", "no", PY_X, 158),
     (
         "complementarity_lift",
         "yes",
-        [1.0000004204091528, 1.0000002102045764, 0.0],
-        166,
+        [1.0000000040093668, 1.0000000020046835, 0.0],
+        161,
     ),
 ];
 
 #[test]
 fn the_complementarity_options_reach_the_driver() {
     for (k, v, x, total) in PY_OPTION_ROWS {
-        // The re-solve of one rung's answer passes through restoration; no
-        // other row does.
-        let resto = if v == "schedule" { 19 } else { 0 };
         let prob = with_pairs();
         watched(prob);
         assert_eq!(str_opt(prob, k, v), 1, "{k}={v}");
@@ -845,7 +831,7 @@ fn the_complementarity_options_reach_the_driver() {
             "{k}={v}: x = {:?}",
             s.x
         );
-        assert_eq!(p.resto_fires, resto, "{k}={v}");
+        assert_eq!(p.resto_fires, 0, "{k}={v}");
         assert_eq!(p.fires - p.starts, total, "{k}={v}");
         free(prob);
     }
@@ -864,9 +850,8 @@ fn a_bad_complementarity_option_value_is_refused_at_set_time() {
 /// product row by its pair's row and variable factors, `d_g[row]·d_x[var]`
 /// (`MpccTnlp::get_scaling_parameters`, gh#776). Held against Python's
 /// `set_problem_scaling` with the same factors and `nlp_scaling_method
-/// user-scaling`: its point to the bit and the same 148 iterations, against
-/// 139 unscaled and 83 when the product rows were left at 1 — so a scaling
-/// the driver's solves never saw would fail here.
+/// user-scaling`: its point to the bit and the same 88 iterations, against
+/// 158 unscaled — so a scaling the driver's solves never saw would fail here.
 #[test]
 fn user_scaling_reaches_the_lowered_solves() {
     let prob = with_pairs();
@@ -883,11 +868,11 @@ fn user_scaling_reaches_the_lowered_solves() {
     assert_eq!(s.status, SOLVE_SUCCEEDED);
     assert_eq!(
         s.x.map(f64::to_bits),
-        [1.0000002754538795, 1.0000001377269396, 0.0].map(f64::to_bits),
+        [1.0000032703183017, 1.000001635159151, 0.0].map(f64::to_bits),
         "x = {:?}",
         s.x
     );
-    assert_eq!(p.fires - p.starts, 148);
+    assert_eq!(p.fires - p.starts, 88);
     assert_eq!(unsafe { GetIpoptIterCount(prob) }, 1);
     free(prob);
 }

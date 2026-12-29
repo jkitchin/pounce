@@ -3,7 +3,7 @@
 //!
 //! Three things are held here, on every certificate class a real model
 //! reaches (the models of `common/cc_models.rs`: `S`, `W`, `none`,
-//! `not searched`, and the taken-polish branch of `S`):
+//! `not searched`, and a taken polish):
 //!
 //! 1. **The getters and the block agree field for field on the same solve.**
 //!    The getters (S1-I6) encode `MpccOutcome` from the driver's enums; the
@@ -19,10 +19,10 @@
 //!    the block, less the wall-clock `seconds`, must equal the one Python's
 //!    `Problem.solve(report_path=...)` wrote for the same model, start and
 //!    options. `common/cc_python_report_blocks.json` holds those blocks
-//!    (Python 0.16.0 extension built from this branch, `seconds` removed;
+//!    (Python 0.25.0 extension built from this tree, `seconds` removed;
 //!    Python's `"full"` and `"summary"` blocks were identical). The CLI
 //!    writes the block through the same `report_info()`; its trajectory on
-//!    `qpec_small.nl` differs (191 iterations against 139, S1-I5), which is
+//!    `qpec_small.nl` differs (159 iterations against 158, S1-I5), which is
 //!    S1-I8's question, not this file's.
 //! 3. **The block is not detail-gated** (`ReportBuilder::finish` copies it
 //!    unconditionally): `"summary"` and `"full"` carry the same block.
@@ -374,6 +374,7 @@ fn assert_getters_match_block(prob: IpoptProblem, b: &Value) {
                 "iterations",
                 "max_abs_product",
                 "seconds",
+                "objective",
             ],
         );
         let r = solve_record(prob, k as Index).expect("a record for every listed solve");
@@ -400,6 +401,11 @@ fn assert_getters_match_block(prob: IpoptProblem, b: &Value) {
             j.get("max_abs_product"),
         );
         same_real(&format!("solve {k} seconds"), r.seconds, j.get("seconds"));
+        same_real(
+            &format!("solve {k} objective"),
+            r.objective,
+            j.get("objective"),
+        );
     }
     assert!(solve_record(prob, s.n_solves).is_none());
 }
@@ -460,8 +466,8 @@ fn class_s_block_matches_getters_and_python() {
 
 #[test]
 fn polish_taken_block_matches_getters_and_python() {
-    let m = Model::qpec([0.0, 0.0, 0.0]);
-    let b = solve_and_check(&m, Some("qpec_polish"));
+    let m = Model::corner();
+    let b = solve_and_check(&m, Some("corner_polish"));
     assert_eq!(b["polish"]["taken"], true);
     assert_eq!(b["polish"]["reason"], Value::Null);
 }
@@ -552,6 +558,44 @@ fn clearing_the_pairs_then_solving_drops_the_block() {
         m.prob,
         "after the pairs were cleared and the problem re-solved",
     );
+}
+
+/// `fair_metadata.elapsed_seconds` is the driver's whole run, and not the time
+/// since: a caller writes the report whenever it likes. With pairs it covers
+/// every lowered solve; without, the one solve the statistics time.
+#[test]
+fn elapsed_seconds_is_the_solves_not_the_reports() {
+    for pairs in [true, false] {
+        let m = Model::qpec([0.0, 0.5, 0.5]);
+        if !pairs {
+            assert_eq!(unsafe { ClearPounceComplementarityPairs(m.prob) }, 1);
+        }
+        let t0 = std::time::Instant::now();
+        let (status, _) = m.solve();
+        let called = t0.elapsed().as_secs_f64();
+        assert_eq!(status, 0);
+        let elapsed = || {
+            let r = write_report(m.prob, "summary").expect("a report");
+            let floor = match r.get("complementarity") {
+                Some(cc) => {
+                    let solves = cc["solves"].as_array().expect("solves");
+                    assert!(solves.len() > 1, "precondition: {solves:?}");
+                    solves.iter().map(|s| real(s.get("seconds"))).sum()
+                }
+                None => real(r["statistics"].get("total_wallclock_time_secs")),
+            };
+            assert_eq!(r.get("complementarity").is_some(), pairs);
+            let elapsed = real(r["fair_metadata"].get("elapsed_seconds"));
+            assert!(
+                floor > 0.0 && elapsed >= floor && elapsed <= called,
+                "pairs {pairs}: {elapsed} is outside [{floor}, {called}]"
+            );
+            elapsed
+        };
+        let first = elapsed();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(elapsed(), first, "pairs {pairs}: the wait was counted");
+    }
 }
 
 /// A refused solve (pairs with a staged SQP working set) leaves no solve to

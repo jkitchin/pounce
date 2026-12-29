@@ -291,6 +291,12 @@ pub struct ComplementaritySolveInfo {
     /// before the field existed.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub seconds: Option<f64>,
+    /// The declared model's objective at the solve's point (not the
+    /// relaxation's or the penalty's). Absent when the solve returned no
+    /// point or the model does not evaluate there, and on reports written
+    /// before the field existed. Additive.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub objective: Option<f64>,
 }
 
 /// Which stationarity class the reported point satisfies.
@@ -599,8 +605,11 @@ pub struct FairMetadata {
     /// Provided alongside the ISO string for callers that prefer
     /// integer arithmetic over date parsing.
     pub created_at_unix_nanos: i128,
-    /// Wallclock seconds the solve took. Mirrors
-    /// [`SolveStatistics::total_wallclock_time_secs`].
+    /// Wallclock seconds the whole run took: every internal re-solve, the
+    /// second-opinion ladder, every lowered solve of the complementarity
+    /// driver, and both arms of a convex fallback. At least
+    /// [`SolveStatistics::total_wallclock_time_secs`], which on such a run is
+    /// the reported solve's alone.
     pub elapsed_seconds: Number,
     /// Solver identity — name + version + (best-effort) git commit.
     pub solver: SolverIdentity,
@@ -1159,8 +1168,9 @@ pub struct StatisticsInfo {
 /// `finish()` it at the end.
 pub struct ReportBuilder {
     detail: ReportDetail,
-    started_at: SystemTime,
     started_unix_nanos: i128,
+    /// See [`Self::set_run_wallclock_secs`].
+    run_wallclock_secs: Number,
     pub input: InputDescriptor,
     pub problem: ProblemInfo,
     pub solution: SolutionInfo,
@@ -1174,15 +1184,14 @@ pub struct ReportBuilder {
 
 impl ReportBuilder {
     pub fn new(detail: ReportDetail, input: InputDescriptor) -> Self {
-        let now = SystemTime::now();
-        let nanos = now
+        let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as i128)
             .unwrap_or(0);
         Self {
             detail,
-            started_at: now,
             started_unix_nanos: nanos,
+            run_wallclock_secs: 0.0,
             input,
             problem: ProblemInfo {
                 n_variables: 0,
@@ -1218,6 +1227,42 @@ impl ReportBuilder {
         }
     }
 
+    /// Record the wall-clock seconds of the caller's whole run, for
+    /// `fair_metadata.elapsed_seconds`. [`Self::ingest_stats`] does this from
+    /// [`SolveStatistics::run_wallclock_time_secs`]; only a driver that
+    /// ingests no statistics (`--minima`) has to call it.
+    pub fn set_run_wallclock_secs(&mut self, secs: Number) {
+        self.run_wallclock_secs = secs;
+    }
+
+    /// Wall-clock seconds of the whole run, from what the solve recorded.
+    ///
+    /// Not a clock read here: every frontend builds its report after the
+    /// solve (the C interface whenever the caller asks), so a clock started
+    /// in [`Self::new`] timed the assembly of the report, about a
+    /// microsecond, and was written as the solve's time.
+    fn elapsed_seconds(&self) -> Number {
+        // The ladder's total starts from the base solve's whole run, and the
+        // statistics beside it can be a promoted rung's, whose run time is
+        // not recorded (gh#1176).
+        let ladder = self
+            .second_opinion
+            .as_ref()
+            .and_then(|so| so.total_wallclock_secs)
+            .unwrap_or(0.0);
+        let mut run = self.run_wallclock_secs.max(ladder);
+        // An NLP answer that beat a convex one: the convex attempt ran before
+        // the solve timed above.
+        if let Some(fb) = &self.convex_fallback
+            && run > 0.0
+        {
+            run += fb.convex_wallclock_time_secs;
+        }
+        // The convex arms and the CBF driver time themselves and write only
+        // this one.
+        run.max(self.stats.total_wallclock_time_secs)
+    }
+
     /// Record what the complementarity driver did. Called only for a model
     /// with declared complementarity pairs.
     pub fn set_complementarity(&mut self, info: ComplementarityInfo) {
@@ -1240,6 +1285,7 @@ impl ReportBuilder {
     /// Pull `iteration_count`, `final_*`, and counters into the
     /// `stats` slot; copy `iterations` only if detail = Full.
     pub fn ingest_stats(&mut self, src: &SolveStatistics) {
+        self.set_run_wallclock_secs(src.run_wallclock_time_secs);
         self.stats = StatisticsInfo {
             iteration_count: src.iteration_count,
             final_objective: src.final_objective,
@@ -1297,11 +1343,7 @@ impl ReportBuilder {
     }
 
     pub fn finish(self) -> SolveReport {
-        let elapsed = self
-            .started_at
-            .elapsed()
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
+        let elapsed = self.elapsed_seconds();
         // Derived here rather than at each call site: every producer of a
         // report (CLI, C interface, Python bindings, the CBF driver) sets
         // `solution.status` and none of them can forget the upstream
@@ -1642,6 +1684,7 @@ mod tests {
                 iterations: 0,
                 max_abs_product: None,
                 seconds: Some(0.01),
+                objective: None,
             }],
             total_iterations: 0,
             max_abs_product: None,
@@ -2054,6 +2097,79 @@ mod tests {
         // and the `.sol` message line.
         assert_ne!(code, status_to_solve_result_num(SolveSucceeded));
         assert_ne!(code, status_to_solve_result_num(SolvedToAcceptableLevel));
+    }
+
+    /// `elapsed_seconds` is the whole run's time, whichever part of the report
+    /// knows it. It was a clock started when the report was built, after the
+    /// solve, so it read about a microsecond on every solve.
+    #[test]
+    fn elapsed_seconds_is_the_whole_run() {
+        let builder = |attempt: Number, run: Number| {
+            let mut b = ReportBuilder::new(ReportDetail::Summary, InputDescriptor::TnlpDirect);
+            b.ingest_stats(&SolveStatistics {
+                total_wallclock_time_secs: attempt,
+                run_wallclock_time_secs: run,
+                ..Default::default()
+            });
+            b
+        };
+        let ladder = |total: Option<Number>| {
+            let mut v = serde_json::json!({
+                "tried": ["mu"], "promoted_by": "mu", "base_status": "Restoration_Failed",
+                "base_iteration_count": 1, "rung_iteration_counts": [1],
+                "total_iteration_count": 2,
+            });
+            if let Some(t) = total {
+                v["total_wallclock_secs"] = t.into();
+            }
+            serde_json::from_value::<SecondOpinionInfo>(v).expect("ladder block")
+        };
+        let fallback = |winner: &str| {
+            serde_json::from_value::<ConvexFallbackInfo>(serde_json::json!({
+                "winner": winner, "loser": "x", "convex_kkt_error": 0.0,
+                "convex_status": "Maximum_Iterations_Exceeded", "convex_iterations": 1,
+                "nlp_status": "Solve_Succeeded", "nlp_iterations": 1,
+                "convex_wallclock_time_secs": 4.0, "nlp_wallclock_time_secs": 10.0,
+            }))
+            .expect("fallback block")
+        };
+        let elapsed = |b: ReportBuilder| b.finish().fair_metadata.elapsed_seconds;
+
+        // Internal re-solves, or the complementarity driver: the reported
+        // attempt is part of the run.
+        assert_eq!(elapsed(builder(2.0, 10.0)), 10.0);
+        // No run time recorded (a held clock): the attempt's own.
+        assert_eq!(elapsed(builder(2.0, 0.0)), 2.0);
+
+        // A ladder: the statistics are a promoted rung's, without a run time,
+        // or the base solve's, whose run is part of the total.
+        for run in [0.0, 10.0] {
+            let mut b = builder(2.0, run);
+            b.set_second_opinion(ladder(Some(30.0)));
+            assert_eq!(elapsed(b), 30.0);
+        }
+        // A block written before the ladder timed itself.
+        let mut b = builder(2.0, 10.0);
+        b.set_second_opinion(ladder(None));
+        assert_eq!(elapsed(b), 10.0);
+
+        // A convex fallback the NLP arm won: the CLI has added the convex
+        // attempt to the statistics' time, and the run time lacks it.
+        let mut b = builder(2.0, 10.0);
+        b.stats.total_wallclock_time_secs += 4.0;
+        b.convex_fallback = Some(fallback("nlp"));
+        assert_eq!(elapsed(b), 14.0);
+        // One the convex arm won, and every plain convex solve: no statistics
+        // are ingested, and the arm wrote the whole run's time itself.
+        let mut b = ReportBuilder::new(ReportDetail::Summary, InputDescriptor::TnlpDirect);
+        b.stats.total_wallclock_time_secs = 14.0;
+        b.convex_fallback = Some(fallback("cvx-qp"));
+        assert_eq!(elapsed(b), 14.0);
+
+        // A driver that ingests no statistics.
+        let mut b = ReportBuilder::new(ReportDetail::Summary, InputDescriptor::TnlpDirect);
+        b.set_run_wallclock_secs(7.0);
+        assert_eq!(elapsed(b), 7.0);
     }
 
     #[test]

@@ -458,7 +458,8 @@ fn repr_c_structs_match_the_header_layout() {
             natural_residual, polish_ran, polish_taken, polish_residual_before,
             polish_residual_after, polish_threshold),
         layout!(PounceComplementaritySolve;
-            struct_size, stage, relaxed, tau, status, iterations, max_abs_product, seconds),
+            struct_size, stage, relaxed, tau, status, iterations, max_abs_product, seconds,
+            objective),
         layout!(PounceQpResiduals;
             struct_size, primal_infeasibility, dual_infeasibility, complementarity, kkt_error,
             primal_infeasibility_raw, dual_infeasibility_raw, complementarity_raw,
@@ -480,7 +481,7 @@ fn repr_c_structs_match_the_header_layout() {
     let pin_sizes = cfg!(target_pointer_width = "64");
     for (name, size) in [
         ("PounceComplementarityStats", 224),
-        ("PounceComplementaritySolve", 72),
+        ("PounceComplementaritySolve", 80),
         ("PounceQpResiduals", 72),
         ("PounceQpCertificate", 104),
     ] {

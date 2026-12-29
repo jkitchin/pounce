@@ -1695,8 +1695,12 @@ data root, `mpcc_opf.model.build` plus one `Constraint`.
 `complementarity_continuation=schedule` reproduces exactly). Recorded
 2026-11-06. Tracked with the rest of pounce's MPCC cost in #1136.*
 
-**Scope.** The default continuation (`complementarity_continuation =
-coupled`, `docs/src/complementarity.md`) solves `τ = 1`, then one solve with
+**Since then** (gh#1481, gh#1482) the default is `both`: the coupled solve,
+then the schedule on a budget. The table is `coupled` against `schedule` as
+measured then. The cost of `both` is in the next section.
+
+**Scope.** `complementarity_continuation = coupled`
+(`docs/src/complementarity.md`) solves `τ = 1`, then one solve with
 `τ` tied to `μ`, then the exact finish from three starts. Where its answer
 does not pass the schedule's test, or the coupled solve reaches its budget,
 the schedule resumes at `τ = 0.1` from the `τ = 1` solve, and what the coupled
@@ -1743,6 +1747,56 @@ seed 1). A fix should move those toward the schedule's numbers without
 giving back MacMPEC's 158 / 0 or `relu_nn`'s time. The console line "the
 coupled continuation did not reach an exact answer; resuming the schedule"
 marks every fallback.
+
+## MPCC: what the schedule costs as a second opinion
+
+*Measured against `4f5e1760`, the last build whose default continuation was
+`coupled` alone. Recorded 2026-12-28.*
+
+**Scope.** Models with declared pairs under the default
+`complementarity_continuation = both`. After the coupled continuation has
+answered, the schedule resumes from the `τ = 1` point on at most five times the
+coupled route's iterations, and half of that on any one solve
+(`schedule_opinion_budget`, `opinion_rung_budget`). Where it finds nothing
+better, those iterations buy nothing. No status or objective is worse on any
+suite measured.
+
+### What is worse
+
+| case | before | now |
+|---|---|---|
+| CALIPSO rocket | 593 iterations, 13 s | 1265, 21 s; same objective |
+| vented drum, switch-aligned mesh (`examples/dynamic_flash`) | 2408 iterations, 56 s | 3604, 69 s; same objective. 1232 of them are the `τ = 0.1` solve, stopped at its limit |
+| CALIPSO declared (12 starts) | 3,562 iterations | 4,210 (+18%), same objectives; without the rocket 2,969 → 2,945 |
+| OPF volt-var/volt-watt (15) | 13,551 | 13,800 (+2%), same objectives |
+
+Elsewhere the finish on the branch and the smaller exact-stage budgets pay for
+it: NOSBENCH 115,493 → 90,180 iterations with 41 of 91 answers better, MacMPEC
+78,331 → 77,453 with 3 better, 13 random ReLU networks 10,430 → 8,814.
+
+### Already tried, did not work
+
+- **`schedule` as the default.** Worse on 4 of 13 ReLU networks, at 12,245
+  iterations against 8,814. Under `complementarity_strategy=continuation` it
+  matches `both` on NOSBENCH at 49,346 iterations, but is worse on 6 of the 13
+  networks and 6 MacMPEC models (`dempe`, `ex9.2.5`, `pack-comp1c-8`,
+  `pack-rig1-32`, `qpec-100-3`, `qpec-200-4`).
+- **Coupling from `τ = 0.1` instead of 1.** Leaves 8 of 91 NOSBENCH models more
+  than 1% above the best and loses 4 ReLU answers. Coupling from `τ = 0.01`
+  matches the schedule at the schedule's cost.
+- **A smaller factor.** 38 of the 41 NOSBENCH improvements need at most 2.9
+  times the coupled route's iterations and the other three up to 4.7.
+- **A tighter limit on one solve.** At 1.5 times the coupled route's
+  iterations two NOSBENCH improvements are lost, at 1 time six. The longest one
+  needed took 1.8 times; the limit is 2.5.
+
+### How to tell whether a fix works
+
+A rule that predicts from the first two solves which route will win would
+remove the cost. It has to keep all 41 NOSBENCH improvements (compare against
+`complementarity_strategy=continuation complementarity_continuation=schedule`)
+and the 13 ReLU answers. The console line "the schedule, run as a second
+opinion on the coupled continuation" says what each run got for its iterations.
 
 ## MPCC: the exact-product stage is slow on dense degenerate QPECs
 

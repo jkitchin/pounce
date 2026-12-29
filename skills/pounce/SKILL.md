@@ -412,10 +412,9 @@ Reference: the *Complementarity Constraints (MPCC)* chapter
 6. **Cost.** Running both formulations costs about the iterations of
    both. When one is known to work for the model,
    `complementarity_strategy=exact` (or `=continuation`) runs only it.
-   The continuation tightens `τ` with the barrier in one solve by default;
-   `complementarity_continuation=schedule` runs one solve per `τ` instead
-   (12% faster on the OPF transmission suite, slower on MacMPEC, `relu_nn`
-   and the small OPF and capacity suites). A pair whose row has 8 or more
+   The continuation tightens `τ` with the barrier in one solve, then runs one
+   solve per `τ` on a budget as a second opinion and keeps the better;
+   `complementarity_continuation=coupled` (or `=schedule`) runs only one. A pair whose row has 8 or more
    Jacobian entries (a ReLU unit's weight row) is lifted when the Hessian is exact, `g(x) - w = c`
    with `w >= 0` and the product `G·w`, so the factorization does not fill
    in; `complementarity_lift=yes|no` forces it either way.

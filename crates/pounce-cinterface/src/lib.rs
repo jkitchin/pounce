@@ -2902,11 +2902,16 @@ pub struct PounceComplementaritySolve {
     pub iterations: Index,
     pub max_abs_product: Number,
     pub seconds: Number,
+    /// Appended after 0.25.0 (gh#1481): see `MIN_SIZE` below.
+    pub objective: Number,
 }
 
 // SAFETY: both are `#[repr(C)]` with `struct_size: Index` first.
 unsafe impl ExtensibleOut for PounceComplementarityStats {}
-unsafe impl ExtensibleOut for PounceComplementaritySolve {}
+unsafe impl ExtensibleOut for PounceComplementaritySolve {
+    /// Through `seconds`: gh#1481 appended `objective`.
+    const MIN_SIZE: usize = std::mem::offset_of!(PounceComplementaritySolve, objective);
+}
 
 /// Copy `s` into a fixed C char array, truncated on a byte boundary so that
 /// a NUL always fits; the rest of the array is zeroed.
@@ -3033,6 +3038,7 @@ pub(crate) fn complementarity_solve(
         iterations: cc_count(r.iterations),
         max_abs_product: cc_real(r.max_abs_product),
         seconds: cc_real(r.seconds),
+        objective: cc_real(r.objective),
     };
     copy_label(&mut s.stage, r.stage.label());
     s
@@ -5501,6 +5507,7 @@ mod tests {
                 budget_iterations: 7,
                 max_abs_product: Number::INFINITY,
                 seconds: Number::NAN,
+                objective: Number::INFINITY,
             }],
             total_iterations: 7,
             x: vec![0.0],
@@ -5576,6 +5583,7 @@ mod tests {
         assert_eq!(c_label(&r.stage), "branch NLP");
         assert_eq!((r.relaxed, r.status, r.iterations), (0, -1, 7));
         assert!(r.tau.is_nan() && r.max_abs_product.is_nan() && r.seconds.is_nan());
+        assert!(r.objective.is_nan());
     }
 
     #[test]

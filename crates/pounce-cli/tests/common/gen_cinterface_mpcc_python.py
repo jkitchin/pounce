@@ -46,6 +46,7 @@ ROWS = [
     ("qpec_small_exact", "qpec_small", ["complementarity_strategy=exact"]),
     ("qpec_small_continuation", "qpec_small", ["complementarity_strategy=continuation"]),
     ("qpec_small_schedule", "qpec_small", ["complementarity_continuation=schedule"]),
+    ("qpec_small_coupled", "qpec_small", ["complementarity_continuation=coupled"]),
     ("qpec_small_lift_yes", "qpec_small", ["complementarity_lift=yes"]),
     ("qpec_small_lift_no", "qpec_small", ["complementarity_lift=no"]),
     ("qpec_small_lbfgs", "qpec_small", ["hessian_approximation=limited-memory"]),

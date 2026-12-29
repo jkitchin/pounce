@@ -301,14 +301,70 @@ def test_the_solve_report_carries_the_complementarity_block(tmp_path):
     assert block["certificate"]["class"] == cc["certificate"]["class"] == "S"
     assert block["summary"] == cc["summary"]
     assert block["total_iterations"] > report["statistics"]["iteration_count"]
-    # How complementary the answer is, and what the branch re-solve did, the
-    # same both ways. This QPEC's exact stage ends at min(G, H) = 5e-7, above
-    # 10*tol, so the re-solve runs and is taken.
+    # How complementary the answer is, the same both ways. It is within
+    # 10*tol, so no branch re-solve runs and the report omits it
+    # (`test_the_solve_report_carries_a_taken_polish` is the other branch).
     assert block["natural_residual"] == cc["natural_residual"] <= 1e-7, cc
-    assert block["polish"] == cc["polish"], cc
-    assert cc["polish"]["taken"] is True, cc
+    assert cc["polish"] is None and "polish" not in block, cc
     assert block["polish_threshold"] == cc["polish_threshold"] > 0.0, cc
     assert all(s["seconds"] >= 0.0 for s in block["solves"])
+    # The whole run, not the reported solve and not the writing of the report.
+    assert report["fair_metadata"]["elapsed_seconds"] >= sum(
+        s["seconds"] for s in block["solves"]
+    )
+    # What each formulation reached: the reported point is one of them, and
+    # the relaxed rungs' values are there to compare it with.
+    values = [s["objective"] for s in block["solves"]]
+    assert all(np.isfinite(values)), values
+    assert min(abs(v - info["obj_val"]) for v in values) <= 1e-12, values
+
+
+class Corner:
+    """min -2x + 3y, x, y >= 0, -y >= 0, 0 <= x _|_ 2x - 2y >= 0.
+
+    The origin is the only feasible point. The penalty stage supplies the
+    point reported, complementary only to min(G, H) = 5e-5."""
+
+    def objective(self, z):
+        return -2.0 * z[0] + 3.0 * z[1]
+
+    def gradient(self, z):
+        return np.array([-2.0, 3.0])
+
+    def constraints(self, z):
+        return np.array([-z[1], 2.0 * z[0] - 2.0 * z[1]])
+
+    def jacobianstructure(self):
+        return np.array([0, 1, 1]), np.array([1, 0, 1])
+
+    def jacobian(self, z):
+        return np.array([-1.0, 2.0, -2.0])
+
+    def hessianstructure(self):
+        return np.array([], dtype=int), np.array([], dtype=int)
+
+    def hessian(self, z, lam, obj_factor):
+        return np.array([])
+
+
+def test_the_solve_report_carries_a_taken_polish(tmp_path):
+    """The polish block's other branch: the reported point is above 10*tol,
+    so the branch re-solve runs and is taken."""
+    import json
+
+    path = tmp_path / "report.json"
+    prob = pounce.Problem(
+        n=2, m=2, problem_obj=Corner(), lb=[0.0, 0.0], ub=[INF, INF], cl=[0.0, 0.0],
+        cu=[INF, INF], complementarity=[(1, 0)],
+    )
+    prob.add_option("print_level", 0)
+    x, info = prob.solve(np.zeros(2), report_path=str(path))
+    block, cc = json.loads(path.read_text())["complementarity"], info["complementarity"]
+    assert block["polish"] == cc["polish"], cc
+    assert cc["polish"]["taken"] is True, cc
+    assert cc["polish"]["residual_before"] > cc["polish_threshold"], cc
+    assert block["natural_residual"] == cc["natural_residual"] <= 1e-7, cc
+    np.testing.assert_allclose(x, 0.0, atol=1e-6)
 
 
 def test_the_solve_report_carries_the_b_stationarity_check(tmp_path):
@@ -344,7 +400,10 @@ def test_a_solve_report_without_pairs_has_no_complementarity_block(tmp_path):
 
     path = tmp_path / "report.json"
     qpec_problem().solve(np.zeros(3), report_path=str(path))
-    assert "complementarity" not in json.loads(path.read_text())
+    report = json.loads(path.read_text())
+    assert "complementarity" not in report
+    attempt = report["statistics"]["total_wallclock_time_secs"]
+    assert report["fair_metadata"]["elapsed_seconds"] >= attempt > 0.0
 
 
 class SmallRelu:
