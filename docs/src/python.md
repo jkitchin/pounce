@@ -1028,6 +1028,14 @@ worth knowing (gh #939):
   drifted; when it is larger than you can accept, pass an analytic `jac` (which
   removes one whole layer of finite differencing) or `solver_selection="nlp"`.
 
+A routed solve reads `tol`, `max_iter` and `honor_original_bounds`, and warns
+about any other option. It solves your bounds as given, but stops at `tol`, so
+`res.x` can still end slightly outside one. `honor_original_bounds="yes"` moves
+it back inside before `fun` is evaluated. `res.info["final_declared_box_viol"]`
+and `res.info["final_declared_constr_viol"]` say how far `res.x` is outside your
+bounds, and outside your bounds and constraints together, as on the NLP route.
+`res.info["residuals"]` are the solver's own, at the point where it stopped.
+
 #### When you still need a typed entry point
 
 Auto-routing handles LP, convex QP, and convex QCQP from the

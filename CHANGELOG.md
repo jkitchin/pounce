@@ -95,6 +95,10 @@ changes.
   returned `x = 1.000001` for a variable bounded by 1. The active-set SQP solver
   now also reports `final_declared_constr_viol`, which was missing from its
   results.
+- `pounce.minimize` applies `honor_original_bounds` when it routes a problem to
+  a convex solver, instead of warning that it ignores it. `res.info` on those
+  routes now has `final_declared_constr_viol` and `final_declared_box_viol`, as
+  on the NLP route.
 
 ## [0.25.0] - 2026-12-28
 

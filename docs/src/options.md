@@ -787,8 +787,9 @@ The option applies on every arm. The LP / convex-QP / conic arms and the
 active-set SQP arm do not widen unless you set `bound_relax_factor`, but they
 can still end a rounding error outside a bound, and that is projected too. An
 infeasible or unbounded verdict from the convex arms keeps its `x`, which is
-not a solution. `pounce.minimize` is the exception: when it routes a problem to
-a convex solver it warns that this option is ignored.
+not a solution. `pounce.minimize` applies the option on its convex routes too.
+Those routes always solve the bounds as declared: they ignore
+`bound_relax_factor`, and warn that they do.
 
 Note what `honor_original_bounds` does *not* do: it moves the reported
 point, not the solve. The iterate still stopped where the relaxed bounds
