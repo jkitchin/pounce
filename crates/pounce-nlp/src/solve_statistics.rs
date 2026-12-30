@@ -282,6 +282,10 @@ pub struct SolveStatistics {
     /// the two are maxed together a box violation cannot be told from a row
     /// violation.
     ///
+    /// Under `honor_original_bounds` the returned point is the projected one
+    /// (gh#1493): this is `0`, and a row the projection broke shows in
+    /// [`Self::final_declared_constr_viol`].
+    ///
     /// Variable bounds carry no scaling — POUNCE scales the objective and the
     /// constraint rows only — so there is no scaled/unscaled pair here; the
     /// one number is right in both columns.

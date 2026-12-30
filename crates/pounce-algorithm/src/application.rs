@@ -8588,14 +8588,19 @@ impl IpoptApplication {
                 // NaN). Without a widening the declared and live models
                 // coincide, but the *units* do not, and this is the one field
                 // that is always in the caller's.
-                stats.final_declared_constr_viol = cq.curr_declared_primal_violation_max();
+                //
+                // Both this and the box half below are measured at the point
+                // the caller gets, which under `honor_original_bounds` is the
+                // projected one (gh#1493).
+                let (declared_viol, declared_box_viol) = cq.reported_declared_violation();
+                stats.final_declared_constr_viol = declared_viol;
                 // The box half of the same measurement, unconditionally: this
                 // one is a *summary line* (Ipopt's `Variable bound
                 // violation`), not an extra warning, so it has to carry a real
                 // number on every solve rather than only on a widened one. At
                 // `bound_relax_factor = 0` the honest number is `0` and the
                 // accessor returns it by measurement, not by assumption.
-                stats.final_declared_box_viol = cq.curr_declared_box_violation_max();
+                stats.final_declared_box_viol = declared_box_viol;
                 // Infinity-norm complementarity, max over all four bound
                 // blocks (s_xl·z_l, s_xu·z_u, s_sl·v_l, s_su·v_u). The
                 // empty-bound blocks return `0` from amax(), so the max is

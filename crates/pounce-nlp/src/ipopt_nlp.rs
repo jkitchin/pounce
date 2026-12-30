@@ -323,6 +323,14 @@ pub trait IpoptNlp: Nlp {
         self.lift_x_to_full(x)
     }
 
+    /// The working iterate at the point [`Self::finalize_solution_x`]
+    /// reports, when that is not `x` itself: `x` projected into the declared
+    /// box under `honor_original_bounds`. `None` means `x` is reported as it
+    /// is.
+    fn projected_x(&self, _x: &dyn Vector) -> Option<Rc<dyn Vector>> {
+        None
+    }
+
     /// Pack the algorithm-side `(y_c, y_d)` constraint multipliers into
     /// the user TNLP's `lambda` array (length `n_full_g`, ordered by
     /// the original `g` index). Used by `GetIpoptCurrentIterate` and

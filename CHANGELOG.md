@@ -85,6 +85,11 @@ changes.
   (gh#1492). It ended `Restoration_Failed`, or sometimes local infeasibility on
   a model that has a solution, and then ran up to several hundred iterations of
   re-solves.
+- With `honor_original_bounds=yes`, `Variable bound violation` and
+  `final_declared_box_viol` are zero, as they are for the `x` you get
+  (gh#1493). They were measured before `x` was moved onto its bounds.
+  `final_declared_constr_viol` is measured at that `x` too, and shows a
+  constraint the move broke.
 
 ## [0.25.0] - 2026-12-28
 

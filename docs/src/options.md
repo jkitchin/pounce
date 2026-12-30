@@ -775,8 +775,13 @@ back into.
 
 The default is `no`, matching upstream. As upstream also documents, the
 constraint-violation and complementarity figures in the end-of-run
-summary are for the **non-projected** point; only the reported `x` (and
-the objective and constraint values evaluated at it) move.
+summary are for the **non-projected** point; the reported `x` (and
+the objective and constraint values evaluated at it) move. So do
+`Variable bound violation` and `final_declared_constr_viol`, which describe
+the point you get. IPOPT prints the bound violation of the non-projected
+point there. Projecting one variable can break a constraint it appears in by
+as much; when it does, `final_declared_constr_viol` and the extra summary line
+below show it.
 
 Note what `honor_original_bounds` does *not* do: it moves the reported
 point, not the solve. The iterate still stopped where the relaxed bounds

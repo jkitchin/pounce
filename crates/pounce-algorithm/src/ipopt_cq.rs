@@ -1428,15 +1428,42 @@ impl IpoptCalculatedQuantities {
     /// same object, and a feasible-iterate log-barrier keeps `x` strictly
     /// inside the live one by construction.
     ///
-    /// Measured on the iterate, not on the finalized `x`: with
-    /// `honor_original_bounds` the reported point is projected back into the
-    /// declared box, so reading it there would report `0` for every solve and
-    /// say nothing about the point the objective above it was evaluated at.
-    /// Upstream reports the same pre-projection quantity.
+    /// Measured on the iterate. Under `honor_original_bounds` that is not the
+    /// point the caller gets; [`Self::reported_declared_violation`] is
+    /// measured there.
     pub fn curr_declared_box_violation_max(&self) -> Number {
         let iv = self.curr_iv();
         let nlp = self.nlp.borrow();
         nlp.declared_box_violation(&*iv.x).unwrap_or(0.0)
+    }
+
+    /// [`Self::curr_declared_primal_violation_max`] and
+    /// [`Self::curr_declared_box_violation_max`], in that order, at the point
+    /// the caller gets: the iterate, or under `honor_original_bounds` its
+    /// projection into the declared box.
+    ///
+    /// Upstream prints the iterate's box violation in both cases. The
+    /// summary then read `Variable bound violation: 9.29e-09` for a returned
+    /// `x` that sat exactly on its bound, beside an objective evaluated at
+    /// that `x` (gh#1493). The rows are measured again with it, because the
+    /// projection moves them: it takes the box violation to zero and can
+    /// leave an equality row violated by as much instead.
+    pub fn reported_declared_violation(&self) -> (Number, Number) {
+        let Some(x) = self.nlp.borrow().projected_x(&*self.curr_iv().x) else {
+            return (
+                self.curr_declared_primal_violation_max(),
+                self.curr_declared_box_violation_max(),
+            );
+        };
+        let iv = self.curr_iv();
+        let mut c = iv.y_c.make_new();
+        let mut d = iv.s.make_new();
+        let mut nlp = self.nlp.borrow_mut();
+        nlp.eval_c(&*x, &mut *c);
+        nlp.eval_d(&*x, &mut *d);
+        let rows = unscaled_nlp_constraint_violation_max(&*nlp, &*c, &*d);
+        let box_viol = nlp.declared_box_violation(&*x).unwrap_or(0.0);
+        (rows.max(box_viol), box_viol)
     }
 
     /// Largest primal infeasibility of a constraint row **relative to that
