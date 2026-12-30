@@ -68,6 +68,18 @@ changes.
 - With `sqp_qp_presolve=yes`, crossover and `ipm_sqp_handover` no longer hand
   the active-set run the presolve plan of a first QP whose reduced solve
   failed. The SQP already dropped such a plan between its own step QPs.
+- With `sqp_qp_presolve=yes`, a Jacobian entry that is zero at one iterate and
+  not at the next no longer changes the pattern of the reduced QP (gh#1485).
+  Each change cost a new symbolic analysis of its KKT matrix, about 7 s per
+  iteration on the reporter's 90,797-variable collocation model.
+- The active-set QP solver no longer reports `Optimal` at a point that is not
+  one. With linearly dependent constraints active it could stop with most of
+  the gradient unbalanced: on `min ½‖x‖² − 3x₁` with two parallel rows on `x₀`
+  it returned `x₁ = 0` where the bound `x₁ = 1` is optimal. On random small QPs
+  with such rows that was 2% of solves. It affected callers
+  of the `pounce-qp` crate, and the step QPs of `algorithm=active-set-sqp`,
+  crossover and `ipm_sqp_handover`, where a wrong step can stall the solve.
+  Those, and `solver_selection=qp-active-set`, check their own final answer.
 
 ## [0.25.0] - 2026-12-28
 
