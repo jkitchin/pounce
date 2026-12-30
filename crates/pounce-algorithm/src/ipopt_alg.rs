@@ -516,6 +516,9 @@ pub struct IpoptAlgorithm {
     /// Set when the gh#1042 exit below ended this solve (see
     /// [`Self::unreleased_handback_exit`]). Never cleared within a solve.
     unreleased_handback_exit: bool,
+    /// This solve ended on the caller's `max_resto_iter` (gh#1492; see
+    /// [`Self::restoration_limit_exit`]).
+    restoration_limit_exit: bool,
     /// Count of consecutive restoration entries on which the outer
     /// step (recovery → next-entry) was below the iterate-distance
     /// threshold. Cleared on any LS-accepted step. Limit chosen to
@@ -809,6 +812,7 @@ impl IpoptAlgorithm {
             unreleased_shot_pending: false,
             unreleased_shot_strikes: 0,
             unreleased_handback_exit: false,
+            restoration_limit_exit: false,
             last_resto_recovery_s: None,
             resto_no_outer_progress_count: 0,
             resto_decline_deferrals: DEFAULT_RESTO_DECLINE_DEFERRALS,
@@ -4029,6 +4033,12 @@ impl IpoptAlgorithm {
         self.unreleased_handback_exit
     }
 
+    /// Whether this solve ended on the caller's `max_resto_iter`. Copied to
+    /// [`pounce_nlp::solve_statistics::SolveStatistics::restoration_limit_exit`].
+    pub fn restoration_limit_exit(&self) -> bool {
+        self.restoration_limit_exit
+    }
+
     /// gh#990 item 13: whether a strict termination certificate was refused
     /// because the objective scaling masked it (sticky for the solve).
     pub fn obj_scale_certificate_refused(&self) -> bool {
@@ -4979,6 +4989,13 @@ impl IpoptAlgorithm {
                         IterateOutcome::Terminate(SolverReturn::RestorationFailure)
                     }
                 }
+            }
+            // Not through `restore_acceptable_point`: upstream reports
+            // `MAXITER_EXCEEDED` past the acceptable-point fallback, as for
+            // `max_iter` above.
+            RestorationOutcome::IterationLimit => {
+                self.restoration_limit_exit = true;
+                IterateOutcome::Terminate(SolverReturn::MaxiterExceeded)
             }
             RestorationOutcome::UserRequestedStop => {
                 // gh#645. Same discipline as the pounce#244 deadline

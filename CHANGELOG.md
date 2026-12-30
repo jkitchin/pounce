@@ -80,6 +80,11 @@ changes.
   `Feasible Point Found`, as in Ipopt 3.14. A feasible system that stops there
   on round-off is still solved. To accept a small violation, set
   `constr_viol_tol` above its default of `1e-4`.
+- Reaching a `max_resto_iter` you set ends the solve as
+  `Maximum_Iterations_Exceeded`, as in Ipopt, and nothing is solved again
+  (gh#1492). It ended `Restoration_Failed`, or sometimes local infeasibility on
+  a model that has a solution, and then ran up to several hundred iterations of
+  re-solves.
 
 ## [0.25.0] - 2026-12-28
 

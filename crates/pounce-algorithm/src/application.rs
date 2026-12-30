@@ -5893,7 +5893,13 @@ impl IpoptApplication {
         // stalls at `Maximum_Iterations_Exceeded`, so it is recovered
         // either way.
         let retry_worthy = match first_status {
-            ApplicationReturnStatus::MaximumIterationsExceeded => true,
+            // A `max_resto_iter` the caller set is a cap on how much
+            // restoration to buy, and a second solve buys as much again
+            // (gh#1492).
+            ApplicationReturnStatus::MaximumIterationsExceeded => {
+                self.mu_strategy_fallback_was_set()
+                    || !self.statistics.borrow().restoration_limit_exit
+            }
             // A tiny-step stop the `tiny_step_dual_stall_iters` rule released
             // is an iteration limit reached early: the solve had stopped
             // moving with its multipliers running away, and before the rule
@@ -8454,6 +8460,9 @@ impl IpoptApplication {
             stats.quality_escalations = self.quality_escalations.get() as Index;
             // gh#1042: which `Restoration_Failed` this is, for the ladder.
             stats.unreleased_handback_exit = alg.unreleased_handback_exit();
+            // gh#1492: which `Maximum_Iterations_Exceeded` this is, for the
+            // μ flip and the ladder.
+            stats.restoration_limit_exit = alg.restoration_limit_exit();
             // gh#884. Read off the algorithm that just ran, so
             // `run_with_dual_divergence_retry` — which sits above this
             // call — can see what it observed.
@@ -9972,6 +9981,7 @@ impl IpoptApplication {
         // trajectory change and needs its own measurement.
         if let Some(v) = read_int("max_resto_iter") {
             builder.resto.max_resto_iter = v;
+            builder.resto.max_resto_iter_set = true;
         }
 
         // Iteration-output options — consumed by `OrigIterationOutput`.

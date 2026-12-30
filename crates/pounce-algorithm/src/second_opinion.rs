@@ -773,14 +773,18 @@ impl SecondOpinionTrigger {
     }
 
     /// [`Self::for_status`], refined by what the finished solve reports about
-    /// how it got there. The one refinement: a `Restoration_Failed` that the
-    /// gh#1042 exit produced is [`Self::UnreleasedHandback`], which opens the
-    /// `mu_strategy=adaptive` rung no other restoration failure opens.
+    /// how it got there. A `Restoration_Failed` that the gh#1042 exit produced
+    /// is [`Self::UnreleasedHandback`], which opens the
+    /// `mu_strategy=adaptive` rung no other restoration failure opens. A
+    /// `Maximum_Iterations_Exceeded` on the caller's own `max_resto_iter`
+    /// opens nothing (gh#1492): each re-solve would spend the restoration
+    /// iterations the caller capped.
     pub fn for_solve(
         status: ApplicationReturnStatus,
         statistics: &SolveStatistics,
     ) -> Option<Self> {
         match Self::for_status(status) {
+            Some(SecondOpinionTrigger::IterationLimit) if statistics.restoration_limit_exit => None,
             Some(SecondOpinionTrigger::RestorationFailure)
                 if statistics.unreleased_handback_exit =>
             {
@@ -1437,6 +1441,39 @@ mod scaling_retry_tests {
                 SecondOpinionTrigger::for_solve(status, &flagged),
                 SecondOpinionTrigger::for_status(status),
                 "{status:?}: the flag must not change this verdict's ladder"
+            );
+        }
+    }
+
+    /// gh#1492: the caller's own `max_resto_iter` opens nothing, while a
+    /// `max_iter` exit keeps its trigger and the flag moves no other status.
+    #[test]
+    fn a_caller_set_restoration_limit_opens_no_ladder() {
+        use ApplicationReturnStatus as A;
+        let limited = SolveStatistics {
+            restoration_limit_exit: true,
+            ..SolveStatistics::default()
+        };
+        assert_eq!(
+            SecondOpinionTrigger::for_solve(A::MaximumIterationsExceeded, &limited),
+            None
+        );
+        assert_eq!(
+            SecondOpinionTrigger::for_solve(
+                A::MaximumIterationsExceeded,
+                &SolveStatistics::default()
+            ),
+            Some(SecondOpinionTrigger::IterationLimit),
+        );
+        for status in [
+            A::RestorationFailed,
+            A::InfeasibleProblemDetected,
+            A::ErrorInStepComputation,
+        ] {
+            assert_eq!(
+                SecondOpinionTrigger::for_solve(status, &limited),
+                SecondOpinionTrigger::for_status(status),
+                "{status:?}"
             );
         }
     }

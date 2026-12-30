@@ -1246,6 +1246,11 @@ pub struct RestoOptions {
     /// lets a restoration that pounce currently cuts off at 3000 keep
     /// going) and belongs to a change that measures it.
     pub max_resto_iter: i32,
+    /// Whether the caller set [`Self::max_resto_iter`]. Only then is reaching
+    /// it a limit the caller asked for, reported as
+    /// `Maximum_Iterations_Exceeded` (gh#1492); the built-in cap ends a
+    /// restoration that got nowhere and reports `Restoration_Failed`.
+    pub max_resto_iter_set: bool,
 }
 
 impl Default for RestoOptions {
@@ -1262,6 +1267,7 @@ impl Default for RestoOptions {
             start_with_resto: false,
             // NOT the registered default (3000000) — see the field docs.
             max_resto_iter: 3000,
+            max_resto_iter_set: false,
         }
     }
 }

@@ -699,6 +699,7 @@ fn run_inner_resto_attempt(
     let mut spent: Index = 0;
     let mut last_point = None;
     let mut hold = ProximityHold::default();
+    let mut iteration_limit = false;
     let result = run_inner_resto_impl(
         outer_data,
         outer_cq,
@@ -714,10 +715,12 @@ fn run_inner_resto_attempt(
         &mut spent,
         &mut last_point,
         &mut hold,
+        &mut iteration_limit,
     );
     let ret = crate::min_c_1nrm::RestoInnerReturn {
         inner_iter_count: spent,
         failed_point: if result.is_none() { last_point } else { None },
+        iteration_limit,
         result,
     };
     (ret, hold)
@@ -746,6 +749,7 @@ fn run_inner_resto_impl(
     last_point: &mut Option<(Rc<dyn Vector>, Rc<dyn Vector>)>,
     // Out-param: see [`run_inner_resto_attempt`].
     hold: &mut ProximityHold,
+    iteration_limit: &mut bool,
 ) -> Option<RestoSolveResult> {
     // ---- 1. Snapshot outer iterate. ---------------------------------
     let snap = build_outer_snapshot(outer_data, outer_cq)?;
@@ -1432,15 +1436,22 @@ fn run_inner_resto_impl(
     // restoration the cap cut off near its stationary point read as
     // infeasible at `max_iter=500` and the same run ended
     // `Maximum_Iterations_Exceeded` at 3000. A `max_resto_iter` exit is
-    // the inner's own budget and still counts.
+    // the inner's own budget and counts once the sub-solve ran long enough
+    // to show anything (`RESTO_STALL_EVIDENCE_ITERS` of its own iterations,
+    // as in the `cycle` gate below): at `max_resto_iter=5` a restoration
+    // entered on iteration 40 passed the `>= 30` test on the outer count
+    // alone (gh#1492).
     let truncated_by_solve_cap =
         matches!(status, SolverReturn::MaxiterExceeded) && inner_iter_count >= solve_max_iter;
+    let resto_cap_too_early = matches!(status, SolverReturn::MaxiterExceeded)
+        && inner_iter_count - inner_entry_iter < RESTO_STALL_EVIDENCE_ITERS;
     let alt_locally_infeasible = matches!(
         status,
         SolverReturn::RestorationFailure
             | SolverReturn::MaxiterExceeded
             | SolverReturn::ErrorInStepComputation
     ) && !truncated_by_solve_cap
+        && !resto_cap_too_early
         && inner_kkt_err <= 1e-2
         && is_significant(orig_inf_pr_at_final, violation_scale, outer_constr_viol_tol)
         && inner_iter_count >= 30;
@@ -1779,8 +1790,14 @@ fn run_inner_resto_impl(
 
     // If the inner failed AND we did NOT detect locally-infeasible,
     // fall back to the original Failed path (caller turns this into
-    // `RestorationOutcome::Failed`).
+    // `RestorationOutcome::Failed`, or `IterationLimit` when the caller's
+    // `max_resto_iter` is what stopped it).
     if !is_resto_success(status) && !locally_infeasible && !feasible_point_found {
+        // The solve's own `max_iter` is not this limit: the outer loop sees
+        // the counter reach it and reports that one itself.
+        *iteration_limit = inner_alg_builder.resto.max_resto_iter_set
+            && matches!(status, SolverReturn::MaxiterExceeded)
+            && !truncated_by_solve_cap;
         return None;
     }
 

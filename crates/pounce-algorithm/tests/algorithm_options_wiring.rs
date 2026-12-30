@@ -452,7 +452,11 @@ fn expect_infeasible_problem_flows_through_to_both_readers() {
 /// number is a deliberate act with a failing test attached.
 #[test]
 fn max_resto_iter_default_is_pounces_cap_not_the_registered_one() {
-    assert_eq!(builder_from(|_| {}).resto.max_resto_iter, 3000);
+    let r = builder_from(|_| {}).resto;
+    assert_eq!(r.max_resto_iter, 3000);
+    // Reaching this one is a failed restoration, not a limit the caller
+    // asked for (gh#1492).
+    assert!(!r.max_resto_iter_set);
 }
 
 #[test]
@@ -464,6 +468,7 @@ fn max_resto_iter_override_flows_through() {
     })
     .resto;
     assert_eq!(r.max_resto_iter, 17);
+    assert!(r.max_resto_iter_set);
 }
 
 #[test]

@@ -161,6 +161,10 @@ pub struct RestoInnerReturn {
     /// under the gh#981 rule — only when it is no more infeasible than
     /// `curr` — so a failed restoration never reports a worse point.
     pub failed_point: Option<(Rc<dyn Vector>, Rc<dyn Vector>)>,
+    /// The sub-solve stopped on the `max_resto_iter` the caller set
+    /// (gh#1492). `result` is `None` then: a restoration cut short by a
+    /// limit has recovered nothing and shown nothing about the model.
+    pub iteration_limit: bool,
 }
 
 /// Inner-loop driver hook. Constructs and runs the nested IPM around
@@ -294,6 +298,7 @@ impl Default for MinC1NormRestoration {
                 inner_iter_count: 0,
                 result: None,
                 failed_point: None,
+                iteration_limit: false,
             }),
             orig_progress: None,
             last_inner_iter_count: 0,
@@ -451,7 +456,11 @@ impl RestorationPhase for MinC1NormRestoration {
             if let Some((x, s)) = inner.failed_point {
                 promote_if_no_more_infeasible(data, cq, x, s);
             }
-            return RestorationOutcome::Failed;
+            return if inner.iteration_limit {
+                RestorationOutcome::IterationLimit
+            } else {
+                RestorationOutcome::Failed
+            };
         };
         self.last_recovery_unreleased = result.unreleased_feasible_point;
         {
@@ -1258,6 +1267,7 @@ mod tests {
         let hook: RestoInnerSolver = Box::new(|_, _, _, _, _, _, _| RestoInnerReturn {
             inner_iter_count: 1,
             failed_point: None,
+            iteration_limit: false,
             result: Some(RestoSolveResult {
                 trial_x: rcv(&[10.0, 20.0]),
                 trial_s: rcv(&[4.0]),
@@ -1345,6 +1355,7 @@ mod tests {
             inner_iter_count: 37,
             result: None,
             failed_point: None,
+            iteration_limit: false,
         });
         let mut driver = MinC1NormRestoration::new().with_inner_solver(hook);
         driver.eq_mult = Box::new(StubEqMult);
@@ -1366,7 +1377,7 @@ mod tests {
     /// Run a failed sub-solve that leaves `(x, s)` behind and return `curr`'s
     /// primal afterwards. `MockNlp`'s `c` and `d` are identically zero, so the
     /// original NLP's violation is `|s|`: `curr` starts at `s = 4`.
-    fn run_failed_with_point(x: &[f64], s: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    fn run_failed_with_point(x: &[f64], s: &[f64], iteration_limit: bool) -> (Vec<f64>, Vec<f64>) {
         let mut data = IpoptData::new();
         data.curr_mu = 0.1;
         data.curr_tau = 0.99;
@@ -1391,14 +1402,20 @@ mod tests {
             inner_iter_count: 20,
             result: None,
             failed_point: Some((rcv(&x), rcv(&s))),
+            iteration_limit,
         });
         let mut driver = MinC1NormRestoration::new().with_inner_solver(hook);
         driver.eq_mult = Box::new(StubEqMult);
         let mut aug = UnusedAug;
         let outcome = driver.perform_restoration(&data, &cq, &nlp, &mut aug);
         assert!(
-            matches!(outcome, RestorationOutcome::Failed),
-            "a `None` result is a failed restoration, got {outcome:?}",
+            match outcome {
+                RestorationOutcome::Failed => !iteration_limit,
+                RestorationOutcome::IterationLimit => iteration_limit,
+                _ => false,
+            },
+            "a `None` result is a failed restoration, or the caller's limit \
+             when it says so (gh#1492); got {outcome:?}",
         );
         let s_after = {
             let d = data.borrow();
@@ -1418,9 +1435,11 @@ mod tests {
     /// `square_flowsheet_resto.nl` when the sub-solve had reached `3.2e-10`.
     #[test]
     fn a_failed_sub_solve_hands_back_a_less_infeasible_point() {
-        let (x, s) = run_failed_with_point(&[1.5, 2.5], &[1.0]);
-        assert_eq!(x, vec![1.5, 2.5]);
-        assert_eq!(s, vec![1.0]);
+        for iteration_limit in [false, true] {
+            let (x, s) = run_failed_with_point(&[1.5, 2.5], &[1.0], iteration_limit);
+            assert_eq!(x, vec![1.5, 2.5]);
+            assert_eq!(s, vec![1.0]);
+        }
     }
 
     /// The other branch of the same rule: a failed sub-solve that ended
@@ -1428,8 +1447,10 @@ mod tests {
     /// failure is never reported at a worse point than the solve held.
     #[test]
     fn a_failed_sub_solve_never_hands_back_a_worse_point() {
-        let (x, s) = run_failed_with_point(&[1.5, 2.5], &[9.0]);
-        assert_eq!(x, vec![2.0, 3.0]);
-        assert_eq!(s, vec![4.0]);
+        for iteration_limit in [false, true] {
+            let (x, s) = run_failed_with_point(&[1.5, 2.5], &[9.0], iteration_limit);
+            assert_eq!(x, vec![2.0, 3.0]);
+            assert_eq!(s, vec![4.0]);
+        }
     }
 }

@@ -17,8 +17,8 @@
 //!
 //! # The fixture
 //!
-//! `square_flowsheet_resto.nl` is a **square** (32 × 32, zero degrees of
-//! freedom, `f(x) = 0`) flowsheet-shaped model in the gh#815 family:
+//! The issue's own family is `square_flowsheet_resto.nl`, a **square** (32 ×
+//! 32, zero degrees of freedom, `f(x) = 0`) flowsheet-shaped model in the gh#815 family:
 //! four constraint blocks (mass, pressure drop, vapour-liquid equilibrium,
 //! energy) over eight stages closed into a recycle, with magnitudes spanning
 //! `1e-6` mole fractions to `3e6` Pa in the same system — the mixed scaling
@@ -42,23 +42,26 @@
 //! orders, which upstream reports as `Feasible point for square problem
 //! found`, and pounce now does too (`issue_1084_square_round_off_floor.rs`).
 //!
-//! [`WITNESS`] is the witness now: `max_resto_iter=5` on the exact leg at
-//! the default `tol`. Restoration is entered with a violation of order `1e5`
-//! and given five iterations, which cannot reach feasibility from there, so
-//! the sub-solve fails for real, and on every platform: the trajectory up to
-//! restoration entry is the one the old witness shared. (The lbfgs leg was
-//! tried and is platform-sensitive; on linux/x86_64 it does not fail in
-//! restoration at all.) The ladder opens on that verdict with the displaced
-//! start first; it and rung 4 fail, and the square-system stage recovers the
-//! model. Rung 3 recovering a model is still pinned on the local-infeasibility
-//! trigger in `degenerate_start_ladder.rs`. What is specific to this trigger,
-//! and what this file pins, is that `Restoration_Failed` opens the ladder, that
-//! the displaced start is its first rung, and that rungs 1 and 2 stay shut.
+//! `max_resto_iter=5` on the same model was next, until gh#1492 made that exit
+//! an iteration limit, which opens no ladder.
+//!
+//! The witness now is [`MODEL`] at [`WITNESS`], `x·y = 1` with `x + y = 0.5`
+//! in small units: a model with no solution. Restoration reaches its
+//! least-violated point in eight iterations, cannot certify it at that `tol`,
+//! and stops on steps too small to take, on both legs, under either
+//! `mu_strategy` and at every `tol` from `1e-10` to `1e-13`. The ladder opens
+//! on that verdict with the displaced start first; it and rung 4 fail, as they
+//! must here. Rung 3 recovering a model is pinned on the local-infeasibility
+//! trigger in `degenerate_start_ladder.rs`, and the square-system stage
+//! recovering one in `square_system_recovery.rs`. What is specific to this
+//! trigger, and what this file pins, is that `Restoration_Failed` opens the
+//! ladder, that the displaced start is its first rung, and that rungs 1 and 2
+//! stay shut.
 //!
 //! # What this file is *not* evidence about
 //!
-//! One fixture, one linear solver (the FERAL default), one leg (exact Hessian, restoration budget capped). It pins that
-//! the trigger is wired and that rung 3 is the first rung it opens; it says
+//! One fixture, one linear solver (the FERAL default), one leg (exact
+//! Hessian). It pins that the trigger is wired and that rung 3 is the first rung it opens; it says
 //! nothing about how often a displaced start rescues a restoration failure in
 //! general — `start_point_retry`'s option text carries that measurement (13
 //! of 15 over the KRONOS corpus).
@@ -66,11 +69,12 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const MODEL: &str = "square_flowsheet_resto.nl";
+const MODEL: &str = "infeasible_square_scaled_1em4.nl";
 
-/// A restoration budget this model cannot finish in; see the module comment.
-/// Without it FERAL 0.21 solves the fixture and no ladder opens.
-const WITNESS: &str = "max_resto_iter=5";
+/// A `tol` restoration cannot certify this model's least-violated point at;
+/// see the module comment. At the default it can, and the verdict is local
+/// infeasibility.
+const WITNESS: &str = "tol=1e-11";
 
 fn run(extra: &[&str]) -> String {
     let mut model = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -96,8 +100,7 @@ fn run(extra: &[&str]) -> String {
 
 /// The fix, end to end. The baseline solve fails in restoration; the ladder
 /// opens on that verdict, and the displaced start is the first rung it
-/// spends. (On FERAL 0.20 it was also the rung that recovered the model, in
-/// 54; under this witness the square-system stage recovers it instead.)
+/// spends.
 #[test]
 fn a_restoration_failure_opens_the_ladder_with_the_displaced_start_first() {
     let log = run(&[]);
@@ -143,11 +146,10 @@ fn a_restoration_failure_opens_the_ladder_with_the_displaced_start_first() {
     );
     assert!(
         log.contains("start_point_perturbation=1e-2 re-solve did not recover")
-            && log.contains("square_system_lm recovered the problem")
-            && log.contains("Status: Solve_Succeeded"),
-        "the displaced start does not recover the model and the square-system \
-         stage does. If the displaced start now recovers it, restore the \
-         recovery assertion this test carried on FERAL 0.20:\n{log}"
+            && log.contains("it survived 2 independent re-solve(s)")
+            && log.contains("Status: Restoration_Failed"),
+        "the model has no solution, so no rung recovers it and the base \
+         verdict ships:\n{log}"
     );
 }
 
@@ -165,7 +167,7 @@ fn a_restoration_failure_opens_the_ladder_with_the_displaced_start_first() {
 /// the test is the escape hatch, so it has to name the whole hatch.
 ///
 /// Three as of the square-system stage, which also opens on a restoration
-/// failure of a square model with a constant objective — this one.
+/// failure of a square model with a constant objective.
 #[test]
 fn the_ladder_can_be_switched_off() {
     let log = run(&[

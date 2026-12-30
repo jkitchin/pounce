@@ -480,6 +480,14 @@ pub struct SolveStatistics {
     /// Describes the returned attempt only, like `quality_escalations`.
     pub unreleased_handback_exit: bool,
 
+    /// gh#1492. This solve ended because a restoration phase reached the
+    /// `max_resto_iter` the caller set. The status is
+    /// `Maximum_Iterations_Exceeded`, and this flag tells that one from a
+    /// `max_iter` exit: no retry or second opinion follows it, since each
+    /// would spend the restoration iterations the caller capped. Describes
+    /// the returned attempt only.
+    pub restoration_limit_exit: bool,
+
     /// gh#884. The solve observed the biactive dual-divergence signature:
     /// at one and the same iterate, a converged primal
     /// (`inf_pr <= dual_divergence_retry_primal_tol`), a scale-relative
@@ -656,6 +664,7 @@ impl Default for SolveStatistics {
             restoration_wall_secs: 0.0,
             quality_escalations: 0,
             unreleased_handback_exit: false,
+            restoration_limit_exit: false,
             dual_divergence_signature: false,
             returned_run_dual_divergence_signature: false,
             dual_divergence_retry_promoted: false,

@@ -158,7 +158,10 @@ And two **sub-capabilities of features that do run**, where the
 refusal message has to say so or it reads as "restoration is missing":
 `resto_failure_feasibility_threshold` asks for a threshold below which a
 stopped restoration is reclassified as a failure, and POUNCE has no such
-reclassification (`max_resto_iter`, below, is what bounds a restoration);
+reclassification (`max_resto_iter` is what bounds a restoration: reaching the
+value you set ends the solve as `Maximum_Iterations_Exceeded` with no re-solve,
+and unset, a restoration that has got nowhere after 3000 iterations is a failed
+one);
 and `limited_memory_special_for_resto=yes` asks for the special
 quasi-Newton update Ipopt dropped in Nov 2010 — L-BFGS runs in the
 restoration sub-solve with the regular update, which is what upstream's
