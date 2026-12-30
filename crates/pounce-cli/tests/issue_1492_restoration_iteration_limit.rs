@@ -103,12 +103,24 @@ fn an_explicit_mu_strategy_fallback_still_runs() {
 /// It is bought too when the first solve raised its factorization quality.
 /// The retry then normally leaves the work to the ladder's
 /// `feral_increase_quality` re-solve, and after this limit there is no ladder.
+/// Neither model has a solution, so no platform's round-off can solve one
+/// before restoration reaches the cap, as it did with `pooling_rt2stp`.
 #[test]
 fn an_explicit_mu_strategy_fallback_runs_after_a_quality_escalation() {
-    for fixture in ["pooling_rt2stp.nl", "square_flowsheet_resto.nl"] {
-        let run = solve(fixture, &["max_resto_iter=5"]);
+    for fixture in [
+        "infeasible_square_scaled_1em4.nl",
+        "issue_1277_parallel_rows.nl",
+    ] {
+        let run = solve(fixture, &["max_resto_iter=1"]);
         assert_eq!((run.code, run.solves), (400, 1), "{fixture}: {}", run.log);
-        let run = solve(fixture, &["max_resto_iter=5", "mu_strategy_fallback=yes"]);
+        let escalations: u32 = run
+            .log
+            .lines()
+            .find(|l| l.starts_with("Number of linear solver quality escalations"))
+            .and_then(|l| l.split('=').nth(1)?.trim().parse().ok())
+            .unwrap_or(0);
+        assert!(escalations >= 1, "premise, {fixture}: {}", run.log);
+        let run = solve(fixture, &["max_resto_iter=1", "mu_strategy_fallback=yes"]);
         assert_eq!((run.code, run.solves), (400, 2), "{fixture}: {}", run.log);
     }
 }
