@@ -84,7 +84,7 @@ changes.
   `Maximum_Iterations_Exceeded`, as in Ipopt, and nothing is solved again
   (gh#1492). It ended `Restoration_Failed`, or sometimes local infeasibility on
   a model that has a solution, and then ran up to several hundred iterations of
-  re-solves.
+  re-solves. `mu_strategy_fallback=yes`, set by name, still runs its one retry.
 - With `honor_original_bounds=yes`, `Variable bound violation` and
   `final_declared_box_viol` are zero, as they are for the `x` you get
   (gh#1493). They were measured before `x` was moved onto its bounds.
@@ -94,7 +94,9 @@ changes.
   solvers and by `algorithm=active-set-sqp`. With `bound_relax_factor` set, they
   returned `x = 1.000001` for a variable bounded by 1. The active-set SQP solver
   now also reports `final_declared_constr_viol`, which was missing from its
-  results.
+  results. Models with complementarity pairs turn the option on by default, so
+  with `algorithm=active-set-sqp` and `bound_relax_factor` set, their solves can
+  take a different path and end at a slightly different point.
 - `pounce.minimize` applies `honor_original_bounds` when it routes a problem to
   a convex solver, instead of warning that it ignores it. `res.info` on those
   routes now has `final_declared_constr_viol` and `final_declared_box_viol`, as

@@ -159,7 +159,8 @@ refusal message has to say so or it reads as "restoration is missing":
 `resto_failure_feasibility_threshold` asks for a threshold below which a
 stopped restoration is reclassified as a failure, and POUNCE has no such
 reclassification (`max_resto_iter` is what bounds a restoration: reaching the
-value you set ends the solve as `Maximum_Iterations_Exceeded` with no re-solve,
+value you set ends the solve as `Maximum_Iterations_Exceeded` with no re-solve
+unless `mu_strategy_fallback=yes` is set by name,
 and unset, a restoration that has got nowhere after 3000 iterations is a failed
 one);
 and `limited_memory_special_for_resto=yes` asks for the special

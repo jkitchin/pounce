@@ -2376,8 +2376,8 @@ struct Parser<'a> {
     parse_depth: u32,
     /// Depth at which `parse_expr` refuses (gh#986); see [`parse_depth_limit`].
     max_depth: u32,
-    /// How many `o35` branches (then or else, not the condition) enclose the
-    /// token being read. A non-finite literal is accepted only when this is
+    /// How many `o35` branches enclose the token being read, counted from the
+    /// innermost `o35` condition around it if there is one. A non-finite literal is accepted only when this is
     /// not 0; see [`Parser::numeric_literal`].
     branch_depth: u32,
 }
@@ -3074,11 +3074,15 @@ impl<'a> Parser<'a> {
             34 => Ok(Expr::Not(Box::new(self.parse_expr()?))),
             // if-then-else: condition, then-value, else-value.
             35 => {
+                // A condition is not a branch, even inside one: a NaN there
+                // compares false and picks a branch without a failed
+                // evaluation.
+                let outer = std::mem::replace(&mut self.branch_depth, 0);
                 let cond = self.parse_expr()?;
-                self.branch_depth += 1;
+                self.branch_depth = outer + 1;
                 let then_ = self.parse_expr()?;
                 let else_ = self.parse_expr()?;
-                self.branch_depth -= 1;
+                self.branch_depth = outer;
                 Ok(Expr::Cond {
                     cond: Box::new(cond),
                     then_: Box::new(then_),

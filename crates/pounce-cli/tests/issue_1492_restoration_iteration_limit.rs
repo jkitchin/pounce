@@ -100,6 +100,19 @@ fn an_explicit_mu_strategy_fallback_still_runs() {
     assert_eq!(run.solves, 2, "{}", run.log);
 }
 
+/// It is bought too when the first solve raised its factorization quality.
+/// The retry then normally leaves the work to the ladder's
+/// `feral_increase_quality` re-solve, and after this limit there is no ladder.
+#[test]
+fn an_explicit_mu_strategy_fallback_runs_after_a_quality_escalation() {
+    for fixture in ["pooling_rt2stp.nl", "square_flowsheet_resto.nl"] {
+        let run = solve(fixture, &["max_resto_iter=5"]);
+        assert_eq!((run.code, run.solves), (400, 1), "{fixture}: {}", run.log);
+        let run = solve(fixture, &["max_resto_iter=5", "mu_strategy_fallback=yes"]);
+        assert_eq!((run.code, run.solves), (400, 2), "{fixture}: {}", run.log);
+    }
+}
+
 /// A few capped iterations are not evidence that a model has no solution.
 /// This one has a solution, and enters restoration at iteration 29, so the
 /// iteration count alone (34 at the end) passed the "ran for a while" test:

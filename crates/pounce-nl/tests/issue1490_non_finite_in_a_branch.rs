@@ -130,7 +130,8 @@ fn a_branch_taken_is_a_failed_evaluation() {
 
 /// Everywhere else the literal is evaluated at every point, so gh #847's
 /// refusal stands: beside a conditional (before it and after it), in its
-/// condition, and in the condition's operands.
+/// condition, in the condition's operands, and in the condition of a
+/// conditional that is itself inside a branch.
 #[test]
 fn outside_a_branch_it_is_still_refused() {
     let cond = "o35\no29\nv0\nn0\nv1\nn1";
@@ -142,6 +143,14 @@ fn outside_a_branch_it_is_still_refused() {
         (
             "o35\no29\no2\nnL\nv0\nn0\nv1\nn1".into(),
             "in an operand of the condition",
+        ),
+        (
+            "o35\no29\nv0\nn0\no35\no29\nv0\nnL\nv1\nn1\nn1".into(),
+            "in a condition inside a then branch",
+        ),
+        (
+            "o35\no29\nv0\nn0\nn1\no35\no29\nv0\nnL\nv1\nn1".into(),
+            "in a condition inside an else branch",
         ),
     ] {
         for use_quadratic in [true, false] {

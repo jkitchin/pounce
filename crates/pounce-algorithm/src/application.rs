@@ -6010,6 +6010,10 @@ impl IpoptApplication {
             first_status,
             ApplicationReturnStatus::MaximumIterationsExceeded
         ) && self.quality_escalations.get() >= 1
+            // The caller's `max_resto_iter` opens no rung (gh#1492), so there
+            // is no rung 4 to stand down for. Only a `mu_strategy_fallback`
+            // set by name gets here on that exit.
+            && !self.statistics.borrow().restoration_limit_exit
             // Stand down only for a rung 4 that will actually run, so read
             // through the `second_opinion` master like the ladder reads it
             // (gh#1274): under `off` an explicit `mu_strategy_fallback=yes`

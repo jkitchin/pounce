@@ -391,9 +391,9 @@ wall, a bigger budget just re-runs the same wall.
 `square_flowsheet_resto` under `hessian_approximation=limited-memory` is the
 case — 3000 iterations at the cap with the escalation, 178 and `Optimal`
 without it. A restoration phase that reaches a `max_resto_iter` you set ends
-with this status too, and opens nothing at all, `mu_strategy_fallback` and the
-square-system stage included: you capped that effort, and a re-solve would spend
-it again. The gate is the `quality_escalations` statistic: a solve that never
+with this status too, and opens nothing, the square-system stage included: you
+capped that effort, and a re-solve would spend it again. The one exception is
+`mu_strategy_fallback=yes` set by name, which still buys its one retry. The gate is the `quality_escalations` statistic: a solve that never
 escalated is provably not a candidate and opens no rung at all, so this is not
 a blanket extra solve on every capped run. Turn it off with
 `feral_increase_quality_retry=no`, which holds a capped run to exactly the
