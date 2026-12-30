@@ -68,6 +68,10 @@ changes.
 - With `sqp_qp_presolve=yes`, crossover and `ipm_sqp_handover` no longer hand
   the active-set run the presolve plan of a first QP whose reduced solve
   failed. The SQP already dropped such a plan between its own step QPs.
+- With `sqp_qp_presolve=yes`, a Jacobian entry that is zero at one iterate and
+  not at the next no longer changes the pattern of the reduced QP (gh#1485).
+  Each change cost a new symbolic analysis of its KKT matrix, about 7 s per
+  iteration on the reporter's 90,797-variable collocation model.
 
 ## [0.25.0] - 2026-12-28
 

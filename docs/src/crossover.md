@@ -477,6 +477,9 @@ eliminated variable's coefficient is at least 1/16 of its row's larger one,
 and every check above passes; otherwise the QP is planned afresh. After its
 own steps a replay plans the other rows fresh, so the reduction grows as rows
 come to qualify rather than staying at the size of the first plan.
+A coefficient that is zero at one iterate, or that the merges cancel there,
+stays in the reduced Jacobian as a stored zero, so a replayed reduction has the
+same sparsity pattern and its symbolic analysis is reused (gh#1485).
 
 On the reporter's 50-interval toy (`crates/pounce-algorithm/tests/
 issue1344_coupled_bounds_presolve.rs`), the step-3 QP runs two rank tests

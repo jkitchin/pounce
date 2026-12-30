@@ -212,7 +212,8 @@ fn finite_up(v: Number) -> bool {
 }
 
 /// Rows of the 1-based triplet `a` as `(col, value)` lists with duplicates
-/// summed and exact zeros dropped.
+/// summed. An entry whose value is zero stays: the reduced Jacobian keeps
+/// `a`'s structure, or its pattern would move with the iterate (gh#1485).
 fn rows_of(m: usize, a: &pounce_linalg::triplet::GenTMatrix) -> Vec<Vec<(usize, Number)>> {
     let mut rows: Vec<BTreeMap<usize, Number>> = vec![BTreeMap::new(); m];
     let (ir, jc, av) = (a.irows(), a.jcols(), a.values());
@@ -221,9 +222,16 @@ fn rows_of(m: usize, a: &pounce_linalg::triplet::GenTMatrix) -> Vec<Vec<(usize, 
             .entry((jc[k] - 1) as usize)
             .or_insert(0.0) += av[k];
     }
-    rows.into_iter()
-        .map(|r| r.into_iter().filter(|&(_, v)| v != 0.0).collect())
-        .collect()
+    rows.into_iter().map(|r| r.into_iter().collect()).collect()
+}
+
+/// The two nonzero entries of a row that has exactly two.
+fn doubleton(row: &[(usize, Number)]) -> Option<[(usize, Number); 2]> {
+    let mut nonzero = row.iter().copied().filter(|&(_, v)| v != 0.0);
+    match (nonzero.next(), nonzero.next(), nonzero.next()) {
+        (Some(a), Some(b), None) => Some([a, b]),
+        _ => None,
+    }
 }
 
 /// The scale of a feasibility tolerance on `lo ≤ · ≤ up`: the larger finite
@@ -402,12 +410,13 @@ impl QpPresolve {
                     }
                 };
             }
-            let row = &rows[r];
             let (lo_b, up_b) = (bl[r], bu[r]);
-            if row.len() != 2 || !(finite_lo(lo_b) && finite_up(up_b) && lo_b == up_b) {
+            if !(finite_lo(lo_b) && finite_up(up_b) && lo_b == up_b) {
                 skip!();
             }
-            let ((i, a_i), (j, a_j)) = (row[0], row[1]);
+            let Some([(i, a_i), (j, a_j)]) = doubleton(&rows[r]) else {
+                skip!();
+            };
             if planned.is_some_and(|s| (s.i, s.j) != (i, j)) {
                 return None;
             }
@@ -567,13 +576,18 @@ impl QpPresolve {
             // it evaluates to: `6x0 − 14x1` under `x1 = (3/7)x0` leaves
             // ~9e-16, and a row `9e-16·p̃ = ε` would pin `p̃` to garbage or
             // make the reduced KKT nearly singular where the unreduced path
-            // would have rank-tested the dependent row away.
-            entries.retain(|_, &mut (v, mag)| v.abs() > CANCEL_EPS * mag);
-            let entries: BTreeMap<usize, Number> =
-                entries.into_iter().map(|(c, (v, _))| (c, v)).collect();
-            if entries.is_empty() && !row.is_empty() {
+            // would have rank-tested the dependent row away. It stays in the
+            // pattern as a zero, like an entry that is zero in `J` itself:
+            // dropped, it would come and go with the iterate, and each change
+            // is a new symbolic analysis of the reduced KKT (gh#1485).
+            let entries: BTreeMap<usize, Number> = entries
+                .into_iter()
+                .map(|(c, (v, mag))| (c, if v.abs() > CANCEL_EPS * mag { v } else { 0.0 }))
+                .collect();
+            if entries.values().all(|&v| v == 0.0) && row.iter().any(|&(_, a)| a != 0.0) {
                 // A row on fixed variables only, or one the merges cancelled:
-                // nothing left to pose it on. Decline rather than drop it.
+                // nothing left to pose it on. Decline rather than drop it. A
+                // row that is zero in `J` itself is kept, as it was there.
                 return None;
             }
             let rr = kept.len();
@@ -1590,6 +1604,86 @@ mod tests {
         let (_, _, replayed) =
             QpPresolve::build_replaying(&wider, &wider.bl, &wider.bu, Some(plan)).unwrap();
         assert!(!replayed);
+    }
+
+    /// `x0 − x1 = 0` and one more equality, `kept · x = rhs`, over three
+    /// variables in `[−1, 1]`, `H = I`. Every coefficient is stored, zero or
+    /// not, as a model's fixed Jacobian structure is.
+    fn pair_and_kept(pair: [Number; 3], kept: [Number; 3], rhs: Number) -> SqpQpData {
+        SqpQpData::build(
+            &[0.0; 3],
+            &[0.0, 0.0, -1.0],
+            &[0.0; 2],
+            &[0.0, rhs],
+            &[0.0, rhs],
+            &[-1.0; 3],
+            &[1.0; 3],
+            Triplet {
+                n_rows: 2,
+                n_cols: 3,
+                irow: vec![1, 1, 1, 2, 2, 2],
+                jcol: vec![1, 2, 3, 1, 2, 3],
+                vals: [pair, kept].concat(),
+            },
+            Triplet {
+                n_rows: 3,
+                n_cols: 3,
+                irow: vec![1, 2, 3],
+                jcol: vec![1, 2, 3],
+                vals: vec![1.0; 3],
+            },
+            HessianInertia::Psd,
+        )
+    }
+
+    /// gh#1485: a replayed plan keeps the reduced Jacobian's pattern, not
+    /// only its size, when a kept row's coefficient is zero at one iterate
+    /// and not at the next. Each half is one way that happens: the entry is
+    /// zero in `J` itself, or the merge of `x0` and `x1` cancels it. Either
+    /// was dropped, so the QP solver analysed a new pattern. The zero leaves
+    /// the answer alone. The pair's stored zero on `x2` does not stop it
+    /// from being eliminated.
+    #[test]
+    fn a_replayed_plan_keeps_the_jacobian_pattern_across_zeros() {
+        let pair = [1.0, -1.0, 0.0];
+        for (zero, moved) in [
+            ([1.0, 1.0, 0.0], [1.0, 1.0, 1e-3]),
+            ([1.0, -1.0, 1.0], [1.0, -0.9, 1.0]),
+            // To round-off: 0.1 + 0.2 − 0.3 is not zero in floating point.
+            ([0.1 + 0.2, -0.3, 1.0], [1.0, -0.9, 1.0]),
+        ] {
+            let first = pair_and_kept(pair, zero, 0.5);
+            let (pre1, red1) = QpPresolve::build(&first, &first.bl, &first.bu).unwrap();
+            assert_eq!((red1.n, red1.m), (2, 1), "{zero:?}");
+            assert_eq!(
+                red1.a.values().iter().filter(|&&v| v == 0.0).count(),
+                1,
+                "precondition: {zero:?} has one zero once reduced"
+            );
+
+            let next = pair_and_kept(pair, moved, 0.5);
+            let (_, red2, replayed) =
+                QpPresolve::build_replaying(&next, &next.bl, &next.bu, Some(pre1.plan())).unwrap();
+            assert!(replayed, "{zero:?}");
+            assert_eq!(red1.a.irows(), red2.a.irows(), "{zero:?}");
+            assert_eq!(red1.a.jcols(), red2.a.jcols(), "{zero:?}");
+
+            let (sol, _) = solve(&red1);
+            let lifted = pre1.lift_solution(&first, sol);
+            assert_eq!(lifted.status, QpStatus::Optimal, "{zero:?}");
+            assert_kkt(&first, &lifted, 1e-8);
+        }
+    }
+
+    /// A row that is zero in `J` itself is posed as it is there, on its
+    /// stored zeros. Only a row the reduction emptied declines
+    /// (`a_row_cancelled_to_round_off_is_declined`).
+    #[test]
+    fn a_row_that_is_zero_before_the_reduction_is_kept() {
+        let data = pair_and_kept([1.0, -1.0, 0.0], [0.0; 3], 0.0);
+        let (pre, reduced) = QpPresolve::build(&data, &data.bl, &data.bu).unwrap();
+        assert_eq!(pre.kept_rows(), &[1]);
+        assert_eq!(reduced.a.values(), &[0.0, 0.0]);
     }
 
     /// The other branch of keeping a plan: a reduced solve that is not kept
