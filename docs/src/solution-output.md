@@ -99,6 +99,14 @@ equalities have already pinned — so a point that satisfies the constraints is
 the solution, and there is no further criterion it could be said to have
 missed. For a non-square problem the status is never produced.
 
+The violation has to be under `constr_viol_tol`, and since that is `1e-4` by
+default, a system with no solution can come that close too. So a point that
+misses `tol` counts as solved only if a step could still reduce its violation.
+If none can, it is the least-violated point of a system that has no solution
+near it, and the status is `Infeasible_Problem_Detected` (`200`). IPOPT 3.14
+reports a feasible point there. To accept a small violation, set
+`constr_viol_tol` above its default.
+
 The stakes were higher than a logged warning. Pyomo's newer `.sol` reader
 (`pyomo.contrib.solver`) maps the `100`–`199` band to
 `TerminationCondition.error`, not to `optimal`-with-a-warning, so on that route

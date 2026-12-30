@@ -149,6 +149,7 @@ fn line_search_failure_invokes_user_supplied_restoration_phase() {
                 inner_iter_count: 0,
                 result: None,
                 failed_point: None,
+                iteration_limit: false,
             }
         });
         let driver = MinC1NormRestoration::new().with_inner_solver(hook);

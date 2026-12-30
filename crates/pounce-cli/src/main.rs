@@ -3012,7 +3012,13 @@ fn real_main() -> ExitCode {
                 )
             })
         };
-        let convex_scale = ch.declined.sol.relative_kkt_scale(declared);
+        // The point each arm would report: the NLP one was captured after its
+        // `honor_original_bounds` projection.
+        let convex_honored =
+            ch.console
+                .honored(&ch.declined.sol, declared, &declared.lb, &declared.ub);
+        let convex_point = convex_honored.as_ref().unwrap_or(&ch.declined.sol);
+        let convex_scale = convex_point.relative_kkt_scale(declared);
         let scale = match &nlp_point {
             Some(p) => convex_scale.shared_with(&p.relative_kkt_scale(declared)),
             None => convex_scale,
@@ -3020,7 +3026,7 @@ fn real_main() -> ExitCode {
         let nlp_rel = nlp_point
             .as_ref()
             .map(|p| p.relative_kkt_residuals_at(declared, &scale));
-        let convex_rel = ch.declined.sol.relative_kkt_residuals_at(declared, &scale);
+        let convex_rel = convex_point.relative_kkt_residuals_at(declared, &scale);
         let nlp_kkt_error = nlp_rel.map(|r| r.max());
         let convex_kkt_error = convex_rel.max();
         // gh#1351: an NLP `Diverging_Iterates` whose point's direction is a
@@ -3948,6 +3954,9 @@ struct ConvexConsole {
     static_pivoting: Option<bool>,
     /// `feral_num_threads`, when set explicitly (gh#965).
     num_threads: Option<usize>,
+    /// `honor_original_bounds`: report `x` projected back into the declared
+    /// variable bounds (`qp_extract::project_into_box`).
+    honor_original_bounds: bool,
 }
 
 /// What `qp_certificate` asks for on an infeasible or unbounded verdict.
@@ -4001,6 +4010,23 @@ fn convex_console(app: &IpoptApplication, json_dbg: bool) -> ConvexConsole {
             .ok()
             .and_then(|(v, found)| found.then_some(v)),
         num_threads: pounce_algorithm::application::feral_num_threads_option(opt),
+        honor_original_bounds: yes("honor_original_bounds"),
+    }
+}
+
+impl ConvexConsole {
+    /// The point this run reports for `sol`, when `honor_original_bounds`
+    /// makes it another one. `lb` / `ub` are the declared variable bounds.
+    fn honored(
+        self,
+        sol: &pounce_convex::QpSolution,
+        qp: &pounce_convex::QpProblem,
+        lb: &[f64],
+        ub: &[f64],
+    ) -> Option<pounce_convex::QpSolution> {
+        self.honor_original_bounds
+            .then(|| pounce_cli::qp_extract::project_into_box(sol, qp, lb, ub))
+            .flatten()
     }
 }
 
@@ -4986,8 +5012,12 @@ fn run_convex_qp(
             )
             .map(|(declared, _, _)| declared);
         }
-        let rel = sol
-            .relative_kkt_residuals(declared_qp.as_ref().unwrap_or(&qp))
+        let declared = declared_qp.as_ref().unwrap_or(&qp);
+        let honored = console.honored(&sol, declared, &declared.lb, &declared.ub);
+        let rel = honored
+            .as_ref()
+            .unwrap_or(&sol)
+            .relative_kkt_residuals(declared)
             .max();
         let res = sol.kkt_residuals_above_floor(&qp);
         if convex_answer_meets_tol(sol.status, sigma_demoted, rel, res.kkt_error(), qp_opts.tol) {
@@ -5080,9 +5110,17 @@ fn run_convex_qp(
         println!("{line}");
     }
 
+    // The point the caller gets. `sol` stays what the solver returned: the
+    // residuals, the certificate and the sensitivity step below are its own.
+    let honored = {
+        let (lb, ub) = pounce_cli::qp_extract::declared_box(prob);
+        console.honored(&sol, &qp, &lb, &ub)
+    };
+    let reported = honored.as_ref().unwrap_or(&sol);
+
     // Report the objective in the user's original sense, including the
     // dropped constant term: f_user = sign * (½xᵀPx + cᵀx) + const.
-    let reported_obj = sign * sol.obj + obj_const;
+    let reported_obj = sign * reported.obj + obj_const;
 
     let (msg, ok, srn) = convex_status_report(sol.status);
     // Name the engine that actually ran — the two report different iteration
@@ -5248,7 +5286,12 @@ fn run_convex_qp(
     // outside the declared row `b = 500` (exactly `1e-8·500`) while this
     // reads 8.68e-13. Report the declared model's numbers instead; every
     // solver decision still reads `res`, so no trajectory moves.
-    let reported_res = pounce_cli::qp_extract::declared_residuals_qp(prob, &sol, bound_relax);
+    //
+    // Measured at the point the caller gets (gh#1493). With no widening `qp`
+    // is the declared model, and only a projection makes the numbers differ
+    // from `res`.
+    let reported_res = pounce_cli::qp_extract::declared_residuals_qp(prob, reported, bound_relax)
+        .or_else(|| honored.as_ref().map(|h| h.kkt_residuals(&qp)));
     // Ipopt-style summary so the objective/iteration count are scrapable by
     // consumers that parse Ipopt's end-of-run block (see print_convex_summary).
     print::print_convex_summary_measured(
@@ -5276,7 +5319,9 @@ fn run_convex_qp(
         reported_res
             .map(|d| d.bound_violation)
             .unwrap_or(res.bound_violation),
-        reported_res.map(|d| d.primal_infeasibility),
+        reported_res
+            .filter(|_| bound_relax.active())
+            .map(|d| d.primal_infeasibility),
     );
 
     // Recover per-constraint duals once (mapped from the QP multipliers back
@@ -5352,7 +5397,7 @@ fn run_convex_qp(
     if let Some(path) = sol_path {
         let payload = nl_writer::SolutionFile {
             message: &format!("POUNCE {} IPM (pounce-convex): {msg}", class.name()),
-            x: &sol.x,
+            x: &reported.x,
             mult_g: &lambda,
             solve_result_num: srn,
             suffixes: &qp_bound_suffixes,
@@ -5385,7 +5430,7 @@ fn run_convex_qp(
         builder.solution.status = convex_ars(sol.status);
         builder.solution.solve_result_num = srn;
         builder.solution.objective = reported_obj;
-        builder.solution.x = sol.x.clone();
+        builder.solution.x = reported.x.clone();
         builder.solution.lambda = lambda.clone();
         builder.solution.certificate = certificate.clone();
         builder.solution.certificate_contradicted_by =
@@ -5786,7 +5831,13 @@ fn run_convex_socp(
         None => sol,
     };
 
-    let reported_obj = sign * sol.obj + obj_const;
+    // As in `run_convex_qp`: the point the caller gets, beside the solver's.
+    let honored = {
+        let (lb, ub) = pounce_cli::qp_extract::declared_box(prob);
+        console.honored(&sol, &qp, &lb, &ub)
+    };
+    let reported = honored.as_ref().unwrap_or(&sol);
+    let reported_obj = sign * reported.obj + obj_const;
 
     let (msg, ok, srn) = convex_status_report(sol.status);
     println!(
@@ -5818,7 +5869,9 @@ fn run_convex_socp(
     // carries the `bound_relax_factor` widening, so measuring against it
     // understates how far the returned point sits outside the model the
     // caller wrote. `res` still drives every solver decision.
-    let reported_res = pounce_cli::qp_extract::declared_residuals_socp(prob, &sol, bound_relax);
+    // Measured at the point the caller gets, for the same reason as there.
+    let reported_res = pounce_cli::qp_extract::declared_residuals_socp(prob, reported, bound_relax)
+        .or_else(|| honored.as_ref().map(|h| h.kkt_residuals_conic(&qp, &cones)));
     // Ipopt-style summary so the objective/iteration count are scrapable by
     // consumers that parse Ipopt's end-of-run block (see print_convex_summary).
     print::print_convex_summary(
@@ -5838,7 +5891,9 @@ fn run_convex_socp(
         reported_res
             .map(|d| d.bound_violation)
             .unwrap_or(res.bound_violation),
-        reported_res.map(|d| d.primal_infeasibility),
+        reported_res
+            .filter(|_| bound_relax.active())
+            .map(|d| d.primal_infeasibility),
     );
 
     // Per-constraint duals, mapped from the cone multipliers back to `.nl`
@@ -5885,7 +5940,7 @@ fn run_convex_socp(
     if let Some(path) = sol_path {
         let payload = nl_writer::SolutionFile {
             message: &format!("POUNCE {} conic IPM (pounce-convex): {msg}", class.name()),
-            x: &sol.x,
+            x: &reported.x,
             mult_g: &lambda,
             solve_result_num: srn,
             suffixes: &socp_bound_suffixes,
@@ -5908,7 +5963,7 @@ fn run_convex_socp(
         builder.solution.status = convex_ars(sol.status);
         builder.solution.solve_result_num = srn;
         builder.solution.objective = reported_obj;
-        builder.solution.x = sol.x.clone();
+        builder.solution.x = reported.x.clone();
         builder.solution.lambda = lambda.clone();
         builder.stats.iteration_count = sol.iters as _;
         builder.stats.final_objective = reported_obj;

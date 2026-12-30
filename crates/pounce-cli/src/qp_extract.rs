@@ -425,6 +425,8 @@ impl RowAccumulator {
 ///
 /// The bound *multipliers* now come back in the solution's `z_lb`/`z_ub`
 /// rather than being decoded out of `z` by row position.
+///
+/// [`declared_box`] is the same box with no widening.
 fn extract_box(prob: &NlProblem, relax: BoundRelax) -> (Vec<f64>, Vec<f64>) {
     // Two declared boxes are passed through untouched.
     //
@@ -503,6 +505,70 @@ pub fn recover_duals(prob: &NlProblem, con_map: &[ConRowMap], y: &[f64], z: &[f6
         .collect()
 }
 
+/// The variable bounds as the `.nl` declares them, `±∞` where a side is
+/// absent: the box `honor_original_bounds` projects onto.
+pub fn declared_box(prob: &NlProblem) -> (Vec<f64>, Vec<f64>) {
+    extract_box(prob, BoundRelax::NONE)
+}
+
+/// `sol` as `honor_original_bounds=yes` reports it: `x` moved back into
+/// `[lb, ub]` and `obj` evaluated there. `None` when nothing has to move.
+///
+/// The convex engines leave the declared box in two ways: by the whole
+/// widening when `bound_relax_factor` is set by name, and by the residual of
+/// an infeasible-start method when it is not (up to `4e-11` over the fixture
+/// corpus).
+///
+/// The multipliers are not touched, as on the NLP arm. Nor is the `x` of an
+/// infeasible or unbounded verdict: there is no solution to report there, and
+/// that `x` can belong to the certificate.
+pub fn project_into_box(
+    sol: &QpSolution,
+    qp: &QpProblem,
+    lb: &[f64],
+    ub: &[f64],
+) -> Option<QpSolution> {
+    use pounce_convex::QpStatus;
+    if matches!(
+        sol.status,
+        QpStatus::PrimalInfeasible | QpStatus::DualInfeasible
+    ) {
+        return None;
+    }
+    let mut x = sol.x.clone();
+    let mut moved = false;
+    for ((v, &lo), &hi) in x.iter_mut().zip(lb).zip(ub) {
+        // Comparisons, so that a NaN stays one.
+        if *v < lo {
+            *v = lo;
+            moved = true;
+        }
+        if *v > hi {
+            *v = hi;
+            moved = true;
+        }
+    }
+    moved.then(|| QpSolution {
+        status: sol.status,
+        obj: qp_objective(qp, &x),
+        x,
+        y: sol.y.clone(),
+        z: sol.z.clone(),
+        z_lb: sol.z_lb.clone(),
+        z_ub: sol.z_ub.clone(),
+        iters: sol.iters,
+        iterates: Vec::new(),
+    })
+}
+
+/// `½xᵀPx + cᵀx`.
+fn qp_objective(qp: &QpProblem, x: &[f64]) -> f64 {
+    let mut px = vec![0.0; qp.n];
+    qp.p_mul(x, &mut px);
+    0.5 * px.iter().zip(x).map(|(a, b)| a * b).sum::<f64>()
+        + qp.c.iter().zip(x).map(|(a, b)| a * b).sum::<f64>()
+}
+
 /// The inverse of [`recover_duals`] and [`recover_bound_mults`]: express a
 /// point reported in the `.sol` convention — `x`, per-`.nl`-constraint duals
 /// `lambda`, and bound multipliers `z_l` / `z_u` (both `≥ 0` in the internal
@@ -557,19 +623,14 @@ pub fn qp_point_from_nl(
         v.map(|v| v.iter().map(|&b| (sign * b).max(0.0)).collect())
             .unwrap_or_else(|| vec![0.0; qp.n])
     };
-    let x = x.to_vec();
-    let mut px = vec![0.0; qp.n];
-    qp.p_mul(&x, &mut px);
-    let obj = 0.5 * px.iter().zip(&x).map(|(a, b)| a * b).sum::<f64>()
-        + qp.c.iter().zip(&x).map(|(a, b)| a * b).sum::<f64>();
     Some(QpSolution {
         status,
-        x,
+        obj: qp_objective(qp, x),
+        x: x.to_vec(),
         y,
         z,
         z_lb: bound(z_l),
         z_ub: bound(z_u),
-        obj,
         iters: 0,
         iterates: Vec::new(),
     })
@@ -2733,6 +2794,66 @@ mod tests {
         let (z_lb, z_ub) = recover_bound_mults(&prob, &empty);
         assert_eq!(z_lb, vec![0.0, 0.0]);
         assert_eq!(z_ub, vec![0.0, 0.0]);
+    }
+
+    /// `honor_original_bounds`: every branch of [`project_into_box`].
+    #[test]
+    fn projection_moves_only_what_is_outside_the_declared_box() {
+        let prob = relax_fixture();
+        let (lb, ub) = declared_box(&prob);
+        assert_eq!(lb, vec![-4.0, 5.0, f64::NEG_INFINITY]);
+        assert_eq!(ub, vec![8.0, 5.0, f64::INFINITY]);
+        let (qp, _, _) = extract_qp_with_map(&prob, BoundRelax::NONE).expect("extract");
+        let at = |x: [f64; 3], status| QpSolution {
+            status,
+            x: x.to_vec(),
+            y: vec![1.0],
+            z: vec![2.0, 3.0, 4.0],
+            z_lb: vec![5.0; 3],
+            z_ub: vec![6.0; 3],
+            obj: -1.0,
+            iters: 7,
+            iterates: Vec::new(),
+        };
+        let optimal = pounce_convex::QpStatus::Optimal;
+
+        // Below a lower bound, above an upper one, a free variable left alone.
+        // The objective is `x0`.
+        let low = at([-4.5, 5.25, -1e9], optimal);
+        let p = project_into_box(&low, &qp, &lb, &ub).expect("two variables move");
+        assert_eq!(p.x, vec![-4.0, 5.0, -1e9]);
+        assert_eq!(p.obj, -4.0);
+        assert_eq!(
+            (&p.y, &p.z, &p.z_lb, &p.z_ub, p.status, p.iters),
+            (&low.y, &low.z, &low.z_lb, &low.z_ub, low.status, low.iters)
+        );
+        let high = at([8.5, 5.0, 1e9], optimal);
+        let p = project_into_box(&high, &qp, &lb, &ub).expect("one variable moves");
+        assert_eq!((p.x, p.obj), (vec![8.0, 5.0, 1e9], 8.0));
+
+        // On or inside the box there is nothing to report differently, and a
+        // NaN is not turned into a bound.
+        assert_eq!(
+            project_into_box(&at([8.0, 5.0, 0.0], optimal), &qp, &lb, &ub),
+            None
+        );
+        assert_eq!(
+            project_into_box(&at([f64::NAN, 5.0, 0.0], optimal), &qp, &lb, &ub),
+            None
+        );
+
+        // An infeasible or unbounded verdict has no solution to project; every
+        // other status reports a point.
+        use pounce_convex::QpStatus as S;
+        for status in [S::PrimalInfeasible, S::DualInfeasible] {
+            assert_eq!(
+                project_into_box(&at([9.0, 5.0, 0.0], status), &qp, &lb, &ub),
+                None
+            );
+        }
+        for status in [S::OptimalInaccurate, S::IterationLimit] {
+            assert!(project_into_box(&at([9.0, 5.0, 0.0], status), &qp, &lb, &ub).is_some());
+        }
     }
 
     /// gh #744/#745: `bound_relax_factor` reaches the extracted model.

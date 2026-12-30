@@ -158,7 +158,11 @@ And two **sub-capabilities of features that do run**, where the
 refusal message has to say so or it reads as "restoration is missing":
 `resto_failure_feasibility_threshold` asks for a threshold below which a
 stopped restoration is reclassified as a failure, and POUNCE has no such
-reclassification (`max_resto_iter`, below, is what bounds a restoration);
+reclassification (`max_resto_iter` is what bounds a restoration: reaching the
+value you set ends the solve as `Maximum_Iterations_Exceeded` with no re-solve
+unless `mu_strategy_fallback=yes` is set by name,
+and unset, a restoration that has got nowhere after 3000 iterations is a failed
+one);
 and `limited_memory_special_for_resto=yes` asks for the special
 quasi-Newton update Ipopt dropped in Nov 2010 — L-BFGS runs in the
 restoration sub-solve with the regular update, which is what upstream's
@@ -772,8 +776,21 @@ back into.
 
 The default is `no`, matching upstream. As upstream also documents, the
 constraint-violation and complementarity figures in the end-of-run
-summary are for the **non-projected** point; only the reported `x` (and
-the objective and constraint values evaluated at it) move.
+summary are for the **non-projected** point; the reported `x` (and
+the objective and constraint values evaluated at it) move. So do
+`Variable bound violation` and `final_declared_constr_viol`, which describe
+the point you get. IPOPT prints the bound violation of the non-projected
+point there. Projecting one variable can break a constraint it appears in by
+as much; when it does, `final_declared_constr_viol` and the extra summary line
+below show it.
+
+The option applies on every arm. The LP / convex-QP / conic arms and the
+active-set SQP arm do not widen unless you set `bound_relax_factor`, but they
+can still end a rounding error outside a bound, and that is projected too. An
+infeasible or unbounded verdict from the convex arms keeps its `x`, which is
+not a solution. `pounce.minimize` applies the option on its convex routes too.
+Those routes always solve the bounds as declared: they ignore
+`bound_relax_factor`, and warn that they do.
 
 Note what `honor_original_bounds` does *not* do: it moves the reported
 point, not the solve. The iterate still stopped where the relaxed bounds
@@ -803,7 +820,7 @@ available on request.
 
 The two arms therefore disagree on constraint-degenerate models, by
 design. `final_declared_constr_viol` reports how far outside the model
-*as declared* a returned point sits, on either arm, so the difference is
+*as declared* a returned point sits, on every arm, so the difference is
 readable rather than silent; the console prints it as one extra line
 whenever it differs materially from `Constraint violation`.
 

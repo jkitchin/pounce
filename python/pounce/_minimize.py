@@ -1245,8 +1245,82 @@ def _objective_at_solution(objective, x, model_val: float, route_name: str):
     return val, 1
 
 
+@dataclass(frozen=True)
+class _DeclaredModel:
+    """The bounds and constraints as the caller passed them, for reporting a
+    convex-routed result.
+
+    The routed solvers stop at a residual of ``tol`` or better, so the ``x``
+    they return can sit a rounding error outside a bound: on random boxed QPs
+    and QCQPs one solve in eight did, by up to ``2e-10``. ``honor`` is
+    ``honor_original_bounds``, which asks for a point inside.
+    """
+
+    lb: np.ndarray | None = None
+    ub: np.ndarray | None = None
+    g: Callable | None = None
+    cl: np.ndarray | None = None
+    cu: np.ndarray | None = None
+    honor: bool = False
+
+    def reported_x(self, res) -> np.ndarray:
+        """The ``x`` to return for the routed solver's result ``res``.
+
+        That of an infeasible or unbounded verdict is left alone: it is not a
+        solution, and it can belong to the certificate.
+        """
+        x = np.asarray(res.x)
+        if not self.honor or res.status in ("primal_infeasible", "dual_infeasible"):
+            return x
+        # Both propagate a NaN rather than turning it into a bound.
+        if self.lb is not None:
+            x = np.maximum(x, self.lb)
+        if self.ub is not None:
+            x = np.minimum(x, self.ub)
+        return x
+
+    def violations(self, x: np.ndarray) -> dict:
+        """How far ``x`` is outside the model, under the names the NLP route
+        uses. The constraints are the caller's own functions, not the router's
+        fit of them. ``NaN`` means not measured, never zero.
+        """
+
+        def outside(v, lo, hi) -> float:
+            worst = 0.0
+            for gap in (None if lo is None else lo - v, None if hi is None else v - hi):
+                if gap is not None and gap.size:
+                    worst = np.maximum(worst, np.max(gap))
+            return float(worst)
+
+        box = outside(x, self.lb, self.ub)
+        rows = 0.0
+        if self.g is not None:
+            try:
+                rows = outside(np.asarray(self.g(x), dtype=np.float64), self.cl, self.cu)
+            except Exception:  # noqa: BLE001 - any user-callable failure
+                rows = float("nan")
+        return {
+            "final_declared_constr_viol": float(np.maximum(box, rows)),
+            "final_declared_box_viol": box,
+        }
+
+
+def _model_value(ex, res, x: np.ndarray) -> float:
+    """The extracted model's objective at the reported ``x``."""
+    if np.array_equal(x, res.x, equal_nan=True):
+        return float(res.obj) + ex.obj_const
+    val = float(ex.c @ x)
+    if ex.P is not None:
+        val += 0.5 * float(x @ (ex.P @ x))
+    return val + ex.obj_const
+
+
 def _solve_via_convex(
-    ex, opts: dict, method: str = "ipm", objective=None
+    ex,
+    opts: dict,
+    method: str = "ipm",
+    objective=None,
+    declared: _DeclaredModel = _DeclaredModel(),
 ) -> OptimizeResult:
     """Adapt a routed convex LP/QP solve back into an :class:`OptimizeResult`.
 
@@ -1259,6 +1333,9 @@ def _solve_via_convex(
     reported ``fun`` is that callable evaluated at the returned ``x``, **not**
     the model value — see :func:`_objective_at_solution` (gh #939). The model's
     own value stays visible as ``info["obj_model"]``.
+
+    ``declared`` picks the reported ``x`` and measures it. ``info["residuals"]``
+    are the solver's, at the point it stopped at.
     """
     from .qp import solve_qp
 
@@ -1275,7 +1352,8 @@ def _solve_via_convex(
         max_iter=opts.get("max_iter"),
         method=method,
     )
-    model_val = float(res.obj) + ex.obj_const
+    x = declared.reported_x(res)
+    model_val = _model_value(ex, res, x)
     # gh #880: ``optimal_inaccurate`` is a converged-to-acceptable solve, the
     # same convention the NLP arm uses (gh #119 / #123). See `QpResult.success`.
     success = res.status in ("optimal", "optimal_inaccurate")
@@ -1284,7 +1362,6 @@ def _solve_via_convex(
         if method == "active-set"
         else ("lp-ipm" if ex.kind == "lp" else "qp-ipm")
     )
-    x = np.asarray(res.x)
     fun_val, nfev = _objective_at_solution(
         objective,
         x,
@@ -1321,12 +1398,17 @@ def _solve_via_convex(
             "status_msg": res.status,
             "iter_count": int(res.iters),
             "residuals": res.residuals,
+            **declared.violations(x),
         },
     )
 
 
 def _solve_via_socp(
-    ex, opts: dict, objective=None, allow_nlp_fallback: bool = False
+    ex,
+    opts: dict,
+    objective=None,
+    allow_nlp_fallback: bool = False,
+    declared: _DeclaredModel = _DeclaredModel(),
 ) -> OptimizeResult | None:
     """Adapt a routed convex-QCQP solve (reformulated to a SOCP) back into an
     :class:`OptimizeResult`.
@@ -1371,11 +1453,11 @@ def _solve_via_socp(
             stacklevel=3,
         )
         return None
-    model_val = float(res.obj) + ex.obj_const
+    x = declared.reported_x(res)
+    model_val = _model_value(ex, res, x)
     # gh #880: ``optimal_inaccurate`` is a converged-to-acceptable solve, the
     # same convention the NLP arm uses (gh #119 / #123). See `QpResult.success`.
     success = res.status in ("optimal", "optimal_inaccurate")
-    x = np.asarray(res.x)
     fun_val, nfev = _objective_at_solution(objective, x, model_val, "convex SOCP")
     message = _QP_STATUS_MESSAGE.get(res.status, res.status)
     return OptimizeResult(
@@ -1403,6 +1485,7 @@ def _solve_via_socp(
             "status_msg": message,
             "iter_count": int(res.iters),
             "residuals": res.residuals,
+            **declared.violations(x),
         },
     )
 
@@ -1482,6 +1565,12 @@ def minimize(
     The same error also moves ``res.x``, which no extra evaluation can repair —
     an analytic ``jac`` removes one layer of the finite differencing, and
     ``solver_selection="nlp"`` all of it.
+
+    A routed solve reads the options ``tol``, ``max_iter`` and
+    ``honor_original_bounds`` and warns about any other. It solves the bounds as
+    given, and can still end a rounding error outside one;
+    ``honor_original_bounds="yes"`` returns ``x`` moved back inside, with ``fun``
+    evaluated there.
 
     Like :func:`scipy.optimize.minimize`, this facade is **silent by default**.
     Pass ``disp=True`` for a concise log or an explicit ``print_level=N``
@@ -1674,6 +1763,25 @@ def minimize(
         "rtol": route_tol,
         "fd_rows": getattr(jac_combined, "fd_rows", None) if m > 0 else None,
     }
+    if selection != "nlp":
+        from .qp import _yes_no
+
+        # Any letter case, as the NLP route reads it.
+        honor = options.get("honor_original_bounds")
+        honor = _yes_no(
+            honor.lower() if isinstance(honor, str) else honor,
+            "honor_original_bounds",
+            "pounce.minimize",
+        )
+        declared = _DeclaredModel(
+            lb=lb,
+            ub=ub,
+            g=route_kw["g_combined"] if m > 0 else None,
+            cl=cl,
+            cu=cu,
+            honor=bool(honor),
+        )
+
     def _hidden_hint() -> str:
         # gh #1169: a large constant term in `fun` rounds away its shape, so
         # differencing `fun` cannot classify it. Only an objective without
@@ -1696,9 +1804,15 @@ def minimize(
     # else the user passed (e.g. `print_level`, `disp`, `acceptable_tol`) has
     # no effect on the convex path, so warn rather than drop silently (L48).
     # `disp` is deliberately NOT in this set: `_solve_via_convex` /
-    # `_solve_via_socp` read only `tol` / `max_iter`, so `disp=True` is dropped
-    # on the convex routes and must trigger the warning below.
-    _CONVEX_HONORED = {"solver_selection", "route_tol", "tol", "max_iter"}
+    # `_solve_via_socp` do not read it, so `disp=True` is dropped on the convex
+    # routes and must trigger the warning below.
+    _CONVEX_HONORED = {
+        "solver_selection",
+        "route_tol",
+        "tol",
+        "max_iter",
+        "honor_original_bounds",
+    }
 
     def _warn_convex_dropped_opts(route_name: str) -> None:
         ignored = sorted(requested_opt_keys - _CONVEX_HONORED)
@@ -1715,7 +1829,8 @@ def minimize(
         if ignored:
             warnings.warn(
                 f"pounce.minimize routed this problem to the dedicated {route_name} "
-                "solver, which honors only 'tol' and 'max_iter'. These were ignored: "
+                "solver, which honors only 'tol', 'max_iter' and "
+                "'honor_original_bounds'. These were ignored: "
                 f"{ignored}. Pass solver_selection='nlp' to force the general NLP "
                 "solver, which honors them.",
                 stacklevel=2,
@@ -1766,6 +1881,7 @@ def minimize(
                 # result's `fun` is this evaluated at the returned `x`, not the
                 # finite-differenced model's value (gh #939).
                 objective=route_fun,
+                declared=declared,
             )
         # Auto: an LP/QP wasn't found — try a convex QCQP before giving up to
         # the NLP solver (a quadratic *constraint* lands here, not above).
@@ -1774,7 +1890,11 @@ def minimize(
             if socp is not None:
                 _warn_convex_dropped_opts("convex SOCP")
                 routed = _solve_via_socp(
-                    socp, options, objective=route_fun, allow_nlp_fallback=True
+                    socp,
+                    options,
+                    objective=route_fun,
+                    allow_nlp_fallback=True,
+                    declared=declared,
                 )
                 if routed is not None:
                     return routed
@@ -1787,7 +1907,9 @@ def minimize(
                 "convex, with only linear equalities)" + _hidden_hint()
             )
         _warn_convex_dropped_opts("convex SOCP")
-        return _solve_via_socp(socp, options, objective=route_fun)
+        return _solve_via_socp(
+            socp, options, objective=route_fun, declared=declared
+        )
 
     if selection == "auto":
         hint = _hidden_hint()

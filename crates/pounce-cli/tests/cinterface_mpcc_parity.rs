@@ -70,15 +70,17 @@
 //! another platform, regenerate the reference there
 //! (`common/gen_cinterface_mpcc_python.py`) rather than loosening the check.
 //!
-//! **With AVX-512, `certificate.residual` is held to `1e-14`, not to the bit.**
-//! It comes from an SVD in `faer`, which picks its kernels by CPU. FERAL 0.28
-//! enables AVX-512 in `pulp`, the SIMD crate the two share, so `faer` uses it
-//! too. Five rows then differ from the reference in this one number, by less
-//! than `1e-15`. A second reference would not help: a CI runner and a local
-//! machine, both off the reference, disagreed in the last bit of one row.
-//! Everything else is still compared to the bit, and so is the residual
-//! without AVX-512. To regenerate a row on a machine that has it, run the
-//! model under `qemu-x86_64 -cpu Haswell`, which gives the reference's bits.
+//! **`certificate.residual` is held to the reference within `1e-14`, not to
+//! the bit.** It comes from an SVD in `faer`, whose last bits depend on the
+//! CPU. Five rows differ from the reference in this one number, by up to
+//! `1.6e-15`: first seen with AVX-512, which FERAL 0.28 enables in `pulp`, the
+//! SIMD crate the two share, and then on CI runners where the standard library
+//! detects no AVX-512 (`main` at `2c934de7`). A second reference would not
+//! help: a CI runner and a local machine, both off the reference, disagreed in
+//! the last bit of one row. Everything else is still compared to the bit, and
+//! so is the residual between C and the CLI, which run on one machine.
+//! `qemu-x86_64 -cpu Haswell` gives the reference's bits, for regenerating a
+//! row.
 //!
 //! **Branches reached** (CLAUDE.md, "A test is only evidence about the branch
 //! it reaches"): certificate classes `S` (`qpec_small`, `design_cent_3`,
@@ -175,14 +177,6 @@ fn reals(v: &Value) -> Vec<f64> {
 
 fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|x| x.to_bits()).collect()
-}
-
-/// Whether `faer`'s SVD can run on AVX-512 here (module docs).
-fn svd_may_use_avx512() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    return std::arch::is_x86_feature_detected!("avx512f");
-    #[cfg(not(target_arch = "x86_64"))]
-    false
 }
 
 /// One row: the C run, and the CLI's report on the same fixture and options.
@@ -340,17 +334,16 @@ impl Row {
             "{key}: iteration_count"
         );
         let (mut ours, mut reference) = (block(c), py["complementarity"].clone());
-        if svd_may_use_avx512() {
-            let take = |b: &mut Value| {
-                b.pointer_mut("/certificate/residual")
-                    .and_then(|r| r.take().as_f64())
-            };
-            let (a, b) = (take(&mut ours), take(&mut reference));
-            assert!(
-                a == b || matches!((a, b), (Some(a), Some(b)) if (a - b).abs() <= 1e-14),
-                "{key}: certificate residual {a:?} against {b:?}"
-            );
-        }
+        // To `1e-14`, on every CPU (module docs).
+        let take = |b: &mut Value| {
+            b.pointer_mut("/certificate/residual")
+                .and_then(|r| r.take().as_f64())
+        };
+        let (a, b) = (take(&mut ours), take(&mut reference));
+        assert!(
+            a == b || matches!((a, b), (Some(a), Some(b)) if (a - b).abs() <= 1e-14),
+            "{key}: certificate residual {a:?} against {b:?}"
+        );
         assert_eq!(ours, reference, "{key}: complementarity block");
         self
     }

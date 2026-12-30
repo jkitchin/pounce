@@ -92,6 +92,13 @@ pub enum RestorationOutcome {
     /// feasibility problem. The impl has already promoted the recovered
     /// point to `data.curr`.
     FeasiblePointFound,
+    /// The sub-solve used up the `max_resto_iter` the caller set (gh#1492).
+    /// Port of the `RESTORATION_MAXITER_EXCEEDED` throw in
+    /// `IpRestoMinC_1Nrm.cpp`; the outer loop maps this to
+    /// `SolverReturn::MaxiterExceeded`, as `IpIpoptAlg.cpp` does. The impl
+    /// has promoted the last point to `data.curr` if it is no more infeasible
+    /// than the one restoration was entered at.
+    IterationLimit,
 }
 
 pub trait RestorationPhase {

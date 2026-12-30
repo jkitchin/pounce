@@ -48,6 +48,7 @@ from pyomo.environ import (  # noqa: E402
     Binary,
     ConcreteModel,
     Constraint,
+    Expr_if,
     Objective,
     Param,
     SolverFactory,
@@ -526,3 +527,19 @@ def test_sens_route_reports_iteration_count(v2):
     results = v2.solve(m)
     assert results.extra_info.iteration_count is not None
     assert results.extra_info.iteration_count > 0
+
+
+@pytest.mark.parametrize("interface", ["v2", "legacy"])
+def test_a_nan_in_an_untaken_expr_if_branch_is_solved(interface, v2):
+    """gh #1490: Pyomo writes the unused branch as an `nnan` literal, and
+    the reader refused the whole file for it."""
+    m = ConcreteModel()
+    m.x = Var(initialize=1.0, bounds=(0.1, 2.0))
+    m.f = Var(initialize=6.0, bounds=(0.0, None))
+    m.cf = Constraint(expr=m.f == 6.0)
+    m.obj = Objective(
+        expr=Expr_if(m.f > 0, 2.0 * m.x / m.f, float("nan")), sense=maximize)
+    solver = v2 if interface == "v2" else SolverFactory("pounce")
+    solver.solve(m)
+    assert value(m.x) == pytest.approx(2.0, abs=1e-6)
+    assert value(m.obj) == pytest.approx(2.0 / 3.0, abs=1e-6)

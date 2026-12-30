@@ -51,7 +51,7 @@ use pounce_algorithm::mu::monotone::MonotoneMuUpdate;
 use pounce_common::tolerance::{is_significant, reaches_tolerance};
 use pounce_common::types::Index;
 use pounce_linalg::dense_vector::{DenseVector, DenseVectorSpace};
-use pounce_linalg::{CompoundVector, Vector};
+use pounce_linalg::{CompoundVector, Matrix, Vector};
 use pounce_nlp::alg_types::SolverReturn;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -699,6 +699,7 @@ fn run_inner_resto_attempt(
     let mut spent: Index = 0;
     let mut last_point = None;
     let mut hold = ProximityHold::default();
+    let mut iteration_limit = false;
     let result = run_inner_resto_impl(
         outer_data,
         outer_cq,
@@ -714,10 +715,12 @@ fn run_inner_resto_attempt(
         &mut spent,
         &mut last_point,
         &mut hold,
+        &mut iteration_limit,
     );
     let ret = crate::min_c_1nrm::RestoInnerReturn {
         inner_iter_count: spent,
         failed_point: if result.is_none() { last_point } else { None },
+        iteration_limit,
         result,
     };
     (ret, hold)
@@ -746,6 +749,7 @@ fn run_inner_resto_impl(
     last_point: &mut Option<(Rc<dyn Vector>, Rc<dyn Vector>)>,
     // Out-param: see [`run_inner_resto_attempt`].
     hold: &mut ProximityHold,
+    iteration_limit: &mut bool,
 ) -> Option<RestoSolveResult> {
     // ---- 1. Snapshot outer iterate. ---------------------------------
     let snap = build_outer_snapshot(outer_data, outer_cq)?;
@@ -1359,7 +1363,7 @@ fn run_inner_resto_impl(
     } else {
         eval_orig_rel_c_inf_pr_at_inner_curr(&*final_iv.x, outer_nlp)
     };
-    let feasible_point_found = square_feasible_point_found(
+    let square_point_within_constr_viol_tol = square_feasible_point_found(
         is_square_problem,
         status,
         orig_inf_pr_at_final,
@@ -1432,15 +1436,22 @@ fn run_inner_resto_impl(
     // restoration the cap cut off near its stationary point read as
     // infeasible at `max_iter=500` and the same run ended
     // `Maximum_Iterations_Exceeded` at 3000. A `max_resto_iter` exit is
-    // the inner's own budget and still counts.
+    // the inner's own budget and counts once the sub-solve ran long enough
+    // to show anything (`RESTO_STALL_EVIDENCE_ITERS` of its own iterations,
+    // as in the `cycle` gate below): at `max_resto_iter=5` a restoration
+    // entered on iteration 40 passed the `>= 30` test on the outer count
+    // alone (gh#1492).
     let truncated_by_solve_cap =
         matches!(status, SolverReturn::MaxiterExceeded) && inner_iter_count >= solve_max_iter;
+    let resto_cap_too_early = matches!(status, SolverReturn::MaxiterExceeded)
+        && inner_iter_count - inner_entry_iter < RESTO_STALL_EVIDENCE_ITERS;
     let alt_locally_infeasible = matches!(
         status,
         SolverReturn::RestorationFailure
             | SolverReturn::MaxiterExceeded
             | SolverReturn::ErrorInStepComputation
     ) && !truncated_by_solve_cap
+        && !resto_cap_too_early
         && inner_kkt_err <= 1e-2
         && is_significant(orig_inf_pr_at_final, violation_scale, outer_constr_viol_tol)
         && inner_iter_count >= 30;
@@ -1650,8 +1661,44 @@ fn run_inner_resto_impl(
             || step_failure_locally_infeasible
             || tiny_step_locally_infeasible);
 
+    // A square point inside `constr_viol_tol` that provably cannot get any
+    // closer (gh#1491). `constr_viol_tol` alone cannot tell the two ways to
+    // stop there apart: a feasible system whose rows bottom out at round-off
+    // (gh#1084, gh#815), and an infeasible one whose least violation happens
+    // to be small. `x^2 + y^2 = 2.00004, x = y` on `[0,1]^2` is the second:
+    // it misses by 4e-5 at its best point, `(1, 1)`, and was reported solved.
+    // Ipopt 3.14 reports the same; 3.13, which predates the square arm, says
+    // locally infeasible. What separates them is whether a step could still
+    // remove the violation, which is what
+    // `first_order_removable_share` bounds.
+    //
+    // Three conditions keep the old verdict. A violation within `tol` is
+    // converged. A `constr_viol_tol` wider than the default is the author
+    // declaring this much violation acceptable, as in the relative guard
+    // above (gh#508). And a solve that has itself seen a much smaller
+    // violation has shown this is not the least one.
+    let removable_share = (square_point_within_constr_viol_tol
+        && !solver_would_call_it_feasible
+        && outer_constr_viol_tol <= default_constr_viol_tol
+        && !worse_than_best_seen)
+        .then(|| {
+            first_order_removable_share(
+                &*trial_x,
+                &*trial_s,
+                &*final_iv.y_c,
+                &*final_iv.y_d,
+                outer_nlp,
+            )
+        })
+        .flatten();
+    let square_violation_is_least =
+        removable_share.is_some_and(|share| share <= SQUARE_REMOVABLE_SHARE);
+    let feasible_point_found = square_point_within_constr_viol_tol && !square_violation_is_least;
+
     let locally_infeasible = !solver_would_call_it_feasible
-        && (verdict_locally_infeasible || reconstructed_locally_infeasible);
+        && (verdict_locally_infeasible
+            || reconstructed_locally_infeasible
+            || square_violation_is_least);
 
     // Upstream's second `RESTORATION_CONVERGED_TO_FEASIBLE_POINT` throw
     // (`IpRestoMinC_1Nrm.cpp:278-287`): an inner solve that stopped at its
@@ -1717,7 +1764,7 @@ fn run_inner_resto_impl(
 
     if std::env::var_os("POUNCE_DBG_RESTO_LOCINF").is_some() {
         tracing::debug!(target: "pounce::restoration",
-            "[PN_RESTO_LOCINF] status={:?} iter={} inner_kkt_err={:.6e} orig_inf_pr={:.6e} orig_inf_pr_scaled={:.6e} entry_inf_pr={:.6e} outer_tol={:.6e} verdict={} strict={} alt={} cycle={} step_fail={} tiny_step={} diverged_from_entry={} worse_than_best={} at_floor={} floor={:.6e} → loc_inf={}",
+            "[PN_RESTO_LOCINF] status={:?} iter={} inner_kkt_err={:.6e} orig_inf_pr={:.6e} orig_inf_pr_scaled={:.6e} entry_inf_pr={:.6e} outer_tol={:.6e} verdict={} strict={} alt={} cycle={} step_fail={} tiny_step={} square_least={} removable_share={:?} diverged_from_entry={} worse_than_best={} at_floor={} floor={:.6e} → loc_inf={}",
             status,
             inner_iter_count,
             inner_kkt_err,
@@ -1731,6 +1778,8 @@ fn run_inner_resto_impl(
             cycle_locally_infeasible,
             step_failure_locally_infeasible,
             tiny_step_locally_infeasible,
+            square_violation_is_least,
+            removable_share,
             diverged_from_entry,
             worse_than_best_seen,
             outer_iters_at_floor,
@@ -1741,8 +1790,14 @@ fn run_inner_resto_impl(
 
     // If the inner failed AND we did NOT detect locally-infeasible,
     // fall back to the original Failed path (caller turns this into
-    // `RestorationOutcome::Failed`).
+    // `RestorationOutcome::Failed`, or `IterationLimit` when the caller's
+    // `max_resto_iter` is what stopped it).
     if !is_resto_success(status) && !locally_infeasible && !feasible_point_found {
+        // The solve's own `max_iter` is not this limit: the outer loop sees
+        // the counter reach it and reports that one itself.
+        *iteration_limit = inner_alg_builder.resto.max_resto_iter_set
+            && matches!(status, SolverReturn::MaxiterExceeded)
+            && !truncated_by_solve_cap;
         return None;
     }
 
@@ -1878,6 +1933,118 @@ fn square_feasible_point_found(
         && orig_inf_pr_at_final.is_finite()
         && orig_inf_pr_at_final < outer_constr_viol_tol
         && orig_rel_inf_pr_at_final <= SQUARE_FEASIBLE_REL_VIOL_THRESHOLD
+}
+
+/// How much of the violation a step may still be able to remove before the
+/// point counts as the least-violated one near it. At a point next to a root
+/// the share is 1 or more, since the step to that root removes all of it. At
+/// a least-violated point it is the part of the gradient restoration did not
+/// balance: `1e-3` and below on the models measured (gh#1491).
+const SQUARE_REMOVABLE_SHARE: f64 = 0.1;
+
+/// Upper bound on the share of the original violation that any step within
+/// reach of `(x, s)` removes to first order. `None` when it cannot be formed.
+///
+/// With `r` the violation of all rows, `A` their Jacobian in `(x, s)` and `y`
+/// any multipliers, every step `d` satisfies
+///
+/// ```text
+/// ||r + A d||_1 >= (y'r + (A'y)'d) / ||y||_inf
+/// ```
+///
+/// so the violation left is at least `y'r` less what `A'y` can gain over the
+/// steps allowed. Restoration's own multipliers are the ones that make this
+/// tight: at its solution `y'r = rho*||r||_1` and `A'y` vanishes except where
+/// a bound holds the variable. A step is allowed if it stays inside the
+/// bounds and moves no variable by more than `max(1, |x_j|)`.
+///
+/// Because the bound holds for every `y`, multipliers that are off (a
+/// sub-solve that broke down) can only make the share larger, which is the
+/// side that withholds the infeasibility verdict.
+fn first_order_removable_share(
+    x: &dyn Vector,
+    s: &dyn Vector,
+    y_c: &dyn Vector,
+    y_d: &dyn Vector,
+    orig_rc: &Rc<RefCell<dyn IpoptNlp>>,
+) -> Option<f64> {
+    let mut orig = orig_rc.borrow_mut();
+    let mut y_dot_r = 0.0;
+    let mut violation = 0.0;
+    let mut grad_x = DenseVectorSpace::new(x.dim()).make_new_dense();
+    grad_x.set(0.0);
+    let mut grad_s = DenseVectorSpace::new(s.dim()).make_new_dense();
+    grad_s.set(0.0);
+    if orig.m_eq() > 0 {
+        let mut c = DenseVectorSpace::new(orig.m_eq()).make_new_dense();
+        orig.eval_c(x, &mut c);
+        violation += c.asum();
+        y_dot_r += c.dot(y_c);
+        orig.eval_jac_c(x)
+            .trans_mult_vector(1.0, y_c, 1.0, &mut grad_x);
+    }
+    if orig.m_ineq() > 0 {
+        let mut d = DenseVectorSpace::new(orig.m_ineq()).make_new_dense();
+        orig.eval_d(x, &mut d);
+        d.axpy(-1.0, s);
+        violation += d.asum();
+        y_dot_r += d.dot(y_d);
+        orig.eval_jac_d(x)
+            .trans_mult_vector(1.0, y_d, 1.0, &mut grad_x);
+        grad_s.axpy(-1.0, y_d);
+    }
+    let gain = reachable_decrease(
+        x,
+        &grad_x,
+        (orig.x_l(), &*orig.px_l()),
+        (orig.x_u(), &*orig.px_u()),
+    )? + reachable_decrease(
+        s,
+        &grad_s,
+        (orig.d_l(), &*orig.pd_l()),
+        (orig.d_u(), &*orig.pd_u()),
+    )?;
+    let left = (y_dot_r - gain) / y_c.amax().max(y_d.amax());
+    let share = 1.0 - left / violation;
+    share.is_finite().then_some(share)
+}
+
+/// The most `-grad'd` can reach over steps `d` from `v` that stay inside the
+/// bounds and move no entry by more than `max(1, |v_j|)`. Each bound comes as
+/// its compressed values and the matrix that expands them.
+fn reachable_decrease(
+    v: &dyn Vector,
+    grad: &DenseVector,
+    lower: (&dyn Vector, &dyn Matrix),
+    upper: (&dyn Vector, &dyn Matrix),
+) -> Option<f64> {
+    let expand = |(b, p): (&dyn Vector, &dyn Matrix), absent: f64| -> Vec<f64> {
+        let mut full = grad.make_new();
+        p.mult_vector(1.0, b, 0.0, &mut *full);
+        let mut ones = b.make_new();
+        ones.set(1.0);
+        let mut present = grad.make_new();
+        p.mult_vector(1.0, &*ones, 0.0, &mut *present);
+        expanded_dense_values(&*full, v.dim())
+            .into_iter()
+            .zip(expanded_dense_values(&*present, v.dim()))
+            .map(|(b, here)| if here > 0.0 { b } else { absent })
+            .collect()
+    };
+    let lo = expand(lower, f64::NEG_INFINITY);
+    let hi = expand(upper, f64::INFINITY);
+    let v = v.as_any().downcast_ref::<DenseVector>()?.expanded_values();
+    let g = grad.expanded_values();
+    Some(
+        v.iter()
+            .zip(g.iter())
+            .zip(lo.iter().zip(&hi))
+            .map(|((v, g), (lo, hi))| {
+                let room = if *g > 0.0 { v - lo } else { hi - v };
+                g.abs() * room.clamp(0.0, v.abs().max(1.0))
+            })
+            .sum(),
+    )
 }
 
 /// The orig NLP's equality-block violation at the inner IPM's converged
@@ -2156,6 +2323,37 @@ fn downcast_dense_mut(v: &mut dyn Vector) -> &mut DenseVector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three things that limit how far a step can lower `grad'd`: the
+    /// bound ahead of it, the step length, and the sign of the gradient. The
+    /// rule built on it is tested on whole models in
+    /// `pounce-cli/tests/issue_1491_square_least_violation.rs`.
+    #[test]
+    fn reachable_decrease_stops_at_bounds_and_at_the_step_length() {
+        use pounce_linalg::{ExpansionMatrix, ExpansionMatrixSpace};
+        let dense = |v: &[f64]| {
+            let mut d = DenseVectorSpace::new(v.len() as Index).make_new_dense();
+            d.set_values(v);
+            d
+        };
+        // Entry 0 is in [0, 1], entry 1 has a lower bound only, entry 2 none.
+        let (lo, hi) = (dense(&[0.0, -3.0]), dense(&[1.0]));
+        let p_lo = ExpansionMatrix::new(ExpansionMatrixSpace::new(3, 2, &[0, 1], 0));
+        let p_hi = ExpansionMatrix::new(ExpansionMatrixSpace::new(3, 1, &[0], 0));
+        let gain = |v: &[f64], g: &[f64]| {
+            reachable_decrease(&dense(v), &dense(g), (&lo, &p_lo), (&hi, &p_hi)).unwrap()
+        };
+        // A negative gradient asks for an increase, so the upper bound counts.
+        assert_eq!(gain(&[0.75, 0.0, 0.0], &[-2.0, 0.0, 0.0]), 0.5);
+        assert_eq!(gain(&[0.75, 0.0, 0.0], &[2.0, 0.0, 0.0]), 1.5);
+        // At the bound, and past it as `bound_relax_factor` allows: nothing.
+        assert_eq!(gain(&[1.0, 0.0, 0.0], &[-2.0, 0.0, 0.0]), 0.0);
+        assert_eq!(gain(&[1.0 + 1e-8, 0.0, 0.0], &[-2.0, 0.0, 0.0]), 0.0);
+        // No bound ahead: `max(1, |v|)` limits the step.
+        assert_eq!(gain(&[0.0, 5.0, 0.25], &[0.0, -2.0, 2.0]), 12.0);
+        // Entry 1's lower bound is farther than its step length.
+        assert_eq!(gain(&[0.0, 5.0, 0.0], &[0.0, 2.0, 0.0]), 10.0);
+    }
 
     /// A point far worse than a violation this solve already reached is
     /// not a point of local infeasibility (#684 follow-up).

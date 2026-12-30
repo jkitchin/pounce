@@ -68,6 +68,39 @@ changes.
 - With `sqp_qp_presolve=yes`, crossover and `ipm_sqp_handover` no longer hand
   the active-set run the presolve plan of a first QP whose reduced solve
   failed. The SQP already dropped such a plan between its own step QPs.
+- A `.nl` file with a NaN or an infinity in a branch of an `if-then-else` is
+  read again (gh#1490). Pyomo writes one for
+  `Expr_if(d > 0, n / d, float("nan"))`, and the whole file was refused. The
+  value has no effect while the branch is not taken; where it is taken the
+  evaluation fails, as for the logarithm of a negative number. Anywhere else,
+  a condition included, such a number is still refused.
+- A square system with no solution is reported as locally infeasible when its
+  smallest violation is above `tol` but under `constr_viol_tol` (gh#1491).
+  `x² + y² = 2.00004, x = y` on `[0, 1]²` misses by `4e-5` at best and ended
+  `Feasible Point Found`, as in Ipopt 3.14. A feasible system that stops there
+  on round-off is still solved. To accept a small violation, set
+  `constr_viol_tol` above its default of `1e-4`.
+- Reaching a `max_resto_iter` you set ends the solve as
+  `Maximum_Iterations_Exceeded`, as in Ipopt, and nothing is solved again
+  (gh#1492). It ended `Restoration_Failed`, or sometimes local infeasibility on
+  a model that has a solution, and then ran up to several hundred iterations of
+  re-solves. `mu_strategy_fallback=yes`, set by name, still runs its one retry.
+- With `honor_original_bounds=yes`, `Variable bound violation` and
+  `final_declared_box_viol` are zero, as they are for the `x` you get
+  (gh#1493). They were measured before `x` was moved onto its bounds.
+  `final_declared_constr_viol` is measured at that `x` too, and shows a
+  constraint the move broke.
+- `honor_original_bounds=yes` is no longer ignored by the LP, QP and conic
+  solvers and by `algorithm=active-set-sqp`. With `bound_relax_factor` set, they
+  returned `x = 1.000001` for a variable bounded by 1. The active-set SQP solver
+  now also reports `final_declared_constr_viol`, which was missing from its
+  results. Models with complementarity pairs turn the option on by default, so
+  with `algorithm=active-set-sqp` and `bound_relax_factor` set, their solves can
+  take a different path and end at a slightly different point.
+- `pounce.minimize` applies `honor_original_bounds` when it routes a problem to
+  a convex solver, instead of warning that it ignores it. `res.info` on those
+  routes now has `final_declared_constr_viol` and `final_declared_box_viol`, as
+  on the NLP route.
 - With `sqp_qp_presolve=yes`, a Jacobian entry that is zero at one iterate and
   not at the next no longer changes the pattern of the reduced QP (gh#1485).
   Each change cost a new symbolic analysis of its KKT matrix, about 7 s per

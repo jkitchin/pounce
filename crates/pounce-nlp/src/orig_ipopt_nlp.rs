@@ -1786,32 +1786,55 @@ impl OrigIpoptNlp {
     ///
     /// Only the reported point moves. As upstream documents, the
     /// constraint-violation and complementarity numbers in the summary
-    /// are for the **non-projected** point and are left alone.
+    /// are for the **non-projected** point and are left alone. The two
+    /// declared-model numbers are not: they describe the point the caller
+    /// gets, so the application measures them at [`Self::projected_x`]
+    /// (gh#1493).
     pub fn finalize_solution_x(&self, x: &dyn Vector) -> Vec<Number> {
-        let mut full = self.lift_x_to_full(x);
-        if !self.honor_original_bounds.get() {
-            return full;
+        match self.projected_x(x) {
+            Some(projected) => self.lift_x_to_full(&projected),
+            None => self.lift_x_to_full(x),
         }
+    }
+
+    /// `x` clamped back into the declared bounds, or `None` when that is `x`
+    /// itself: without `honor_original_bounds`, or already inside. Fixed
+    /// variables are not part of `x` and are spliced in at their exact value,
+    /// so only the free block can have drifted past a bound.
+    pub fn projected_x(&self, x: &dyn Vector) -> Option<DenseVector> {
+        if !self.honor_original_bounds.get() {
+            return None;
+        }
+        let Some(dx) = x.as_any().downcast_ref::<DenseVector>() else {
+            panic!("OrigIpoptNlp expects DenseVector for x");
+        };
+        let mut vals = dx.expanded_values();
+        let mut moved = false;
         let cls = self.adapter.borrow().classification_rc();
-        // Fixed variables are spliced in at their exact fixed value, so
-        // only the free block can have drifted past a bound.
         if let Some(x_l) = self.declared_x_l.borrow().as_ref() {
-            for (i, &var_idx) in cls.x_l_map.iter().enumerate() {
-                let full_idx = cls.x_not_fixed_map[var_idx as usize] as usize;
-                if full[full_idx] < x_l[i] {
-                    full[full_idx] = x_l[i];
+            for (&var_idx, &bound) in cls.x_l_map.iter().zip(x_l) {
+                let v = &mut vals[var_idx as usize];
+                if *v < bound {
+                    *v = bound;
+                    moved = true;
                 }
             }
         }
         if let Some(x_u) = self.declared_x_u.borrow().as_ref() {
-            for (i, &var_idx) in cls.x_u_map.iter().enumerate() {
-                let full_idx = cls.x_not_fixed_map[var_idx as usize] as usize;
-                if full[full_idx] > x_u[i] {
-                    full[full_idx] = x_u[i];
+            for (&var_idx, &bound) in cls.x_u_map.iter().zip(x_u) {
+                let v = &mut vals[var_idx as usize];
+                if *v > bound {
+                    *v = bound;
+                    moved = true;
                 }
             }
         }
-        full
+        if !moved {
+            return None;
+        }
+        let mut projected = DenseVectorSpace::new(vals.len() as Index).make_new_dense();
+        projected.set_values(&vals);
+        Some(projected)
     }
 
     /// Lift the algorithm-side `(y_c, y_d)` multipliers to the user
@@ -3087,6 +3110,10 @@ impl IpoptNlp for OrigIpoptNlp {
 
     fn finalize_solution_x(&self, x: &dyn Vector) -> Vec<Number> {
         OrigIpoptNlp::finalize_solution_x(self, x)
+    }
+
+    fn projected_x(&self, x: &dyn Vector) -> Option<Rc<dyn Vector>> {
+        OrigIpoptNlp::projected_x(self, x).map(|v| Rc::new(v) as Rc<dyn Vector>)
     }
 
     fn n_full_x(&self) -> Index {

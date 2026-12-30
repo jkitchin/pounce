@@ -29,49 +29,54 @@ use pounce_restoration::second_opinion_driver::run_second_opinion_ladder;
 const ADAPTIVE: &str = "mu_strategy=adaptive";
 const COMBINED: &str = "mu_strategy=adaptive start_point_perturbation=1e-2";
 
-/// `min x²  s.t.  x² + 1 = 0,  x ∈ [-10, 10]`, from `x = 0.5`.
-struct Infeasible;
+/// `min x² + y²  s.t.  u·x·y = u,  u·(x + y) = u/2,  x, y ∈ [-10, 10]`, from
+/// `(1, 1)`, for the constraints' unit `u`. No point satisfies both rows.
+struct Infeasible(Number);
 
 impl TNLP for Infeasible {
     fn get_nlp_info(&mut self) -> Option<NlpInfo> {
         Some(NlpInfo {
-            n: 1,
-            m: 1,
-            nnz_jac_g: 1,
-            nnz_h_lag: 1,
+            n: 2,
+            m: 2,
+            nnz_jac_g: 4,
+            nnz_h_lag: 3,
             index_style: IndexStyle::C,
         })
     }
     fn get_bounds_info(&mut self, b: BoundsInfo<'_>) -> bool {
-        b.x_l[0] = -10.0;
-        b.x_u[0] = 10.0;
-        b.g_l[0] = 0.0;
-        b.g_u[0] = 0.0;
+        b.x_l.fill(-10.0);
+        b.x_u.fill(10.0);
+        let rhs = [self.0, 0.5 * self.0];
+        b.g_l.copy_from_slice(&rhs);
+        b.g_u.copy_from_slice(&rhs);
         true
     }
     fn get_starting_point(&mut self, sp: StartingPoint<'_>) -> bool {
-        sp.x[0] = 0.5;
+        sp.x.fill(1.0);
         true
     }
     fn eval_f(&mut self, x: &[Number], _n: bool) -> Option<Number> {
-        Some(x[0] * x[0])
+        Some(x[0] * x[0] + x[1] * x[1])
     }
     fn eval_grad_f(&mut self, x: &[Number], _n: bool, g: &mut [Number]) -> bool {
         g[0] = 2.0 * x[0];
+        g[1] = 2.0 * x[1];
         true
     }
     fn eval_g(&mut self, x: &[Number], _n: bool, g: &mut [Number]) -> bool {
-        g[0] = x[0] * x[0] + 1.0;
+        g[0] = self.0 * x[0] * x[1];
+        g[1] = self.0 * (x[0] + x[1]);
         true
     }
     fn eval_jac_g(&mut self, x: Option<&[Number]>, _n: bool, mode: SparsityRequest<'_>) -> bool {
         match mode {
             SparsityRequest::Structure { irow, jcol } => {
-                irow[0] = 0;
-                jcol[0] = 0;
+                irow.copy_from_slice(&[0, 0, 1, 1]);
+                jcol.copy_from_slice(&[0, 1, 0, 1]);
             }
             SparsityRequest::Values { values } => {
-                values[0] = 2.0 * x.expect("values need x")[0];
+                let x = x.expect("values need x");
+                values.copy_from_slice(&[self.0 * x[1], self.0 * x[0], self.0, self.0]);
             }
         }
         true
@@ -87,11 +92,12 @@ impl TNLP for Infeasible {
     ) -> bool {
         match mode {
             SparsityRequest::Structure { irow, jcol } => {
-                irow[0] = 0;
-                jcol[0] = 0;
+                irow.copy_from_slice(&[0, 1, 1]);
+                jcol.copy_from_slice(&[0, 0, 1]);
             }
             SparsityRequest::Values { values } => {
-                values[0] = 2.0 * obj + 2.0 * lambda.map_or(0.0, |l| l[0]);
+                let cross = self.0 * lambda.map_or(0.0, |l| l[0]);
+                values.copy_from_slice(&[2.0 * obj, cross, 2.0 * obj]);
             }
         }
         true
@@ -99,11 +105,14 @@ impl TNLP for Infeasible {
     fn finalize_solution(&mut self, _s: Solution<'_>, _d: &IpoptData, _c: &IpoptCq) {}
 }
 
-/// Run the ladder on a local-infeasibility verdict. `resto_cut_off` allows the
-/// restoration phase no iterations, so a re-solve that needs it ends
-/// `Restoration_Failed`; otherwise the re-solves agree that the model is
-/// infeasible. Returns the rungs tried and the console lines.
-fn ladder(resto_cut_off: bool, extra: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+/// Run the ladder on a local-infeasibility verdict. With `resto_fails`, the
+/// model's violation is under `constr_viol_tol` and `tol` is one restoration
+/// cannot certify its least-violated point at, so a re-solve that needs
+/// restoration ends `Restoration_Failed`; otherwise the re-solves agree that
+/// the model is infeasible. (`max_resto_iter=0` was the witness until gh#1492,
+/// which made that exit an iteration limit.) Returns the rungs tried and the
+/// console lines.
+fn ladder(resto_fails: bool, extra: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
     let mut app = IpoptApplication::new();
     let opts = app.options_mut();
     opts.set_integer_value("print_level", 0, true, false)
@@ -112,9 +121,8 @@ fn ladder(resto_cut_off: bool, extra: &[(&str, &str)]) -> (Vec<String>, Vec<Stri
     for (k, v) in extra {
         opts.set_string_value(k, v, true, false).unwrap();
     }
-    if resto_cut_off {
-        opts.set_integer_value("max_resto_iter", 0, true, false)
-            .unwrap();
+    if resto_fails {
+        opts.set_numeric_value("tol", 1e-11, true, false).unwrap();
     }
     app.initialize().unwrap();
     let feral_cfg = feral_config_from_options(app.options());
@@ -130,7 +138,11 @@ fn ladder(resto_cut_off: bool, extra: &[(&str, &str)]) -> (Vec<String>, Vec<Stri
         bff_mint,
     );
     app.set_restoration_factory_provider(provider);
-    let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Infeasible));
+    let tnlp: Rc<RefCell<dyn TNLP>> = Rc::new(RefCell::new(Infeasible(if resto_fails {
+        5e-5
+    } else {
+        1.0
+    })));
     app.optimize_tnlp(Rc::clone(&tnlp));
     let stats = app.statistics();
     let mut lines = Vec::new();
