@@ -267,6 +267,10 @@ impl TNLP for CountingTnlp {
         self.inner.borrow().presolve_infeasibility_proof()
     }
 
+    fn presolve_requests_l1_penalty(&self) -> bool {
+        self.inner.borrow().presolve_requests_l1_penalty()
+    }
+
     // Transparent, not merely forwarding: a caller above reads these to see
     // what is underneath (see `SecondOpinionTnlp` in pounce-restoration).
     fn is_presolve_wrapper(&self) -> bool {

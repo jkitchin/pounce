@@ -26,6 +26,22 @@ changes.
   to a registered provider, as the interior point does (gh#1483).
 
 ### Changed
+- **A model with more equality constraints than free variables is solved if it
+  can be, instead of refused.** POUNCE stopped before the first iteration with
+  `Not_Enough_Degrees_Of_Freedom`, as Ipopt does, although such a model can have
+  a feasible point: some equations may repeat others, or a nonlinear system may
+  be written with more of them than it needs. It now tries dropping redundant
+  linear rows, then the l1 penalty, then solving with each equality widened to a
+  range of `5e-7` either side, and keeps an answer only if it satisfies the
+  equations as written. Of the 16 models in the GEKKO benchmark suite that were
+  refused, it solves 14 within 10 s each, 9 of them to the best known objective
+  (`pooling_foulds3stp`, 1040 equations in 832 variables, in 0.1 s); of 307 random
+  quadratic systems with a known feasible point, 172. The rest are refused as
+  before, with no point in the report, but only after the attempts: a refusal
+  that was immediate can now take as long as a solve, within `max_wall_time` and
+  `max_iter`. `overdetermined_fallback=no` or `second_opinion=off` turns it off.
+  It does not run for a solve that feeds a sensitivity computation or inside the
+  complementarity driver.
 - **Models with complementarity pairs reach better local optima by default**
   (gh#1481). The continuation tightens its relaxation with the barrier
   parameter in one solve, and that stopped at a worse point than one solve per
@@ -42,6 +58,14 @@ changes.
   so that it works with any `QpSolver`.
 
 ### Fixed
+- `l1_exact_penalty_barrier=yes` (and `l1_fallback_on_restoration_failure=yes`)
+  wrote the penalty's slack variables into the `.sol` file and the JSON report's
+  `solution.x`: 14 values for a 4-variable model. AMPL and Pyomo read a `.sol` by
+  position. Both now carry the model's own variables, and so do the bound
+  multipliers and the sensitivity step.
+- `presolve_licq_action=auto_l1` does what it is documented to do. It was
+  registered and parsed but nothing read it, so a rank-deficient block was only
+  reported. The solve now uses the l1 penalty when presolve finds one.
 - A time limit no longer throws away the answer to a model with
   complementarity pairs (gh#1482). A solve that had converged to products of
   `1e-8` and ran out of time while tightening them further reported

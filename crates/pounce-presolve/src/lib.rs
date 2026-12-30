@@ -2521,6 +2521,11 @@ impl TNLP for PresolveTnlp {
         self.certified_infeasible()
     }
 
+    fn presolve_requests_l1_penalty(&self) -> bool {
+        self.opts.licq_action == crate::options::LicqAction::AutoL1
+            && self.licq_verdict().is_some_and(|v| *v != LicqVerdict::Full)
+    }
+
     fn get_nlp_info(&mut self) -> Option<NlpInfo> {
         let s = self.ensure_init()?;
         Some(s.info_outer)

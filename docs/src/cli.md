@@ -81,12 +81,41 @@ pounce problem.nl l1_fallback_on_restoration_failure=yes
 
 POUNCE first runs the standard solve. If it terminates in
 `Restoration_Failed`, `Infeasible_Problem_Detected`,
-`Solved_To_Acceptable_Level`, `Maximum_Iterations_Exceeded`, or
-`Not_Enough_Degrees_Of_Freedom`, the wrapper is invoked transparently
+`Solved_To_Acceptable_Level`, or `Maximum_Iterations_Exceeded`, or in
+`Not_Enough_Degrees_Of_Freedom` with `overdetermined_fallback=no` (see
+[below](#more-equations-than-variables)), the wrapper is invoked transparently
 and the result is promoted to `Solve_Succeeded` only if the retry
 succeeds. Otherwise the original status is preserved.
 
 The tuning knobs are listed under [Solver Options](options.md).
+
+### More equations than variables
+
+The iteration cannot start on a model with more equality constraints than free
+variables, and Ipopt stops there with `Not_Enough_Degrees_Of_Freedom`. The count
+does not say the equations disagree, though: some may repeat others, or a
+nonlinear system may be written with more of them than it needs. POUNCE tries
+three things before it refuses, in this order:
+
+1. drop the linear equations presolve can prove redundant;
+2. solve with the ℓ₁ penalty above;
+3. solve with each equality widened to a range of `5e-7` either side (relative
+   to a right-hand side above 1, or half of `acceptable_tol` if that is less).
+
+An answer counts only if it satisfies the equations as you wrote them. The third
+step misses them by up to the width, so it usually ends in
+`Solved_To_Acceptable_Level`. A `WARNING:` line, also in the JSON report's
+`statistics.warnings`, names the step that answered.
+
+If none of them gets there, the exit is `Not_Enough_Degrees_Of_Freedom` and
+there is no answer to read. That does not mean the model is infeasible, only that
+no local solve from this start found a point. The attempts take time, up to
+`max_wall_time`, where the refusal alone was immediate.
+
+`overdetermined_fallback=no` restores Ipopt's behavior, and so does
+`second_opinion=off`. The fallback does not run when the solve feeds a
+sensitivity or reduced-Hessian computation, under the debugger, or inside the
+complementarity driver, which need the model's own equations.
 
 ## AMPL / Pyomo solver mode
 

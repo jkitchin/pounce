@@ -50,6 +50,7 @@ pub mod linear_solver_provider;
 pub mod mpcc;
 pub mod mu;
 pub mod output;
+mod overdetermined;
 pub mod restoration;
 pub mod run_eval_count;
 pub mod second_opinion;

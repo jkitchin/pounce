@@ -1214,6 +1214,10 @@ impl TNLP for LinearEqElimTnlp {
         self.inner.borrow().presolve_infeasibility_proof()
     }
 
+    fn presolve_requests_l1_penalty(&self) -> bool {
+        self.inner.borrow().presolve_requests_l1_penalty()
+    }
+
     fn get_nlp_info(&mut self) -> Option<NlpInfo> {
         let s = self.ensure_init()?;
         Some(s.info_outer)

@@ -1294,6 +1294,10 @@ impl TNLP for SecondOpinionTnlp {
         self.inner.borrow().presolve_infeasibility_proof()
     }
 
+    fn presolve_requests_l1_penalty(&self) -> bool {
+        self.inner.borrow().presolve_requests_l1_penalty()
+    }
+
     // The two below are what makes a decorator *transparent* rather than
     // merely forwarding: they are what a caller above uses to see what is
     // underneath. Falling through to the trait defaults reports `false` /

@@ -493,7 +493,8 @@ pub fn warm_rung_max_iter(
 
 /// Every option any stage writes; the driver snapshots these before the
 /// first stage and restores them after the last.
-pub const TOUCHED_OPTIONS: [&str; 13] = [
+pub const TOUCHED_OPTIONS: [&str; 14] = [
+    "overdetermined_fallback",
     "max_iter",
     "mu_strategy_fallback",
     "warm_start_init_point",
@@ -526,7 +527,12 @@ pub const TOUCHED_OPTIONS: [&str; 13] = [
 /// its best known value and changes no other classification, at +0.9% wall
 /// time (2,528 s to 2,551 s); individual models trade time both ways
 /// (`incid-set2-32` 118 to 31 s, `pack-comp1c-32` 29 to 96 s).
-pub const SAFE_DEFAULTS: [(&str, &str); 3] = [
+///
+/// `overdetermined_fallback` is off because the driver has its own answer to
+/// the refusal: it tells it that `G·H = 0` makes too many equalities, and the
+/// stage is then run as `G·H <= 0`, which has the same feasible set.
+pub const SAFE_DEFAULTS: [(&str, &str); 4] = [
+    ("overdetermined_fallback", "no"),
     ("bound_relax_factor", "0"),
     ("honor_original_bounds", "yes"),
     ("perturb_slack_max_rows", "0"),

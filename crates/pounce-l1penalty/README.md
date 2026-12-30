@@ -40,7 +40,9 @@ for usage. The wrapper carries:
   machine precision by construction;
 - opt-in auto-fallback on `Restoration_Failed`,
   `Infeasible_Problem_Detected`, `Solved_To_Acceptable_Level`,
-  `Maximum_Iterations_Exceeded`, `Not_Enough_Degrees_Of_Freedom`.
+  `Maximum_Iterations_Exceeded`, `Not_Enough_Degrees_Of_Freedom`;
+- on by default for the last of those, a model with more equality rows than free
+  variables, as one of the steps of `overdetermined_fallback`.
 
 The MPCC benchmark sweep this crate was long listed as needing now
 exists: [`benchmarks/mpcc/`](../../benchmarks/mpcc/README.md), with the

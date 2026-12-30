@@ -427,6 +427,13 @@ pub trait TNLP {
     fn presolve_infeasibility_proof(&self) -> Option<InfeasibilityProof> {
         None
     }
+
+    /// Whether presolve found the equality rows rank-deficient under
+    /// `presolve_licq_action=auto_l1`, which asks for the l1 penalty in that
+    /// case. A transparent decorator should forward the inner answer.
+    fn presolve_requests_l1_penalty(&self) -> bool {
+        false
+    }
 }
 
 /// How presolve established that the feasible region is empty.

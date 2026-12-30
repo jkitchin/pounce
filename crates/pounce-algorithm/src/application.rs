@@ -27,6 +27,7 @@ use crate::ipopt_cq::IpoptCalculatedQuantities;
 use crate::ipopt_data::IpoptData as AlgIpoptData;
 use crate::ipopt_nlp::IpoptNlp;
 use crate::iterates_vector::IteratesVector;
+use crate::overdetermined::{Answer, Rescue, RescueTnlp};
 use crate::restoration::RestorationPhase;
 use crate::upstream_options::register_all_upstream_options;
 
@@ -1399,6 +1400,10 @@ pub struct IpoptApplication {
     /// each solve. Read by the retry wrappers (each floors to it) and by
     /// [`Self::reported_on_converged_id`].
     last_finalize: RefCell<Option<FinalizeSnapshot>>,
+    /// Set for the steps of [`Self::run_overdetermined_fallback`]. The
+    /// [`Self::set_on_converged`] hook does not fire then: a step's answer can
+    /// still be turned down, and its rows are not always the caller's.
+    on_converged_suspended: std::cell::Cell<bool>,
     /// The last `IterStats` sent to the user's `intermediate_callback`
     /// (pounce#870), shared with the running `IpoptAlgorithm`.
     last_iter_stats: Rc<RefCell<Option<pounce_nlp::tnlp::IterStats>>>,
@@ -1616,6 +1621,7 @@ impl IpoptApplication {
             answer_restored_from_floor: std::cell::Cell::new(false),
             retry_keeps_declared_box: std::cell::Cell::new(false),
             last_finalize: RefCell::new(None),
+            on_converged_suspended: std::cell::Cell::new(false),
             last_iter_stats: Rc::new(RefCell::new(None)),
             sqp_warm_start: None,
             sqp_last_working_set: None,
@@ -1863,6 +1869,11 @@ impl IpoptApplication {
     /// [`ApplicationReturnStatus::SolvedToAcceptableLevel`]) but before
     /// `finalize_solution` flows back to the TNLP. See
     /// [`ConvergedCallback`] for the use case (post-optimal sensitivity).
+    ///
+    /// Under `l1_exact_penalty_barrier` the iterate it is handed has the
+    /// penalty's slacks after the caller's own variables. It does not fire for
+    /// an answer from `overdetermined_fallback`; take that point from
+    /// `finalize_solution`.
     pub fn set_on_converged(&mut self, cb: ConvergedCallback) {
         self.on_converged = Some(cb);
     }
@@ -2836,6 +2847,7 @@ impl IpoptApplication {
         // left from an earlier solve must not stand in for one this solve
         // never wrote, since `reported_on_converged_id` reads it.
         *self.last_finalize.borrow_mut() = None;
+        self.on_converged_suspended.set(false);
         // Same scoping argument as the three above, for the same reason: the
         // memo suppresses a REPEATED header within one run, so it must not
         // carry across runs. A library caller solving twice on one
@@ -3072,7 +3084,11 @@ impl IpoptApplication {
         // no-op for problems with no equality rows, so the
         // unconstrained dispatch below is unaffected when there is
         // nothing to wrap.
-        if info.m > 0 && self.is_l1_penalty_enabled() {
+        // `presolve_licq_action=auto_l1` asks for the same thing when presolve
+        // finds the equality rows rank-deficient.
+        let l1_wanted =
+            self.is_l1_penalty_enabled() || tnlp.borrow().presolve_requests_l1_penalty();
+        if info.m > 0 && l1_wanted {
             if let Some(status) = self.run_l1_penalty_outer_loop(Rc::clone(&tnlp)) {
                 return status;
             }
@@ -3088,7 +3104,7 @@ impl IpoptApplication {
         // a double pass and keeps semantics predictable).
         if info.m > 0
             && self.is_l1_fallback_enabled()
-            && !self.is_l1_penalty_enabled()
+            && !l1_wanted
             && !self.debugger_attached.get()
         {
             return self.run_with_l1_fallback(tnlp);
@@ -3101,9 +3117,16 @@ impl IpoptApplication {
         // μ flip — the signature is about a *solve*, and spending the μ
         // flip first is strictly cheaper than spending this one first.
         let status = if self.is_dual_divergence_retry_enabled() && !self.debugger_attached.get() {
-            self.run_with_dual_divergence_retry(tnlp)
+            self.run_with_dual_divergence_retry(Rc::clone(&tnlp))
         } else {
-            self.dispatch_standard_solve(tnlp)
+            self.dispatch_standard_solve(Rc::clone(&tnlp))
+        };
+        let status = if status == ApplicationReturnStatus::NotEnoughDegreesOfFreedom
+            && self.is_overdetermined_fallback_enabled()
+        {
+            self.run_overdetermined_fallback(&tnlp)
+        } else {
+            status
         };
         // gh#983 review item 3: the verdict-level audit runs once, on the
         // final verdict, after every retry and fallback has decided.
@@ -3230,6 +3253,19 @@ impl IpoptApplication {
             .ok()
             .and_then(|(v, found)| found.then_some(v))
             .unwrap_or(10.0)
+    }
+    /// `overdetermined_fallback`, unless something needs the solve to be of
+    /// the caller's own problem: the debugger, or a hook that factors the
+    /// converged KKT matrix ([`Self::set_on_converged_refreshes_hessian`]),
+    /// which no step of the fallback can hand it.
+    fn is_overdetermined_fallback_enabled(&self) -> bool {
+        let factors = self.on_converged.is_some() && self.on_converged_refreshes_hessian;
+        !factors
+            && !self.debugger_attached.get()
+            && crate::second_opinion::re_solve_switch(
+                &self.options,
+                self.options.get_bool_value("overdetermined_fallback", ""),
+            )
     }
     fn is_l1_fallback_enabled(&self) -> bool {
         self.options
@@ -5802,6 +5838,12 @@ impl IpoptApplication {
         if !is_l1_fallback_trigger(first_status) {
             return first_status;
         }
+        // The penalty is one of that fallback's steps.
+        if first_status == ApplicationReturnStatus::NotEnoughDegreesOfFreedom
+            && self.is_overdetermined_fallback_enabled()
+        {
+            return self.run_overdetermined_fallback(&tnlp);
+        }
         // gh#987 item 6: the plain attempt's iterations are part of what this
         // call spent, and the retry's `optimize_constrained` resets them.
         let first_attempt = self.statistics.borrow().clone();
@@ -7516,17 +7558,7 @@ impl IpoptApplication {
             self.statistics.borrow_mut().final_declared_constr_viol =
                 feas.as_ref().map_or(Number::NAN, |f| f.max_violation);
             if let Some(f) = feas.as_ref() {
-                let scaled_may_mirror = self.row_scaling_active.get() == Some(false);
-                let mut stats = self.statistics.borrow_mut();
-                stats.final_unscaled_constr_viol = f.max_violation;
-                stats.final_unscaled_kkt_error =
-                    stats.final_unscaled_kkt_error.max(f.max_violation);
-                if scaled_may_mirror {
-                    stats.final_constr_viol = f.max_violation;
-                    stats.final_kkt_error = stats.final_kkt_error.max(f.max_violation);
-                    stats.final_kkt_error_above_noise =
-                        stats.final_kkt_error_above_noise.max(f.max_violation);
-                }
+                self.record_declared_violation(f.max_violation);
             }
 
             let inner_claimed_success = matches!(
@@ -7602,23 +7634,205 @@ impl IpoptApplication {
                 (false, _) => last_status,
             };
 
-            tnlp.borrow_mut().finalize_solution(
-                Solution {
+            // Recorded as well as delivered: what the passes left behind is
+            // the penalty problem's own payload, slacks included. The hook
+            // firing it names is the last pass's, which is this answer's.
+            let on_converged_id = self.reported_on_converged_id();
+            self.deliver(
+                FinalizeSnapshot {
                     status: final_solver_status,
-                    x: &x_trunc,
-                    z_l: &z_l,
-                    z_u: &z_u,
-                    g: &g_inner,
-                    lambda: &lambda,
+                    x: x_trunc,
+                    z_l,
+                    z_u,
+                    g: g_inner,
+                    lambda,
                     obj_value: f_inner,
+                    on_converged_id,
                 },
-                &TnlpIpoptData::default(),
-                &TnlpIpoptCq::default(),
+                &tnlp,
             );
             return Some(final_app_status);
         }
         // No solution captured at all — pass the inner status through.
         Some(last_status)
+    }
+
+    /// Report `violation`, measured on the caller's own rows and box, for an
+    /// answer reached through a different problem. In original units, so the
+    /// scaled family takes it only when no row scaling engaged.
+    fn record_declared_violation(&self, violation: Number) {
+        let mut stats = self.statistics.borrow_mut();
+        stats.final_unscaled_constr_viol = violation;
+        stats.final_unscaled_kkt_error = stats.final_unscaled_kkt_error.max(violation);
+        if self.row_scaling_active.get() == Some(false) {
+            stats.final_constr_viol = violation;
+            stats.final_kkt_error = stats.final_kkt_error.max(violation);
+            stats.final_kkt_error_above_noise = stats.final_kkt_error_above_noise.max(violation);
+        }
+    }
+
+    /// Send `answer` to the caller's TNLP and make it the recorded answer.
+    fn deliver(&self, answer: FinalizeSnapshot, tnlp: &Rc<RefCell<dyn TNLP>>) {
+        answer.replay(tnlp);
+        *self.last_finalize.borrow_mut() = Some(answer);
+    }
+
+    /// `overdetermined_fallback`: the model has more equality rows than free
+    /// variables, so the solve was refused before it began. Try the steps of
+    /// [`Rescue`] in order and return the first answer that satisfies the
+    /// model's own rows; refuse the model if none does.
+    ///
+    /// The steps only ever turn a refusal into an answer. Each solves through
+    /// a [`RescueTnlp`], which keeps its point back until it has been checked
+    /// here, so when all of them fail the caller sees the refusal it would
+    /// have seen without them: that status, nothing finalized, and statistics
+    /// that say nothing was computed. In particular a step's own
+    /// `Infeasible_Problem_Detected` is not passed on, since it speaks for a
+    /// local solve of a different problem.
+    fn run_overdetermined_fallback(
+        &mut self,
+        tnlp: &Rc<RefCell<dyn TNLP>>,
+    ) -> ApplicationReturnStatus {
+        use ApplicationReturnStatus as S;
+        let refusal = self.statistics.borrow().clone();
+        let linsol_floor = self.linear_solver_summary_state();
+        self.on_converged_suspended.set(true);
+        let mut spent = 0;
+        for step in Rescue::ALL {
+            let (wall_left, cpu_left) = self.run_time_left();
+            if [wall_left, cpu_left]
+                .into_iter()
+                .flatten()
+                .any(|t| t <= 0.0)
+            {
+                break;
+            }
+            let widen = (step == Rescue::WidenEqualities).then(|| self.user_acceptable_tol());
+            let held = Rc::new(RefCell::new(RescueTnlp::new(Rc::clone(tnlp), widen)));
+            let model: Rc<RefCell<dyn TNLP>> = held.clone();
+            // Each step starts from the refusal's statistics, which say that
+            // nothing ran: what a step reads there, and what it leaves if it
+            // is itself refused, is never the step before it.
+            self.statistics.borrow_mut().clone_from(&refusal);
+            *self.mu_strategy_fallback_record.borrow_mut() = None;
+            let status = match step {
+                // What is left is an ordinary model, so it gets the ordinary
+                // solve, retries included. Refused again if it still has too
+                // many rows.
+                Rescue::DropRedundantRows => match self.drop_redundant_linear_rows(model) {
+                    Some(reduced) => self.dispatch_standard_solve(reduced),
+                    None => S::NotEnoughDegreesOfFreedom,
+                },
+                Rescue::Penalty => self
+                    .run_l1_penalty_outer_loop(model)
+                    .unwrap_or(S::NotEnoughDegreesOfFreedom),
+                Rescue::WidenEqualities => self.optimize_constrained(model),
+            };
+            spent += self.statistics.borrow().spent_iteration_count();
+            self.statistics.borrow_mut().retry_total_iterations = Some(spent);
+            let Some(answer) = held.borrow_mut().take_answer() else {
+                continue;
+            };
+            if let Some(status) = self.accept_rescue(step, status, answer, tnlp) {
+                return status;
+            }
+        }
+        *self.mu_strategy_fallback_record.borrow_mut() = None;
+        *self.statistics.borrow_mut() = refusal;
+        self.statistics.borrow_mut().retry_total_iterations = Some(spent);
+        self.restore_linear_solver_summary_state(linsol_floor);
+        *self.last_finalize.borrow_mut() = None;
+        S::NotEnoughDegreesOfFreedom
+    }
+
+    /// Judge one step's answer on the model's own rows and deliver it if it
+    /// holds. `None` means it does not, and nothing was delivered.
+    fn accept_rescue(
+        &mut self,
+        step: Rescue,
+        status: ApplicationReturnStatus,
+        answer: Answer,
+        tnlp: &Rc<RefCell<dyn TNLP>>,
+    ) -> Option<ApplicationReturnStatus> {
+        use ApplicationReturnStatus as S;
+        let mut g = vec![0.0; tnlp.borrow_mut().get_nlp_info()?.m.max(0) as usize];
+        if !tnlp.borrow_mut().eval_g(&answer.x, true, &mut g) {
+            return None;
+        }
+        let obj_value = tnlp.borrow_mut().eval_f(&answer.x, false)?;
+        let mut snapshot = FinalizeSnapshot {
+            status: answer.status,
+            x: answer.x,
+            z_l: answer.z_l,
+            z_u: answer.z_u,
+            g,
+            lambda: answer.lambda,
+            obj_value,
+            on_converged_id: None,
+        };
+        // The caller's own callback stopped the run: that is the verdict.
+        if status == S::UserRequestedStop {
+            self.deliver(snapshot, tnlp);
+            return Some(status);
+        }
+        if !matches!(status, S::SolveSucceeded | S::SolvedToAcceptableLevel) {
+            return None;
+        }
+        let feasibility = original_space_feasibility(
+            tnlp,
+            &snapshot.x,
+            &snapshot.g,
+            self.nlp_lower_bound_inf(),
+            self.nlp_upper_bound_inf(),
+            self.user_tol(),
+            self.user_acceptable_tol(),
+            self.user_constr_viol_tol(),
+            self.user_acceptable_constr_viol_tol(),
+            self.user_primal_noise_floor_kappa(),
+        )
+        .filter(|f| f.negligible_at_acceptable)?;
+        let status = if feasibility.negligible_at_tol {
+            status
+        } else {
+            snapshot.status = SolverReturn::StopAtAcceptablePoint;
+            S::SolvedToAcceptableLevel
+        };
+        self.record_declared_violation(feasibility.max_violation);
+        {
+            let mut stats = self.statistics.borrow_mut();
+            stats.final_declared_constr_viol = feasibility.max_violation;
+            stats.final_objective = obj_value;
+            push_warning_once(
+                &mut stats.warnings,
+                format!(
+                    "overdetermined_fallback: the model has more equality constraints than free \
+                     variables; it was solved by {}.",
+                    step.describe()
+                ),
+            );
+        }
+        self.deliver(snapshot, tnlp);
+        Some(status)
+    }
+
+    /// `tnlp` with the linear rows presolve can prove redundant dropped, by
+    /// row and by elimination. `None` when presolve has already run on it.
+    fn drop_redundant_linear_rows(
+        &self,
+        tnlp: Rc<RefCell<dyn TNLP>>,
+    ) -> Option<Rc<RefCell<dyn TNLP>>> {
+        if tnlp.borrow().is_presolve_wrapper() {
+            return None;
+        }
+        let mut opts = pounce_presolve::PresolveOptions::from_options_list(&self.options).ok()?;
+        opts.enabled = true;
+        opts.bound_tightening = true;
+        opts.redundant_constraint_removal = true;
+        opts.linear_eq_reduction = true;
+        opts.auxiliary = false;
+        opts.fbbt = false;
+        opts.licq_check = false;
+        pounce_presolve::wrap_with_presolve(tnlp, opts).ok()
     }
 
     /// Constrained-NLP path: build adapter → OrigIpoptNlp → algorithm
@@ -8804,7 +9018,11 @@ impl IpoptApplication {
             ApplicationReturnStatus::SolveSucceeded
                 | ApplicationReturnStatus::SolvedToAcceptableLevel
         ) {
-            if let Some(cb) = self.on_converged.as_mut() {
+            if let Some(cb) = self
+                .on_converged
+                .as_mut()
+                .filter(|_| !self.on_converged_suspended.get())
+            {
                 // `data.w` is one iterate behind here: the main loop checks
                 // convergence before it updates the Hessian, so it still holds
                 // `W(w_k)` from the final Newton step while every other block
