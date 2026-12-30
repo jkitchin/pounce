@@ -74,6 +74,12 @@ changes.
   value has no effect while the branch is not taken; where it is taken the
   evaluation fails, as for the logarithm of a negative number. Anywhere else,
   a condition included, such a number is still refused.
+- A square system with no solution is reported as locally infeasible when its
+  smallest violation is above `tol` but under `constr_viol_tol` (gh#1491).
+  `x² + y² = 2.00004, x = y` on `[0, 1]²` misses by `4e-5` at best and ended
+  `Feasible Point Found`, as in Ipopt 3.14. A feasible system that stops there
+  on round-off is still solved. To accept a small violation, set
+  `constr_viol_tol` above its default of `1e-4`.
 
 ## [0.25.0] - 2026-12-28
 
