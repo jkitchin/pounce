@@ -175,7 +175,8 @@ downstream certificate (e.g. dual bound tightening). Two flavors:
   widening. `final_constr_viol` measures the widened model the solver was
   handed, which is the right model for its convergence test and not a
   statement about yours; on a row-degenerate model the two differ by
-  orders. `NaN` when no widening was applied.
+  orders. Without a widening it is the violation of your model all the
+  same. `NaN` means it was not measured, not that it is zero.
 
 On ill-conditioned problems `nlp_scaling` can deflate the scaled residual
 enough that the default test reports `Solve_Succeeded` while the

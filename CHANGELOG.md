@@ -90,6 +90,11 @@ changes.
   (gh#1493). They were measured before `x` was moved onto its bounds.
   `final_declared_constr_viol` is measured at that `x` too, and shows a
   constraint the move broke.
+- `honor_original_bounds=yes` is no longer ignored by the LP, QP and conic
+  solvers and by `algorithm=active-set-sqp`. With `bound_relax_factor` set, they
+  returned `x = 1.000001` for a variable bounded by 1. The active-set SQP solver
+  now also reports `final_declared_constr_viol`, which was missing from its
+  results.
 
 ## [0.25.0] - 2026-12-28
 

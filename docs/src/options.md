@@ -783,6 +783,13 @@ point there. Projecting one variable can break a constraint it appears in by
 as much; when it does, `final_declared_constr_viol` and the extra summary line
 below show it.
 
+The option applies on every arm. The LP / convex-QP / conic arms and the
+active-set SQP arm do not widen unless you set `bound_relax_factor`, but they
+can still end a rounding error outside a bound, and that is projected too. An
+infeasible or unbounded verdict from the convex arms keeps its `x`, which is
+not a solution. `pounce.minimize` is the exception: when it routes a problem to
+a convex solver it warns that this option is ignored.
+
 Note what `honor_original_bounds` does *not* do: it moves the reported
 point, not the solve. The iterate still stopped where the relaxed bounds
 put it, and any question of the form "is this constraint active" is still
@@ -811,7 +818,7 @@ available on request.
 
 The two arms therefore disagree on constraint-degenerate models, by
 design. `final_declared_constr_viol` reports how far outside the model
-*as declared* a returned point sits, on either arm, so the difference is
+*as declared* a returned point sits, on every arm, so the difference is
 readable rather than silent; the console prints it as one extra line
 whenever it differs materially from `Constraint violation`.
 

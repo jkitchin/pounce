@@ -4432,6 +4432,9 @@ impl IpoptApplication {
             }
             None => orig_nlp.snapshot_declared_bounds(),
         }
+        // Whatever put `x` outside the declared box, a named widening or
+        // round-off, the caller asked for a point inside it.
+        orig_nlp.set_honor_original_bounds(self.honor_original_bounds());
         let nlp_rc: Rc<RefCell<dyn IpoptNlp>> = Rc::new(RefCell::new(orig_nlp));
 
         // Before the driver is built: a provider's QP solver may read it at
@@ -4778,7 +4781,9 @@ impl IpoptApplication {
             //
             // `res.x` is algorithm-space, which is what the accessor expects
             // (it lifts to full-x itself); `finalize_via_sqp` wraps it exactly
-            // this way for the same reason.
+            // this way for the same reason. Under `honor_original_bounds` the
+            // point the caller gets is the projected one, so it is measured
+            // there, as on the interior-point arm (gh#1493).
             stats.final_declared_box_viol = {
                 use pounce_linalg::dense_vector::DenseVectorSpace;
                 let nlp_borrow = nlp_rc.borrow();
@@ -4800,9 +4805,11 @@ impl IpoptApplication {
                 // fabricated. Checked by mutation — delete the snapshot call
                 // and this row goes back to `nan` rather than quietly reading
                 // `0.00e+00`.
-                nlp_borrow
-                    .declared_box_violation(&x_dv)
-                    .unwrap_or(Number::NAN)
+                match nlp_borrow.projected_x(&x_dv) {
+                    Some(projected) => nlp_borrow.declared_box_violation(&*projected),
+                    None => nlp_borrow.declared_box_violation(&x_dv),
+                }
+                .unwrap_or(Number::NAN)
             };
             // gh#990: the derivative checker's verdict reaches `info` and the
             // report on this arm too; it was copied on the IPM drain only.
@@ -4908,10 +4915,35 @@ impl IpoptApplication {
             &self.last_finalize,
             self.reports_fixed_var_duals(),
         );
-        if let Ok(f_unscaled) = finalized
-            && f_unscaled.is_finite()
-        {
-            self.statistics.borrow_mut().final_objective = f_unscaled;
+        if let Ok((f_unscaled, g_evaluated)) = finalized {
+            // How far the reported point sits outside the model as declared,
+            // from the `x` and `g` just handed to the caller. `NaN`, never a
+            // zero, when that could not be measured.
+            let declared_viol = self
+                .last_finalize
+                .borrow()
+                .as_ref()
+                .filter(|_| g_evaluated)
+                .and_then(|snap| {
+                    original_space_feasibility(
+                        &tnlp,
+                        &snap.x,
+                        &snap.g,
+                        self.nlp_lower_bound_inf(),
+                        self.nlp_upper_bound_inf(),
+                        self.user_tol(),
+                        self.user_acceptable_tol(),
+                        self.user_constr_viol_tol(),
+                        self.user_acceptable_constr_viol_tol(),
+                        self.user_primal_noise_floor_kappa(),
+                    )
+                })
+                .map_or(Number::NAN, |f| f.max_violation);
+            let mut stats = self.statistics.borrow_mut();
+            stats.final_declared_constr_viol = declared_viol;
+            if f_unscaled.is_finite() {
+                stats.final_objective = f_unscaled;
+            }
         }
 
         // Honor the opt-in status-fidelity gate on the SQP path too
@@ -4919,7 +4951,9 @@ impl IpoptApplication {
         // (possibly downgraded) status so the console matches the returned
         // ApplicationReturnStatus.
         let final_status = self.apply_kkt_fidelity_gate(app_status);
-        self.emit_end_summary(final_status, &nlp_rc, console_output);
+        // This arm widens only when the option was set by name.
+        let widening_applied = requested_relax.is_some_and(|v| v > 0.0);
+        self.emit_end_summary(final_status, &nlp_rc, console_output, widening_applied);
         final_status
     }
 
@@ -4974,6 +5008,15 @@ impl IpoptApplication {
             .ok()
             .and_then(|(v, f)| f.then_some(v))
             .unwrap_or(DEFAULT_NLP_UPPER_BOUND_INF)
+    }
+
+    /// `honor_original_bounds` (default `no`, matching upstream): report `x`
+    /// projected back into the bounds the caller declared.
+    fn honor_original_bounds(&self) -> bool {
+        self.options
+            .get_bool_value("honor_original_bounds", "")
+            .ok()
+            .is_some_and(|(v, set)| set && v)
     }
 
     /// The user's convergence tolerance `tol`.
@@ -5083,6 +5126,10 @@ impl IpoptApplication {
         app_status: ApplicationReturnStatus,
         nlp: &Rc<RefCell<dyn IpoptNlp>>,
         console_output: bool,
+        // Whether the solve ran on bounds widened by `bound_relax_factor`.
+        // Without a widening the console's "before the bound_relax_factor
+        // widening" line has nothing to report (gh#987).
+        widening_applied: bool,
     ) {
         {
             let ec = nlp.borrow().eval_counts();
@@ -5104,13 +5151,6 @@ impl IpoptApplication {
             n_jac_g: stats.num_constr_jac_evals as u64,
             n_h: stats.num_hess_evals as u64,
         };
-        // gh#987: no widening at `bound_relax_factor = 0`, so the console's
-        // "before the bound_relax_factor widening" line has nothing to report.
-        let widening_applied = self
-            .options
-            .get_numeric_value("bound_relax_factor", "")
-            .map(|(v, _)| v > 0.0)
-            .unwrap_or(true);
         pounce_solve_report::console::print_summary_with_widening(
             app_status,
             &stats,
@@ -7875,13 +7915,7 @@ impl IpoptApplication {
         // it still got a bound-pinned solution sitting up to
         // `min(bound_relax_factor·max(1,|b|), constr_viol_tol)` outside
         // its own bounds (gh#483 follow-up).
-        let honor_original_bounds = self
-            .options
-            .get_bool_value("honor_original_bounds", "")
-            .ok()
-            .and_then(|(v, f)| f.then_some(v))
-            .unwrap_or(false);
-        orig_nlp.set_honor_original_bounds(honor_original_bounds);
+        orig_nlp.set_honor_original_bounds(self.honor_original_bounds());
 
         // Apply automatic NLP scaling per `nlp_scaling_method` option
         // (port of `OrigIpoptNLP::InitializeStructures` →
@@ -8845,7 +8879,12 @@ impl IpoptApplication {
         // tallies into SolveStatistics (read AFTER finalize so the final
         // solution evaluation is included) and prints the summary, gated on
         // the same print_level as the rest of the console.
-        self.emit_end_summary(app_status, &nlp_handle, console_output);
+        let widening_applied = self
+            .options
+            .get_numeric_value("bound_relax_factor", "")
+            .map(|(v, _)| v > 0.0)
+            .unwrap_or(true);
+        self.emit_end_summary(app_status, &nlp_handle, console_output, widening_applied);
 
         app_status
     }
@@ -11877,7 +11916,7 @@ fn finalize_via_sqp(
     tnlp: &Rc<RefCell<dyn TNLP>>,
     sink: &RefCell<Option<FinalizeSnapshot>>,
     fixed_var_duals: bool,
-) -> Result<Number, ()> {
+) -> Result<(Number, bool), ()> {
     use pounce_linalg::dense_vector::DenseVectorSpace;
 
     let info = tnlp.borrow_mut().get_nlp_info().ok_or(())?;
@@ -11947,7 +11986,7 @@ fn finalize_via_sqp(
     drop(nlp_borrow);
 
     let mut g_final = vec![0.0; m];
-    let _ = tnlp.borrow_mut().eval_g(&x_vec, true, &mut g_final);
+    let g_evaluated = tnlp.borrow_mut().eval_g(&x_vec, true, &mut g_final);
     let f_final = tnlp
         .borrow_mut()
         .eval_f(&x_vec, true)
@@ -11965,7 +12004,7 @@ fn finalize_via_sqp(
     };
     snap.replay(tnlp);
     *sink.borrow_mut() = Some(snap);
-    Ok(f_final)
+    Ok((f_final, g_evaluated))
 }
 
 /// Whether `options` resolve to the adaptive μ strategy, by the rules
