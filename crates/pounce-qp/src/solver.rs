@@ -1032,7 +1032,21 @@ impl ParametricActiveSetSolver {
                 ));
             }
 
-            if p_inf <= opts.opt_tol {
+            let mut lambda = vec![0.0; n];
+            for (j, &i) in active.iter().enumerate() {
+                lambda[i] = rhs[n + j];
+            }
+            let (kind, slope) = judge_step(
+                qp,
+                &working,
+                &hx,
+                &rhs[..n],
+                &lambda,
+                delta,
+                self.linsol.stabilized_columns(),
+            );
+            let hidden = shift_hides_gradient(p_inf, delta, &hx, qp.g);
+            if (p_inf <= opts.opt_tol && !hidden) || kind == StepKind::RoundOff {
                 // At KKT-stationary point for current W. Examine
                 // multiplier signs.
                 let mut worst: Option<(usize, Number)> = None;
@@ -1089,35 +1103,23 @@ impl ParametricActiveSetSolver {
 
             // §4.5 companion (gh #416): a δ-shifted direction is not
             // minimized by the unit step — see `model_step_cap`.
-            let mut alpha = drift_step_cap(
+            let cap = drift_step_cap(
                 qp,
                 &working,
                 &p,
                 &a_times_x(qp.a, &p, qp.m),
                 None,
-                model_step_cap(qp.h, qp.g, &hx, &p, delta),
+                model_step_cap(
+                    qp.h,
+                    qp.g,
+                    &hx,
+                    &p,
+                    slope,
+                    delta > 0.0 || kind == StepKind::BadFactor,
+                ),
                 opts.feas_tol,
             );
-            let mut blocker: Option<(usize, BoundStatus)> = None;
-            for i in 0..n {
-                if working.bounds[i].is_active() {
-                    continue;
-                }
-                if p[i] < -opts.feas_tol && qp.xl[i] > NLP_LOWER_BOUND_INF {
-                    let r = (x[i] - qp.xl[i]) / -p[i];
-                    if r < alpha {
-                        alpha = r;
-                        blocker = Some((i, BoundStatus::AtLower));
-                    }
-                }
-                if p[i] > opts.feas_tol && qp.xu[i] < NLP_UPPER_BOUND_INF {
-                    let r = (qp.xu[i] - x[i]) / p[i];
-                    if r < alpha {
-                        alpha = r;
-                        blocker = Some((i, BoundStatus::AtUpper));
-                    }
-                }
-            }
+            let (mut alpha, blocker) = first_bound_hit(qp, &working, &x, &p, cap, opts.feas_tol);
 
             if !alpha.is_finite() && !opts.certify_recession_ray {
                 // The caller wants a point, not a verdict (gh #423): take
@@ -1321,7 +1323,7 @@ impl ParametricActiveSetSolver {
                 opts,
             ) {
                 Ok(d) => d,
-                Err(e) if e.is_rank_deficient_working_set() => {
+                Err(e) if e.is_recoverable_factorization_failure() => {
                     return self.solve_general(qp, None, opts);
                 }
                 Err(e) => return Err(e),
@@ -1354,7 +1356,29 @@ impl ParametricActiveSetSolver {
                 ));
             }
 
-            if p_inf <= opts.opt_tol {
+            let mut lambda = vec![0.0; m + n];
+            lambda[..m].copy_from_slice(&rhs[n..n + m]);
+            for (j, &i) in active.iter().enumerate() {
+                lambda[m + i] = rhs[n + m + j];
+            }
+            let (kind, slope) = judge_step(
+                qp,
+                &working,
+                &hx,
+                &rhs[..n],
+                &lambda,
+                delta,
+                self.linsol.stabilized_columns(),
+            );
+            let hidden = shift_hides_gradient(p_inf, delta, &hx, qp.g);
+            let stationary = (p_inf <= opts.opt_tol && !hidden) || kind == StepKind::RoundOff;
+            // A row and a bound that are dependent, such as `2x = 2` at `x ≤ 1`,
+            // spoil the factor, and only `solve_general` can prune one. Here the
+            // same bound left and came back until `max_iter`.
+            if !stationary && kind == StepKind::BadFactor {
+                return self.solve_general(qp, None, opts);
+            }
+            if stationary {
                 // Check drop on bound multipliers in rhs[n+m..n+m+k].
                 let mut worst: Option<(usize, Number)> = None;
                 for (j, &i) in active.iter().enumerate() {
@@ -1413,35 +1437,23 @@ impl ParametricActiveSetSolver {
             let p: Vec<Number> = rhs[..n].to_vec();
             // §4.5 companion (gh #416): a δ-shifted direction is not
             // minimized by the unit step — see `model_step_cap`.
-            let mut alpha = drift_step_cap(
+            let cap = drift_step_cap(
                 qp,
                 &working,
                 &p,
                 &a_times_x(qp.a, &p, qp.m),
                 None,
-                model_step_cap(qp.h, qp.g, &hx, &p, delta),
+                model_step_cap(
+                    qp.h,
+                    qp.g,
+                    &hx,
+                    &p,
+                    slope,
+                    delta > 0.0 || kind == StepKind::BadFactor,
+                ),
                 opts.feas_tol,
             );
-            let mut blocker: Option<(usize, BoundStatus)> = None;
-            for i in 0..n {
-                if working.bounds[i].is_active() {
-                    continue;
-                }
-                if p[i] < -opts.feas_tol && qp.xl[i] > NLP_LOWER_BOUND_INF {
-                    let r = (x[i] - qp.xl[i]) / -p[i];
-                    if r < alpha {
-                        alpha = r;
-                        blocker = Some((i, BoundStatus::AtLower));
-                    }
-                }
-                if p[i] > opts.feas_tol && qp.xu[i] < NLP_UPPER_BOUND_INF {
-                    let r = (qp.xu[i] - x[i]) / p[i];
-                    if r < alpha {
-                        alpha = r;
-                        blocker = Some((i, BoundStatus::AtUpper));
-                    }
-                }
-            }
+            let (mut alpha, blocker) = first_bound_hit(qp, &working, &x, &p, cap, opts.feas_tol);
             if !alpha.is_finite() && !opts.certify_recession_ray {
                 // Point, not verdict (gh #423) — see
                 // `QpOptions::certify_recession_ray`.
@@ -1690,6 +1702,12 @@ impl ParametricActiveSetSolver {
             }
         }
 
+        // A zero pivot that came out as round-off, so no shift either; see
+        // `judge_step`. `solve_general` can tell a ray from dependent rows.
+        if delta == 0.0 && gradient_is_unbalanced(qp, &x, &lambda_g, &vec![0.0; qp.n], opts) {
+            return self.solve_general(qp, None, opts);
+        }
+
         let obj = quad_objective(qp, &x);
 
         // All general constraints are equalities (precondition of
@@ -1866,6 +1884,15 @@ impl ParametricActiveSetSolver {
         // costs at most one inertia ladder per pass.
         let mut soft_ok = n + m >= SOFT_DROP_MIN_DIM;
         let mut prune_cycle = PruneCycleGuard::default();
+        // The slot dropped on the previous iteration, and those `judge_reblock`
+        // put back, which stay active until `x` moves.
+        let mut just_dropped: Option<BlockerTarget> = None;
+        let mut undroppable = vec![false; m + n];
+        // Shifted steps in a row that nothing blocked. One lands short of the
+        // working set's minimizer whatever its length, so on a strictly convex
+        // Hessian a second says the shift stands in for dependent rows; each
+        // is a gradient step, and `max_iter` of them were taken.
+        let mut shifted_steps = 0;
 
         for _iter in 0..opts.max_iter {
             crate::deadline::charge_iteration();
@@ -2046,6 +2073,8 @@ impl ParametricActiveSetSolver {
                     // The pruned rows are not drops to keep: the pattern
                     // restarts from the independent subset, as before gh#1083.
                     pattern = None;
+                    just_dropped = None;
+                    shifted_steps = 0;
                     continue;
                 }
                 // The deadline fired inside the factorization: a timeout, and
@@ -2109,7 +2138,57 @@ impl ParametricActiveSetSolver {
             // component is then below `opt_tol`, and its length is the ratio
             // test's to choose.
             let mut rate_tol = opts.feas_tol;
-            if p_inf <= opts.opt_tol || floor {
+            let mut lambda = vec![0.0; m + n];
+            for &(i, pos) in &cons_pos {
+                lambda[i] = rhs[pos];
+            }
+            for &(j, pos) in &bounds_pos {
+                lambda[m + j] = rhs[pos];
+            }
+            let (kind, slope) = judge_step(
+                qp,
+                &working,
+                &hx,
+                &rhs[..n],
+                &lambda,
+                delta,
+                self.linsol.stabilized_columns(),
+            );
+            let hidden = kind != StepKind::RoundOff
+                && p_inf <= opts.opt_tol
+                && shift_hides_gradient(p_inf, delta, &hx, qp.g);
+            let mut stationary =
+                !hidden && (p_inf <= opts.opt_tol || floor || kind == StepKind::RoundOff);
+            if !stationary && (hidden || kind == StepKind::BadFactor || shifted_steps == 2) {
+                let before = working.clone();
+                if self.prune_dependent_active(qp, &mut working, &mut n_changes) {
+                    mark_dropped(&before, &working, &mut tabu_cons, &mut tabu_bounds);
+                    just_dropped = None;
+                    shifted_steps = 0;
+                    if trace {
+                        eprintln!(
+                            "[qp] it={_iter} PRUNE bad factor nact={}",
+                            active_slot_count(&working)
+                        );
+                    }
+                    pattern = None;
+                    if prune_cycle.closes(quad_objective(qp, &x), working_set_key(&working)) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if hidden {
+                match free_step(&working, &mut rhs[..n]) {
+                    Some(len) => {
+                        p_inf = len;
+                        rate_tol = opts.feas_tol * len.min(1.0);
+                    }
+                    // Nothing left to move.
+                    None => stationary = true,
+                }
+            }
+            if stationary {
                 // KKT-stationary for current W. Pick a wrong-sign
                 // active row to drop.
                 //
@@ -2169,6 +2248,8 @@ impl ParametricActiveSetSolver {
                         }
                     };
 
+                // The worst multiplier among the slots put back.
+                let mut withheld = 0.0_f64;
                 for &(i, pos) in &cons_pos {
                     let lam = rhs[pos];
                     let viol = match working.constraints[i] {
@@ -2177,7 +2258,11 @@ impl ParametricActiveSetSolver {
                         ConsStatus::Equality => 0.0,
                         ConsStatus::Inactive => unreachable!(),
                     };
-                    consider(&mut worst, DropTarget::Cons(i), viol);
+                    if undroppable[i] {
+                        withheld = withheld.max(viol);
+                    } else {
+                        consider(&mut worst, DropTarget::Cons(i), viol);
+                    }
                 }
                 for &(i, pos) in &bounds_pos {
                     let lam = rhs[pos];
@@ -2187,16 +2272,23 @@ impl ParametricActiveSetSolver {
                         BoundStatus::Fixed => 0.0,
                         BoundStatus::Inactive => unreachable!(),
                     };
-                    consider(&mut worst, DropTarget::Bound(i), viol);
+                    if undroppable[m + i] {
+                        withheld = withheld.max(viol);
+                    } else {
+                        consider(&mut worst, DropTarget::Bound(i), viol);
+                    }
                 }
 
                 if let Some((target, viol)) = worst {
+                    shifted_steps = 0;
                     let slot = match target {
                         DropTarget::Cons(i) => {
+                            just_dropped = Some(BlockerTarget::Cons(i, working.constraints[i]));
                             working.constraints[i] = ConsStatus::Inactive;
                             i
                         }
                         DropTarget::Bound(i) => {
+                            just_dropped = Some(BlockerTarget::Bound(i, working.bounds[i]));
                             working.bounds[i] = BoundStatus::Inactive;
                             m + i
                         }
@@ -2213,6 +2305,9 @@ impl ParametricActiveSetSolver {
                     continue;
                 }
 
+                if !withheld_is_round_off(withheld, &lambda) {
+                    break;
+                }
                 let mut lambda_g = vec![0.0; m];
                 for &(i, pos) in &cons_pos {
                     lambda_g[i] = rhs[pos];
@@ -2227,6 +2322,8 @@ impl ParametricActiveSetSolver {
                     let before = working.clone();
                     if self.prune_dependent_active(qp, &mut working, &mut n_changes) {
                         mark_dropped(&before, &working, &mut tabu_cons, &mut tabu_bounds);
+                        just_dropped = None;
+                        shifted_steps = 0;
                         if trace {
                             eprintln!(
                                 "[qp] it={_iter} PRUNE no optimum: gradient unbalanced nact={}",
@@ -2290,63 +2387,20 @@ impl ParametricActiveSetSolver {
             // EXPAND (Hattingh 1989; Maros 1996 §4.2). The
             // primal-perturbation half (τ-growth + snap-reset) is
             // a follow-up commit.
-            let mut candidates: Vec<(BlockerTarget, f64, f64)> = Vec::new();
-            for i in 0..n {
-                if working.bounds[i].is_active() {
-                    continue;
-                }
-                // Rank-tabu (rate-aware): a bound pruned as linearly
-                // dependent has true `a·p = 0`, so suppress it from the
-                // ratio test only while its rate stays in the drift band
-                // (`|p[i]| ≤ TABU_DRIFT_REL·‖p‖∞`). If the active set has
-                // since evolved and this bound now carries an O(1) rate,
-                // it is a GENUINE blocker — let it through so the step is
-                // capped (otherwise ‖p‖ overshoots to ~1e14) and Bland's
-                // lowest-index rule sees the true candidate set.
-                if tabu_bounds[i] && p[i].abs() <= TABU_DRIFT_REL * p_inf {
-                    continue;
-                }
-                if p[i] < -rate_tol && qp.xl[i] > NLP_LOWER_BOUND_INF {
-                    let r = (x[i] - qp.xl[i]) / -p[i];
-                    candidates.push((BlockerTarget::Bound(i, BoundStatus::AtLower), r, p[i].abs()));
-                }
-                if p[i] > rate_tol && qp.xu[i] < NLP_UPPER_BOUND_INF {
-                    let r = (qp.xu[i] - x[i]) / p[i];
-                    candidates.push((BlockerTarget::Bound(i, BoundStatus::AtUpper), r, p[i].abs()));
-                }
-            }
-            for i in 0..m {
-                if working.constraints[i].is_active() {
-                    continue;
-                }
-                if qp.bl[i] == qp.bu[i] {
-                    continue;
-                }
-                // Rank-tabu (rate-aware): see the bound loop above — a
-                // pruned-dependent row has true `a·p = 0`, so suppress it
-                // only while its rate stays in the drift band; a genuine
-                // O(1) rate re-admits it so the step is capped and Bland
-                // sees the true candidate set.
-                if tabu_cons[i] && ap[i].abs() <= TABU_DRIFT_REL * p_inf {
-                    continue;
-                }
-                if ap[i] < -rate_tol && qp.bl[i] > NLP_LOWER_BOUND_INF {
-                    let r = (ax[i] - qp.bl[i]) / -ap[i];
-                    candidates.push((BlockerTarget::Cons(i, ConsStatus::AtLower), r, ap[i].abs()));
-                }
-                if ap[i] > rate_tol && qp.bu[i] < NLP_UPPER_BOUND_INF {
-                    let r = (qp.bu[i] - ax[i]) / ap[i];
-                    candidates.push((BlockerTarget::Cons(i, ConsStatus::AtUpper), r, ap[i].abs()));
-                }
-            }
-            // (The rate-aware tabu skip is applied at the top of each loop
-            // above: a pruned dependent row enters `candidates` only once
-            // its rate along `p` leaves the linear-dependence drift band.)
+            let mut tabu = Tabu {
+                bounds: &tabu_bounds,
+                cons: &tabu_cons,
+                p_inf,
+                held_out: None,
+            };
+            let mut candidates =
+                blockers_above(qp, &working, &x, &ax, &p, &ap, Some(tabu), rate_tol);
 
             // §4.5 companion: a δ-shifted direction is not minimized by
             // the unit step (see `model_step_cap`), so let the ratio test
             // run out to the model's own minimizer along `p`.
-            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, delta);
+            let no_newton_step = delta > 0.0 || kind == StepKind::BadFactor;
+            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, slope, no_newton_step);
             let alpha_cap = drift_step_cap(
                 qp,
                 &working,
@@ -2357,13 +2411,50 @@ impl ParametricActiveSetSolver {
                 opts.feas_tol,
             );
 
+            // The slot dropped last cannot block this step; if it does, see
+            // `judge_reblock`.
+            let reblock = just_dropped.take().and_then(|t| {
+                let slot = blocker_slot(t, m);
+                candidates
+                    .iter()
+                    .find(|c| c.0 == t)
+                    .map(|c| (t, slot, judge_reblock(qp, slot, c.2, p_inf, alpha_cap)))
+            });
+            let mut held_out = None;
+            match reblock {
+                Some((_, slot, Reblock::HoldOut)) => {
+                    candidates.retain(|c| blocker_slot(c.0, m) != slot);
+                    held_out = Some(slot);
+                }
+                Some((target, slot, Reblock::PutBack)) => {
+                    match target {
+                        BlockerTarget::Cons(i, side) => working.constraints[i] = side,
+                        BlockerTarget::Bound(i, side) => working.bounds[i] = side,
+                    }
+                    undroppable[slot] = true;
+                    if trace {
+                        eprintln!("[qp] it={_iter} KEEP slot={slot}: its multiplier was round-off");
+                    }
+                    n_changes += 1;
+                    crate::deadline::charge_working_set_change();
+                    continue;
+                }
+                None => {}
+            }
+            tabu.held_out = held_out;
+
             let (mut alpha, mut blocker) =
                 select_blocker(&candidates, opts, expand_tol, force_bland, alpha_cap);
             alpha = unblocked_unbounded_step(&candidates, model_cap, alpha);
+            if let Some(tol) = long_step_rate_tol(alpha, rate_tol, opts.feas_tol) {
+                candidates = blockers_above(qp, &working, &x, &ax, &p, &ap, Some(tabu), tol);
+                (alpha, blocker) =
+                    select_blocker(&candidates, opts, expand_tol, force_bland, alpha_cap);
+            }
             // Only where the F2 certificate below would fire, so no other
             // step changes: re-ask "does anything block?" per unit of `p`.
             if candidates.is_empty()
-                && delta > 0.0
+                && no_newton_step
                 && opts.certify_recession_ray
                 && (!alpha.is_finite() || ray_is_unbounded_descent(qp.h, qp.g, &x, &p))
             {
@@ -2374,7 +2465,7 @@ impl ParametricActiveSetSolver {
                     &ax,
                     &p,
                     &ap,
-                    Some((&tabu_bounds, &tabu_cons, p_inf)),
+                    Some(tabu),
                     opts.feas_tol,
                 );
                 if !candidates.is_empty() {
@@ -2385,13 +2476,15 @@ impl ParametricActiveSetSolver {
 
             // F2(a): certified unboundedness on the active-set path. An
             // empty candidate list means NO inactive row or bound blocks
-            // along `+p` (and `p` already lies in the active constraints'
-            // null space), so `+p` is feasible for every step length — a
-            // recession ray if it is also zero-curvature and descent.
+            // along `+p` (and `ray_keeps_active_rows` that `p` lies in the
+            // active constraints' null space), so `+p` is feasible for every
+            // step length — a recession ray if it is also zero-curvature and
+            // descent.
             // We only reach for this when the inertia shift fired
             // (`delta > 0`, i.e. the reduced Hessian was singular on the
-            // active null space); a PD reduced Hessian gives a finite
-            // Newton step and never trips here. Without this the loop
+            // active null space) or should have (`StepKind::BadFactor`); a PD
+            // reduced Hessian gives a finite Newton step and never trips here.
+            // Without this the loop
             // takes unbounded full steps until `MaxIter` (δ discarded).
             //
             // F2(b) is the negative-curvature sibling: `alpha_cap` is
@@ -2406,12 +2499,26 @@ impl ParametricActiveSetSolver {
             // asks for a point rather than a verdict (gh #423); the α clamp
             // below then turns the unblocked direction into the δ-shifted
             // proximal step and the loop carries on.
-            if candidates.is_empty()
-                && delta > 0.0
+            let certified = candidates.is_empty()
+                && no_newton_step
                 && opts.certify_recession_ray
                 && (!alpha.is_finite() || ray_is_unbounded_descent(qp.h, qp.g, &x, &p))
+                && ray_keeps_active_rows(qp, &working, &p, &ap);
+            let ray = if certified {
+                Some(p.clone())
+            } else if opts.certify_recession_ray
+                && may_contain_a_ray(&p, delta, &hx, qp.g, &candidates)
             {
-                let ray = p.clone();
+                let skip = self.linsol.stabilized_columns();
+                let mut r = vec![0.0; rhs.len()];
+                r[..n].copy_from_slice(&ray_refinement_rhs(&p, delta, skip));
+                self.linsol.resolve(&mut r).ok().map(|()| r).and_then(|r| {
+                    recession_ray(qp, &working, &x, &ax, &r[..n], tabu, opts.feas_tol)
+                })
+            } else {
+                None
+            };
+            if let Some(ray) = ray {
                 return Ok(QpSolution {
                     obj: Number::NEG_INFINITY,
                     x,
@@ -2454,6 +2561,16 @@ impl ParametricActiveSetSolver {
                 tabu_cons.iter_mut().for_each(|t| *t = false);
                 tabu_bounds.iter_mut().for_each(|t| *t = false);
             }
+            if let Some(slot) = held_out {
+                if slot < m {
+                    tabu_cons[slot] = true;
+                } else {
+                    tabu_bounds[slot - m] = true;
+                }
+            }
+            if alpha * p_inf > opts.feas_tol {
+                undroppable.fill(false);
+            }
 
             if trace && blocker.is_none() {
                 eprintln!(
@@ -2472,6 +2589,11 @@ impl ParametricActiveSetSolver {
             // from where it lands is no round-off. Arming the guard on it
             // stopped a gh#1042 elastic pass short at `‖p‖∞ = 4.4e-4`.
             prev_was_null_step = blocker.is_none() && delta == 0.0;
+            shifted_steps = if blocker.is_none() && delta > 0.0 {
+                shifted_steps + 1
+            } else {
+                0
+            };
             // The same condition leaves the working set, and so the factor,
             // unchanged for the next iteration.
             factor_reusable = prev_was_null_step;
@@ -3233,7 +3355,14 @@ impl ParametricActiveSetSolver {
         // `NumericalFailure` and the attempt was lost. Checking the original
         // rows directly sends such a point to the recovery below instead.
         let feasible = elastic_point_is_feasible(&reform, qp, &sol_aug.x, opts.feas_tol);
-        if feasible {
+        // A ray that grows a slack says that the penalty is smaller than what
+        // the objective gains by leaving the rows, and nothing about `qp`. The
+        // recovery below goes on from the point on `qp` itself.
+        let slack_moves = sol_aug
+            .unbounded_ray
+            .as_ref()
+            .is_some_and(|d| step_inf_norm(&d[n..]) > opts.feas_tol.min(1e-9) * step_inf_norm(d));
+        if feasible && !slack_moves {
             // Elastic drove every slack to zero ⇒ the recovered `x` is
             // feasible for the original QP, and optimal for it iff the
             // phase-1 solve *converged*: past the point where the slacks
@@ -3267,14 +3396,11 @@ impl ParametricActiveSetSolver {
             // certificate against the original problem with
             // `ray_certifies_unbounded`, exactly as gh#388 routed this
             // engine's other `Unbounded` claim; a ray that does not stand up
-            // is downgraded there. The slack-block test below is only what
+            // is downgraded there. The slack-block test above is only what
             // makes the *projection* meaningful: a direction that buys its
             // descent by growing an elastic slack is relaxing the model, not
             // travelling in it.
-            let ray = sol_aug.unbounded_ray.as_ref().and_then(|d| {
-                let slack_moves = d[n..].iter().any(|s| s.abs() > opts.feas_tol);
-                (!slack_moves).then(|| d[..n].to_vec())
-            });
+            let ray = sol_aug.unbounded_ray.as_ref().map(|d| d[..n].to_vec());
             return Ok(QpSolution {
                 x,
                 lambda_g,
@@ -3373,8 +3499,8 @@ impl ParametricActiveSetSolver {
             // cold working set. A cold set marks every row `Inactive`,
             // *including equalities* — and the warm inner loop steps
             // with a zero-RHS active-set system, so an equality left
-            // Inactive can never enter the working set and is simply
-            // never enforced. That is the same M5 failure the `solve`
+            // Inactive enters only when a step would leave it, and what
+            // the seed violates it by is never made good. That is the same M5 failure the `solve`
             // audit exists to catch, and seeding it here made this
             // recovery useless on any QP with an equality row: phase-2
             // reliably converged to `Optimal` at a point violating the
@@ -3457,7 +3583,9 @@ impl ParametricActiveSetSolver {
             } else {
                 rec
             };
-            if rec.status == QpStatus::Optimal
+            // A ray from a feasible point settles the original QP as an
+            // optimum does.
+            if matches!(rec.status, QpStatus::Optimal | QpStatus::Unbounded)
                 && self.original_qp_feasible(qp, &rec.x, opts.feas_tol)
             {
                 let mut rec = rec;
@@ -3492,7 +3620,15 @@ impl ParametricActiveSetSolver {
             // scale. The nonconvex elastic solve above cannot — its
             // residual slacks are a local artefact — and neither can
             // "phase-2 failed to improve", which is ignorance.
-            QpStatus::Optimal if p1_verdict == Some(false) && !have_feasible_witness => {
+            //
+            // With an infinite bound it is no proof either: the bias bound
+            // then rests on how far the phase-1 went, and it does not go far.
+            // A feasible model whose variables have to grow to 1e5 along a chain
+            // of rows left a row violated instead, and was `Infeasible`. The
+            // certificate below decides those.
+            QpStatus::Optimal
+                if p1_verdict == Some(false) && !have_feasible_witness && box_is_finite(qp) =>
+            {
                 QpStatus::Infeasible
             }
             // The convex phase-1 could not decide, but the question still has
@@ -3514,7 +3650,7 @@ impl ParametricActiveSetSolver {
             // multipliers replace the objective-carrying ones so the
             // downstream re-derivation (`pounce_convex::active_set::
             // verify_status`) is checking the vectors that prove the claim.
-            QpStatus::Optimal if p1_verdict.is_none() && !have_feasible_witness => {
+            QpStatus::Optimal if p1_verdict != Some(true) && !have_feasible_witness => {
                 match self.farkas_infeasibility_certificate(qp, opts, &mut spent) {
                     Some((y, z)) => {
                         lambda_g = y;
@@ -3569,9 +3705,8 @@ impl ParametricActiveSetSolver {
     ///
     /// Mirrors the classification `cold_general_initial` performs on its
     /// own starting point. Marking equalities matters most: the warm
-    /// inner loop cannot pull an `Inactive` equality into the working
-    /// set, so a warm start that leaves one Inactive is a warm start
-    /// whose equality is unenforced for the whole solve.
+    /// inner loop pulls an `Inactive` equality into the working set only
+    /// to stop a step from leaving it, never to bring `x` back onto it.
     fn working_set_at(&self, qp: &QpProblem, x: &[Number], feas_tol: Number) -> WorkingSet {
         let mut working = WorkingSet::cold(qp.n, qp.m);
         let ax = a_times_x(qp.a, x, qp.m);
@@ -3844,7 +3979,11 @@ impl ParametricActiveSetSolver {
                 break;
             }
             let viol = max_violation(qp, &x);
-            let converged = sol.status == QpStatus::Optimal;
+            // The pass must also be on its own rows, `Ax + v_l − v_u ∈ [bl, bu]`.
+            // On ill-conditioned rows one came back `Optimal` with every slack
+            // at 1e-16 and a row off by 2, which said nothing about `qp`.
+            let converged =
+                sol.status == QpStatus::Optimal && max_violation(&qp_aug, &sol.x) <= 1e-3 * viol;
             let improved = best.as_ref().is_none_or(|(_, b, _)| viol < *b);
             if improved {
                 best = Some((x.clone(), viol, converged));
@@ -4561,6 +4700,15 @@ impl ParametricActiveSetSolver {
         // objective drifts in the last bits, and each such drift clears the
         // main guard's record (gh#1076).
         let mut prune_cycle = PruneCycleGuard::default();
+        // The slot dropped on the previous iteration, and those `judge_reblock`
+        // put back, which stay active until `x` moves.
+        let mut just_dropped: Option<BlockerTarget> = None;
+        let mut undroppable = vec![false; m + n];
+        // Shifted steps in a row that nothing blocked. One lands short of the
+        // working set's minimizer whatever its length, so on a strictly convex
+        // Hessian a second says the shift stands in for dependent rows; each
+        // is a gradient step, and `max_iter` of them were taken.
+        let mut shifted_steps = 0;
         // A mid-pass reset that fails after the rank-repair budget is spent
         // ends the pass the way the cycle guard does: `MaxIter` at the
         // current iterate, which every caller treats as "unfinished" and
@@ -4791,8 +4939,63 @@ impl ParametricActiveSetSolver {
                 );
             }
 
+            // A pin repair moves the active rows on purpose, so the step is not
+            // along their null space and `judge_step` has nothing to say.
+            let repairing = rhs_backup[n..].iter().any(|&r| r != 0.0);
+            let (kind, slope) = if repairing {
+                let raw = p.iter().zip(&rhs_backup[..n]).map(|(p, r)| -p * r).sum();
+                (StepKind::Descent, raw)
+            } else {
+                judge_step(
+                    qp,
+                    &working,
+                    &hx,
+                    &p,
+                    &rhs[n..],
+                    schur.shift(),
+                    self.linsol.stabilized_columns(),
+                )
+            };
             // Null-iteration guard — see the note above the loop.
-            let mut stationary = p_inf <= opts.opt_tol;
+            let hidden = !repairing
+                && kind != StepKind::RoundOff
+                && p_inf <= opts.opt_tol
+                && shift_hides_gradient(p_inf, schur.shift(), &hx, qp.g);
+            let mut stationary = !hidden && (p_inf <= opts.opt_tol || kind == StepKind::RoundOff);
+            if !stationary
+                && (hidden || kind == StepKind::BadFactor || shifted_steps == 2)
+                && rank_repair_budget > 0
+            {
+                let before = working.clone();
+                if self.prune_dependent_active(qp, &mut working, &mut n_changes) {
+                    mark_dropped(&before, &working, &mut tabu_cons, &mut tabu_bounds);
+                    just_dropped = None;
+                    shifted_steps = 0;
+                    if trace {
+                        eprintln!(
+                            "[qp] it={_iter} PRUNE bad factor nact={}",
+                            active_slot_count(&working)
+                        );
+                    }
+                    rank_repair_budget -= 1;
+                    pruned = true;
+                    reset_or_stop!('iters);
+                    n_refactor += 1;
+                    prev_was_null_step = false;
+                    floor_refactored = false;
+                    if prune_cycle.closes(quad_objective(qp, &x), working_set_key(&working)) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let short = if hidden {
+                free_step(&working, &mut p)
+            } else {
+                None
+            };
+            // Nothing left to move.
+            stationary |= hidden && short.is_none();
             if !stationary && prev_was_null_step && p_inf > NULL_STEP_GAIN * prev_p_inf {
                 if floor_refactored {
                     // A fresh factor already failed to shrink the step: this is
@@ -4840,6 +5043,7 @@ impl ParametricActiveSetSolver {
                 && self.prune_dependent_active(qp, &mut working, &mut n_changes)
             {
                 mark_dropped(&before_prune, &working, &mut tabu_cons, &mut tabu_bounds);
+                just_dropped = None;
                 if trace {
                     eprintln!(
                         "[qp] it={_iter} PRUNE multipliers fail stationarity nact={}",
@@ -4864,8 +5068,14 @@ impl ParametricActiveSetSolver {
             // component is then below `opt_tol`, and its length is the ratio
             // test's to choose.
             let mut rate_tol = opts.feas_tol;
+            if let Some(len) = short {
+                p_inf = len;
+                rate_tol = opts.feas_tol * len.min(1.0);
+            }
             if stationary {
                 let mut worst: Option<(DropTarget, Number)> = None;
+                // The worst multiplier among the slots put back.
+                let mut withheld = 0.0_f64;
                 for slot in 0..m_total {
                     if !crate::schur::SchurState::slot_active(&working, slot) {
                         continue;
@@ -4889,18 +5099,23 @@ impl ParametricActiveSetSolver {
                         };
                         (DropTarget::Bound(var), v)
                     };
-                    if viol > worst.map(|(_, w)| w).unwrap_or(opts.opt_tol) {
+                    if undroppable[slot] {
+                        withheld = withheld.max(viol);
+                    } else if viol > worst.map(|(_, w)| w).unwrap_or(opts.opt_tol) {
                         worst = Some((target, viol));
                     }
                 }
 
                 if let Some((target, _)) = worst {
+                    shifted_steps = 0;
                     let slot = match target {
                         DropTarget::Cons(i) => {
+                            just_dropped = Some(BlockerTarget::Cons(i, working.constraints[i]));
                             working.constraints[i] = ConsStatus::Inactive;
                             i
                         }
                         DropTarget::Bound(i) => {
+                            just_dropped = Some(BlockerTarget::Bound(i, working.bounds[i]));
                             working.bounds[i] = BoundStatus::Inactive;
                             m + i
                         }
@@ -5002,6 +5217,10 @@ impl ParametricActiveSetSolver {
                     continue;
                 }
 
+                if !withheld_is_round_off(withheld, &rhs[n..]) {
+                    break;
+                }
+
                 // Optimal.
                 let mut lambda_g = vec![0.0; m];
                 for s in 0..m {
@@ -5023,6 +5242,8 @@ impl ParametricActiveSetSolver {
                         && self.prune_dependent_active(qp, &mut working, &mut n_changes);
                     if dependent {
                         mark_dropped(&before, &working, &mut tabu_cons, &mut tabu_bounds);
+                        just_dropped = None;
+                        shifted_steps = 0;
                         rank_repair_budget -= 1;
                         pruned = true;
                         if trace {
@@ -5032,10 +5253,11 @@ impl ParametricActiveSetSolver {
                             );
                         }
                     }
-                    // Without a prune, a shift the base factor needed for its
-                    // own working set may not be needed by this one, whose `p`
-                    // is then round-off. Factor this one before believing it.
-                    if dependent || (schur.shift() > 0.0 && schur.n_schur_updates() > 0) {
+                    // Without a prune, factor this working set before believing
+                    // its `p`. The base factor may carry a shift only its own
+                    // working set needed, and updates of a nearly singular one
+                    // (steps of 1e14 on the way) can answer `p = 0` anywhere.
+                    if dependent || schur.n_schur_updates() > 0 {
                         reset_or_stop!('iters);
                         n_refactor += 1;
                         prev_was_null_step = false;
@@ -5084,6 +5306,10 @@ impl ParametricActiveSetSolver {
                         {
                             x = y;
                             working = sol.working.clone();
+                            n_changes += release_missed_slots(qp, &x, &mut working, opts.feas_tol);
+                            // `x` may have left the slot dropped last, which must not
+                            // be put back then.
+                            just_dropped = None;
                             *pre_polish = Some(sol);
                             // The projection factored on this solver's backend,
                             // so the Schur state's base factor is gone.
@@ -5103,49 +5329,28 @@ impl ParametricActiveSetSolver {
             let ap = a_times_x(qp.a, &p, m);
             let ax = a_times_x(qp.a, &x, m);
 
-            let mut candidates: Vec<(BlockerTarget, Number, Number)> = Vec::new();
-            for i in 0..n {
-                if working.bounds[i].is_active() {
-                    continue;
-                }
-                // Rank-tabu (rate-aware), as in `solve_general` (gh#1347).
-                if tabu_bounds[i] && p[i].abs() <= TABU_DRIFT_REL * p_inf {
-                    continue;
-                }
-                if p[i] < -rate_tol && qp.xl[i] > NLP_LOWER_BOUND_INF {
-                    let r = (x[i] - qp.xl[i]) / -p[i];
-                    candidates.push((BlockerTarget::Bound(i, BoundStatus::AtLower), r, p[i].abs()));
-                }
-                if p[i] > rate_tol && qp.xu[i] < NLP_UPPER_BOUND_INF {
-                    let r = (qp.xu[i] - x[i]) / p[i];
-                    candidates.push((BlockerTarget::Bound(i, BoundStatus::AtUpper), r, p[i].abs()));
-                }
-            }
-            for i in 0..m {
-                if working.constraints[i].is_active() {
-                    continue;
-                }
-                if qp.bl[i] == qp.bu[i] {
-                    continue;
-                }
-                if tabu_cons[i] && ap[i].abs() <= TABU_DRIFT_REL * p_inf {
-                    continue;
-                }
-                if ap[i] < -rate_tol && qp.bl[i] > NLP_LOWER_BOUND_INF {
-                    let r = (ax[i] - qp.bl[i]) / -ap[i];
-                    candidates.push((BlockerTarget::Cons(i, ConsStatus::AtLower), r, ap[i].abs()));
-                }
-                if ap[i] > rate_tol && qp.bu[i] < NLP_UPPER_BOUND_INF {
-                    let r = (qp.bu[i] - ax[i]) / ap[i];
-                    candidates.push((BlockerTarget::Cons(i, ConsStatus::AtUpper), r, ap[i].abs()));
-                }
-            }
+            let mut tabu = Tabu {
+                bounds: &tabu_bounds,
+                cons: &tabu_cons,
+                p_inf,
+                held_out: None,
+            };
+            let mut candidates =
+                blockers_above(qp, &working, &x, &ax, &p, &ap, Some(tabu), rate_tol);
             // §4.5 companion (gh #416): a δ-shifted direction is not
             // minimized by the unit step — see `model_step_cap`. The shift
             // lives in the cached base factor here rather than in a local,
             // and rank-2 updates never touch the H block, so `schur.shift()`
             // is the δ that produced this `p`.
-            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, schur.shift());
+            //
+            // A pin repair is complete at 1, and is no ray: it moves the active
+            // rows, whose bounds the ratio test does not look at.
+            let model_cap = if repairing {
+                1.0
+            } else {
+                let no_newton_step = schur.shift() > 0.0 || kind == StepKind::BadFactor;
+                model_step_cap(qp.h, qp.g, &hx, &p, slope, no_newton_step)
+            };
             let alpha_cap = drift_step_cap(
                 qp,
                 &working,
@@ -5156,12 +5361,51 @@ impl ParametricActiveSetSolver {
                 opts.feas_tol,
             );
 
+            // The slot dropped last cannot block this step; if it does, see
+            // `judge_reblock`.
+            let reblock = just_dropped.take().and_then(|t| {
+                let slot = blocker_slot(t, m);
+                candidates
+                    .iter()
+                    .find(|c| c.0 == t)
+                    .map(|c| (t, slot, judge_reblock(qp, slot, c.2, p_inf, alpha_cap)))
+            });
+            let mut held_out = None;
+            match reblock {
+                Some((_, slot, Reblock::HoldOut)) => {
+                    candidates.retain(|c| blocker_slot(c.0, m) != slot);
+                    held_out = Some(slot);
+                }
+                Some((target, slot, Reblock::PutBack)) => {
+                    match target {
+                        BlockerTarget::Cons(i, side) => working.constraints[i] = side,
+                        BlockerTarget::Bound(i, side) => working.bounds[i] = side,
+                    }
+                    undroppable[slot] = true;
+                    if trace {
+                        eprintln!("[qp] it={_iter} KEEP slot={slot}: its multiplier was round-off");
+                    }
+                    reset_or_stop!('iters);
+                    n_refactor += 1;
+                    n_changes += 1;
+                    crate::deadline::charge_working_set_change();
+                    continue;
+                }
+                None => {}
+            }
+            tabu.held_out = held_out;
+
             let (mut alpha, mut blocker) =
                 select_blocker(&candidates, opts, expand_tol, false, alpha_cap);
             alpha = unblocked_unbounded_step(&candidates, model_cap, alpha);
+            if let Some(tol) = long_step_rate_tol(alpha, rate_tol, opts.feas_tol) {
+                candidates = blockers_above(qp, &working, &x, &ax, &p, &ap, Some(tabu), tol);
+                (alpha, blocker) = select_blocker(&candidates, opts, expand_tol, false, alpha_cap);
+            }
             // Only where the F2 certificate below would fire, so no other
             // step changes: re-ask "does anything block?" per unit of `p`.
             if candidates.is_empty()
+                && !repairing
                 && opts.certify_recession_ray
                 && (!alpha.is_finite() || ray_is_unbounded_descent(qp.h, qp.g, &x, &p))
             {
@@ -5172,7 +5416,7 @@ impl ParametricActiveSetSolver {
                     &ax,
                     &p,
                     &ap,
-                    Some((&tabu_bounds, &tabu_cons, p_inf)),
+                    Some(tabu),
                     opts.feas_tol,
                 );
                 if !candidates.is_empty() {
@@ -5193,11 +5437,32 @@ impl ParametricActiveSetSolver {
             // Both are suppressed by `certify_recession_ray = false` (gh
             // #423); the α clamp below then takes the δ-shifted proximal
             // step instead.
-            if candidates.is_empty()
+            let certified = candidates.is_empty()
+                && !repairing
                 && opts.certify_recession_ray
                 && (!alpha.is_finite() || ray_is_unbounded_descent(qp.h, qp.g, &x, &p))
+                && ray_keeps_active_rows(qp, &working, &p, &ap);
+            let ray = if certified {
+                Some(p.clone())
+            } else if !repairing
+                && opts.certify_recession_ray
+                && may_contain_a_ray(&p, schur.shift(), &hx, qp.g, &candidates)
             {
-                let ray = p.clone();
+                let delta = schur.shift();
+                let skip = self.linsol.stabilized_columns();
+                let mut r = vec![0.0; n + m_total];
+                r[..n].copy_from_slice(&ray_refinement_rhs(&p, delta, skip));
+                schur
+                    .solve(&mut self.linsol, &mut r)
+                    .ok()
+                    .map(|()| r)
+                    .and_then(|r| {
+                        recession_ray(qp, &working, &x, &ax, &r[..n], tabu, opts.feas_tol)
+                    })
+            } else {
+                None
+            };
+            if let Some(ray) = ray {
                 return Ok(QpSolution {
                     obj: Number::NEG_INFINITY,
                     x,
@@ -5234,6 +5499,16 @@ impl ParametricActiveSetSolver {
             if alpha > opts.feas_tol {
                 tabu_cons.iter_mut().for_each(|t| *t = false);
                 tabu_bounds.iter_mut().for_each(|t| *t = false);
+            }
+            if let Some(slot) = held_out {
+                if slot < m {
+                    tabu_cons[slot] = true;
+                } else {
+                    tabu_bounds[slot - m] = true;
+                }
+            }
+            if alpha * p_inf > opts.feas_tol {
+                undroppable.fill(false);
             }
             if trace && blocker.is_none() {
                 eprintln!(
@@ -5348,8 +5623,14 @@ impl ParametricActiveSetSolver {
             if blocker.is_some() {
                 prev_was_null_step = false;
                 floor_refactored = false;
+                shifted_steps = 0;
             } else {
                 prev_was_null_step = true;
+                shifted_steps = if schur.shift() > 0.0 {
+                    shifted_steps + 1
+                } else {
+                    0
+                };
             }
         }
 
@@ -5371,6 +5652,11 @@ impl ParametricActiveSetSolver {
             unbounded_ray: None,
         })
     }
+}
+
+/// Whether every variable has two finite bounds.
+fn box_is_finite(qp: &QpProblem) -> bool {
+    qp.xl.iter().all(|&l| l > NLP_LOWER_BOUND_INF) && qp.xu.iter().all(|&u| u < NLP_UPPER_BOUND_INF)
 }
 
 /// Relative floor a Farkas gap must clear in
@@ -5619,6 +5905,10 @@ fn working_set_key(working: &WorkingSet) -> u64 {
 /// the surviving candidates). So the tabu suppresses a row only while
 /// its rate stays in this drift band; a genuine rate re-admits it.
 const TABU_DRIFT_REL: Number = 1e-7;
+/// The same band for a short `p`, whose round-off no longer shrinks with it.
+/// Not a multiple of `feas_tol`: the SQP passes up to `1e-3` for that, and a
+/// row left at `1e-2` per unit step is violated, not drifting.
+const ROUND_OFF_RATE: Number = 1e-8;
 
 /// `‖(H + δI) p + H x + g + A_Wᵀ λ_W + λ_B‖∞` for the solution `(p, λ)`
 /// stored in `rhs` as the Schur loop lays it out: how far the multipliers
@@ -5711,6 +6001,11 @@ fn active_stationarity_residual(
 /// admits a gradient of `‖H‖·opt_tol`. Tighter, a model scaled by 1e8 never
 /// met it and crawled along round-off. The sum is in doubled precision, for
 /// the reason [`active_stationarity_residual`] gives.
+///
+/// Relative per component: the elastic phases put a penalty of `1e6` to `1e10`
+/// in the slacks' part of `g`, and measured against the largest component that
+/// excused a gradient of 150 in the variables. The feasibility phase then
+/// "converged" short of feasible, and a feasible QP was called `Infeasible`.
 fn gradient_is_unbalanced(
     qp: &QpProblem,
     x: &[Number],
@@ -5718,21 +6013,33 @@ fn gradient_is_unbalanced(
     lambda_x: &[Number],
     opts: &QpOptions,
 ) -> bool {
-    let inf = |v: &[Number]| v.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
     let hx = h_times_x(qp.h, x);
     let mut r = vec![CompensatedSum::default(); qp.n];
+    // The size of the multiplier terms, for their round-off.
+    let mut multipliers = vec![0.0; qp.n];
     for (j, s) in r.iter_mut().enumerate() {
         s.add(hx[j]);
         s.add(qp.g[j]);
         s.add(-lambda_x[j]);
+        multipliers[j] = lambda_x[j].abs();
     }
     let (ir, jc, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
     for k in 0..av.len() {
-        r[(jc[k] - 1) as usize].add_product(av[k], lambda_g[(ir[k] - 1) as usize]);
+        let (i, j) = ((ir[k] - 1) as usize, (jc[k] - 1) as usize);
+        r[j].add_product(av[k], lambda_g[i]);
+        multipliers[j] += (av[k] * lambda_g[i]).abs();
     }
-    let residual = r.iter().fold(0.0_f64, |a, s| a.max(s.value().abs()));
-    let relative = Number::EPSILON.sqrt() * (1.0 + inf(&hx).max(inf(qp.g)));
-    residual > relative.max(opts.opt_tol * inf(qp.h.values()))
+    let inf = |v: &[Number]| v.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+    let relative = |scale: Number| Number::EPSILON.sqrt() * (1.0 + scale);
+    // Capped: dependent rows give multipliers of 1e16, whose round-off would
+    // excuse anything.
+    let cap = relative(inf(&hx).max(inf(qp.g)));
+    let step_test = opts.opt_tol * inf(qp.h.values());
+    r.iter().enumerate().any(|(j, s)| {
+        let tol = relative(hx[j].abs().max(qp.g[j].abs()))
+            + (64.0 * Number::EPSILON * multipliers[j]).min(cap);
+        s.value().abs() > tol.max(step_test)
+    })
 }
 
 /// `p` with the variables at an active bound held still, and its `‖·‖∞`;
@@ -6533,7 +6840,7 @@ fn drop_target_key(t: DropTarget) -> (u8, usize) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockerTarget {
     Cons(usize, ConsStatus),
     Bound(usize, BoundStatus),
@@ -6544,6 +6851,223 @@ fn blocker_index_key(b: BlockerTarget) -> (u8, usize) {
         BlockerTarget::Cons(i, _) => (0, i),
         BlockerTarget::Bound(i, _) => (1, i),
     }
+}
+
+/// Slot of a row (`0..m`) or bound (`m..m + n`).
+fn blocker_slot(b: BlockerTarget, m: usize) -> usize {
+    match b {
+        BlockerTarget::Cons(i, _) => i,
+        BlockerTarget::Bound(i, _) => m + i,
+    }
+}
+
+/// What to do about a slot that was dropped for its multiplier and blocks the
+/// very next step.
+///
+/// In exact arithmetic it cannot: the step descends, and descent leaves a row
+/// whose multiplier has the wrong sign on its feasible side. So one of the two
+/// numbers is round-off, and going by both dropped and re-added the row at
+/// `α = 0` until `max_iter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reblock {
+    /// The rate is: the row is a combination of the active ones, or the step
+    /// is too short to violate it. It stays out.
+    HoldOut,
+    /// The multiplier is: the row goes back, and stays until `x` moves.
+    PutBack,
+}
+
+fn judge_reblock(qp: &QpProblem, slot: usize, rate: Number, p_inf: Number, cap: Number) -> Reblock {
+    let at = if slot < qp.m {
+        [qp.bl[slot], qp.bu[slot]]
+    } else {
+        [qp.xl[slot - qp.m], qp.xu[slot - qp.m]]
+    };
+    let size = at
+        .iter()
+        .filter(|v| v.abs() < NLP_UPPER_BOUND_INF)
+        .fold(1.0_f64, |a, v| a.max(v.abs()));
+    if rate <= TABU_DRIFT_REL * p_inf || rate * cap <= ROUND_OFF_RATE * size {
+        Reblock::HoldOut
+    } else {
+        Reblock::PutBack
+    }
+}
+
+/// Whether the ratio test has to look again with a lower rate threshold, and
+/// which: `feas_tol / α` for a step longer than 1.
+///
+/// The test leaves out rows whose rate is below `rate_tol = feas_tol`, because
+/// they move less than `feas_tol`. That holds up to `α = 1`. A δ-shifted step
+/// is short and is taken `α` times (see [`model_step_cap`]): at `α = 2e7`, an
+/// elastic slack with a rate of `1.1e-11` went `2.4e-4` through its bound, was
+/// snapped back when it next blocked, and took `x` off a row nothing then
+/// restored. The feasibility phase stopped there and called a feasible QP
+/// `Infeasible`.
+fn long_step_rate_tol(alpha: Number, rate_tol: Number, feas_tol: Number) -> Option<Number> {
+    (alpha.is_finite() && alpha * rate_tol > feas_tol).then(|| feas_tol / alpha)
+}
+
+/// Whether the wrong-sign multiplier of a slot [`judge_reblock`] put back is
+/// small enough, next to the others, to be what it was judged to be.
+fn withheld_is_round_off(withheld: Number, lambda: &[Number]) -> bool {
+    withheld <= Number::EPSILON.sqrt() * (1.0 + step_inf_norm(lambda))
+}
+
+/// The rows the ratio test holds back: those pruned as dependent, while their
+/// rate is round-off, and the one [`judge_reblock`] keeps out of this step.
+#[derive(Clone, Copy)]
+struct Tabu<'a> {
+    bounds: &'a [bool],
+    cons: &'a [bool],
+    p_inf: Number,
+    held_out: Option<usize>,
+}
+
+/// The first bound the step `x + αp`, `α ≤ cap`, runs into, for the loops
+/// whose only blockers are bounds.
+fn first_bound_hit(
+    qp: &QpProblem,
+    working: &WorkingSet,
+    x: &[Number],
+    p: &[Number],
+    cap: Number,
+    feas_tol: Number,
+) -> (Number, Option<(usize, BoundStatus)>) {
+    let scan = |rate_tol: Number| {
+        let mut hit = (cap, None);
+        for i in (0..qp.n).filter(|&i| !working.bounds[i].is_active()) {
+            let (room, side) = if p[i] < -rate_tol && qp.xl[i] > NLP_LOWER_BOUND_INF {
+                (x[i] - qp.xl[i], BoundStatus::AtLower)
+            } else if p[i] > rate_tol && qp.xu[i] < NLP_UPPER_BOUND_INF {
+                (qp.xu[i] - x[i], BoundStatus::AtUpper)
+            } else {
+                continue;
+            };
+            let r = room / p[i].abs();
+            if r < hit.0 {
+                hit = (r, Some((i, side)));
+            }
+        }
+        hit
+    };
+    let hit = scan(feas_tol);
+    if hit.0 == Number::INFINITY {
+        return scan(ray_rate_tol(p, feas_tol));
+    }
+    long_step_rate_tol(hit.0, feas_tol, feas_tol).map_or(hit, scan)
+}
+
+/// The rate above which a row or bound blocks a step without end.
+///
+/// Per unit of `p`, since a ray has no length, and no looser than `1e-9`,
+/// since along a ray no rate is too slow to matter. At the SQP's `feas_tol` of
+/// `1e-3`, QPs with every variable in `[−1, 1]` were `Unbounded`.
+fn ray_rate_tol(p: &[Number], feas_tol: Number) -> Number {
+    feas_tol.min(1e-9) * step_inf_norm(p)
+}
+
+/// The ratio-test candidates along `p` at [`ray_rate_tol`] instead of the
+/// absolute `feas_tol`. Called only when the absolute test found no blocker and
+/// the F2 recession-ray certificate is about to fire (a step that would not
+/// certify is left exactly as it was).
+///
+/// A ray is a direction, so whether anything blocks it cannot depend on how
+/// long `p` happens to be. The absolute filter makes it depend on exactly
+/// that: gh#1023's LP reached a vertex (67 active rows, `n = 67`) whose step
+/// was a `1.9e-8` drift correction in the epigraph variable, every row's
+/// `a·p` sat below `1e-9` (the largest `2.1e-11`, i.e. `1.1e-3` per unit of
+/// `p`), the candidate list came back empty, and an LP with a finite optimum
+/// was certified `Unbounded`.
+///
+/// `tabu` carries the loop's rank-tabu flags, so the same drift-band
+/// suppression applies.
+#[allow(clippy::too_many_arguments)]
+fn direction_scaled_blockers(
+    qp: &QpProblem,
+    working: &WorkingSet,
+    x: &[Number],
+    ax: &[Number],
+    p: &[Number],
+    ap: &[Number],
+    tabu: Option<Tabu>,
+    feas_tol: Number,
+) -> Vec<(BlockerTarget, Number, Number)> {
+    let tol = ray_rate_tol(p, feas_tol);
+    blockers_above(qp, working, x, ax, p, ap, tabu, tol)
+}
+
+/// Every inactive row and bound that `p` approaches at a rate above `tol`, as
+/// `(target, ratio, rate)`, but for those the rank-tabu holds back.
+///
+/// The tabu is rate-aware: a row pruned as linearly dependent has true
+/// `a·p = 0`, so it is suppressed only while its rate stays in the drift band
+/// (`|a·p| ≤ TABU_DRIFT_REL·‖p‖`). Once the active set has evolved and the row
+/// carries an O(1) rate it is a genuine blocker, and the step has to stop at
+/// it (otherwise ‖p‖ overshoots to ~1e14).
+///
+/// An inactive equality row is one a prune or the start called dependent, so
+/// it answers to the same band. Outside it the row was not, and the step must
+/// not leave it: skipped, as it used to be, nothing ever brought it back, and
+/// a phase-1 ended `Optimal` 2 away from its own row.
+#[allow(clippy::too_many_arguments)]
+fn blockers_above(
+    qp: &QpProblem,
+    working: &WorkingSet,
+    x: &[Number],
+    ax: &[Number],
+    p: &[Number],
+    ap: &[Number],
+    tabu: Option<Tabu>,
+    tol: Number,
+) -> Vec<(BlockerTarget, Number, Number)> {
+    let mut candidates = Vec::new();
+    let in_drift_band = |slot: usize, rate: Number| {
+        tabu.is_some_and(|t| {
+            let flag = if slot < qp.m {
+                t.cons[slot]
+            } else {
+                t.bounds[slot - qp.m]
+            };
+            t.held_out == Some(slot)
+                || (flag && rate.abs() <= (TABU_DRIFT_REL * t.p_inf).max(ROUND_OFF_RATE))
+        })
+    };
+    for i in 0..qp.n {
+        if working.bounds[i].is_active() || in_drift_band(qp.m + i, p[i]) {
+            continue;
+        }
+        if p[i] < -tol && qp.xl[i] > NLP_LOWER_BOUND_INF {
+            let r = (x[i] - qp.xl[i]) / -p[i];
+            candidates.push((BlockerTarget::Bound(i, BoundStatus::AtLower), r, p[i].abs()));
+        }
+        if p[i] > tol && qp.xu[i] < NLP_UPPER_BOUND_INF {
+            let r = (qp.xu[i] - x[i]) / p[i];
+            candidates.push((BlockerTarget::Bound(i, BoundStatus::AtUpper), r, p[i].abs()));
+        }
+    }
+    for i in 0..qp.m {
+        if working.constraints[i].is_active() || in_drift_band(i, ap[i]) {
+            continue;
+        }
+        if qp.bl[i] == qp.bu[i] {
+            let band = tabu.map_or(0.0, |t| TABU_DRIFT_REL * t.p_inf);
+            if ap[i].abs() > tol.max(band) {
+                let r = ((qp.bl[i] - ax[i]) / ap[i]).max(0.0);
+                candidates.push((BlockerTarget::Cons(i, ConsStatus::Equality), r, ap[i].abs()));
+            }
+            continue;
+        }
+        if ap[i] < -tol && qp.bl[i] > NLP_LOWER_BOUND_INF {
+            let r = (ax[i] - qp.bl[i]) / -ap[i];
+            candidates.push((BlockerTarget::Cons(i, ConsStatus::AtLower), r, ap[i].abs()));
+        }
+        if ap[i] > tol && qp.bu[i] < NLP_UPPER_BOUND_INF {
+            let r = (qp.bu[i] - ax[i]) / ap[i];
+            candidates.push((BlockerTarget::Cons(i, ConsStatus::AtUpper), r, ap[i].abs()));
+        }
+    }
+    candidates
 }
 
 /// Pick a blocking direction from the ratio-test candidate list.
@@ -6576,76 +7100,6 @@ fn blocker_index_key(b: BlockerTarget) -> (u8, usize) {
 /// candidate, ensuring strictly positive step length even at
 /// degenerate vertices where multiple constraints have α = 0
 /// under the strict ratio test.
-/// The ratio-test candidates along `p`, with the rate threshold taken
-/// relative to the direction's own length — `feas_tol · ‖p‖∞` instead of the
-/// absolute `feas_tol`. Called only when the absolute test found no blocker
-/// and the F2 recession-ray certificate is about to fire (a step that would
-/// not certify is left exactly as it was), and only for `‖p‖∞ < 1`
-/// (above that the absolute threshold is the looser one already applied).
-///
-/// A ray is a direction, so whether anything blocks it cannot depend on how
-/// long `p` happens to be. The absolute filter makes it depend on exactly
-/// that: gh#1023's LP reached a vertex (67 active rows, `n = 67`) whose step
-/// was a `1.9e-8` drift correction in the epigraph variable, every row's
-/// `a·p` sat below `1e-9` (the largest `2.1e-11`, i.e. `1.1e-3` per unit of
-/// `p`), the candidate list came back empty, and an LP with a finite optimum
-/// was certified `Unbounded`.
-///
-/// `tabu` carries `solve_general`'s rank-tabu flags and `‖p‖∞` so the same
-/// drift-band suppression applies; the Schur path has none.
-#[allow(clippy::too_many_arguments)]
-fn direction_scaled_blockers(
-    qp: &QpProblem,
-    working: &WorkingSet,
-    x: &[Number],
-    ax: &[Number],
-    p: &[Number],
-    ap: &[Number],
-    tabu: Option<(&[bool], &[bool], Number)>,
-    feas_tol: Number,
-) -> Vec<(BlockerTarget, Number, Number)> {
-    let p_scale = p.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    let mut candidates = Vec::new();
-    if !(p_scale > 0.0 && p_scale < 1.0) {
-        return candidates;
-    }
-    let tol = feas_tol * p_scale;
-    let in_drift_band = |flags: Option<&[bool]>, i: usize, rate: Number| match (flags, tabu) {
-        (Some(f), Some((_, _, p_inf))) => f[i] && rate.abs() <= TABU_DRIFT_REL * p_inf,
-        _ => false,
-    };
-    for i in 0..qp.n {
-        if working.bounds[i].is_active() || in_drift_band(tabu.map(|t| t.0), i, p[i]) {
-            continue;
-        }
-        if p[i] < -tol && qp.xl[i] > NLP_LOWER_BOUND_INF {
-            let r = (x[i] - qp.xl[i]) / -p[i];
-            candidates.push((BlockerTarget::Bound(i, BoundStatus::AtLower), r, p[i].abs()));
-        }
-        if p[i] > tol && qp.xu[i] < NLP_UPPER_BOUND_INF {
-            let r = (qp.xu[i] - x[i]) / p[i];
-            candidates.push((BlockerTarget::Bound(i, BoundStatus::AtUpper), r, p[i].abs()));
-        }
-    }
-    for i in 0..qp.m {
-        if working.constraints[i].is_active()
-            || qp.bl[i] == qp.bu[i]
-            || in_drift_band(tabu.map(|t| t.1), i, ap[i])
-        {
-            continue;
-        }
-        if ap[i] < -tol && qp.bl[i] > NLP_LOWER_BOUND_INF {
-            let r = (ax[i] - qp.bl[i]) / -ap[i];
-            candidates.push((BlockerTarget::Cons(i, ConsStatus::AtLower), r, ap[i].abs()));
-        }
-        if ap[i] > tol && qp.bu[i] < NLP_UPPER_BOUND_INF {
-            let r = (qp.bu[i] - ax[i]) / ap[i];
-            candidates.push((BlockerTarget::Cons(i, ConsStatus::AtUpper), r, ap[i].abs()));
-        }
-    }
-    candidates
-}
-
 fn select_blocker(
     candidates: &[(BlockerTarget, f64, f64)],
     opts: &QpOptions,
@@ -6795,7 +7249,7 @@ impl QpSolver for ParametricActiveSetSolver {
         // directly, which is what stops an escape from recursing into another
         // escape (gh #848).
         let out = self
-            .solve_scoped(qp, ws, opts)
+            .solve_on_either_path(qp, ws, opts)
             .and_then(|sol| self.escape_negative_curvature(qp, sol, opts));
         soften_deadline(qp, ws.map(|w| w.x.as_slice()), out)
     }
@@ -6895,7 +7349,72 @@ fn soften_deadline(
     }
 }
 
+/// Largest `n + m` for which a failed solve is tried again on the other
+/// linear-algebra path. Its passes are counted in milliseconds up to here;
+/// far above, the refactor path can take minutes, and a caller told `MaxIter`
+/// has a faster engine to turn to.
+const OTHER_PATH_MAX_DIM: usize = 1000;
+
+/// Iterations per variable and row that a pass which does not cycle stays
+/// under: the budget the convex driver gives one by default.
+const AMPLE_ITERS_PER_DIM: usize = 10;
+
 impl ParametricActiveSetSolver {
+    /// [`Self::solve_scoped`], and once more on the other linear-algebra path
+    /// (`use_schur_updates` flipped) if it gave up.
+    ///
+    /// What makes a pass cycle at a degenerate vertex is the round-off of its
+    /// own factors, and the two paths do not share it: on random QPs with
+    /// dependent rows, each failed on about one in a thousand, and hardly ever
+    /// on the same one. The second answer passes the same tests as any other.
+    ///
+    /// Not after a budget the caller set ran out: a deadline, a `max_iter` too
+    /// small to tell a cycle by, or `max_stall_iters`, which asks for an early
+    /// failure.
+    fn solve_on_either_path(
+        &mut self,
+        qp: &QpProblem,
+        ws: Option<&QpWarmStart>,
+        opts: &QpOptions,
+    ) -> Result<QpSolution, QpError> {
+        let first = self.solve_scoped(qp, ws, opts);
+        let gave_up = match &first {
+            Ok(sol) => {
+                sol.status == QpStatus::MaxIter
+                    && opts.max_iter as usize >= AMPLE_ITERS_PER_DIM * (qp.n + qp.m)
+            }
+            Err(e) => e.is_recoverable_factorization_failure(),
+        };
+        if !gave_up || opts.max_stall_iters.is_some() || qp.n + qp.m > OTHER_PATH_MAX_DIM {
+            return first;
+        }
+        // Out of time between the two: the first pass's point, as cut off.
+        let cut_off = |first: Result<QpSolution, QpError>| match first {
+            Ok(mut sol) => {
+                sol.status = crate::deadline::cut_off_status();
+                Ok(sol)
+            }
+            Err(_) => Err(QpError::DeadlineExpired),
+        };
+        if crate::deadline::expired() {
+            return cut_off(first);
+        }
+        let other = QpOptions {
+            use_schur_updates: !opts.use_schur_updates,
+            ..opts.clone()
+        };
+        match (self.solve_scoped(qp, ws, &other), first) {
+            (Ok(mut sol), first) if sol.status != QpStatus::MaxIter => {
+                if let Ok(first) = &first {
+                    sol.stats.add_work(&first.stats);
+                }
+                Ok(sol)
+            }
+            (_, first) if crate::deadline::expired() => cut_off(first),
+            (_, first) => first,
+        }
+    }
+
     fn solve_scoped(
         &mut self,
         qp: &QpProblem,
@@ -8235,18 +8754,19 @@ fn ray_is_unbounded_descent(
 /// which is what an active-set method is supposed to do with it
 /// (Nocedal-Wright §16.5).
 ///
-/// `hx` must be `H·x` at the current iterate and `p` the direction just
-/// solved for; `delta` is the shift that produced it. `delta == 0`
-/// returns 1.0 without touching the data, so every non-shifted solve
-/// keeps bit-identical behaviour.
+/// `hx` must be `H·x` at the current iterate, `p` the direction just solved
+/// for and `slope` its slope from [`judge_step`]. `no_newton_step` says that a
+/// shift or a bad factor produced it. Any other step gets 1.0 without a look
+/// at the data.
 fn model_step_cap(
     h: &pounce_linalg::triplet::SymTMatrix,
     g: &[Number],
     hx: &[Number],
     p: &[Number],
-    delta: Number,
+    slope: Number,
+    no_newton_step: bool,
 ) -> Number {
-    if delta <= 0.0 {
+    if !no_newton_step {
         return 1.0;
     }
 
@@ -8267,11 +8787,6 @@ fn model_step_cap(
     }
 
     let curv: Number = p.iter().zip(hp.iter()).map(|(pi, hpi)| pi * hpi).sum();
-    let slope: Number = p
-        .iter()
-        .zip(hx.iter().zip(g.iter()))
-        .map(|(pi, (hxi, gi))| pi * (hxi + gi))
-        .sum();
 
     // Relative floor on the curvature. `pᵀHp` below the round-off level
     // of its own accumulation is zero, not a tiny positive number —
@@ -8281,7 +8796,7 @@ fn model_step_cap(
     let p_sq: Number = p.iter().map(|v| v * v).sum();
     if curv > 1e-12 * h_scale * p_sq {
         (-slope / curv).max(1.0)
-    } else if slope < -1e-12 * slope_scale(p_sq, hx, g) {
+    } else if slope < -FLAT_SLOPE * slope_scale(p_sq, hx, g) {
         // A successful shifted factorization has `pᵀ(H + δI)p > 0`, hence
         // `pᵀr = −(pᵀHp + δ‖p‖²) < 0`: descent is structural here, and the
         // test only guards against a direction corrupted by round-off.
@@ -8322,11 +8837,264 @@ fn model_step_cap(
     }
 }
 
+/// What a computed step is, judged from the KKT system it solves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepKind {
+    /// A descent direction.
+    Descent,
+    /// Round-off: the point is stationary for this working set.
+    RoundOff,
+    /// No solution of the system a correct factor gives: the active rows are
+    /// dependent, or the Hessian is singular on their null space and no shift
+    /// said so.
+    BadFactor,
+}
+
+/// Drop the inequality rows and bounds that `x` is not on, and count them.
+///
+/// Dependent rows can contradict each other, and a projection onto all of them
+/// then misses some. Left in the set, a bound at 1 kept its multiplier at
+/// `x = 0`, and that was reported as `Optimal`.
+fn release_missed_slots(
+    qp: &QpProblem,
+    x: &[Number],
+    working: &mut WorkingSet,
+    feas_tol: Number,
+) -> u32 {
+    let misses = |v: Number, at: Number| {
+        (v - at).abs() > feas_tol.max(Number::EPSILON.sqrt() * (1.0 + at.abs()))
+    };
+    let mut released = 0;
+    for j in 0..qp.n {
+        let off = match working.bounds[j] {
+            BoundStatus::AtLower => misses(x[j], qp.xl[j]),
+            BoundStatus::AtUpper => misses(x[j], qp.xu[j]),
+            BoundStatus::Fixed | BoundStatus::Inactive => false,
+        };
+        if off {
+            working.bounds[j] = BoundStatus::Inactive;
+            released += 1;
+        }
+    }
+    let ax = a_times_x(qp.a, x, qp.m);
+    for i in 0..qp.m {
+        let off = match working.constraints[i] {
+            ConsStatus::AtLower => misses(ax[i], qp.bl[i]),
+            ConsStatus::AtUpper => misses(ax[i], qp.bu[i]),
+            ConsStatus::Equality | ConsStatus::Inactive => false,
+        };
+        if off {
+            working.constraints[i] = ConsStatus::Inactive;
+            released += 1;
+        }
+    }
+    released
+}
+
+/// Whether `p` moves along every active row and bound, to well past the
+/// accuracy of a solve. With `n` of them active, such a `p ≠ 0` is a proof that
+/// they are dependent, and no round-off: that would show in the rows as much
+/// as in `p`.
+fn is_null_vector(qp: &QpProblem, working: &WorkingSet, p: &[Number], ap: &[Number]) -> bool {
+    const REL: Number = 1e-8;
+    let p_inf = step_inf_norm(p);
+    // `|A||p|`: what each row's rate `a·p` cancels from.
+    let mut scales = vec![0.0; qp.m];
+    let (ir, jc, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
+    for k in 0..av.len() {
+        scales[(ir[k] - 1) as usize] += (av[k] * p[(jc[k] - 1) as usize]).abs();
+    }
+    p_inf > 0.0
+        && (0..qp.n).all(|j| !working.bounds[j].is_active() || p[j].abs() <= REL * p_inf)
+        && (0..qp.m).all(|i| !working.constraints[i].is_active() || ap[i].abs() <= REL * scales[i])
+}
+
+/// Whether the shift `delta` may have made of `p` a recession ray and a Newton
+/// step in one, as [`recession_ray`] can tell apart: the model is flat along
+/// `p`, and nothing blocks it but for round-off.
+fn may_contain_a_ray(
+    p: &[Number],
+    delta: Number,
+    hx: &[Number],
+    g: &[Number],
+    candidates: &[(BlockerTarget, Number, Number)],
+) -> bool {
+    let p_inf = step_inf_norm(p);
+    delta > 0.0
+        && shift_hides_gradient(p_inf, delta, hx, g)
+        && candidates.iter().all(|c| c.2 <= 1e-6 * p_inf)
+}
+
+/// `[δp; 0]`: solved for on the factor that gave `p`, it gives `p` without what
+/// has curvature.
+///
+/// `p` is `gradient / δ` where the model is flat and an ordinary step where it
+/// is not. A solve more multiplies the latter by `δ / (curvature + δ)`. Left
+/// in, it was `1e-8` of `p` and enough to "leave" a row or a bound, and an
+/// unbounded QP took steps of `1e8` until `max_iter`.
+fn ray_refinement_rhs(p: &[Number], delta: Number, skip: Option<(usize, usize)>) -> Vec<Number> {
+    let shifted = |i: &usize| !skip.is_some_and(|(s, e)| (s..e).contains(i));
+    (0..p.len())
+        .map(|i| if shifted(&i) { delta * p[i] } else { 0.0 })
+        .collect()
+}
+
+/// Whether the ray `p` stays on every active row and bound.
+///
+/// Unlike in [`is_null_vector`], the scale is that of the whole ray: a row whose
+/// own variables all stand still but for round-off is kept.
+fn ray_keeps_active_rows(
+    qp: &QpProblem,
+    working: &WorkingSet,
+    p: &[Number],
+    ap: &[Number],
+) -> bool {
+    let tol = 1e-8 * step_inf_norm(p);
+    let mut largest = vec![0.0_f64; qp.m];
+    for (&i, a) in qp.a.irows().iter().zip(qp.a.values()) {
+        let row = &mut largest[(i - 1) as usize];
+        *row = row.max(a.abs());
+    }
+    (0..qp.n).all(|j| !working.bounds[j].is_active() || p[j].abs() <= tol)
+        && (0..qp.m).all(|i| !working.constraints[i].is_active() || ap[i].abs() <= tol * largest[i])
+}
+
+/// `d` at length 1 if the QP is unbounded along it from `x`.
+fn recession_ray(
+    qp: &QpProblem,
+    working: &WorkingSet,
+    x: &[Number],
+    ax: &[Number],
+    d: &[Number],
+    tabu: Tabu,
+    feas_tol: Number,
+) -> Option<Vec<Number>> {
+    let len = step_inf_norm(d);
+    let round_off = ray_rate_tol(d, feas_tol);
+    let moves = |v: Number| v.abs() > round_off;
+    // Descent is judged against the costs of what moves: next to the elastic
+    // phases' penalties of 1e6 and more, on slacks that stand still, a slope of
+    // 1 passed for flat.
+    let g: Vec<Number> = d
+        .iter()
+        .zip(qp.g)
+        .map(|(&v, &g)| if moves(v) { g } else { 0.0 })
+        .collect();
+    let d: Vec<Number> = d
+        .iter()
+        .map(|&v| if moves(v) { v / len } else { 0.0 })
+        .collect();
+    let ad = a_times_x(qp.a, &d, qp.m);
+    let tabu = Tabu { p_inf: 1.0, ..tabu };
+    (ray_is_unbounded_descent(qp.h, &g, x, &d)
+        && ray_keeps_active_rows(qp, working, &d, &ad)
+        && direction_scaled_blockers(qp, working, x, ax, &d, &ad, Some(tabu), feas_tol).is_empty())
+    .then_some(d)
+}
+
+/// Whether a step within `opt_tol` is that short only because of the shift.
+///
+/// A shifted step is about `(reduced gradient) / δ`. At `δ = 1e12`, which only
+/// dependent rows ask for, a reduced gradient of 3 gave `‖p‖ = 3e-12`, and the
+/// drop test read multipliers that belonged to no stationary point.
+fn shift_hides_gradient(p_inf: Number, delta: Number, hx: &[Number], g: &[Number]) -> bool {
+    let r_inf = hx
+        .iter()
+        .zip(g)
+        .fold(0.0_f64, |a, (h, g)| a.max((h + g).abs()));
+    p_inf * delta > Number::EPSILON.sqrt() * (1.0 + r_inf)
+}
+
+/// The cosine between a shifted step and the gradient below which the model is
+/// flat along the step. [`judge_step`] and [`model_step_cap`] have to share it:
+/// a step that is descent for the one and flat for the other is taken at unit
+/// length, `1e-4` at a time, until `max_iter`. An LP whose cost was parallel to
+/// its one row but for `1e-12` did that.
+const FLAT_SLOPE: Number = 1e-12;
+
+/// Judge the step `p`, and give the objective's slope along it.
+///
+/// `‖p‖∞ ≤ opt_tol` alone cannot say that a point is stationary. A shifted
+/// step is about `(reduced gradient) / δ`, so at `δ = 1e-8` a reduced gradient
+/// of `1e-17` still gives `‖p‖ = 1e-9`, and the loop took that same step until
+/// `max_iter`. At a vertex, where the active rows leave nothing free, `p` is
+/// zero in exact arithmetic and round-off in fact; with the elastic phase's
+/// `1e6` multipliers it was `8e-9`, and "blocked" on rows the vertex already
+/// implies, which entered and left the working set for the rest of the budget.
+///
+/// `lambda` is the multipliers solved for along with `p`, rows then bounds;
+/// entries of inactive ones are ignored. They correct the slope: `p` misses
+/// the active rows by round-off, which `λ = 1e6` makes larger than the slope
+/// itself.
+fn judge_step(
+    qp: &QpProblem,
+    working: &WorkingSet,
+    hx: &[Number],
+    p: &[Number],
+    lambda: &[Number],
+    delta: Number,
+    stabilized: Option<(usize, usize)>,
+) -> (StepKind, Number) {
+    let (rows, bounds) = lambda.split_at(qp.m);
+    let mut slope = CompensatedSum::default();
+    let (mut p_sq, mut r_sq, mut shifted) = (0.0, 0.0, 0.0);
+    for j in 0..qp.n {
+        let r = hx[j] + qp.g[j];
+        slope.add_product(p[j], r);
+        if working.bounds[j].is_active() {
+            slope.add_product(p[j], bounds[j]);
+        }
+        p_sq += p[j] * p[j];
+        r_sq += r * r;
+        // The shift skips a stabilized subproblem's residual columns (gh#1344).
+        if !stabilized.is_some_and(|(s, e)| (s..e).contains(&j)) {
+            shifted += delta * p[j] * p[j];
+        }
+    }
+    let ap = a_times_x(qp.a, p, qp.m);
+    for i in (0..qp.m).filter(|&i| working.constraints[i].is_active()) {
+        slope.add_product(rows[i], ap[i]);
+    }
+    // `pᵀ(H + δI)p`, positive for any step off a factor of the right inertia.
+    let (mut curvature, mut terms) = (CompensatedSum::default(), shifted);
+    curvature.add(shifted);
+    let (ir, jc, hv) = (qp.h.irows(), qp.h.jcols(), qp.h.values());
+    for k in 0..hv.len() {
+        let twice = if ir[k] == jc[k] { 1.0 } else { 2.0 };
+        let t = twice * hv[k] * p[(ir[k] - 1) as usize] * p[(jc[k] - 1) as usize];
+        curvature.add(t);
+        terms += t.abs();
+    }
+
+    let round_off = 64.0 * Number::EPSILON;
+    let slope = slope.value();
+    let kind = if delta > 0.0 && slope.abs() <= FLAT_SLOPE * (p_sq * r_sq).sqrt() {
+        StepKind::RoundOff
+    } else if active_slot_count(working) >= qp.n {
+        if delta > 0.0 || is_null_vector(qp, working, p, &ap) {
+            StepKind::BadFactor
+        } else {
+            StepKind::RoundOff
+        }
+    } else if curvature.value() <= round_off * terms
+        || (delta == 0.0 && curvature.value() < -0.5 * slope)
+    {
+        // Along an unshifted step the two are equal and opposite. They are not
+        // when a pivot that is zero came out as round-off of the right sign:
+        // the "Newton step" was then 1e18 along a ray, and an unbounded QP
+        // `Optimal` at its end.
+        StepKind::BadFactor
+    } else {
+        StepKind::Descent
+    };
+    (kind, slope)
+}
+
 /// Round-off scale of the `pᵀ(Hx + g)` accumulation in [`model_step_cap`]:
 /// `‖p‖·‖Hx + g‖`, the Cauchy-Schwarz bound on the inner product itself.
 ///
 /// Returning the bound rather than the accumulated `Σ|pᵢrᵢ|` keeps the test a
-/// pure cosine threshold — `slope/(‖p‖‖r‖) < -1e-12` — so it is invariant to
+/// pure cosine threshold, `slope/(‖p‖‖r‖) < -FLAT_SLOPE`, so it is invariant to
 /// how `p` is scaled, which the shifted solve does not control.
 fn slope_scale(p_sq: Number, hx: &[Number], g: &[Number]) -> Number {
     let r_sq: Number = hx

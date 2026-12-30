@@ -113,6 +113,21 @@ changes.
   of the `pounce-qp` crate, and the step QPs of `algorithm=active-set-sqp`,
   crossover and `ipm_sqp_handover`, where a wrong step can stall the solve.
   Those, and `solver_selection=qp-active-set`, check their own final answer.
+- The active-set QP solver no longer gives up on small QPs with linearly
+  dependent constraints. It dropped and took back the same constraints until
+  its iteration limit, failed with `inertia control exhausted 12 shifts`, or
+  called a feasible QP `Infeasible`. That was about 1 in 1,600 of the random
+  small QPs we tried and is now none of 82,000; on a harder set it was 1 in
+  200, now none of 8,200. Unbounded QPs were missed more often, 4% of the time,
+  and are now 1.3%; none is reported `Optimal` any more. A QP that one of the
+  solver's two ways of updating its factors cannot finish is tried on the
+  other, up to 1,000 variables and constraints. This affects the same callers
+  as the entry above.
+- The active-set QP solver no longer gives up on a QP whose objective gains
+  more than `1e6` per unit of constraint violation, such as `min −1e8·x` with
+  the row `0.5 ≤ x ≤ 1`.
+- `algorithm=active-set-sqp` recognizes some infeasible models that it ran to
+  its iteration limit on, and solves some models it did not.
 
 ## [0.25.0] - 2026-12-28
 

@@ -3265,3 +3265,45 @@ and an SDP residual of `tol` times that is the error seen.
 No bound in that set may be `optimal` and above the minimum by more than the
 solve can resolve. Withholding `optimal` there would do, as long as the 172
 bounds that are right stay `optimal`.
+
+---
+
+## Active-set QP: a few QPs with dependent rows still end at the iteration limit
+
+*Measured with random QPs of 2 to 30 variables on `pounce-qp`, December 2026,
+after the fix for the cycles on dependent rows. Each QP is solved on both
+linear-algebra paths; the counts are solves.*
+
+### What is wrong
+
+The solver tells dependent rows from independent ones, and round-off from a
+real rate, with thresholds. Where the data put a quantity near one of them, it
+can still take the same few steps until `max_iter`. It reports `MaxIter`, not a
+wrong answer, except where noted.
+
+### How big
+
+| QPs | solves | not decided |
+|---|---|---|
+| feasible, objective of size 1 | 90,200 | 0 |
+| feasible, objective times 1e7, tolerances as the SQP sets them | 23,520 | 4 (the solver before the fix: 62 of 7,400 of them) |
+| infeasible | 1,260 | 2 |
+| infeasible, objective times 1e4 | 600 | 24, and 2 `Optimal` where the rows miss each other by less than the tolerance |
+| unbounded | 7,800 | 102 (before: 316, and 9 `Optimal`) |
+| rows that differ from dependent by 1e-6 to 1e-8 | 14,400 | 2, and 2 `Optimal` accurate to about 1e-3 |
+| rows combining others, each coefficient off by round-off | 4,200 | 12 (before: 37, and errors) |
+
+### What was tried
+
+A second pass on the other linear-algebra path decides most of what the first
+one does not, and is in place. Ignoring a row the rank test dropped while it
+moves by less than `10 * feas_tol` per step was right at `1e-9`. The SQP passes
+up to `1e-3`, and there it let rows be violated, so the floor is now `1e-8`.
+
+### How to tell whether a fix works
+
+`crates/pounce-qp/tests/false_optimum_under_shift.rs` has one QP per rule of
+the step loops and random ones of the first, second, third and fifth kind. All
+must stay green, with fewer undecided than its two bounds allow. Check a new
+threshold at the SQP's tolerances too: three rules that were right at `1e-9`
+were wrong there.
