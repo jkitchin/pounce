@@ -68,6 +68,12 @@ changes.
 - With `sqp_qp_presolve=yes`, crossover and `ipm_sqp_handover` no longer hand
   the active-set run the presolve plan of a first QP whose reduced solve
   failed. The SQP already dropped such a plan between its own step QPs.
+- A `.nl` file with a NaN or an infinity in a branch of an `if-then-else` is
+  read again (gh#1490). Pyomo writes one for
+  `Expr_if(d > 0, n / d, float("nan"))`, and the whole file was refused. The
+  value has no effect while the branch is not taken; where it is taken the
+  evaluation fails, as for the logarithm of a negative number. Anywhere else,
+  a condition included, such a number is still refused.
 
 ## [0.25.0] - 2026-12-28
 

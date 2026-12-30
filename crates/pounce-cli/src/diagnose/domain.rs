@@ -1082,7 +1082,7 @@ pub fn check_nonfinite(
                 Basis::Numerical, Confidence::High,
                 format!("At {}, {label} is non-finite, but no single operator in its expression produced the non-finite value from finite inputs.", pt.label))
             .why(if cleared { CLAMP_CLEARS } else { "A solve started here aborts with Invalid_Number_Detected." })
-            .next("Check the point itself for NaN/Inf entries and the row's linear coefficients for overflow.")
+            .next("Check the point itself for NaN/Inf entries, the row's linear coefficients for overflow, and the row for a NaN/Inf constant in an if-then-else branch that this point takes.")
             .cons(vec![label]),
         );
     }

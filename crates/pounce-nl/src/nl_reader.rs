@@ -2376,6 +2376,10 @@ struct Parser<'a> {
     parse_depth: u32,
     /// Depth at which `parse_expr` refuses (gh#986); see [`parse_depth_limit`].
     max_depth: u32,
+    /// How many `o35` branches (then or else, not the condition) enclose the
+    /// token being read. A non-finite literal is accepted only when this is
+    /// not 0; see [`Parser::numeric_literal`].
+    branch_depth: u32,
 }
 
 /// One pending operator on the streaming recognizer's stack.
@@ -2438,6 +2442,7 @@ impl<'a> Parser<'a> {
             cse_index: std::collections::HashMap::new(),
             parse_depth: 0,
             max_depth: parse_depth_limit(),
+            branch_depth: 0,
         }
     }
 
@@ -2873,10 +2878,7 @@ impl<'a> Parser<'a> {
                     .trim()
                     .parse()
                     .map_err(|e| format!("n value: {e}"))?;
-                // A `nan` literal in the objective body reached the answer
-                // itself: `Objective: nan` under `Solve_Succeeded` and exit
-                // code 0 (gh #847).
-                Ok(Expr::Const(finite_or_err("numeric literal", v)?))
+                Ok(Expr::Const(self.numeric_literal(v)?))
             }
             'v' => {
                 let i: usize = tok[1..]
@@ -3073,8 +3075,10 @@ impl<'a> Parser<'a> {
             // if-then-else: condition, then-value, else-value.
             35 => {
                 let cond = self.parse_expr()?;
+                self.branch_depth += 1;
                 let then_ = self.parse_expr()?;
                 let else_ = self.parse_expr()?;
+                self.branch_depth -= 1;
                 Ok(Expr::Cond {
                     cond: Box::new(cond),
                     then_: Box::new(then_),
@@ -3154,6 +3158,25 @@ impl<'a> Parser<'a> {
             }
             other => Err(format!("unsupported opcode o{other}")),
         }
+    }
+
+    /// Screen an `n` literal of an expression body.
+    ///
+    /// Outside a conditional every literal is evaluated at every point, so a
+    /// non-finite one is refused: a `nan` in the objective reached the answer,
+    /// `Objective: nan` under `Solve_Succeeded` and exit code 0 (gh #847).
+    ///
+    /// Inside an `o35` branch it is kept. Pyomo writes
+    /// `Expr_if(d > 0, n/d, nan)` that way, and the value counts only at a
+    /// point that takes the branch, where it is a failed evaluation like
+    /// `log(-1)` (gh #1490). ASL reads it the same way.
+    fn numeric_literal(&self, v: Number) -> Result<Number, String> {
+        if self.branch_depth > 0 {
+            return Ok(v);
+        }
+        finite_or_err("numeric literal", v).map_err(|e| {
+            format!("{e} (only the branches of an `o35` conditional may hold such a value)")
+        })
     }
 
     /// Parse the two operands of a relational opcode into an
