@@ -23,6 +23,9 @@ import dataclasses
 from typing import Dict, List, Optional, Tuple
 
 BASE_OPTIONS: Dict[str, object] = {
+    # A route falls back to `prod_ineq` where `prod_eq` is refused for having
+    # more equalities than variables; the default would solve that form instead.
+    "overdetermined_fallback": "no",
     "print_level": 0,
     "tol": 1e-8,
     "max_iter": 300,

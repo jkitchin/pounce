@@ -74,6 +74,10 @@ Pounce first runs the standard solve. If it terminates in
 and the result is promoted to `Solve_Succeeded` only if the retry
 succeeds. Otherwise the original status is preserved.
 
+A model with more equality constraints than free variables needs neither option:
+`overdetermined_fallback` (on by default) tries the wrapper, among other things,
+before it refuses with `Not_Enough_Degrees_Of_Freedom`.
+
 Tuning knobs (all default-tuned; rarely need overriding):
 `l1_penalty_init` (1.0), `l1_penalty_max` (1e6),
 `l1_penalty_increase_factor` (8.0), `l1_penalty_max_outer_iter` (8),

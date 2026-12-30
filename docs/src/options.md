@@ -2426,6 +2426,7 @@ overriding:
 |--------------------------------------|---------|------------------------------------------------------------|
 | `l1_exact_penalty_barrier`           | `no`    | Run the ℓ₁-exact penalty-barrier wrapper unconditionally.  |
 | `l1_fallback_on_restoration_failure` | `no`    | Retry with the wrapper only when the standard solve fails. |
+| `overdetermined_fallback`            | `yes`   | Try to solve a model with more equalities than free variables instead of refusing it (see [Running Solves](cli.md#more-equations-than-variables)). |
 | `l1_penalty_init`                    | `1.0`   | Initial penalty weight ρ.                                  |
 | `l1_penalty_max`                     | `1e6`   | Maximum penalty weight before declaring infeasibility.     |
 | `l1_penalty_increase_factor`         | `8.0`   | Multiplier applied to ρ each outer iteration.              |
@@ -2493,7 +2494,7 @@ through `Problem::constraint_expression`.
 | `presolve_redundant_constraint_removal` | `yes`   | Phase 2 — drop linear constraints already implied by current bounds.           |
 | `presolve_linear_eq_reduction`          | `no`    | Phase 6 — eliminate variables determined by linear equality rows (see below).   |
 | `presolve_licq_check`                   | `yes`   | Phase 3 — detect rank-deficient equality blocks before the IPM starts.         |
-| `presolve_licq_action`                  | `warn`  | What to do on degeneracy: `warn` (just report) or `auto_l1` (turn on ℓ₁).      |
+| `presolve_licq_action`                  | `warn`  | What to do on degeneracy: `warn` (just report) or `auto_l1` (solve with the ℓ₁ penalty). |
 | `presolve_warm_z_bounds`                | `yes`   | Phase 4: bound-multiplier hints for bounds Phase 1 tightened (reported, not served). |
 | `presolve_bound_mult_init_val`          | `1.0`   | Value used by Phase 4 for those warm-start hints.                              |
 | `presolve_max_passes`                   | `3`     | Fixed-point iteration cap across the bound-tightening passes.                  |

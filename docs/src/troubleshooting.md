@@ -256,6 +256,10 @@ fails:
 pounce problem.nl l1_fallback_on_restoration_failure=yes
 ```
 
+A model with more equality constraints than free variables gets the wrapper
+without either option; see
+[More equations than variables](cli.md#more-equations-than-variables).
+
 This is the recipe for problems with rank-deficient constraints,
 ill-defined bounds at the starting point, or pathological LICQ
 violations — anywhere the filter's history rules out feasibility

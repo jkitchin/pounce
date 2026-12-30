@@ -2983,6 +2983,12 @@ pub fn register_all_upstream_options(r: &RegisteredOptions) -> Result<(), Solver
         "When set, optimize_tnlp first runs the standard solve. If it terminates in Restoration_Failed / Infeasible_Problem_Detected / Solved_To_Acceptable_Level / Maximum_Iterations_Exceeded / Not_Enough_Degrees_Of_Freedom, the wrapper is enabled and the solve is repeated. The retry's status replaces the original ONLY if the retry returns Solve_Succeeded (promotion); otherwise the original status is returned. NOTE: the user TNLP's finalize_solution is called once per attempt, so when the retry doesn't promote the user's captured fields hold the retry's iterate (the ℓ₁-best least-infeasible point) even though the returned status is the original's — pounce#10 Phase-4 note.",
     )?;
     r.add_bool_option(
+        "overdetermined_fallback",
+        "Try to solve a model with more equality constraints than free variables instead of refusing it.",
+        true,
+        "The iteration cannot start on such a model as written, and Ipopt stops with Not_Enough_Degrees_Of_Freedom. That count does not say the equations disagree: some may repeat others, or a nonlinear system may be written with more of them than it needs. When set, POUNCE tries, in this order: (1) dropping linear rows that presolve proves redundant; (2) the l1 exact penalty (see l1_exact_penalty_barrier); (3) solving with each equality widened to a range of 5e-7 either side, relative to a right-hand side above 1, or half of acceptable_tol if that is less. An answer is kept only if it satisfies the constraints as written: to tol for Solve_Succeeded, to acceptable_tol for Solved_To_Acceptable_Level, which is what (3) usually earns. If none does, the exit is Not_Enough_Degrees_Of_Freedom as before, with no answer; it does not mean the model is infeasible, and it comes only after the attempts, which count against max_wall_time. A warning in the output and the JSON report names the step that answered. Not used when the solve feeds a sensitivity or reduced-Hessian computation, under the debugger, or inside the complementarity driver, all of which need the model's own equations. Set to no for Ipopt's behavior.",
+    )?;
+    r.add_bool_option(
         "mu_strategy_fallback",
         "Auto-retry with the opposite mu_strategy when the standard solve stalls short of optimal.",
         true,

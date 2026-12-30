@@ -405,4 +405,8 @@ impl TNLP for UnitsTnlp {
     fn presolve_infeasibility_proof(&self) -> Option<InfeasibilityProof> {
         self.inner.borrow().presolve_infeasibility_proof()
     }
+
+    fn presolve_requests_l1_penalty(&self) -> bool {
+        self.inner.borrow().presolve_requests_l1_penalty()
+    }
 }

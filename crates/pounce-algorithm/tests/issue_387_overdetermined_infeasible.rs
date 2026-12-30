@@ -13,7 +13,8 @@
 //! transformed, no solve runs through the probe). The certification's
 //! fail-closed safety net is inherited wholesale:
 //!
-//! * a *consistent* over-determined system still reports the DOF error, and
+//! * a *consistent* over-determined system still reports the DOF error (unless
+//!   `overdetermined_fallback`, on by default, then solves it), and
 //! * the witness-refutation rule still withdraws the proof whenever a point in
 //!   the declared box genuinely satisfies every row.
 //!
@@ -166,7 +167,20 @@ fn solve(problem: TwoEqualities) -> ApplicationReturnStatus {
 /// dropped both rows at `s = 1e-12` under an absolute tolerance and reported
 /// this infeasible model solved (gh #1197).
 fn solve_with(problem: TwoEqualities, presolve: bool) -> ApplicationReturnStatus {
+    solve_with_fallback(problem, presolve, true)
+}
+
+fn solve_with_fallback(
+    problem: TwoEqualities,
+    presolve: bool,
+    fallback: bool,
+) -> ApplicationReturnStatus {
     let mut app = IpoptApplication::new();
+    if !fallback {
+        app.options_mut()
+            .set_string_value("overdetermined_fallback", "no", true, false)
+            .unwrap();
+    }
     app.options_mut()
         .set_integer_value("print_level", 0, true, false)
         .unwrap();
@@ -234,10 +248,11 @@ fn sub_tolerance_scales_are_certified_too() {
 /// The safety net the flip above must not have cut: a genuinely feasible model
 /// at the same sub-tolerance row scale is still refuted by the witness, so the
 /// DOF error stands. `x == 0.2` with `2x == 0.4` is consistent at `x = 0.2`.
+/// `overdetermined_fallback` is off so that the gate's verdict is what shows.
 #[test]
 fn sub_tolerance_consistent_system_still_reports_dof_error() {
     for presolve in [false, true] {
-        let status = solve_with(TwoEqualities::consistent(1e-12), presolve);
+        let status = solve_with_fallback(TwoEqualities::consistent(1e-12), presolve, false);
         assert!(
             !matches!(status, ApplicationReturnStatus::InfeasibleProblemDetected),
             "presolve={presolve}: `x == 0.2, 2x == 0.4` is consistent; got {status:?}"
@@ -249,9 +264,14 @@ fn sub_tolerance_consistent_system_still_reports_dof_error() {
 }
 
 /// A consistent over-determined system (`x == 0.2`, `2x == 0.4`) is not
-/// infeasible; the structural DOF error must survive the fix.
+/// infeasible. The gate refuses it, and `overdetermined_fallback` solves it.
 #[test]
-fn consistent_equalities_still_report_dof_error() {
-    let status = solve(TwoEqualities::consistent(1.0));
-    assert_eq!(status, ApplicationReturnStatus::NotEnoughDegreesOfFreedom);
+fn consistent_equalities_are_refused_by_the_gate_and_solved_by_the_fallback() {
+    for (fallback, expected) in [
+        (false, ApplicationReturnStatus::NotEnoughDegreesOfFreedom),
+        (true, ApplicationReturnStatus::SolveSucceeded),
+    ] {
+        let status = solve_with_fallback(TwoEqualities::consistent(1.0), false, fallback);
+        assert_eq!(status, expected, "fallback={fallback}");
+    }
 }

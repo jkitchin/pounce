@@ -712,6 +712,10 @@ impl TNLP for IterateCallbackTnlp {
         self.inner.borrow().presolve_infeasibility_proof()
     }
 
+    fn presolve_requests_l1_penalty(&self) -> bool {
+        self.inner.borrow().presolve_requests_l1_penalty()
+    }
+
     fn hessian_from_algebra(&self) -> bool {
         self.inner.borrow().hessian_from_algebra()
     }

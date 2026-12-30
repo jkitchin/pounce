@@ -378,6 +378,10 @@ impl TNLP for WarmInjector {
     fn presolve_infeasibility_proof(&self) -> Option<pounce_nlp::tnlp::InfeasibilityProof> {
         self.inner.borrow().presolve_infeasibility_proof()
     }
+
+    fn presolve_requests_l1_penalty(&self) -> bool {
+        self.inner.borrow().presolve_requests_l1_penalty()
+    }
 }
 
 /// Persistent solve handle over one problem: presolve stays on across

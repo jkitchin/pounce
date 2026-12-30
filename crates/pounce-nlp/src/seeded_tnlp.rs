@@ -148,6 +148,10 @@ impl TNLP for SeededTnlp {
         self.inner.borrow().presolve_infeasibility_proof()
     }
 
+    fn presolve_requests_l1_penalty(&self) -> bool {
+        self.inner.borrow().presolve_requests_l1_penalty()
+    }
+
     fn is_presolve_wrapper(&self) -> bool {
         self.inner.borrow().is_presolve_wrapper()
     }

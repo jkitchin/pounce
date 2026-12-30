@@ -2771,6 +2771,28 @@ fn real_main() -> ExitCode {
         }
     }
 
+    // Under the l1 penalty the converged iterate has the penalty's slacks
+    // after the variables of the model it was given, so every per-variable
+    // capture is too long. AMPL and Pyomo read a `.sol` by position and count:
+    // a 4-variable model came back with 14 values. Before the lifts below,
+    // which assume the length of that model. Nothing else lengthens a capture.
+    if let Some(n) = counting
+        .borrow_mut()
+        .get_nlp_info()
+        .map(|i| i.n.max(0) as usize)
+    {
+        if let Some((x, _)) = nominal_capture.borrow_mut().as_mut() {
+            x.truncate(n);
+        }
+        if let Some((z_l, z_u)) = bound_mult_capture.borrow_mut().as_mut() {
+            z_l.truncate(n);
+            z_u.truncate(n);
+        }
+        if let Some(x) = sens_capture.borrow_mut().as_mut() {
+            x.truncate(n);
+        }
+    }
+
     // Presolve row-dropping: both lambda sources above (`on_converged`
     // and the `CountingTnlp` fallback) sit *outside* presolve, so their
     // `lambda` is in the reduced kept-row space — length `m_out`, not the

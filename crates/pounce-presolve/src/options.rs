@@ -51,7 +51,8 @@ pub struct PresolveOptions {
     /// `presolve_max_passes` — fixed-point iteration cap.
     pub max_passes: Index,
     /// `presolve_licq_action` — what to do on degenerate equality
-    /// rows. Phase 3 honours `auto_l1`; Phase 0 just stores it.
+    /// rows. `auto_l1` asks for the ℓ₁ penalty through
+    /// [`pounce_nlp::tnlp::TNLP::presolve_requests_l1_penalty`].
     pub licq_action: LicqAction,
     /// `presolve_warm_z_bounds` — Phase 4: compute bound-multiplier hints
     /// for variables whose bounds were tightened (reported by

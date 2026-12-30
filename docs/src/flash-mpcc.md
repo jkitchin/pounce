@@ -146,7 +146,8 @@ solve. Here that solve is refused with `Not_Enough_Degrees_Of_Freedom`
 after zero iterations at every temperature: a square flash has no objective
 and no slack, so making both product rows equalities gives six equality rows
 against five variables, and POUNCE refuses that before iteration zero,
-mirroring upstream Ipopt. Gate 0's corpus had an objective and never met
+mirroring upstream Ipopt (the routes set `overdetermined_fallback=no`, which
+keeps it that way). Gate 0's corpus had an objective and never met
 this; every equilibrium-stage model meets it by construction.
 
 The gate is correct and is not worked around — the fix is in the route.
