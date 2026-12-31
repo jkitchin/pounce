@@ -3317,10 +3317,11 @@ at `1e-9` were wrong there.
 ## Active-set SQP: some models take longer since the fix for dependent rows
 
 *Measured against `d48ce2b6`, December 2026, on the 97 Maros-Meszaros QPs whose
-data file is under 1 MB, with 60 s each. `algorithm=active-set-sqp
-solver_selection=nlp` solves 82 of them, 71 before, and
-`solver_selection=qp-active-set` 78, 74 before. None is lost and no objective
-differs, so this is about the exceptions.*
+`.nl` file is under 1 MB, with 300 s each. `algorithm=active-set-sqp
+solver_selection=nlp` solves 92 of them, 78 before, and
+`solver_selection=qp-active-set` 93, 90 before. None is lost and no objective
+differs, so this is about the exceptions: every model that takes over 20% more
+work, but for one that takes a second.*
 
 ### How big
 
@@ -3332,9 +3333,12 @@ differs, so this is about the exceptions.*
 | QGFRDXPN, SQP | 1430 | 2424 | 18 to 39 |
 | QPCBOEI2, SQP | 1097 | 1363 | 4 to 5 |
 | QISRAEL, SQP | 467 | 613 | 1 to 4 |
+| QSCTAP2, SQP | 3227 | 4758 | 66 to 84 |
 | QCAPRI, `qp-active-set` | 7451 | 9694 | 48 to 58 |
+| QFORPLAN, `qp-active-set` | 12365 | 15743 | 75 to 81 |
+| MOSARQP1, `qp-active-set` | 10577 | 13400 | 61 to 103 |
 | `eigmaxa`, SQP | 2167 | 3232 | 2 to 3 |
-| `eigena2`, SQP, `max_iter=300`, fails before and after | 25775 | 118889 | 13 to 100 |
+| `eigena2`, SQP, `max_iter=300`, fails before and after | 25775 | 119217 | 13 to 99 |
 
 Factorizations for the SQP, iterations for `qp-active-set`.
 
@@ -3355,8 +3359,8 @@ down them in up to 1,500 short steps, before and after; now it meets more.
 
 The feasibility phase can also still end with its own active rows met only to a
 few times `feas_tol`, after which the recovery solves it again from cold starts.
-Of 100 NETLIB LPs with a random convex quadratic cost, BOEING2 with one set of
-costs does (2448 factorizations before, 6723 after).
+The NETLIB LP BOEING2 with one random convex quadratic cost does (2448
+factorizations before, 6723 after).
 
 ### How to tell whether a fix works
 
@@ -3381,13 +3385,18 @@ ends there.
 
 ### How big
 
-Two of 97 models, QSCSD1 and QSCSD6. QSCSD1 stops at the right objective with
-an overall error of `6e-10` and one multiplier of `-1.9e-8` where it should not
-be negative. It did so before the fix for dependent rows too.
+Two of 97 models, QSCSD1 and QSCSD6, before and after the fix for dependent
+rows. QSCSD1 stops at the right objective with an overall error of `6e-10` and a
+multiplier of `-1.9e-8` where it should not be negative.
+
+MOSARQP2 reports the same status for another reason: the first factorization of
+its elastic phase has one or two pivots of the wrong sign at every shift, on both
+linear-algebra paths, and the SQP stops at its start. That was so before too,
+and was not looked into. `solver_selection=qp-active-set` solves it.
 
 ### What to do
 
-`sqp_qp_opt_tol=1e-10` solves both. A lower default is not the answer: the
-tolerance is scaled because step QPs of badly scaled models ended at the
-iteration limit without it (gh#358). Asking for more accuracy only after a zero
-step at a point that is not accepted yet was not tried.
+`sqp_qp_opt_tol=1e-10` solves QSCSD1 and QSCSD6. A lower default is not the
+answer: the tolerance is scaled because step QPs of badly scaled models ended at
+the iteration limit without it (gh#358). Asking for more accuracy only after a
+zero step at a point that is not accepted yet was not tried.
