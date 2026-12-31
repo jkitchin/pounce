@@ -2840,7 +2840,7 @@ where
         let (prob2, cones2, recon) = chordal_decompose(&prob1, &cones1);
         let run = |o: &QpOptions, mk: &mut F, hook: Option<&mut dyn DebugHook>| {
             let sol2 = solve_socp_symmetric(&prob2, &cones2, o, mk, hook);
-            let sol1 = chordal_reconstruct(sol2, &recon, &prob1);
+            let sol1 = chordal_reconstruct(sol2, &recon);
             remap_decomposed_z(sol1, &row_map, prob.m_ineq())
         };
         let sol = run(opts, &mut make_backend, hook);
@@ -3128,8 +3128,10 @@ enum ZSrc {
     /// A PSD entry that became a consistency equality — its dual is the
     /// equality multiplier `y[aug_eq_row]`.
     Eq(usize),
-    /// A dropped (out-of-pattern) entry — dual `0`.
-    Zero,
+    /// A dropped (out-of-pattern) entry: its slack is identically zero and its
+    /// `G` row empty, so the solve says nothing about its dual, which comes from
+    /// the PSD completion ([`Chordal::complete`](crate::cones::chordal::Chordal::complete)).
+    Dropped,
 }
 
 /// Bookkeeping to map an augmented solve back to the pre-chordal layout.
@@ -3138,6 +3140,8 @@ pub(crate) struct ChordalRecon {
     orig_m_eq: usize,
     orig_m_ineq: usize,
     z_src: Vec<ZSrc>,
+    /// Row offset and pattern of each decomposed cone.
+    split: Vec<(usize, crate::cones::chordal::Chordal)>,
 }
 
 /// Range-space chordal decomposition of any connected-but-sparse PSD cone.
@@ -3176,7 +3180,8 @@ pub(crate) fn chordal_decompose(
     let mut aug_cones: Vec<ConeSpec> = Vec::new();
     let mut aug_a: Vec<Triplet> = prob.a.clone();
     let mut aug_b: Vec<f64> = prob.b.clone();
-    let mut z_src: Vec<ZSrc> = (0..orig_m_ineq).map(|_| ZSrc::Zero).collect();
+    let mut z_src: Vec<ZSrc> = (0..orig_m_ineq).map(|_| ZSrc::Dropped).collect();
+    let mut split = Vec::new();
     let mut aug_n = orig_n;
     let mut eq_row = orig_m_eq; // next augmented equality row index
 
@@ -3199,7 +3204,7 @@ pub(crate) fn chordal_decompose(
             }
             let ch = chordal::analyze(n, &edges);
             // Only worth it when it genuinely splits into >1 clique.
-            (ch.cliques.len() > 1).then_some((n, ch.cliques))
+            (ch.cliques.len() > 1).then_some((n, ch))
         });
 
         match cliques {
@@ -3215,11 +3220,12 @@ pub(crate) fn chordal_decompose(
                 }
                 aug_cones.push(*c);
             }
-            Some((n, cl_list)) => {
+            Some((n, ch)) => {
+                let cl_list = &ch.cliques;
                 // Allocate a clique block per maximal clique and a Psd cone
                 // (s = w_k via G = −I) enforcing S_k ⪰ 0.
                 let mut clique_cols: Vec<(Vec<usize>, usize)> = Vec::new();
-                for cl in &cl_list {
+                for cl in cl_list {
                     let cn = cl.len();
                     let wbase = aug_n;
                     aug_n += cn * (cn + 1) / 2;
@@ -3267,6 +3273,7 @@ pub(crate) fn chordal_decompose(
                         eq_row += 1;
                     }
                 }
+                split.push((off, ch));
             }
         }
         off += d;
@@ -3301,6 +3308,7 @@ pub(crate) fn chordal_decompose(
         orig_m_eq,
         orig_m_ineq,
         z_src,
+        split,
     };
     (aug_prob, aug_cones, recon)
 }
@@ -3308,15 +3316,33 @@ pub(crate) fn chordal_decompose(
 /// Map a solve of the chordal-augmented problem back to the pre-chordal
 /// layout: the primal/objective are unchanged on the original variables, and
 /// each PSD dual entry is recovered from its consistency-equality multiplier
-/// (a clique-covered entry), a copied row's dual, or `0` (dropped entry).
-fn chordal_reconstruct(sol: QpSolution, recon: &ChordalRecon, _prob1: &QpProblem) -> QpSolution {
+/// (a clique-covered entry), a copied row's dual, or the PSD completion of the
+/// others (a dropped entry). Zeros in the dropped entries satisfy stationarity
+/// and complementarity just as well, but leave a `z` outside the dual cone.
+fn chordal_reconstruct(sol: QpSolution, recon: &ChordalRecon) -> QpSolution {
+    use crate::cones::psd::{smat, svec_index};
     let mut z = vec![0.0; recon.orig_m_ineq];
     for (r, src) in recon.z_src.iter().enumerate() {
         z[r] = match *src {
             ZSrc::Ineq(ar) => sol.z[ar],
             ZSrc::Eq(er) => sol.y[er],
-            ZSrc::Zero => 0.0,
+            ZSrc::Dropped => 0.0,
         };
+    }
+    for (off, ch) in &recon.split {
+        let n = ch.n;
+        let block = &mut z[*off..off + n * (n + 1) / 2];
+        let mut full = vec![0.0; n * n];
+        smat(block, n, &mut full);
+        ch.complete(&mut full);
+        for j in 0..n {
+            for i in j + 1..n {
+                let k = svec_index(n, i, j);
+                if matches!(recon.z_src[off + k], ZSrc::Dropped) {
+                    block[k] = std::f64::consts::SQRT_2 * full[i * n + j];
+                }
+            }
+        }
     }
     QpSolution {
         status: sol.status,
@@ -3542,8 +3568,8 @@ mod warm_hsde_fallback_tests {
 /// every other kind of block beside it (PSD ones since gh#1498). As on the
 /// symmetric path, variable bounds expand into a trailing orthant block and a
 /// block-diagonal PSD cone is split first ([`decompose_psd`]). A connected
-/// sparse one stays whole: [`chordal_reconstruct`] returns a `z` that is zero
-/// outside the sparsity pattern, which need not be positive semidefinite.
+/// sparse one stays whole here; the clique split ([`chordal_decompose`]) has not
+/// been measured on this driver.
 fn solve_nonsym<F>(
     prob: &QpProblem,
     cones: &[ConeSpec],

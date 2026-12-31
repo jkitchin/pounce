@@ -1630,11 +1630,11 @@ mod tests {
         // gh #345. The Motzkin polynomial x⁴y² + x²y⁴ − 3x²y² + 1 is the textbook
         // nonnegative-but-not-SOS polynomial (min 0 at (±1, ±1)), so the
         // *unconstrained* SOS relaxation legitimately gives only a very loose
-        // bound. It converges at its minimal order (3) to ≈ −2097 — three orders
+        // bound. It converges at its minimal order (3) to ≈ −1900 — three orders
         // of magnitude below the truth but a genuinely valid lower bound — while
         // higher orders build rank-deficient, non-strictly-feasible SDPs that the
-        // interior-point method cannot converge (IterationLimit, the bound
-        // wandering rather than tightening).
+        // interior-point method is slow on (IterationLimit, the bound wandering
+        // rather than tightening).
         //
         // The bug: `sos_minimize` at order 4/5/6 fell back to the order-3 bound
         // and returned it under `status = Optimal`, so every order reported a
@@ -1652,14 +1652,16 @@ mod tests {
             ],
         );
         let prob = PolyProblem::new(p);
-        // The order-3 SDP is itself fragile: on feral 0.20 it converged in
-        // under 200 iterations to -2097, but `tol = 1e-7` already turned it
-        // into IterationLimit; on feral 0.21 it needs more than 200 and
-        // converges by 600 (to -2407, equally valid). The fallback test below
-        // only bites if the coarser order *does* converge, so both calls get
-        // a budget it converges within on either release.
+        // No `p − γ` is a sum of squares here, so the order-3 SDP has no solution
+        // and "converges" only to a tolerance: at `tol = 1e-8` its verdict and
+        // its bound have moved with the factorization release and with the
+        // corrector. The fallback test below only bites if the coarser order
+        // converges and the requested one does not, which this budget gives:
+        // order 3 stops between 100 and 150 iterations, order 4 between 300
+        // and 400.
         let opts = QpOptions {
-            max_iter: 600,
+            tol: 1e-6,
+            max_iter: 200,
             ..sos_opts()
         };
 
@@ -1679,7 +1681,7 @@ mod tests {
             r3.lower_bound
         );
 
-        // Order 4 does not converge. The core invariant of the fix: a coarser,
+        // Order 4 does not converge in this budget. The core invariant of the fix: a coarser,
         // *uncertified* bound is never handed back disguised as a converged
         // (`Optimal`) result. Either order 4 converged on its own (order == 4),
         // or a certified fallback was found, or the reported status is honestly

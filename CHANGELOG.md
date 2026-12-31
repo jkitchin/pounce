@@ -63,6 +63,20 @@ changes.
   so that it works with any `QpSolver`.
 
 ### Fixed
+- **The dual of a sparse PSD block was often not positive semidefinite.** A
+  connected block whose entries are not all present is solved by its cliques,
+  and the dual entries outside them came back as zeros, under `Optimal`, so
+  the returned `z` was no certificate of the bound (on 9 of 10 random sparse
+  blocks; `x` and the objective were right). An infeasibility certificate could
+  be outside the cone the same way. They are now filled in so that the block is
+  positive semidefinite.
+- **PSD programs take fewer iterations, and some no longer stall.** The
+  second-order correction was taken in coordinates that sent some models into
+  cycles of hundreds of iterations; it is now taken in the scaled ones, as for
+  second-order cones since gh#1050. On 10 400 random models the most iterations
+  went from the limit of 400 to 19, and the mean from 14.2 to 10.2.
+- The documentation said that `pounce` reads `.cbf` files. `pounce_cblib` does,
+  a separate binary in the container image and the source tree.
 - `l1_exact_penalty_barrier=yes` (and `l1_fallback_on_restoration_failure=yes`)
   wrote the penalty's slack variables into the `.sol` file and the JSON report's
   `solution.x`: 14 values for a 4-variable model. AMPL and Pyomo read a `.sol` by

@@ -423,7 +423,7 @@ impl PsdCone {
     /// with `L_V` the Jordan product with `V`. The product in the original
     /// coordinates, `L_z⁻¹(Δsᵃ ∘ Δzᵃ)`, is not the second-order term of this
     /// step (it depends on the basis the matrices are written in), and it kept
-    /// the non-symmetric driver in a cycle of growing `μ` (gh#1498).
+    /// every driver in cycles of growing `μ` (gh#1498).
     ///
     /// `None` if an eigensolve fails.
     pub(crate) fn scaled_corrector(
@@ -550,14 +550,22 @@ impl Cone for PsdCone {
         sigma_mu: f64,
         out: &mut [f64],
     ) {
-        // s∘z + ds_aff∘dz_aff − σμ·svec(I).
-        self.jordan(s, z, out);
-        let mut second = vec![0.0; self.dim()];
-        self.jordan(ds_aff, dz_aff, &mut second);
-        let mut e = vec![0.0; self.dim()];
-        PsdCone::identity(self, &mut e);
-        for k in 0..self.dim() {
-            out[k] += second[k] - sigma_mu * e[k];
+        // s∘z − σμ·svec(I) + z∘C, with C the second-order term of the slack
+        // step in NT-scaled coordinates, as for the second-order cone (gh
+        // #1050). The reduced system consumes `r_comp` as `Arw(z)⁻¹ r_comp`,
+        // so `z∘C` puts exactly `C` into the step. The unscaled `Δsᵃ∘Δzᵃ` sent
+        // the HSDE and direct drivers into short-step cycles. If an eigensolve
+        // fails the step stays the centered one.
+        self.comp_residual(s, z, sigma_mu, out);
+        let second = self
+            .nt_scaling(s, z)
+            .and_then(|w| self.scaled_corrector(&w, z, ds_aff, dz_aff));
+        if let Some(c) = second {
+            let mut zc = vec![0.0; self.dim()];
+            self.jordan(z, &c, &mut zc);
+            for (o, v) in out.iter_mut().zip(&zc) {
+                *o += v;
+            }
         }
     }
 
