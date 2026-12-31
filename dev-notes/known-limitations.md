@@ -3318,7 +3318,8 @@ at `1e-9` were wrong there.
 
 *Measured against `d48ce2b6`, December 2026, with `algorithm=active-set-sqp`,
 on NETLIB LPs with a random convex quadratic cost and on two fixtures. Of 100
-such LPs 90 are solved in 120 s, 59 before, so this is about the exceptions.*
+such LPs 90 are solved in 120 s, 59 before, so this is about the exceptions.
+The first two models are from a second set, with other random costs.*
 
 ### What is wrong
 
@@ -3332,8 +3333,8 @@ were not looked into this far.
 
 | model | factorizations before | after | seconds |
 |---|---|---|---|
-| BOEING2, a smaller cost | 2448 | 6723 | 5 to 14 |
-| RECIPE, a smaller cost | 748 | 1621 | 1.5 to 3 |
+| BOEING2, another random cost | 2448 | 6723 | 5 to 14 |
+| RECIPE, another random cost | 748 | 1621 | 1.5 to 3 |
 | SCSD1 | 135 | 488 | 3 to 5 |
 | STANDMPS | 582 | 1210 | 12 to 19 |
 | `eigmaxa` | 2167 | 3232 | 2 to 3 |
