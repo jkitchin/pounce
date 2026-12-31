@@ -2819,25 +2819,13 @@ where
     if let Some(sol) = constant_row_certificate(prob, Some(cones)) {
         return sol;
     }
-    // Non-symmetric cones (exponential / power) route to the dedicated HSDE
-    // driver; self-scaled cones (orthant / SOC / PSD) stay on the symmetric
-    // path below. Mixing the two families in one problem is not supported.
-    let has_nonsym = cones
-        .iter()
-        .any(|c| matches!(c, ConeSpec::Exponential | ConeSpec::Power(_)));
-    let has_psd = cones.iter().any(|c| matches!(c, ConeSpec::Psd(_)));
-    if has_nonsym && has_psd {
-        return failed_solution(
-            prob,
-            vec![0.0; prob.n],
-            vec![0.0; prob.m_eq()],
-            vec![0.0; prob.m_ineq()],
-            0,
-        );
-    }
-    if has_nonsym {
+    // A product with a non-symmetric cone (exponential / power) routes to the
+    // dedicated HSDE driver, whatever else is in it; one of self-scaled cones
+    // only (orthant / SOC / PSD) stays on the symmetric path below.
+    if has_nonsym(cones) {
         return solve_nonsym(prob, cones, opts, make_backend, hook);
     }
+    let has_psd = cones.iter().any(|c| matches!(c, ConeSpec::Psd(_)));
     // Sparsity: split any block-diagonal PSD cone into independent smaller
     // cones (one dense O(m²) KKT block → several small ones, exploited by the
     // sparse factorization). The transform is solution-equivalent; the dual
@@ -2975,6 +2963,14 @@ where
     let cone = CompositeCone::from_specs(&specs);
     let sol = solve_qp_core(&expanded, &cone, opts, None, make_backend, hook);
     split_bound_duals(prob, &bound_rows, sol)
+}
+
+/// Whether the product has an exponential or power cone, which only the
+/// non-symmetric driver handles.
+fn has_nonsym(cones: &[ConeSpec]) -> bool {
+    cones
+        .iter()
+        .any(|c| matches!(c, ConeSpec::Exponential | ConeSpec::Power(_)))
 }
 
 /// Scatter the inequality dual `z` of a PSD-decomposed solve back to the
@@ -3433,27 +3429,14 @@ where
     if let Some(sol) = constant_row_certificate(prob, Some(cones)) {
         return sol;
     }
-    let has_nonsym = cones
-        .iter()
-        .any(|c| matches!(c, ConeSpec::Exponential | ConeSpec::Power(_)));
 
     // Non-symmetric cones have no warm-start plumbing yet, so use the same
     // cold HSDE route as `solve_socp_ipm` (the `use_hsde` flag is immaterial
-    // to this dedicated driver). Mixed non-symmetric/PSD products remain an
-    // unsupported combination, matching the cold entry point.
-    let direct = if has_nonsym {
-        if cones.iter().any(|c| matches!(c, ConeSpec::Psd(_))) {
-            failed_solution(
-                prob,
-                vec![0.0; prob.n],
-                vec![0.0; prob.m_eq()],
-                vec![0.0; prob.m_ineq()],
-                0,
-            )
-        } else {
-            return solve_nonsym(prob, cones, opts, &mut make_backend, None);
-        }
-    } else {
+    // to this dedicated driver).
+    if has_nonsym(cones) {
+        return solve_nonsym(prob, cones, opts, &mut make_backend, None);
+    }
+    let direct = {
         let direct_opts = QpOptions {
             use_hsde: false,
             ..*opts
@@ -3554,12 +3537,33 @@ mod warm_hsde_fallback_tests {
     }
 }
 
-/// Route a problem whose cone product contains an **exponential** cone to the
-/// non-symmetric HSDE driver ([`crate::hsde_nonsym`]). Orthant, second-order,
-/// exponential, and power blocks are all supported (a second-order cone may be
-/// mixed with a non-symmetric one). Variable bounds expand into a trailing
-/// orthant block exactly as in the symmetric path.
+/// Route a problem whose cone product contains an **exponential** or **power**
+/// cone to the non-symmetric HSDE driver ([`crate::hsde_nonsym`]), which takes
+/// every other kind of block beside it (PSD ones since gh#1498). As on the
+/// symmetric path, variable bounds expand into a trailing orthant block and a
+/// block-diagonal PSD cone is split first ([`decompose_psd`]). A connected
+/// sparse one stays whole: [`chordal_reconstruct`] returns a `z` that is zero
+/// outside the sparsity pattern, which need not be positive semidefinite.
 fn solve_nonsym<F>(
+    prob: &QpProblem,
+    cones: &[ConeSpec],
+    opts: &QpOptions,
+    make_backend: F,
+    hook: Option<&mut dyn DebugHook>,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    if cones.iter().any(|c| matches!(c, ConeSpec::Psd(_))) {
+        let (split, split_cones, row_map) = decompose_psd(prob, cones);
+        let sol = solve_nonsym_split(&split, &split_cones, opts, make_backend, hook);
+        return remap_decomposed_z(sol, &row_map, prob.m_ineq());
+    }
+    solve_nonsym_split(prob, cones, opts, make_backend, hook)
+}
+
+/// The body of [`solve_nonsym`], on a problem whose PSD cones are already split.
+fn solve_nonsym_split<F>(
     prob: &QpProblem,
     cones: &[ConeSpec],
     opts: &QpOptions,
@@ -3579,12 +3583,9 @@ where
                 ConeSpec::SecondOrder(m) => blocks.push(NsBlock::SecondOrder(*m)),
                 ConeSpec::Exponential => blocks.push(NsBlock::exp()),
                 ConeSpec::Power(a) => blocks.push(NsBlock::power(*a)),
-                // PSD is self-scaled and runs on the symmetric driver; the
-                // PSD-with-exp/power mix is rejected upstream in
-                // `solve_socp_ipm`, so this arm is never reached.
-                ConeSpec::Psd(_) => {
-                    unreachable!("PSD cone routes to the symmetric driver, not hsde_nonsym")
-                }
+                // A `1×1` matrix is a nonnegative number.
+                ConeSpec::Psd(1) => blocks.push(NsBlock::Orthant(1)),
+                ConeSpec::Psd(n) => blocks.push(NsBlock::Psd(*n)),
             }
         }
         if extra_orthant > 0 {

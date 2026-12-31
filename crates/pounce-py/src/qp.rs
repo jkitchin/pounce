@@ -929,8 +929,8 @@ pub fn solve_qp<'py>(
 /// trailing nonnegative block. Returns the usual result dict.
 ///
 /// Problems containing an exponential or power cone route to the
-/// non-symmetric HSDE driver, which also handles second-order cones — so a
-/// SOC may be freely mixed with an exp/power cone.
+/// non-symmetric HSDE driver, which also handles second-order and PSD cones —
+/// so either may be freely mixed with an exp/power cone.
 ///
 /// `time_limit` (seconds, default `None` = unbounded) caps the wall clock for
 /// this solve; see `solve_qp`.
@@ -952,18 +952,6 @@ pub fn solve_socp<'py>(
         time_limit_duration(time_limit, "solve_socp")?,
     );
     let specs = parse_cones(cones)?;
-    // PSD (self-scaled, symmetric driver) cannot be mixed with the
-    // exponential/power cones (non-symmetric driver) in one problem.
-    let has_nonsym = specs
-        .iter()
-        .any(|c| matches!(c, ConeSpec::Exponential | ConeSpec::Power(_)));
-    let has_psd = specs.iter().any(|c| matches!(c, ConeSpec::Psd(_)));
-    if has_nonsym && has_psd {
-        return Err(PyValueError::new_err(
-            "the PSD cone cannot be combined with exponential/power cones in \
-             one problem (they use different drivers)",
-        ));
-    }
     // The cones must partition the rows of G exactly (an exp/power cone is
     // always 3 rows; a PSD(n) cone is n(n+1)/2 svec rows). Catch the mismatch
     // here with a clear, catchable error rather than letting the conic driver

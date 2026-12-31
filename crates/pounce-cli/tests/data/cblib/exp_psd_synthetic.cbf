@@ -1,0 +1,45 @@
+# gh#1498: an exponential cone beside a PSD constraint. Hand-authored, valid
+# CBF v1; not from CBLIB.
+#
+#   min  x1   s.t.  (x1, 1, x0) in EXP  (exp(x0) <= x1),  [[1, x0], [x0, 1]] PSD
+#
+# so x0 = -1 and the optimum is exp(-1).
+VER
+1
+
+OBJSENSE
+MIN
+
+VAR
+2 1
+F 2
+
+PSDCON
+1
+2
+
+CON
+3 1
+EXP 3
+
+OBJACOORD
+1
+1 1.0
+
+ACOORD
+2
+0 1 1.0
+2 0 1.0
+
+BCOORD
+1
+1 1.0
+
+HCOORD
+1
+0 0 1 0 1.0
+
+DCOORD
+2
+0 0 0 1.0
+0 1 1 1.0

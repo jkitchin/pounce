@@ -3,11 +3,12 @@
 //! getters' and report's branches; this file has:
 //!
 //! * **one tiny model per cone kind** — nonneg, SOC, exp, power, PSD — with
-//!   an optimum known by hand, solved through the C handle alone;
+//!   an optimum known by hand, solved through the C handle alone, and PSD
+//!   beside exp and beside pow (gh#1498);
 //! * **every refusal, each its own fixture**: indefinite `P` (refused under
 //!   `ipm`, auto and claimed, on the QP and the conic path; solved under
-//!   `active-set`); cones not covering `m_ineq` (short, long, PSD mixed with
-//!   exp and with pow); `dim ≤ 0` for every kind; `alpha` outside `(0, 1)`;
+//!   `active-set`); cones not covering `m_ineq` (short, long);
+//!   `dim ≤ 0` for every kind; `alpha` outside `(0, 1)`;
 //!   NULL arrays, one per argument of each builder; unknown option keys; each
 //!   getter before any solve; and each option the conic path refuses
 //!   (`method=active-set`, `tau`, `tau_max`, `qp_presolve`, `qp_reg`,
@@ -175,6 +176,34 @@ fn psd_cone() {
     close("obj", &[s.obj], &[-1.0], 1e-5);
 }
 
+/// gh#1498: `max x` with `x ≤ y^0.5`, `[[1, y], [y, 1]] ⪰ 0`: `x = y = 1`.
+#[test]
+fn psd_mixed_with_a_power_cone_solves() {
+    let r2 = std::f64::consts::SQRT_2;
+    let qp = Qp::new(2, 0, 6, 0);
+    assert_eq!(qp.objective(&[], &[-1.0, 0.0]), TRUE);
+    let g = [(1, 1, -r2), (3, 0, -1.0), (4, 1, -1.0)];
+    assert_eq!(qp.inequalities(&g, &[1.0, 0.0, 1.0, 0.0, 0.0, 1.0]), TRUE);
+    assert_eq!(qp.cone(POUNCE_CONE_PSD, 2, 0.0), 0);
+    assert_eq!(qp.cone(POUNCE_CONE_POW, 3, 0.5), 1);
+    assert_eq!(qp.solve(), POUNCE_QP_STATUS_OPTIMAL);
+    close("x", &qp.solution().x, &[1.0, 1.0], TOL);
+}
+
+/// gh#1498's reproducer: `min t` with `exp(x) ≤ t`, `[[1, x], [x, 1]] ⪰ 0`.
+#[test]
+fn psd_mixed_with_an_exp_cone_solves() {
+    let r2 = std::f64::consts::SQRT_2;
+    let qp = Qp::new(2, 0, 6, 0);
+    assert_eq!(qp.objective(&[], &[0.0, 1.0]), TRUE);
+    let g = [(0, 0, -1.0), (2, 1, -1.0), (4, 0, -r2)];
+    assert_eq!(qp.inequalities(&g, &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0]), TRUE);
+    assert_eq!(qp.cone(POUNCE_CONE_EXP, 3, 0.0), 0);
+    assert_eq!(qp.cone(POUNCE_CONE_PSD, 2, 0.0), 1);
+    assert_eq!(qp.solve(), POUNCE_QP_STATUS_OPTIMAL);
+    close("x", &qp.solution().x, &[-1.0, (-1.0f64).exp()], TOL);
+}
+
 /// `alpha` is read only by the power cone: any value with another kind is
 /// ignored, not refused.
 #[test]
@@ -315,26 +344,6 @@ fn a_psd_cone_counts_svec_rows() {
     assert_eq!(qp.objective(&[], &[1.0]), TRUE);
     assert_eq!(qp.inequalities(&[], &[0.0, 0.0]), TRUE);
     assert_eq!(qp.cone(POUNCE_CONE_PSD, 2, 0.0), 0);
-    assert_eq!(qp.solve(), POUNCE_ERR_CONES);
-}
-
-#[test]
-fn psd_mixed_with_a_power_cone_is_refused() {
-    let qp = Qp::new(1, 0, 4, 0);
-    assert_eq!(qp.objective(&[], &[1.0]), TRUE);
-    assert_eq!(qp.inequalities(&[], &[0.0; 4]), TRUE);
-    assert_eq!(qp.cone(POUNCE_CONE_PSD, 1, 0.0), 0);
-    assert_eq!(qp.cone(POUNCE_CONE_POW, 3, 0.5), 1);
-    assert_eq!(qp.solve(), POUNCE_ERR_CONES);
-}
-
-#[test]
-fn psd_mixed_with_an_exp_cone_is_refused() {
-    let qp = Qp::new(1, 0, 4, 0);
-    assert_eq!(qp.objective(&[], &[1.0]), TRUE);
-    assert_eq!(qp.inequalities(&[], &[0.0; 4]), TRUE);
-    assert_eq!(qp.cone(POUNCE_CONE_EXP, 3, 0.0), 0);
-    assert_eq!(qp.cone(POUNCE_CONE_PSD, 1, 0.0), 1);
     assert_eq!(qp.solve(), POUNCE_ERR_CONES);
 }
 

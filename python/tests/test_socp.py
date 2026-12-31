@@ -159,13 +159,28 @@ def test_psd_min_eigenvalue_offdiagonal():
     assert abs(r.obj + 1.0) < 1e-5
 
 
-def test_psd_cannot_mix_with_exp():
-    import numpy as np
-    import pytest
+def test_psd_mixed_with_exp():
+    # gh #1498: min t with exp(x) <= t and [[1, x], [x, 1]] PSD: x = -1.
+    r2 = 2.0 ** 0.5
+    G = np.zeros((6, 2))
+    G[0, 0], G[2, 1], G[4, 0] = -1.0, -1.0, -r2
+    r = solve_socp(c=[0.0, 1.0], G=G, h=[0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+                   cones=[("exp", 3), ("psd", 2)])
+    assert r.status == "optimal"
+    np.testing.assert_allclose(r.x, [-1.0, np.exp(-1.0)], atol=1e-6)
+    # The multiplier of the matrix: (exp(-1) / 2) * [[1, 1], [1, 1]].
+    np.testing.assert_allclose(
+        r.z[3:], np.exp(-1.0) / 2 * np.array([1.0, r2, 1.0]), atol=1e-4)
 
-    with pytest.raises(ValueError):
-        solve_socp(c=[1.0, 0.0, 0.0, 0.0], G=-np.eye(4), h=[0.0] * 4,
-                   cones=[("psd", 2), ("exp", 3)])
+
+def test_psd_mixed_with_power():
+    # max x with x <= y**0.5 and [[1, y], [y, 1]] PSD: x = y = 1.
+    G = np.zeros((6, 2))
+    G[1, 1], G[3, 0], G[4, 1] = -(2.0 ** 0.5), -1.0, -1.0
+    r = solve_socp(c=[-1.0, 0.0], G=G, h=[1.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                   cones=[("psd", 2), ("pow", 0.5)])
+    assert r.status == "optimal"
+    np.testing.assert_allclose(r.x, [1.0, 1.0], atol=1e-6)
 
 
 # --- gh #278: zero-dimension cone blocks must raise a clean ValueError, not

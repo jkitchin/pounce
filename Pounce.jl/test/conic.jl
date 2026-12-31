@@ -50,6 +50,24 @@ function conic_jump(; options...)
     return m
 end
 
+# min s + tr(X) with X PSD and (s, 1, X11) in the exponential cone.
+function conic_psd_beside_exp()
+    m = conic_jump()
+    @variable(m, X[1:2, 1:2], PSD)
+    @variable(m, s)
+    @constraint(m, [s, 1, X[1, 1]] in MOI.ExponentialCone())
+    @constraint(m, X[1, 2] == 1)
+    @objective(m, Min, tr(X) - 2s)
+    optimize!(m)
+    return m
+end
+
+# Natives before jkitchin/pounce#1498 refuse PSD cones beside exponential or
+# power ones (POUNCE_ERR_CONES). Asked of the library, because 0.25.0 is both a
+# release that refuses and the version of the sources that no longer do; the
+# testset below requires the answer where the version settles it.
+conic_mixes_psd() = termination_status(conic_psd_beside_exp()) != INVALID_MODEL
+
 @testset "Pounce.ConicOptimizer" begin
     if !Pounce.supports_qp()
         @test_throws ErrorException Pounce.ConicOptimizer()
@@ -60,10 +78,11 @@ end
                 CONIC_CONFIG;
                 exclude = [
                     # JuMP bridges these to PSD blocks plus exponential or power
-                    # cones, a mix the native conic solver refuses
-                    # (POUNCE_ERR_CONES): the model ends INVALID_MODEL.
-                    "test_conic_LogDetCone",
-                    "test_conic_RootDetCone",
+                    # cones.
+                    (
+                        conic_mixes_psd() ? String[] :
+                        ["test_conic_LogDetCone", "test_conic_RootDetCone"]
+                    )...,
                     CONIC_TIGHT...,
                     # Native 0.17 stops ~1e-5 short of 1e-6 on these two duals
                     # (0.18 and 0.19 not measured; 0.20 passes).
@@ -164,6 +183,22 @@ end
             @test D ≈ [0.5 -0.5 0; -0.5 0.5 0; 0 0 0] atol = 1e-5
         end
 
+        @testset "PSD beside an exponential cone" begin
+            # X12 = 1 makes X22 = 1/X11, so the value is the minimum of
+            # v + 1/v - 2 log(v), at v = 1 + sqrt(2).
+            m = conic_psd_beside_exp()
+            version = Pounce.GetIpoptVersion()
+            if version > v"0.25.0" || conic_mixes_psd()
+                v = 1 + sqrt(2)
+                @test termination_status(m) == OPTIMAL
+                @test objective_value(m) ≈ v + 1 / v - 2 * log(v) atol = 1e-6
+                @test value.(m[:X]) ≈ [v 1; 1 1/v] atol = 1e-6
+            else
+                @test termination_status(m) == INVALID_MODEL
+                @test occursin("cones", raw_status(m))
+            end
+        end
+
         @testset "Refusals end INVALID_MODEL" begin
             # A concave objective under minimization: P is not PSD.
             m = conic_jump()
@@ -174,15 +209,6 @@ end
             @test occursin("semidefinite", raw_status(m))
             @test result_count(m) == 0
             @test primal_status(m) == NO_SOLUTION
-            # PSD mixed with an exponential cone.
-            m = conic_jump()
-            @variable(m, X[1:2, 1:2], PSD)
-            @variable(m, s)
-            @constraint(m, [s, 1, X[1, 1]] in MOI.ExponentialCone())
-            @objective(m, Min, tr(X) + s)
-            optimize!(m)
-            @test termination_status(m) == INVALID_MODEL
-            @test occursin("cones", raw_status(m))
             # Integrality is unsupported, not silently relaxed.
             m = conic_jump()
             @variable(m, x, Int)

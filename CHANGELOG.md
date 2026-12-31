@@ -10,6 +10,11 @@ changes.
 ## [Unreleased]
 
 ### Added
+- **A PSD cone can stand beside exponential and power cones** (gh#1498), in
+  Rust, Python, C, Pounce.jl and CBF files. The mix was refused, with
+  `NumericalFailure` at 0 iterations from Rust. This makes log-det and root-det
+  models solvable: `MOI.LogDetCone` and `MOI.RootDetCone` now pass MathOptInterface's
+  conformance tests in Pounce.jl.
 - Every lowered solve in the `complementarity.solves` block of the JSON solve
   report has its `objective`, and `PounceComplementaritySolve` in the C API
   (`ComplementaritySolve` in Pounce.jl) has the same field. It is what shows

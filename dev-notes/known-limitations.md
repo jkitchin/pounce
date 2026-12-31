@@ -663,6 +663,60 @@ the solver stop where the verdict demotes, or the reverse.
 
 ---
 
+## Convex IPM: iterations grow with the number of exponential cones
+
+Found while adding PSD blocks to the non-symmetric driver (gh#1498); it does
+not need one.
+
+### What is wrong
+
+`hsde_nonsym.rs` takes more iterations the more exponential cones a model has.
+Late in the solve (residual under about `1e-5`) single exp
+blocks cap the step near `0.05`, each iteration a different one, because the
+step puts that block's `z` almost on the boundary of the dual cone. `max_step`
+tests exp and power blocks for membership only: nothing keeps `(s, z)` of a
+block near the central path. The answers are right; the solve is slow.
+
+### How big
+
+Random analytic-center models, `min cᵀx − Σ log(aᵢᵀx + bᵢ)` with `‖x‖ ≤ 3`,
+iterations against Clarabel 0.11.1:
+
+| exp cones | models | mean | max | Clarabel mean | Clarabel max |
+|---|---|---|---|---|---|
+| 10 | 150 | 13.1 | 29 | 12.5 | 17 |
+| 20 | 91 | 19.3 | 45 | 13.4 | 17 |
+| 40 | 42 | 33.0 | 74 | 14.6 | 18 |
+| 80 | 11 | 54.5 | 97 | 15.6 | 19 |
+
+The log-det model of order 30 (one `Psd(60)`, 30 exp cones) takes 59 against
+10; of order 6, 12 and 20, 11, 18 and 12.
+
+### What was tried
+
+Iterations on log-det models of order 8, 16, 20 and 24:
+
+| change | 8 | 16 | 20 | 24 |
+|---|---|---|---|---|
+| none | 14 | 12 | 47 | 14 |
+| 0.95 of the way to the boundary on exp/power blocks too | 14 | 17 | 28 | 28 |
+| keep the second-order corrector on near convergence | 15 | 25 | 74 | 51 |
+| both | 19 | 31 | 33 | 73 |
+| block centrality `3/⟨F′(s), F*′(z)⟩ ≥ 0.01·μ` in the backtracking | 15 | 26 | 142 | 53 |
+
+None is a fix. Not tried: a corrector built for the endgame, separate primal
+and dual steps, or Clarabel's combination of a barrier test and a dual-only
+scaling as fallback.
+
+### How to tell whether a fix works
+
+The first table's mean stays near Clarabel's at 40 and 80 cones, with no CBLIB
+exp or power instance slower. It is a trajectory change for every exp and power
+model, and `scripts/sweep-fixtures.sh` has none, so an empty sweep says nothing
+about it.
+
+---
+
 ## NLP: one uninterruptible factorization can overrun `max_wall_time`, and the predictive guard misroutes when it fires
 
 *Measured on `22ae155e`, Maros–Mészáros BOYD2 forced onto the NLP arm by the

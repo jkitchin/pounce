@@ -2,12 +2,12 @@
 //!
 //! The non-symmetric counterpart of [`crate::hsde`]. It solves
 //! `min cᵀx s.t. Ax = b, Gx + s = h, s ∈ K` where `K` is a product of
-//! nonnegative-orthant, second-order, **exponential**, and **power** cones,
-//! via the same homogeneous self-dual embedding and two-solve τ scheme. The
-//! exp/power blocks use the **dual-aware primal–dual scaling** of Dahl &
-//! Andersen (2021) (in place of a Nesterov–Todd point); the orthant and
-//! second-order blocks are self-scaled and reuse their NT machinery, so all
-//! four cone families coexist in one KKT.
+//! nonnegative-orthant, second-order, positive-semidefinite, **exponential**,
+//! and **power** cones, via the same homogeneous self-dual embedding and
+//! two-solve τ scheme. The exp/power blocks use the **dual-aware primal–dual
+//! scaling** of Dahl & Andersen (2021) (in place of a Nesterov–Todd point); the
+//! orthant, second-order and PSD blocks are self-scaled and reuse their NT
+//! machinery, so all five cone families coexist in one KKT.
 //!
 //! ## What differs from the symmetric driver
 //!
@@ -28,8 +28,9 @@
 //! The barrier oracles, conjugate-gradient shadow iterate, and the scaling
 //! itself live in [`crate::cones::exp`]; this module is the outer iteration.
 
+use crate::cones::psd::svec_index;
 use crate::cones::{
-    BarrierCone, Cone, ConeBlock, ConeSpec, ExponentialCone, PowerCone, SecondOrderCone,
+    BarrierCone, Cone, ConeBlock, ConeSpec, ExponentialCone, PowerCone, PsdCone, SecondOrderCone,
 };
 use crate::debug::{ConvexDebugState, fire};
 use crate::ipm::{QpOptions, build_rhs, detect_infeasibility_with, dot, inf_norm, split_step};
@@ -131,14 +132,17 @@ impl BarrierCone for NonsymCone {
 }
 
 /// One block of the cone product, by row offset. The non-symmetric driver
-/// also accepts self-scaled **second-order** cones (handled via their NT
-/// scaling), so an exp/power problem can carry SOC constraints too.
+/// also accepts self-scaled **second-order** and **PSD** cones (handled via
+/// their NT scaling), so an exp/power problem can carry those constraints too.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NsBlock {
     /// Nonnegative orthant of the given number of rows.
     Orthant(usize),
     /// Second-order (Lorentz) cone of the given dimension.
     SecondOrder(usize),
+    /// Positive-semidefinite cone over symmetric matrices of the given order
+    /// `n`, `n(n+1)/2` rows in `svec` coordinates.
+    Psd(usize),
     /// A 3-dimensional non-symmetric cone (exponential or power).
     Nonsym(NonsymCone),
 }
@@ -156,15 +160,17 @@ impl NsBlock {
     fn dim(&self) -> usize {
         match self {
             NsBlock::Orthant(n) | NsBlock::SecondOrder(n) => *n,
+            NsBlock::Psd(n) => PsdCone::new(*n).dim(),
             NsBlock::Nonsym(_) => 3,
         }
     }
-    /// Barrier degree (orthant: its dimension; second-order cone: 2;
-    /// a 3-D non-symmetric cone: 3).
+    /// Barrier degree (orthant: its dimension; second-order cone: 2; PSD cone:
+    /// its matrix order; a 3-D non-symmetric cone: 3).
     fn degree(&self) -> usize {
         match self {
             NsBlock::Orthant(n) => *n,
             NsBlock::SecondOrder(_) => 2,
+            NsBlock::Psd(n) => *n,
             NsBlock::Nonsym(_) => 3,
         }
     }
@@ -185,12 +191,13 @@ impl NsBlock {
 ///
 /// It is a proof by contradiction: assume a feasible point exists, propagate
 /// the resulting variable bounds through the `≥ 0` rows (nonnegative-orthant
-/// rows, the leading second-order-cone row, and each exp/power cone's `y`/`z`
-/// domain rows) and equality rows by sound interval arithmetic (FBBT), then if
-/// any domain row's slack has a **strictly negative upper bound** — or any
-/// variable's derived range is empty — feasibility is impossible. Every bound
-/// derived is a valid implication of feasibility, so a contradiction proves
-/// infeasibility and **no feasible/bounded problem is ever flagged**.
+/// rows, the leading second-order-cone row, a PSD cone's diagonal, and each
+/// exp/power cone's `y`/`z` domain rows) and equality rows by sound interval
+/// arithmetic (FBBT), then if any domain row's slack has a **strictly negative
+/// upper bound** — or any variable's derived range is empty — feasibility is
+/// impossible. Every bound derived is a valid implication of feasibility, so a
+/// contradiction proves infeasibility and **no feasible/bounded problem is ever
+/// flagged**.
 pub(crate) fn detect_cone_domain_infeasible(prob: &QpProblem, blocks: &[NsBlock]) -> bool {
     let n = prob.n;
     let inf = crate::qp::BOUND_INF;
@@ -235,6 +242,10 @@ pub(crate) fn detect_cone_domain_infeasible(prob: &QpProblem, blocks: &[NsBlock]
                 // `s₀ ≥ ‖s₁..‖ ≥ 0` is a sound `≥ 0` fact for the leading row.
                 nonneg_rows.push(off);
                 let _ = m;
+            }
+            NsBlock::Psd(k) => {
+                // The diagonal of a PSD matrix is `≥ 0`.
+                nonneg_rows.extend((0..*k).map(|j| off + svec_index(*k, j, j)));
             }
             NsBlock::Nonsym(_) => {
                 // Both the `y` (off+1) and `z` (off+2) coordinates must be ≥ 0.
@@ -391,8 +402,8 @@ impl NsCone {
     }
 
     /// Whether `z` lies in the **dual** cone `K*` (to tolerance `tol`),
-    /// block by block. The orthant and SOC are self-dual; exp/power use
-    /// their barrier-cone dual test (`K_exp*` requires `u < 0`, so a
+    /// block by block. The orthant, SOC and PSD cone are self-dual; exp/power
+    /// use their barrier-cone dual test (`K_exp*` requires `u < 0`, so a
     /// componentwise `z ≥ 0` test is wrong in *both* directions). Used to
     /// validate Farkas (primal-infeasibility) multipliers.
     pub(crate) fn in_dual_cone(&self, z: &[f64], tol: f64) -> bool {
@@ -413,6 +424,9 @@ impl NsCone {
                 NsBlock::SecondOrder(m) => {
                     SecondOrderCone::new(m).in_dual_cone(&z[off..off + m], tol.abs())
                 }
+                // Permissive in either sign, for the same reason: the `z` of an
+                // inactive block is zero and that of an active one singular.
+                NsBlock::Psd(n) => PsdCone::new(n).in_dual_cone(&z[off..off + b.dim()], tol.abs()),
                 // Both cones' duals contain the face `{0} × ℝ₊²` (the origin
                 // included): the exact dual of an inactive block, of an exp
                 // block with `s₁ = 0` and of a power block on a face, which the
@@ -455,6 +469,7 @@ impl NsCone {
                 NsBlock::SecondOrder(m) => {
                     SecondOrderCone::new(m).in_dual_cone(&s[off..off + m], tol)
                 }
+                NsBlock::Psd(n) => PsdCone::new(n).in_dual_cone(&s[off..off + b.dim()], tol),
                 NsBlock::Nonsym(c) => c.in_primal_cone(&s[off..off + 3], tol),
             };
             if !ok {
@@ -469,8 +484,8 @@ impl NsCone {
     /// for the dual-infeasibility certificate: a recession ray `−Gd` genuinely
     /// lies on the boundary of `K` (e.g. the exp cone's `y = 0` face), so the
     /// strict-interior [`in_primal_cone`](Self::in_primal_cone) rejects it. The
-    /// orthant and second-order cones are already closed, so their closure test
-    /// coincides with membership; exp/power use their `cl(K)` face conditions.
+    /// orthant, second-order and PSD cones are already closed, so their closure
+    /// test coincides with membership; exp/power use their `cl(K)` face conditions.
     pub(crate) fn in_primal_closure(&self, s: &[f64], tol: f64) -> bool {
         for &(off, b) in &self.blocks {
             let ok = match b {
@@ -478,6 +493,7 @@ impl NsCone {
                 NsBlock::SecondOrder(m) => {
                     SecondOrderCone::new(m).in_dual_cone(&s[off..off + m], tol)
                 }
+                NsBlock::Psd(n) => PsdCone::new(n).in_dual_cone(&s[off..off + b.dim()], tol),
                 NsBlock::Nonsym(c) => c.in_primal_closure(&s[off..off + 3], tol),
             };
             if !ok {
@@ -496,6 +512,7 @@ impl NsCone {
             .map(|&(_, b)| match b {
                 NsBlock::Orthant(n) => ConeSpec::Nonneg(n),
                 NsBlock::SecondOrder(m) => ConeSpec::SecondOrder(m),
+                NsBlock::Psd(n) => ConeSpec::Psd(n),
                 NsBlock::Nonsym(NonsymCone::Exp(_)) => ConeSpec::Exponential,
                 NsBlock::Nonsym(NonsymCone::Power(pc)) => ConeSpec::Power(pc.alpha),
             })
@@ -519,6 +536,9 @@ impl NsCone {
                         *v = 0.0;
                     }
                     out[*off] = 1.0;
+                }
+                NsBlock::Psd(n) => {
+                    PsdCone::new(*n).identity(&mut out[*off..off + b.dim()]);
                 }
                 NsBlock::Nonsym(cone) => {
                     cone.interior_reference(&mut out[*off..off + 3]);
@@ -548,6 +568,9 @@ enum BlockScaling {
     /// Second-order cone: its NT scaling `W² = diag(d) + u uᵀ`, kept in
     /// diag-plus-rank-1 form so the recover step applies `W²·Δz` cheaply.
     SecondOrder { diag: Vec<f64>, u: Vec<f64> },
+    /// PSD cone: the NT scaling matrix `W` (row-major `n×n`), applied as
+    /// `Δz ↦ svec(W·smat(Δz)·W)`.
+    Psd { cone: PsdCone, w: Vec<f64> },
     /// Non-symmetric cone (exp/power): dense `M⁻¹` (3×3) and the shadow dual.
     Nonsym {
         minv: [[f64; 3]; 3],
@@ -763,12 +786,13 @@ fn true_kkt_scale_rel(
 enum ZPos {
     /// Orthant: one diagonal value position per row.
     Diag(Vec<usize>),
-    /// Small second-order cone (`m <= SOC_DENSE_MAX_DIM`): the dense
-    /// lower-triangle value positions, row-major `[(0,0); (1,0),(1,1); …]`
-    /// (length `m(m+1)/2`). For such `m` the dense triangle has *fewer*
-    /// nonzeros than the auxiliary-variable form (and is marginally
-    /// better-conditioned), so it is preferred.
-    SecondOrderDense { dim: usize, pos: Vec<usize> },
+    /// Small second-order cone (`m <= SOC_DENSE_MAX_DIM`) or PSD cone: the
+    /// dense lower-triangle value positions, row-major `[(0,0); (1,0),(1,1);
+    /// …]` (length `m(m+1)/2`). For such a second-order cone the dense triangle
+    /// has *fewer* nonzeros than the auxiliary-variable form (and is marginally
+    /// better-conditioned), so it is preferred. A PSD cone's `W ⊗ₛ W` has full
+    /// rank off its diagonal, so it has no such form.
+    DenseLower { dim: usize, pos: Vec<usize> },
     /// Large second-order cone in **diagonal + rank-1** form via one auxiliary
     /// variable `ξ` (the ECOS/Clarabel sparse-SOC trick, matching the
     /// symmetric driver's `ZBlockPos::DiagRank1`): the `(z,z)` diagonal value
@@ -839,16 +863,7 @@ impl NsKkt {
                         add(zb + i, zb + i, -reg);
                     }
                 }
-                NsBlock::SecondOrder(m) if *m <= SOC_DENSE_MAX_DIM => {
-                    // Small SOC: dense m×m lower triangle for the NT scaling W²
-                    // (fewer nonzeros than the aux form at this size).
-                    for i in 0..*m {
-                        for j in 0..=i {
-                            add(zb + i, zb + j, if i == j { -reg } else { 0.0 });
-                        }
-                    }
-                }
-                NsBlock::SecondOrder(m) => {
+                NsBlock::SecondOrder(m) if *m > SOC_DENSE_MAX_DIM => {
                     // Large SOC: sparse diag-plus-rank-1 via the auxiliary
                     // variable ξ — diagonal −reg (filled per iter), coupling
                     // (ξ, z_i) = u_i, and (ξ, ξ) = +1. Eliminating ξ reproduces
@@ -859,6 +874,15 @@ impl NsKkt {
                     }
                     add(aux, aux, 1.0);
                     aux += 1;
+                }
+                NsBlock::SecondOrder(_) | NsBlock::Psd(_) => {
+                    // Small SOC (fewer nonzeros than the aux form at this size)
+                    // or PSD cone: dense lower triangle for the NT scaling.
+                    for i in 0..b.dim() {
+                        for j in 0..=i {
+                            add(zb + i, zb + j, if i == j { -reg } else { 0.0 });
+                        }
+                    }
                 }
                 NsBlock::Nonsym(_) => {
                     for i in 0..3 {
@@ -894,16 +918,7 @@ impl NsKkt {
                         (0..*d).map(|i| coord_to_pos[&(zb + i, zb + i)]).collect(),
                     ));
                 }
-                NsBlock::SecondOrder(m) if *m <= SOC_DENSE_MAX_DIM => {
-                    let mut pos = Vec::with_capacity(m * (m + 1) / 2);
-                    for i in 0..*m {
-                        for j in 0..=i {
-                            pos.push(coord_to_pos[&(zb + i, zb + j)]);
-                        }
-                    }
-                    z_pos.push(ZPos::SecondOrderDense { dim: *m, pos });
-                }
-                NsBlock::SecondOrder(m) => {
+                NsBlock::SecondOrder(m) if *m > SOC_DENSE_MAX_DIM => {
                     let diag_pos = (0..*m).map(|i| coord_to_pos[&(zb + i, zb + i)]).collect();
                     let u_pos = (0..*m).map(|i| coord_to_pos[&(aux, zb + i)]).collect();
                     let aux_pos = coord_to_pos[&(aux, aux)];
@@ -913,6 +928,16 @@ impl NsKkt {
                         aux_pos,
                     });
                     aux += 1;
+                }
+                NsBlock::SecondOrder(_) | NsBlock::Psd(_) => {
+                    let dim = b.dim();
+                    let mut pos = Vec::with_capacity(dim * (dim + 1) / 2);
+                    for i in 0..dim {
+                        for j in 0..=i {
+                            pos.push(coord_to_pos[&(zb + i, zb + j)]);
+                        }
+                    }
+                    z_pos.push(ZPos::DenseLower { dim, pos });
                 }
                 NsBlock::Nonsym(_) => {
                     let diag = [
@@ -941,7 +966,7 @@ impl NsKkt {
 
     /// Write `−M⁻¹ − reg·I` into the cone block of `out` (a copy of
     /// `self.values`), returning the per-block scaling for use in the RHS and
-    /// slack recovery. `None` if any exp scaling fails.
+    /// slack recovery. `None` if any exp, power or PSD scaling fails.
     fn update_blocks(
         &self,
         cone: &NsCone,
@@ -964,7 +989,7 @@ impl NsKkt {
                     }
                     scalings.push(BlockScaling::Orthant { sz_ratio, s_tilde });
                 }
-                (NsBlock::SecondOrder(m), ZPos::SecondOrderDense { dim, pos }) => {
+                (NsBlock::SecondOrder(m), ZPos::DenseLower { dim, pos }) => {
                     debug_assert_eq!(m, dim);
                     let sb = &s[*off..off + m];
                     let zb = &z[*off..off + m];
@@ -1012,6 +1037,18 @@ impl NsKkt {
                     }
                     out[*aux_pos] = 1.0;
                     scalings.push(BlockScaling::SecondOrder { diag, u });
+                }
+                (NsBlock::Psd(n), ZPos::DenseLower { dim, pos }) => {
+                    let psd = PsdCone::new(*n);
+                    let w = psd.nt_scaling(&s[*off..off + dim], &z[*off..off + dim])?;
+                    for (&p, h) in pos.iter().zip(psd.scaling_lower(&w)) {
+                        out[p] = -h;
+                    }
+                    // Row-major lower triangle: row `i` ends at its diagonal.
+                    for i in 0..*dim {
+                        out[pos[i * (i + 3) / 2]] -= reg;
+                    }
+                    scalings.push(BlockScaling::Psd { cone: psd, w });
                 }
                 (NsBlock::Nonsym(nscone), ZPos::Dense { diag, lower }) => {
                     let sb = &s[*off..off + 3];
@@ -1081,9 +1118,28 @@ fn matvec3(m: &[[f64; 3]; 3], v: &[f64]) -> [f64; 3] {
     ]
 }
 
+/// Right-hand side of a self-scaled (second-order or PSD) block,
+/// `Arw(z)⁻¹·(s∘z + Δsᵃ∘Δzᵃ − σμe)` with `∘` the cone's Jordan product. The
+/// second-order term is in it when the affine step `aff = (Δsᵃ, Δzᵃ)` is given.
+fn jordan_comp_term<C: Cone>(
+    cone: &C,
+    s: &[f64],
+    z: &[f64],
+    sigma_mu: f64,
+    aff: Option<(&[f64], &[f64])>,
+    out: &mut [f64],
+) {
+    let mut r_c = vec![0.0; s.len()];
+    match aff {
+        Some((ds, dz)) => cone.comp_residual_corrector(s, z, ds, dz, sigma_mu, &mut r_c),
+        None => cone.comp_residual(s, z, sigma_mu, &mut r_c),
+    }
+    cone.rhs_comp_term(s, z, &r_c, out);
+}
+
 /// Predictor right-hand side. For orthant/non-symmetric blocks
-/// `comp = −M⁻¹·rc`, `rc = −z + σμ·s̃`. For a second-order cone it is the
-/// self-scaled term `Arw(z)⁻¹·(s∘z − σμe)` (the cone's `rhs_comp_term`).
+/// `comp = −M⁻¹·rc`, `rc = −z + σμ·s̃`. For a second-order or PSD cone it is
+/// the self-scaled term of [`jordan_comp_term`].
 fn comp_term(
     cone: &NsCone,
     scalings: &[BlockScaling],
@@ -1102,11 +1158,27 @@ fn comp_term(
                 }
             }
             BlockScaling::SecondOrder { .. } => {
+                let of = off..off + d;
                 let soc = SecondOrderCone::new(d);
-                let (sb, zb) = (&s[off..off + d], &z[off..off + d]);
-                let mut r_c = vec![0.0; d];
-                soc.comp_residual(sb, zb, sigma_mu, &mut r_c);
-                soc.rhs_comp_term(sb, zb, &r_c, &mut out[off..off + d]);
+                jordan_comp_term(
+                    &soc,
+                    &s[of.clone()],
+                    &z[of.clone()],
+                    sigma_mu,
+                    None,
+                    &mut out[of],
+                );
+            }
+            BlockScaling::Psd { cone, .. } => {
+                let of = off..off + d;
+                jordan_comp_term(
+                    cone,
+                    &s[of.clone()],
+                    &z[of.clone()],
+                    sigma_mu,
+                    None,
+                    &mut out[of],
+                );
             }
             BlockScaling::Nonsym { minv, s_tilde } => {
                 let rc = [
@@ -1174,21 +1246,32 @@ fn comp_term_corr(
                 out[off + 1] = -mc[1];
                 out[off + 2] = -mc[2];
             }
-            (NsBlock::SecondOrder(_), BlockScaling::SecondOrder { .. }) => {
-                // Self-scaled corrector: rhs from the Jordan second-order term
-                // s∘z + ds_aff∘dz_aff − σμe (the cone's own corrector).
+            // Self-scaled corrector: rhs from the Jordan second-order term
+            // s∘z + ds_aff∘dz_aff − σμe (the cone's own corrector).
+            (_, BlockScaling::SecondOrder { .. }) => {
+                let of = off..off + d;
+                let aff = Some((&ds_aff[of.clone()], &dz_aff[of.clone()]));
                 let soc = SecondOrderCone::new(d);
-                let (sb, zb) = (&s[off..off + d], &z[off..off + d]);
-                let mut r_c = vec![0.0; d];
-                soc.comp_residual_corrector(
-                    sb,
-                    zb,
-                    &ds_aff[off..off + d],
-                    &dz_aff[off..off + d],
+                jordan_comp_term(
+                    &soc,
+                    &s[of.clone()],
+                    &z[of.clone()],
                     sigma_mu,
-                    &mut r_c,
+                    aff,
+                    &mut out[of],
                 );
-                soc.rhs_comp_term(sb, zb, &r_c, &mut out[off..off + d]);
+            }
+            // Centered step plus the second-order term in the NT-scaled
+            // coordinates (dropped if its eigensolve fails, as for exp/power).
+            (_, BlockScaling::Psd { cone, w }) => {
+                let of = off..off + d;
+                let (sb, zb) = (&s[of.clone()], &z[of.clone()]);
+                let corr = cone.scaled_corrector(w, zb, &ds_aff[of.clone()], &dz_aff[of.clone()]);
+                let outb = &mut out[of];
+                jordan_comp_term(cone, sb, zb, sigma_mu, None, outb);
+                for (o, c) in outb.iter_mut().zip(corr.iter().flatten()) {
+                    *o += c;
+                }
             }
             _ => unreachable!("block/scaling shape mismatch"),
         }
@@ -1211,6 +1294,13 @@ fn recover_ds(cone: &NsCone, scalings: &[BlockScaling], comp: &[f64], dz: &[f64]
                 let utdz: f64 = u.iter().zip(dzb).map(|(ui, di)| ui * di).sum();
                 for i in 0..d {
                     ds[off + i] = -comp[off + i] - (diag[i] * dzb[i] + u[i] * utdz);
+                }
+            }
+            BlockScaling::Psd { cone, w } => {
+                let dsb = &mut ds[off..off + d];
+                cone.apply_scaling(w, &dz[off..off + d], dsb);
+                for (di, ci) in dsb.iter_mut().zip(&comp[off..off + d]) {
+                    *di = -ci - *di;
                 }
             }
             BlockScaling::Nonsym { minv, .. } => {
@@ -1268,8 +1358,9 @@ fn nscone_mem_tol(mu: f64) -> f64 {
 }
 
 /// Largest `α ∈ (0, α_cap]` keeping `s + α ds ∈ int K` and `z + α dz ∈ int K*`
-/// for every block, by closed form on orthant blocks and backtracking on exp
-/// blocks (no closed-form boundary root). Returns a strictly interior step.
+/// for every block, by closed form on orthant and second-order blocks, by
+/// eigenvalues on PSD blocks and by backtracking on exp/power blocks (no
+/// closed-form boundary root). Returns a strictly interior step.
 fn max_step(
     cone: &NsCone,
     s: &[f64],
@@ -1281,12 +1372,17 @@ fn max_step(
     mu: f64,
 ) -> f64 {
     let mut alpha = alpha_cap;
-    // Orthant + second-order cone closed forms first.
+    // Orthant + second-order + PSD cones first.
     for &(off, b) in &cone.blocks {
+        let of = off..off + b.dim();
         if let NsBlock::SecondOrder(m) = b {
             let soc = SecondOrderCone::new(m);
-            alpha = alpha.min(soc.max_step(&s[off..off + m], &ds[off..off + m], tau));
-            alpha = alpha.min(soc.max_step(&z[off..off + m], &dz[off..off + m], tau));
+            alpha = alpha.min(soc.max_step(&s[of.clone()], &ds[of.clone()], tau));
+            alpha = alpha.min(soc.max_step(&z[of.clone()], &dz[of], tau));
+        } else if let NsBlock::Psd(n) = b {
+            let psd = PsdCone::new(n);
+            alpha = alpha.min(psd.max_step(&s[of.clone()], &ds[of.clone()], tau));
+            alpha = alpha.min(psd.max_step(&z[of.clone()], &dz[of], tau));
         }
     }
     for &(off, b) in &cone.blocks {
@@ -1369,7 +1465,7 @@ fn detect_infeasibility_nscone(
 }
 
 /// Solve `min cᵀx s.t. Ax = b, Gx + s = h, s ∈ K` with `K` a product of
-/// orthant and exponential cones, via the non-symmetric HSDE.
+/// [`NsBlock`]s, via the non-symmetric HSDE.
 fn run_nonsym<F>(
     prob: &QpProblem,
     specs: &[NsBlock],
@@ -1999,8 +2095,8 @@ where
 }
 
 /// Solve `min cᵀx s.t. Ax = b, Gx + s = h, s ∈ K` with `K` a product of
-/// orthant, second-order, exponential, and power cones, via the non-symmetric
-/// HSDE (cold self-dual start).
+/// orthant, second-order, PSD, exponential, and power cones, via the
+/// non-symmetric HSDE (cold self-dual start).
 pub fn solve_conic_hsde_nonsym<F>(
     prob: &QpProblem,
     specs: &[NsBlock],
@@ -2628,7 +2724,7 @@ mod tests {
         );
         assert!(matches!(
             kkt.z_pos.as_slice(),
-            [ZPos::SecondOrderDense { dim: 3, .. }]
+            [ZPos::DenseLower { dim: 3, .. }]
         ));
     }
 

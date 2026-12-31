@@ -862,16 +862,11 @@ fn solve(info: &mut PounceQpInfo) -> c_int {
     let s = info.settings;
     let conic = !info.cones.is_empty();
     if conic {
-        let nonsym = info
-            .cones
-            .iter()
-            .any(|c| matches!(c, ConeSpec::Exponential | ConeSpec::Power(_)));
-        let psd = info.cones.iter().any(|c| matches!(c, ConeSpec::Psd(_)));
         let rows = info
             .cones
             .iter()
             .try_fold(0usize, |acc, c| acc.checked_add(c.dim()));
-        if (nonsym && psd) || rows != Some(info.m_ineq) {
+        if rows != Some(info.m_ineq) {
             return POUNCE_ERR_CONES;
         }
         if s.method != Method::Ipm

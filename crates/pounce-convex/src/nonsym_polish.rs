@@ -34,9 +34,10 @@
 //!
 //! every second-order block is inactive, active on `ψ(s) = s₀ − ‖s̄‖` (smooth
 //! away from the apex, `∇ψ = (1, −s̄/‖s̄‖)`, `−∇²ψ = (I − ūūᵀ)/‖s̄‖` on `s̄`), or
-//! held at its apex, and every orthant row is active (`sᵢ = 0`) or inactive
-//! (`zᵢ = 0`). On that
-//! guess the KKT conditions are a square system of smooth equations,
+//! held at its apex, every PSD block is inactive or held at the nullity of its
+//! `S` ([`crate::psd_active`]), and every orthant row is active (`sᵢ = 0`) or
+//! inactive (`zᵢ = 0`). On that guess the KKT conditions are a square system of
+//! smooth equations,
 //!
 //! ```text
 //!   c + Px + Aᵀy + G_oᵀz_o + Σ_k λ_k G_kᵀ∇ψ(s_k) = 0
@@ -90,9 +91,10 @@
 //! scale-relative KKT certificate it already uses to judge optimality, and
 //! keeps the IPM point unless the proposal does better.
 
-use crate::cones::BarrierCone;
+use crate::cones::{BarrierCone, PsdCone};
 use crate::hsde_nonsym::{NonsymCone, NsBlock};
 use crate::ipm::{dot, inf_norm};
+use crate::psd_active::{PsdActive, PsdEval, guess_nullity};
 use crate::qp::QpProblem;
 use pounce_common::types::Index;
 use pounce_linsol::{Factorization, SparseSymLinearSolverInterface};
@@ -160,6 +162,8 @@ enum PBlock<'a> {
     Nonsym(&'a NonsymCone),
     /// A second-order cone of the given dimension.
     Soc(usize),
+    /// A PSD cone of the given matrix order.
+    Psd(usize),
 }
 
 impl PBlock<'_> {
@@ -167,6 +171,7 @@ impl PBlock<'_> {
         match self {
             PBlock::Nonsym(_) => 3,
             PBlock::Soc(m) => *m,
+            PBlock::Psd(n) => n * (n + 1) / 2,
         }
     }
 }
@@ -180,7 +185,7 @@ enum Boundary {
     Pow { alpha: f64, sigma: f64 },
 }
 
-/// The guess for one exp/power block (see the module docs).
+/// The guess for one block (see the module docs).
 #[derive(Clone, Copy, PartialEq)]
 enum Guess {
     Inactive,
@@ -189,6 +194,8 @@ enum Guess {
     Held([bool; 3]),
     /// A second-order block held at its apex, all its rows at zero.
     SocApex,
+    /// A PSD block whose `S` has this nullity (`≥ 1`).
+    Nullity(usize),
 }
 
 /// What an active block is held on.
@@ -359,6 +366,14 @@ fn guess_soc(s: &[f64], z: &[f64], faces: bool) -> Guess {
         Guess::Active
     } else {
         Guess::Inactive
+    }
+}
+
+/// Guess the nullity of a PSD block of order `n` (`z` already scaled by `ω`).
+fn guess_psd(s: &[f64], z: &[f64], n: usize) -> Guess {
+    match guess_nullity(s, z, n) {
+        0 => Guess::Inactive,
+        k => Guess::Nullity(k),
     }
 }
 
@@ -536,10 +551,10 @@ type Point = (Vec<f64>, Vec<f64>, Vec<f64>);
 
 /// Polish the IPM solution `(x, y, z)` (un-homogenized) of
 /// `min ½xᵀPx + cᵀx s.t. Ax = b, Gx + s = h, s ∈ K` on its active set, `K` a
-/// product of orthant, exponential and power blocks. Returns the polished
-/// `(x, y, z)`, or `None` when the polish does not apply or does not converge
-/// to a sign-feasible point (see the module docs). The caller decides whether
-/// the proposal is better than what it has.
+/// product of orthant, second-order, PSD, exponential and power blocks. Returns
+/// the polished `(x, y, z)`, or `None` when the polish does not apply or does
+/// not converge to a sign-feasible point (see the module docs). The caller
+/// decides whether the proposal is better than what it has.
 pub(crate) fn polish_nonsym<F>(
     prob: &QpProblem,
     specs: &[NsBlock],
@@ -551,7 +566,7 @@ pub(crate) fn polish_nonsym<F>(
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
-    // (offset, block) of every exp/power and second-order block, and the
+    // (offset, block) of every exp/power, second-order and PSD block, and the
     // orthant rows.
     let mut cones: Vec<(usize, PBlock)> = Vec::new();
     let mut orthant: Vec<usize> = Vec::new();
@@ -569,6 +584,10 @@ where
             NsBlock::SecondOrder(m) => {
                 cones.push((off, PBlock::Soc(*m)));
                 off += m;
+            }
+            NsBlock::Psd(n) => {
+                cones.push((off, PBlock::Psd(*n)));
+                off += n * (n + 1) / 2;
             }
         }
     }
@@ -594,6 +613,7 @@ where
                 match b {
                     PBlock::Nonsym(nc) => guess_block(nc, sb, zb, faces),
                     PBlock::Soc(_) => guess_soc(sb, zb, faces),
+                    PBlock::Psd(n) => guess_psd(sb, zb, n),
                 }
             })
             .collect();
@@ -658,6 +678,8 @@ struct Iterate {
     /// `s` of each active exp/power block (`None` for a second-order one,
     /// whose `s` is read off `x`).
     sb: Vec<Option<BoundaryPoint>>,
+    /// `svec(Y)` of each active PSD block.
+    yp: Vec<Vec<f64>>,
 }
 
 /// `ψ`'s derivatives at an active block's `s`.
@@ -674,20 +696,23 @@ struct Deriv {
 /// block they were evaluated with (the Jacobian reuses them).
 struct Residual {
     /// Stationarity, `Ax − b`, and `−s` on the active/held rows; in the
-    /// active blocks' positions `ψ(h_k − G_k x)` for a second-order block and
+    /// active blocks' positions `ψ(h_k − G_k x)` for a second-order block,
+    /// `svec(F(h_k − G_k x))` for a PSD one and
     /// zero for an exp/power one, whose `ψ(s_k) = 0` holds by construction.
     r: Vec<f64>,
     /// `s_k − (h_k − G_k x)` of each active block (zero for a second-order
     /// block).
     rs: Vec<Vec<f64>>,
     derivs: Vec<Deriv>,
+    /// `F` of each active PSD block.
+    psd: Vec<PsdEval>,
     norm: f64,
 }
 
 /// The polish system for one active-set guess.
 struct System<'a> {
     prob: &'a QpProblem,
-    /// Row offset and cone of each exp/power and second-order block.
+    /// Row offset and cone of each exp/power, second-order and PSD block.
     cones: &'a [(usize, PBlock<'a>)],
     orthant: &'a [usize],
     /// Whether each row of `orthant` is active.
@@ -714,7 +739,8 @@ impl System<'_> {
         let s = slack(prob, x);
 
         // Unknowns: x (n) | y (m_eq) | z_o (active orthant and held rows) |
-        // ν = −λ (active exp/power blocks).
+        // ν = −λ (active exp/power and second-order blocks) | −Y (active PSD
+        // blocks).
         let mut rows: Vec<(usize, usize)> = Vec::new(); // (row, col)
         let mut col = n + m_eq;
         for (&i, &active) in self.orthant.iter().zip(self.orth_active) {
@@ -742,6 +768,7 @@ impl System<'_> {
             zo: rows.iter().map(|&(i, _)| z[i]).collect(),
             lam: Vec::new(),
             sb: Vec::new(),
+            yp: Vec::new(),
         };
         for (&(off, b), g) in self.cones.iter().zip(self.guesses) {
             if *g != Guess::Active {
@@ -759,6 +786,8 @@ impl System<'_> {
                     let (_, g, _) = soc_psi(&s[off..off + m])?;
                     (RowKind::Soc(m), None, g)
                 }
+                // Guessed by its nullity, below.
+                PBlock::Psd(_) => return None,
             };
             // λ from the least-squares fit z ≈ λ∇ψ.
             let lam = dot(zb, &grad) / dot(&grad, &grad);
@@ -772,15 +801,27 @@ impl System<'_> {
             it.sb.push(pt);
             col += 1;
         }
+        let mut row_of_g: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m_ineq];
+        for t in &prob.g {
+            row_of_g[t.row].push((t.col, t.val));
+        }
+        let mut psds: Vec<PsdActive> = Vec::new();
+        for (&(off, b), g) in self.cones.iter().zip(self.guesses) {
+            let (PBlock::Psd(order), Guess::Nullity(k)) = (b, *g) else {
+                continue;
+            };
+            let of = off..off + b.dim();
+            let zw: Vec<f64> = z[of.clone()].iter().map(|v| self.omega * v).collect();
+            let p = PsdActive::new((off, order, k, col), &s[of.clone()], &zw, &row_of_g)?;
+            it.yp.push(p.multiplier(&z[of]));
+            col += p.n_mult();
+            psds.push(p);
+        }
         let dim = col;
 
         // --- constant sparsity: P, A, G_o once; per-active-block entries --------
         // The (x,x) block also carries Σ λ_k G_kᵀ(−∇²ψ)G_k, whose pattern is the
         // pairs of columns appearing in rows 1.. of block k (∇²ψ has no row 0).
-        let mut row_of_g: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m_ineq];
-        for t in &prob.g {
-            row_of_g[t.row].push((t.col, t.val));
-        }
         let mut entries: BTreeMap<(usize, usize), f64> = BTreeMap::new();
         let mut add = |r: usize, c: usize, v: f64| {
             let (r, c) = if r >= c { (r, c) } else { (c, r) };
@@ -823,6 +864,19 @@ impl System<'_> {
                 }
             }
         }
+        for p in &psds {
+            for (c, j1) in p.columns().enumerate() {
+                for a in 0..p.n_mult() {
+                    add(p.col + a, j1, 0.0);
+                }
+                for j2 in p.columns().take(c + 1) {
+                    add(j1, j2, 0.0);
+                }
+            }
+            for a in 0..p.n_mult() {
+                add(p.col + a, p.col + a, -POLISH_REG);
+            }
+        }
         let mut pos_of: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         let mut airn: Vec<Index> = Vec::with_capacity(entries.len());
         let mut ajcn: Vec<Index> = Vec::with_capacity(entries.len());
@@ -837,6 +891,19 @@ impl System<'_> {
             let key = if r >= c { (r, c) } else { (c, r) };
             pos_of[&key]
         };
+        // Positions of each active PSD block's Jacobian entries (by column,
+        // then multiplier) and curvature entries (packed lower triangle).
+        let psd_pos: Vec<(Vec<usize>, Vec<usize>)> = psds
+            .iter()
+            .map(|p| {
+                let (mut jac, mut curv) = (Vec::new(), Vec::new());
+                for (c, j1) in p.columns().enumerate() {
+                    jac.extend((0..p.n_mult()).map(|a| pos(p.col + a, j1)));
+                    curv.extend(p.columns().take(c + 1).map(|j2| pos(j1, j2)));
+                }
+                (jac, curv)
+            })
+            .collect();
 
         // --- Newton -------------------------------------------------------------
         // Scale for the stopping rule: magnitude of the data the residuals are
@@ -895,6 +962,17 @@ impl System<'_> {
                 }
                 derivs.push(d);
             }
+            let mut psd = Vec::with_capacity(psds.len());
+            for (p, y) in psds.iter().zip(&it.yp) {
+                let ev = p.eval(&sk[p.off..p.off + p.dim()])?;
+                for (q, zq) in p.dual(&ev, y).iter().enumerate() {
+                    for &(j, v) in &row_of_g[p.off + q] {
+                        rd[j] += zq * v;
+                    }
+                }
+                r[p.col..p.col + p.n_mult()].copy_from_slice(&ev.psi);
+                psd.push(ev);
+            }
             r[..n].copy_from_slice(&rd);
             let mut ax = vec![0.0; m_eq];
             prob.a_mul(&it.x, &mut ax);
@@ -910,6 +988,7 @@ impl System<'_> {
                 r,
                 rs,
                 derivs,
+                psd,
                 norm,
             })
         };
@@ -955,6 +1034,20 @@ impl System<'_> {
                             }
                         }
                     }
+                }
+            }
+            for (((p, ev), y), (jac, curv)) in psds.iter().zip(&res.psd).zip(&it.yp).zip(&psd_pos) {
+                let m = p.n_mult();
+                // `vals` is already borrowed by the first closure.
+                let mut h = vec![0.0; curv.len()];
+                p.jacobian(
+                    ev,
+                    y,
+                    |c, a, v| vals[jac[c * m + a]] -= v,
+                    |c1, c2, v| h[c1 * (c1 + 1) / 2 + c2] = v,
+                );
+                for (&k, v) in curv.iter().zip(&h) {
+                    vals[k] += v;
                 }
             }
             if vals.iter().chain(&step).any(|v| !v.is_finite()) {
@@ -1018,6 +1111,11 @@ impl System<'_> {
                     t.lam[k] -= alpha * step[e.col];
                     t.sb[k] = it.sb[k].map(|p| p.moved(&res.derivs[k].s, &ds[k], alpha));
                 }
+                for (p, y) in psds.iter().zip(t.yp.iter_mut()) {
+                    for (v, d) in y.iter_mut().zip(&step[p.col..]) {
+                        *v -= alpha * d;
+                    }
+                }
                 if let Some(rt) = residual(&t)
                     && rt.norm < res.norm
                 {
@@ -1039,7 +1137,12 @@ impl System<'_> {
         }
 
         // --- sign checks and the full dual --------------------------------------
-        let zmax = inf_norm(&it.zo).max(inf_norm(&it.lam)).max(1.0);
+        let zmax = it
+            .yp
+            .iter()
+            .fold(inf_norm(&it.zo).max(inf_norm(&it.lam)).max(1.0), |m, y| {
+                m.max(inf_norm(y))
+            });
         let floor = SIGN_SLACK * zmax;
         if it.zo[..n_orth].iter().chain(&it.lam).any(|&v| v < -floor) {
             return None;
@@ -1067,10 +1170,23 @@ impl System<'_> {
                 zk[e.off + q] = l * gq;
             }
         }
+        for ((p, ev), y) in psds.iter().zip(&res.psd).zip(&it.yp) {
+            let y = p.clip(y, floor)?;
+            zk[p.off..p.off + p.dim()].copy_from_slice(&p.dual(ev, &y));
+        }
         let mut near_face = Vec::new();
         for (k, (&(off, b), g)) in self.cones.iter().zip(self.guesses).enumerate() {
             let nc = match b {
                 PBlock::Nonsym(nc) => nc,
+                PBlock::Psd(order) => {
+                    // Inactive or held at its nullity, `S` must be in the cone.
+                    let low = PsdCone::new(order).min_eig(&sk[off..off + b.dim()]);
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    if !(low >= out) {
+                        return None;
+                    }
+                    continue;
+                }
                 PBlock::Soc(m) => {
                     // Inactive: inside the cone. At the apex: `z ∈ K* = K`.
                     // `!(· >= ·)` also rejects a NaN margin.

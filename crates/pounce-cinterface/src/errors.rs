@@ -112,8 +112,7 @@ pub const POUNCE_ERR_WORKING_SET: c_int = -42;
 
 /// The QP is incomplete: no objective, or declared rows never set.
 pub const POUNCE_ERR_INCOMPLETE: c_int = -60;
-/// The cones do not partition the inequality rows, or PSD is mixed with the
-/// exponential or power cone.
+/// The cones do not partition the inequality rows.
 pub const POUNCE_ERR_CONES: c_int = -61;
 /// An option the selected engine would silently drop.
 pub const POUNCE_ERR_OPTIONS: c_int = -62;
