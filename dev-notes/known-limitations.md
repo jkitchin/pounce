@@ -3370,33 +3370,31 @@ leaves the number of solved models where it is.
 
 ---
 
-## Active-set SQP: a solved QP can end as `Search_Direction_Becomes_Too_Small`
+## Active-set SQP: a solved QP can still end as `Search_Direction_Becomes_Too_Small` with `sqp_globalization=l1-elastic`
 
-*Measured on Maros-Meszaros, December 2026, `algorithm=active-set-sqp
-solver_selection=nlp`.*
+*Measured on Maros-Meszaros QSCSD1 and QSCSD6, December 2026,
+`algorithm=active-set-sqp solver_selection=nlp`.*
 
 ### What is wrong
 
 The SQP solves its step QPs to a tolerance that grows with the data
 (`sqp_qp_opt_tol` times the largest gradient or Hessian entry), and then holds
 the multipliers to `sqp_tol`, which does not. A multiplier between the two is
-right for the QP and wrong for the SQP. The next step is zero, and the solve
-ends there.
+right for the QP and wrong for the SQP, and the next step is zero. After such a
+step the QPs are held to `sqp_qp_opt_tol` itself. That solves both models with
+the default filter line search. The l1 line search refuses the step instead, as
+it gains nothing on the merit function, and the solve ends there, at the right
+objective. The overall error is `1.2e-8` on QSCSD1 and `7e-15` on QSCSD6.
 
-### How big
+### What was tried
 
-Two of 97 models, QSCSD1 and QSCSD6, before and after the fix for dependent
-rows. QSCSD1 stops at the right objective with an overall error of `6e-10` and a
-multiplier of `-1.9e-8` where it should not be negative.
+Asking for the exact tolerance when the line search fails, as well as after a
+step of zero. It solves QSCSD6 and not QSCSD1, where the QP then finds a step of
+`1.4e-9` and the merit function cannot see it.
 
-MOSARQP2 reports the same status for another reason: the first factorization of
-its elastic phase has one or two pivots of the wrong sign at every shift, on both
-linear-algebra paths, and the SQP stops at its start. That was so before too,
-and was not looked into. `solver_selection=qp-active-set` solves it.
+### How to tell whether a fix works
 
-### What to do
-
-`sqp_qp_opt_tol=1e-10` solves QSCSD1 and QSCSD6. A lower default is not the
-answer: the tolerance is scaled because step QPs of badly scaled models ended at
-the iteration limit without it (gh#358). Asking for more accuracy only after a
-zero step at a point that is not accepted yet was not tried.
+Both models end `Optimal` with either line search, and
+`a_multiplier_the_scaled_qp_tolerance_excuses_does_not_stall_the_sqp`
+(`crates/pounce-algorithm/src/sqp/tests.rs`) passes with
+`SqpGlobalization::L1Elastic`.

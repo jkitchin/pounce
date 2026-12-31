@@ -447,6 +447,8 @@ impl SqpAlgorithm {
         // into the CURRENT iterate cost. Written at the end of each
         // iteration, read at the top of the next, `None` on row 0.
         let mut prev_step: Option<SqpStepRecord> = None;
+        // Whether the step QPs are held to `opt_tol` itself; see its one use.
+        let mut unscaled_opt_tol = false;
         // Reset filter state at the top of each optimize call.
         self.filter = SqpFilter::new();
         // Cache the most recent f(x) and c(x) so we don't
@@ -1141,6 +1143,22 @@ impl SqpAlgorithm {
             if scale > 1.0 {
                 self.qp_opts.opt_tol = base.opt_tol * scale;
                 self.qp_opts.feas_tol = base.feas_tol * scale;
+            }
+            // The scaled `opt_tol` can be looser than the `tol` the multipliers
+            // were just held to, and one between the two is right for the QP and
+            // not for the NLP. The QP then answers with no step, and as nothing
+            // moved the next one is the same: Maros-Meszaros QSCSD1 sat at its
+            // optimum with a multiplier of `-1.9e-8` until the line search gave
+            // up. So once a full step was round-off, the QPs are held to the
+            // tolerance the options name, for the rest of the solve.
+            let x_inf = crate::sqp::line_search::inf_norm(&iter.x);
+            unscaled_opt_tol |= prev_step.as_ref().is_some_and(|s| {
+                s.alpha == 1.0
+                    && !s.soc
+                    && s.p_inf <= crate::sqp::filter::TINY_STEP_TOL * (1.0 + x_inf)
+            });
+            if unscaled_opt_tol {
+                self.qp_opts.opt_tol = base.opt_tol;
             }
             // The gh#1295 rescue QPs get the same scaled tolerances. Their
             // time limit is taken afresh from the deadline at each solve

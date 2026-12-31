@@ -197,7 +197,7 @@ const THETA_MIN_FACT: Number = 1e-4;
 const ETA_PHI: Number = 1e-4;
 /// A step is *tiny* when `|p_i| ≤ TINY_STEP_TOL·(1 + |x_i|)` in every
 /// component (Ipopt's `tiny_step_tol`, `10·ε`): below round-off in `x`.
-const TINY_STEP_TOL: Number = 10.0 * Number::EPSILON;
+pub(crate) const TINY_STEP_TOL: Number = 10.0 * Number::EPSILON;
 /// Consecutive tiny steps after which the search reports failure.
 const MAX_TINY_STEPS: u32 = 2;
 /// A run of tiny steps that brings the stationarity residual to at most

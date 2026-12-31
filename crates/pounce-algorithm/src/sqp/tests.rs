@@ -5051,3 +5051,82 @@ fn crossover_step4_continues_on_step3s_qp_solver_and_factors_once_per_qp() {
         res.n_qp_solves
     );
 }
+
+/// `min 50·x₂ − 3e-8·x₀` with `x₁ + x₂ = 1`, `0 ≤ x₀ ≤ 1` and `x₁, x₂ ≥ 0`: the
+/// gradient of 50 scales the step QP's `opt_tol` to 5e-8, above both the
+/// multiplier of `x₀ ≥ 0` and the 1e-8 that the outer test holds it to.
+struct SmallMultiplierLp;
+
+impl SqpProblemSpec for SmallMultiplierLp {
+    fn n(&self) -> usize {
+        3
+    }
+    fn m(&self) -> usize {
+        1
+    }
+    fn x_init(&self) -> Vec<f64> {
+        vec![0.0, 1.0, 0.0]
+    }
+    fn variable_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+        (vec![0.0; 3], vec![1.0, 2e19, 2e19])
+    }
+    fn constraint_bounds(&self) -> (Vec<f64>, Vec<f64>) {
+        (vec![1.0], vec![1.0])
+    }
+    fn eval_f(&mut self, x: &[f64]) -> f64 {
+        50.0 * x[2] - 3e-8 * x[0]
+    }
+    fn eval_grad_f(&mut self, _x: &[f64]) -> Vec<f64> {
+        vec![-3e-8, 0.0, 50.0]
+    }
+    fn eval_c(&mut self, x: &[f64]) -> Vec<f64> {
+        vec![x[1] + x[2]]
+    }
+    fn eval_jac_c(&mut self, _x: &[f64]) -> Triplet {
+        Triplet {
+            n_rows: 1,
+            n_cols: 3,
+            irow: vec![1, 1],
+            jcol: vec![2, 3],
+            vals: vec![1.0, 1.0],
+        }
+    }
+    fn eval_hess_lag(&mut self, _x: &[f64], _lambda_g: &[f64]) -> Triplet {
+        Triplet {
+            n_rows: 3,
+            n_cols: 3,
+            irow: vec![],
+            jcol: vec![],
+            vals: vec![],
+        }
+    }
+}
+
+/// Started with `x₀ ≥ 0` in the working set, the step QP answers with no step,
+/// and every one after it did the same: here to the iteration limit, and on
+/// Maros-Meszaros QSCSD1 and QSCSD6 until the line search gave up.
+#[test]
+fn a_multiplier_the_scaled_qp_tolerance_excuses_does_not_stall_the_sqp() {
+    use pounce_qp::{BoundStatus, ConsStatus, WorkingSet};
+    let mut nlp = SmallMultiplierLp;
+    let warm = SqpIterates {
+        x: nlp.x_init(),
+        lambda_g: vec![0.0],
+        lambda_x: vec![0.0, 0.0, 50.0],
+        working: Some(WorkingSet {
+            bounds: vec![
+                BoundStatus::AtLower,
+                BoundStatus::Inactive,
+                BoundStatus::AtLower,
+            ],
+            constraints: vec![ConsStatus::Equality],
+        }),
+    };
+    let qp = ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()));
+    let res = SqpAlgorithm::new(qp, SqpOptions::default())
+        .optimize_with_warm_start(&mut nlp, Some(warm))
+        .unwrap();
+    assert_eq!(res.status, SqpStatus::Optimal);
+    assert!((res.x[0] - 1.0).abs() < 1e-9, "{:?}", res.x);
+    assert_eq!(res.n_qp_solves, 2, "one QP to see it, one to repair it");
+}

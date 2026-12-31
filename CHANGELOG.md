@@ -147,6 +147,15 @@ changes.
   solver's two ways of updating its factors cannot finish is tried on the
   other, up to 1,000 variables and constraints. This affects the same callers
   as the entry above.
+- `algorithm=active-set-sqp` no longer ends as
+  `Search_Direction_Becomes_Too_Small` at a solution it has reached. On a model
+  with large coefficients its QPs could accept a bound multiplier of the wrong
+  sign, too small for them and too large for the SQP, and nothing moved after
+  that. Maros-Meszaros QSCSD1 and QSCSD6 ended so and are solved.
+- The active-set QP solver finds constraints that are dependent only through a
+  long chain of them. It failed there with `inertia control exhausted 12 shifts`
+  or `KKT inertia mismatch`, and `algorithm=active-set-sqp` stopped at its first
+  step on Maros-Meszaros MOSARQP2.
 - The active-set QP solver no longer gives up on a QP whose objective gains
   more than `1e6` per unit of constraint violation, such as `min −1e8·x` with
   the row `0.5 ≤ x ≤ 1`.
