@@ -94,6 +94,12 @@ changes.
   A few correct bounds without a box are lost to this.
 - The documentation said that `pounce` reads `.cbf` files. `pounce_cblib` does,
   a separate binary in the container image and the source tree.
+- `pounce_cblib` no longer drops entries of a PSD constraint that a `.cbf` file
+  gives above the diagonal. All 21 CBLIB `expdesign` models do that: the 14
+  `_A` and `_E` ones were reported solved at a wrong objective (about 0 for
+  7.1766 on `expdesign_A_12_6`), and the seven `_D` ones failed. All are solved
+  now. An entry outside its matrix, or one given on both sides of the diagonal, is
+  an error.
 - `l1_exact_penalty_barrier=yes` (and `l1_fallback_on_restoration_failure=yes`)
   wrote the penalty's slack variables into the `.sol` file and the JSON report's
   `solution.x`: 14 values for a 4-variable model. AMPL and Pyomo read a `.sol` by

@@ -32,6 +32,7 @@
 //! `dev-notes/hsde.md` (the CBLIB benchmark-tier plan).
 
 use pounce_convex::{ConeSpec, QpProblem, Triplet};
+use std::collections::HashMap;
 use std::fmt;
 
 /// A parsed CBF cone declaration: a kind and the number of scalar rows it
@@ -107,11 +108,12 @@ pub struct CbfModel {
     /// matrix.
     pub psdcon_dims: Vec<usize>,
     /// `HCOORD` entries `(con, var, i, j, val)`: `H_{con,var}[i][j] = val`
-    /// (lower triangle, `i ≥ j`) — the coefficient of scalar variable `var`
-    /// on entry `(i,j)` of PSD constraint `con`.
+    /// — the coefficient of scalar variable `var` on entries `(i,j)` and
+    /// `(j,i)` of PSD constraint `con`. As in the file: CBF asks for one of the
+    /// two, and CBLIB has instances with the upper one (`i < j`).
     pub hcoord: Vec<(usize, usize, usize, usize, f64)>,
-    /// `DCOORD` entries `(con, i, j, val)`: `D_con[i][j] = val` (lower
-    /// triangle) — the constant term of PSD constraint `con`.
+    /// `DCOORD` entries `(con, i, j, val)`: `D_con[i][j] = val`, in either
+    /// triangle like `hcoord` — the constant term of PSD constraint `con`.
     pub dcoord: Vec<(usize, usize, usize, f64)>,
 }
 
@@ -470,6 +472,37 @@ impl CbfModel {
         rows
     }
 
+    /// The lower-triangle position (`i ≥ j`) of entry `(i,j)` of the matrix
+    /// `H_{con,var}`, or `D_con` for `var = None`. An entry outside its matrix
+    /// is an error, not a term to drop. So is one given in both triangles, which
+    /// CBF does not allow: whether the two add up or repeat each other is
+    /// anyone's guess. `side` records the triangle each position came from.
+    fn psd_entry(
+        &self,
+        section: &str,
+        (con, var, i, j): (usize, Option<usize>, usize, usize),
+        side: &mut HashMap<(usize, Option<usize>, usize, usize), bool>,
+    ) -> Result<(usize, usize), CbfError> {
+        let Some(&dim) = self.psdcon_dims.get(con) else {
+            return Err(CbfError::Malformed(format!(
+                "{section} constraint {con} is not in PSDCON"
+            )));
+        };
+        let (row, col) = (i.max(j), i.min(j));
+        if row >= dim {
+            return Err(CbfError::Malformed(format!(
+                "{section} entry ({i},{j}) outside PSD constraint {con} of size {dim}"
+            )));
+        }
+        let upper = i < j;
+        if *side.entry((con, var, row, col)).or_insert(upper) != upper {
+            return Err(CbfError::Malformed(format!(
+                "{section} gives entry ({i},{j}) of PSD constraint {con} in both triangles"
+            )));
+        }
+        Ok((row, col))
+    }
+
     /// Map this instance to a pounce conic program. Variable cones become
     /// slack blocks `s = −Gx ∈ K` (a `G = −I` selection, `h = 0`);
     /// constraint cones use `s = h − Gx = Ax + b ∈ K`. `L=` rows become
@@ -619,14 +652,19 @@ impl CbfModel {
         // by √2 off the diagonal so smat(s) reconstructs the matrix. Appended
         // after the VAR/CON cone rows as Psd blocks.
         if !self.psdcon_dims.is_empty() {
-            use std::collections::HashMap;
             let r2 = std::f64::consts::SQRT_2;
             let mut h_by: HashMap<(usize, usize, usize), Vec<(usize, f64)>> = HashMap::new();
+            let mut side = HashMap::new();
             for &(con, var, i, j, val) in &self.hcoord {
+                if var >= n {
+                    return Err(CbfError::Malformed(format!("HCOORD var {var} ≥ n")));
+                }
+                let (i, j) = self.psd_entry("HCOORD", (con, Some(var), i, j), &mut side)?;
                 h_by.entry((con, i, j)).or_default().push((var, val));
             }
             let mut d_by: HashMap<(usize, usize, usize), f64> = HashMap::new();
             for &(con, i, j, val) in &self.dcoord {
+                let (i, j) = self.psd_entry("DCOORD", (con, None, i, j), &mut side)?;
                 *d_by.entry((con, i, j)).or_insert(0.0) += val;
             }
             for (con, &dim) in self.psdcon_dims.iter().enumerate() {
@@ -863,5 +901,41 @@ DCOORD
         let row0: Vec<_> = cp.prob.g.iter().filter(|t| t.row == 0).collect();
         assert_eq!(row0.len(), 1);
         assert!((row0[0].val - 1.0).abs() < 1e-12); // −H = −(−1) = +1
+    }
+
+    /// `TINY_SDP` with one off-diagonal entry in each of `H` and `D`.
+    fn off_diagonal(h: &str, d: &str) -> String {
+        TINY_SDP
+            .replace("0 0 1 1 -1.0", &format!("0 0 {h} 0.25"))
+            .replace("0 1 1 5.0", &format!("0 {d} 3.0"))
+    }
+
+    #[test]
+    fn a_psd_entry_counts_from_either_triangle() {
+        let conic = |text: &str| parse(text).unwrap().to_conic().unwrap().prob;
+        let want = conic(&off_diagonal("1 0", "1 0"));
+        let r2 = std::f64::consts::SQRT_2;
+        assert_eq!(want.h, vec![2.0, 3.0 * r2, 0.0]);
+        assert!(want.g.iter().any(|t| t.row == 1 && t.val == -0.25 * r2));
+        for (h, d) in [("0 1", "0 1"), ("0 1", "1 0"), ("1 0", "0 1")] {
+            let got = conic(&off_diagonal(h, d));
+            assert_eq!(got.h, want.h, "H ({h}), D ({d})");
+            assert_eq!(format!("{:?}", got.g), format!("{:?}", want.g));
+        }
+    }
+
+    #[test]
+    fn a_psd_entry_that_cannot_be_placed_is_an_error() {
+        let error = |text: String| {
+            let e = parse(&text).unwrap().to_conic().unwrap_err();
+            assert!(matches!(e, CbfError::Malformed(_)), "{e:?}");
+        };
+        error(off_diagonal("0 2", "0 1")); // outside the 2×2 matrix
+        error(off_diagonal("0 1", "2 0"));
+        error(TINY_SDP.replace("0 0 1 1 -1.0", "1 0 1 1 -1.0")); // no constraint 1
+        error(TINY_SDP.replace("0 0 1 1 -1.0", "0 1 1 1 -1.0")); // no variable 1
+        // Both triangles.
+        error(TINY_SDP.replace("0 0 0 0 -1.0\n0 0 1 1 -1.0", "0 0 0 1 1.0\n0 0 1 0 1.0"));
+        error(TINY_SDP.replace("0 0 0 2.0\n0 1 1 5.0", "0 0 1 2.0\n0 1 0 2.0"));
     }
 }

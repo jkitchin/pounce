@@ -30,6 +30,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
+    env:
+      # `target` reached 108 GB of the runner's 145 GB with full debug info in
+      # every test binary, and the disk filled up after the tests had passed
+      # (2026-12-31). Line tables keep file and line in a backtrace. The `test`
+      # profile inherits this from `dev`.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
 
