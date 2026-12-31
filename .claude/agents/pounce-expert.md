@@ -140,8 +140,9 @@ and worth reading. Most crates mirror a directory of Ipopt's source tree.
 ## The life of a solve
 
 1. **Load.**
-   - The CLI reads `.nl` (`pounce-nl`), `.cbf` (conic) or a built-in problem
-     (`--problem`, `--list-problems`).
+   - The CLI reads `.nl` (`pounce-nl`) or a built-in problem (`--problem`,
+     `--list-problems`). Conic `.cbf` files go to a second binary,
+     `pounce_cblib`.
    - Python's `Problem` wraps user callbacks, cyipopt-style.
    - `minimize` takes scipy-style callables.
 2. **Route** (`pounce-cli/src/dispatch.rs`).

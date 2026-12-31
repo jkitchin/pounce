@@ -23,7 +23,7 @@ pluggable backend (FERAL by default, HSL MA57 optionally).
 | **NLP filter-IPM** | general smooth NLP (nonconvex OK) | local (KKT) | `pounce-algorithm` + `pounce-nlp` | CLI default; Python `Problem`/`minimize`; `solver_selection=nlp` |
 | **NLP active-set SQP** | general smooth NLP | local | `pounce-algorithm` (subproblems via `pounce-qp`) | `algorithm=active-set-sqp` |
 | **Convex IPM (LP/QP)** | LP, convex QP | **global** | `pounce-convex` | `solve_qp_ipm`; `pounce.qp.solve_qp`; `solver_selection=lp-ipm`/`qp-ipm` |
-| **Convex IPM (conic)** | SOCP, exp/power/PSD cones, convex QCQP | **global** | `pounce-convex` | `solve_socp_ipm`; `pounce.qp.solve_socp`; `minimize` (convex QCQP); `solver_selection=socp`; `pounce <file>.cbf` |
+| **Convex IPM (conic)** | SOCP, exp/power/PSD cones, convex QCQP | **global** | `pounce-convex` | `solve_socp_ipm`; `pounce.qp.solve_socp`; `minimize` (convex QCQP); `solver_selection=socp`; `pounce_cblib <file>.cbf` |
 | **Active-set QP** | QP (linear rows), convex *or* indefinite | local | `pounce-qp` | `ParametricActiveSetSolver`; `pounce.qp.solve_qp(method="active-set")`; `solver_selection=qp-active-set` — opt-in only; `auto` never picks it (see note) |
 | **SOS / Lasserre** | polynomial (nonconvex) | **global** | `pounce-convex` | `sos_minimize`; `pounce.sos_minimize` |
 
@@ -94,10 +94,8 @@ The same convex solver handles conic programs: second-order cones, the
 entropy / log-sum-exp, logistic models, and `p`-norm constraints, and the
 **positive-semidefinite** cone for small dense SDPs. Also **global**. This
 is the path to use when you can cast a nominally-nonconvex problem into a
-convex cone — you trade modeling effort for a global guarantee. (The PSD
-cone is self-scaled and runs on the symmetric driver; the exp/power cones
-run on the non-symmetric HSDE driver, so the two families can't yet be
-mixed in one problem.)
+convex cone — you trade modeling effort for a global guarantee. All of these
+cones may stand beside each other in one problem.
 
 A common special case routes here **automatically**: a convex
 **quadratically-constrained QP** (QCQP). When `auto` routing finds a
@@ -110,8 +108,11 @@ feasible set is convex). See [LP / QP Solver Routing](lp-qp-routing.md).
 
 - Python: `pounce.qp.solve_socp(..., cones=[("exp", 3), ("pow", 0.5), ...])`
   for an explicit cone program, or just `minimize(...)` for a convex QCQP.
-- CLI: a Conic Benchmark Format file, `pounce model.cbf` (see the CBLIB
-  benchmark tier), or any convex-QCQP `.nl` under `auto` routing.
+- CLI: a Conic Benchmark Format file, `pounce_cblib model.cbf` (see the CBLIB
+  benchmark tier), or any convex-QCQP `.nl` with `pounce` under `auto` routing.
+  `pounce` itself reads only `.nl`. `pounce_cblib` is a separate binary: it is in
+  the container image, and `cargo build --release --bin pounce_cblib` builds it
+  from source; the pip wheel and `make install` do not include it.
 
 ### Nonconvex problem, global optimum required → **SOS** (polynomials only)
 
@@ -247,9 +248,8 @@ These are not solvers you select, but stages and tools the solvers share:
   [The convex/conic solver](convex-solver.md#post-optimal-sensitivity-qpsensitivity).
 - **Cone library** (`pounce-convex`) — nonnegative, second-order,
   exponential, power, and (for small dense problems) positive-semidefinite
-  cones, so small SDPs solve as a convex class. The PSD cone cannot yet be
-  mixed with the exponential/power cones in one problem (they use different
-  drivers).
+  cones, so small SDPs solve as a convex class. Any of them may be combined in
+  one problem.
 - **Solve report** — every path can emit the machine-readable
   `pounce.solve-report/v1` JSON (status, iterations, residuals, timing).
   See [JSON Solve Report](json-output.md).

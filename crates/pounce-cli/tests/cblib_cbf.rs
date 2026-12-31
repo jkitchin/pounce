@@ -49,6 +49,7 @@ const BECK751: &str = include_str!("data/cblib/beck751.cbf");
 const FANG88: &str = include_str!("data/cblib/fang88.cbf");
 const POW3: &str = include_str!("data/cblib/pow3_synthetic.cbf");
 const SDP: &str = include_str!("data/cblib/sdp_synthetic.cbf");
+const EXP_PSD: &str = include_str!("data/cblib/exp_psd_synthetic.cbf");
 
 #[test]
 fn demb761_solves_to_optimum() {
@@ -89,4 +90,13 @@ fn sdp_psdcon_synthetic_hits_known_optimum() {
     let (status, obj) = solve_instance(SDP);
     assert_eq!(status, QpStatus::Optimal, "sdp status");
     assert!((obj - 2.0).abs() < 1e-5, "sdp objective {obj} vs 2");
+}
+
+/// gh#1498: `EXP` rows beside a `PSDCON`, solved instead of refused.
+#[test]
+fn psd_beside_exponential_known_optimum() {
+    let (status, obj) = solve_instance(EXP_PSD);
+    assert_solved(status, "exp_psd_synthetic");
+    let want = (-1.0f64).exp();
+    assert!((obj - want).abs() < 1e-8, "obj={obj}");
 }

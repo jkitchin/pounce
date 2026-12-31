@@ -2819,25 +2819,13 @@ where
     if let Some(sol) = constant_row_certificate(prob, Some(cones)) {
         return sol;
     }
-    // Non-symmetric cones (exponential / power) route to the dedicated HSDE
-    // driver; self-scaled cones (orthant / SOC / PSD) stay on the symmetric
-    // path below. Mixing the two families in one problem is not supported.
-    let has_nonsym = cones
-        .iter()
-        .any(|c| matches!(c, ConeSpec::Exponential | ConeSpec::Power(_)));
-    let has_psd = cones.iter().any(|c| matches!(c, ConeSpec::Psd(_)));
-    if has_nonsym && has_psd {
-        return failed_solution(
-            prob,
-            vec![0.0; prob.n],
-            vec![0.0; prob.m_eq()],
-            vec![0.0; prob.m_ineq()],
-            0,
-        );
-    }
-    if has_nonsym {
+    // A product with a non-symmetric cone (exponential / power) routes to the
+    // dedicated HSDE driver, whatever else is in it; one of self-scaled cones
+    // only (orthant / SOC / PSD) stays on the symmetric path below.
+    if has_nonsym(cones) {
         return solve_nonsym(prob, cones, opts, make_backend, hook);
     }
+    let has_psd = cones.iter().any(|c| matches!(c, ConeSpec::Psd(_)));
     // Sparsity: split any block-diagonal PSD cone into independent smaller
     // cones (one dense O(m²) KKT block → several small ones, exploited by the
     // sparse factorization). The transform is solution-equivalent; the dual
@@ -2852,7 +2840,7 @@ where
         let (prob2, cones2, recon) = chordal_decompose(&prob1, &cones1);
         let run = |o: &QpOptions, mk: &mut F, hook: Option<&mut dyn DebugHook>| {
             let sol2 = solve_socp_symmetric(&prob2, &cones2, o, mk, hook);
-            let sol1 = chordal_reconstruct(sol2, &recon, &prob1);
+            let sol1 = chordal_reconstruct(sol2, &recon);
             remap_decomposed_z(sol1, &row_map, prob.m_ineq())
         };
         let sol = run(opts, &mut make_backend, hook);
@@ -2975,6 +2963,14 @@ where
     let cone = CompositeCone::from_specs(&specs);
     let sol = solve_qp_core(&expanded, &cone, opts, None, make_backend, hook);
     split_bound_duals(prob, &bound_rows, sol)
+}
+
+/// Whether the product has an exponential or power cone, which only the
+/// non-symmetric driver handles.
+fn has_nonsym(cones: &[ConeSpec]) -> bool {
+    cones
+        .iter()
+        .any(|c| matches!(c, ConeSpec::Exponential | ConeSpec::Power(_)))
 }
 
 /// Scatter the inequality dual `z` of a PSD-decomposed solve back to the
@@ -3132,8 +3128,10 @@ enum ZSrc {
     /// A PSD entry that became a consistency equality — its dual is the
     /// equality multiplier `y[aug_eq_row]`.
     Eq(usize),
-    /// A dropped (out-of-pattern) entry — dual `0`.
-    Zero,
+    /// A dropped (out-of-pattern) entry: its slack is identically zero and its
+    /// `G` row empty, so the solve says nothing about its dual, which comes from
+    /// the PSD completion ([`Chordal::complete`](crate::cones::chordal::Chordal::complete)).
+    Dropped,
 }
 
 /// Bookkeeping to map an augmented solve back to the pre-chordal layout.
@@ -3142,6 +3140,8 @@ pub(crate) struct ChordalRecon {
     orig_m_eq: usize,
     orig_m_ineq: usize,
     z_src: Vec<ZSrc>,
+    /// Row offset and pattern of each decomposed cone.
+    split: Vec<(usize, crate::cones::chordal::Chordal)>,
 }
 
 /// Range-space chordal decomposition of any connected-but-sparse PSD cone.
@@ -3180,7 +3180,8 @@ pub(crate) fn chordal_decompose(
     let mut aug_cones: Vec<ConeSpec> = Vec::new();
     let mut aug_a: Vec<Triplet> = prob.a.clone();
     let mut aug_b: Vec<f64> = prob.b.clone();
-    let mut z_src: Vec<ZSrc> = (0..orig_m_ineq).map(|_| ZSrc::Zero).collect();
+    let mut z_src: Vec<ZSrc> = (0..orig_m_ineq).map(|_| ZSrc::Dropped).collect();
+    let mut split = Vec::new();
     let mut aug_n = orig_n;
     let mut eq_row = orig_m_eq; // next augmented equality row index
 
@@ -3203,7 +3204,7 @@ pub(crate) fn chordal_decompose(
             }
             let ch = chordal::analyze(n, &edges);
             // Only worth it when it genuinely splits into >1 clique.
-            (ch.cliques.len() > 1).then_some((n, ch.cliques))
+            (ch.cliques.len() > 1).then_some((n, ch))
         });
 
         match cliques {
@@ -3219,11 +3220,12 @@ pub(crate) fn chordal_decompose(
                 }
                 aug_cones.push(*c);
             }
-            Some((n, cl_list)) => {
+            Some((n, ch)) => {
+                let cl_list = &ch.cliques;
                 // Allocate a clique block per maximal clique and a Psd cone
                 // (s = w_k via G = −I) enforcing S_k ⪰ 0.
                 let mut clique_cols: Vec<(Vec<usize>, usize)> = Vec::new();
-                for cl in &cl_list {
+                for cl in cl_list {
                     let cn = cl.len();
                     let wbase = aug_n;
                     aug_n += cn * (cn + 1) / 2;
@@ -3271,6 +3273,7 @@ pub(crate) fn chordal_decompose(
                         eq_row += 1;
                     }
                 }
+                split.push((off, ch));
             }
         }
         off += d;
@@ -3305,6 +3308,7 @@ pub(crate) fn chordal_decompose(
         orig_m_eq,
         orig_m_ineq,
         z_src,
+        split,
     };
     (aug_prob, aug_cones, recon)
 }
@@ -3312,15 +3316,33 @@ pub(crate) fn chordal_decompose(
 /// Map a solve of the chordal-augmented problem back to the pre-chordal
 /// layout: the primal/objective are unchanged on the original variables, and
 /// each PSD dual entry is recovered from its consistency-equality multiplier
-/// (a clique-covered entry), a copied row's dual, or `0` (dropped entry).
-fn chordal_reconstruct(sol: QpSolution, recon: &ChordalRecon, _prob1: &QpProblem) -> QpSolution {
+/// (a clique-covered entry), a copied row's dual, or the PSD completion of the
+/// others (a dropped entry). Zeros in the dropped entries satisfy stationarity
+/// and complementarity just as well, but leave a `z` outside the dual cone.
+fn chordal_reconstruct(sol: QpSolution, recon: &ChordalRecon) -> QpSolution {
+    use crate::cones::psd::{smat, svec_index};
     let mut z = vec![0.0; recon.orig_m_ineq];
     for (r, src) in recon.z_src.iter().enumerate() {
         z[r] = match *src {
             ZSrc::Ineq(ar) => sol.z[ar],
             ZSrc::Eq(er) => sol.y[er],
-            ZSrc::Zero => 0.0,
+            ZSrc::Dropped => 0.0,
         };
+    }
+    for (off, ch) in &recon.split {
+        let n = ch.n;
+        let block = &mut z[*off..off + n * (n + 1) / 2];
+        let mut full = vec![0.0; n * n];
+        smat(block, n, &mut full);
+        ch.complete(&mut full);
+        for j in 0..n {
+            for i in j + 1..n {
+                let k = svec_index(n, i, j);
+                if matches!(recon.z_src[off + k], ZSrc::Dropped) {
+                    block[k] = std::f64::consts::SQRT_2 * full[i * n + j];
+                }
+            }
+        }
     }
     QpSolution {
         status: sol.status,
@@ -3433,27 +3455,14 @@ where
     if let Some(sol) = constant_row_certificate(prob, Some(cones)) {
         return sol;
     }
-    let has_nonsym = cones
-        .iter()
-        .any(|c| matches!(c, ConeSpec::Exponential | ConeSpec::Power(_)));
 
     // Non-symmetric cones have no warm-start plumbing yet, so use the same
     // cold HSDE route as `solve_socp_ipm` (the `use_hsde` flag is immaterial
-    // to this dedicated driver). Mixed non-symmetric/PSD products remain an
-    // unsupported combination, matching the cold entry point.
-    let direct = if has_nonsym {
-        if cones.iter().any(|c| matches!(c, ConeSpec::Psd(_))) {
-            failed_solution(
-                prob,
-                vec![0.0; prob.n],
-                vec![0.0; prob.m_eq()],
-                vec![0.0; prob.m_ineq()],
-                0,
-            )
-        } else {
-            return solve_nonsym(prob, cones, opts, &mut make_backend, None);
-        }
-    } else {
+    // to this dedicated driver).
+    if has_nonsym(cones) {
+        return solve_nonsym(prob, cones, opts, &mut make_backend, None);
+    }
+    let direct = {
         let direct_opts = QpOptions {
             use_hsde: false,
             ..*opts
@@ -3554,12 +3563,33 @@ mod warm_hsde_fallback_tests {
     }
 }
 
-/// Route a problem whose cone product contains an **exponential** cone to the
-/// non-symmetric HSDE driver ([`crate::hsde_nonsym`]). Orthant, second-order,
-/// exponential, and power blocks are all supported (a second-order cone may be
-/// mixed with a non-symmetric one). Variable bounds expand into a trailing
-/// orthant block exactly as in the symmetric path.
+/// Route a problem whose cone product contains an **exponential** or **power**
+/// cone to the non-symmetric HSDE driver ([`crate::hsde_nonsym`]), which takes
+/// every other kind of block beside it (PSD ones since gh#1498). As on the
+/// symmetric path, variable bounds expand into a trailing orthant block and a
+/// block-diagonal PSD cone is split first ([`decompose_psd`]). A connected
+/// sparse one stays whole here; the clique split ([`chordal_decompose`]) has not
+/// been measured on this driver.
 fn solve_nonsym<F>(
+    prob: &QpProblem,
+    cones: &[ConeSpec],
+    opts: &QpOptions,
+    make_backend: F,
+    hook: Option<&mut dyn DebugHook>,
+) -> QpSolution
+where
+    F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+{
+    if cones.iter().any(|c| matches!(c, ConeSpec::Psd(_))) {
+        let (split, split_cones, row_map) = decompose_psd(prob, cones);
+        let sol = solve_nonsym_split(&split, &split_cones, opts, make_backend, hook);
+        return remap_decomposed_z(sol, &row_map, prob.m_ineq());
+    }
+    solve_nonsym_split(prob, cones, opts, make_backend, hook)
+}
+
+/// The body of [`solve_nonsym`], on a problem whose PSD cones are already split.
+fn solve_nonsym_split<F>(
     prob: &QpProblem,
     cones: &[ConeSpec],
     opts: &QpOptions,
@@ -3579,12 +3609,9 @@ where
                 ConeSpec::SecondOrder(m) => blocks.push(NsBlock::SecondOrder(*m)),
                 ConeSpec::Exponential => blocks.push(NsBlock::exp()),
                 ConeSpec::Power(a) => blocks.push(NsBlock::power(*a)),
-                // PSD is self-scaled and runs on the symmetric driver; the
-                // PSD-with-exp/power mix is rejected upstream in
-                // `solve_socp_ipm`, so this arm is never reached.
-                ConeSpec::Psd(_) => {
-                    unreachable!("PSD cone routes to the symmetric driver, not hsde_nonsym")
-                }
+                // A `1×1` matrix is a nonnegative number.
+                ConeSpec::Psd(1) => blocks.push(NsBlock::Orthant(1)),
+                ConeSpec::Psd(n) => blocks.push(NsBlock::Psd(*n)),
             }
         }
         if extra_orthant > 0 {

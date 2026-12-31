@@ -505,7 +505,8 @@ remain optional follow-ups, gated on a demonstrated need.
 ### H7 status — PSD cone landed (small dense SDPs)
 
 The semidefinite cone is **self-scaled**, so unlike exp/power it lives on the
-*symmetric* driver (`hsde.rs` / `solve_socp_ipm`), not the non-symmetric one.
+*symmetric* driver (`hsde.rs` / `solve_socp_ipm`). Beside an exp or power cone
+the whole product runs on the non-symmetric one (gh#1498, below).
 
 - **Oracles** (`cones/psd.rs`) — `svec`/`smat` (the `√2`-off-diagonal isometry
   so `⟨X,Y⟩_F = svec·svec`), the `−log det` barrier + gradient `−X⁻¹` +
@@ -525,8 +526,7 @@ The semidefinite cone is **self-scaled**, so unlike exp/power it lives on the
   and a non-diagonal `M` (the latter exercising the off-diagonal scaling).
 
 - **Python** — exposed via `pounce.qp.solve_socp(cones=[("psd", n)])` (the
-  value is the matrix size `n`; the slack block is `svec(X)`). The
-  PSD-with-exp/power mix raises a clear `ValueError`.
+  value is the matrix size `n`; the slack block is `svec(X)`).
 - **Sparsity (block-diagonal)** — `decompose_psd` splits a block-diagonal
   `Psd(n)` cone into independent PSD cones over the connected components of
   its sparsity graph (one dense `O(m²)` KKT block → several small ones,
@@ -538,18 +538,49 @@ The semidefinite cone is **self-scaled**, so unlike exp/power it lives on the
   *general* connected-sparse case via Agler's theorem: `s ⪰ 0` ⟺
   `s = Σ_k Tᵀ S_k T`, introducing clique blocks `S_k ⪰ 0` and one consistency
   equality per clique-covered entry. Runs after the block-diagonal split;
-  the dual is reconstructed through both layers (PSD entry duals from the
-  consistency-equality multipliers). Equivalence-tested against the dense
-  solve on a path-pattern SDP (`x`, objective).
+  the dual is reconstructed through both layers: PSD entry duals from the
+  consistency-equality multipliers, and the entries outside every clique from
+  the PSD completion of those (`Chordal::complete`). They used to be left at
+  zero, which satisfies stationarity and complementarity but not `z ∈ K*`: on
+  5 200 random connected sparse blocks of order 3 to 12, 4 678 `Optimal`
+  answers had a `z` with `λ_min < −1e-7` (relative; worst −0.68), against none
+  after, worst −1.0e-9. The equivalence test compared `x` and the objective
+  only, so it could not see it;
+  `tests/psd_only_corrector_and_completed_dual.rs` reads the dual.
+- **Mehrotra corrector** — the second-order term is taken in NT-scaled
+  coordinates (`PsdCone::scaled_corrector`), as the second-order cone's is
+  (gh#1050). The unscaled `Δsᵃ∘Δzᵃ` is not invariant under a congruence of the
+  cone and cycled. On 10 400 random strictly feasible PSD-only models, HSDE:
+  mean iterations 12.5 → 9.8 (block mixes) and 15.9 → 10.6 (sparse blocks),
+  worst 400 (`IterationLimit`) → 19; Clarabel 0.11.1 takes 8.7 and 10.0.
 - **CBF SDP input** — the CBF reader parses affine PSD constraints
   (`PSDCON` + `HCOORD`/`DCOORD`): `D_c + Σ_k x_k H_{c,k} ⪰ 0` maps directly
   onto `s = svec(D) − Σ x_k svec(H_k) ∈ Psd` (√2-scaled). Validated on a
   synthetic SDP (`max λ s.t. M − λI ⪰ 0`).
 
+**PSD beside exp/power — landed (gh#1498).** `hsde_nonsym.rs` takes PSD blocks
+as it takes second-order ones: `NsBlock::Psd` with the same `W ⊗ₛ W` block and
+fraction-to-boundary step as the symmetric driver. Three things differ:
+
+- **Second-order term.** The same scaled term as on the symmetric driver
+  (above), added to the step directly rather than through `Arw(z)⁻¹`. The
+  unscaled one cycled with growing `μ` on a random `Psd(2)² × K_pow` model (400
+  iterations, 9 with the scaled term).
+- **Sparsity.** Only the block-diagonal split runs. The clique split has not
+  been measured here.
+- **Polish.** An active PSD block joins the active-set polish on its Schur
+  complement (`psd_active.rs`), which takes a log-det model from `1e-5` off its
+  minimizer to rounding. Not run past 2000 columns of `G` in one PSD block.
+
+Against Clarabel 0.11.1 on 13 847 random strictly feasible mixed models (one or
+two PSD blocks of order 1 to 5): `optimal` on every one, objectives within
+`5.1e-8` relative, 0.97 times the iterations. With many exp blocks the
+iteration count grows, with or without a PSD block: see
+`known-limitations.md`.
+
 Remaining for PSD: primal `PSDVAR` matrix variables in the CBF reader (the
-`OBJFCOORD`/`FCOORD` form) — affine `PSDCON` is done; and PSD cannot be mixed
-with exp/power cones in one problem (different drivers; the mix fails
-cleanly). The chordal elimination uses the natural variable order — a
+`OBJFCOORD`/`FCOORD` form) — affine `PSDCON` is done. The chordal elimination
+uses the natural variable order — a
 fill-reducing ordering (AMD) would shrink the cliques further on large
 instances.
 

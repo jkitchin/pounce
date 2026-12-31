@@ -142,8 +142,9 @@ Options are `RawOptimizerAttribute`s of the native handle: `tol`, `max_iter`,
 `hessian_inertia`, `qp_presolve`, `qp_hsde`, `qp_equilibrate`, `qp_crossover`
 and, on natives with jkitchin/pounce#1319, `qp_certificate` (`yes` | `check` |
 `no`) (strings). A model the native solver refuses to start (an indefinite `P`
-under the interior-point method, PSD cones mixed with exponential or power
-cones) ends with `INVALID_MODEL` and the reason in `RawStatusString`.
+under the interior-point method; on natives up to 0.25.0 also PSD cones mixed
+with exponential or power cones) ends with `INVALID_MODEL` and the reason in
+`RawStatusString`.
 
 An infeasible or unbounded verdict reports the native's checked certificate
 (jkitchin/pounce#1319) when the library has one and it verified, and

@@ -86,7 +86,7 @@
 #define POUNCE_ERR_WORKING_SET         -42   /* the staged working set would be contradicted */
 /* QP handle, -60..-79 */
 #define POUNCE_ERR_INCOMPLETE          -60   /* no objective, or declared rows never set */
-#define POUNCE_ERR_CONES               -61   /* cones do not partition the m_ineq rows; PSD mixed with exp/pow */
+#define POUNCE_ERR_CONES               -61   /* cones do not partition the m_ineq rows */
 #define POUNCE_ERR_OPTIONS             -62   /* a switch the engine would drop; with cones: active-set, tau, tau_max, qp_*, hessian_inertia other than auto */
 #define POUNCE_ERR_INDEFINITE          -63   /* method=ipm and P not certified PSD */
 

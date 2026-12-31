@@ -408,7 +408,7 @@ fn solve_refusals_discard_the_previous_result() {
     assert_eq!(objective(&qp, &[], &[1.0]), 1);
     assert_eq!(unsafe { PounceQpSolve(qp.0) }, POUNCE_ERR_INCOMPLETE);
 
-    // Cones covering 2 of 3 rows; then PSD mixed with exp.
+    // Cones covering 2 of 3 rows.
     let qp = soc();
     assert_eq!(unsafe { PounceQpSolve(qp.0) }, POUNCE_QP_STATUS_OPTIMAL);
     assert_eq!(
@@ -422,13 +422,6 @@ fn solve_refusals_discard_the_previous_result() {
         ..Default::default()
     };
     assert_eq!(unsafe { PounceQpGetResiduals(qp.0, &mut r) }, 0);
-
-    let qp = create(1, 0, 4, 0);
-    assert_eq!(objective(&qp, &[], &[1.0]), 1);
-    assert_eq!(inequalities(&qp, &[], &[0.0; 4]), 1);
-    assert_eq!(unsafe { PounceQpAddCone(qp.0, POUNCE_CONE_PSD, 1, 0.0) }, 0);
-    assert_eq!(unsafe { PounceQpAddCone(qp.0, POUNCE_CONE_EXP, 3, 0.0) }, 1);
-    assert_eq!(unsafe { PounceQpSolve(qp.0) }, POUNCE_ERR_CONES);
 
     // Options: an IPM-only switch on the active-set engine; a QP-only option
     // with cones.

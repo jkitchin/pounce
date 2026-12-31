@@ -1461,8 +1461,8 @@ def solve_socp(
     collect_iterates: bool = False,
     check_psd: Optional[bool] = None,
 ) -> QpResult:
-    """Solve a standard-form conic program (LP/QP + second-order and/or
-    exponential cones).
+    """Solve a standard-form conic program (LP/QP + second-order, exponential,
+    power and/or PSD cones).
 
     Same form as :func:`solve_qp` minus variable bounds, but the inequality
     block ``Gx ≤ h`` is partitioned by ``cones`` — a sequence of
@@ -1486,10 +1486,7 @@ def solve_socp(
       triangle, column by column, off-diagonals scaled by ``√2`` so that
       ``⟨X,Y⟩ = svec(X)·svec(Y)``), and ``smat(s) ⪰ 0`` is enforced.
 
-    A second-order cone may be freely mixed with an exp/power cone (the
-    non-symmetric driver handles both). The PSD cone is self-scaled and runs
-    on the symmetric driver, so it **cannot** be combined with exp/power
-    cones in one problem (a clear error is raised if you try).
+    All of these may be freely mixed in one problem.
 
     ``time_limit`` (seconds, ``None`` = unbounded) caps the wall clock for this
     solve, with the same semantics as :func:`solve_qp`: a give-up result comes

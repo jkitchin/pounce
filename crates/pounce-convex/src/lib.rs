@@ -61,6 +61,7 @@ pub(crate) mod nonsym_polish;
 mod options;
 pub mod pipeline;
 pub mod presolve;
+mod psd_active;
 mod psd_certificate;
 pub mod qp;
 pub mod report;

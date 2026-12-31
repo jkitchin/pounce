@@ -765,9 +765,9 @@ rows of it) must lie in its cone:
 - `AddCone` returns `POUNCE_ERR_NULL` for a `NULL` handle and
   `POUNCE_ERR_ARGUMENT` for an unknown kind, a `dim` out of range or an
   `alpha` outside `(0, 1)` (`NaN` and `±∞` included); nothing is added.
-- At the solve, the blocks must cover exactly `m_ineq` rows, and a PSD block
-  cannot be mixed with an exponential or power one (they run on different
-  drivers); either is `POUNCE_ERR_CONES`. SOC mixes with either family.
+- At the solve, the blocks must cover exactly `m_ineq` rows, or it is
+  `POUNCE_ERR_CONES`. The kinds mix freely. (Up to 0.25.0 a PSD block beside
+  an exponential or power one was `POUNCE_ERR_CONES` too.)
 
 ### Options
 
@@ -862,7 +862,7 @@ or power cone is present).
 | `POUNCE_ERR_NULL` | −1 | `NULL` handle (`Solve`, `AddCone`) |
 | `POUNCE_ERR_ARGUMENT` | −7 | `AddCone`: bad kind, `dim` or `alpha`; `Solve`: `P` entries whose sum overflows |
 | `POUNCE_ERR_INCOMPLETE` | −60 | no objective, or `m_eq > 0` / `m_ineq > 0` rows never set |
-| `POUNCE_ERR_CONES` | −61 | the cones do not cover exactly `m_ineq` rows, or PSD mixed with exp/power |
+| `POUNCE_ERR_CONES` | −61 | the cones do not cover exactly `m_ineq` rows |
 | `POUNCE_ERR_OPTIONS` | −62 | an option the engine would drop (above) |
 | `POUNCE_ERR_INDEFINITE` | −63 | `method=ipm` and `P` not certified PSD |
 | `POUNCE_ERR_INTERNAL` | −8 | an internal error caught at the boundary |

@@ -102,7 +102,7 @@ fn matmul(a: &[f64], b: &[f64], n: usize, c: &mut [f64]) {
 
 /// Symmetric matrix function `f(A) = Q diag(f(λ)) Qᵀ` for a symmetric `A`
 /// (row-major). Returns `None` if the eigensolver fails to converge.
-fn sym_apply(a: &[f64], n: usize, f: impl Fn(f64) -> f64) -> Option<Vec<f64>> {
+pub(crate) fn sym_apply(a: &[f64], n: usize, f: impl Fn(f64) -> f64) -> Option<Vec<f64>> {
     let mut vals = vec![0.0; n];
     let mut vecs = vec![0.0; n * n];
     if !symmetric_eigen(a, n, &mut vals, &mut vecs) {
@@ -352,7 +352,7 @@ impl PsdCone {
 
     /// Apply the NT scaling operator `W ⊗ₛ W` to a direction `d`:
     /// `out = svec(W · smat(d) · W)` (`w` is the row-major `n×n` scaling).
-    fn apply_scaling(&self, w: &[f64], d: &[f64], out: &mut [f64]) {
+    pub(crate) fn apply_scaling(&self, w: &[f64], d: &[f64], out: &mut [f64]) {
         let n = self.n;
         let mut dm = vec![0.0; n * n];
         smat(d, n, &mut dm);
@@ -360,6 +360,100 @@ impl PsdCone {
         matmul(w, &dm, n, &mut tmp);
         matmul(&tmp, w, n, &mut res);
         svec(&res, n, out);
+    }
+
+    /// Lower triangle (row-major) of the scaling operator `H = W ⊗ₛ W` that
+    /// [`apply_scaling`](Self::apply_scaling) applies, in `svec` coordinates.
+    pub(crate) fn scaling_lower(&self, w: &[f64]) -> Vec<f64> {
+        // H is an m×m SPD matrix with H·svec(z) = svec(WZW) = svec(s). Build
+        // its lower triangle directly from a closed form — O(n⁴) total —
+        // rather than applying the scaling operator to every unit vector,
+        // which costs two O(n³) matmuls per column for O(n²) columns = O(n⁵)
+        // (M23).
+        //
+        // Column b ↔ svec basis vector e_b ↔ the lower-triangle pair (p,q),
+        // p ≥ q, for which `smat(e_b)` is E_pp (if p=q) or (E_pq+E_qp)/√2
+        // (if p>q). With D := W·smat(e_b)·W (= what `apply_scaling` returns,
+        // before the svec scaling), W symmetric gives
+        //   p = q:  D_ij = W_ip W_jp
+        //   p > q:  D_ij = (W_ip W_jq + W_iq W_jp) / √2
+        // and H[a][b] = (i=j ? 1 : √2)·D_ij for the output pair (i,j), i ≥ j.
+        let n = self.n;
+        let m = self.dim();
+        let r2 = std::f64::consts::SQRT_2;
+        let inv_r2 = std::f64::consts::FRAC_1_SQRT_2;
+
+        // svec-order lower-triangle pairs (i,j), i ≥ j: column by column.
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(m);
+        for j in 0..n {
+            for i in j..n {
+                pairs.push((i, j));
+            }
+        }
+
+        let mut lower = Vec::with_capacity(m * (m + 1) / 2);
+        for a in 0..m {
+            let (i, j) = pairs[a];
+            let row_scale = if i == j { 1.0 } else { r2 };
+            for b in 0..=a {
+                let (p, q) = pairs[b];
+                let d = if p == q {
+                    w[i * n + p] * w[j * n + p]
+                } else {
+                    inv_r2 * (w[i * n + p] * w[j * n + q] + w[i * n + q] * w[j * n + p])
+                };
+                lower.push(row_scale * d);
+            }
+        }
+        lower
+    }
+
+    /// The Mehrotra second-order term `C` of the slack step
+    /// `Δs = −(s − σμ·z⁻¹) − C − W·Δz·W`, from the affine step `(Δsᵃ, Δzᵃ)`.
+    ///
+    /// Taken in the coordinates the scaling `W` makes symmetric, where `s` and
+    /// `z` are both `V = W^{1/2} Z W^{1/2}` and complementarity linearizes to
+    /// `V ∘ (Δs̃ + Δz̃) = σμI − V² − Δs̃ᵃ ∘ Δz̃ᵃ`:
+    ///
+    /// ```text
+    ///   C = W^{1/2} · L_V⁻¹(Δs̃ᵃ ∘ Δz̃ᵃ) · W^{1/2},
+    ///   Δs̃ᵃ = W^{-1/2} Δsᵃ W^{-1/2},   Δz̃ᵃ = W^{1/2} Δzᵃ W^{1/2}
+    /// ```
+    ///
+    /// with `L_V` the Jordan product with `V`. The product in the original
+    /// coordinates, `L_z⁻¹(Δsᵃ ∘ Δzᵃ)`, is not the second-order term of this
+    /// step (it depends on the basis the matrices are written in), and it kept
+    /// every driver in cycles of growing `μ` (gh#1498).
+    ///
+    /// `None` if an eigensolve fails.
+    pub(crate) fn scaled_corrector(
+        &self,
+        w: &[f64],
+        z: &[f64],
+        ds_aff: &[f64],
+        dz_aff: &[f64],
+    ) -> Option<Vec<f64>> {
+        let (n, m) = (self.n, self.dim());
+        let half = sym_apply(w, n, |l| l.max(0.0).sqrt())?;
+        let inv_half = sym_apply(w, n, |l| 1.0 / l.max(1e-300).sqrt())?;
+        let scaled = |t: &[f64], d: &[f64]| {
+            let mut out = vec![0.0; m];
+            self.apply_scaling(t, d, &mut out);
+            out
+        };
+        let v = scaled(&half, z);
+        if !v.iter().all(|a| a.is_finite()) {
+            return None;
+        }
+        let mut second = vec![0.0; m];
+        self.jordan(
+            &scaled(&inv_half, ds_aff),
+            &scaled(&half, dz_aff),
+            &mut second,
+        );
+        let mut c = vec![0.0; m];
+        self.lyapunov_solve(&v, &second, &mut c);
+        Some(scaled(&half, &c))
     }
 
     /// Solve the Jordan system `z ∘ D = R` — i.e. the Lyapunov equation
@@ -456,14 +550,22 @@ impl Cone for PsdCone {
         sigma_mu: f64,
         out: &mut [f64],
     ) {
-        // s∘z + ds_aff∘dz_aff − σμ·svec(I).
-        self.jordan(s, z, out);
-        let mut second = vec![0.0; self.dim()];
-        self.jordan(ds_aff, dz_aff, &mut second);
-        let mut e = vec![0.0; self.dim()];
-        PsdCone::identity(self, &mut e);
-        for k in 0..self.dim() {
-            out[k] += second[k] - sigma_mu * e[k];
+        // s∘z − σμ·svec(I) + z∘C, with C the second-order term of the slack
+        // step in NT-scaled coordinates, as for the second-order cone (gh
+        // #1050). The reduced system consumes `r_comp` as `Arw(z)⁻¹ r_comp`,
+        // so `z∘C` puts exactly `C` into the step. The unscaled `Δsᵃ∘Δzᵃ` sent
+        // the HSDE and direct drivers into short-step cycles. If an eigensolve
+        // fails the step stays the centered one.
+        self.comp_residual(s, z, sigma_mu, out);
+        let second = self
+            .nt_scaling(s, z)
+            .and_then(|w| self.scaled_corrector(&w, z, ds_aff, dz_aff));
+        if let Some(c) = second {
+            let mut zc = vec![0.0; self.dim()];
+            self.jordan(z, &c, &mut zc);
+            for (o, v) in out.iter_mut().zip(&zc) {
+                *o += v;
+            }
         }
     }
 
@@ -483,50 +585,14 @@ impl Cone for PsdCone {
         }
     }
 
+    // The NT scaling always succeeds at strictly-interior (PD) iterates.
     #[allow(clippy::expect_used)]
     fn kkt_block(&self, s: &[f64], z: &[f64]) -> ConeBlock {
-        // The (z,z) block is the symmetric Kronecker H = W ⊗ₛ W, an m×m SPD
-        // matrix with H·svec(z) = svec(WZW) = svec(s). Build its lower triangle
-        // (row-major) directly from a closed form — O(n⁴) total — rather than
-        // applying the scaling operator to every unit vector, which costs two
-        // O(n³) matmuls per column for O(n²) columns = O(n⁵) (M23).
-        //
-        // Column b ↔ svec basis vector e_b ↔ the lower-triangle pair (p,q),
-        // p ≥ q, for which `smat(e_b)` is E_pp (if p=q) or (E_pq+E_qp)/√2
-        // (if p>q). With D := W·smat(e_b)·W (= what `apply_scaling` returns,
-        // before the svec scaling), W symmetric gives
-        //   p = q:  D_ij = W_ip W_jp
-        //   p > q:  D_ij = (W_ip W_jq + W_iq W_jp) / √2
-        // and H[a][b] = (i=j ? 1 : √2)·D_ij for the output pair (i,j), i ≥ j.
-        let n = self.n;
-        let m = self.dim();
         let w = self.nt_scaling(s, z).expect("kkt_block: NT scaling");
-        let r2 = std::f64::consts::SQRT_2;
-        let inv_r2 = std::f64::consts::FRAC_1_SQRT_2;
-
-        // svec-order lower-triangle pairs (i,j), i ≥ j: column by column.
-        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(m);
-        for j in 0..n {
-            for i in j..n {
-                pairs.push((i, j));
-            }
+        ConeBlock::DenseLower {
+            dim: self.dim(),
+            lower: self.scaling_lower(&w),
         }
-
-        let mut lower = Vec::with_capacity(m * (m + 1) / 2);
-        for a in 0..m {
-            let (i, j) = pairs[a];
-            let row_scale = if i == j { 1.0 } else { r2 };
-            for b in 0..=a {
-                let (p, q) = pairs[b];
-                let d = if p == q {
-                    w[i * n + p] * w[j * n + p]
-                } else {
-                    inv_r2 * (w[i * n + p] * w[j * n + q] + w[i * n + q] * w[j * n + p])
-                };
-                lower.push(row_scale * d);
-            }
-        }
-        ConeBlock::DenseLower { dim: m, lower }
     }
 
     fn rhs_comp_term(&self, _s: &[f64], z: &[f64], r_comp: &[f64], out: &mut [f64]) {
@@ -583,6 +649,55 @@ mod tests {
         assert_eq!(c.min_eig(&empty), f64::INFINITY);
         assert_eq!(c.max_step(&empty, &empty, 0.95), 0.95);
         assert!(c.in_cone(&empty, 1e-9));
+    }
+
+    /// gh#1498: the second-order term belongs to the step, not to the basis the
+    /// matrices are written in. Under a congruence `S → RSRᵀ`, `Z → R⁻ᵀZR⁻¹`
+    /// (which maps the cone, the central path and the NT step to themselves)
+    /// it must move as a slack does, `C → RCRᵀ`.
+    #[test]
+    fn scaled_corrector_follows_a_congruence() {
+        const SQRT2: f64 = std::f64::consts::SQRT_2;
+        let c = PsdCone::new(2);
+        let sv = |m: [f64; 4]| vec![m[0], SQRT2 * m[2], m[3]];
+        // x ↦ R X Rᵀ for R = [[a, 0], [b, d]], on svec vectors.
+        let congr = |(a, b, d): (f64, f64, f64), v: &[f64]| {
+            let (x, y, w) = (v[0], v[1] / SQRT2, v[2]);
+            let off = a * (b * x + d * y);
+            sv([a * a * x, off, off, b * b * x + 2.0 * b * d * y + d * d * w])
+        };
+        let (s, z) = (sv([2.0, 0.3, 0.3, 0.5]), sv([0.4, -0.2, -0.2, 1.7]));
+        let (ds, dz) = (sv([-1.0, 0.4, 0.4, 0.2]), sv([0.3, 0.5, 0.5, -0.9]));
+        let term = |s: &[f64], z: &[f64], ds: &[f64], dz: &[f64]| {
+            let w = c.nt_scaling(s, z).unwrap();
+            c.scaled_corrector(&w, z, ds, dz).unwrap()
+        };
+        let plain = term(&s, &z, &ds, &dz);
+
+        // R = [[3, 0], [2, 0.5]]; R⁻ᵀ is upper triangular, so the dual map is
+        // written out: Z' = R⁻ᵀ Z R⁻¹.
+        let r = (3.0, 2.0, 0.5);
+        let dual = |v: &[f64]| {
+            let (x, y, w) = (v[0], v[1] / SQRT2, v[2]);
+            let (p, q, t) = (1.0 / r.0, -r.1 / (r.0 * r.2), 1.0 / r.2);
+            let off = t * (p * y + q * w);
+            sv([p * p * x + 2.0 * p * q * y + q * q * w, off, off, t * t * w])
+        };
+        let moved = term(&congr(r, &s), &dual(&z), &congr(r, &ds), &dual(&dz));
+        for (got, want) in moved.iter().zip(congr(r, &plain)) {
+            assert!((got - want).abs() < 1e-10, "{moved:?}");
+        }
+
+        // Where everything is diagonal it is the orthant's ΔsᵃΔzᵃ/z.
+        let d = term(
+            &[2.0, 0.0, 3.0],
+            &[0.5, 0.0, 4.0],
+            &[1.0, 0.0, -2.0],
+            &[0.2, 0.0, 6.0],
+        );
+        for (got, want) in d.iter().zip([0.4, 0.0, -3.0]) {
+            assert!((got - want).abs() < 1e-12, "{d:?}");
+        }
     }
 
     #[test]

@@ -29,7 +29,7 @@
 use crate::ConeSpec;
 use crate::cones::psd::svec_index;
 use crate::ipm::{QpOptions, solve_socp_ipm_as_scaled};
-use crate::qp::{QpProblem, QpStatus, Triplet};
+use crate::qp::{QpProblem, QpSolution, QpStatus, Triplet};
 use pounce_linalg::symmetric_eigen;
 use pounce_linsol::SparseSymLinearSolverInterface;
 use std::collections::{BTreeMap, HashMap};
@@ -207,6 +207,28 @@ impl Polynomial {
         }
     }
 
+    /// [`Self::affine_substitute`] without the coefficients that cancelled down
+    /// to round-off: about its own minimizer a polynomial has terms that are
+    /// zero, and `1e-14·u` is no term to fit a scale to.
+    fn moved_to(&self, shift: &[f64], scale: &[f64]) -> Polynomial {
+        let abs = |v: &[f64]| v.iter().map(|v| v.abs()).collect::<Vec<_>>();
+        let sizes = Polynomial {
+            n_vars: self.n_vars,
+            terms: self
+                .terms
+                .iter()
+                .map(|(e, c)| (e.clone(), c.abs()))
+                .collect(),
+        }
+        .affine_substitute(&abs(shift), &abs(scale))
+        .coeff_map();
+        let mut moved = self.affine_substitute(shift, scale);
+        moved
+            .terms
+            .retain(|(e, c)| c.abs() > 16.0 * f64::EPSILON * sizes[e]);
+        moved
+    }
+
     /// This polynomial with every coefficient divided by `s`.
     fn scaled(&self, s: f64) -> Polynomial {
         Polynomial {
@@ -286,58 +308,60 @@ impl PolyProblem {
     /// certifies the exact bound in ~2 s. A zero/empty polynomial scales by
     /// `1.0` (nothing to do).
     fn equilibrated(&self) -> (PolyProblem, Rescaling) {
+        self.equilibrated_about(None)
+    }
+
+    /// [`Self::equilibrated`] for a solution known to lie at `place`, a centre
+    /// and a radius per variable: a variable without a box gets the one for its
+    /// origin and at least the other for its scale.
+    fn equilibrated_about(&self, place: Option<&[(f64, f64)]>) -> (PolyProblem, Rescaling) {
         fn nonzero_norm(p: &Polynomial) -> f64 {
             let s = p.coeff_inf_norm();
             if s > 0.0 { s } else { 1.0 }
         }
         let (mut shift, mut scale, boxed) = self.domain_normalization();
-        if boxed.iter().any(|b| !b) {
-            for (j, r) in self
-                .unboxed_scales(&shift, &scale, &boxed)
-                .iter()
-                .enumerate()
-            {
-                if !boxed[j] {
-                    shift[j] = 0.0;
-                    scale[j] = *r;
-                }
-            }
-        }
-        let boxed = boxed.iter().all(|b| *b);
+        let free: Vec<usize> = (0..self.n_vars).filter(|&j| !boxed[j]).collect();
         // Domain first, coefficients second: the substitution rewrites every
         // coefficient, so equilibrating before it would be undone.
-        let sub = |p: &Polynomial| p.affine_substitute(&shift, &scale);
-        let objective = sub(&self.objective);
-        let s_obj = nonzero_norm(&objective);
-        let scaled = PolyProblem {
-            n_vars: self.n_vars,
-            objective: objective.scaled(s_obj),
-            inequalities: self
-                .inequalities
-                .iter()
-                .map(|g| {
-                    let g = sub(g);
-                    g.scaled(nonzero_norm(&g))
-                })
-                .collect(),
-            equalities: self
-                .equalities
-                .iter()
-                .map(|h| {
-                    let h = sub(h);
-                    h.scaled(nonzero_norm(&h))
-                })
-                .collect(),
+        let mut moved = match place {
+            None => self.map(|p| p.affine_substitute(&shift, &scale)),
+            Some(place) => {
+                for &j in &free {
+                    shift[j] = place[j].0;
+                }
+                self.map(|p| p.moved_to(&shift, &scale))
+            }
         };
+        if !free.is_empty() {
+            let mut r = moved.unboxed_scales(&free);
+            for &j in &free {
+                if let Some(place) = place {
+                    r[j] = r[j].max(place[j].1.log2().ceil().exp2());
+                }
+                scale[j] = r[j];
+            }
+            moved = moved.map(|p| p.affine_substitute(&vec![0.0; self.n_vars], &r));
+        }
+        let s_obj = nonzero_norm(&moved.objective);
         (
-            scaled,
+            moved.map(|p| p.scaled(nonzero_norm(p))),
             Rescaling {
                 s_obj,
                 shift,
                 scale,
-                boxed,
+                boxed: free.is_empty(),
             },
         )
+    }
+
+    /// The program with `f` applied to each of its polynomials.
+    fn map(&self, f: impl Fn(&Polynomial) -> Polynomial) -> PolyProblem {
+        PolyProblem {
+            n_vars: self.n_vars,
+            objective: f(&self.objective),
+            inequalities: self.inequalities.iter().map(&f).collect(),
+            equalities: self.equalities.iter().map(&f).collect(),
+        }
     }
 
     /// Per-variable affine map `xⱼ = shiftⱼ + scaleⱼ·uⱼ` normalizing every
@@ -418,7 +442,13 @@ impl PolyProblem {
     /// minimizer `(1, 1)` is at `(1, 16)` and its moments of degree 6 at `16⁶`.
     /// So the scale then grows for as long as that reaches a lower objective.
     /// Scales are rounded to powers of two, which leave coefficients exact.
-    fn unboxed_scales(&self, shift: &[f64], scale: &[f64], boxed: &[bool]) -> Vec<f64> {
+    ///
+    /// Going outwards pays only while the objective falls by more than a solve
+    /// in the larger units can no longer resolve. Without that, a valley whose
+    /// floor is level, as of `(1 + x² − y²)²`, was followed out to scales of
+    /// `2⁴⁸` on nothing but round-off, where the bound was `-1e19` for a minimum
+    /// of `0`.
+    fn unboxed_scales(&self, free: &[usize]) -> Vec<f64> {
         /// `|log r|` at most this: `r⁸` stays finite.
         const MAX_LOG: f64 = 69.0;
         /// Scales within a factor `2²` of the caller's units stay `1`: the
@@ -427,6 +457,8 @@ impl PolyProblem {
         /// Steps outwards, and the factors a step tries on two variables. A
         /// step along the valley `y = xᵏ` is `(2, 2ᵏ)`: a shorter one leaves it.
         const MAX_GROWTH: usize = 12;
+        /// What a solve resolves of an objective, relative to its terms.
+        const RESOLUTION: f64 = 1e-8;
         const GROW: [(f64, f64); 12] = [
             (2.0, 1.0),
             (1.0, 2.0),
@@ -442,12 +474,13 @@ impl PolyProblem {
             (-1.0, -1.0),
         ];
         let n = self.n_vars;
-        let free: Vec<usize> = (0..n).filter(|&j| !boxed[j]).collect();
         let nf = free.len();
-        let sub = |p: &Polynomial| p.affine_substitute(shift, scale);
-        let objective = sub(&self.objective);
-        let ineq: Vec<Polynomial> = self.inequalities.iter().map(sub).collect();
-        let eq: Vec<Polynomial> = self.equalities.iter().map(sub).collect();
+        let PolyProblem {
+            objective,
+            inequalities: ineq,
+            equalities: eq,
+            ..
+        } = self;
         // (exponents of the free variables, log |coefficient|) per polynomial.
         // The objective's constant only shifts its value.
         let logs = |p: &Polynomial, skip_constant: bool| -> Vec<(Vec<f64>, f64)> {
@@ -457,8 +490,8 @@ impl PolyProblem {
                 .map(|(e, c)| (free.iter().map(|&j| e[j] as f64).collect(), c.abs().ln()))
                 .collect()
         };
-        let polys: Vec<Vec<(Vec<f64>, f64)>> = std::iter::once(logs(&objective, true))
-            .chain(ineq.iter().chain(&eq).map(|p| logs(p, false)))
+        let polys: Vec<Vec<(Vec<f64>, f64)>> = std::iter::once(logs(objective, true))
+            .chain(ineq.iter().chain(eq).map(|p| logs(p, false)))
             .collect();
         let size = |(e, l): &(Vec<f64>, f64), t: &[f64]| -> f64 {
             l + e.iter().zip(t).map(|(a, b)| a * b).sum::<f64>()
@@ -519,9 +552,10 @@ impl PolyProblem {
             }
             t.iter().map(|v| v.clamp(-MAX_LOG, MAX_LOG)).collect()
         };
+        // The objective, plus what a solve in units of `x` cannot resolve of it.
         let value = |x: &[f64]| -> f64 {
             if ineq.iter().all(|g| g.eval(x) >= 0.0) {
-                objective.eval(x)
+                objective.eval(x) + RESOLUTION * objective.eval_magnitude(x)
             } else {
                 f64::INFINITY
             }
@@ -822,15 +856,16 @@ fn certified_slack(qp: &QpProblem, mi: &MomentInfo, x: &[f64]) -> Option<f64> {
 /// reported bound still comes from the unperturbed solve.
 /// The smallest relaxation order that can represent `prob`: every polynomial
 /// must fit inside the degree-`2d` window, so `d ≥ ⌈deg/2⌉` for each of them.
+/// A term whose coefficients add up to zero is not one.
 fn min_relaxation_order(prob: &PolyProblem) -> usize {
-    let mut d = prob.objective.degree().div_ceil(2);
-    for g in &prob.inequalities {
-        d = d.max(g.degree().div_ceil(2));
-    }
-    for h in &prob.equalities {
-        d = d.max(h.degree().div_ceil(2));
-    }
-    d
+    std::iter::once(&prob.objective)
+        .chain(&prob.inequalities)
+        .chain(&prob.equalities)
+        .flat_map(|p| p.coeff_map())
+        .filter(|(_, c)| *c != 0.0)
+        .map(|(e, _)| e.iter().sum::<usize>().div_ceil(2))
+        .max()
+        .unwrap_or(0)
 }
 
 fn build_sos_sdp(
@@ -971,21 +1006,19 @@ pub fn sos_constrained_lower_bound_opts<F>(
     prob: &PolyProblem,
     order: Option<usize>,
     opts: &QpOptions,
-    make_backend: F,
+    mut make_backend: F,
 ) -> SosBound
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
-    // Equilibrate coefficients and normalize the domain before assembling the
-    // SDP (gh #124, gh #218); undo the objective scale on the recovered bound.
-    // The change of variables is value-preserving, so no other correction is
-    // needed for a bound-only solve.
-    let (prob, resc) = prob.equilibrated();
-    let (qp, cones, _moments) = build_sos_sdp(&prob, order, None);
-    let sol = solve_socp_ipm_as_scaled(&qp, &cones, opts, make_backend);
+    let d_min = min_relaxation_order(prob);
+    let d = order.map_or(d_min, |o| o.max(d_min));
+    let solved = Relaxation::solve(prob, d, opts, &mut make_backend);
+    // The change of variables is value-preserving, so undoing the objective
+    // scale is all a bound-only solve needs.
     SosBound {
-        lower_bound: sol.x.first().copied().unwrap_or(f64::NEG_INFINITY) * resc.s_obj,
-        status: sol.status,
+        lower_bound: solved.gamma() * solved.resc.s_obj,
+        status: solved.sol.status,
     }
 }
 
@@ -1011,10 +1044,16 @@ where
 /// for flatness to be attainable (the moment-matrix rank exceeds the lower
 /// basis dimension), or for a genuinely non-SOS-exact relaxation — but
 /// `lower_bound` is a valid lower bound regardless.
+///
+/// All of this is as accurate as the solve. Only a [`certified`](Self::certified)
+/// bound is proved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SosSolution {
     /// Certified global lower bound `γ*` (= the global minimum when `is_exact`).
     pub lower_bound: f64,
+    /// `OptimalInaccurate` also where the SDP converged but its own moments show
+    /// that the bound is off by much more than `tol`, as on a steep valley
+    /// without a box.
     pub status: QpStatus,
     /// `true` when the moment matrix is flat (`rank M_d = rank M_{d-1}`): the
     /// relaxation is then exact, so `lower_bound` is the global minimum.
@@ -1103,22 +1142,15 @@ pub fn sos_minimize_opts<F>(
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
-    // Equilibrate coefficients and normalize the domain before assembling the
-    // SDP (gh #124, gh #218). The scaling is value- and minimizer-preserving
-    // (see `PolyProblem::equilibrated`), so `is_exact` and the extracted
-    // minimizers are unchanged; the bound is recovered by multiplying back by
-    // `s_obj` and the minimizers by `Rescaling::unmap`.
-    let (prob, resc) = prob.equilibrated();
-    let prob = &prob;
     let d_min = min_relaxation_order(prob);
     let requested = order.map_or(d_min, |o| o.max(d_min));
 
-    let requested_result = sos_minimize_at(prob, &resc, requested, opts, &mut make_backend);
+    let requested_result = sos_minimize_at(prob, requested, opts, &mut make_backend);
     if requested_result.status == QpStatus::Optimal {
         return requested_result;
     }
     for d in (d_min..requested).rev() {
-        let sol = sos_minimize_at(prob, &resc, d, opts, &mut make_backend);
+        let sol = sos_minimize_at(prob, d, opts, &mut make_backend);
         // Only substitute a coarser order's bound for the failed request when it
         // is *certified* (rigorous). An uncertified coarser bound can be
         // arbitrarily loose, and handing it back as `Optimal` would disguise the
@@ -1133,11 +1165,152 @@ where
     requested_result
 }
 
-/// One [`sos_minimize`] attempt at a fixed relaxation order `d`, on an
-/// already-equilibrated problem.
+/// The relaxation of a [`PolyProblem`] at one order, and the solution of its SDP.
+struct Relaxation {
+    /// The program in the units of the SDP, and how to undo them.
+    prob: PolyProblem,
+    resc: Rescaling,
+    qp: QpProblem,
+    mi: MomentInfo,
+    sol: QpSolution,
+}
+
+impl Relaxation {
+    /// Solve the relaxation of `prob` at order `d ≥` [`min_relaxation_order`].
+    ///
+    /// The units of variables without a box are a guess, made before anything is
+    /// known of the solution. The guess can put it far from the origin, or need
+    /// large coefficients to reach it: about zero, `(x − 1000)² + (y + 3)²` has
+    /// terms of `10⁶`, and an SDP solved to `tol` leaves an error of `10⁶·tol`.
+    /// The moments of the first solve say where the solution is, so where that
+    /// promises to gain two digits the relaxation is solved once more with its
+    /// origin there.
+    ///
+    /// An answer whose error is still well above `tol` is not `Optimal`. A box
+    /// needs none of this: it gives the units, and a bound that is certified.
+    fn solve<F>(prob: &PolyProblem, d: usize, opts: &QpOptions, make_backend: &mut F) -> Self
+    where
+        F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+    {
+        /// The least gain, by [`Self::error_scale`], worth a second solve.
+        const GAIN: f64 = 100.0;
+        /// The largest [`Self::miss`] over `tol` of an `Optimal` answer. On
+        /// random steep valleys, 113 of the 124 answers above it were wrong, and
+        /// from `10` to `50` half of them. Elsewhere hardly any gets to `10`.
+        const TRUSTED: f64 = 50.0;
+
+        let mut best = Self::solve_in(prob.equilibrated(), d, opts, make_backend);
+        if best.resc.boxed || d == 0 || best.sol.status != QpStatus::Optimal {
+            return best;
+        }
+        let place = best.place();
+        if place.iter().all(|(mean, dev)| (mean + dev).is_finite()) {
+            let about: Vec<(f64, f64)> = (place.iter().zip(&best.resc.scale))
+                .map(|(&(mean, dev), r)| {
+                    // To no more digits than are known, or are of use: a short
+                    // number leaves less round-off, and zero none.
+                    let digit = (mean.abs() / 2048.0).max(dev / 8.0).max(r * 1e-6);
+                    let digit = digit.log2().floor().exp2();
+                    ((mean / digit).round() * digit, dev)
+                })
+                .collect();
+            let units = prob.equilibrated_about(Some(&about));
+            if Self::error_scale(&best.resc, &place, d)
+                >= GAIN * Self::error_scale(&units.1, &place, d)
+            {
+                let again = Self::solve_in(units, d, opts, make_backend);
+                if again.sol.status == QpStatus::Optimal
+                    && again.miss() * again.resc.s_obj <= best.miss() * best.resc.s_obj
+                {
+                    best = again;
+                }
+            }
+        }
+        if best.miss() > TRUSTED * opts.tol {
+            best.sol.status = QpStatus::OptimalInaccurate;
+        }
+        best
+    }
+
+    fn solve_in<F>(
+        (prob, resc): (PolyProblem, Rescaling),
+        d: usize,
+        opts: &QpOptions,
+        make_backend: &mut F,
+    ) -> Self
+    where
+        F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+    {
+        let (qp, cones, mi) = build_sos_sdp(&prob, Some(d), None);
+        let sol = solve_socp_ipm_as_scaled(&qp, &cones, opts, make_backend);
+        Relaxation {
+            prob,
+            resc,
+            qp,
+            mi,
+            sol,
+        }
+    }
+
+    /// The bound, in the units of the SDP.
+    fn gamma(&self) -> f64 {
+        self.sol.x.first().copied().unwrap_or(f64::NEG_INFINITY)
+    }
+
+    /// The moment of `xᵅ`, of a measure of mass one.
+    fn moment(&self, alpha: &[usize]) -> f64 {
+        let y = |alpha: &[usize]| self.sol.y[self.mi.row_of[alpha]];
+        y(alpha) / y(&vec![0; self.mi.n_vars])
+    }
+
+    /// Mean and standard deviation of each variable under the optimal measure,
+    /// in the caller's units.
+    fn place(&self) -> Vec<(f64, f64)> {
+        (0..self.mi.n_vars)
+            .map(|j| {
+                let power = |k: usize| {
+                    let mut alpha = vec![0; self.mi.n_vars];
+                    alpha[j] = k;
+                    self.moment(&alpha)
+                };
+                let (mean, r) = (power(1), self.resc.scale[j]);
+                let dev = (power(2) - mean * mean).max(0.0).sqrt();
+                (self.resc.shift[j] + r * mean, r * dev)
+            })
+            .collect()
+    }
+
+    /// What the error of a solve in the units `resc` is proportional to, for a
+    /// solution at `place`: the objective's scale times the largest moment.
+    fn error_scale(resc: &Rescaling, place: &[(f64, f64)], d: usize) -> f64 {
+        let far = place
+            .iter()
+            .zip(resc.shift.iter().zip(&resc.scale))
+            .map(|((mean, dev), (s, r))| ((mean - s).powi(2) + dev * dev) / (r * r))
+            .fold(1.0, f64::max);
+        resc.s_obj * far.powi(d as i32)
+    }
+
+    /// About how far off [`Self::gamma`] is.
+    ///
+    /// The SDP's identity `p − γ = σ₀ + …` holds only up to a residual
+    /// polynomial `e`, so all it proves is `p(u) ≥ γ + e(u)`. Without a box
+    /// nothing bounds `e` (see [`certified_slack`]), but where it matters is at
+    /// the minimizers, and there the moments say how large each `u^α` is.
+    fn miss(&self) -> f64 {
+        let mut e = self.qp.b.clone();
+        for t in &self.qp.a {
+            e[t.row] -= t.val * self.sol.x[t.col];
+        }
+        let at_zero = self.sol.y[self.mi.row_of[&vec![0; self.mi.n_vars]]];
+        let sum: f64 = e.iter().zip(&self.sol.y).map(|(e, y)| (e * y).abs()).sum();
+        sum / at_zero.abs()
+    }
+}
+
+/// One [`sos_minimize`] attempt at a fixed relaxation order `d`.
 fn sos_minimize_at<F>(
     prob: &PolyProblem,
-    resc: &Rescaling,
     d: usize,
     opts: &QpOptions,
     mut make_backend: F,
@@ -1145,10 +1318,15 @@ fn sos_minimize_at<F>(
 where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
-    let order = Some(d);
-    let (qp, cones, mi) = build_sos_sdp(prob, order, None);
-    let sol = solve_socp_ipm_as_scaled(&qp, &cones, opts, &mut make_backend);
-    let gamma = sol.x.first().copied().unwrap_or(f64::NEG_INFINITY);
+    let solved = Relaxation::solve(prob, d, opts, &mut make_backend);
+    let gamma = solved.gamma();
+    let Relaxation {
+        prob,
+        resc,
+        qp,
+        mi,
+        sol,
+    } = &solved;
 
     // Make the bound rigorous where that is possible: subtract the measured
     // miss in the SOS identity, so `lower_bound` is a true lower bound rather
@@ -1156,7 +1334,7 @@ where
     // value moves — the moments, and hence exactness and the minimizers, are
     // read from the unmodified solve.
     let slack = if resc.boxed && sol.status == QpStatus::Optimal {
-        certified_slack(&qp, &mi, &sol.x)
+        certified_slack(qp, mi, &sol.x)
     } else {
         None
     };
@@ -1174,7 +1352,7 @@ where
         };
     }
 
-    let mut rec = recover_from_moments(prob, &mi, &sol.y, gamma);
+    let mut rec = recover_from_moments(prob, mi, &sol.y, gamma);
 
     // Facial reduction. The interior-point solver lands on the analytic-center
     // (maximum-rank) optimal moment matrix, which is flat only when the optimum
@@ -1186,7 +1364,7 @@ where
     // can be extracted. The reported bound stays the unperturbed `γ*`.
     if !rec.is_exact {
         const TRACE_EPS: f64 = 1e-4;
-        let (qp2, cones2, mi2) = build_sos_sdp(prob, order, Some(TRACE_EPS));
+        let (qp2, cones2, mi2) = build_sos_sdp(prob, Some(d), Some(TRACE_EPS));
         let sol2 = solve_socp_ipm_as_scaled(&qp2, &cones2, opts, &mut make_backend);
         if sol2.status == QpStatus::Optimal {
             // Validate the re-solve's atoms against the UNPERTURBED, uncertified
@@ -1625,85 +1803,51 @@ mod tests {
         }
     }
 
+    /// The Motzkin polynomial `x⁴y² + x²y⁴ − 3x²y² + 1` is nonnegative and, less
+    /// any constant, not a sum of squares: no order has a bound to give. An SDP
+    /// solved to a tolerance finds one all the same, by moments that grow until
+    /// they outweigh it (-1880, -32 and -3 at orders 3, 4 and 5 with
+    /// `tol = 1e-6`). None of them is `Optimal`.
     #[test]
     fn motzkin_uncertified_fallback_is_not_disguised_as_optimal() {
-        // gh #345. The Motzkin polynomial x⁴y² + x²y⁴ − 3x²y² + 1 is the textbook
-        // nonnegative-but-not-SOS polynomial (min 0 at (±1, ±1)), so the
-        // *unconstrained* SOS relaxation legitimately gives only a very loose
-        // bound. It converges at its minimal order (3) to ≈ −2097 — three orders
-        // of magnitude below the truth but a genuinely valid lower bound — while
-        // higher orders build rank-deficient, non-strictly-feasible SDPs that the
-        // interior-point method cannot converge (IterationLimit, the bound
-        // wandering rather than tightening).
-        //
-        // The bug: `sos_minimize` at order 4/5/6 fell back to the order-3 bound
-        // and returned it under `status = Optimal`, so every order reported a
-        // bit-identical −2097 that *looked* like a clean converged result. The
-        // fallback is now gated on certification — an uncertified coarser bound
-        // is never substituted for a failed request — so the requested order's
-        // own (honest, non-Optimal) verdict comes back instead.
-        let p = Polynomial::new(
-            2,
-            vec![
-                (vec![4, 2], 1.0),
-                (vec![2, 4], 1.0),
-                (vec![2, 2], -3.0),
-                (vec![0, 0], 1.0),
-            ],
-        );
-        let prob = PolyProblem::new(p);
-        // The order-3 SDP is itself fragile: on feral 0.20 it converged in
-        // under 200 iterations to -2097, but `tol = 1e-7` already turned it
-        // into IterationLimit; on feral 0.21 it needs more than 200 and
-        // converges by 600 (to -2407, equally valid). The fallback test below
-        // only bites if the coarser order *does* converge, so both calls get
-        // a budget it converges within on either release.
+        let prob = PolyProblem::new(poly(&[
+            ([4, 2], 1.0),
+            ([2, 4], 1.0),
+            ([2, 2], -3.0),
+            ([0, 0], 1.0),
+        ]));
+        for (order, tol) in [(3, 1e-6), (3, 1e-8), (4, 1e-6)] {
+            let opts = QpOptions { tol, ..sos_opts() };
+            let r = sos_minimize_opts(&prob, Some(order), &opts, backend);
+            assert_ne!(r.status, QpStatus::Optimal, "tol {tol}: {r:?}");
+            assert_eq!(r.order, order, "tol {tol}: {r:?}");
+        }
+    }
+
+    /// gh #345: a coarser order whose bound is not certified does not stand in
+    /// for the requested one. Order 2 converges in 9 iterations and order 4 needs
+    /// more than 15. Without the gate the answer to order 4 is order 2's, as
+    /// `Optimal`, and nothing says that order 4 failed.
+    #[test]
+    fn an_uncertified_coarser_order_does_not_stand_in_for_a_failed_one() {
+        let prob = PolyProblem::new(poly(&[
+            ([4, 0], 1.0),
+            ([0, 4], 1.0),
+            ([2, 0], -2.0),
+            ([0, 2], -1.0),
+            ([1, 1], 0.5),
+            ([1, 0], 0.3),
+        ]));
         let opts = QpOptions {
-            max_iter: 600,
+            max_iter: 12,
             ..sos_opts()
         };
-
-        // The minimal order converges to a valid (if loose) lower bound. It is an
-        // unconstrained problem, so nothing is certified.
-        let r3 = sos_minimize_opts(&prob, Some(3), &opts, backend);
-        assert_eq!(r3.status, QpStatus::Optimal, "order 3 should converge");
-        assert_eq!(r3.order, 3);
-        assert!(
-            !r3.certified,
-            "an unconstrained problem cannot be certified"
-        );
-        assert!(r3.lower_bound.is_finite(), "bound = {}", r3.lower_bound);
-        assert!(
-            r3.lower_bound <= 1e-6,
-            "order 3 bound {} must be a valid lower bound (≤ the true minimum 0)",
-            r3.lower_bound
-        );
-
-        // Order 4 does not converge. The core invariant of the fix: a coarser,
-        // *uncertified* bound is never handed back disguised as a converged
-        // (`Optimal`) result. Either order 4 converged on its own (order == 4),
-        // or a certified fallback was found, or the reported status is honestly
-        // non-Optimal — but never a silent uncertified `Optimal` fallback.
-        let r4 = sos_minimize_opts(&prob, Some(4), &opts, backend);
-        assert!(
-            !(r4.status == QpStatus::Optimal && r4.order < 4 && !r4.certified),
-            "an uncertified order-{} fallback was disguised as an Optimal order-4 \
-             result (bound {})",
-            r4.order,
-            r4.lower_bound
-        );
-        // Concretely, on this problem order 4 stalls and no certified fallback
-        // exists, so the honest non-converged verdict is what surfaces.
-        assert_ne!(
-            r4.status,
-            QpStatus::Optimal,
-            "order 4 does not converge for the Motzkin polynomial; it must not be \
-             reported as Optimal via an uncertified fallback"
-        );
-        assert_eq!(
-            r4.order, 4,
-            "no fallback should be reported when uncertified"
-        );
+        let coarse = sos_minimize_opts(&prob, Some(2), &opts, backend);
+        assert_eq!(coarse.status, QpStatus::Optimal, "{coarse:?}");
+        assert!(!coarse.certified, "{coarse:?}");
+        let r = sos_minimize_opts(&prob, Some(4), &opts, backend);
+        assert_ne!(r.status, QpStatus::Optimal, "{r:?}");
+        assert_eq!(r.order, 4, "{r:?}");
     }
 
     #[test]
@@ -2169,6 +2313,21 @@ mod tests {
                 r.lower_bound
             );
         }
+    }
+
+    #[test]
+    fn a_term_that_is_zero_does_not_raise_the_order() {
+        let p = poly(&[
+            ([2, 0], 1.0),
+            ([0, 2], 1.0),
+            ([1, 0], -2.0),
+            ([4, 0], 0.0),
+            ([0, 6], 1.5),
+            ([0, 6], -1.5),
+        ]);
+        let r = sos_minimize(&PolyProblem::new(p), None, backend);
+        assert_eq!((r.order, r.status), (1, QpStatus::Optimal));
+        assert!((r.lower_bound + 1.0).abs() < 1e-6, "{r:?}");
     }
 
     #[test]
@@ -2720,6 +2879,127 @@ mod tests {
                 r.lower_bound
             );
         }
+    }
+
+    /// `(1.08 − 0.21x² + 0.28y²)²` is zero on a hyperbola, along which only
+    /// round-off changes. The scale followed it out to `2¹⁴` or `2⁴⁸`, where the
+    /// polynomial itself is below the tolerance of the solve: the bound was
+    /// `-984930` at order 2 and `506747` at order 3, both `is_exact`.
+    #[test]
+    fn a_level_valley_is_not_followed_outwards() {
+        let square = |a: f64, b: f64, c: f64| {
+            poly(&[
+                ([0, 0], a * a),
+                ([2, 0], 2.0 * a * b),
+                ([0, 2], 2.0 * a * c),
+                ([4, 0], b * b),
+                ([2, 2], 2.0 * b * c),
+                ([0, 4], c * c),
+            ])
+        };
+        for p in [square(1.0815, -0.2055, 0.2785), square(1.0, 1.0, -1.0)] {
+            let prob = PolyProblem::new(p);
+            assert!(prob.equilibrated().1.scale.iter().all(|r| *r <= 16.0));
+            for order in [2, 3] {
+                let r = sos_minimize(&prob, Some(order), backend);
+                assert_eq!(r.status, QpStatus::Optimal, "order {order}");
+                assert!(
+                    r.lower_bound.abs() < 1e-6,
+                    "order {order}: {}",
+                    r.lower_bound
+                );
+            }
+        }
+    }
+
+    /// Minimizers far from the origin, where the terms of the polynomial are
+    /// much larger than its values: the bounds were up to 12 too high, for a
+    /// minimum of `0`, and those of the quadratic and the sum were `is_exact`.
+    #[test]
+    fn a_far_minimizer_does_not_cost_accuracy() {
+        // (x − a)^k as coefficients of x⁰ …
+        let far = |a: f64, k: usize| -> Vec<f64> {
+            (0..k).fold(vec![1.0], |c, _| {
+                let mut d = vec![0.0; c.len() + 1];
+                for (i, v) in c.iter().enumerate() {
+                    d[i] -= a * v;
+                    d[i + 1] += v;
+                }
+                d
+            })
+        };
+        // (x − a)^k + (y − b)²
+        let sum = |a: f64, k: usize, b: f64| {
+            let mut terms: Vec<([usize; 2], f64)> = (far(a, k).iter().enumerate())
+                .map(|(i, c)| ([i, 0], *c))
+                .collect();
+            terms.extend(far(b, 2).iter().enumerate().map(|(i, c)| ([0, i], *c)));
+            poly(&terms)
+        };
+        for (p, at) in [
+            (sum(1000.0, 2, -3.0), [1000.0, -3.0]),
+            (sum(50.0, 4, -30.0), [50.0, -30.0]),
+        ] {
+            let base = PolyProblem::new(p);
+            for units in [[1.0, 1.0], [1e-3, 1e-3], [1e2, 1e-2]] {
+                let prob = in_units(&base, &units);
+                for (order, tol) in [(2, 1e-6), (2, 1e-8), (3, 1e-6), (3, 1e-8)] {
+                    let case = format!("{at:?}, units {units:?}, order {order}, tol {tol}");
+                    let opts = QpOptions { tol, ..sos_opts() };
+                    let r = sos_minimize_opts(&prob, Some(order), &opts, backend);
+                    assert_eq!(r.status, QpStatus::Optimal, "{case}");
+                    assert!(r.lower_bound.abs() < 1e-4, "{case}: {}", r.lower_bound);
+                    let b = sos_constrained_lower_bound_opts(&prob, Some(order), &opts, backend);
+                    assert_eq!((b.lower_bound, b.status), (r.lower_bound, r.status));
+                    for x in &r.minimizers {
+                        for j in 0..2 {
+                            let x = x[j] * units[j];
+                            assert!((x - at[j]).abs() < 0.1, "{case}: {x} not {}", at[j]);
+                        }
+                    }
+                }
+            }
+        }
+        // The constraints move with the origin.
+        let p = sum(1000.0, 2, -3.0);
+        let half_plane = poly(&[([0, 0], 900.0), ([1, 0], -1.0), ([0, 1], -1.0)]);
+        let line = poly(&[([0, 0], -1000.0), ([1, 0], 1.0), ([0, 1], -1.0)]);
+        for (prob, min, at) in [
+            (
+                PolyProblem::new(p.clone()).ge(half_plane),
+                97.0 * 97.0 / 2.0,
+                [951.5, -51.5],
+            ),
+            (PolyProblem::new(p).eq(line), 4.5, [998.5, -1.5]),
+        ] {
+            let r = sos_minimize(&prob, None, backend);
+            assert!(r.is_exact, "{r:?}");
+            assert!((r.lower_bound - min).abs() < 1e-5, "{r:?}");
+            for j in 0..2 {
+                assert!((r.minimizers[0][j] - at[j]).abs() < 1e-2, "{r:?}");
+            }
+        }
+    }
+
+    /// `100(y − x²)² + (5 − x)²`, too steep to gain two digits by moving the
+    /// origin. Its bound is about `3`, for a minimum of `0`, and was `Optimal`.
+    #[test]
+    fn a_bound_its_own_moments_contradict_is_not_optimal() {
+        let steep = PolyProblem::new(poly(&[
+            ([0, 0], 25.0),
+            ([1, 0], -10.0),
+            ([2, 0], 1.0),
+            ([0, 2], 100.0),
+            ([2, 1], -200.0),
+            ([4, 0], 100.0),
+        ]));
+        let opts = QpOptions {
+            tol: 1e-6,
+            ..sos_opts()
+        };
+        let r = sos_minimize_opts(&steep, Some(3), &opts, backend);
+        assert_eq!(r.status, QpStatus::OptimalInaccurate, "{r:?}");
+        assert!(!r.is_exact && r.minimizers.is_empty(), "{r:?}");
     }
 
     /// The fallback the scale comes from: with nothing to balance it is the

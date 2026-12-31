@@ -51,6 +51,13 @@ Constraints are polynomials too, passed as `inequalities` (`g_i(x) ≥ 0`) and
 double well, a constrained problem, and a 2-D example — is in
 [`18_sos_global_optimization.ipynb`](https://github.com/jkitchin/pounce/blob/main/python/notebooks/18_sos_global_optimization.ipynb).
 
+**Give the variables a box if you know one** (`x − l ≥ 0` and `u − x ≥ 0`, or
+`c − a·x² ≥ 0`). Then the bound is *certified*: `r.certified` is `True`, and the
+error of the solve is measured and subtracted. Without a box, the bound is as
+accurate as the SDP solve, and on a steep valley such as
+`1000(y − x²)² + (3 − x)²` that can leave it above the minimum. Most such answers
+come back as `optimal_inaccurate`, not all.
+
 The same solver from Rust, via the `pounce-rs` facade with the `convex`
 feature on (`pounce-rs = { version = "0.9", features = ["convex"] }`):
 

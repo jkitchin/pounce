@@ -663,6 +663,60 @@ the solver stop where the verdict demotes, or the reverse.
 
 ---
 
+## Convex IPM: iterations grow with the number of exponential cones
+
+Found while adding PSD blocks to the non-symmetric driver (gh#1498); it does
+not need one.
+
+### What is wrong
+
+`hsde_nonsym.rs` takes more iterations the more exponential cones a model has.
+Late in the solve (residual under about `1e-5`) single exp
+blocks cap the step near `0.05`, each iteration a different one, because the
+step puts that block's `z` almost on the boundary of the dual cone. `max_step`
+tests exp and power blocks for membership only: nothing keeps `(s, z)` of a
+block near the central path. The answers are right; the solve is slow.
+
+### How big
+
+Random analytic-center models, `min cᵀx − Σ log(aᵢᵀx + bᵢ)` with `‖x‖ ≤ 3`,
+iterations against Clarabel 0.11.1:
+
+| exp cones | models | mean | max | Clarabel mean | Clarabel max |
+|---|---|---|---|---|---|
+| 10 | 150 | 13.1 | 29 | 12.5 | 17 |
+| 20 | 91 | 19.3 | 45 | 13.4 | 17 |
+| 40 | 42 | 33.0 | 74 | 14.6 | 18 |
+| 80 | 11 | 54.5 | 97 | 15.6 | 19 |
+
+The log-det model of order 30 (one `Psd(60)`, 30 exp cones) takes 59 against
+10; of order 6, 12 and 20, 11, 18 and 12.
+
+### What was tried
+
+Iterations on log-det models of order 8, 16, 20 and 24:
+
+| change | 8 | 16 | 20 | 24 |
+|---|---|---|---|---|
+| none | 14 | 12 | 47 | 14 |
+| 0.95 of the way to the boundary on exp/power blocks too | 14 | 17 | 28 | 28 |
+| keep the second-order corrector on near convergence | 15 | 25 | 74 | 51 |
+| both | 19 | 31 | 33 | 73 |
+| block centrality `3/⟨F′(s), F*′(z)⟩ ≥ 0.01·μ` in the backtracking | 15 | 26 | 142 | 53 |
+
+None is a fix. Not tried: a corrector built for the endgame, separate primal
+and dual steps, or Clarabel's combination of a barrier test and a dual-only
+scaling as fallback.
+
+### How to tell whether a fix works
+
+The first table's mean stays near Clarabel's at 40 and 80 cones, with no CBLIB
+exp or power instance slower. It is a trajectory change for every exp and power
+model, and `scripts/sweep-fixtures.sh` has none, so an empty sweep says nothing
+about it.
+
+---
+
 ## NLP: one uninterruptible factorization can overrun `max_wall_time`, and the predictive guard misroutes when it fires
 
 *Measured on `22ae155e`, Maros–Mészáros BOYD2 forced onto the NLP arm by the
@@ -3239,32 +3293,55 @@ of two roundings.
 
 ## `sos_minimize`: an `optimal` bound above the minimum
 
-Without boxes, a polynomial with large constants or a very steep valley can get
-an `optimal` status with a bound above its global minimum. The bound is not
-`certified`, and the docs say that such a bound can be slightly too high. These
-are not slight. Measured at `eea53aab`, minimum 0 in each:
+*Measured December 2026, after the fix that solves again about the solution.*
 
-| polynomial | order | `tol` | bound |
-|---|---|---|---|
-| `(x − 50)⁴ + (y + 30)²` | 2 | 1e-8 | 0.108 |
-| the same | 2 | 1e-6 | 5.93 |
-| `1000(y − x²)² + (3 − x)²` | 3 | 1e-6 | 0.255 |
+Without boxes, a polynomial with a steep valley can get an `optimal` status with
+a bound above its global minimum, and now and then `is_exact` with it. The bound
+is not `certified`.
 
-On 200 solves (13 polynomials with known minima, four sets of units, two
-tolerances) 22 bounds were more than 2e-3 too high, against 92 in 0.24.1. In
-some of the 22 cases 0.24.1 gave no bound.
+### How big
+
+`K(y − q(x))² + (a − x)²` with random `K` from 10 to 3000, `a` from -6 to 6 and `q`
+quadratic, orders 2 and 3, `tol` 1e-6 and 1e-8. The minimum is 0 in each.
+
+| 600 of them | before | now |
+|---|---|---|
+| `optimal`, right to 1e-3 | 373 | 379 |
+| `optimal`, off by more than 1e-3 | 172 | 94 |
+| of these, by more than 0.1 | 84 | 16 |
+| of these, `is_exact` | 23 | 20 |
+
+On 14 polynomials with known minima, in four sets of units, at two tolerances
+and two orders (224 solves), one bound is `optimal` and off by more than 1e-3,
+against 79 before; 181 are right, against 125.
+
+### Why
+
+The SDP's identity holds up to a residual of about `tol` times the largest
+coefficient in the units it is solved in, and what that does to the bound grows
+with the moments. A valley `y = x²` followed to `x = 5` needs either large
+moments or large coefficients.
 
 ### What was tried
 
-Scaling the variables to where the objective is low (#1478, #1480) fixed the
-valleys `y = x²` and `y = x³`. It does nothing for the constants: `50⁴` is 6e6,
-and an SDP residual of `tol` times that is the error seen.
+- Scaling the variables to where the objective is low (#1478, #1480) fixed the
+  valleys `y = x²` and `y = x³` with small `a`.
+- Solving once more about the solution of the first solve fixed the constants, as
+  in `(x − 50)⁴ + (y + 30)²`, and part of the valleys. A second round gained
+  nothing. Doing it whenever the first bound looked off, and not only where it
+  promises two digits, made more wrong bounds `optimal` (18 of the 224): the
+  second solve has larger coefficients and hides the error from the check below.
+- The residual weighted by the moments (`Relaxation::miss`) says how far off a
+  bound is, and `optimal` is withheld above `50·tol`. Of 1,149 random valleys it
+  is above that on 113 of 329 wrong bounds and on 11 of 820 right ones. From 10 to
+  50 it was 42 wrong against 33 right, so a lower limit costs as many bounds as it
+  catches.
 
 ### How to tell whether a fix works
 
-No bound in that set may be `optimal` and above the minimum by more than the
-solve can resolve. Withholding `optimal` there would do, as long as the 172
-bounds that are right stay `optimal`.
+Fewer wrong bounds on random valleys, with no fewer right ones. What is not
+tried: choosing the units of the second solve by how far the solution can still
+be from the first one, instead of by balancing coefficients.
 
 ---
 

@@ -148,16 +148,17 @@ value(λ), dual(c)          # λ_min = 1 and a dual matrix on its eigenvector
   `qp_presolve = "yes"`, whose raw ray is zero, and before
   jkitchin/pounce#1320 with the active-set engine's recession rays).
 - A model the native solver refuses ends `INVALID_MODEL`, with the reason in
-  `raw_status`: a nonconvex quadratic objective under the interior-point method,
-  or PSD cones mixed with exponential or power cones (which rules out
-  `LogDetCone` and `RootDetCone`, bridged to exactly that mix).
+  `raw_status`: a nonconvex quadratic objective under the interior-point method.
+  Natives up to 0.25.0 also refuse PSD cones mixed with exponential or power
+  cones, and so `LogDetCone` and `RootDetCone`, which JuMP bridges to that mix.
 - Start values are accepted and ignored: the native handle has no warm start.
   There are no integer variables, nonlinear functions or quadratic
   constraints (JuMP bridges a convex quadratic constraint to a second-order
   cone). Use `Pounce.Optimizer` for nonlinear models.
 
-The MOI conformance suite passes in full (`test/conic.jl`), apart from the two
-cone families above and a degenerate PSD model whose duals stall near 1e-5.
+The MOI conformance suite passes in full (`test/conic.jl`), apart from a
+degenerate PSD model whose duals stall near 1e-5 and, on natives up to 0.25.0,
+the two cone families above.
 The other PSD tests reach the suite's 1e-6 only at `tol = 1e-12`, and run there.
 
 ## Parametric sensitivity
