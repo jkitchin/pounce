@@ -3288,11 +3288,11 @@ wrong answer, except where noted.
 | feasible, objective of size 1 | 90,200 | 0 |
 | feasible, costs from 1e-6 to 1e6 in one objective, rows combining others | 30,000 | 14 (before: 33 of 4,640) |
 | feasible, objective times 1e7, tolerances as the SQP sets them | 23,520 | 2 (the solver before the fix: 62 of 7,400 of them) |
-| infeasible | 1,260 | 2 |
+| infeasible | 1,260 | 0 |
 | infeasible, objective times 1e4 | 600 | 24, and 2 `Optimal` where the rows miss each other by less than the tolerance |
 | unbounded | 7,800 | 102 (before: 316, and 9 `Optimal`) |
-| rows that differ from dependent by 1e-6 to 1e-8 | 14,400 | 2, and 2 `Optimal` accurate to about 1e-3 |
-| rows combining others, each coefficient off by round-off | 4,200 | 10 (before: 37, and errors) |
+| rows that differ from dependent by 1e-6 to 1e-8 | 14,400 | 2, and 1 `Optimal` accurate to about 1e-4 |
+| rows combining others, each coefficient off by round-off | 4,200 | 12 (before: 37, and errors) |
 
 None of these unbounded QPs is reported `Optimal`, but some others are: 5 of
 1,600 in a second random set, at `|x|` about 1e15 (10 before the fix).
@@ -3316,36 +3316,78 @@ at `1e-9` were wrong there.
 
 ## Active-set SQP: some models take longer since the fix for dependent rows
 
-*Measured against `d48ce2b6`, December 2026, with `algorithm=active-set-sqp`,
-on NETLIB LPs with a random convex quadratic cost and on two fixtures. Of 100
-such LPs 90 are solved in 120 s, 59 before, so this is about the exceptions.
-The first two models are from a second set, with other random costs.*
-
-### What is wrong
-
-The feasibility phase can end with its own active rows met only to a few times
-`feas_tol`. The point then counts as infeasible, and the recovery solves the
-phase again from cold starts. BOEING2 ended `3.6e-6` off at a `feas_tol` of
-`9e-9`, RECIPE `1.502e-8` off at `1.5e-8`. SCSD1, STANDMPS and the fixtures
-were not looked into this far.
+*Measured against `d48ce2b6`, December 2026, on the 97 Maros-Meszaros QPs whose
+data file is under 1 MB, with 60 s each. `algorithm=active-set-sqp
+solver_selection=nlp` solves 82 of them, 71 before, and
+`solver_selection=qp-active-set` 78, 74 before. None is lost and no objective
+differs, so this is about the exceptions.*
 
 ### How big
 
-| model | factorizations before | after | seconds |
+| model | before | after | seconds |
 |---|---|---|---|
-| BOEING2, another random cost | 2448 | 6723 | 5 to 14 |
-| RECIPE, another random cost | 748 | 1621 | 1.5 to 3 |
-| SCSD1 | 135 | 488 | 3 to 5 |
-| STANDMPS | 582 | 1210 | 12 to 19 |
-| `eigmaxa` | 2167 | 3232 | 2 to 3 |
-| `eigena2`, `max_iter=300`, fails before and after | 25775 | 118889 | 13 to 100 |
+| QSCAGR25, SQP | 1240 | 2069 | 16 to 29 |
+| QSCFXM2, SQP | 1144 | 2303 | 33 to 44 |
+| QSCRS8, SQP | 1188 | 2263 | 19 to 35 |
+| QGFRDXPN, SQP | 1430 | 2424 | 18 to 39 |
+| QPCBOEI2, SQP | 1097 | 1363 | 4 to 5 |
+| QISRAEL, SQP | 467 | 613 | 1 to 4 |
+| QCAPRI, `qp-active-set` | 7451 | 9694 | 48 to 58 |
+| `eigmaxa`, SQP | 2167 | 3232 | 2 to 3 |
+| `eigena2`, SQP, `max_iter=300`, fails before and after | 25775 | 118889 | 13 to 100 |
+
+Factorizations for the SQP, iterations for `qp-active-set`.
+
+### What is wrong
+
+On QSCAGR25, QSCFXM2 and QSCRS8 the first pass used to break down after 50, 27
+and 208 iterations, and the fallback solved them. It works with an identity
+Hessian, whose factors are cheap to update. Now the first pass solves them, in
+fewer iterations altogether (2411 for 3866, 3070 for 4660, 2359 for 4086), but
+with a Hessian that is singular in most directions, and it factors again at
+nearly every row it drops.
+
+QGFRDXPN takes nine feasibility phases, four before. They end about `1e-7` off
+rows with terms of `1e6`, which is round-off.
 
 `eigena2` is nonconvex and its step QPs are unbounded below. The solver goes
 down them in up to 1,500 short steps, before and after; now it meets more.
 
+The feasibility phase can also still end with its own active rows met only to a
+few times `feas_tol`, after which the recovery solves it again from cold starts.
+Of 100 NETLIB LPs with a random convex quadratic cost, BOEING2 with one set of
+costs does (2448 factorizations before, 6723 after).
+
 ### How to tell whether a fix works
 
-`polish_onto_working_set` puts a finished pass back on its active rows. It
-either does not run on these points or its result is refused, and that is where
-to look first. A fix takes one feasibility pass on the first two models, and
-leaves the count of solved models where it is.
+`benchmarks/qp/generate_nl.py` writes the models. A fix for the first three
+keeps the shifted factorization through a drop instead of repeating it, and
+leaves the number of solved models where it is.
+
+---
+
+## Active-set SQP: a solved QP can end as `Search_Direction_Becomes_Too_Small`
+
+*Measured on Maros-Meszaros, December 2026, `algorithm=active-set-sqp
+solver_selection=nlp`.*
+
+### What is wrong
+
+The SQP solves its step QPs to a tolerance that grows with the data
+(`sqp_qp_opt_tol` times the largest gradient or Hessian entry), and then holds
+the multipliers to `sqp_tol`, which does not. A multiplier between the two is
+right for the QP and wrong for the SQP. The next step is zero, and the solve
+ends there.
+
+### How big
+
+Two of 97 models, QSCSD1 and QSCSD6. QSCSD1 stops at the right objective with
+an overall error of `6e-10` and one multiplier of `-1.9e-8` where it should not
+be negative. It did so before the fix for dependent rows too.
+
+### What to do
+
+`sqp_qp_opt_tol=1e-10` solves both. A lower default is not the answer: the
+tolerance is scaled because step QPs of badly scaled models ended at the
+iteration limit without it (gh#358). Asking for more accuracy only after a zero
+step at a point that is not accepted yet was not tried.

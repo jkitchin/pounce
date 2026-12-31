@@ -1118,6 +1118,7 @@ impl ParametricActiveSetSolver {
                     slope,
                     delta > 0.0 || kind == StepKind::BadFactor,
                     kind,
+                    &working.bounds,
                 ),
                 opts.feas_tol,
             );
@@ -1459,6 +1460,7 @@ impl ParametricActiveSetSolver {
                     slope,
                     delta > 0.0 || kind == StepKind::BadFactor,
                     kind,
+                    &working.bounds,
                 ),
                 opts.feas_tol,
             );
@@ -2438,7 +2440,16 @@ impl ParametricActiveSetSolver {
             // the unit step (see `model_step_cap`), so let the ratio test
             // run out to the model's own minimizer along `p`.
             let no_newton_step = delta > 0.0 || kind == StepKind::BadFactor;
-            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, slope, no_newton_step, kind);
+            let model_cap = model_step_cap(
+                qp.h,
+                qp.g,
+                &hx,
+                &p,
+                slope,
+                no_newton_step,
+                kind,
+                &working.bounds,
+            );
             let alpha_cap = drift_step_cap(
                 qp,
                 &working,
@@ -3501,9 +3512,9 @@ impl ParametricActiveSetSolver {
         // `feas_tol` by a factor of two (1.95e-9 against 1e-9) on a QP
         // with points feasible to slack 1.66, and the SQP reported
         // `Infeasible_Problem_Detected` at iteration 0 (gh#484 follow-up).
-        let mut candidates = vec![x.clone(), x_orig.clone()];
+        let mut candidates = vec![Some(x.clone()), Some(x_orig.clone())];
         if seeded {
-            candidates.push(x_zero);
+            candidates.push(Some(x_zero));
         }
         // The convex phase-1's point earns a place in the seed list
         // whether or not it cleared `feas_tol`: it is the closest thing
@@ -3511,22 +3522,37 @@ impl ParametricActiveSetSolver {
         // from it routinely polishes the last few ulps that the proximal
         // term's bias left behind. Only `witness` — its *verified*
         // feasibility — is allowed to speak to the certificate.
-        let (p1_point, p1_verdict) = self.convex_feasibility_seed(qp, opts, &mut spent);
-        if crate::deadline::expired() {
-            return Ok(cut_off_solution(
-                qp,
-                p1_point.as_deref().or(Some(x.as_slice())),
-                spent.n_refactor,
-                spent.n_working_set_changes,
-                spent.n_schur_updates,
-                true,
-            ));
-        }
-        if let Some(seed) = p1_point {
-            candidates.push(seed);
-        }
-        let mut have_feasible_witness = p1_verdict == Some(true);
+        //
+        // `None` stands for it: it is a phase-1 of its own, as long as the one
+        // above, and is run when its turn comes. Run first, it was two fifths
+        // of the work on Maros-Meszaros `QPCBOEI2`, whose recovery then took 14
+        // iterations from `x`.
+        candidates.push(None);
+        let mut p1_verdict = None;
+        let mut have_feasible_witness = false;
         for seed in candidates {
+            let seed = match seed {
+                Some(seed) => seed,
+                None => {
+                    let (point, verdict) = self.convex_feasibility_seed(qp, opts, &mut spent);
+                    if crate::deadline::expired() {
+                        return Ok(cut_off_solution(
+                            qp,
+                            point.as_deref().or(Some(x.as_slice())),
+                            spent.n_refactor,
+                            spent.n_working_set_changes,
+                            spent.n_schur_updates,
+                            true,
+                        ));
+                    }
+                    p1_verdict = verdict;
+                    have_feasible_witness |= verdict == Some(true);
+                    match point {
+                        Some(point) => point,
+                        None => continue,
+                    }
+                }
+            };
             if !self.recovery_seed_usable(qp, &seed) {
                 continue;
             }
@@ -5002,6 +5028,18 @@ impl ParametricActiveSetSolver {
                     opts.opt_tol,
                 )
             };
+            // Except whether it lands them where it was solved to. With one more
+            // active row than variables, a repair missed its rows by twice its
+            // own length (Maros-Meszaros `QSCAGR25`).
+            let missed = repairing
+                && !meets_active_rows(
+                    qp,
+                    &working,
+                    &p,
+                    &a_times_x(qp.a, &p, m),
+                    Some(&rhs_backup[n..]),
+                    1e-6,
+                );
             // Null-iteration guard — see the note above the loop.
             let hidden = !repairing
                 && kind != StepKind::RoundOff
@@ -5012,7 +5050,7 @@ impl ParametricActiveSetSolver {
                 pruned_at.is_some_and(|o| same_to_roundoff(o, quad_objective(qp, &x)));
             if !stationary
                 && !pruned_here
-                && (hidden || kind == StepKind::BadFactor || shifted_steps == 2)
+                && (hidden || missed || kind == StepKind::BadFactor || shifted_steps == 2)
                 && rank_repair_budget > 0
             {
                 let before = working.clone();
@@ -5366,6 +5404,10 @@ impl ParametricActiveSetSolver {
                             // be put back then.
                             just_dropped = None;
                             *pre_polish = Some(sol);
+                            // The residuals these remember are gone. A pin
+                            // repair steered back to them and left the rows
+                            // again by all the polish had removed.
+                            frozen_resid.fill(None);
                             // The projection factored on this solver's backend,
                             // so the Schur state's base factor is gone.
                             reset_or_stop!('iters);
@@ -5405,7 +5447,16 @@ impl ParametricActiveSetSolver {
                 1.0
             } else {
                 let no_newton_step = schur.shift() > 0.0 || kind == StepKind::BadFactor;
-                model_step_cap(qp.h, qp.g, &hx, &p, slope, no_newton_step, kind)
+                model_step_cap(
+                    qp.h,
+                    qp.g,
+                    &hx,
+                    &p,
+                    slope,
+                    no_newton_step,
+                    kind,
+                    &working.bounds,
+                )
             };
             let alpha_cap = drift_step_cap(
                 qp,
@@ -8834,6 +8885,7 @@ fn model_step_cap(
     slope: Number,
     no_newton_step: bool,
     kind: StepKind,
+    bounds: &[BoundStatus],
 ) -> Number {
     if !no_newton_step {
         return 1.0;
@@ -8865,7 +8917,7 @@ fn model_step_cap(
     let p_sq: Number = p.iter().map(|v| v * v).sum();
     if curv > 1e-12 * h_scale * p_sq {
         (-slope / curv).max(1.0)
-    } else if slope < -FLAT_SLOPE * slope_scale(p_sq, hx, g)
+    } else if slope < -FLAT_SLOPE * slope_scale(p_sq, hx, g, bounds)
         || (kind == StepKind::FlatDescent && slope < 0.0)
     {
         // A successful shifted factorization has `pᵀ(H + δI)p > 0`, hence
@@ -9023,14 +9075,29 @@ fn ray_keeps_active_rows(
     p: &[Number],
     ap: &[Number],
 ) -> bool {
-    let tol = 1e-8 * step_inf_norm(p);
+    meets_active_rows(qp, working, p, ap, None, 1e-8)
+}
+
+/// Whether `p` moves every active row and bound by its `target`, rows then
+/// bounds (by nothing without one), to `rel` of the length of `p`.
+fn meets_active_rows(
+    qp: &QpProblem,
+    working: &WorkingSet,
+    p: &[Number],
+    ap: &[Number],
+    target: Option<&[Number]>,
+    rel: Number,
+) -> bool {
+    let tol = rel * step_inf_norm(p);
+    let miss = |v: Number, slot: usize| (v - target.map_or(0.0, |t| t[slot])).abs();
     let mut largest = vec![0.0_f64; qp.m];
     for (&i, a) in qp.a.irows().iter().zip(qp.a.values()) {
         let row = &mut largest[(i - 1) as usize];
         *row = row.max(a.abs());
     }
-    (0..qp.n).all(|j| !working.bounds[j].is_active() || p[j].abs() <= tol)
-        && (0..qp.m).all(|i| !working.constraints[i].is_active() || ap[i].abs() <= tol * largest[i])
+    (0..qp.n).all(|j| !working.bounds[j].is_active() || miss(p[j], qp.m + j) <= tol)
+        && (0..qp.m)
+            .all(|i| !working.constraints[i].is_active() || miss(ap[i], i) <= tol * largest[i])
 }
 
 /// `d` at length 1 if the QP is unbounded along it from `x`.
@@ -9133,7 +9200,7 @@ fn judge_step(
 ) -> (StepKind, Number) {
     let (rows, bounds) = lambda.split_at(qp.m);
     let mut slope = CompensatedSum::default();
-    let (mut p_sq, mut r_sq, mut shifted) = (0.0, 0.0, 0.0);
+    let (mut p_sq, mut shifted) = (0.0, 0.0);
     for j in 0..qp.n {
         let r = hx[j] + qp.g[j];
         slope.add_product(p[j], r);
@@ -9141,7 +9208,6 @@ fn judge_step(
             slope.add_product(p[j], bounds[j]);
         }
         p_sq += p[j] * p[j];
-        r_sq += r * r;
         // The shift skips a stabilized subproblem's residual columns (gh#1344).
         if !stabilized.is_some_and(|(s, e)| (s..e).contains(&j)) {
             shifted += delta * p[j] * p[j];
@@ -9164,7 +9230,21 @@ fn judge_step(
 
     let round_off = 64.0 * Number::EPSILON;
     let slope = slope.value();
-    let flat = delta > 0.0 && slope.abs() <= FLAT_SLOPE * (p_sq * r_sq).sqrt();
+    // What round-off in the multipliers leaves of a gradient they balance.
+    let multiplier_terms = || {
+        let mut terms = vec![0.0_f64; qp.n];
+        let (ir, jc, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
+        for k in 0..av.len() {
+            let (i, j) = ((ir[k] - 1) as usize, (jc[k] - 1) as usize);
+            if working.constraints[i].is_active() && !working.bounds[j].is_active() {
+                terms[j] += (av[k] * rows[i]).abs();
+            }
+        }
+        terms.iter().map(|t| t * t).sum::<Number>()
+    };
+    let flat = delta > 0.0
+        && (slope.abs() <= FLAT_SLOPE * slope_scale(p_sq, hx, qp.g, &working.bounds)
+            || slope.abs() <= round_off * (p_sq * multiplier_terms()).sqrt());
     let balanced = || {
         let active = |on: bool, l: Number| if on { l } else { 0.0 };
         let lambda_g: Vec<Number> = (0..qp.m)
@@ -9205,11 +9285,18 @@ fn judge_step(
 /// Returning the bound rather than the accumulated `Σ|pᵢrᵢ|` keeps the test a
 /// pure cosine threshold, `slope/(‖p‖‖r‖) < -FLAT_SLOPE`, so it is invariant to
 /// how `p` is scaled, which the shifted solve does not control.
-fn slope_scale(p_sq: Number, hx: &[Number], g: &[Number]) -> Number {
+///
+/// `Hx + g` is that of the variables off their bounds. One held at a bound does
+/// not move, and next to the elastic phases' costs of 1e6 on such slacks a step
+/// of 8 at a slope of 7e-7 passed for flat: the pass ended there, at a dual
+/// residual of 8e-8, and its caller started over (Maros-Meszaros `QETAMACR`).
+fn slope_scale(p_sq: Number, hx: &[Number], g: &[Number], bounds: &[BoundStatus]) -> Number {
     let r_sq: Number = hx
         .iter()
         .zip(g.iter())
-        .map(|(&hxi, &gi)| {
+        .zip(bounds)
+        .filter(|(_, b)| !b.is_active())
+        .map(|((&hxi, &gi), _)| {
             let r = hxi + gi;
             r * r
         })
@@ -10442,6 +10529,129 @@ mod issue1042_elastic_accounting_tests {
                 sol.stats.n_working_set_changes
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod last_steps_tests {
+    //! How a pass ends: which steps are round-off, and that the polish lasts.
+    //! Each of these made Maros-Meszaros models take several times the work.
+    use super::*;
+    use pounce_feral::FeralSolverInterface;
+    use pounce_linalg::triplet::{GenTMatrix, GenTMatrixSpace, SymTMatrix, SymTMatrixSpace};
+
+    /// `min ½h‖x‖² + gᵀx` over `x ≥ 0` with the equality rows `a x = b`, a list
+    /// of `(row, column, value)`.
+    fn with_qp<R>(
+        h: Number,
+        g: &[Number],
+        a: &[(i32, i32, Number)],
+        b: &[Number],
+        f: impl FnOnce(&QpProblem) -> R,
+    ) -> R {
+        let (n, m) = (g.len(), b.len());
+        let diag: Vec<i32> = (1..=n as i32).collect();
+        let mut hess = SymTMatrix::new(SymTMatrixSpace::new(n as i32, diag.clone(), diag));
+        hess.set_values(&vec![h; n]);
+        let mut rows = GenTMatrix::new(GenTMatrixSpace::new(
+            m as i32,
+            n as i32,
+            a.iter().map(|e| e.0).collect(),
+            a.iter().map(|e| e.1).collect(),
+        ));
+        rows.set_values(&a.iter().map(|e| e.2).collect::<Vec<_>>());
+        f(&QpProblem {
+            n,
+            m,
+            h: &hess,
+            g,
+            a: &rows,
+            bl: b,
+            bu: b,
+            xl: &vec![0.0; n],
+            xu: &vec![1e20; n],
+            hessian_inertia: HessianInertia::Psd,
+        })
+    }
+
+    /// A cost of 1e6 on a variable held at its bound says nothing about the
+    /// slope along a step that leaves it there.
+    #[test]
+    fn a_held_penalty_does_not_make_a_step_flat() {
+        with_qp(0.0, &[-1e-8, 1e6], &[], &[], |qp| {
+            let mut working = WorkingSet::cold(2, 0);
+            working.bounds[1] = BoundStatus::AtLower;
+            let p = [1.0, 0.0];
+            let (kind, slope) =
+                judge_step(qp, &working, &[0.0; 2], &p, &[0.0, -1e6], 1e-8, None, 1e-9);
+            assert_eq!(kind, StepKind::Descent, "slope {slope:e}");
+        });
+    }
+
+    /// The other branch: with no cost on what moves, two multipliers of 1e6
+    /// that cancel but for their last digit are no gradient.
+    #[test]
+    fn round_off_in_the_multipliers_is_no_descent() {
+        let a = [(1, 1, 1.0), (2, 1, 1.0)];
+        with_qp(0.0, &[0.0; 4], &a, &[0.0; 2], |qp| {
+            let mut working = WorkingSet::cold(4, 2);
+            working.constraints.fill(ConsStatus::Equality);
+            let lambda = [1e6, -(1e6_f64.next_up()), 0.0, 0.0, 0.0, 0.0];
+            let p = [1e-2, 0.0, 0.0, 0.0];
+            let (kind, slope) = judge_step(qp, &working, &[0.0; 4], &p, &lambda, 1e-8, None, 1e-9);
+            assert!(slope < 0.0, "no round-off to judge: slope {slope:e}");
+            assert_eq!(kind, StepKind::RoundOff, "slope {slope:e}");
+        });
+    }
+
+    /// A pass of the feasibility phase that starts 1e-3 off its row ends on it.
+    /// The polish put it there, and the pin repair then took it back.
+    #[test]
+    fn a_pin_repair_does_not_undo_the_polish() {
+        with_qp(1.0, &[0.0; 2], &[(1, 1, 1.0), (1, 2, 1.0)], &[1.0], |qp| {
+            let mut working = WorkingSet::cold(2, 1);
+            working.constraints[0] = ConsStatus::Equality;
+            let start = QpWarmStart {
+                x: vec![0.5005; 2],
+                lambda_g: vec![0.0],
+                lambda_x: vec![0.0; 2],
+                working,
+            };
+            let mut solver = ParametricActiveSetSolver::new(Box::new(FeralSolverInterface::new()));
+            solver.pin_repair = true;
+            let opts = QpOptions {
+                use_schur_updates: true,
+                ..QpOptions::default()
+            };
+            let sol = solver
+                .solve_general_schur(qp, Some(&start), &opts)
+                .expect("solve");
+            assert_eq!(sol.status, QpStatus::Optimal);
+            let off = (sol.x[0] + sol.x[1] - 1.0).abs();
+            assert!(off < 1e-12, "{off:e} off the row at {:?}", sol.x);
+        });
+    }
+
+    /// A step solved to move a row by 2 and a bound by -1 has to do that, and
+    /// one along a dependent set's kernel does not.
+    #[test]
+    fn a_repair_step_is_held_to_its_target() {
+        with_qp(1.0, &[0.0; 2], &[(1, 1, 3.0), (1, 2, 1.0)], &[0.0], |qp| {
+            let mut working = WorkingSet::cold(2, 1);
+            working.constraints[0] = ConsStatus::Equality;
+            working.bounds[1] = BoundStatus::AtLower;
+            let target = [2.0, 0.0, -1.0];
+            let meets = |p: [Number; 2], target| {
+                meets_active_rows(qp, &working, &p, &a_times_x(qp.a, &p, 1), target, 1e-6)
+            };
+            assert!(meets([1.0, -1.0], Some(&target[..])));
+            assert!(!meets([1.0, -1.0], None), "the target is not used");
+            assert!(!meets([1.1, -1.0], Some(&target[..])), "off the row");
+            assert!(
+                !meets([1.0 + 0.1 / 3.0, -1.1], Some(&target[..])),
+                "off the bound"
+            );
+        });
     }
 }
 
