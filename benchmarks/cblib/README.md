@@ -83,6 +83,11 @@ byte-identical objectives), taking the corpus to **83 pass · 22
 divergence), and the `expdesign_D_*` 0-iteration structural failures. Re-run the
 corpus after any conic-driver change to track the count.
 
+The `expdesign_D_*` failures are resolved: they mix a PSD and exponential cones,
+which the driver refused until gh#1498. All 21 `expdesign_*` objectives from
+before the reader took entries above the diagonal are wrong, those of the 14
+that passed included; do not compare against them.
+
 > Note: the raw solve report renders `QpStatus::NumericalFailure` as
 > `InternalError` (`pounce_cblib.rs:33`); classify on the stderr banner, not
 > the JSON `status` field.
