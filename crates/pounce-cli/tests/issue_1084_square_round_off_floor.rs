@@ -30,6 +30,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 fn fixture() -> PathBuf {
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -41,7 +42,11 @@ fn fixture() -> PathBuf {
 fn solve(tol: &str) -> (i64, String, i32) {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_pounce"));
     let dir = std::env::temp_dir();
-    let stem = format!("pounce_i1084_{}_{tol}", std::process::id());
+    // Numbered per call: both tests solve at the same `tol`s, in threads of one
+    // process, and each removes its files when it is done.
+    static CALL: AtomicU32 = AtomicU32::new(0);
+    let call = CALL.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("pounce_i1084_{}_{call}_{tol}", std::process::id());
     let sol = dir.join(format!("{stem}.sol"));
     let json = dir.join(format!("{stem}.json"));
     let out = Command::new(&bin)
