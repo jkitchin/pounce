@@ -752,6 +752,12 @@ new `sqp_l1_penalty_safety` (default 0.1) and `sqp_l1_penalty_max`
 
   ν ← clamp(max(ν, ‖λ_qp‖_∞ + sqp_l1_penalty_safety), 0, sqp_l1_penalty_max)
 
+A tiny step is taken here too, up to the same limit. And when `φ` refuses the
+QP's step at every length, the full step is still taken if it lands on a point
+that passes the convergence test with an objective at most `1.5e-8·(1 + |f|)`
+higher. `φ` charges a violation `ν` times over, so near a solution it can refuse
+a step because the QP met its constraints only to `sqp_qp_feas_tol`.
+
 Use `l1-elastic` when you want behaviour close to SNOPT for
 comparison studies, or when the filter is rejecting too many
 trial steps on a problem where the merit decreases steadily.

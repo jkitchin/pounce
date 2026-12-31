@@ -3321,7 +3321,8 @@ at `1e-9` were wrong there.
 solver_selection=nlp` solves 92 of them, 78 before, and
 `solver_selection=qp-active-set` 93, 90 before. None is lost and no objective
 differs, so this is about the exceptions: every model that takes over 20% more
-work, but for one that takes a second.*
+work, but for one that takes a second. The SQP has solved 95 since QSCSD1, QSCSD6
+and MOSARQP2 were fixed; QFFFFF80 and QPILOTNO are the two left.*
 
 ### How big
 
@@ -3367,36 +3368,3 @@ factorizations before, 6723 after).
 `benchmarks/qp/generate_nl.py` writes the models. A fix for the first three
 keeps the shifted factorization through a drop instead of repeating it, and
 leaves the number of solved models where it is.
-
----
-
-## Active-set SQP: a solved QP can end as `Search_Direction_Becomes_Too_Small`
-
-*Measured on Maros-Meszaros, December 2026, `algorithm=active-set-sqp
-solver_selection=nlp`.*
-
-### What is wrong
-
-The SQP solves its step QPs to a tolerance that grows with the data
-(`sqp_qp_opt_tol` times the largest gradient or Hessian entry), and then holds
-the multipliers to `sqp_tol`, which does not. A multiplier between the two is
-right for the QP and wrong for the SQP. The next step is zero, and the solve
-ends there.
-
-### How big
-
-Two of 97 models, QSCSD1 and QSCSD6, before and after the fix for dependent
-rows. QSCSD1 stops at the right objective with an overall error of `6e-10` and a
-multiplier of `-1.9e-8` where it should not be negative.
-
-MOSARQP2 reports the same status for another reason: the first factorization of
-its elastic phase has one or two pivots of the wrong sign at every shift, on both
-linear-algebra paths, and the SQP stops at its start. That was so before too,
-and was not looked into. `solver_selection=qp-active-set` solves it.
-
-### What to do
-
-`sqp_qp_opt_tol=1e-10` solves QSCSD1 and QSCSD6. A lower default is not the
-answer: the tolerance is scaled because step QPs of badly scaled models ended at
-the iteration limit without it (gh#358). Asking for more accuracy only after a
-zero step at a point that is not accepted yet was not tried.

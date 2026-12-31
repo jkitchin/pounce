@@ -303,6 +303,69 @@ fn a_short_step_on_independent_rows_is_taken() {
     }
 }
 
+/// An LP on a strip of the five-point stencil, `width` across, with each row
+/// written on the variables one step further along. The gradient is a positive
+/// combination of the rows, so the optimum is at zero, where all are active.
+///
+/// Eliminated in order, every pivot is one, and yet the smallest singular
+/// values fall with each step along the strip: the rows are dependent to
+/// round-off, and only in a combination of all of them.
+fn shifted_stencil(width: usize, length: usize, seed: u64) -> Case {
+    let n = width * length;
+    let mut a = vec![vec![0.0; n]; n];
+    for (i, row) in a.iter_mut().enumerate() {
+        let across = i % width;
+        let entries = [
+            (true, i, -1.0),
+            (across > 0, i + width - 1, -1.0),
+            (true, i + width, 4.0),
+            (across + 1 < width, i + width + 1, -1.0),
+            (true, i + 2 * width, -1.0),
+        ];
+        for (_, j, v) in entries.into_iter().filter(|e| e.0 && e.1 < n) {
+            row[j] = v;
+        }
+    }
+    let mut next = generator(seed);
+    let mut g = vec![0.0; n];
+    for row in &a {
+        let y = (1 + next(3)) as Number;
+        for (g, a) in g.iter_mut().zip(row) {
+            *g += y * a;
+        }
+    }
+    Case {
+        h: vec![0.0; n],
+        off: vec![],
+        g,
+        a,
+        bl: vec![0.0; n],
+        bu: vec![FREE; n],
+        xl: vec![-1.0; n],
+        xu: vec![10.0; n],
+    }
+}
+
+/// No inertia shift helps a KKT matrix whose rows are dependent, and three of
+/// these ended in an error on both paths, as Maros-Meszaros MOSARQP2 did: the
+/// probe for dependent rows goes by the pivots of an elimination.
+#[test]
+fn a_dependency_no_pivot_shows_is_found() {
+    for (width, length) in [(3, 24), (3, 30), (4, 30)] {
+        for seed in [1, 2, 3] {
+            let case = shifted_stencil(width, length, seed);
+            for schur in [false, true] {
+                let name = format!("{width} x {length}, seed {seed}, schur={schur}");
+                let sol = case.solve(Some(&vec![0.0; width * length]), schur);
+                assert_eq!(sol.status, QpStatus::Optimal, "{name}");
+                assert!(sol.obj.abs() < 1e-6, "{name}: {}", sol.obj);
+                let err = case.kkt_error(&sol);
+                assert!(err < 1e-6, "{name}: KKT error {err:e}");
+            }
+        }
+    }
+}
+
 /// `(name, objective scale, warm start, QP)`.
 type Named = (&'static str, Number, Option<&'static [Number]>, Case);
 

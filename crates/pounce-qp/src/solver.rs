@@ -2069,6 +2069,13 @@ impl ParametricActiveSetSolver {
                         } else {
                             (kc, kb)
                         };
+                    // Still nothing: a dependency neither test can see.
+                    let kc = if kc.len() == active_cons.len() && kb.len() == active_bounds.len() {
+                        independent_active_rows_pivoted(qp, &active_cons, &active_bounds)
+                            .unwrap_or(kc)
+                    } else {
+                        kc
+                    };
                     if kc.len() == active_cons.len() && kb.len() == active_bounds.len() {
                         return Err(e);
                     }
@@ -4476,7 +4483,9 @@ impl ParametricActiveSetSolver {
                     // under it and, past it, reports nothing to drop
                     // (gh#1206 B5), so "nothing pruned" is then a cut-off, not
                     // a verdict on the working set.
-                    if !self.prune_dependent_active(qp, working, n_changes) {
+                    if !self.prune_dependent_active(qp, working, n_changes)
+                        && !self.prune_dependent_rows_pivoted(qp, working, n_changes)
+                    {
                         if crate::deadline::expired() {
                             return Err(QpError::DeadlineExpired);
                         }
@@ -4527,6 +4536,36 @@ impl ParametricActiveSetSolver {
         for &i in &active_bounds {
             if !keep_b[i] {
                 working.bounds[i] = BoundStatus::Inactive;
+                *n_changes += 1;
+                crate::deadline::charge_working_set_change();
+            }
+        }
+        true
+    }
+
+    /// Drop the active rows [`independent_active_rows_pivoted`] finds dependent.
+    /// Returns whether anything went.
+    fn prune_dependent_rows_pivoted(
+        &mut self,
+        qp: &QpProblem,
+        working: &mut WorkingSet,
+        n_changes: &mut u32,
+    ) -> bool {
+        let active_cons: Vec<usize> = (0..qp.m)
+            .filter(|&i| working.constraints[i].is_active())
+            .collect();
+        let active_bounds: Vec<usize> = (0..qp.n)
+            .filter(|&i| working.bounds[i].is_active())
+            .collect();
+        let started = std::time::Instant::now();
+        let kept = independent_active_rows_pivoted(qp, &active_cons, &active_bounds);
+        self.linsol.note_rank_test_time(started.elapsed());
+        let Some(kept) = kept.filter(|k| k.len() < active_cons.len()) else {
+            return false;
+        };
+        for &i in &active_cons {
+            if kept.binary_search(&i).is_err() {
+                working.constraints[i] = ConsStatus::Inactive;
                 *n_changes += 1;
                 crate::deadline::charge_working_set_change();
             }
@@ -6890,6 +6929,135 @@ fn independent_active_subset_dense(
 
     (keep_cons, keep_bounds)
 }
+
+/// The rank test of last resort: for a working set whose KKT matrix failed to
+/// factor at every inertia shift and in which [`independent_active_subset`]
+/// found nothing to drop.
+///
+/// The sparse probe and the dense Gram-Schmidt take the rows in an order that
+/// their residuals do not decide, so neither is rank-revealing: a dependency
+/// spread along a chain of rows with geometrically decaying weights leaves
+/// every pivot of order one. Maros-Meszaros MOSARQP2 starts its elastic phase
+/// on such a set, 68 rows in 68 free variables with singular values
+/// `…, 1.03, 6e-9, 4e-16` and no probe pivot below `1e-4`. Taking the row with
+/// the largest residual next puts both dependent rows last, at `5e-9` and
+/// `3e-18`.
+///
+/// All bounds are kept, so the rows are compared on the variables no active
+/// bound holds. Permanent rows (`bl == bu`) go first and are dropped only for
+/// dependence on each other (gh#974). `None` where that cannot be decided here:
+/// a permanent row is short of rank only because of the active bounds, the work
+/// is over [`PIVOTED_RANK_FLOP_BUDGET`], or the deadline passed.
+fn independent_active_rows_pivoted(
+    qp: &QpProblem,
+    active_cons: &[usize],
+    active_bounds: &[usize],
+) -> Option<Vec<usize>> {
+    let k = active_cons.len();
+    let mut pos_of_row = vec![usize::MAX; qp.m];
+    for (pos, &i) in active_cons.iter().enumerate() {
+        pos_of_row[i] = pos;
+    }
+    let mut held = vec![false; qp.n];
+    active_bounds.iter().for_each(|&j| held[j] = true);
+    // The entries of the active rows, as `(position, variable, value)`, and a
+    // column for each free variable among them.
+    let (ai, aj, av) = (qp.a.irows(), qp.a.jcols(), qp.a.values());
+    let entries = || {
+        (0..av.len())
+            .map(|t| {
+                (
+                    pos_of_row[(ai[t] - 1) as usize],
+                    (aj[t] - 1) as usize,
+                    av[t],
+                )
+            })
+            .filter(|e| e.0 != usize::MAX)
+    };
+    let mut col_of = vec![usize::MAX; qp.n];
+    let mut n_free = 0;
+    for (_, j, _) in entries() {
+        if !held[j] && col_of[j] == usize::MAX {
+            col_of[j] = n_free;
+            n_free += 1;
+        }
+    }
+    if (k * k) as Number * n_free as Number > PIVOTED_RANK_FLOP_BUDGET {
+        return None;
+    }
+    // Each row on the free variables, and its norm on all of them.
+    let mut rows = vec![vec![0.0; n_free]; k];
+    let mut norm = vec![0.0; k];
+    for (pos, j, v) in entries() {
+        norm[pos] += v * v;
+        if !held[j] {
+            rows[pos][col_of[j]] += v;
+        }
+    }
+    norm.iter_mut().for_each(|v| *v = v.sqrt());
+
+    let permanent: Vec<bool> = active_cons.iter().map(|&i| qp.bl[i] == qp.bu[i]).collect();
+    let mut left: Vec<usize> = (0..k).collect();
+    let mut keep = Vec::with_capacity(k);
+    for stage in [true, false] {
+        loop {
+            if crate::deadline::expired() {
+                return None;
+            }
+            // The largest residual relative to its row, among this stage's.
+            let mut best: Option<(usize, Number)> = None;
+            for (at, &r) in left.iter().enumerate() {
+                if permanent[r] == stage && norm[r] > 0.0 {
+                    let rel = dot(&rows[r], &rows[r]).sqrt() / norm[r];
+                    if rel > PIVOTED_RANK_REL_TOL && best.is_none_or(|(_, b)| rel > b) {
+                        best = Some((at, rel));
+                    }
+                }
+            }
+            let Some((at, rel)) = best else { break };
+            let r = left.swap_remove(at);
+            let inv = 1.0 / (rel * norm[r]);
+            let mut q = std::mem::take(&mut rows[r]);
+            q.iter_mut().for_each(|v| *v *= inv);
+            for &o in &left {
+                for _pass in 0..2 {
+                    let d = dot(&q, &rows[o]);
+                    if d != 0.0 {
+                        for (v, &qv) in rows[o].iter_mut().zip(&q) {
+                            *v -= d * qv;
+                        }
+                    }
+                }
+            }
+            keep.push(active_cons[r]);
+        }
+        if stage && left.iter().any(|&r| permanent[r]) {
+            // Dependent on the other permanent rows, or only once the bounds
+            // hold their variables?
+            let perm: Vec<usize> = (0..k)
+                .filter(|&r| permanent[r])
+                .map(|r| active_cons[r])
+                .collect();
+            if !active_bounds.is_empty()
+                && independent_active_rows_pivoted(qp, &perm, &[])?.len() > keep.len()
+            {
+                return None;
+            }
+            left.retain(|&r| !permanent[r]);
+        }
+    }
+    keep.sort_unstable();
+    Some(keep)
+}
+
+/// Largest `k²·n_free` for which [`independent_active_rows_pivoted`] runs:
+/// about a second of dense Gram-Schmidt, where the alternative is a solve that
+/// ends with no step.
+const PIVOTED_RANK_FLOP_BUDGET: Number = 1e9;
+
+/// The residual, relative to the row, at or below which
+/// [`independent_active_rows_pivoted`] calls a row dependent.
+const PIVOTED_RANK_REL_TOL: Number = 1e-7;
 
 /// One modified-Gram-Schmidt step: orthogonalize `v` against `basis`
 /// (two passes for numerical robustness against loss of orthogonality).
@@ -10447,6 +10615,117 @@ mod issue1195_rank_test_agreement {
             reached,
             "the probe no longer calls row 0 dependent at c = 3e-9"
         );
+    }
+}
+
+#[cfg(test)]
+mod pivoted_rank_tests {
+    use super::{LinearSolver, independent_active_rows_pivoted, independent_active_subset};
+    use crate::{HessianInertia, QpProblem};
+    use pounce_feral::FeralSolverInterface;
+    use pounce_linalg::triplet::{GenTMatrix, GenTMatrixSpace, SymTMatrix, SymTMatrixSpace};
+
+    /// A feasibility problem with these rows, those in `equality` with `bl == bu`.
+    fn with_rows<T>(rows: &[Vec<f64>], equality: &[usize], f: impl FnOnce(&QpProblem) -> T) -> T {
+        let (m, n) = (rows.len(), rows[0].len());
+        let (mut ir, mut jc, mut v) = (vec![], vec![], vec![]);
+        for (i, row) in rows.iter().enumerate() {
+            for (j, &a) in row.iter().enumerate().filter(|(_, a)| **a != 0.0) {
+                ir.push((i + 1) as i32);
+                jc.push((j + 1) as i32);
+                v.push(a);
+            }
+        }
+        let mut a = GenTMatrix::new(GenTMatrixSpace::new(m as i32, n as i32, ir, jc));
+        a.set_values(&v);
+        let h = SymTMatrix::new(SymTMatrixSpace::new(n as i32, vec![], vec![]));
+        let g = vec![0.0; n];
+        let bl = vec![0.0; m];
+        let mut bu = vec![1.0; m];
+        equality.iter().for_each(|&i| bu[i] = 0.0);
+        let (xl, xu) = (vec![0.0; n], vec![10.0; n]);
+        f(&QpProblem {
+            n,
+            m,
+            h: &h,
+            g: &g,
+            a: &a,
+            bl: &bl,
+            bu: &bu,
+            xl: &xl,
+            xu: &xu,
+            hessian_inertia: HessianInertia::Psd,
+        })
+    }
+
+    fn kept(rows: &[Vec<f64>], equality: &[usize], bounds: &[usize]) -> Option<Vec<usize>> {
+        let all: Vec<usize> = (0..rows.len()).collect();
+        with_rows(rows, equality, |qp| {
+            independent_active_rows_pivoted(qp, &all, bounds)
+        })
+    }
+
+    /// `−x_i + 4x_{i+1} − x_{i+2}`: the smallest singular value is about
+    /// `3.7^−n`, and every pivot of an elimination in order is one.
+    fn chain(n: usize) -> Vec<Vec<f64>> {
+        let entry = |i: usize, j: usize| match j.wrapping_sub(i) {
+            0 | 2 => -1.0,
+            1 => 4.0,
+            _ => 0.0,
+        };
+        (0..n)
+            .map(|i| (0..n).map(|j| entry(i, j)).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_dependency_spread_along_a_chain_costs_one_row() {
+        let rows = chain(30);
+        assert_eq!(kept(&rows, &[], &[]).map(|k| k.len()), Some(29));
+        // Precondition: what runs before it sees nothing wrong.
+        let all: Vec<usize> = (0..30).collect();
+        let first = with_rows(&rows, &[], |qp| {
+            let mut linsol = LinearSolver::new(Box::new(FeralSolverInterface::new()));
+            independent_active_subset(&mut linsol, qp, &all, &[])
+        });
+        assert_eq!(first.0.len(), 30);
+        // A short one is only ill-conditioned: 3.7^-8 is 3e-5.
+        assert_eq!(kept(&chain(8), &[], &[]).map(|k| k.len()), Some(8));
+    }
+
+    #[test]
+    fn an_equality_row_is_dropped_only_for_another_one() {
+        let rows = [vec![1.0, 1.0], vec![2.0, 2.0], vec![-3.0, -3.0]];
+        assert_eq!(kept(&rows, &[1], &[]), Some(vec![1]));
+        let one = kept(&rows, &[1, 2], &[]).unwrap();
+        assert!(one == [1] || one == [2], "{one:?}");
+    }
+
+    #[test]
+    fn rows_are_compared_where_no_bound_holds_the_variables() {
+        // With `x₂` held the first two are parallel.
+        let rows = [
+            vec![1.0, 0.0, 0.0],
+            vec![1.0, 0.0, 5.0],
+            vec![0.0, 1.0, 0.0],
+        ];
+        assert_eq!(kept(&rows, &[], &[]), Some(vec![0, 1, 2]));
+        assert_eq!(kept(&rows, &[], &[2]).map(|k| k.len()), Some(2));
+        // Two equality rows are independent without the bound, so it is the
+        // bound that has to go, and this function keeps them all.
+        assert_eq!(kept(&rows, &[0, 1], &[2]), None);
+        // Dependent without it too: one of them goes.
+        let rows = [vec![1.0, 0.0, 5.0], vec![2.0, 0.0, 10.0]];
+        assert_eq!(kept(&rows, &[0, 1], &[2]).map(|k| k.len()), Some(1));
+    }
+
+    #[test]
+    fn a_working_set_too_large_for_it_is_left_alone() {
+        // 1001² rows by columns, times 1001, is over the budget.
+        let rows: Vec<Vec<f64>> = (0..1001)
+            .map(|i| (0..1001).map(|j| f64::from(u8::from(i == j))).collect())
+            .collect();
+        assert_eq!(kept(&rows, &[], &[]), None);
     }
 }
 

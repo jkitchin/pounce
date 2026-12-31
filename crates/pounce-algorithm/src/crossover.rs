@@ -872,6 +872,7 @@ where
             nu0,
             sqp_opts,
             None,
+            None,
         );
         if ls.success {
             let mut cand = SqpIterates {
