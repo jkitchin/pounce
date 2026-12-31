@@ -3321,7 +3321,8 @@ at `1e-9` were wrong there.
 solver_selection=nlp` solves 92 of them, 78 before, and
 `solver_selection=qp-active-set` 93, 90 before. None is lost and no objective
 differs, so this is about the exceptions: every model that takes over 20% more
-work, but for one that takes a second.*
+work, but for one that takes a second. The SQP has solved 95 since QSCSD1, QSCSD6
+and MOSARQP2 were fixed; QFFFFF80 and QPILOTNO are the two left.*
 
 ### How big
 
