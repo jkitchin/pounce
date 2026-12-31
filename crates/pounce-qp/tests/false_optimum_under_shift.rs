@@ -11,11 +11,16 @@
 //! Every `Optimal` here is checked against the KKT conditions from the
 //! problem data, not against anything the solver reports about itself.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use pounce_common::types::{Index, Number};
+use pounce_feral::FeralSolverInterface;
 use pounce_linalg::triplet::{GenTMatrix, GenTMatrixSpace, SymTMatrix, SymTMatrixSpace};
+use pounce_linsol::{EMatrixFormat, ESymSolverStatus, SparseSymLinearSolverInterface};
 use pounce_qp::{
-    BoundStatus, ConsStatus, HessianInertia, ParametricActiveSetSolver, QpOptions, QpProblem,
-    QpSolution, QpSolver, QpStatus, QpWarmStart, WorkingSet,
+    BoundStatus, ConsStatus, HessianInertia, ParametricActiveSetSolver, QpError, QpOptions,
+    QpProblem, QpSolution, QpSolver, QpStatus, QpWarmStart, WorkingSet,
 };
 
 const FREE: Number = 1e20;
@@ -72,6 +77,19 @@ impl Case {
         schur: bool,
         max_stall_iters: Option<u32>,
     ) -> QpSolution {
+        let backend = Box::new(FeralSolverInterface::new());
+        self.solve_on(backend, scale, x0, schur, max_stall_iters)
+            .unwrap()
+    }
+
+    fn solve_on(
+        &self,
+        backend: Box<dyn SparseSymLinearSolverInterface>,
+        scale: Number,
+        x0: Option<&[Number]>,
+        schur: bool,
+        max_stall_iters: Option<u32>,
+    ) -> Result<QpSolution, QpError> {
         let (n, m) = (self.g.len(), self.bl.len());
         let (mut ir, mut jc, mut v) = (vec![], vec![], vec![]);
         for (i, row) in self.a.iter().enumerate() {
@@ -137,14 +155,11 @@ impl Case {
             max_stall_iters,
             ..QpOptions::sqp_subproblem()
         };
-        let mut sol =
-            ParametricActiveSetSolver::new(Box::new(pounce_feral::FeralSolverInterface::new()))
-                .solve(&qp, ws.as_ref(), &opts)
-                .unwrap();
+        let mut sol = ParametricActiveSetSolver::new(backend).solve(&qp, ws.as_ref(), &opts)?;
         for v in sol.lambda_g.iter_mut().chain(&mut sol.lambda_x) {
             *v /= scale;
         }
-        sol
+        Ok(sol)
     }
 
     /// Whether symmetric elimination, largest pivot first, meets no negative one.
@@ -326,6 +341,10 @@ fn each_rule_of_the_step_loops_decides_its_qp() {
 ("a bound the final projection missed is not active", 1e6, None, qp(&[0.0, 0.0, 0.0], &[], &[4.0, 0.0, -2.0], &[(0.0, &[2.0, 0.0, 0.0], 0.0)], &[-1.0, -FREE, -FREE], &[FREE, FREE, 1.0])),
 ("and a slot dropped before it is not put back", 1e7, None, qp(&[-1.0, 0.0, 1.0], &[], &[0.0, -2.0, -4.0], &[(-2.0, &[3.0, 2.0, 3.0], -1.5)], &[-1.0, -FREE, -FREE], &[FREE, 1.0, 1.0])),
 ("updates of a nearly singular factor are not believed", 1e6, Some(&[0.0, -0.5]), qp(&[0.0008124780160000049, 0.43241803222499997], &[(1, 0, -0.018743802840000056)], &[-3.007984, 0.0], &[], &[-FREE, -FREE], &[FREE, 1.0])),
+("a flat step off a gradient that does not balance is no round-off", 1.0, None, qp(&[0.0, -1.0], &[], &[1e6, 1e-6], &[(-FREE, &[0.0, 0.0], FREE)], &[-1.0, -1.0], &[FREE, 1.0])),
+("a rate that is round-off of a long step does not block", 1.0, None, qp(&[0.0, 0.0, 0.0, 0.0, 0.0], &[], &[0.0, 1e-6, -4.0, -10000.0, 0.0], &[(0.0, &[-0.3, 0.0, 0.0, 0.0, 0.0], FREE), (-FREE, &[-1.0, -2.1, 14.0, -2.1, 0.0], -0.525), (-FREE, &[0.0, -302.1, 2014.0, -302.1, 0.0], -75.525)], &[-FREE, -FREE, -FREE, -FREE, -FREE], &[FREE, 1.0, FREE, 1.0, FREE])),
+("a bad factor prunes once per objective value", 1.0, Some(&[0.0, 0.0, 0.0]), qp(&[1.0, 100.0, 0.0], &[], &[1e6, 0.0, 0.0], &[(-2.220446049250313e-16, &[0.1, 1.0, -7.0], -2.220446049250313e-16), (-FREE, &[700.1008001, 7001.008001, -49007.056007], 0.0)], &[-1.0, -FREE, -FREE], &[FREE, FREE, FREE])),
+("the same with two rows it moves along", 1.0, Some(&[0.0, -0.25, 0.0, 0.0, 0.5]), qp(&[100.0, 1.0, 0.0, 1.0, 1.0], &[], &[-4000.0, 0.0, 0.0, -3.0, 0.0], &[(-FREE, &[0.1, 0.0, 0.0, 0.0, 3.0], 1.5), (0.0, &[-1.0, 0.0, 0.0, 0.0, 0.0], 0.0), (-FREE, &[0.0, 0.0, 0.0, 0.0, 0.0], 0.0), (-FREE, &[0.0, 0.0, -7.0, 0.0, -1.0], -0.5), (1000.0, &[-300.0, 0.0, -0.001, 0.0, 2000.0], 1000.0)], &[-FREE, -FREE, -FREE, -FREE, -FREE], &[FREE, FREE, FREE, 1.0, FREE])),
     ];
     for (rule, scale, x0, case) in &cases {
         for schur in [false, true] {
@@ -338,6 +357,99 @@ fn each_rule_of_the_step_loops_decides_its_qp() {
             );
         }
     }
+}
+
+/// The shift made the last Newton step a little short, by more than `opt_tol`
+/// asks for and less than the costs of 3000 excuse. The rest is one step more,
+/// on the factor that is there.
+#[test]
+fn the_last_step_is_not_left_out() {
+    let case = qp(
+        &[1.0, 1.0, 0.0, 100.0, 0.0],
+        &[],
+        &[0.0, 3.0, -2000.0, 0.0, 3000.0],
+        &[],
+        &[-FREE, -1.0, -FREE, -FREE, -1.0],
+        &[FREE, FREE, 1.0, FREE, FREE],
+    );
+    for schur in [false, true] {
+        let sol = case.solve(Some(&[-0.5, 0.0, 0.0, -0.25, 0.0]), schur);
+        assert_eq!(sol.status, QpStatus::Optimal, "schur={schur}");
+        let err = case.kkt_error(&sol);
+        assert!(err < 1e-10, "schur={schur}: KKT error {err:e}");
+    }
+}
+
+/// Fails every factorization, and counts them.
+struct Failing(FeralSolverInterface, Rc<Cell<usize>>);
+
+impl SparseSymLinearSolverInterface for Failing {
+    fn initialize_structure(
+        &mut self,
+        dim: Index,
+        nonzeros: Index,
+        ia: &[Index],
+        ja: &[Index],
+    ) -> ESymSolverStatus {
+        self.0.initialize_structure(dim, nonzeros, ia, ja)
+    }
+    fn values_array_mut(&mut self) -> &mut [Number] {
+        self.0.values_array_mut()
+    }
+    fn multi_solve(
+        &mut self,
+        _: bool,
+        _: &[Index],
+        _: &[Index],
+        _: Index,
+        _: &mut [Number],
+        _: bool,
+        _: Index,
+    ) -> ESymSolverStatus {
+        self.1.set(self.1.get() + 1);
+        ESymSolverStatus::WrongInertia
+    }
+    fn number_of_neg_evals(&self) -> Index {
+        self.0.number_of_neg_evals()
+    }
+    fn increase_quality(&mut self) -> bool {
+        false
+    }
+    fn provides_inertia(&self) -> bool {
+        true
+    }
+    fn matrix_format(&self) -> EMatrixFormat {
+        self.0.matrix_format()
+    }
+}
+
+/// The loops for QPs without inequality rows are the same on both
+/// linear-algebra paths, so a second try there only repeats the first.
+#[test]
+fn a_failed_solve_is_repeated_only_where_the_other_path_differs() {
+    let factorizations = |case: &Case, max_stall_iters| {
+        let count = Rc::new(Cell::new(0));
+        let backend = Failing(FeralSolverInterface::new(), Rc::clone(&count));
+        let sol = case.solve_on(Box::new(backend), 1.0, None, true, max_stall_iters);
+        assert!(sol.is_err(), "{sol:?}");
+        count.get()
+    };
+    let bounds = (&[-1.0, -1.0], &[1.0, 1.0]);
+    let of = |rows: &[(Number, &[Number], Number)]| {
+        qp(&[1.0, 1.0], &[], &[1.0, 1.0], rows, bounds.0, bounds.1)
+    };
+    let (equality, inequality) = (
+        of(&[(0.5, &[1.0, 1.0], 0.5)]),
+        of(&[(-0.5, &[1.0, 1.0], 0.5)]),
+    );
+    // `max_stall_iters` turns the second try off.
+    for once in [of(&[]), equality] {
+        assert_eq!(
+            factorizations(&once, None),
+            factorizations(&once, Some(u32::MAX))
+        );
+    }
+    assert!(factorizations(&inequality, None) > factorizations(&inequality, Some(u32::MAX)));
 }
 
 /// Each of these still cycles on one of the two linear-algebra paths, on the
@@ -466,6 +578,55 @@ fn random_dependent_rows_with_a_large_objective_are_solved() {
     solve_random_dependent_rows(781, 1000, 0.0, 1e7);
 }
 
+/// The same QPs with costs from 1e-6 to 1e6 in one objective, as an elastic
+/// phase has them, and rows that are combinations of others. The larger costs
+/// hide what the smaller ones ask for. One solve in about 2,000 is given up on;
+/// none may be wrong.
+#[test]
+fn random_dependent_rows_with_costs_of_mixed_size_are_solved() {
+    let mut next = generator(782);
+    let mut undecided = 0;
+    for k in 0..1500 {
+        let (mut case, x0) = random_case(k, &mut next);
+        for g in &mut case.g {
+            *g *= [1.0, 1.0, 0.0, 1e-6, 1e3, 1e6][next(6)];
+        }
+        for _ in 0..next(4) {
+            let (i, j) = (next(case.a.len()), next(case.a.len()));
+            let (u, v) = (
+                [1.0, -0.3, 7.0, 1000.0][next(4)],
+                [0.0, 1.0, -2.0, 0.001][next(4)],
+            );
+            let row: Vec<Number> = case.a[i]
+                .iter()
+                .zip(&case.a[j])
+                .map(|(a, b)| u * a + v * b)
+                .collect();
+            let ax: Number = row.iter().zip(&x0).map(|(a, x)| a * x).sum();
+            case.a.push(row);
+            case.bl.push(if next(2) == 0 { -FREE } else { ax });
+            case.bu.push(ax);
+        }
+        // What the largest cost leaves of accuracy in the others.
+        let allowed = case
+            .g
+            .iter()
+            .fold(1e-6, |m: Number, g| m.max(1e-9 * g.abs()));
+        let x0 = (k % 3 == 0).then_some(&x0[..]);
+        for schur in [false, true] {
+            let sol = case.solve(x0, schur);
+            if sol.status == QpStatus::MaxIter {
+                undecided += 1;
+                continue;
+            }
+            assert_eq!(sol.status, QpStatus::Optimal, "case {k}, schur={schur}");
+            let err = case.kkt_error(&sol);
+            assert!(err < allowed, "case {k}, schur={schur}: KKT error {err:e}");
+        }
+    }
+    assert!(undecided <= 4, "{undecided} of 3000 given up on");
+}
+
 /// The same QPs with two more rows, which hold a combination of the others
 /// both below a value and above it by `gap`.
 #[test]
@@ -586,6 +747,33 @@ fn an_unbounded_qp_is_neither_optimal_nor_out_of_iterations() {
             let sol = case.solve(None, schur);
             assert_eq!(sol.status, QpStatus::Unbounded, "case {k}, schur={schur}");
         }
+    }
+}
+
+/// Unbounded along the last two variables. The first step ends 5e13 along that
+/// ray, where what is left of its slope is round-off, but for a gradient that
+/// does not balance. The loop for equality rows and bounds cannot look for a
+/// ray. If it takes that step it ends at 4e30, where all of it passes for
+/// `Optimal`.
+#[test]
+fn a_flat_ray_is_left_to_the_general_loop() {
+    let case = qp(
+        &[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+        &[],
+        &[-2.0, 0.0, -2.0, -1.0, -4.0, -2.0, -1.9],
+        &[
+            (-3.225, &[1.0, 0.0, 0.0, 0.1, -7.0, 0.1, 0.1], -3.225),
+            (0.5, &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0.5),
+            (-0.5, &[0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0], -0.5),
+            (0.0, &[0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 1.0], 0.0),
+            (0.275, &[3.0, 0.1, -1.0, 0.0, 0.0, 0.0, 0.0], 0.275),
+        ],
+        &[-FREE, -FREE, -FREE, -FREE, -1.0, -FREE, -FREE],
+        &[FREE, FREE, FREE, FREE, 1.0, FREE, FREE],
+    );
+    for schur in [false, true] {
+        let sol = case.solve_with(1e7, None, schur, None);
+        assert_eq!(sol.status, QpStatus::Unbounded, "schur={schur}: {sol:?}");
     }
 }
 

@@ -1044,6 +1044,7 @@ impl ParametricActiveSetSolver {
                 &lambda,
                 delta,
                 self.linsol.stabilized_columns(),
+                opts.opt_tol,
             );
             let hidden = shift_hides_gradient(p_inf, delta, &hx, qp.g);
             if (p_inf <= opts.opt_tol && !hidden) || kind == StepKind::RoundOff {
@@ -1116,6 +1117,7 @@ impl ParametricActiveSetSolver {
                     &p,
                     slope,
                     delta > 0.0 || kind == StepKind::BadFactor,
+                    kind,
                 ),
                 opts.feas_tol,
             );
@@ -1369,9 +1371,15 @@ impl ParametricActiveSetSolver {
                 &lambda,
                 delta,
                 self.linsol.stabilized_columns(),
+                opts.opt_tol,
             );
             let hidden = shift_hides_gradient(p_inf, delta, &hx, qp.g);
-            let stationary = (p_inf <= opts.opt_tol && !hidden) || kind == StepKind::RoundOff;
+            // Flat descent goes to the exit below, which hands a gradient that
+            // does not balance to `solve_general`. Only that one looks for a
+            // ray: taken here, such a step goes `1e16` times its length, and an
+            // unbounded QP is `Optimal` at `‖x‖ = 4e30`.
+            let stationary = (p_inf <= opts.opt_tol && !hidden)
+                || matches!(kind, StepKind::RoundOff | StepKind::FlatDescent);
             // A row and a bound that are dependent, such as `2x = 2` at `x ≤ 1`,
             // spoil the factor, and only `solve_general` can prune one. Here the
             // same bound left and came back until `max_iter`.
@@ -1410,7 +1418,7 @@ impl ParametricActiveSetSolver {
 
                 // Not optimal after all, and this path can neither prune nor
                 // take the step that says so.
-                if gradient_is_unbalanced(qp, &x, &lambda_g, &lambda_x, opts) {
+                if gradient_is_unbalanced(qp, &hx, &lambda_g, &lambda_x, opts.opt_tol) {
                     return self.solve_general(qp, None, opts);
                 }
 
@@ -1450,6 +1458,7 @@ impl ParametricActiveSetSolver {
                     &p,
                     slope,
                     delta > 0.0 || kind == StepKind::BadFactor,
+                    kind,
                 ),
                 opts.feas_tol,
             );
@@ -1704,7 +1713,15 @@ impl ParametricActiveSetSolver {
 
         // A zero pivot that came out as round-off, so no shift either; see
         // `judge_step`. `solve_general` can tell a ray from dependent rows.
-        if delta == 0.0 && gradient_is_unbalanced(qp, &x, &lambda_g, &vec![0.0; qp.n], opts) {
+        if delta == 0.0
+            && gradient_is_unbalanced(
+                qp,
+                &h_times_x(qp.h, &x),
+                &lambda_g,
+                &vec![0.0; qp.n],
+                opts.opt_tol,
+            )
+        {
             return self.solve_general(qp, None, opts);
         }
 
@@ -1893,6 +1910,13 @@ impl ParametricActiveSetSolver {
         // Hessian a second says the shift stands in for dependent rows; each
         // is a gradient step, and `max_iter` of them were taken.
         let mut shifted_steps = 0;
+        // The objective at the last prune for a bad factor. A second one before
+        // it falls only undoes the steps between them: at a degenerate vertex
+        // each let some 15 rows go, and as many steps of length 0 took them back.
+        let mut pruned_at: Option<Number> = None;
+        // Whether this pass has taken its last correction; see
+        // `newton_step_is_left`.
+        let mut corrected = false;
 
         for _iter in 0..opts.max_iter {
             crate::deadline::charge_iteration();
@@ -2153,18 +2177,25 @@ impl ParametricActiveSetSolver {
                 &lambda,
                 delta,
                 self.linsol.stabilized_columns(),
+                opts.opt_tol,
             );
             let hidden = kind != StepKind::RoundOff
                 && p_inf <= opts.opt_tol
                 && shift_hides_gradient(p_inf, delta, &hx, qp.g);
             let mut stationary =
                 !hidden && (p_inf <= opts.opt_tol || floor || kind == StepKind::RoundOff);
-            if !stationary && (hidden || kind == StepKind::BadFactor || shifted_steps == 2) {
+            let pruned_here =
+                pruned_at.is_some_and(|o| same_to_roundoff(o, quad_objective(qp, &x)));
+            if !stationary
+                && !pruned_here
+                && (hidden || kind == StepKind::BadFactor || shifted_steps == 2)
+            {
                 let before = working.clone();
                 if self.prune_dependent_active(qp, &mut working, &mut n_changes) {
                     mark_dropped(&before, &working, &mut tabu_cons, &mut tabu_bounds);
                     just_dropped = None;
                     shifted_steps = 0;
+                    pruned_at = Some(quad_objective(qp, &x));
                     if trace {
                         eprintln!(
                             "[qp] it={_iter} PRUNE bad factor nact={}",
@@ -2317,7 +2348,8 @@ impl ParametricActiveSetSolver {
                     lambda_x[i] = -rhs[pos];
                 }
 
-                let unbalanced = gradient_is_unbalanced(qp, &x, &lambda_g, &lambda_x, opts);
+                let unbalanced =
+                    gradient_is_unbalanced(qp, &hx, &lambda_g, &lambda_x, opts.opt_tol);
                 if unbalanced {
                     let before = working.clone();
                     if self.prune_dependent_active(qp, &mut working, &mut n_changes) {
@@ -2339,7 +2371,12 @@ impl ParametricActiveSetSolver {
                 }
                 // Independent rows: the step is short, but it is a descent
                 // direction, and is taken below.
+                let correct = !corrected
+                    && !unbalanced
+                    && p_inf > opts.opt_tol
+                    && newton_step_is_left(qp, &working, &rhs[..n], delta);
                 match free_step(&working, &mut rhs[..n]) {
+                    Some(_) if correct => corrected = true,
                     Some(len) if unbalanced && delta > 0.0 => {
                         p_inf = len;
                         rate_tol = opts.feas_tol * len.min(1.0);
@@ -2393,6 +2430,7 @@ impl ParametricActiveSetSolver {
                 p_inf,
                 held_out: None,
             };
+            rate_tol = rate_tol.max(RATE_PRECISION * p_inf);
             let mut candidates =
                 blockers_above(qp, &working, &x, &ax, &p, &ap, Some(tabu), rate_tol);
 
@@ -2400,7 +2438,7 @@ impl ParametricActiveSetSolver {
             // the unit step (see `model_step_cap`), so let the ratio test
             // run out to the model's own minimizer along `p`.
             let no_newton_step = delta > 0.0 || kind == StepKind::BadFactor;
-            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, slope, no_newton_step);
+            let model_cap = model_step_cap(qp.h, qp.g, &hx, &p, slope, no_newton_step, kind);
             let alpha_cap = drift_step_cap(
                 qp,
                 &working,
@@ -4709,6 +4747,13 @@ impl ParametricActiveSetSolver {
         // Hessian a second says the shift stands in for dependent rows; each
         // is a gradient step, and `max_iter` of them were taken.
         let mut shifted_steps = 0;
+        // The objective at the last prune for a bad factor. A second one before
+        // it falls only undoes the steps between them: at a degenerate vertex
+        // each let some 15 rows go, and as many steps of length 0 took them back.
+        let mut pruned_at: Option<Number> = None;
+        // Whether this pass has taken its last correction; see
+        // `newton_step_is_left`.
+        let mut corrected = false;
         // A mid-pass reset that fails after the rank-repair budget is spent
         // ends the pass the way the cycle guard does: `MaxIter` at the
         // current iterate, which every caller treats as "unfinished" and
@@ -4954,6 +4999,7 @@ impl ParametricActiveSetSolver {
                     &rhs[n..],
                     schur.shift(),
                     self.linsol.stabilized_columns(),
+                    opts.opt_tol,
                 )
             };
             // Null-iteration guard — see the note above the loop.
@@ -4962,7 +5008,10 @@ impl ParametricActiveSetSolver {
                 && p_inf <= opts.opt_tol
                 && shift_hides_gradient(p_inf, schur.shift(), &hx, qp.g);
             let mut stationary = !hidden && (p_inf <= opts.opt_tol || kind == StepKind::RoundOff);
+            let pruned_here =
+                pruned_at.is_some_and(|o| same_to_roundoff(o, quad_objective(qp, &x)));
             if !stationary
+                && !pruned_here
                 && (hidden || kind == StepKind::BadFactor || shifted_steps == 2)
                 && rank_repair_budget > 0
             {
@@ -4971,6 +5020,7 @@ impl ParametricActiveSetSolver {
                     mark_dropped(&before, &working, &mut tabu_cons, &mut tabu_bounds);
                     just_dropped = None;
                     shifted_steps = 0;
+                    pruned_at = Some(quad_objective(qp, &x));
                     if trace {
                         eprintln!(
                             "[qp] it={_iter} PRUNE bad factor nact={}",
@@ -5236,7 +5286,7 @@ impl ParametricActiveSetSolver {
                 }
 
                 let mut short_step = None;
-                if gradient_is_unbalanced(qp, &x, &lambda_g, &lambda_x, opts) {
+                if gradient_is_unbalanced(qp, &hx, &lambda_g, &lambda_x, opts.opt_tol) {
                     let before = working.clone();
                     let dependent = rank_repair_budget > 0
                         && self.prune_dependent_active(qp, &mut working, &mut n_changes);
@@ -5279,6 +5329,11 @@ impl ParametricActiveSetSolver {
                 if let Some(len) = short_step {
                     p_inf = len;
                     rate_tol = opts.feas_tol * len.min(1.0);
+                } else if !corrected
+                    && p_inf > opts.opt_tol
+                    && newton_step_is_left(qp, &working, &p, schur.shift())
+                {
+                    corrected = true;
                 } else {
                     let sol = QpSolution {
                         obj: quad_objective(qp, &x),
@@ -5335,6 +5390,7 @@ impl ParametricActiveSetSolver {
                 p_inf,
                 held_out: None,
             };
+            rate_tol = rate_tol.max(RATE_PRECISION * p_inf);
             let mut candidates =
                 blockers_above(qp, &working, &x, &ax, &p, &ap, Some(tabu), rate_tol);
             // §4.5 companion (gh #416): a δ-shifted direction is not
@@ -5349,7 +5405,7 @@ impl ParametricActiveSetSolver {
                 1.0
             } else {
                 let no_newton_step = schur.shift() > 0.0 || kind == StepKind::BadFactor;
-                model_step_cap(qp.h, qp.g, &hx, &p, slope, no_newton_step)
+                model_step_cap(qp.h, qp.g, &hx, &p, slope, no_newton_step, kind)
             };
             let alpha_cap = drift_step_cap(
                 qp,
@@ -5910,6 +5966,13 @@ const TABU_DRIFT_REL: Number = 1e-7;
 /// row left at `1e-2` per unit step is violated, not drifting.
 const ROUND_OFF_RATE: Number = 1e-8;
 
+/// The rate, per unit of `‖p‖∞`, below which a rate is round-off of the solve
+/// that gave `p`. At `‖p‖ = 1e14` such rates pass any absolute threshold, and
+/// rows the step runs along entered the working set one after the other. If the
+/// step turns out long enough for one to matter, [`long_step_rate_tol`] has the
+/// ratio test look again.
+const RATE_PRECISION: Number = 1e-14;
+
 /// `‖(H + δI) p + H x + g + A_Wᵀ λ_W + λ_B‖∞` for the solution `(p, λ)`
 /// stored in `rhs` as the Schur loop lays it out: how far the multipliers
 /// are from solving the stationarity rows they were solved from. `δ` is the
@@ -6008,12 +6071,11 @@ fn active_stationarity_residual(
 /// "converged" short of feasible, and a feasible QP was called `Infeasible`.
 fn gradient_is_unbalanced(
     qp: &QpProblem,
-    x: &[Number],
+    hx: &[Number],
     lambda_g: &[Number],
     lambda_x: &[Number],
-    opts: &QpOptions,
+    opt_tol: Number,
 ) -> bool {
-    let hx = h_times_x(qp.h, x);
     let mut r = vec![CompensatedSum::default(); qp.n];
     // The size of the multiplier terms, for their round-off.
     let mut multipliers = vec![0.0; qp.n];
@@ -6033,8 +6095,8 @@ fn gradient_is_unbalanced(
     let relative = |scale: Number| Number::EPSILON.sqrt() * (1.0 + scale);
     // Capped: dependent rows give multipliers of 1e16, whose round-off would
     // excuse anything.
-    let cap = relative(inf(&hx).max(inf(qp.g)));
-    let step_test = opts.opt_tol * inf(qp.h.values());
+    let cap = relative(inf(hx).max(inf(qp.g)));
+    let step_test = opt_tol * inf(qp.h.values());
     r.iter().enumerate().any(|(j, s)| {
         let tol = relative(hx[j].abs().max(qp.g[j].abs()))
             + (64.0 * Number::EPSILON * multipliers[j]).min(cap);
@@ -7370,7 +7432,8 @@ impl ParametricActiveSetSolver {
     ///
     /// Not after a budget the caller set ran out: a deadline, a `max_iter` too
     /// small to tell a cycle by, or `max_stall_iters`, which asks for an early
-    /// failure.
+    /// failure. Nor for a cold QP without inequality rows: the loops for those
+    /// know one path only, and the same solve ran twice.
     fn solve_on_either_path(
         &mut self,
         qp: &QpProblem,
@@ -7385,7 +7448,12 @@ impl ParametricActiveSetSolver {
             }
             Err(e) => e.is_recoverable_factorization_failure(),
         };
-        if !gave_up || opts.max_stall_iters.is_some() || qp.n + qp.m > OTHER_PATH_MAX_DIM {
+        let one_path = ws.is_none() && is_all_equality_constraints(qp);
+        if !gave_up
+            || one_path
+            || opts.max_stall_iters.is_some()
+            || qp.n + qp.m > OTHER_PATH_MAX_DIM
+        {
             return first;
         }
         // Out of time between the two: the first pass's point, as cut off.
@@ -8755,9 +8823,9 @@ fn ray_is_unbounded_descent(
 /// (Nocedal-Wright §16.5).
 ///
 /// `hx` must be `H·x` at the current iterate, `p` the direction just solved
-/// for and `slope` its slope from [`judge_step`]. `no_newton_step` says that a
-/// shift or a bad factor produced it. Any other step gets 1.0 without a look
-/// at the data.
+/// for, and `slope` and `kind` what [`judge_step`] found: `FlatDescent` is
+/// descent here too. `no_newton_step` says that a shift or a bad
+/// factor produced the step. Any other gets 1.0 without a look at the data.
 fn model_step_cap(
     h: &pounce_linalg::triplet::SymTMatrix,
     g: &[Number],
@@ -8765,6 +8833,7 @@ fn model_step_cap(
     p: &[Number],
     slope: Number,
     no_newton_step: bool,
+    kind: StepKind,
 ) -> Number {
     if !no_newton_step {
         return 1.0;
@@ -8796,7 +8865,9 @@ fn model_step_cap(
     let p_sq: Number = p.iter().map(|v| v * v).sum();
     if curv > 1e-12 * h_scale * p_sq {
         (-slope / curv).max(1.0)
-    } else if slope < -FLAT_SLOPE * slope_scale(p_sq, hx, g) {
+    } else if slope < -FLAT_SLOPE * slope_scale(p_sq, hx, g)
+        || (kind == StepKind::FlatDescent && slope < 0.0)
+    {
         // A successful shifted factorization has `pᵀ(H + δI)p > 0`, hence
         // `pᵀr = −(pᵀHp + δ‖p‖²) < 0`: descent is structural here, and the
         // test only guards against a direction corrupted by round-off.
@@ -8842,6 +8913,9 @@ fn model_step_cap(
 enum StepKind {
     /// A descent direction.
     Descent,
+    /// Descent too, by a gradient the multipliers do not balance, but at a
+    /// slope no larger than round-off.
+    FlatDescent,
     /// Round-off: the point is stationary for this working set.
     RoundOff,
     /// No solution of the system a correct factor gives: the active rows are
@@ -9005,6 +9079,20 @@ fn shift_hides_gradient(p_inf: Number, delta: Number, hx: &[Number], g: &[Number
     p_inf * delta > Number::EPSILON.sqrt() * (1.0 + r_inf)
 }
 
+/// Whether a step [`judge_step`] called round-off would still make the optimum
+/// more accurate: the Hessian, not the shift, sets its length, and it keeps the
+/// active rows.
+///
+/// Taken once, as the last step of a pass. Left out, a step of `9e-8` at
+/// curvature 10 was the dual residual that made the caller of a finished solve
+/// start over.
+fn newton_step_is_left(qp: &QpProblem, working: &WorkingSet, p: &[Number], delta: Number) -> bool {
+    let hp = h_times_x(qp.h, p);
+    let curvature: Number = p.iter().zip(&hp).map(|(p, h)| p * h).sum();
+    let p_sq: Number = p.iter().map(|v| v * v).sum();
+    curvature > delta * p_sq && ray_keeps_active_rows(qp, working, p, &a_times_x(qp.a, p, qp.m))
+}
+
 /// The cosine between a shifted step and the gradient below which the model is
 /// flat along the step. [`judge_step`] and [`model_step_cap`] have to share it:
 /// a step that is descent for the one and flat for the other is taken at unit
@@ -9026,6 +9114,13 @@ const FLAT_SLOPE: Number = 1e-12;
 /// entries of inactive ones are ignored. They correct the slope: `p` misses
 /// the active rows by round-off, which `λ = 1e6` makes larger than the slope
 /// itself.
+///
+/// A flat step is round-off only if the multipliers balance the gradient, which
+/// the `Optimal` exit asks too. The elastic phase's costs of `1e6`, on slacks
+/// that stand still, made a slope of `6e-6` look flat. The exit then refused the
+/// point, a prune let a row go that the next step took back, and a pass ended in
+/// `MaxIter` at its optimum (NETLIB AGG with a quadratic cost).
+#[allow(clippy::too_many_arguments)]
 fn judge_step(
     qp: &QpProblem,
     working: &WorkingSet,
@@ -9034,6 +9129,7 @@ fn judge_step(
     lambda: &[Number],
     delta: Number,
     stabilized: Option<(usize, usize)>,
+    opt_tol: Number,
 ) -> (StepKind, Number) {
     let (rows, bounds) = lambda.split_at(qp.m);
     let mut slope = CompensatedSum::default();
@@ -9068,7 +9164,18 @@ fn judge_step(
 
     let round_off = 64.0 * Number::EPSILON;
     let slope = slope.value();
-    let kind = if delta > 0.0 && slope.abs() <= FLAT_SLOPE * (p_sq * r_sq).sqrt() {
+    let flat = delta > 0.0 && slope.abs() <= FLAT_SLOPE * (p_sq * r_sq).sqrt();
+    let balanced = || {
+        let active = |on: bool, l: Number| if on { l } else { 0.0 };
+        let lambda_g: Vec<Number> = (0..qp.m)
+            .map(|i| active(working.constraints[i].is_active(), rows[i]))
+            .collect();
+        let lambda_x: Vec<Number> = (0..qp.n)
+            .map(|j| active(working.bounds[j].is_active(), -bounds[j]))
+            .collect();
+        !gradient_is_unbalanced(qp, hx, &lambda_g, &lambda_x, opt_tol)
+    };
+    let kind = if flat && balanced() {
         StepKind::RoundOff
     } else if active_slot_count(working) >= qp.n {
         if delta > 0.0 || is_null_vector(qp, working, p, &ap) {
@@ -9084,6 +9191,8 @@ fn judge_step(
         // the "Newton step" was then 1e18 along a ray, and an unbounded QP
         // `Optimal` at its end.
         StepKind::BadFactor
+    } else if flat {
+        StepKind::FlatDescent
     } else {
         StepKind::Descent
     };

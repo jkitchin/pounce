@@ -3286,12 +3286,16 @@ wrong answer, except where noted.
 | QPs | solves | not decided |
 |---|---|---|
 | feasible, objective of size 1 | 90,200 | 0 |
-| feasible, objective times 1e7, tolerances as the SQP sets them | 23,520 | 4 (the solver before the fix: 62 of 7,400 of them) |
+| feasible, costs from 1e-6 to 1e6 in one objective, rows combining others | 30,000 | 14 (before: 33 of 4,640) |
+| feasible, objective times 1e7, tolerances as the SQP sets them | 23,520 | 2 (the solver before the fix: 62 of 7,400 of them) |
 | infeasible | 1,260 | 2 |
 | infeasible, objective times 1e4 | 600 | 24, and 2 `Optimal` where the rows miss each other by less than the tolerance |
 | unbounded | 7,800 | 102 (before: 316, and 9 `Optimal`) |
 | rows that differ from dependent by 1e-6 to 1e-8 | 14,400 | 2, and 2 `Optimal` accurate to about 1e-3 |
-| rows combining others, each coefficient off by round-off | 4,200 | 12 (before: 37, and errors) |
+| rows combining others, each coefficient off by round-off | 4,200 | 10 (before: 37, and errors) |
+
+None of these unbounded QPs is reported `Optimal`, but some others are: 5 of
+1,600 in a second random set, at `|x|` about 1e15 (10 before the fix).
 
 ### What was tried
 
@@ -3303,7 +3307,44 @@ up to `1e-3`, and there it let rows be violated, so the floor is now `1e-8`.
 ### How to tell whether a fix works
 
 `crates/pounce-qp/tests/false_optimum_under_shift.rs` has one QP per rule of
-the step loops and random ones of the first, second, third and fifth kind. All
-must stay green, with fewer undecided than its two bounds allow. Check a new
-threshold at the SQP's tolerances too: three rules that were right at `1e-9`
-were wrong there.
+the step loops and random ones of the first, second, third, fourth and sixth
+kind. All must stay green, with fewer undecided than its three bounds allow.
+Check a new threshold at the SQP's tolerances too: three rules that were right
+at `1e-9` were wrong there.
+
+---
+
+## Active-set SQP: some models take longer since the fix for dependent rows
+
+*Measured against `d48ce2b6`, December 2026, with `algorithm=active-set-sqp`,
+on NETLIB LPs with a random convex quadratic cost and on two fixtures. Of 100
+such LPs 90 are solved in 120 s, 59 before, so this is about the exceptions.*
+
+### What is wrong
+
+The feasibility phase can end with its own active rows met only to a few times
+`feas_tol`. The point then counts as infeasible, and the recovery solves the
+phase again from cold starts. BOEING2 ended `3.6e-6` off at a `feas_tol` of
+`9e-9`, RECIPE `1.502e-8` off at `1.5e-8`. SCSD1, STANDMPS and the fixtures
+were not looked into this far.
+
+### How big
+
+| model | factorizations before | after | seconds |
+|---|---|---|---|
+| BOEING2, a smaller cost | 2448 | 6723 | 5 to 14 |
+| RECIPE, a smaller cost | 748 | 1621 | 1.5 to 3 |
+| SCSD1 | 135 | 488 | 3 to 5 |
+| STANDMPS | 582 | 1210 | 12 to 19 |
+| `eigmaxa` | 2167 | 3232 | 2 to 3 |
+| `eigena2`, `max_iter=300`, fails before and after | 25775 | 118889 | 13 to 100 |
+
+`eigena2` is nonconvex and its step QPs are unbounded below. The solver goes
+down them in up to 1,500 short steps, before and after; now it meets more.
+
+### How to tell whether a fix works
+
+`polish_onto_working_set` puts a finished pass back on its active rows. It
+either does not run on these points or its result is refused, and that is where
+to look first. A fix takes one feasibility pass on the first two models, and
+leaves the count of solved models where it is.

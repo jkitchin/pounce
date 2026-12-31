@@ -119,7 +119,7 @@ changes.
   called a feasible QP `Infeasible`. That was about 1 in 1,600 of the random
   small QPs we tried and is now none of 82,000; on a harder set it was 1 in
   200, now none of 8,200. Unbounded QPs were missed more often, 4% of the time,
-  and are now 1.3%; none is reported `Optimal` any more. A QP that one of the
+  and are now 1.3%; fewer of them are reported `Optimal`. A QP that one of the
   solver's two ways of updating its factors cannot finish is tried on the
   other, up to 1,000 variables and constraints. This affects the same callers
   as the entry above.
