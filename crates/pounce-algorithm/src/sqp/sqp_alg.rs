@@ -21,7 +21,7 @@ use crate::sqp::bfgs::DampedBfgs;
 use crate::sqp::filter::{SqpFilter, filter_line_search};
 use crate::sqp::iterates::SqpIterates;
 use crate::sqp::lbfgs::LBfgs;
-use crate::sqp::line_search::{inf_norm, l1_merit_line_search};
+use crate::sqp::line_search::{LineSearchResult, inf_norm, l1_merit_line_search};
 use crate::sqp::options::{SqpGlobalization, SqpHessianSource, SqpOptions};
 use crate::sqp::problem::SqpProblemSpec;
 use crate::sqp::qp_assembly::{SqpQpData, Triplet};
@@ -607,9 +607,11 @@ impl SqpAlgorithm {
             );
             final_stationarity = kkt.stationarity;
             final_constr_viol = kkt.constr_viol;
-            // Lets the filter tell a tiny step that made progress from a stall
-            // (gh#1191; see `SqpFilter::observe_stationarity`).
-            self.filter.observe_stationarity(kkt.stationarity);
+            // Lets the line search tell a tiny step that made progress from a stall
+            // (gh#1191; see `TinyStepGuard::observe_stationarity`).
+            self.filter
+                .tiny_steps
+                .observe_stationarity(kkt.stationarity);
 
             // Fired BEFORE this iteration's Lagrangian Hessian is evaluated, as
             // on the interior-point arm (callback after acceptance, before the
@@ -874,11 +876,7 @@ impl SqpAlgorithm {
             // sweep above.
             let s_d = dual_scale(&iter.lambda_g, &iter.lambda_x, &xl, &xu);
             // Complementarity is held to the same scaled `tol` (gh#1309).
-            if kkt.stationarity / s_d <= self.opts.tol
-                && kkt.stationarity <= self.opts.dual_inf_tol
-                && kkt.constr_viol <= self.opts.constr_viol_tol
-                && kkt.complementarity / s_d <= self.opts.tol
-            {
+            if kkt.converged(s_d, &self.opts) {
                 // Converged with the curvature question still open: the point
                 // may be stationary only because a block is below `tol`, which
                 // is what the probe is there to catch (gh#1405).
@@ -1155,7 +1153,7 @@ impl SqpAlgorithm {
             unscaled_opt_tol |= prev_step.as_ref().is_some_and(|s| {
                 s.alpha == 1.0
                     && !s.soc
-                    && s.p_inf <= crate::sqp::filter::TINY_STEP_TOL * (1.0 + x_inf)
+                    && s.p_inf <= crate::sqp::tiny_step::TINY_STEP_TOL * (1.0 + x_inf)
             });
             if unscaled_opt_tol {
                 self.qp_opts.opt_tol = base.opt_tol;
@@ -1991,6 +1989,7 @@ impl SqpAlgorithm {
                         nu,
                         &self.opts,
                         soc_ref,
+                        Some(&mut self.filter.tiny_steps),
                     ),
                     SqpGlobalization::Filter => filter_line_search(
                         nlp,
@@ -2017,6 +2016,32 @@ impl SqpAlgorithm {
                     ls.alpha, ls.nu, ls.success, ls.f_new
                 );
             }
+            // A trust-region step's multipliers include its box's, which are
+            // not the NLP's.
+            let ls = if !ls.success
+                && self.opts.globalization == SqpGlobalization::L1Elastic
+                && trust_region.is_none()
+            {
+                converged_full_step(
+                    nlp,
+                    &iter.x,
+                    &sol,
+                    f_curr,
+                    (&bl_c, &bu_c, &xl, &xu),
+                    &self.opts,
+                )
+                .map_or(ls, |(x_new, f_new, c_new)| LineSearchResult {
+                    alpha: 1.0,
+                    nu,
+                    x_new,
+                    f_new,
+                    c_new,
+                    success: true,
+                    soc_duals: None,
+                })
+            } else {
+                ls
+            };
             if !ls.success {
                 self.iterates = Some(iter.clone());
                 return Ok(SqpResult {
@@ -2323,6 +2348,17 @@ pub(crate) struct KktError {
     pub complementarity: Number,
 }
 
+impl KktError {
+    /// The outer loop's convergence test, `s_d` being the multiplier scale
+    /// ([`dual_scale`]). A `NaN` residual fails it.
+    fn converged(&self, s_d: Number, opts: &SqpOptions) -> bool {
+        self.stationarity / s_d <= opts.tol
+            && self.stationarity <= opts.dual_inf_tol
+            && self.constr_viol <= opts.constr_viol_tol
+            && self.complementarity / s_d <= opts.tol
+    }
+}
+
 /// Fraction of the linearized ℓ1 violation an elastic step must remove to be
 /// taken (see `elastic_step` in the outer loop). Any real reduction is a
 /// direction toward feasibility; the margin only keeps round-off on a
@@ -2540,6 +2576,56 @@ fn compute_grad_lag(
     }
     out
 }
+
+/// `(x + p, f, c)` for a QP step `p` the ℓ1 merit function refused at every
+/// length, when `x + p` with the QP's multipliers passes the convergence test.
+///
+/// Near a solution the merit function can hold a step to more than the QP was
+/// asked for: it charges a violation `ν` times over, and the QP satisfies its
+/// constraints only to `feas_tol`. On Maros-Meszaros QSCSD1 the last step,
+/// `1.4e-9` long, repaired a multiplier that was off by `1.4e-8`, moved the
+/// violation from `4e-16` to `4e-10`, and was refused at every length. The
+/// residuals can judge such a step where the merit function cannot. The next
+/// iteration certifies the point, second-order test included.
+///
+/// A step to another solution with a higher objective is not that case, so the
+/// rise in `f` is held to the one the filter allows a step it cannot judge.
+fn converged_full_step<N: SqpProblemSpec>(
+    nlp: &mut N,
+    x: &[Number],
+    sol: &pounce_qp::QpSolution,
+    f_curr: Number,
+    (bl_c, bu_c, xl, xu): (&[Number], &[Number], &[Number], &[Number]),
+    opts: &SqpOptions,
+) -> Option<(Vec<Number>, Number, Vec<Number>)> {
+    let next = SqpIterates {
+        x: x.iter().zip(&sol.x).map(|(a, d)| a + d).collect(),
+        lambda_g: sol.lambda_g.clone(),
+        lambda_x: sol.lambda_x.clone(),
+        working: None,
+    };
+    let f = nlp.eval_f(&next.x);
+    let rise = crate::sqp::filter::PHI_TINY_MAX_RISE * (1.0 + f_curr.abs());
+    if !f.is_finite() || f - f_curr > rise {
+        return None;
+    }
+    let c = nlp.eval_c(&next.x);
+    let kkt = check_kkt(
+        x.len(),
+        c.len(),
+        &next,
+        &nlp.eval_grad_f(&next.x),
+        &c,
+        bl_c,
+        bu_c,
+        xl,
+        xu,
+        &nlp.eval_jac_c(&next.x),
+    );
+    let s_d = dual_scale(&next.lambda_g, &next.lambda_x, xl, xu);
+    kkt.converged(s_d, opts).then_some((next.x, f, c))
+}
+
 /// Look for a feasible direction of negative curvature at `x` and walk it to a
 /// strictly better feasible point (gh #856). The curvature is judged as posed
 /// first and at each variable's own scale second (gh#1405); a direction from

@@ -33,6 +33,7 @@
 
 use crate::sqp::options::SqpOptions;
 use crate::sqp::problem::SqpProblemSpec;
+use crate::sqp::tiny_step::{TinyStepGuard, step_is_tiny, tiny_step};
 use pounce_common::types::{NLP_LOWER_BOUND_INF, NLP_UPPER_BOUND_INF, Number};
 
 /// l1 constraint + bound violation `‖max(bl − c, 0) + max(c − bu, 0)‖_1`
@@ -158,6 +159,11 @@ pub(crate) fn inf_norm(v: &[Number]) -> Number {
 /// step length, the updated ν, and the resulting trial state
 /// (`x_new`, `f_new`, `c_new`) so the caller doesn't have to
 /// re-evaluate.
+///
+/// `tiny` is the SQP loop's limit on steps below round-off in `x`, which the
+/// merit function cannot judge (see [`crate::sqp::tiny_step`]). A caller that
+/// takes a single step, such as the crossover's refinement, passes `None`, and
+/// every step is judged.
 #[allow(clippy::too_many_arguments)]
 pub fn l1_merit_line_search<N: SqpProblemSpec>(
     nlp: &mut N,
@@ -174,7 +180,18 @@ pub fn l1_merit_line_search<N: SqpProblemSpec>(
     current_nu: Number,
     opts: &SqpOptions,
     mut soc: Option<SocProvider<'_>>,
+    mut tiny: Option<&mut TinyStepGuard>,
 ) -> LineSearchResult {
+    // On Maros-Meszaros QSCSD6 the merit function refused a full step of
+    // `7e-16` that carried the final multipliers, over a rise of `4e-14` in
+    // `φ ≈ 51`, and took the same step at `α = 1/2, 1/4, …` when the noise
+    // allowed, until none passed.
+    if let Some(guard) = tiny.as_deref_mut()
+        && let Some(ls) = tiny_step(nlp, guard, x, p, f_curr, c_curr, current_nu)
+    {
+        return ls;
+    }
+
     // ν adaptation (Han-Powell): dominate the QP multipliers by
     // an additive safety margin, then clamp at l1_penalty_max so
     // a pathological |λ_qp| spike doesn't blow the merit into a
@@ -203,6 +220,11 @@ pub fn l1_merit_line_search<N: SqpProblemSpec>(
     while alpha > opts.bt_min_alpha {
         for (xt, (&xi, &pi)) in x_trial.iter_mut().zip(x.iter().zip(p.iter())) {
             *xt = xi + alpha * pi;
+        }
+        // Backtracking has shrunk the step below round-off in `x`: what is
+        // left to compare is noise, so the search has failed.
+        if tiny.is_some() && alpha < 1.0 && step_is_tiny(x, p, alpha) {
+            break;
         }
         let f_trial = nlp.eval_f(&x_trial);
         let c_trial = nlp.eval_c(&x_trial);
@@ -238,6 +260,9 @@ pub fn l1_merit_line_search<N: SqpProblemSpec>(
             );
         }
         if armijo_ok {
+            if let Some(guard) = tiny.as_deref_mut() {
+                guard.reset();
+            }
             return LineSearchResult {
                 alpha,
                 nu,
@@ -290,6 +315,9 @@ pub fn l1_merit_line_search<N: SqpProblemSpec>(
                             // back to ordinary backtracking on `p`.
                             let soc_ok = armijo_soc && viol_soc <= KAPPA_SOC * viol_trial;
                             if soc_ok {
+                                if let Some(guard) = tiny.as_deref_mut() {
+                                    guard.reset();
+                                }
                                 return LineSearchResult {
                                     alpha: 1.0,
                                     nu,
@@ -317,5 +345,119 @@ pub fn l1_merit_line_search<N: SqpProblemSpec>(
         c_new: last_c,
         success: false,
         soc_duals: None,
+    }
+}
+
+#[cfg(test)]
+mod tiny_step_tests {
+    //! The merit search on steps below round-off in `x`.
+    use super::*;
+    use crate::sqp::qp_assembly::Triplet;
+
+    /// Unconstrained in one variable; `f` is whatever the test says it is.
+    struct F(fn(Number) -> Number);
+
+    impl SqpProblemSpec for F {
+        fn n(&self) -> usize {
+            1
+        }
+        fn m(&self) -> usize {
+            0
+        }
+        fn x_init(&self) -> Vec<Number> {
+            vec![1.0]
+        }
+        fn variable_bounds(&self) -> (Vec<Number>, Vec<Number>) {
+            (vec![-2e19], vec![2e19])
+        }
+        fn constraint_bounds(&self) -> (Vec<Number>, Vec<Number>) {
+            (vec![], vec![])
+        }
+        fn eval_f(&mut self, x: &[Number]) -> Number {
+            (self.0)(x[0])
+        }
+        fn eval_grad_f(&mut self, _x: &[Number]) -> Vec<Number> {
+            unreachable!("a line search evaluates no gradient")
+        }
+        fn eval_c(&mut self, _x: &[Number]) -> Vec<Number> {
+            vec![]
+        }
+        fn eval_jac_c(&mut self, _x: &[Number]) -> Triplet {
+            unreachable!("a line search evaluates no Jacobian")
+        }
+        fn eval_hess_lag(&mut self, _x: &[Number], _lambda_g: &[Number]) -> Triplet {
+            unreachable!("a line search evaluates no Hessian")
+        }
+    }
+
+    /// Search along `p` from `x = 1`, where `f = 5` and `∇f = 1`.
+    fn search(
+        f: fn(Number) -> Number,
+        p: Number,
+        tiny: Option<&mut TinyStepGuard>,
+    ) -> LineSearchResult {
+        l1_merit_line_search(
+            &mut F(f),
+            &[1.0],
+            &[p],
+            &[],
+            &[1.0],
+            5.0,
+            &[],
+            &[],
+            &[],
+            &[-2e19],
+            &[2e19],
+            1.0,
+            &SqpOptions::default(),
+            None,
+            tiny,
+        )
+    }
+
+    /// `f` that evaluates higher than at the iterate, by noise.
+    fn noise_up(_: Number) -> Number {
+        5.0 + 1e-14
+    }
+
+    #[test]
+    fn a_tiny_step_is_taken_twice_and_then_reported_as_a_stall() {
+        let mut guard = TinyStepGuard::default();
+        for _ in 0..2 {
+            let ls = search(noise_up, 1e-16, Some(&mut guard));
+            assert!(ls.success && ls.alpha == 1.0);
+            assert_eq!(ls.f_new, 5.0 + 1e-14, "the point taken is evaluated");
+        }
+        assert!(!search(noise_up, 1e-16, Some(&mut guard)).success);
+        // A judged step that is accepted ends the run.
+        assert!(search(|_| 4.0, -1.0, Some(&mut guard)).success);
+        assert!(search(noise_up, 1e-16, Some(&mut guard)).success);
+    }
+
+    #[test]
+    fn a_tiny_step_to_a_point_that_does_not_evaluate_is_refused() {
+        let mut guard = TinyStepGuard::default();
+        assert!(!search(|_| Number::NAN, 1e-16, Some(&mut guard)).success);
+    }
+
+    #[test]
+    fn without_a_guard_a_tiny_step_is_judged() {
+        assert!(!search(noise_up, 1e-16, None).success);
+    }
+
+    #[test]
+    fn an_uphill_step_is_not_taken_once_it_has_shrunk_to_noise() {
+        // `f` rises along the step and comes out lower only within `4e-15`.
+        let f = |x: Number| {
+            if (x - 1.0).abs() < 4e-15 {
+                5.0 - 1e-14
+            } else {
+                6.0
+            }
+        };
+        assert!(!search(f, 1e-3, Some(&mut TinyStepGuard::default())).success);
+        // Judged at every length, it is taken on that noise.
+        let judged = search(f, 1e-3, None);
+        assert!(judged.success && judged.alpha < 1e-11, "{}", judged.alpha);
     }
 }

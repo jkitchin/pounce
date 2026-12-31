@@ -56,6 +56,9 @@ changes.
 - `ParametricActiveSetSolver::caller_cache_mut` is removed from `pounce-qp`
   (gh#1483). It held the SQP's presolve plan, which the SQP now keeps itself,
   so that it works with any `QpSolver`.
+- `l1_merit_line_search` in `pounce-algorithm` takes one more argument, the
+  limit on steps below round-off (`None` for none), and
+  `SqpFilter::observe_stationarity` is removed.
 
 ### Fixed
 - `l1_exact_penalty_barrier=yes` (and `l1_fallback_on_restoration_failure=yes`)
@@ -152,6 +155,12 @@ changes.
   with large coefficients its QPs could accept a bound multiplier of the wrong
   sign, too small for them and too large for the SQP, and nothing moved after
   that. Maros-Meszaros QSCSD1 and QSCSD6 ended so and are solved.
+- `sqp_globalization=l1-elastic` reports `Optimal` at solutions where it ended
+  as `Search_Direction_Becomes_Too_Small`. Its merit function refused the last
+  step, which was below round-off or met the constraints only to the QP's own
+  tolerance. That was common on small QPs whose first step is exact. Of the 176
+  models in the test corpus it now solves 129 (was 117), and 125 (was 108) with a
+  limited-memory Hessian. The default, `filter`, is not affected.
 - The active-set QP solver finds constraints that are dependent only through a
   long chain of them. It failed there with `inertia control exhausted 12 shifts`
   or `KKT inertia mismatch`, and `algorithm=active-set-sqp` stopped at its first
