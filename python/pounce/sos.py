@@ -78,6 +78,10 @@ class SosResult:
         relaxation has no valid bound).
     status:
         Underlying SDP solve status (``"optimal"`` on success).
+        ``"optimal_inaccurate"`` also when the solve converged but its own
+        moments show that the bound is off by much more than ``tol``. That
+        happens on steep valleys without a box, where ``lower_bound`` can be
+        well above the minimum.
     is_exact:
         ``True`` when the moment matrix is flat — a *sufficient* certificate
         that ``lower_bound`` is the global minimum. Non-unique optima (which an
@@ -85,7 +89,8 @@ class SosResult:
         handled by a facial-reduction re-solve, so all global minimizers are
         recovered in that case too. It can still be ``False`` — e.g. when the
         relaxation order is too low for flatness, or the relaxation is not
-        exact — but ``lower_bound`` is a valid lower bound either way.
+        exact — but ``lower_bound`` is a valid lower bound either way. Like the
+        bound, it is only as accurate as the solve unless ``certified``.
     num_minimizers:
         Number of global minimizers detected (the flat moment-matrix rank).
     minimizers:

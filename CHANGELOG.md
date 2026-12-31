@@ -75,6 +75,20 @@ changes.
   cycles of hundreds of iterations; it is now taken in the scaled ones, as for
   second-order cones since gh#1050. On 10 400 random models the most iterations
   went from the limit of 400 to 19, and the mean from 14.2 to 10.2.
+- `sos_minimize` without a box on every variable could return a meaningless bound
+  as `optimal` and `is_exact`: -984930 for `(1.08 − 0.21x² + 0.28y²)²`, whose
+  minimum is 0. It scaled the variables by following the polynomial outwards,
+  and along a level valley it did so on round-off, to scales where the polynomial
+  was below the solver's tolerance. It now stops where nothing is gained.
+- `sos_minimize` is accurate for minimizers far from the origin.
+  For minima of 0, `(x − 1000)² + (y + 3)²` gave bounds up to 0.4, `is_exact`, and
+  `(x − 50)⁴ + (y + 30)²` up to 20 at `tol=1e-6` and 0.4 at the default, depending
+  on the units. Where the first solve finds the
+  solution far away, a second one is made with the origin there.
+- `sos_minimize` reports `optimal_inaccurate` where the solution itself shows that
+  the bound is off by much more than `tol`, as on steep valleys, and on the
+  Motzkin polynomial, which has no such bound. Python gives no `lower_bound` then.
+  A few correct bounds without a box are lost to this.
 - The documentation said that `pounce` reads `.cbf` files. `pounce_cblib` does,
   a separate binary in the container image and the source tree.
 - `l1_exact_penalty_barrier=yes` (and `l1_fallback_on_restoration_failure=yes`)

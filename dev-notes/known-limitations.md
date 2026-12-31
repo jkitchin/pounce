@@ -3293,32 +3293,55 @@ of two roundings.
 
 ## `sos_minimize`: an `optimal` bound above the minimum
 
-Without boxes, a polynomial with large constants or a very steep valley can get
-an `optimal` status with a bound above its global minimum. The bound is not
-`certified`, and the docs say that such a bound can be slightly too high. These
-are not slight. Measured at `eea53aab`, minimum 0 in each:
+*Measured December 2026, after the fix that solves again about the solution.*
 
-| polynomial | order | `tol` | bound |
-|---|---|---|---|
-| `(x − 50)⁴ + (y + 30)²` | 2 | 1e-8 | 0.108 |
-| the same | 2 | 1e-6 | 5.93 |
-| `1000(y − x²)² + (3 − x)²` | 3 | 1e-6 | 0.255 |
+Without boxes, a polynomial with a steep valley can get an `optimal` status with
+a bound above its global minimum, and now and then `is_exact` with it. The bound
+is not `certified`.
 
-On 200 solves (13 polynomials with known minima, four sets of units, two
-tolerances) 22 bounds were more than 2e-3 too high, against 92 in 0.24.1. In
-some of the 22 cases 0.24.1 gave no bound.
+### How big
+
+`K(y − q(x))² + (a − x)²` with random `K` from 10 to 3000, `a` from -6 to 6 and `q`
+quadratic, orders 2 and 3, `tol` 1e-6 and 1e-8. The minimum is 0 in each.
+
+| 600 of them | before | now |
+|---|---|---|
+| `optimal`, right to 1e-3 | 373 | 379 |
+| `optimal`, off by more than 1e-3 | 172 | 94 |
+| of these, by more than 0.1 | 84 | 16 |
+| of these, `is_exact` | 23 | 20 |
+
+On 14 polynomials with known minima, in four sets of units, at two tolerances
+and two orders (224 solves), one bound is `optimal` and off by more than 1e-3,
+against 79 before; 181 are right, against 125.
+
+### Why
+
+The SDP's identity holds up to a residual of about `tol` times the largest
+coefficient in the units it is solved in, and what that does to the bound grows
+with the moments. A valley `y = x²` followed to `x = 5` needs either large
+moments or large coefficients.
 
 ### What was tried
 
-Scaling the variables to where the objective is low (#1478, #1480) fixed the
-valleys `y = x²` and `y = x³`. It does nothing for the constants: `50⁴` is 6e6,
-and an SDP residual of `tol` times that is the error seen.
+- Scaling the variables to where the objective is low (#1478, #1480) fixed the
+  valleys `y = x²` and `y = x³` with small `a`.
+- Solving once more about the solution of the first solve fixed the constants, as
+  in `(x − 50)⁴ + (y + 30)²`, and part of the valleys. A second round gained
+  nothing. Doing it whenever the first bound looked off, and not only where it
+  promises two digits, made more wrong bounds `optimal` (18 of the 224): the
+  second solve has larger coefficients and hides the error from the check below.
+- The residual weighted by the moments (`Relaxation::miss`) says how far off a
+  bound is, and `optimal` is withheld above `50·tol`. Of 1,149 random valleys it
+  is above that on 113 of 329 wrong bounds and on 11 of 820 right ones. From 10 to
+  50 it was 42 wrong against 33 right, so a lower limit costs as many bounds as it
+  catches.
 
 ### How to tell whether a fix works
 
-No bound in that set may be `optimal` and above the minimum by more than the
-solve can resolve. Withholding `optimal` there would do, as long as the 172
-bounds that are right stay `optimal`.
+Fewer wrong bounds on random valleys, with no fewer right ones. What is not
+tried: choosing the units of the second solve by how far the solution can still
+be from the first one, instead of by balancing coefficients.
 
 ---
 
