@@ -3265,3 +3265,138 @@ and an SDP residual of `tol` times that is the error seen.
 No bound in that set may be `optimal` and above the minimum by more than the
 solve can resolve. Withholding `optimal` there would do, as long as the 172
 bounds that are right stay `optimal`.
+
+---
+
+## Active-set QP: a few QPs with dependent rows still end at the iteration limit
+
+*Measured with random QPs of 2 to 30 variables on `pounce-qp`, December 2026,
+after the fix for the cycles on dependent rows. Each QP is solved on both
+linear-algebra paths; the counts are solves.*
+
+### What is wrong
+
+The solver tells dependent rows from independent ones, and round-off from a
+real rate, with thresholds. Where the data put a quantity near one of them, it
+can still take the same few steps until `max_iter`. It reports `MaxIter`, not a
+wrong answer, except where noted.
+
+### How big
+
+| QPs | solves | not decided |
+|---|---|---|
+| feasible, objective of size 1 | 90,200 | 0 |
+| feasible, costs from 1e-6 to 1e6 in one objective, rows combining others | 30,000 | 14 (before: 33 of 4,640) |
+| feasible, objective times 1e7, tolerances as the SQP sets them | 23,520 | 2 (the solver before the fix: 62 of 7,400 of them) |
+| infeasible | 1,260 | 0 |
+| infeasible, objective times 1e4 | 600 | 24, and 2 `Optimal` where the rows miss each other by less than the tolerance |
+| unbounded | 7,800 | 102 (before: 316, and 9 `Optimal`) |
+| rows that differ from dependent by 1e-6 to 1e-8 | 14,400 | 2, and 1 `Optimal` accurate to about 1e-4 |
+| rows combining others, each coefficient off by round-off | 4,200 | 12 (before: 37, and errors) |
+
+None of these unbounded QPs is reported `Optimal`, but some others are: 5 of
+1,600 in a second random set, at `|x|` about 1e15 (10 before the fix).
+
+### What was tried
+
+A second pass on the other linear-algebra path decides most of what the first
+one does not, and is in place. Ignoring a row the rank test dropped while it
+moves by less than `10 * feas_tol` per step was right at `1e-9`. The SQP passes
+up to `1e-3`, and there it let rows be violated, so the floor is now `1e-8`.
+
+### How to tell whether a fix works
+
+`crates/pounce-qp/tests/false_optimum_under_shift.rs` has one QP per rule of
+the step loops and random ones of the first, second, third, fourth and sixth
+kind. All must stay green, with fewer undecided than its three bounds allow.
+Check a new threshold at the SQP's tolerances too: three rules that were right
+at `1e-9` were wrong there.
+
+---
+
+## Active-set SQP: some models take longer since the fix for dependent rows
+
+*Measured against `d48ce2b6`, December 2026, on the 97 Maros-Meszaros QPs whose
+`.nl` file is under 1 MB, with 300 s each. `algorithm=active-set-sqp
+solver_selection=nlp` solves 92 of them, 78 before, and
+`solver_selection=qp-active-set` 93, 90 before. None is lost and no objective
+differs, so this is about the exceptions: every model that takes over 20% more
+work, but for one that takes a second.*
+
+### How big
+
+| model | before | after | seconds |
+|---|---|---|---|
+| QSCAGR25, SQP | 1240 | 2069 | 16 to 29 |
+| QSCFXM2, SQP | 1144 | 2303 | 33 to 44 |
+| QSCRS8, SQP | 1188 | 2263 | 19 to 35 |
+| QGFRDXPN, SQP | 1430 | 2424 | 18 to 39 |
+| QPCBOEI2, SQP | 1097 | 1363 | 4 to 5 |
+| QISRAEL, SQP | 467 | 613 | 1 to 4 |
+| QSCTAP2, SQP | 3227 | 4758 | 66 to 84 |
+| QCAPRI, `qp-active-set` | 7451 | 9694 | 48 to 58 |
+| QFORPLAN, `qp-active-set` | 12365 | 15743 | 75 to 81 |
+| MOSARQP1, `qp-active-set` | 10577 | 13400 | 61 to 103 |
+| `eigmaxa`, SQP | 2167 | 3232 | 2 to 3 |
+| `eigena2`, SQP, `max_iter=300`, fails before and after | 25775 | 119217 | 13 to 99 |
+
+Factorizations for the SQP, iterations for `qp-active-set`.
+
+### What is wrong
+
+On QSCAGR25, QSCFXM2 and QSCRS8 the first pass used to break down after 50, 27
+and 208 iterations, and the fallback solved them. It works with an identity
+Hessian, whose factors are cheap to update. Now the first pass solves them, in
+fewer iterations altogether (2411 for 3866, 3070 for 4660, 2359 for 4086), but
+with a Hessian that is singular in most directions, and it factors again at
+nearly every row it drops.
+
+QGFRDXPN takes nine feasibility phases, four before. They end about `1e-7` off
+rows with terms of `1e6`, which is round-off.
+
+`eigena2` is nonconvex and its step QPs are unbounded below. The solver goes
+down them in up to 1,500 short steps, before and after; now it meets more.
+
+The feasibility phase can also still end with its own active rows met only to a
+few times `feas_tol`, after which the recovery solves it again from cold starts.
+The NETLIB LP BOEING2 with one random convex quadratic cost does (2448
+factorizations before, 6723 after).
+
+### How to tell whether a fix works
+
+`benchmarks/qp/generate_nl.py` writes the models. A fix for the first three
+keeps the shifted factorization through a drop instead of repeating it, and
+leaves the number of solved models where it is.
+
+---
+
+## Active-set SQP: a solved QP can end as `Search_Direction_Becomes_Too_Small`
+
+*Measured on Maros-Meszaros, December 2026, `algorithm=active-set-sqp
+solver_selection=nlp`.*
+
+### What is wrong
+
+The SQP solves its step QPs to a tolerance that grows with the data
+(`sqp_qp_opt_tol` times the largest gradient or Hessian entry), and then holds
+the multipliers to `sqp_tol`, which does not. A multiplier between the two is
+right for the QP and wrong for the SQP. The next step is zero, and the solve
+ends there.
+
+### How big
+
+Two of 97 models, QSCSD1 and QSCSD6, before and after the fix for dependent
+rows. QSCSD1 stops at the right objective with an overall error of `6e-10` and a
+multiplier of `-1.9e-8` where it should not be negative.
+
+MOSARQP2 reports the same status for another reason: the first factorization of
+its elastic phase has one or two pivots of the wrong sign at every shift, on both
+linear-algebra paths, and the SQP stops at its start. That was so before too,
+and was not looked into. `solver_selection=qp-active-set` solves it.
+
+### What to do
+
+`sqp_qp_opt_tol=1e-10` solves QSCSD1 and QSCSD6. A lower default is not the
+answer: the tolerance is scaled because step QPs of badly scaled models ended at
+the iteration limit without it (gh#358). Asking for more accuracy only after a
+zero step at a point that is not accepted yet was not tried.

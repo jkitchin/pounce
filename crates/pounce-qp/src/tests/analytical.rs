@@ -2486,11 +2486,13 @@ const BIAS_QP_WITNESS: [f64; 3] = [
 
 /// gh#1042: the step QP above is the witness for elastic's *recovery*
 /// exit. Its nonconvex phase-1 stops at a local point carrying residual
-/// slacks, the convex feasibility passes find a feasible point, and a
-/// recovery re-solve lands — and that exit returned the recovery's own
-/// working-set changes, dropping phase-1 and the feasibility passes. Held
-/// to the sum of every warm inner pass, recorded where each returns
+/// slacks, and a recovery re-solve lands — and that exit returned the
+/// recovery's own working-set changes, dropping phase-1. Held to the sum of
+/// every warm inner pass, recorded where each returns
 /// (`crate::solver::pass_ledger`).
+///
+/// It lands from a start phase-1 left behind, so the convex feasibility passes,
+/// which look for another one, are not run.
 #[test]
 fn nonconvex_step_qp_recovery_reports_every_elastic_pass() {
     let (n, m) = (4usize, 2usize);
@@ -2541,8 +2543,7 @@ fn nonconvex_step_qp_recovery_reports_every_elastic_pass() {
     };
     // The refactor path only: on the Schur path this QP's phase-1 ends
     // slack-feasible and never reaches the recovery (measured). Refactor:
-    // phase-1 7, feasibility passes 3 and 0, recoveries 6 and 6 — 22, where
-    // the report used to say 6.
+    // phase-1 7, recoveries 6 and 6 — 19, where the report used to say 6.
     let schur = false;
     let opts = QpOptions {
         use_schur_updates: schur,
@@ -2554,9 +2555,10 @@ fn nonconvex_step_qp_recovery_reports_every_elastic_pass() {
     let passes = crate::solver::pass_ledger::take();
     assert_eq!(sol.status, QpStatus::Optimal, "schur={schur}");
     assert!(sol.stats.used_phase1, "schur={schur}: elastic did not run");
-    assert!(
-        passes.len() >= 2,
-        "schur={schur}: passes {passes:?} — the recovery exit is not reached"
+    assert_eq!(
+        passes.len(),
+        3,
+        "schur={schur}: passes {passes:?} — not phase-1 and two recoveries"
     );
     let total: u32 = passes.iter().sum();
     assert!(
