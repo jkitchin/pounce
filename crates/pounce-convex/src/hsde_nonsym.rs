@@ -186,6 +186,57 @@ impl NsBlock {
     }
 }
 
+/// Inequality rows whose slack is `≥ 0` at every feasible point, and those of
+/// them that are the `y` and `z` coordinates of an exponential or power cone.
+fn nonneg_slacks(blocks: &[NsBlock]) -> (Vec<usize>, Vec<usize>) {
+    let (mut nonneg, mut domain) = (Vec::new(), Vec::new());
+    let mut off = 0usize;
+    for b in blocks {
+        match b {
+            NsBlock::Orthant(d) => nonneg.extend(off..off + d),
+            // `s₀ ≥ ‖s₁..‖ ≥ 0`.
+            NsBlock::SecondOrder(_) => nonneg.push(off),
+            // The diagonal of a PSD matrix is `≥ 0`.
+            NsBlock::Psd(k) => nonneg.extend((0..*k).map(|j| off + svec_index(*k, j, j))),
+            NsBlock::Nonsym(_) => {
+                nonneg.extend([off + 1, off + 2]);
+                domain.extend([off + 1, off + 2]);
+            }
+        }
+        off += b.dim();
+    }
+    (nonneg, domain)
+}
+
+/// The linear constraints [`detect_cone_domain_infeasible`] reads, as an LP with
+/// no objective, and the row of `prob` that each of its inequality rows is.
+///
+/// A Farkas ray of it is one of `prob`: a multiplier `≥ 0` on any of these rows
+/// and zero on the rest of its block is in the dual cone.
+pub(crate) fn nonneg_slack_relaxation(
+    prob: &QpProblem,
+    blocks: &[NsBlock],
+) -> (QpProblem, Vec<usize>) {
+    let (rows, _) = nonneg_slacks(blocks);
+    let mut at = vec![usize::MAX; prob.m_ineq()];
+    rows.iter().enumerate().for_each(|(i, &r)| at[r] = i);
+    let lp = QpProblem {
+        n: prob.n,
+        p_lower: Vec::new(),
+        c: vec![0.0; prob.n],
+        a: prob.a.clone(),
+        b: prob.b.clone(),
+        g: (prob.g.iter())
+            .filter(|t| at[t.row] != usize::MAX)
+            .map(|t| crate::qp::Triplet::new(at[t.row], t.col, t.val))
+            .collect(),
+        h: rows.iter().map(|&r| prob.h[r]).collect(),
+        lb: prob.lb.clone(),
+        ub: prob.ub.clone(),
+    };
+    (lp, rows)
+}
+
 /// Provably-infeasible cone-domain detection at setup, before the HSDE solve.
 ///
 /// A power/exponential cone requires two of its three coordinates to be
@@ -236,37 +287,7 @@ pub(crate) fn detect_cone_domain_infeasible(prob: &QpProblem, blocks: &[NsBlock]
         a_rows[t.row].push((t.col, t.val));
     }
 
-    // Inequality rows whose slack is provably `≥ 0` at every feasible point,
-    // plus the subset that are *cone-domain* rows we will test for violation.
-    let mut nonneg_rows: Vec<usize> = Vec::new();
-    let mut domain_rows: Vec<usize> = Vec::new();
-    let mut off = 0usize;
-    for b in blocks {
-        match b {
-            NsBlock::Orthant(d) => {
-                for r in off..off + d {
-                    nonneg_rows.push(r);
-                }
-            }
-            NsBlock::SecondOrder(m) => {
-                // `s₀ ≥ ‖s₁..‖ ≥ 0` is a sound `≥ 0` fact for the leading row.
-                nonneg_rows.push(off);
-                let _ = m;
-            }
-            NsBlock::Psd(k) => {
-                // The diagonal of a PSD matrix is `≥ 0`.
-                nonneg_rows.extend((0..*k).map(|j| off + svec_index(*k, j, j)));
-            }
-            NsBlock::Nonsym(_) => {
-                // Both the `y` (off+1) and `z` (off+2) coordinates must be ≥ 0.
-                nonneg_rows.push(off + 1);
-                nonneg_rows.push(off + 2);
-                domain_rows.push(off + 1);
-                domain_rows.push(off + 2);
-            }
-        }
-        off += b.dim();
-    }
+    let (nonneg_rows, domain_rows) = nonneg_slacks(blocks);
 
     // Min/max of `Σ coeff·x` over the current variable ranges (±inf when a
     // needed bound is absent).
@@ -384,18 +405,6 @@ pub(crate) struct NsCone {
 }
 
 impl NsCone {
-    /// `true` for each row that belongs to an `Orthant` block — the rows whose
-    /// recession test is per-row (gh#1143); see `detect_infeasibility_with`.
-    pub(crate) fn nonneg_row_mask(&self) -> Vec<bool> {
-        let mut mask = vec![false; self.dim];
-        for (off, b) in &self.blocks {
-            if let NsBlock::Orthant(_) = b {
-                mask[*off..*off + b.dim()].fill(true);
-            }
-        }
-        mask
-    }
-
     pub(crate) fn new(specs: &[NsBlock]) -> Self {
         let mut blocks = Vec::with_capacity(specs.len());
         let (mut dim, mut degree) = (0, 0);
@@ -1488,7 +1497,7 @@ fn detect_infeasibility_nscone(
             let neg: Vec<f64> = gd.iter().map(|&v| -v).collect();
             cone.in_primal_closure(&neg, tol)
         },
-        || cone.nonneg_row_mask(),
+        || cone.cone_specs(),
     )
 }
 

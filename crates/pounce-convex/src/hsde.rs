@@ -319,6 +319,18 @@ fn dual_excess_above_floor(
         })
 }
 
+/// A conic solve whose scale-relative residual is within the reduced-accuracy
+/// band and has not fallen by [`CONIC_STALL_GAIN`] in this many iterations ends
+/// with its best iterate or the last, whichever has the smaller KKT error.
+///
+/// The scaling of a second-order or PSD block loses digits near the boundary, so
+/// where the data are near `1e6` the absolute test can be out of reach while
+/// [`relative_stop_permitted`] still says that it is not. Steps of almost no
+/// length then alternate with long ones at the same residual up to `max_iter`,
+/// on models that a solve in natural units takes ten iterations for.
+const CONIC_STALL_ITERS: usize = 15;
+const CONIC_STALL_GAIN: f64 = 0.9;
+
 /// A relatively-converged iterate set aside while the loop tries to do better.
 struct RelCandidate {
     x: Vec<f64>,
@@ -618,6 +630,10 @@ where
     // The relative arm's stash: the first iterate to satisfy it without being
     // inside the finite-precision floor (see `REL_FLOOR_KAPPA`).
     let mut rel_candidate: Option<RelCandidate> = None;
+    // See `CONIC_STALL_ITERS`.
+    let mut best: Option<RelCandidate> = None;
+    let mut best_rel = f64::INFINITY;
+    let mut since_best = 0usize;
     // Complementarity is only a clean product on the nonnegative orthant.
     let orthant_only = cone
         .specs()
@@ -1115,6 +1131,62 @@ where
                 });
             }
             break;
+        }
+
+        if !orthant_only {
+            let rel = pres_rel
+                .max(dres_rel)
+                .max(gap_rel)
+                .max(comp_sum / (1.0 + scale_g));
+            let band = crate::qp::reduced_accuracy_band(opts.tol);
+            if rel < CONIC_STALL_GAIN * best_rel {
+                best_rel = rel;
+                since_best = 0;
+                if rel < band {
+                    best = Some(RelCandidate {
+                        x: x.clone(),
+                        y: y.clone(),
+                        z: z.clone(),
+                        s: s.clone(),
+                        tau,
+                        kappa,
+                        worst: rel,
+                        record: QpIterate {
+                            iter: it,
+                            objective: obj_hat,
+                            primal_infeasibility: pres,
+                            dual_infeasibility: dres,
+                            mu,
+                            alpha_primal: 0.0,
+                            alpha_dual: 0.0,
+                        },
+                    });
+                }
+            } else {
+                since_best += 1;
+            }
+            if let Some(b) = best.as_ref().filter(|_| since_best >= CONIC_STALL_ITERS) {
+                // `pres` has the slack's own drift in it. Where that is what
+                // stalled, the point can have gone on getting better.
+                let error = |x: &[f64], y: &[f64], z: &[f64], tau| {
+                    true_kkt_error(prob, cone, x, y, z, tau).unwrap_or(f64::INFINITY)
+                };
+                if error(&b.x, &b.y, &b.z, b.tau) < error(&x, &y, &z, tau) {
+                    restore_candidate(
+                        &mut best,
+                        &mut x,
+                        &mut y,
+                        &mut z,
+                        &mut s,
+                        &mut tau,
+                        &mut kappa,
+                        opts.collect_iterates.then_some(&mut trace),
+                    );
+                }
+                // What the point is good for is settled below.
+                status = QpStatus::NumericalFailure;
+                break;
+            }
         }
 
         // --- infeasibility (the embedding drives the iterate onto the

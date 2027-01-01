@@ -32,7 +32,7 @@
 //! `dev-notes/hsde.md` (the CBLIB benchmark-tier plan).
 
 use pounce_convex::{ConeSpec, QpProblem, Triplet};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// A parsed CBF cone declaration: a kind and the number of scalar rows it
@@ -201,7 +201,16 @@ fn parse_usize(tok: &str, what: &str) -> Result<usize, CbfError> {
 
 fn parse_f64(tok: &str, what: &str) -> Result<f64, CbfError> {
     tok.parse()
-        .map_err(|_| CbfError::Malformed(format!("expected number for {what}, got '{tok}'")))
+        .ok()
+        .filter(|v: &f64| v.is_finite())
+        .ok_or_else(|| CbfError::Malformed(format!("expected number for {what}, got '{tok}'")))
+}
+
+/// Error for a size past what the solver's 32-bit indices hold. `None` is a sum
+/// that overflowed.
+fn check_size(size: Option<usize>, what: &str) -> Result<usize, CbfError> {
+    size.filter(|&s| s <= i32::MAX as usize)
+        .ok_or_else(|| CbfError::Malformed(format!("{what} is larger than {}", i32::MAX)))
 }
 
 /// Resolve a cone token to its `(kind, alpha)`. Plain tokens (`F`, `EXP`,
@@ -231,6 +240,12 @@ fn parse_cone_token(
             )));
         }
         let alpha = params[0] / (params[0] + params[1]);
+        if !(params.iter().all(|p| *p > 0.0) && alpha > 0.0 && alpha < 1.0) {
+            return Err(CbfError::Malformed(format!(
+                "POW parameters must be positive, got {} and {}",
+                params[0], params[1]
+            )));
+        }
         Ok((ConeKind::Pow, Some(alpha)))
     } else {
         let kind =
@@ -249,9 +264,10 @@ fn parse_cone_block(
     let header = lines.require(what)?;
     let mut it = header.split_whitespace();
     let total = parse_usize(it.next().unwrap_or(""), &format!("{what} total"))?;
+    let total = check_size(Some(total), &format!("{what} total"))?;
     let k = parse_usize(it.next().unwrap_or(""), &format!("{what} cone count"))?;
-    let mut cones = Vec::with_capacity(k);
-    let mut sum = 0;
+    let mut cones = Vec::new();
+    let mut sum = 0usize;
     for _ in 0..k {
         let line = lines.require(&format!("{what} cone"))?;
         let mut t = line.split_whitespace();
@@ -266,7 +282,10 @@ fn parse_cone_block(
                 "{what}: only the 3-D power cone is supported, got POW dim {dim}"
             )));
         }
-        sum += dim;
+        if kind == ConeKind::SecondOrder && dim == 0 {
+            return Err(CbfError::Malformed(format!("{what}: Q cone of dim 0")));
+        }
+        sum = check_size(sum.checked_add(dim), &format!("{what} cone dims"))?;
         cones.push(ConeDecl { kind, dim, alpha });
     }
     if sum != total {
@@ -296,8 +315,14 @@ pub fn parse(text: &str) -> Result<CbfModel, CbfError> {
     let mut hcoord: Vec<(usize, usize, usize, usize, f64)> = Vec::new();
     let mut dcoord: Vec<(usize, usize, usize, f64)> = Vec::new();
     let mut seen_var = false;
+    let mut seen = HashSet::new();
 
     while let Some(kw) = lines.next() {
+        // CBF has each section once. Of two `CON` sections the second replaced
+        // the first, whose constraints were then gone without a word.
+        if !seen.insert(kw) {
+            return Err(CbfError::Malformed(format!("second {kw} section")));
+        }
         match kw {
             "VER" => {
                 lines.require("VER value")?;
@@ -312,7 +337,7 @@ pub fn parse(text: &str) -> Result<CbfModel, CbfError> {
                 let _total = parse_usize(it.next().unwrap_or(""), "POWCONES total")?;
                 for _ in 0..ncones {
                     let len = parse_usize(lines.require("POWCONES cone length")?, "POWCONES len")?;
-                    let mut params = Vec::with_capacity(len);
+                    let mut params = Vec::new();
                     for _ in 0..len {
                         params.push(parse_f64(
                             lines.require("POWCONES alpha")?,
@@ -401,7 +426,6 @@ pub fn parse(text: &str) -> Result<CbfModel, CbfError> {
             }
             "ACOORD" => {
                 let nnz = parse_usize(lines.require("ACOORD nnz")?, "ACOORD nnz")?;
-                a.reserve(nnz);
                 for _ in 0..nnz {
                     let line = lines.require("ACOORD entry")?;
                     let mut t = line.split_whitespace();
@@ -464,12 +488,17 @@ pub fn parse(text: &str) -> Result<CbfModel, CbfError> {
 impl CbfModel {
     /// Row-major dense access to `A` is avoided; instead group `A` by row so
     /// constraint-cone rows can pull their own coefficients.
-    fn rows_of_a(&self) -> Vec<Vec<(usize, f64)>> {
+    fn rows_of_a(&self) -> Result<Vec<Vec<(usize, f64)>>, CbfError> {
         let mut rows = vec![Vec::new(); self.num_con];
         for &(r, col, val) in &self.a {
-            rows[r].push((col, val));
+            if col >= self.num_var {
+                return Err(CbfError::Malformed(format!("ACOORD col {col} ≥ n")));
+            }
+            rows.get_mut(r)
+                .ok_or_else(|| CbfError::Malformed(format!("ACOORD row {r} ≥ m")))?
+                .push((col, val));
         }
-        rows
+        Ok(rows)
     }
 
     /// The lower-triangle position (`i ≥ j`) of entry `(i,j)` of the matrix
@@ -510,7 +539,7 @@ impl CbfModel {
     /// triples rotated, into pounce cone order (see the per-arm comments).
     pub fn to_conic(&self) -> Result<ConicProgram, CbfError> {
         let n = self.num_var;
-        let a_rows = self.rows_of_a();
+        let a_rows = self.rows_of_a()?;
 
         let mut g: Vec<Triplet> = Vec::new();
         let mut h: Vec<f64> = Vec::new();
@@ -652,6 +681,13 @@ impl CbfModel {
         // by √2 off the diagonal so smat(s) reconstructs the matrix. Appended
         // after the VAR/CON cone rows as Psd blocks.
         if !self.psdcon_dims.is_empty() {
+            if self.psdcon_dims.contains(&0) {
+                return Err(CbfError::Malformed("PSDCON of size 0".into()));
+            }
+            let rows = self.psdcon_dims.iter().try_fold(h.len(), |rows, &k| {
+                rows.checked_add(k.checked_mul(k.checked_add(1)?)? / 2)
+            });
+            check_size(rows, "the PSDCON matrices together")?;
             let r2 = std::f64::consts::SQRT_2;
             let mut h_by: HashMap<(usize, usize, usize), Vec<(usize, f64)>> = HashMap::new();
             let mut side = HashMap::new();
@@ -743,6 +779,50 @@ BCOORD
 1
 0 -2.0
 ";
+
+    /// A variable in `L+ 2`, one row `x₀ + x₁ − 1 ≥ 0`, and `more` after it.
+    fn small(more: &str) -> Result<ConicProgram, CbfError> {
+        parse(&format!(
+            "VER\n2\nPOWCONES\n1 2\n2\n1\n3\nOBJSENSE\nMIN\nVAR\n2 1\nL+ 2\n{more}\nBCOORD\n1\n0 -1.0\n"
+        ))?
+        .to_conic()
+    }
+
+    /// An index, a size or a number that no model can have is an error with a
+    /// message. These panicked, aborted on an allocation, or were read as some
+    /// other model.
+    #[test]
+    fn what_no_model_can_have_is_an_error() {
+        let con = "CON\n1 1\nL+ 1";
+        assert!(small(&format!("{con}\nACOORD\n1\n0 1 1.0")).is_ok());
+        assert!(small(&format!("{con}\nPSDCON\n1\n2")).is_ok());
+        assert!(small("CON\n3 1\n@0:POW 3").is_ok());
+        for (more, says) in [
+            (&*format!("{con}\nACOORD\n1\n1 0 1.0"), "ACOORD row"),
+            (&format!("{con}\nACOORD\n1\n0 2 1.0"), "ACOORD col"),
+            (&format!("{con}\nACOORD\n1\n0 0 nan"), "ACOORD val"),
+            (
+                &format!("{con}\nACOORD\n99999999999999999\n0 0 1"),
+                "ACOORD",
+            ),
+            (&format!("{con}\n{con}"), "second CON"),
+            // The next line is read as the second of that many cones.
+            ("CON\n1 99999999999999999\nL+ 1", "cone 'BCOORD'"),
+            ("CON\n9999999999 1\nL+ 9999999999", "larger than"),
+            ("CON\n1 2\nL+ 18446744073709551615\nL+ 2", "larger than"),
+            ("CON\n1 2\nQ 0\nL+ 1", "Q cone of dim 0"),
+            (&format!("{con}\nPSDCON\n1\n0"), "size 0"),
+            (&format!("{con}\nPSDCON\n1\n9999999999"), "larger than"),
+        ] {
+            let e = small(more).expect_err(more).to_string();
+            assert!(e.contains(says), "{more:?}: {e}");
+        }
+        for weights in ["1\n0", "0\n3", "1\n-3", "-1\n-3"] {
+            let text = format!("VER\n2\nPOWCONES\n1 2\n2\n{weights}\nVAR\n3 1\n@0:POW 3\n");
+            let e = parse(&text).expect_err(weights).to_string();
+            assert!(e.contains("must be positive"), "{weights:?}: {e}");
+        }
+    }
 
     #[test]
     fn parses_sections() {

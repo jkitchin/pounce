@@ -1321,6 +1321,26 @@ struct Lowest {
     at: Vec<f64>,
 }
 
+/// How much larger the objective's coefficients are in the units of a box than
+/// in the caller's before a solve allows for it ([`box_allowance`]).
+const WIDE_BOX: f64 = 1e3;
+
+/// What `tol` and [`ATOM_OBJ_TOL`] are to be multiplied by for an objective that
+/// `resc` has scaled, at most one.
+///
+/// Both are relative to the largest coefficient in the units of the SDP. On the
+/// box `|x| ≤ 80`, `x⁴` has the coefficient `4·10⁷` there, whatever its value is
+/// at the minimizer. A bound solved to `10⁻⁸` of it was `0.1` too low, and a
+/// point `0.5` above the minimum was taken for a minimizer.
+fn box_allowance(prob: &PolyProblem, resc: &Rescaling) -> f64 {
+    let wider = resc.s_obj / prob.objective.coeff_inf_norm();
+    if resc.boxed && wider > WIDE_BOX {
+        WIDE_BOX / wider
+    } else {
+        1.0
+    }
+}
+
 /// The relaxation of a [`PolyProblem`] at one order, and the solution of its SDP.
 struct Relaxation {
     /// The program in the units of the SDP, and how to undo them.
@@ -1329,6 +1349,10 @@ struct Relaxation {
     qp: QpProblem,
     mi: MomentInfo,
     sol: QpSolution,
+    /// The tolerance of the solve.
+    tol: f64,
+    /// See [`box_allowance`].
+    allowance: f64,
 }
 
 impl Relaxation {
@@ -1350,7 +1374,9 @@ impl Relaxation {
     /// repeated for as long as the error falls.
     ///
     /// An answer whose error is still well above `tol` is not `Optimal`. A box
-    /// needs none of this: it gives the units, and a bound that is certified.
+    /// needs none of this: it gives the units, and a bound that is certified. In
+    /// a wide one the solve is to a tighter `tol` if it gets there
+    /// ([`box_allowance`]).
     fn solve<F>(prob: &PolyProblem, d: usize, opts: &QpOptions, make_backend: &mut F) -> Self
     where
         F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
@@ -1370,8 +1396,24 @@ impl Relaxation {
         /// [`Self::miss`]: of random steep valleys solved once, 113 of the 124
         /// answers above it were wrong, and from `10` to `50` half of them.
         const TRUSTED: f64 = 50.0;
+        /// No solve gets much closer than this.
+        const CLOSEST: f64 = 1e-12;
 
+        let units = prob.equilibrated();
+        let allowance = box_allowance(prob, &units.1);
+        if allowance < 1.0 {
+            let tight = QpOptions {
+                tol: (opts.tol * allowance).max(CLOSEST.min(opts.tol)),
+                ..*opts
+            };
+            let mut close = Self::solve_in(units, d, &tight, make_backend);
+            close.allowance = allowance;
+            if close.sol.status == QpStatus::Optimal {
+                return close;
+            }
+        }
         let mut best = Self::solve_in(prob.equilibrated(), d, opts, make_backend);
+        best.allowance = allowance;
         if best.resc.boxed || d == 0 || !(best.converged() || best.gave_up()) {
             return best;
         }
@@ -1464,6 +1506,8 @@ impl Relaxation {
             qp,
             mi,
             sol,
+            tol: opts.tol,
+            allowance: 1.0,
         }
     }
 
@@ -1479,7 +1523,12 @@ impl Relaxation {
 
     /// Whether the minimizers can be read off the moments.
     fn has_minimizers(&self) -> bool {
-        recover_from_moments(&self.prob, &self.mi, &self.sol.y, self.gamma()).is_exact
+        self.recover(&self.mi, &self.sol.y).is_exact
+    }
+
+    /// The minimizers, from the moments `y` of this solve or of a perturbed one.
+    fn recover(&self, mi: &MomentInfo, y: &[f64]) -> Recovery {
+        recover_from_moments(&self.prob, mi, y, self.gamma(), self.allowance)
     }
 
     fn converged(&self) -> bool {
@@ -1674,6 +1723,8 @@ where
         qp,
         mi,
         sol,
+        tol,
+        ..
     } = &solved;
 
     // Make the bound rigorous where that is possible: subtract the measured
@@ -1700,7 +1751,7 @@ where
         };
     }
 
-    let mut rec = recover_from_moments(prob, mi, &sol.y, gamma);
+    let mut rec = solved.recover(mi, &sol.y);
 
     // Facial reduction. The interior-point solver lands on the analytic-center
     // (maximum-rank) optimal moment matrix, which is flat only when the optimum
@@ -1712,14 +1763,15 @@ where
     // can be extracted. The reported bound stays the unperturbed `γ*`.
     if !rec.is_exact {
         const TRACE_EPS: f64 = 1e-4;
-        let (qp2, cones2, mi2) = build_sos_sdp(prob, Some(d), Some(TRACE_EPS));
-        let sol2 = solve_socp_ipm_as_scaled(&qp2, &cones2, opts, &mut make_backend);
+        let (qp2, cones2, mi2) = build_sos_sdp(prob, Some(d), Some(TRACE_EPS * solved.allowance));
+        let inner = QpOptions { tol: *tol, ..*opts };
+        let sol2 = solve_socp_ipm_as_scaled(&qp2, &cones2, &inner, &mut make_backend);
         if sol2.status == QpStatus::Optimal {
             // Validate the re-solve's atoms against the UNPERTURBED, uncertified
             // `γ`: the trace penalty changes the moment matrix, not the value
             // being certified, and the certification slack is a reporting
             // correction that must not move the exactness test.
-            let rec2 = recover_from_moments(prob, &mi2, &sol2.y, gamma);
+            let rec2 = solved.recover(&mi2, &sol2.y);
             if rec2.is_exact {
                 rec = rec2;
             }
@@ -1767,6 +1819,8 @@ fn recover_from_moments(
     // here is the scaled problem, so the user-units bound must be divided by
     // `s_obj` before it can be compared against `prob.objective.eval`.
     bound_scaled: f64,
+    // See [`box_allowance`].
+    allowance: f64,
 ) -> Recovery {
     let moment = |alpha: &[usize]| -> f64 { y[mi.row_of[alpha]] };
     let zero = vec![0usize; mi.n_vars];
@@ -1843,7 +1897,7 @@ fn recover_from_moments(
     // costs nothing that was sound to begin with.
     if is_exact && !minimizers.is_empty() {
         let attains = minimizers.iter().all(|x| {
-            let mag = prob.objective.eval_magnitude(x).max(1.0);
+            let mag = prob.objective.eval_magnitude(x).max(allowance);
             (prob.objective.eval(x) - bound_scaled).abs() <= ATOM_OBJ_TOL * mag
         });
         if !attains {
@@ -2068,6 +2122,42 @@ mod tests {
 
     fn backend() -> Box<dyn SparseSymLinearSolverInterface> {
         Box::new(FeralSolverInterface::new())
+    }
+
+    /// The box `|x| ≤ 42` puts a coefficient of `10⁶` on `x⁴`, and `tol` of that
+    /// is no small number beside the minimum. The bound of `well` was
+    /// `0.006` too low, with the local maximum `0`, `0.49` above it, as the exact
+    /// minimizer; that of `slope` was `0.1` too low with the minimizer `0.003`
+    /// above the minimum.
+    #[test]
+    fn a_wide_box_costs_no_digits() {
+        let on_box = |p: &[(usize, f64)], half: f64| {
+            let poly = |t: &[(usize, f64)]| {
+                Polynomial::new(1, t.iter().map(|&(e, c)| (vec![e], c)).collect())
+            };
+            PolyProblem {
+                n_vars: 1,
+                objective: poly(p),
+                inequalities: vec![poly(&[(0, half * half), (2, -1.0)])],
+                equalities: vec![],
+            }
+        };
+        // Two minimizers, `±1.0281`, which one order cannot tell apart.
+        let well = on_box(&[(0, 0.6236), (2, -0.9274), (4, 0.4387)], 42.0);
+        let least = 0.6236 - 0.9274_f64.powi(2) / (4.0 * 0.4387);
+        let slope = on_box(&[(1, -1.0), (2, 0.5), (4, 1.0)], 80.0);
+        // 4x³ + x = 1 at one half.
+        let lowest = -0.5 + 0.125 + 0.0625;
+        for (prob, value) in [(well, least), (slope, lowest)] {
+            let sol = sos_minimize(&prob, None, backend);
+            assert!(sol.status == QpStatus::Optimal && sol.certified, "{sol:?}");
+            let short = value - sol.lower_bound;
+            assert!((0.0..1e-4).contains(&short), "{short} below {value}");
+            for x in &sol.minimizers {
+                let above = prob.objective.eval(x) - value;
+                assert!(above < 1e-4, "{x:?} is {above} above {value}");
+            }
+        }
     }
 
     #[test]

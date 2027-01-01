@@ -287,6 +287,7 @@ where
         att.sol = settle_feasibility(prob, opts, engine, att.sol, make_backend);
         att.sol = crate::ipm::settle_unbounded(
             prob,
+            &[],
             opts,
             att.sol,
             make_backend,
@@ -2199,36 +2200,51 @@ pub(crate) fn recession_ray_certifies(prob: &QpProblem, x: &[f64]) -> bool {
 /// off a run that diverged, whose direction is not exact enough to say this
 /// much about `P`.
 pub(crate) fn recession_ray_certifies_within(prob: &QpProblem, x: &[f64], ulps: f64) -> bool {
+    unit_direction(prob, x)
+        .is_some_and(|u| flat(prob, &u, ulps) && ray_certifies_unbounded(prob, &u))
+}
+
+/// The curvature half of [`recession_ray_certifies_within`], for a problem
+/// whose rows are not an orthant's.
+pub(crate) fn flat_within(prob: &QpProblem, x: &[f64], ulps: f64) -> bool {
+    unit_direction(prob, x).is_some_and(|u| flat(prob, &u, ulps))
+}
+
+/// The direction of `x` at unit length, in which an entry that overflowed is
+/// `±1` and the others then `0`.
+fn unit_direction(prob: &QpProblem, x: &[f64]) -> Option<Vec<f64>> {
     if x.len() != prob.n || x.iter().any(|v| v.is_nan()) {
-        return false;
+        return None;
     }
-    let u: Vec<f64> = if x.iter().any(|v| v.is_infinite()) {
-        x.iter()
-            .map(|&v| if v.is_infinite() { v.signum() } else { 0.0 })
-            .collect()
-    } else {
-        let xn = inf_norm(x);
-        if xn == 0.0 {
-            return false;
-        }
-        x.iter().map(|v| v / xn).collect()
-    };
+    if x.iter().any(|v| v.is_infinite()) {
+        return Some(
+            x.iter()
+                .map(|&v| if v.is_infinite() { v.signum() } else { 0.0 })
+                .collect(),
+        );
+    }
+    let xn = inf_norm(x);
+    (xn > 0.0).then(|| x.iter().map(|v| v / xn).collect())
+}
+
+/// Whether `P` has no curvature along `u`, up to `ulps` rounding errors in its
+/// entries.
+fn flat(prob: &QpProblem, u: &[f64], ulps: f64) -> bool {
     // Compensated, not `p_mul` + `dot`: on a runaway `u` is the ray plus an
     // `O(ε)` remainder, so the true `uᵀPu` is `O(ε²‖P‖)` while an ordinary sum
     // returns its own cancellation noise, `O(ε‖P‖)` — measured `7.4e-17` on a
     // genuine ray, four orders *above* the floor. Loosening the floor to that
     // noise would readmit gh #293's `P = diag(1e6, 1e-12)`; resolving the
     // quantity does not.
-    let pu = crate::ipm::p_mul_add_compensated(prob, &u, vec![0.0; prob.n]);
-    let curvature = crate::ipm::dot_compensated(&u, &pu) / dot(&u, &u);
+    let pu = crate::ipm::p_mul_add_compensated(prob, u, vec![0.0; prob.n]);
+    let curvature = crate::ipm::dot_compensated(u, &pu) / dot(u, u);
     let rounding: f64 = (prob.p_lower.iter())
         .map(|t| {
             let twice = if t.row == t.col { 1.0 } else { 2.0 };
             twice * (t.val * u[t.row] * u[t.col]).abs()
         })
         .sum();
-    let floor = RECESSION_CURV_TOL.max(ulps * f64::EPSILON * rounding / dot(&u, &u));
-    curvature <= floor && ray_certifies_unbounded(prob, &u)
+    curvature <= RECESSION_CURV_TOL.max(ulps * f64::EPSILON * rounding / dot(u, u))
 }
 
 /// The IPM's `RECESSION_CURV_TOL`, restated for [`recession_ray_certifies`].

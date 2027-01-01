@@ -42,6 +42,7 @@ pub(crate) mod aggregate;
 pub mod batch;
 pub mod certificate;
 pub mod cones;
+mod constant_block;
 pub mod convex_presolve_session;
 pub(crate) mod correctors;
 pub mod crossover;
