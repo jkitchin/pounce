@@ -1962,6 +1962,10 @@ impl TapeRef<'_> {
                                 wd[l] * p_a + w * (c2 * du[l])
                             });
                         }
+                    } else if u > 0.0 {
+                        // `r u^(r-1)` is zero here and its derivative along
+                        // the exponent is not: `dr / u`, the mixed entry.
+                        add_lanes::<L>(adj_dot, *a as usize, |l| w * dr[l] / u);
                     }
                     if u > 0.0 {
                         let ln_u = u.ln();
@@ -2269,6 +2273,10 @@ impl TapeRef<'_> {
                                 };
                                 adj_dot[*a as usize] += wd * p_a + w * dp_a;
                             }
+                        } else if u > 0.0 {
+                            // `r u^(r-1)` is zero here and its derivative
+                            // along the exponent is not.
+                            adj_dot[*a as usize] += w * dr / u;
                         }
                         if u > 0.0 {
                             let ln_u = u.ln();
@@ -4838,6 +4846,10 @@ fn ror_dir_step(
                     };
                     adj_dot[*a as usize] += wd * p_a + w * dp_a;
                 }
+            } else if u > 0.0 {
+                // `r u^(r-1)` is zero here and its derivative along the
+                // exponent is not.
+                adj_dot[*a as usize] += w * dr / u;
             }
             if u > 0.0 {
                 let ln_u = u.ln();
@@ -6507,6 +6519,65 @@ mod tests {
         fd_check(&t, &[2.5, 1.1], 2, 1e-5);
     }
 
+    /// `d(r u^(r-1))/dr` is `1/u` at `r = 0`, where `r u^(r-1)` itself is
+    /// zero. Every sweep skipped the base's share of the second derivative
+    /// there, so the mixed entry was lost whenever it was read from the
+    /// base's side.
+    #[test]
+    fn hessian_of_a_power_at_exponent_zero() {
+        // 0.5 is the control: the ordinary branch, by the same formula.
+        for r in [0.0, 0.5, 2.0] {
+            let u = 1.7_f64;
+            let ln = u.ln();
+            let h_aa = r * (r - 1.0) * u.powf(r - 2.0);
+            let h_ab = u.powf(r - 1.0) * (1.0 + r * ln);
+            let h_bb = u.powf(r) * ln * ln;
+            // Which variable is the base decides which side the lower
+            // triangle reads the mixed entry from.
+            for (base, x) in [(0, [u, r]), (1, [r, u])] {
+                let t = Tape::build(&pow(var(base), var(1 - base)));
+                let (want_00, want_11) = if base == 0 {
+                    (h_aa, h_bb)
+                } else {
+                    (h_bb, h_aa)
+                };
+                let want = [[want_00, h_ab], [h_ab, want_11]];
+                let close = |got: f64, i: usize, j: usize, sweep: &str| {
+                    assert!(
+                        (got - want[i][j]).abs() < 1e-12,
+                        "{sweep}: x{base}^x{} at {x:?}, H[{i},{j}] = {got}, want {}",
+                        1 - base,
+                        want[i][j]
+                    );
+                };
+                let (h00, h10, h11) = hess2(&pow(var(base), var(1 - base)), &x);
+                close(h00, 0, 0, "accumulated");
+                close(h10, 1, 0, "accumulated");
+                close(h11, 1, 1, "accumulated");
+
+                let vals = t.forward(&x);
+                let m = t.ops.len();
+                for j in 0..2 {
+                    let seed = [f64::from(j == 0), f64::from(j == 1)];
+                    let mut col = [0.0; 2];
+                    let (mut dot, mut adj, mut adj_dot) =
+                        (vec![0.0; m], vec![0.0; m], vec![0.0; m]);
+                    t.hessian_directional(
+                        &vals,
+                        &seed[..],
+                        1.0,
+                        &mut col,
+                        &mut dot,
+                        &mut adj,
+                        &mut adj_dot,
+                    );
+                    close(col[0], 0, j, "directional");
+                    close(col[1], 1, j, "directional");
+                }
+            }
+        }
+    }
+
     #[test]
     fn hessian_sparsity_through_cse() {
         // body = x0+x1 (CSE). f = body^2 + body.
@@ -6837,6 +6908,8 @@ mod tests {
         cases.push(pow(unary(UnaryOp::Neg, small()), cnst(3.0)));
         cases.push(pow(mul(var(6), var(1)), cnst(2.0)));
         cases.push(pow(mul(var(6), var(1)), cnst(3.0)));
+        // An exponent of zero.
+        cases.push(pow(small(), var(6)));
         for op in [CmpOp::Gt, CmpOp::Lt] {
             cases.push(cond(cmp(op, var(0), var(1)), mul(small(), var(5)), small()));
         }
@@ -6919,23 +6992,36 @@ mod tests {
                 pow(var(2), cnst(2.0)),
             ),
         ];
-        let weights = [1.25, -0.75, 2.5];
-        let x = [0.3, -0.1, 0.7];
-        let n = 3;
+        directional_hybrid_matches_flat(&exprs, &[1.25, -0.75, 2.5], &[0.3, -0.1, 0.7]);
+    }
 
-        let hybrid = HybridTape::build_multi(&exprs);
+    /// The same where a summand of its own and the shared body each hold a
+    /// power whose exponent is a variable at zero.
+    #[test]
+    fn directional_hybrid_hessian_of_a_power_at_exponent_zero() {
+        let body = Arc::new(pow(var(0), var(1)));
+        let exprs = vec![
+            mul(Expr::Cse(body.clone()), var(2)),
+            add(Expr::Cse(body.clone()), pow(var(2), var(1))),
+        ];
+        directional_hybrid_matches_flat(&exprs, &[1.25, -0.75], &[1.7, 0.0, 0.6]);
+    }
+
+    fn directional_hybrid_matches_flat(exprs: &[Expr], weights: &[f64], x: &[f64; 3]) {
+        let n = 3;
+        let hybrid = HybridTape::build_multi(exprs);
         assert!(
             hybrid.n_prelude_ops() > 0,
-            "a CSE shared by 3 roots must be promoted into the prelude"
+            "a CSE shared by every root must be promoted into the prelude"
         );
 
         // Flat reference: independent tapes, one directional pass each.
         let seeds = [[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
         for seed in &seeds {
             let mut flat_out = vec![0.0; n];
-            for (e, &wt) in exprs.iter().zip(&weights) {
+            for (e, &wt) in exprs.iter().zip(weights) {
                 let t = Tape::build(e);
-                let vals = t.forward(&x);
+                let vals = t.forward(x);
                 let m = t.ops.len();
                 let (mut dot, mut adj, mut adj_dot) = (vec![0.0; m], vec![0.0; m], vec![0.0; m]);
                 t.hessian_directional(
@@ -6970,11 +7056,11 @@ mod tests {
                 }
                 u.into_iter().collect()
             };
-            hybrid.forward_prelude(&x, &mut prelude_vals);
+            hybrid.forward_prelude(x, &mut prelude_vals);
             hybrid.prelude_tangent(&prelude_vals, seed, &creach, &mut prelude_dot);
-            for (s, &wt) in hybrid.summands.iter().zip(&weights) {
+            for (s, &wt) in hybrid.summands.iter().zip(weights) {
                 let mut local_vals = vec![0.0; s.ops.len()];
-                hybrid.forward_summand(s, &x, &prelude_vals, &mut local_vals);
+                hybrid.forward_summand(s, x, &prelude_vals, &mut local_vals);
                 hybrid.hessian_summand_directional(
                     s,
                     &local_vals,
