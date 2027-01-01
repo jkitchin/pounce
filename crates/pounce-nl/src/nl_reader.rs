@@ -1622,7 +1622,7 @@ pub fn parse_nl_string(txt: String, use_quadratic: bool) -> Result<NlProblem, St
                 }
                 let idx = parse_segment_index(parts[0], 'G')?;
                 let nz: usize = parts[1].parse().map_err(|e| format!("G nz: {e}"))?;
-                let mut acc = Vec::with_capacity(nz);
+                let mut acc = Vec::with_capacity(p.cap(nz));
                 for _ in 0..nz {
                     let line = p.next_data_line()?;
                     let (var, coef) = parse_var_coef(line)?;
@@ -2248,12 +2248,17 @@ impl DiscreteCensus {
     /// Total declared discrete variables, linear and nonlinear
     /// (`nbv + niv + nlvbi + nlvci + nlvoi`).
     pub fn total(&self) -> usize {
-        self.binary + self.integer + self.nonlinear_discrete()
+        // Saturating: these are header fields nothing else has checked.
+        self.binary
+            .saturating_add(self.integer)
+            .saturating_add(self.nonlinear_discrete())
     }
 
     /// Discrete variables that appear nonlinearly (`nlvbi + nlvci + nlvoi`).
     pub fn nonlinear_discrete(&self) -> usize {
-        self.nl_both + self.nl_cons + self.nl_objs
+        self.nl_both
+            .saturating_add(self.nl_cons)
+            .saturating_add(self.nl_objs)
     }
 
     /// The 0-based columns of every discrete variable, from Gay's variable
@@ -2273,11 +2278,11 @@ impl DiscreteCensus {
     /// counts are inconsistent with the block sizes. Callers must report that
     /// as *not checked*, never as passed.
     pub fn integer_columns(&self, n: usize, counts: Option<NlCounts>) -> Option<Vec<usize>> {
-        let lin = self.binary + self.integer;
+        let lin = self.binary.saturating_add(self.integer);
         if lin > n {
             return None;
         }
-        let mut cols = Vec::with_capacity(self.total());
+        let mut cols = Vec::new();
         if self.nonlinear_discrete() > 0 {
             let c = counts?;
             let nlvb = c.nl_vars_both;
@@ -2293,7 +2298,7 @@ impl DiscreteCensus {
                 (nlvc, b3, self.nl_objs),
             ];
             for (start, len, ints) in blocks {
-                if ints > len || start + len > n - lin {
+                if ints > len || start.saturating_add(len) > n - lin {
                     return None;
                 }
                 cols.extend(start + len - ints..start + len);
@@ -2477,6 +2482,14 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Capacity to reserve for `count` items the file says follow. Each takes
+    /// a line, so at least two bytes of what is left: a true count is never
+    /// cut, and a corrupt one cannot ask for more memory than the file could
+    /// fill. The loop that reads the items reports the short list.
+    fn cap(&self, count: usize) -> usize {
+        count.min(self.src.len().saturating_sub(self.pos) / 2 + 1)
+    }
+
     /// Next non-blank line, comment stripped and trimmed.
     ///
     /// Borrows from the source text rather than allocating: the result
@@ -2524,6 +2537,23 @@ impl<'a> Parser<'a> {
         self.n = nums[0].parse().map_err(|e| format!("n: {e}"))?;
         self.m = nums[1].parse().map_err(|e| format!("m: {e}"))?;
         self.num_obj = nums[2].parse().map_err(|e| format!("num_obj: {e}"))?;
+        // Every variable has a `b` line, every row an `r` line and every
+        // objective an `O` segment, each at least two bytes. A header that
+        // declares more of them than the file has bytes is corrupt, and the
+        // arrays sized from it would abort the process instead of failing.
+        for (what, count) in [
+            ("variables", self.n),
+            ("constraints", self.m),
+            ("objectives", self.num_obj),
+        ] {
+            if count > self.src.len() {
+                return Err(format!(
+                    "the header declares {count} {what}, but the file is only {} bytes long: \
+                     the .nl file is truncated or corrupt",
+                    self.src.len()
+                ));
+            }
+        }
 
         // Header line 3: `nlc nlo`. Line 4: the network-constraint census,
         // which pounce has no use for. Line 5: `nlvc nlvo nlvb`. Together
@@ -2911,7 +2941,7 @@ impl<'a> Parser<'a> {
                 let nargs: usize = nargs_str
                     .parse()
                     .map_err(|e| format!("bad funcall nargs '{nargs_str}': {e}"))?;
-                let mut args: Vec<FuncallArg> = Vec::with_capacity(nargs);
+                let mut args: Vec<FuncallArg> = Vec::with_capacity(self.cap(nargs));
                 for _ in 0..nargs {
                     args.push(self.parse_funcall_arg()?);
                 }
@@ -3098,7 +3128,7 @@ impl<'a> Parser<'a> {
                     .ok_or_else(|| "missing variadic count".to_string())?
                     .parse()
                     .map_err(|e| format!("variadic count: {e}"))?;
-                let mut args = Vec::with_capacity(count);
+                let mut args = Vec::with_capacity(self.cap(count));
                 for _ in 0..count {
                     args.push(self.parse_expr()?);
                 }
@@ -3114,7 +3144,7 @@ impl<'a> Parser<'a> {
                     .ok_or_else(|| "missing min/max list count".to_string())?
                     .parse()
                     .map_err(|e| format!("min/max list count: {e}"))?;
-                let mut args = Vec::with_capacity(count);
+                let mut args = Vec::with_capacity(self.cap(count));
                 for _ in 0..count {
                     args.push(self.parse_expr()?);
                 }
@@ -3222,7 +3252,7 @@ impl<'a> Parser<'a> {
         let cse_idx = parse_segment_index(parts[0], 'V')?;
         let nlin: usize = parts[1].parse().map_err(|e| format!("V nlin: {e}"))?;
         // parts[2] (type) is ignored; values >0 just mark special-purpose CSEs.
-        let mut linear: Vec<(usize, Number)> = Vec::with_capacity(nlin);
+        let mut linear: Vec<(usize, Number)> = Vec::with_capacity(self.cap(nlin));
         for _ in 0..nlin {
             let line = self.next_data_line()?;
             let (var, coef) = parse_var_coef(line)?;
