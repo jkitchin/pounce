@@ -62,6 +62,15 @@
 //! is bound-*projected* and cannot see a bound multiplier that is missing or
 //! wrong (gh #495); with them the exact residual is available, and
 //! `--require-optimal` gates on it.
+//!
+//! # A multiplier has to be one the point can carry
+//!
+//! Stationarity alone does not make a point first-order optimal: any
+//! gradient is balanced by *some* multipliers. `--require-optimal` therefore
+//! also rejects a multiplier the optimality conditions do not allow, on a row
+//! ([`misplaced_row_multiplier`]) or on a bound
+//! ([`misplaced_bound_multiplier`]): one on a side that is not declared or
+//! that the point is not on, or one with the sign of the other side.
 
 use crate::nl_reader::{self, DiscreteCensus};
 use pounce_common::tolerance::is_negligible;
@@ -143,9 +152,11 @@ Options:
   --require-optimal      also fail if the KKT stationarity residual
                          exceeds --opt-tol (needs constraint duals in the
                          .sol when the model has constraint rows), or if
-                         a bound multiplier larger than --opt-tol sits on a
-                         side the model does not declare or the point is
-                         not on (within 1e-8 relative, or --compl-tol)
+                         a multiplier larger than --opt-tol, on a bound or
+                         on a row, sits on a side the model does not
+                         declare or the point is not on (within 1e-8
+                         relative for a bound, --feas-tol for a row, or
+                         --compl-tol), or has the other side's sign
   --json-output <path>   write a JSON verification receipt to <path>
   -h, --help             print this message
 
@@ -269,6 +280,11 @@ pub struct VerifyOutcome {
     /// carried no bound multipliers. See [`misplaced_bound_multiplier`].
     pub misplaced_bound_multiplier: Option<Number>,
     pub worst_misplaced: Option<MisplacedMultiplier>,
+    /// The largest gradient contribution `|λ_i|·‖∇g_i‖∞` of a constraint dual
+    /// the row cannot carry, and where. `None` when the `.sol` carried no
+    /// duals. See [`misplaced_row_multiplier`].
+    pub misplaced_row_multiplier: Option<Number>,
+    pub worst_misplaced_row: Option<MisplacedMultiplier>,
     pub optimal: Option<bool>,
     /// The `.nl` header's declared binary / integer census (gh#987).
     pub discrete: Option<DiscreteCensus>,
@@ -293,18 +309,34 @@ pub struct RowReport {
     pub violation: Number,
 }
 
-/// Where [`misplaced_bound_multiplier`] found its largest entry.
+/// Where [`misplaced_bound_multiplier`] or [`misplaced_row_multiplier`] found
+/// its largest entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MisplacedMultiplier {
     pub index: usize,
     pub name: String,
     /// `"lower"` or `"upper"`.
     pub side: &'static str,
-    /// The suffix value as the `.sol` carries it.
+    /// The suffix value or constraint dual as the `.sol` carries it.
     pub z: Number,
+    /// The variable's value, or the row's.
     pub x: Number,
-    /// The declared bound on that side; infinite when there is none.
+    /// The declared bound on that side; at or past the sentinel when there is
+    /// none (see [`Self::declared_bound`]).
     pub bound: Number,
+}
+
+impl MisplacedMultiplier {
+    /// The bound, when the model declares one. Presence depends on the side:
+    /// `1e300` is a real lower bound and no upper one.
+    fn declared_bound(&self) -> Option<Number> {
+        let present = if self.side == "lower" {
+            lower_bound_present(self.bound)
+        } else {
+            upper_bound_present(self.bound)
+        };
+        present.then_some(self.bound)
+    }
 }
 
 // `is_finite_bound(b) = b > NLP_LOWER_BOUND_INF && b < NLP_UPPER_BOUND_INF`
@@ -624,8 +656,15 @@ fn evaluate(args: &VerifyArgs) -> Result<VerifyOutcome, String> {
     // residual without being a KKT multiplier at all (gh#1202): the exact
     // residual alone cannot see it, so it is checked on its own.
     let (misplaced_bound_multiplier, worst_misplaced) = if bound_multipliers_present {
-        let (v, at) =
-            misplaced_bound_multiplier(&x, &x_l, &x_u, &z_l_suf, &z_u_suf, args.compl_tol);
+        let (v, at) = misplaced_bound_multiplier(
+            &x,
+            &x_l,
+            &x_u,
+            &z_l_suf,
+            &z_u_suf,
+            obj_sigma,
+            args.compl_tol,
+        );
         let worst = at.map(|(j, lower)| MisplacedMultiplier {
             index: j,
             name: name_at(&var_names, j, 'x'),
@@ -644,6 +683,8 @@ fn evaluate(args: &VerifyArgs) -> Result<VerifyOutcome, String> {
     let mut dual_sign = None;
     let mut constraint_complementarity = None;
     let mut stationarity_with_bound_multipliers = None;
+    let mut misplaced_row = None;
+    let mut worst_misplaced_row = None;
     let mut optimal = None;
     // A problem with no rows has no constraint duals to carry, so `∇f` alone
     // is the Lagrangian gradient and the residual is available from an empty
@@ -653,49 +694,49 @@ fn evaluate(args: &VerifyArgs) -> Result<VerifyOutcome, String> {
 
         // ∇f(x*)
         let mut grad_f = vec![0.0; n];
-        tnlp.eval_grad_f(&x, true, &mut grad_f);
+        if !tnlp.eval_grad_f(&x, true, &mut grad_f) {
+            return Err("eval_grad_f failed at the claimed solution".to_string());
+        }
 
         // Jacobian triplets (structure then values).
         let mut irow = vec![0i32; nnz];
         let mut jcol = vec![0i32; nnz];
-        tnlp.eval_jac_g(
+        let mut jval = vec![0.0; nnz];
+        if !tnlp.eval_jac_g(
             Some(&x),
             true,
             SparsityRequest::Structure {
                 irow: &mut irow,
                 jcol: &mut jcol,
             },
-        );
-        let mut jval = vec![0.0; nnz];
-        tnlp.eval_jac_g(
+        ) || !tnlp.eval_jac_g(
             Some(&x),
             true,
             SparsityRequest::Values { values: &mut jval },
-        );
+        ) {
+            return Err("eval_jac_g failed at the claimed solution".to_string());
+        }
+
+        // ‖∇g_i‖∞: what a unit of λ_i puts into the gradient.
+        let off = if fortran { 1 } else { 0 };
+        let mut row_norm = vec![0.0_f64; m];
+        for (&i, &v) in irow.iter().zip(&jval) {
+            if let Some(r) = row_norm.get_mut((i as usize).wrapping_sub(off)) {
+                *r = r.max(v.abs());
+            }
+        }
 
         // AMPL's dual sign convention can flip relative to ours; rather
-        // than guess, compute the bound-projected stationarity residual
-        // for both signs and keep the better one. A genuine KKT point is
-        // stationary for exactly one of them; we report which.
-        let s_pos = lagrangian_gradient(1.0, &grad_f, &irow, &jcol, &jval, fortran, lambda);
-        let s_neg = lagrangian_gradient(-1.0, &grad_f, &irow, &jcol, &jval, fortran, lambda);
+        // than guess, check both signs and keep the better one, and report
+        // which. "Better" is judged on everything the gate below looks at.
+        // The bound-projected residual alone does not tell the signs apart
+        // when the active bounds can absorb both gradients, and taking +1
+        // there rejected pounce's own optimal answer to
+        // `min x + 2y, x = y, x, y ≥ 0`.
         //
         // Bound activity is judged by the same rule, at the same tolerance,
-        // as the misplaced-multiplier check above: `--compl-tol` (gh#1209).
-        // It used `--opt-tol` here, so a point standing off its bound with
-        // `1e-6 < |s_j|·gap ≤ 1e-4` read as active when the `.sol` carried
-        // bound multipliers and as inactive when it did not.
-        let resid_pos = bound_projected_residual(&s_pos, &x, &x_l, &x_u, args.compl_tol);
-        let resid_neg = bound_projected_residual(&s_neg, &x, &x_l, &x_u, args.compl_tol);
-        let (best_resid, sign, s) = if resid_pos <= resid_neg {
-            (resid_pos, 1, &s_pos)
-        } else {
-            (resid_neg, -1, &s_neg)
-        };
-        stationarity = Some(best_resid);
-        dual_sign = Some(sign);
-        constraint_complementarity = Some(row_complementarity(lambda, &g, &g_l, &g_u));
-
+        // as the misplaced-multiplier checks: `--compl-tol` (gh#1209).
+        //
         // With the bound multipliers in hand the residual no longer has to
         // be projected: the exact dual infeasibility is available, and it
         // is what a solver reports. It sees a bound multiplier that is
@@ -705,14 +746,39 @@ fn evaluate(args: &VerifyArgs) -> Result<VerifyOutcome, String> {
         // residual all the same — which the projection does (gh#1202). So
         // `--require-optimal` gates on the exact residual *and* on the
         // misplaced multipliers whenever the suffixes are present.
-        if bound_multipliers_present {
-            stationarity_with_bound_multipliers =
-                Some(exact_dual_infeasibility(s, &z_l_suf, &z_u_suf, obj_sigma));
+        let judge = |sign: i32| {
+            let sg = Number::from(sign);
+            let s = lagrangian_gradient(sg, &grad_f, &irow, &jcol, &jval, fortran, lambda);
+            let projected = bound_projected_residual(&s, &x, &x_l, &x_u, args.compl_tol);
+            let exact = bound_multipliers_present
+                .then(|| exact_dual_infeasibility(&s, &z_l_suf, &z_u_suf, obj_sigma));
+            let row = misplaced_row_multiplier(lambda, sg, &g, &g_l, &g_u, &row_norm, args);
+            let gate = exact.unwrap_or(projected).max(row.0);
+            (gate, projected, exact, row, sign)
+        };
+        let (pos, neg) = (judge(1), judge(-1));
+        let (gate, projected, exact, row, sign) = if pos.0 <= neg.0 { pos } else { neg };
+        stationarity = Some(projected);
+        stationarity_with_bound_multipliers = exact;
+        dual_sign = Some(sign);
+        constraint_complementarity = Some(row_complementarity(lambda, &g, &g_l, &g_u));
+        if duals_present {
+            misplaced_row = Some(row.0);
+            worst_misplaced_row = row.1.map(|(i, lower)| MisplacedMultiplier {
+                index: i,
+                name: name_at(&con_names, i, 'c'),
+                side: if lower { "lower" } else { "upper" },
+                z: lambda[i],
+                x: g[i],
+                bound: if lower { g_l[i] } else { g_u[i] },
+            });
         }
-        let gate = stationarity_with_bound_multipliers
-            .unwrap_or(best_resid)
-            .max(misplaced_bound_multiplier.unwrap_or(0.0));
-        optimal = Some(gate <= args.opt_tol);
+        // A point where the objective has no value is not a minimizer.
+        let objective_defined = objective.is_some_and(Number::is_finite);
+        optimal = Some(
+            objective_defined
+                && gate.max(misplaced_bound_multiplier.unwrap_or(0.0)) <= args.opt_tol,
+        );
     }
 
     // Verified = feasible (always required) AND, if --require-optimal,
@@ -743,6 +809,8 @@ fn evaluate(args: &VerifyArgs) -> Result<VerifyOutcome, String> {
         stationarity_with_bound_multipliers,
         misplaced_bound_multiplier,
         worst_misplaced,
+        misplaced_row_multiplier: misplaced_row,
+        worst_misplaced_row,
         optimal,
         discrete,
         integrality,
@@ -806,10 +874,11 @@ fn bound_projected_residual(
     let n = s.len();
     let mut dual_inf = 0.0_f64;
     for j in 0..n {
-        let fixed = lower_bound_present(x_l[j])
-            && upper_bound_present(x_u[j])
-            && (x_u[j] - x_l[j]).abs() <= 1e-12;
-        if fixed {
+        // `f64::max` drops a NaN, so it has to be caught here.
+        if s[j].is_nan() {
+            return Number::INFINITY;
+        }
+        if is_equality(x_l[j], x_u[j]) {
             continue;
         }
         let absorbable = |present: bool, bound: Number, gap: Number, z: Number| {
@@ -853,7 +922,11 @@ fn exact_dual_infeasibility(
     for (j, &s_j) in s.iter().enumerate() {
         let z = obj_sigma
             * (z_l_suf.get(j).copied().unwrap_or(0.0) + z_u_suf.get(j).copied().unwrap_or(0.0));
-        dual_inf = dual_inf.max((s_j - z).abs());
+        let r = (s_j - z).abs();
+        if r.is_nan() {
+            return Number::INFINITY;
+        }
+        dual_inf = dual_inf.max(r);
     }
     dual_inf
 }
@@ -905,21 +978,25 @@ fn carries_multiplier(
 /// The largest `|z|` the `.sol`'s suffixes put on a bound side that cannot
 /// carry a multiplier, and where (`(j, is_lower)`): a side the model does
 /// not declare, or a declared bound the point is not on by
-/// [`carries_multiplier`]. `0.0` and `None` when every multiplier is
-/// placed.
+/// [`carries_multiplier`]. A multiplier of the wrong sign belongs to the
+/// other side, so it is misplaced too: `z_L, z_U ≥ 0` in the minimization
+/// frame, and the suffixes carry `σ·z_L` and `−σ·z_U`. (On a fixed variable
+/// the two sides are one point and either sign is valid.) `0.0` and `None`
+/// when every multiplier is placed.
 ///
 /// [`exact_dual_infeasibility`] counts every suffix entry, so such a
 /// multiplier balances it as well as a real one would (gh#1202:
 /// `presolve=yes` on Vanderbei `qpnstair` once reported `z = 2.8e4` on a
 /// bound `7e-6` away, exact residual `2.5e-11`). Its size is the residual
 /// the exact check would have read without it, so it is gated against the
-/// same `opt_tol`. Magnitudes throughout: no sign convention is assumed.
+/// same `opt_tol`.
 fn misplaced_bound_multiplier(
     x: &[Number],
     x_l: &[Number],
     x_u: &[Number],
     z_l_suf: &[Number],
     z_u_suf: &[Number],
+    obj_sigma: Number,
     compl_tol: Number,
 ) -> (Number, Option<(usize, bool)>) {
     let mut worst = (0.0_f64, None);
@@ -936,10 +1013,15 @@ fn misplaced_bound_multiplier(
                 x_u[j] - x[j],
             ),
         ];
+        let fixed = is_equality(x_l[j], x_u[j]);
         for (z, lower, present, bound, gap) in sides {
-            // A NaN multiplier is misplaced wherever it is: every other
-            // check here, and `f64::max` in the exact residual, passes it.
-            if !z.is_nan() && (z == 0.0 || carries_multiplier(present, bound, gap, z, compl_tol)) {
+            let signed = if lower { obj_sigma * z } else { -obj_sigma * z };
+            // A NaN multiplier is misplaced wherever it is.
+            if !z.is_nan()
+                && (z == 0.0
+                    || ((fixed || signed > 0.0)
+                        && carries_multiplier(present, bound, gap, z, compl_tol)))
+            {
                 continue;
             }
             let m = if z.is_nan() {
@@ -950,6 +1032,72 @@ fn misplaced_bound_multiplier(
             if m > worst.0 {
                 worst = (m, Some((j, lower)));
             }
+        }
+    }
+    worst
+}
+
+/// Both sides declared and equal. An equality needs *both* bounds present
+/// (gh #403): `g_l = g_u = -5e20` is the one-sided `g <= -5e20`.
+fn is_equality(lo: Number, hi: Number) -> bool {
+    lower_bound_present(lo) && upper_bound_present(hi) && (hi - lo).abs() <= 1e-12
+}
+
+/// The row counterpart of [`misplaced_bound_multiplier`]: the largest
+/// `|λ_i|·‖∇g_i‖∞` among the constraint duals their row cannot carry, and
+/// where (`(i, is_lower)`).
+///
+/// In `L = f + sign·λᵀg` a positive `sign·λ_i` pushes the row down, so it
+/// belongs to the upper side, and a negative one to the lower. The side has to
+/// be declared and the point has to be on it: within the row's feasibility
+/// tolerance, or standing off it by `|λ_i|·gap ≤ --compl-tol` as an
+/// interior-point answer does. An equality carries either sign. A bound past
+/// the `1e19` threshold counts as absent, except when the row sits on the
+/// number the file wrote: the conic engine solves `xᵀx ≤ 1e20` as the real
+/// constraint it is, and its dual is then a real one.
+///
+/// Without this check a stationary point was all `--require-optimal` asked
+/// for, and a `.sol` can make any point stationary by choosing its duals:
+/// `λ = 1` on the inactive row of `min −x, x ≤ 1` certified `x = 0.5`, and the
+/// wrong sign on an active row certified a maximizer.
+///
+/// The measure is what the dual puts into the gradient, which is the residual
+/// left without it. Unlike `|λ_i|` it does not change when a row is rescaled,
+/// so it can be held against the same `opt_tol`.
+fn misplaced_row_multiplier(
+    lambda: &[Number],
+    sign: Number,
+    g: &[Number],
+    g_l: &[Number],
+    g_u: &[Number],
+    row_norm: &[Number],
+    args: &VerifyArgs,
+) -> (Number, Option<(usize, bool)>) {
+    let mut worst = (0.0_f64, None);
+    for (i, &l) in lambda.iter().enumerate() {
+        if l == 0.0 || (!l.is_nan() && is_equality(g_l[i], g_u[i])) {
+            continue;
+        }
+        let lower = sign * l < 0.0;
+        let (present, bound, gap) = if lower {
+            (lower_bound_present(g_l[i]), g_l[i], g[i] - g_l[i])
+        } else {
+            (upper_bound_present(g_u[i]), g_u[i], g_u[i] - g[i])
+        };
+        let on_bound =
+            bound.is_finite() && !judge_row(args, gap.abs(), row_magnitude(g[i], bound, bound));
+        let on_side = on_bound || (present && l.abs() * gap.max(0.0) <= args.compl_tol);
+        if on_side && !l.is_nan() {
+            continue;
+        }
+        let size = l.abs() * row_norm[i];
+        let size = if size.is_nan() {
+            Number::INFINITY
+        } else {
+            size
+        };
+        if size > worst.0 {
+            worst = (size, Some((i, lower)));
         }
     }
     worst
@@ -966,13 +1114,9 @@ fn misplaced_bound_multiplier(
 fn row_complementarity(lambda: &[Number], g: &[Number], g_l: &[Number], g_u: &[Number]) -> Number {
     let mut comp = 0.0_f64;
     for i in 0..lambda.len() {
-        // An equality needs *both* bounds present (gh #403): `g_l = g_u = -5e20`
-        // is the one-sided `g <= -5e20`, not an equality at `-5e20`, and
-        // skipping it here would drop a real complementarity term.
-        if lower_bound_present(g_l[i])
-            && upper_bound_present(g_u[i])
-            && (g_u[i] - g_l[i]).abs() <= 1e-12
-        {
+        // See [`is_equality`]: skipping a one-sided row here would drop a real
+        // complementarity term.
+        if is_equality(g_l[i], g_u[i]) {
             continue; // equality: multiplier is free, no complementarity
         }
         let dl = if lower_bound_present(g_l[i]) {
@@ -1017,7 +1161,7 @@ pub(crate) struct ParsedSol {
 
 /// Parse the ASCII AMPL `.sol` form pounce writes: a free-text banner, a
 /// blank line, `Options`, an option count + that many option words, the
-/// four-integer count block `<n_dual> <m> <n_primal> <n>`, then the dual
+/// four-integer count block (two pairs, duals then primals), then the dual
 /// block followed by the primal block, then an optional `objno` line and any
 /// number of suffix blocks.
 pub(crate) fn parse_sol(text: &str) -> Result<ParsedSol, String> {
@@ -1049,12 +1193,23 @@ pub(crate) fn parse_sol(text: &str) -> Result<ParsedSol, String> {
             .parse::<usize>()
             .map_err(|e| format!("malformed .sol: bad {what}: {e}"))
     };
-    let n_dual = next_usize(&mut toks, "dual count")?;
-    let _m = next_usize(&mut toks, "constraint count")?;
-    let n_primal = next_usize(&mut toks, "primal count")?;
-    let _n = next_usize(&mut toks, "variable count")?;
+    // Each dimension comes as a pair, the model's count and then the number of
+    // values written, which is all of them or none. Taking the smaller reads
+    // a file that has the pair the other way round as well.
+    let pair = [
+        next_usize(&mut toks, "constraint count")?,
+        next_usize(&mut toks, "dual count")?,
+    ];
+    let n_dual = pair[0].min(pair[1]);
+    let pair = [
+        next_usize(&mut toks, "variable count")?,
+        next_usize(&mut toks, "primal count")?,
+    ];
+    let n_primal = pair[0].min(pair[1]);
 
-    let mut lambda = Vec::with_capacity(n_dual);
+    // No buffer is sized from the counts: a corrupt one would abort here
+    // instead of reaching the "truncated block" error below.
+    let mut lambda = Vec::new();
     for k in 0..n_dual {
         let t = toks
             .next()
@@ -1064,7 +1219,7 @@ pub(crate) fn parse_sol(text: &str) -> Result<ParsedSol, String> {
                 .map_err(|e| format!("malformed .sol: bad dual {k}: {e}"))?,
         );
     }
-    let mut x = Vec::with_capacity(n_primal);
+    let mut x = Vec::new();
     for k in 0..n_primal {
         let t = toks
             .next()
@@ -1241,24 +1396,18 @@ fn print_report(args: &VerifyArgs, o: &VerifyOutcome) {
         if let Some(s) = o.stationarity_with_bound_multipliers {
             println!("    dual infeasibility (with z_L/z_U suffixes)   : {s:.3e}");
         }
-        if let Some(m) = o.misplaced_bound_multiplier {
-            match &o.worst_misplaced {
-                Some(w) if m > 0.0 => println!(
-                    "    misplaced bound multiplier (max |z|)         : {m:.3e}  \
-                     ({} {} side: z = {:.3e}, x = {:.6e}, bound = {})",
-                    w.name,
-                    w.side,
-                    w.z,
-                    w.x,
-                    if w.bound.abs() < 1e19 {
-                        format!("{:.6e}", w.bound)
-                    } else {
-                        "none".to_string()
-                    }
-                ),
-                _ => println!("    misplaced bound multiplier (max |z|)         : {m:.3e}"),
-            }
-        }
+        print_misplaced(
+            "misplaced bound multiplier (max |z|)         ",
+            ["z", "x"],
+            o.misplaced_bound_multiplier,
+            &o.worst_misplaced,
+        );
+        print_misplaced(
+            "misplaced constraint dual (max |λ|·‖∇g‖)     ",
+            ["λ", "g"],
+            o.misplaced_row_multiplier,
+            &o.worst_misplaced_row,
+        );
         // Two different residuals answer to "complementarity", and the row
         // one is NOT what a solver prints as `Complementarity` — label both
         // by what they range over so the numbers cannot be crossed (gh #516).
@@ -1302,6 +1451,18 @@ fn print_report(args: &VerifyArgs, o: &VerifyOutcome) {
                 );
             }
         }
+        let misplaced = o
+            .misplaced_row_multiplier
+            .unwrap_or(0.0)
+            .max(o.misplaced_bound_multiplier.unwrap_or(0.0));
+        if misplaced > o.opt_tol {
+            println!(
+                "  CAVEAT: a misplaced multiplier of {misplaced:.3e} exceeds --opt-tol {:.1e}; \
+                 VERIFIED here means FEASIBLE only, not optimal (pass --require-optimal to gate \
+                 on it).",
+                o.opt_tol
+            );
+        }
     }
     let verdict = if o.verified {
         "VERIFIED — solution is feasible for the canonical problem".to_string()
@@ -1326,6 +1487,27 @@ fn print_report(args: &VerifyArgs, o: &VerifyOutcome) {
         "REJECTED — feasible but not first-order optimal (--require-optimal)".to_string()
     };
     println!("  VERDICT: {verdict}");
+}
+
+fn print_misplaced(
+    label: &str,
+    [mult, at]: [&str; 2],
+    size: Option<Number>,
+    worst: &Option<MisplacedMultiplier>,
+) {
+    let Some(v) = size else { return };
+    match worst {
+        Some(w) => println!(
+            "    {label}: {v:.3e}  ({} {} side: {mult} = {:.3e}, {at} = {:.6e}, bound = {})",
+            w.name,
+            w.side,
+            w.z,
+            w.x,
+            w.declared_bound()
+                .map_or_else(|| "none".to_string(), |b| format!("{b:.6e}"))
+        ),
+        None => println!("    {label}: {v:.3e}"),
+    }
 }
 
 fn print_row(label: &str, v: Number, worst: &Option<RowReport>) {
@@ -1409,7 +1591,16 @@ fn receipt_json(args: &VerifyArgs, o: &VerifyOutcome) -> String {
                 "side": w.side,
                 "z": w.z,
                 "x": w.x,
-                "bound": if w.bound.is_finite() && w.bound.abs() < 1e19 { Some(w.bound) } else { None },
+                "bound": w.declared_bound(),
+            })),
+            "misplaced_row_multiplier": o.misplaced_row_multiplier,
+            "worst_misplaced_row_multiplier": o.worst_misplaced_row.as_ref().map(|w| json!({
+                "index": w.index,
+                "name": w.name,
+                "side": w.side,
+                "lambda": w.z,
+                "g": w.x,
+                "bound": w.declared_bound(),
             })),
             "bound_multipliers_present": o.bound_multipliers_present,
             // Deprecated alias, kept so a v1 consumer does not break. Its bare
@@ -1428,8 +1619,10 @@ fn receipt_json(args: &VerifyArgs, o: &VerifyOutcome) -> String {
                      otherwise, meaning not checked — not zero). When those suffixes are \
                      present, `stationarity_residual_with_bound_multipliers` is the exact, \
                      unprojected residual, and `misplaced_bound_multiplier` is the largest \
-                     |z| on a bound side that cannot carry one (not declared, or not active \
-                     at x); `--require-optimal` gates on both. \
+                     |z| on a bound side that cannot carry one (not declared, not active \
+                     at x, or of the other side's sign). `misplaced_row_multiplier` is the \
+                     same for the constraint duals, as the gradient contribution \
+                     |lambda_i|*max|grad g_i|. `--require-optimal` gates on all of them. \
                      `complementarity_residual` is a deprecated alias of \
                      `constraint_complementarity_residual`. Feasibility is the rigorous \
                      gate, and `optimal` is reported false for an infeasible point \
@@ -1748,6 +1941,37 @@ mod tests {
         assert_eq!(parsed.solve_result_num, Some(200));
     }
 
+    /// AMPL's library writes each count pair as the model's count, then the
+    /// number of values that follow. For a `.sol` with no duals that is
+    /// `m 0 n n`, which used to be read as `m` duals: the primal block was
+    /// taken for the duals and the file was called malformed.
+    #[test]
+    fn parse_sol_reads_ampl_count_order_when_duals_are_absent() {
+        for counts in ["3\n0\n2\n2", "0\n3\n2\n2"] {
+            let text = format!("msg\n\nOptions\n3\n1\n1\n0\n{counts}\n1.5\n-2\nobjno 0 0\n");
+            let parsed = parse_sol(&text).expect(counts);
+            assert!(parsed.lambda.is_empty(), "{counts}");
+            assert_eq!(parsed.x, vec![1.5, -2.0], "{counts}");
+            assert_eq!(parsed.solve_result_num, Some(0), "{counts}");
+        }
+    }
+
+    /// A corrupt count is an error message, not an aborted process: the value
+    /// buffers used to be sized from it before anything checked it.
+    #[test]
+    fn parse_sol_survives_an_absurd_count() {
+        for big in ["99999999999", "18446744073709551615"] {
+            for (counts, block) in [
+                (format!("{big}\n{big}\n1\n1"), "dual block"),
+                (format!("0\n0\n{big}\n{big}"), "primal block"),
+            ] {
+                let text = format!("msg\n\nOptions\n3\n1\n1\n0\n{counts}\n1.5\n");
+                let err = parse_sol(&text).expect_err(&counts);
+                assert!(err.contains(block), "{counts}: {err}");
+            }
+        }
+    }
+
     #[test]
     fn box_violation_basic() {
         // inside
@@ -1971,28 +2195,28 @@ mod tests {
         let inf_u = NLP_UPPER_BOUND_INF;
         // On the bound: placed, however large.
         assert_eq!(
-            misplaced_bound_multiplier(&[1.0], &[1.0], &[inf_u], &[1e9], &[0.0], 1e-4),
+            misplaced_bound_multiplier(&[1.0], &[1.0], &[inf_u], &[1e9], &[0.0], 1.0, 1e-4),
             (0.0, None)
         );
         // Off a declared bound by 8 with |z|·gap = 16: misplaced.
         assert_eq!(
-            misplaced_bound_multiplier(&[2.0], &[0.0], &[10.0], &[0.0], &[-2.0], 1e-4),
+            misplaced_bound_multiplier(&[2.0], &[0.0], &[10.0], &[0.0], &[-2.0], 1.0, 1e-4),
             (2.0, Some((0, false)))
         );
         // The same multiplier with no bound on that side at all.
         assert_eq!(
-            misplaced_bound_multiplier(&[2.0], &[inf_l], &[inf_u], &[0.0], &[-2.0], 1e-4),
+            misplaced_bound_multiplier(&[2.0], &[inf_l], &[inf_u], &[0.0], &[-2.0], 1.0, 1e-4),
             (2.0, Some((0, false)))
         );
         // A barrier stand-off: gap 2e-7 (off the bound by the 1e-8 test),
         // |z|·gap = 8e-7, within compl_tol 1e-4 but not 1e-7.
         let x = [1.0 - 2e-7];
         assert_eq!(
-            misplaced_bound_multiplier(&x, &[0.0], &[1.0], &[0.0], &[-4.0], 1e-4),
+            misplaced_bound_multiplier(&x, &[0.0], &[1.0], &[0.0], &[-4.0], 1.0, 1e-4),
             (0.0, None)
         );
         assert_eq!(
-            misplaced_bound_multiplier(&x, &[0.0], &[1.0], &[0.0], &[-4.0], 1e-7),
+            misplaced_bound_multiplier(&x, &[0.0], &[1.0], &[0.0], &[-4.0], 1.0, 1e-7),
             (4.0, Some((0, false)))
         );
         // A zero entry is never misplaced, and the largest of several wins.
@@ -2002,12 +2226,13 @@ mod tests {
             &[10.0, inf_u, 1.0],
             &[0.5, 3.0, 7.0],
             &[0.0, 0.0, 0.0],
+            1.0,
             1e-4,
         );
         assert_eq!((v, at), (3.0, Some((1, true))));
         // NaN is misplaced wherever it sits.
         let (v, at) =
-            misplaced_bound_multiplier(&[1.0], &[1.0], &[inf_u], &[Number::NAN], &[0.0], 1e-4);
+            misplaced_bound_multiplier(&[1.0], &[1.0], &[inf_u], &[Number::NAN], &[0.0], 1.0, 1e-4);
         assert!(v.is_infinite() && at == Some((0, true)));
     }
 
