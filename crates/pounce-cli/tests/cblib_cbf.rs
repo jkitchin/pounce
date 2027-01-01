@@ -100,3 +100,16 @@ fn psd_beside_exponential_known_optimum() {
     let want = (-1.0f64).exp();
     assert!((obj - want).abs() < 1e-8, "obj={obj}");
 }
+
+/// The same model with its off-diagonal entry above the diagonal, as CBLIB's
+/// `expdesign_*` files have theirs. The entry was dropped, which left `x0`
+/// unbounded below and the model without a minimizer.
+#[test]
+fn an_entry_above_the_diagonal_is_not_dropped() {
+    let upper = EXP_PSD.replace("0 0 1 0 1.0", "0 0 0 1 1.0");
+    assert_ne!(upper, EXP_PSD);
+    let (status, obj) = solve_instance(&upper);
+    assert_solved(status, "exp_psd_synthetic, upper triangle");
+    let want = (-1.0f64).exp();
+    assert!((obj - want).abs() < 1e-8, "obj={obj}");
+}

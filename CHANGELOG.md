@@ -80,9 +80,6 @@ changes.
   `Solved_To_Acceptable_Level`. On the others the mean went from 42 to 18. A model
   with an objective near `1e7` ends `optimal` too, where `tol` on its absolute
   duality gap was out of reach.
-- `pounce_cblib` read only one triangle of the PSD constraints of a CBF file. It
-  dropped the entries given in the other without a word, and reported a wrong
-  optimum, or `NumericalFailure` for all seven `expdesign_D_*` of CBLIB.
 - **PSD programs take fewer iterations, and some no longer stall.** The
   second-order correction was taken in coordinates that sent some models into
   cycles of hundreds of iterations; it is now taken in the scaled ones, as for
@@ -109,6 +106,12 @@ changes.
   Python gives no `lower_bound` then.
 - The documentation said that `pounce` reads `.cbf` files. `pounce_cblib` does,
   a separate binary in the container image and the source tree.
+- `pounce_cblib` no longer drops entries of a PSD constraint that a `.cbf` file
+  gives above the diagonal. All 21 CBLIB `expdesign` models do that: the 14
+  `_A` and `_E` ones were reported solved at a wrong objective (about 0 for
+  7.1766 on `expdesign_A_12_6`), and the seven `_D` ones failed. All are solved
+  now. An entry outside its matrix, or one given on both sides of the diagonal, is
+  an error.
 - `l1_exact_penalty_barrier=yes` (and `l1_fallback_on_restoration_failure=yes`)
   wrote the penalty's slack variables into the `.sol` file and the JSON report's
   `solution.x`: 14 values for a 4-variable model. AMPL and Pyomo read a `.sol` by

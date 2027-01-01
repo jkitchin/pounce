@@ -84,10 +84,14 @@ byte-identical objectives), taking the corpus to **83 pass · 22
 divergence), and the `expdesign_D_*` 0-iteration structural failures. Re-run the
 corpus after any conic-driver change to track the count.
 
-Since December 2026 the `expdesign_D_*` instances are solved: the reader had
-dropped one triangle of every PSD constraint. So are all 110 exp- and power-cone
-instances tried, without `2013_fir*` (`isil01` is infeasible), after a change that
-keeps the iterates near the central path (`dev-notes/hsde.md`, "Many blocks").
+The `expdesign_D_*` failures are resolved: they mix a PSD and exponential cones,
+which the driver refused until gh#1498. All 21 `expdesign_*` objectives from
+before the reader took entries above the diagonal are wrong, those of the 14
+that passed included; do not compare against them.
+
+All 110 exp- and power-cone instances tried, without `2013_fir*`, are solved since
+December 2026 (`isil01` is infeasible), after a change that keeps the iterates
+near the central path (`dev-notes/hsde.md`, "Many blocks").
 
 > Note: the raw solve report renders `QpStatus::NumericalFailure` as
 > `InternalError` (`pounce_cblib.rs:33`); classify on the stderr banner, not
