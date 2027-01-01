@@ -3443,7 +3443,7 @@ mod tests {
     fn a_solve_that_gives_the_minimizer_is_not_repeated() {
         let count = |prob: &PolyProblem, order: usize| {
             let mut solves = 0;
-            let r = sos_minimize(prob, Some(2), || {
+            let r = sos_minimize(prob, Some(order), || {
                 solves += 1;
                 backend()
             });
