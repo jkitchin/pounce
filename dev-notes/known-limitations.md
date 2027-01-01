@@ -663,57 +663,49 @@ the solver stop where the verdict demotes, or the reverse.
 
 ---
 
-## Convex IPM: iterations grow with the number of exponential cones
+## Convex IPM: a few exponential-cone models with a large objective take more iterations
 
-Found while adding PSD blocks to the non-symmetric driver (gh#1498); it does
-not need one.
+*Measured December 2026, after the change that made the iteration count
+independent of the number of exponential cones (`dev-notes/hsde.md`, "Many
+blocks").*
 
 ### What is wrong
 
-`hsde_nonsym.rs` takes more iterations the more exponential cones a model has.
-Late in the solve (residual under about `1e-5`) single exp
-blocks cap the step near `0.05`, each iteration a different one, because the
-step puts that block's `z` almost on the boundary of the dual cone. `max_step`
-tests exp and power blocks for membership only: nothing keeps `(s, z)` of a
-block near the central path. The answers are right; the solve is slow.
+With an objective near `1e8`, double precision has no digits left for a duality
+gap below `tol`. The solve then ends on the scale-relative residual, on the
+certificate of its point, or after 12 iterations without progress, and the polish
+finishes it. Until one of the three applies, steps of 0.01 to 0.1 can cost some
+iterations.
 
 ### How big
 
-Random analytic-center models, `min cᵀx − Σ log(aᵢᵀx + bᵢ)` with `‖x‖ ≤ 3`,
-iterations against Clarabel 0.11.1:
+112 geometric programs `min Σ exp(aᵢᵀu + bᵢ)` with `bᵢ` up to 18, 30 to 80 terms:
 
-| exp cones | models | mean | max | Clarabel mean | Clarabel max |
-|---|---|---|---|---|---|
-| 10 | 150 | 13.1 | 29 | 12.5 | 17 |
-| 20 | 91 | 19.3 | 45 | 13.4 | 17 |
-| 40 | 42 | 33.0 | 74 | 14.6 | 18 |
-| 80 | 11 | 54.5 | 97 | 15.6 | 19 |
+| | before | now |
+|---|---|---|
+| `Optimal` | 53 | 112 |
+| iterations, all | 5719 | 3730 |
+| iterations, median | 58.5 | 32 |
+| iterations, most | 79 | 67 |
 
-The log-det model of order 30 (one `Psd(60)`, 30 exp cones) takes 59 against
-10; of order 6, 12 and 20, 11, 18 and 12.
+Seven of the 53 take over 20% more than before, the worst 64 instead of 35
+(seed 14, 60 terms, 4 variables, size 9). Of the 84 CBLIB instances with such
+cones that were solved before, three do, by 2, 4 and 5 iterations; the mean went
+from 42 to 18.
 
 ### What was tried
 
-Iterations on log-det models of order 8, 16, 20 and 24:
-
-| change | 8 | 16 | 20 | 24 |
-|---|---|---|---|---|
-| none | 14 | 12 | 47 | 14 |
-| 0.95 of the way to the boundary on exp/power blocks too | 14 | 17 | 28 | 28 |
-| keep the second-order corrector on near convergence | 15 | 25 | 74 | 51 |
-| both | 19 | 31 | 33 | 73 |
-| block centrality `3/⟨F′(s), F*′(z)⟩ ≥ 0.01·μ` in the backtracking | 15 | 26 | 142 | 53 |
-
-None is a fix. Not tried: a corrector built for the endgame, separate primal
-and dual steps, or Clarabel's combination of a barrier test and a dual-only
-scaling as fallback.
+Only the three ways to end. Without the one on the certificate, seed 9 with 60
+terms and size 8 takes 100 iterations instead of 34. Without the one after 12
+iterations, seed 3 with 60 terms and size 9 took 274 instead of 38, and the worst
+above 100 instead of 64.
 
 ### How to tell whether a fix works
 
-The first table's mean stays near Clarabel's at 40 and 80 cones, with no CBLIB
-exp or power instance slower. It is a trajectory change for every exp and power
-model, and `scripts/sweep-fixtures.sh` has none, so an empty sweep says nothing
-about it.
+The table's last row falls and the first stays at 112. The models are those of
+`a_large_objective_stops_on_the_relative_residual`
+(`crates/pounce-convex/tests/nonsym_many_blocks.rs`), seeds 1 to 14 with
+(terms, variables) = (30, 8), (40, 5), (60, 4) and (80, 10), sizes 8 and 9.
 
 ---
 

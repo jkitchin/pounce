@@ -29,6 +29,7 @@
 //! alongside finite differences.
 
 use super::BarrierCone;
+use super::nonsym::{log_barrier_third, slope_one_to_two};
 
 /// The 3-dimensional power cone `K_α` and its degree-3 barrier.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -121,6 +122,103 @@ impl BarrierCone for PowerCone {
         out[3] = h_zx;
         out[4] = h_zy;
         out[5] = h_zz;
+    }
+
+    fn barrier_hess_solve(&self, point: &[f64], b: &[f64; 3]) -> [f64; 3] {
+        let (x, y, z) = (point[0], point[1], point[2]);
+        let (p, q) = (2.0 * self.alpha, 2.0 - 2.0 * self.alpha);
+        let a = self.a_term(y, z);
+        let psi = a - x * x;
+        let sum = a + x * x;
+        let theta = x * x / sum;
+        // Eliminating x leaves a 2×2 system in the relative steps (v_y/y, v_z/z).
+        let rx = x * (a / sum) * b[0];
+        let (ry, rz) = (y * b[1] + p * rx, z * b[2] + q * rx);
+        let k = a / psi;
+        let yy = k * p * (1.0 - p * theta);
+        let zz = k * q * (1.0 - q * theta);
+        let yz = -k * p * q * theta;
+        // The barrier's own log terms on y and z: (1−α) and α.
+        let (cy, cz) = (0.5 * q, 0.5 * p);
+        let det = k * (a / sum) * p * q + yy * cz + zz * cy + cy * cz;
+        let wy = ((zz + cz) * ry - yz * rz) / det;
+        let wz = ((yy + cy) * rz - yz * ry) / det;
+        [
+            0.5 * psi * (psi / sum) * b[0] + x * (a / sum) * (p * wy + q * wz),
+            y * wy,
+            z * wz,
+        ]
+    }
+
+    fn conjugate_point(&self, d: &[f64]) -> Option<[f64; 3]> {
+        let (al, om) = (self.alpha, 1.0 - self.alpha);
+        let (u, v, w) = (d[0], d[1], d[2]);
+        if !(v > 0.0 && w > 0.0) {
+            return None;
+        }
+        if u == 0.0 {
+            return Some([0.0, (1.0 + al) / v, (1.0 + om) / w]);
+        }
+        // With a = y^{2α}z^{2−2α} at the point, ∇F(p) = −d gives y and z from
+        // e = ψ/a and leaves one equation for τ = −log(1 − e), whose right side
+        // is twice the log of the dual bound over |u|.
+        let (cy, cz) = (0.5 * om / al, 0.5 * al / om);
+        let e_of = |t: f64| -(-t).exp_m1();
+        let delta = 2.0 * (al * (v / al).ln() + om * (w / om).ln() - u.abs().ln());
+        let t = slope_one_to_two(delta, |t| {
+            let e = e_of(t);
+            let value = t + 2.0 * al * (cy * e).ln_1p() + 2.0 * om * (cz * e).ln_1p();
+            let slope = 2.0 * al * cy / (1.0 + cy * e) + 2.0 * om * cz / (1.0 + cz * e);
+            (value, 1.0 + slope * (1.0 - e))
+        })?;
+        let e = e_of(t);
+        Some([
+            -2.0 * (-t).exp() / (e * u),
+            (2.0 * al + om * e) / (e * v),
+            (2.0 * om + al * e) / (e * w),
+        ])
+    }
+
+    fn barrier_third(&self, point: &[f64], u: &[f64; 3], v: &[f64; 3]) -> [f64; 3] {
+        let (al, om) = (self.alpha, 1.0 - self.alpha);
+        let (x, y, z) = (point[0], point[1], point[2]);
+        let a = self.a_term(y, z);
+        let grad = [-2.0 * x, 2.0 * al * a / y, 2.0 * om * a / z];
+        // Relative steps: every derivative of `a` is then `a` times a constant.
+        let rel = |w: &[f64; 3]| (w[1] / y, w[2] / z);
+        let (cyy, cyz, czz) = (
+            2.0 * al * (2.0 * al - 1.0),
+            4.0 * al * om,
+            2.0 * om * (2.0 * om - 1.0),
+        );
+        let hess = |w: &[f64; 3]| {
+            let (wy, wz) = rel(w);
+            [
+                -2.0 * w[0],
+                (cyy * wy + cyz * wz) * a / y,
+                (cyz * wy + czz * wz) * a / z,
+            ]
+        };
+        let ((uy, uz), (vy, vz)) = (rel(u), rel(v));
+        let (yy, yz, zz) = (uy * vy, uy * vz + uz * vy, uz * vz);
+        let third = [
+            0.0,
+            (cyy * (2.0 * al - 2.0) * yy + cyy * 2.0 * om * yz + cyz * (2.0 * om - 1.0) * zz) * a
+                / y,
+            (cyz * (2.0 * al - 1.0) * yy + czz * 2.0 * al * yz + czz * (2.0 * om - 2.0) * zz) * a
+                / z,
+        ];
+        log_barrier_third(
+            a - x * x,
+            &grad,
+            &hess(u),
+            &hess(v),
+            &third,
+            (om, al),
+            point,
+            u,
+            v,
+        )
     }
 
     fn in_primal_cone(&self, point: &[f64], tol: f64) -> bool {

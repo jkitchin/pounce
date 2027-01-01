@@ -67,6 +67,18 @@ pub trait BarrierCone {
     /// (`[ (0,0); (1,0),(1,1); … ]`, `dim·(dim+1)/2` values).
     fn barrier_hess_lower(&self, point: &[f64], out: &mut [f64]);
 
+    /// Solve `∇²f(p)·v = b` for a 3-D barrier. In closed form: the Hessian's
+    /// condition number grows like `1/ψ²` towards the boundary, and a
+    /// factorization of it is noise long before the solution is.
+    fn barrier_hess_solve(&self, point: &[f64], b: &[f64; 3]) -> [f64; 3];
+
+    /// The shadow point `−∇f*(d)` of a dual point: the `p ∈ int K` with
+    /// `∇f(p) = −d`, for a 3-D barrier. `None` unless `d ∈ int K*`.
+    fn conjugate_point(&self, d: &[f64]) -> Option<[f64; 3]>;
+
+    /// The third-order directional term `∇³f(p)[u, v]` of a 3-D barrier.
+    fn barrier_third(&self, point: &[f64], u: &[f64; 3], v: &[f64; 3]) -> [f64; 3];
+
     /// Whether `point` is in the strict interior of the primal cone, to a
     /// relative tolerance `tol`.
     fn in_primal_cone(&self, point: &[f64], tol: f64) -> bool;
@@ -75,11 +87,8 @@ pub trait BarrierCone {
     fn in_dual_cone(&self, point: &[f64], tol: f64) -> bool;
 
     /// A fixed strictly-interior reference point that lies in **both** the
-    /// primal cone `K` and the dual cone `K*` (writes `dim` values). It is
-    /// used (a) as the Newton start for the conjugate-gradient shadow iterate
-    /// and (b) as the self-dual starting iterate `s = z = e` for the
-    /// non-symmetric HSDE driver — both of which need a point interior to `K`
-    /// and `K*`.
+    /// primal cone `K` and the dual cone `K*` (writes `dim` values): the
+    /// starting iterate `s = z = e` of the non-symmetric HSDE driver.
     fn interior_reference(&self, out: &mut [f64]);
 }
 

@@ -73,6 +73,13 @@ changes.
   blocks; `x` and the objective were right). An infeasibility certificate could
   be outside the cone the same way. They are now filled in so that the block is
   positive semidefinite.
+- **Models with many exponential or power cones take far fewer iterations.** The
+  count grew with the number of cones: 13 on average with 10 of them and 54 with
+  80, on random analytic centers. Of 106 CBLIB instances with such cones all are
+  now solved; before, 6 took over 12 s and 15 ended at
+  `Solved_To_Acceptable_Level`. On the others the mean went from 42 to 18. A model
+  with an objective near `1e7` ends `optimal` too, where `tol` on its absolute
+  duality gap was out of reach.
 - `pounce_cblib` read only one triangle of the PSD constraints of a CBF file. It
   dropped the entries given in the other without a word, and reported a wrong
   optimum, or `NumericalFailure` for all seven `expdesign_D_*` of CBLIB.
