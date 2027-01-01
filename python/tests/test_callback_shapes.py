@@ -71,13 +71,9 @@ def test_a_callback_that_returns_something_else(name, what):
         "text": lambda v: "text",
     }[what]
     model = _model(name, wrap)
-    if name == "constraints" and what == "too many":
-        with pytest.raises(ValueError, match="bound has length 2, expected 3"):
-            pounce.preflight(model, np.ones(2), **_BOUNDS)
-    else:
-        report = pounce.preflight(model, np.ones(2), **_BOUNDS)
-        assert report.fatal and len(report.eval_errors) == 1
-        assert report.eval_errors[0].startswith(name)
+    report = pounce.preflight(model, np.ones(2), **_BOUNDS)
+    assert report.fatal and len(report.eval_errors) == 1
+    assert report.eval_errors[0].startswith(name)
     assert _solve(model)[1]["status_msg"] != "Solve_Succeeded"
 
 
