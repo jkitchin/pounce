@@ -279,6 +279,8 @@ changes.
   `mode="fix_relax"` released every active bound, `mode="path"` was wrong or
   failed on 7% of random steps, and `correct_step` panicked. All give the answers of the
   minimization of the negated objective.
+- `kkt_solve` no longer fails where the exact answer moves no variable, as for a force
+  on a variable that the equality constraints alone decide. 0.25.0 refused it.
 - The second derivatives of `x^y` in a `.nl` model are right where `y` is
   exactly 0. The mixed one, `1/x` there, was left out.
 - `pounce.preflight` reports a `constraints` callback that returns the wrong number
