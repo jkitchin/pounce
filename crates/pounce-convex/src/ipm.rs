@@ -1593,6 +1593,12 @@ fn settle_feasibility(
 /// It has to pass the tests every other ray does, and the problem has to have
 /// a feasible point. A verdict is returned unchanged.
 ///
+/// The direction looked for has `Pd = 0`. Where `P = LLᵀ` was rounded that can
+/// leave `d = 0` alone, its zero eigenvalue being `1e-17` by then, and a run goes
+/// on to `1e16` with no ray to show. Its own direction is the candidate there,
+/// under the same tests. An `Optimal` of such a run ([`optimum_runs_off`]) is
+/// asked about it too.
+///
 /// Where there is no ray and the direct driver failed, the embedding is asked
 /// whether a feasible point exists: that driver has no certificate that none
 /// does.
@@ -1613,15 +1619,20 @@ where
 {
     let stop = || crate::debug_stop::requested() || crate::deadline::expired();
     let boxed = |j: usize| prob.lb_of(j).abs().max(prob.ub_of(j).abs()) < crate::qp::BOUND_INF;
-    if !matches!(
-        sol.status,
-        QpStatus::NumericalFailure | QpStatus::IterationLimit | QpStatus::OptimalInaccurate
-    ) || stop()
+    let orthant = !cones.iter().any(|c| !matches!(c, ConeSpec::Nonneg(_)));
+    let ran_off = orthant && optimum_runs_off(prob, &sol, opts.tol);
+    if !ran_off
+        && !matches!(
+            sol.status,
+            QpStatus::NumericalFailure | QpStatus::IterationLimit | QpStatus::OptimalInaccurate
+        )
+        || stop()
         || (0..prob.n).all(boxed)
     {
         return sol;
     }
-    let ask_embedding = !opts.use_hsde && sol.status != QpStatus::OptimalInaccurate;
+    let ask_embedding =
+        !opts.use_hsde && !matches!(sol.status, QpStatus::OptimalInaccurate | QpStatus::Optimal);
     let Some(max_iter) = opts.iterations_left(sol.iters) else {
         return sol;
     };
@@ -1634,25 +1645,34 @@ where
         max_iter,
         ..*opts
     };
-    let ray = solve(&recession_system(prob), &opts, make_backend);
-    sol.iters += ray.iters;
     let verified = |d: &[f64]| {
         crate::certificate::recession_certificate(prob, cones, d).is_some_and(|c| c.verified)
     };
-    let ray = if cones.iter().any(|c| !matches!(c, ConeSpec::Nonneg(_))) {
-        // The rest is for an orthant, where the ray of a run that diverged is
-        // cleaned up. This one was solved for.
-        Some(ray.x).filter(|d| crate::active_set::flat_within(prob, d, RAY_ULPS) && verified(d))
-    } else {
-        let ray = if crate::active_set::recession_ray_certifies_within(prob, &ray.x, RAY_ULPS) {
-            Some(ray.x)
-        } else {
-            crate::active_set::recession_rescue(prob, &ray.x, None, make_backend)
-        };
-        ray.filter(|d| {
-            verified(d) && !crate::active_set::unclean_ray_verdict(prob, d, None, make_backend)
-        })
+    let certifies =
+        |d: &[f64]| crate::active_set::recession_ray_certifies_within(prob, d, RAY_ULPS);
+    let clean = |d: &[f64], make_backend: &mut F| {
+        verified(d) && !crate::active_set::unclean_ray_verdict(prob, d, None, make_backend)
     };
+    let mut ray = None;
+    if !ran_off {
+        let found = solve(&recession_system(prob), &opts, make_backend);
+        sol.iters += found.iters;
+        ray = if !orthant {
+            // The rest is for an orthant, where the ray of a run that diverged is
+            // cleaned up. This one was solved for.
+            Some(found.x)
+                .filter(|d| crate::active_set::flat_within(prob, d, RAY_ULPS) && verified(d))
+        } else if certifies(&found.x) {
+            Some(found.x)
+        } else {
+            crate::active_set::recession_rescue(prob, &found.x, None, make_backend)
+        };
+    }
+    if orthant {
+        ray = ray
+            .filter(|d| clean(d, make_backend))
+            .or_else(|| Some(sol.x.clone()).filter(|d| certifies(d) && clean(d, make_backend)));
+    }
     tracing::debug!(status = ?sol.status, found = ray.is_some(), "convex: looked for a ray");
     if (ray.is_some() || ask_embedding)
         && !stop()
@@ -1682,6 +1702,19 @@ where
     crate::hsde_scalars::set(before);
     crate::sigma_verdict::note_demotion(demoted && sol.status == QpStatus::OptimalInaccurate);
     sol
+}
+
+/// Whether `sol` is an `Optimal` only because its point is so far out that its
+/// residual is all rounding, in a direction that is a ray by the tests of one.
+///
+/// [`demote_optimum_above_tol`] reads a residual above the rounding error of
+/// evaluating it. At `x ~ 1e16` that error is larger than `c` itself, so
+/// `Px + c ≈ 0` holds of any point there.
+fn optimum_runs_off(prob: &QpProblem, sol: &QpSolution, tol: f64) -> bool {
+    sol.status == QpStatus::Optimal
+        && crate::active_set::recession_ray_certifies_within(prob, &sol.x, RAY_ULPS)
+        && sol.kkt_residuals(prob).dual_infeasibility > tol
+        && !multipliers_rule_out_a_ray(prob, sol)
 }
 
 /// Rounding errors per entry of `P` that a ray's curvature may be made of. An
@@ -2500,7 +2533,8 @@ where
     F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
 {
     let sol = solve_qp_ipm_warm_leg(prob, opts, warm, make_backend);
-    if warm_needs_cold(&sol) {
+    let ran_off = !crate::deadline::expired() && optimum_runs_off(prob, &sol, opts.tol);
+    if warm_needs_cold(&sol) || ran_off {
         let cold = solve_qp_ipm(prob, opts, &mut *make_backend);
         merge_warm_cold(sol, cold)
     } else {
@@ -6649,6 +6683,16 @@ fn run_ipm(
 /// [`QpStatus::NumericalFailure`] rather than silently producing a wrong
 /// answer; use the one-shot [`solve_qp_ipm`] for heterogeneous problems.
 ///
+/// The captured factor serves the direct driver, which is fast on a
+/// well-behaved instance and has none of [`solve_qp_ipm`]'s fallbacks. An
+/// optimum whose KKT error is within `tol` and a proof of infeasibility stand.
+/// Anything else is solved again by [`solve_qp_ipm`], from scratch, and `iters`
+/// counts both solves: no verdict, an `Optimal` above `tol` (how the far-off
+/// iterate of an unbounded problem looks), and `DualInfeasible`, whose ray the
+/// direct driver does not test as hard as [`solve_qp_ipm`] does (a start far
+/// out along an unbounded face of optima passes for one). So a start that does
+/// not help costs time only.
+///
 /// The handle always factors the full bound-expanded system and ignores
 /// [`QpOptions::kkt_row_elim`] (gh#1243). Which bound rows the elimination
 /// folds depends on the bound *values*: a fixed or sub-tolerance box keeps
@@ -6668,6 +6712,8 @@ pub struct QpFactorization {
     n: usize,
     airn: Vec<Index>,
     ajcn: Vec<Index>,
+    /// For the full solve behind an answer that does not hold.
+    make_backend: Box<dyn FnMut() -> Box<dyn SparseSymLinearSolverInterface>>,
 }
 
 impl QpFactorization {
@@ -6676,7 +6722,7 @@ impl QpFactorization {
     /// structurally singular KKT system).
     pub fn build<F>(base: &QpProblem, opts: &QpOptions, mut make_backend: F) -> Option<Self>
     where
-        F: FnMut() -> Box<dyn SparseSymLinearSolverInterface>,
+        F: FnMut() -> Box<dyn SparseSymLinearSolverInterface> + 'static,
     {
         let expanded = if base.has_bounds() {
             expand_bounds(base).0
@@ -6685,18 +6731,19 @@ impl QpFactorization {
         };
         let cone = CompositeCone::single_nonneg(expanded.m_ineq());
         // The full system, whatever the caller asked for: see the type docs.
-        let opts = QpOptions {
+        let full = QpOptions {
             kkt_row_elim: false,
             ..*opts
         };
-        let (kkt, fact) = build_factorization(&expanded, &cone, &opts, &mut make_backend).ok()?;
+        let (kkt, fact) = build_factorization(&expanded, &cone, &full, &mut make_backend).ok()?;
         Some(QpFactorization {
             airn: kkt.airn,
             ajcn: kkt.ajcn,
             n: base.n,
             fact,
             cone,
-            opts,
+            opts: *opts,
+            make_backend: Box::new(make_backend),
         })
     }
 
@@ -6704,14 +6751,7 @@ impl QpFactorization {
     /// share the captured structure (see the type docs); otherwise a
     /// `NumericalFailure` solution is returned.
     pub fn solve(&mut self, prob: &QpProblem) -> QpSolution {
-        crate::deadline::with_deadline(self.opts.time_limit, || {
-            let sol = self.solve_scoped(prob, None);
-            if crate::deadline::expired() {
-                mark_timed_out(sol)
-            } else {
-                sol
-            }
-        })
+        self.solve_from(prob, None)
     }
 
     /// Solve `prob` reusing the captured symbolic factor **and** warm
@@ -6720,23 +6760,60 @@ impl QpFactorization {
     /// and the interior-point iteration is seeded from the warm point (see
     /// [`QpWarmStart`]). Same structure requirement as [`Self::solve`].
     pub fn solve_warm(&mut self, prob: &QpProblem, warm: &QpWarmStart) -> QpSolution {
-        crate::deadline::with_deadline(self.opts.time_limit, || self.solve_warm_scoped(prob, warm))
+        self.solve_from(prob, Some(warm))
     }
 
-    fn solve_warm_scoped(&mut self, prob: &QpProblem, warm: &QpWarmStart) -> QpSolution {
-        let sol = self.solve_scoped(prob, Some(warm));
-        if crate::deadline::expired() {
-            mark_timed_out(sol)
-        } else {
-            sol
+    fn solve_from(&mut self, prob: &QpProblem, warm: Option<&QpWarmStart>) -> QpSolution {
+        let limit = self.opts.time_limit;
+        crate::deadline::with_deadline(limit, || {
+            let sol = match self.solve_on_factor(prob, warm) {
+                Some(sol) => self.stand_behind(prob, sol),
+                None => pattern_mismatch(prob),
+            };
+            if crate::deadline::expired() {
+                mark_timed_out(sol)
+            } else {
+                sol
+            }
+        })
+    }
+
+    /// `sol` if it is a verdict the direct driver can be trusted with (see the
+    /// type docs), else what [`solve_qp_ipm`] finds.
+    fn stand_behind(&mut self, prob: &QpProblem, sol: QpSolution) -> QpSolution {
+        // Judged whichever driver the caller prefers: the direct one is what
+        // ran, and nothing was equilibrated.
+        let judge = QpOptions {
+            use_hsde: true,
+            ..self.opts
+        };
+        let sol = demote_optimum_above_tol(prob, finite_or_failed(prob, sol), &judge);
+        let stands = match sol.status {
+            QpStatus::Optimal => !optimum_runs_off(prob, &sol, self.opts.tol),
+            QpStatus::PrimalInfeasible => true,
+            _ => false,
+        };
+        if stands || crate::deadline::expired() {
+            return sol;
         }
+        let full = solve_qp_ipm(prob, &self.opts, &mut *self.make_backend);
+        merge_warm_cold(sol, full)
     }
 
     /// Solve in the problem's natural units, which leave its sparsity pattern
-    /// alone.
-    fn solve_scoped(&mut self, prob: &QpProblem, warm: Option<&QpWarmStart>) -> QpSolution {
-        let opts = self.opts;
-        in_natural_units(prob, &[], &opts, |prob, opts, units| {
+    /// alone. `None` when that pattern is not the captured one.
+    fn solve_on_factor(
+        &mut self,
+        prob: &QpProblem,
+        warm: Option<&QpWarmStart>,
+    ) -> Option<QpSolution> {
+        // The full system, whatever the caller asked for: see the type docs.
+        let opts = QpOptions {
+            kkt_row_elim: false,
+            ..self.opts
+        };
+        let mut ran = false;
+        let sol = in_natural_units(prob, &[], &opts, |prob, opts, units| {
             let warm = warm.map(|w| units.map_or_else(|| w.clone(), |u| u.scale_warm_start(w)));
             let warm = warm.map(|w| {
                 let z = if prob.has_bounds() {
@@ -6747,8 +6824,31 @@ impl QpFactorization {
                 };
                 WarmStart { x: w.x, y: w.y, z }
             });
-            self.solve_inner(prob, opts, warm.as_ref())
-        })
+            let sol = self.solve_inner(prob, opts, warm.as_ref());
+            ran |= sol.is_some();
+            sol.unwrap_or_else(|| pattern_mismatch(prob))
+        });
+        // Rows that hold nothing but rounding are cleared on the way in, so a
+        // problem can have the captured pattern and not reach the factor.
+        (ran || self.captured(prob)).then_some(sol)
+    }
+
+    /// The KKT structure of a bound-expanded problem, if its pattern is the
+    /// captured one exactly (same nnz, same row/col indices).
+    fn matching_kkt(&self, expanded: &QpProblem) -> Option<KktStructure> {
+        // The pattern is built around the captured cone, one entry per row.
+        if expanded.n != self.n || expanded.m_ineq() != self.cone.dim() {
+            return None;
+        }
+        let kkt = KktStructure::build(expanded, &self.cone, self.opts.reg, false);
+        (kkt.fact_dim as Index == self.fact.dim() && kkt.airn == self.airn && kkt.ajcn == self.ajcn)
+            .then_some(kkt)
+    }
+
+    fn captured(&self, prob: &QpProblem) -> bool {
+        let expanded = prob.has_bounds().then(|| expand_bounds(prob).0);
+        self.matching_kkt(expanded.as_ref().unwrap_or(prob))
+            .is_some()
     }
 
     fn solve_inner(
@@ -6756,30 +6856,13 @@ impl QpFactorization {
         prob: &QpProblem,
         opts: &QpOptions,
         warm: Option<&WarmStart>,
-    ) -> QpSolution {
+    ) -> Option<QpSolution> {
         let (expanded, bound_rows) = if prob.has_bounds() {
             expand_bounds(prob)
         } else {
             (prob.clone(), Vec::new())
         };
-        let mismatch = || {
-            let (y, z) = (vec![0.0; prob.m_eq()], vec![0.0; prob.m_ineq()]);
-            failed_solution(prob, vec![0.0; prob.n], y, z, 0)
-        };
-        // The pattern is built around the captured cone, one entry per row.
-        if expanded.m_ineq() != self.cone.dim() {
-            return mismatch();
-        }
-        // Rebuild this instance's pattern and require it to match the
-        // captured one exactly (same nnz, same row/col indices).
-        let kkt = KktStructure::build(&expanded, &self.cone, opts.reg, opts.kkt_row_elim);
-        if prob.n != self.n
-            || kkt.fact_dim as Index != self.fact.dim()
-            || kkt.airn != self.airn
-            || kkt.ajcn != self.ajcn
-        {
-            return mismatch();
-        }
+        let kkt = self.matching_kkt(&expanded)?;
         // Reuse the live factorization (it carries the symbolic analysis;
         // `run_ipm` refactors numerically per iteration). The same factor
         // object is reused across solves, so the AMD ordering / symbolic
@@ -6804,8 +6887,14 @@ impl QpFactorization {
             run_ipm(&twin, &self.cone, opts, &kkt, &mut self.fact, None, None)
         });
         sol.iters += spent;
-        split_bound_duals(prob, &bound_rows, sol)
+        Some(split_bound_duals(prob, &bound_rows, sol))
     }
+}
+
+/// What [`QpFactorization`] returns for a problem of another structure.
+fn pattern_mismatch(prob: &QpProblem) -> QpSolution {
+    let (y, z) = (vec![0.0; prob.m_eq()], vec![0.0; prob.m_ineq()]);
+    failed_solution(prob, vec![0.0; prob.n], y, z, 0)
 }
 
 /// Whether the cone specs partition exactly `m_ineq` inequality rows — the

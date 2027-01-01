@@ -19,10 +19,10 @@
 //! <nopts>                     (int — number of integer option-words to follow)
 //! <opt0>                      (... nopts lines)
 //! ...
-//! <n_dual>                    (number of dual values written below)
 //! <m>                         (constraint count)
-//! <n_primal>                  (number of primal values written below)
+//! <n_dual>                    (number of dual values written below)
 //! <n>                         (variable count)
+//! <n_primal>                  (number of primal values written below)
 //! <lambda[0]>                 (... n_dual lines, dual values)
 //! ...
 //! <x[0]>                      (... n_primal lines, primal values)
@@ -183,7 +183,7 @@ pub fn format_sol_with_options(payload: &SolutionFile<'_>, ampl_options: &[i64])
     }
 
     // Count block: the canonical AMPL four-integer form
-    //   <n_dual_written> <n_con> <n_primal_written> <n_var>
+    //   <n_con> <n_dual_written> <n_var> <n_primal_written>
     // The "written" counts tell the reader how many value lines to
     // consume; the bare counts are matched against the originating
     // `.nl`. We write every dual and primal, so the pairs collapse to

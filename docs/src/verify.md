@@ -63,6 +63,8 @@ pounce verify — independent solution check
     dual infeasibility (with z_L/z_U suffixes)   : 6.248e-14
     constraint complementarity (rows, |λ|·slack) : 0.000e0
     bound complementarity (vars, |z|·slack)      : 9.091e-10
+    misplaced bound multiplier (max |z|)         : 0.000e0
+    misplaced constraint dual (max |λ|·‖∇g‖)     : 0.000e0
 
   VERDICT: VERIFIED — solution is feasible for the canonical problem
 ```
@@ -70,7 +72,7 @@ pounce verify — independent solution check
 | Exit code | Meaning |
 |---|---|
 | `0` | `VERIFIED` — every violation within tolerance |
-| `20` | `REJECTED` — a constraint or bound violation exceeds tolerance, a declared integer column is fractional (`not integer-feasible`), or, with `--require-optimal`, the stationarity residual exceeds `--opt-tol` or a bound multiplier sits where it cannot (below) |
+| `20` | `REJECTED` — a constraint or bound violation exceeds tolerance, a declared integer column is fractional (`not integer-feasible`), or, with `--require-optimal`, the stationarity residual exceeds `--opt-tol`, a multiplier sits where it cannot (below) or the objective has no finite value |
 | `2` | usage / I/O error (missing file, malformed `.sol`, dimension mismatch) |
 
 A consumer (CI step, agent harness, Makefile) gates on the exit code.
@@ -83,7 +85,7 @@ A consumer (CI step, agent harness, Makefile) gates on the exit code.
 | `--abs-feas-tol <t>` | — | judge every row by the plain absolute test `|violation| <= t`, replacing the relative test above (gh#987) |
 | `--opt-tol <t>` | `1e-6` | stationarity tolerance for the optimality check |
 | `--compl-tol <t>` | `1e-4` | the largest unscaled `|z|·gap` at which a bound still carries its multiplier `z` — the solver's own `compl_inf_tol`. One rule for bound activity everywhere `verify` needs it: the bound-projected residual and the misplaced-multiplier check (below) |
-| `--require-optimal` | off | also fail (exit 20) if the KKT stationarity residual exceeds `--opt-tol` — the exact one when the `.sol` carries bound multipliers, otherwise the bound-projected one — or if a bound multiplier larger than `--opt-tol` is misplaced (below) |
+| `--require-optimal` | off | also fail (exit 20) if the KKT stationarity residual exceeds `--opt-tol` — the exact one when the `.sol` carries bound multipliers, otherwise the bound-projected one — or if a bound multiplier or constraint dual larger than `--opt-tol` is misplaced (below), or the objective is not finite at the point |
 | `--json-output <path>` | — | write a JSON verification receipt |
 
 ### Integer variables
@@ -106,8 +108,8 @@ carries an `integrality` object either way, with `binary`, `integer` and
 `nonlinear` counts.
 
 When a feasible point is `VERIFIED` but its dual infeasibility / stationarity
-residual exceeds `--opt-tol`, a `CAVEAT` line says the verdict means
-*feasible only*; pass `--require-optimal` to gate on it.
+residual or a misplaced multiplier exceeds `--opt-tol`, a `CAVEAT` line says the
+verdict means *feasible only*; pass `--require-optimal` to gate on it.
 
 ### Feasibility is the gate; optimality is reported
 
@@ -120,8 +122,8 @@ stationarity residual** (the bound-projected "dual infeasibility": the part
 of `∇f + Jᵀλ` that a valid sign-constrained bound multiplier cannot absorb)
 and the complementarity residuals below. These are *informational* unless
 you pass `--require-optimal`. The AMPL dual-sign convention can differ from
-pounce's, so `verify` computes the residual for both signs and reports the
-better one plus the sign it used.
+pounce's, so `verify` judges the duals with both signs, by everything
+`--require-optimal` looks at, and reports the better one plus the sign it used.
 
 ### The two complementarity residuals
 
@@ -169,10 +171,24 @@ model **does not declare**, balances it exactly as a real one would: given
 largest `|z|` on a side that cannot carry one, and where it is. A side carries
 its multiplier when the point is on the bound to `1e-8·(1 + |bound|)`, or
 stands off it by no more than an interior-point solution does,
-`|z|·gap ≤ --compl-tol`. `--require-optimal` rejects a misplaced multiplier
+`|z|·gap ≤ --compl-tol`. The sign counts too: minimizing, `ipopt_zL_out` is
+nonnegative and `ipopt_zU_out` nonpositive (the other way round when
+maximizing), except on a fixed variable. `--require-optimal` rejects a misplaced multiplier
 larger than `--opt-tol`, since dropping it would leave that much residual.
 (gh#1202: the rolled-back `presolve=yes` duals of Vanderbei `qpnstair`
 carried `z_U = 2.8e4` on a variable with no upper bound, and passed.)
+
+### The constraint duals have to fit their rows
+
+The same goes for the constraint duals. Any point is stationary for *some*
+duals, so a stationary point is an optimum only if each dual is one its row can
+carry: `λ = 1` on the inactive row of `min −x, x ≤ 1` makes `x = 0.5`
+stationary. `verify` reports the **misplaced constraint dual**: the largest
+`|λ_i|·‖∇g_i‖∞` (what the dual puts into the gradient) on a side that the row
+does not declare, that the point is not on, or that belongs to the other sign.
+A row is on its side when it holds it within `--feas-tol`, or stands off it by
+`|λ_i|·gap ≤ --compl-tol`; an equality carries a dual of either sign.
+`--require-optimal` rejects one larger than `--opt-tol`.
 
 ## The JSON receipt
 
@@ -203,6 +219,8 @@ both inputs by SHA-256** — so a downstream consumer can confirm exactly
     "bound_complementarity_residual": 9.1e-10,
     "misplaced_bound_multiplier": 0.0,
     "worst_misplaced_bound_multiplier": null,
+    "misplaced_row_multiplier": 0.0,
+    "worst_misplaced_row_multiplier": null,
     "bound_multipliers_present": true,
     "complementarity_residual": 0.0,
     "optimal": true, "note": "…"
@@ -215,6 +233,9 @@ both inputs by SHA-256** — so a downstream consumer can confirm exactly
 `worst_misplaced_bound_multiplier` names the variable, `side`, suffix value
 `z`, `x` and `bound` (`null` for a side the model does not declare) when
 `misplaced_bound_multiplier` is nonzero, and is `null` otherwise.
+`worst_misplaced_row_multiplier` does the same for `misplaced_row_multiplier`,
+with the constraint's `index` and `name`, `side`, dual `lambda`, value `g` and
+`bound`; both are `null` when the `.sol` carries no duals.
 
 `bound_complementarity_residual`, `misplaced_bound_multiplier` and
 `stationarity_residual_with_bound_multipliers` are `null` when the `.sol`
