@@ -37,11 +37,12 @@ python3 benchmarks/cblib/run_cblib.py --dir /path/to/cblib   # more instances
 ```
 
 `--dir` points at a folder of additional `.cbf` files — e.g. a local CBLIB
-checkout. The reader supports the cone kinds `F`/`L=`/`L+`/`L-`/`EXP`/`Q`
-and the 3-D power cone (`POWCONES` / `@k:POW`); instances using PSD
-(`DCOORD`), rotated SOC (`QR`), or dual power cones are skipped with a
-clear error. The large power-cone instances (`2013_fir*`, ~120 MB) are not
-vendored; fetch them into a `--dir` to include them.
+checkout. The reader supports the cone kinds `F`/`L=`/`L+`/`L-`/`EXP`/`Q`,
+the 3-D power cone (`POWCONES` / `@k:POW`) and PSD constraints (`PSDCON`);
+instances using PSD variables (`PSDVAR`), rotated SOC (`QR`) or dual power
+cones are skipped with a clear error. The large power-cone instances
+(`2013_fir*`, ~120 MB) are not vendored; fetch them into a `--dir` to include
+them.
 
 The underlying `pounce_cblib <file.cbf> --json-output <out>` emits a full
 `pounce.solve-report/v1` JSON (the same schema the `.nl` path writes, with
@@ -82,6 +83,9 @@ byte-identical objectives), taking the corpus to **83 pass · 22
 (would need a composite pres/dres/mu criterion), `slay06h`/`slay06m` (true
 divergence), and the `expdesign_D_*` 0-iteration structural failures. Re-run the
 corpus after any conic-driver change to track the count.
+
+Since December 2026 the `expdesign_D_*` instances are solved: the reader had
+dropped one triangle of every PSD constraint.
 
 > Note: the raw solve report renders `QpStatus::NumericalFailure` as
 > `InternalError` (`pounce_cblib.rs:33`); classify on the stderr banner, not

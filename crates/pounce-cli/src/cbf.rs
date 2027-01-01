@@ -47,7 +47,7 @@ pub struct ConeDecl {
 
 /// The CBF cone kinds this reader supports (`F`/`L=`/`L+`/`L-`/`EXP`/`Q`,
 /// plus the 3-D power cone `@k:POW` resolved against `POWCONES`). Unsupported
-/// kinds (PSD `DCOORD`, the rotated SOC `QR`, dual power cones) are rejected
+/// kinds (the rotated SOC `QR`, dual power cones) are rejected
 /// at parse time with a clear error rather than silently mis-handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConeKind {
@@ -107,7 +107,7 @@ pub struct CbfModel {
     /// matrix.
     pub psdcon_dims: Vec<usize>,
     /// `HCOORD` entries `(con, var, i, j, val)`: `H_{con,var}[i][j] = val`
-    /// (lower triangle, `i ≥ j`) — the coefficient of scalar variable `var`
+    /// (lower triangle, `i ≥ j`, whichever the file wrote) — the coefficient of scalar variable `var`
     /// on entry `(i,j)` of PSD constraint `con`.
     pub hcoord: Vec<(usize, usize, usize, usize, f64)>,
     /// `DCOORD` entries `(con, i, j, val)`: `D_con[i][j] = val` (lower
@@ -442,6 +442,16 @@ pub fn parse(text: &str) -> Result<CbfModel, CbfError> {
     if !seen_var {
         return Err(CbfError::Malformed("no VAR section".into()));
     }
+    to_lower_triangle(
+        "HCOORD",
+        &psdcon_dims,
+        hcoord.iter_mut().map(|e| (e.0, e.1, &mut e.2, &mut e.3)),
+    )?;
+    to_lower_triangle(
+        "DCOORD",
+        &psdcon_dims,
+        dcoord.iter_mut().map(|e| (e.0, 0, &mut e.1, &mut e.2)),
+    )?;
 
     Ok(CbfModel {
         minimize,
@@ -457,6 +467,37 @@ pub fn parse(text: &str) -> Result<CbfModel, CbfError> {
         hcoord,
         dcoord,
     })
+}
+
+/// Move the entries `(con, var, i, j)` of a list of symmetric matrices to the
+/// lower triangle.
+///
+/// `(i, j)` and `(j, i)` are one position of a symmetric matrix, and a file may
+/// name it either way: CBLIB's instances write the upper triangle, the format's
+/// own examples the lower one. Writing a position twice, transposed or not, is
+/// an error in the format, and so is one outside the matrix.
+fn to_lower_triangle<'a>(
+    what: &str,
+    dims: &[usize],
+    entries: impl Iterator<Item = (usize, usize, &'a mut usize, &'a mut usize)>,
+) -> Result<(), CbfError> {
+    let mut seen = std::collections::HashSet::new();
+    for (con, var, i, j) in entries {
+        if dims.get(con).is_none_or(|&n| *i >= n || *j >= n) {
+            return Err(CbfError::Malformed(format!(
+                "{what} entry ({i}, {j}) is outside PSD constraint {con}"
+            )));
+        }
+        if *i < *j {
+            std::mem::swap(i, j);
+        }
+        if !seen.insert((con, var, *i, *j)) {
+            return Err(CbfError::Malformed(format!(
+                "{what} writes entry ({i}, {j}) of PSD constraint {con} twice"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl CbfModel {
@@ -848,6 +889,36 @@ DCOORD
         assert_eq!(m.psdcon_dims, vec![2]);
         assert_eq!(m.hcoord.len(), 2);
         assert_eq!(m.dcoord.len(), 2);
+    }
+
+    /// CBLIB writes the upper triangle, and those entries used to be dropped.
+    #[test]
+    fn either_triangle_of_a_psd_constraint_is_the_same_model() {
+        let with = |h: &str, d: &str| {
+            let t = TINY_SDP.replace("HCOORD\n2\n", &format!("HCOORD\n3\n{h}\n"));
+            parse(&t.replace("DCOORD\n2\n", &format!("DCOORD\n3\n{d}\n")))
+        };
+        let rows = |m: CbfModel| {
+            let p = m.to_conic().unwrap().prob;
+            let g: Vec<_> = p.g.iter().map(|t| (t.row, t.col, t.val)).collect();
+            (g, p.h)
+        };
+        let lower = rows(with("0 0 1 0 3.0", "0 1 0 7.0").unwrap());
+        assert_eq!(lower.1[1], 7.0 * std::f64::consts::SQRT_2);
+        assert_eq!(
+            lower,
+            rows(with("0 0 0 1 3.0", "0 0 1 7.0").unwrap()),
+            "the upper triangle must give the same rows"
+        );
+        for (h, d) in [
+            ("0 0 0 2 3.0", "0 1 0 7.0"), // outside a 2x2 matrix
+            ("1 0 1 0 3.0", "0 1 0 7.0"), // no such constraint
+            ("0 0 1 1 3.0", "0 1 0 7.0"), // same position twice
+        ] {
+            assert!(matches!(with(h, d), Err(CbfError::Malformed(_))), "{h}");
+        }
+        let both = TINY_SDP.replace("DCOORD\n2\n", "DCOORD\n4\n0 1 0 7.0\n0 0 1 7.0\n");
+        assert!(matches!(parse(&both), Err(CbfError::Malformed(_))));
     }
 
     #[test]

@@ -73,6 +73,9 @@ changes.
   blocks; `x` and the objective were right). An infeasibility certificate could
   be outside the cone the same way. They are now filled in so that the block is
   positive semidefinite.
+- `pounce_cblib` read only one triangle of the PSD constraints of a CBF file. It
+  dropped the entries given in the other without a word, and reported a wrong
+  optimum, or `NumericalFailure` for all seven `expdesign_D_*` of CBLIB.
 - **PSD programs take fewer iterations, and some no longer stall.** The
   second-order correction was taken in coordinates that sent some models into
   cycles of hundreds of iterations; it is now taken in the scaled ones, as for
