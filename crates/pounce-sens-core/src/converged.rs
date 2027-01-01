@@ -798,6 +798,9 @@ impl<'a, E: BarrierIterate + ?Sized> ConvergedSolve<'a, E> {
     /// `max_iter` caps the breakpoints crossed. It is in practice a
     /// budget on factorizations, since a pin is a back-solve against
     /// the held factor while a release re-factors.
+    ///
+    /// An error where no point satisfies the linearized constraints and
+    /// the bounds past some fraction of the perturbation.
     pub fn parametric_step_path(
         &self,
         pin_constraint_indices: &[Index],

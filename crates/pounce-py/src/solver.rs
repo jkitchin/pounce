@@ -306,6 +306,11 @@ impl PySolver {
     /// Parametric step with the bounds respected by pinning rather than
     /// clamping, as `(dx, pinned, stop)`.
     ///
+    /// `dx` holds the variables the solver kept, in var-x order, not the
+    /// problem's: a variable fixed by equal bounds is missing from it and
+    /// shifts the later ones. `primal_rows` gives the position of each
+    /// variable. Only `parametric_step` returns the problem's own order.
+    ///
     /// `parametric_step` points where the linear predictor points,
     /// which can be outside the box. Clamping a coordinate back to its
     /// bound leaves every other coordinate at its predictor value, so
@@ -404,11 +409,19 @@ impl PySolver {
     /// Parametric step applied a little at a time, stopping wherever
     /// the active set changes, as `(dx, segments)`.
     ///
+    /// `dx` holds the variables the solver kept, in var-x order, not the
+    /// problem's: a variable fixed by equal bounds is missing from it and
+    /// shifts the later ones. `primal_rows` gives the position of each
+    /// variable. Only `parametric_step` returns the problem's own order.
+    ///
     /// `parametric_step_bounded` decides every condition at the base
     /// point. This advances to the fraction of the perturbation that
     /// reaches the first change, applies it, and continues from there
     /// under the new set, so the result is piecewise linear in the
-    /// parameter.
+    /// parameter. Where a quantity reaches a bound that the active ones
+    /// leave it no room for, one of those leaves at the same fraction.
+    /// Where none can, no point satisfies the linearized constraints past
+    /// that fraction, and this raises `RuntimeError`.
     ///
     /// `segments` is one tuple per breakpoint crossed, in the order
     /// crossed, as `(fraction, var_row, lower, pinned)`. `fraction` is
@@ -627,6 +640,11 @@ impl PySolver {
     /// still pays that factorization. The error names the engaged
     /// count and the number to raise `degeneracy_iter` to. Returns
     /// `(dx, held_var_rows, backsolves_spent)`.
+    ///
+    /// `dx` holds the variables the solver kept, in var-x order, not the
+    /// problem's: a variable fixed by equal bounds is missing from it and
+    /// shifts the later ones. `primal_rows` gives the position of each
+    /// variable. Only `parametric_step` returns the problem's own order.
     #[pyo3(signature = (pin_constraint_indices, deltas, max_iter=16))]
     fn parametric_step_directional<'py>(
         &self,
@@ -663,6 +681,11 @@ impl PySolver {
     /// first back-solve returned as the answer, every weakly active
     /// bound released and nothing decided. Returns `(dx,
     /// released_count)`.
+    ///
+    /// `dx` holds the variables the solver kept, in var-x order, not the
+    /// problem's: a variable fixed by equal bounds is missing from it and
+    /// shifts the later ones. `primal_rows` gives the position of each
+    /// variable. Only `parametric_step` returns the problem's own order.
     fn parametric_step_release_all<'py>(
         &self,
         py: Python<'py>,
@@ -857,8 +880,9 @@ impl PySolver {
     /// `row_normal()` — are NOT factor rows: one fixed variable
     /// anywhere shifts every later column, and on a model without any
     /// the two spaces coincide, so the mistake is invisible in testing.
-    /// Translate here before indexing `kkt_solve` / `parametric_step`
-    /// results.
+    /// Translate here before indexing what `kkt_solve` or a
+    /// `parametric_step_*` method returns. `parametric_step` itself
+    /// answers in the user's order already.
     fn primal_rows(&self, x_indices: Vec<i64>) -> PyResult<Vec<Option<i64>>> {
         let s = self.state.as_ref().ok_or_else(|| {
             PyRuntimeError::new_err("primal_rows: no converged factor (call solve() first)")

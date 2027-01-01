@@ -78,6 +78,7 @@ pub mod rowlimit;
 pub mod schur_data;
 pub mod schur_driver;
 pub mod sens_app;
+mod sense;
 pub mod stats;
 pub mod step;
 pub mod step_calc;

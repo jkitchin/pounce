@@ -176,6 +176,29 @@ pub trait SensBacksolver {
     fn supports_release(&self) -> bool {
         false
     }
+
+    /// Write `rhs - K lhs` for the system [`Self::solve_released`] solves
+    /// with the same `released`, every one of them zero in `lhs`. Rows the
+    /// engine does not measure are zero in `out`; the constraint rows have
+    /// to be among the measured ones.
+    ///
+    /// A factor is that of a matrix a little off from `K`, by rounding or by
+    /// a regularization, and what that leaves of an entry that is exactly
+    /// zero is the same every time it is asked. One more pass takes it down
+    /// by orders of magnitude and leaves an entry that is there alone, which
+    /// is how the two are told apart.
+    ///
+    /// `false` by default, for an engine whose entries are not to be told
+    /// apart this way.
+    fn residual(
+        &self,
+        _released: &[usize],
+        _rhs: &[Number],
+        _lhs: &[Number],
+        _out: &mut [Number],
+    ) -> bool {
+        false
+    }
 }
 
 /// A borrowed engine is an engine, so the calculations that hold one by
@@ -216,6 +239,15 @@ impl<B: SensBacksolver + ?Sized> SensBacksolver for &B {
     }
     fn supports_release(&self) -> bool {
         (**self).supports_release()
+    }
+    fn residual(
+        &self,
+        released: &[usize],
+        rhs: &[Number],
+        lhs: &[Number],
+        out: &mut [Number],
+    ) -> bool {
+        (**self).residual(released, rhs, lhs, out)
     }
 }
 

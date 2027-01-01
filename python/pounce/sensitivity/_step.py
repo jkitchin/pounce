@@ -301,7 +301,9 @@ def solution(session, pin_rows, deltas, clamp=True, mode="linear",
     enough that they disagree, "fix_relax" decides every change from
     a single step taken at the base point while "path" applies each
     change at the fraction where it happens. `active_set_changes()`
-    returns the record of those changes.
+    returns the record of those changes. A perturbation that no point
+    satisfying the constraints, linearized, can follow to its end is a
+    RuntimeError that names the fraction it can be followed to.
 
     predictor_iter bounds that work. Under "fix_relax" it caps the
     passes, each of which pins every crossing it can see and costs a

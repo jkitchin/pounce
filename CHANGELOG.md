@@ -265,6 +265,24 @@ changes.
   get a bound 0.1 too low, and one on `|x| ≤ 42` a minimizer 0.5 above its minimum,
   with `is_exact`. Where the box makes the coefficients `1e3` times larger, the solve is
   now to a tighter `tol`.
+- **A sensitivity step with `mode="path"` ends at the solution of the perturbed
+  model.** Where a variable reached a bound and the active bounds and equality
+  constraints left it no room, the step kept all of them and returned a wrong
+  point, or failed. Now one of them leaves as the new one is reached. Where none
+  can, the perturbed model has no solution, and the call raises an error that
+  gives the fraction of the change it has one for. On random QPs with two to four
+  variables, `QpSensitivity` failed on 2% of the changes that have a solution and
+  returned a point for 36% of those that have none; now it does neither. This is
+  `parametric_step_path` in Python and Rust.
+- **Sensitivity steps after a maximization (`obj_scaling_factor < 0`) respect the
+  bounds.** The bound multipliers have the other sign there, and
+  `mode="fix_relax"` released every active bound, `mode="path"` was wrong or
+  failed on 7% of random steps, and `correct_step` panicked. All give the answers of the
+  minimization of the negated objective.
+- The second derivatives of `x^y` in a `.nl` model are right where `y` is
+  exactly 0. The mixed one, `1/x` there, was left out.
+- `pounce.preflight` reports a `constraints` callback that returns the wrong number
+  of values. It raised `ValueError`.
 - `pounce_cblib` gives an error for a `.cbf` file with an index outside the model, a
   size that no model can have, a number that is not finite, an empty `Q` cone,
   power-cone weights that are not positive, or the same section twice. These

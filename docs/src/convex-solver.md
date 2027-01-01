@@ -284,7 +284,8 @@ for s in &segments {
 A QP's solution path is piecewise affine, so within a segment the walk is exact
 and the reported breakpoints are the real ones. Use this when a perturbation is
 large enough to change the active set more than once, or when you want the
-events rather than only the endpoint.
+events rather than only the endpoint. If the perturbed problem is infeasible the
+call returns an error, which gives the fraction past which it is.
 
 ### What each bound is doing
 

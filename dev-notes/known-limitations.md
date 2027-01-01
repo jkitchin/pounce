@@ -3421,3 +3421,25 @@ factorizations before, 6723 after).
 `benchmarks/qp/generate_nl.py` writes the models. A fix for the first three
 keeps the shifted factorization through a drop instead of repeating it, and
 leaves the number of solved models where it is.
+
+---
+
+## `mode="path"`: a walk can go back and forth until `max_iter`
+
+*Measured January 2027 with the random QPs of
+`crates/pounce-sensitivity/tests/path_ends_at_the_resolve.rs`: 1 model in 36,000
+draws at an `obj_scaling_factor` of `5000`, with a fixed variable kept by
+`fixed_variable_treatment=relax_bounds`. None in 126,000 at factors up to `2000`.*
+
+`H = diag(1, 1, 2, 2)`, `c = (0, 2, 1, 2)`, `-x0 + 2 x1 + x2 - 2 x3 = -1`,
+`2 x1 + 2 x2 - 2 x3 <= 1`, `x2 = 1/2` and the others in `[-1, 1]`, walked by `+3`.
+The change has no solution past a fraction of about 0.55. There the bound of `x3`
+and the row take turns, and each turn moves the fraction on by `8e-7`. The walk
+keeps a list of the active sets it has been under so that it does not return to
+one, and clears it once the fraction moves by more than `PATH_MIN_SEGMENT`
+(`1e-12`), so it never notices. It ends at `max_iter` and returns the step it has,
+as a walk the caller cut short does, and that is outside the box.
+
+To try a fix, give the sweep a factor of `5000` and the seed 74, and raise
+`COUNT` to 9000. Raising `PATH_MIN_SEGMENT` alone is not one: the same rule then
+skips real breakpoints that lie close together.

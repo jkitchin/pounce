@@ -453,6 +453,37 @@ impl<B: SensBacksolver> SensBacksolver for RowLimitView<B> {
         }
         self.around(&rhs, lhs, |b, l| self.base.solve_released_step(&key, b, l))
     }
+
+    /// The base's, and zero in the observers' own rows, which
+    /// [`RowLimitView::unfold`] fills in exactly.
+    fn residual(
+        &self,
+        released: &[usize],
+        rhs: &[Number],
+        lhs: &[Number],
+        out: &mut [Number],
+    ) -> bool {
+        if rhs.len() != self.dim() || lhs.len() != self.dim() || out.len() != self.dim() {
+            return false;
+        }
+        let Some(key) = self.released_in_base(released) else {
+            return false;
+        };
+        let (n_x, n_t) = (self.n_x, self.rows.len());
+        let of_base = [0..n_x, n_x + n_t..self.base_dim + n_t];
+        let base_lhs: Vec<Number> = (of_base.iter())
+            .flat_map(|r| &lhs[r.clone()])
+            .copied()
+            .collect();
+        let mut base_out = vec![0.0; self.base_dim];
+        if !(self.base).residual(&key, &self.fold(rhs).0, &base_lhs, &mut base_out) {
+            return false;
+        }
+        out.fill(0.0);
+        out[of_base[0].clone()].copy_from_slice(&base_out[..n_x]);
+        out[of_base[1].clone()].copy_from_slice(&base_out[n_x..]);
+        true
+    }
 }
 
 #[cfg(test)]
