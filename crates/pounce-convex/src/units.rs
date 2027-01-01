@@ -1220,6 +1220,13 @@ impl Units {
         }
     }
 
+    /// Whether the ray of an infeasible or unbounded verdict proves it in these
+    /// units.
+    pub(crate) fn certifies(&self, prob: &QpProblem, cones: &[ConeSpec], sol: &QpSolution) -> bool {
+        let (prob, sol) = (self.scale(prob), self.scale_solution(sol));
+        crate::certificate::certificate(&prob, cones, &sol).is_some_and(|c| c.verified())
+    }
+
     /// [`Units::kkt_error`] with nothing taken off for rounding. At a point on
     /// its way to infinity all of the error can be that.
     pub(crate) fn raw_kkt_error(&self, prob: &QpProblem, sol: &QpSolution) -> f64 {

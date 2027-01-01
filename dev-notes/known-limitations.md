@@ -2499,6 +2499,11 @@ dynamic regularization already at `DYN_REG_MAX` and `μ` stops falling
 (`μ_k ≥ 0.85 μ_{k−1}`) for several consecutive iterations, instead of running
 corrupted, high-retry Newton steps to `max_iter`.
 
+*January 2027:* a program with a second-order or PSD cone does end early now,
+after 15 iterations in which its relative residual did not fall by 10%, if its best
+iterate is within the reduced-accuracy band (`CONIC_STALL_ITERS`). What follows is
+about solves that are not that close, and about LPs and QPs.
+
 ### Why it was not done
 
 The signature is not specific to a hopeless solve. Counting, per solve, the
@@ -3282,6 +3287,39 @@ of two roundings.
 `1e-15`, together with `rows_that_cancelled_say_nothing` and
 `a_multiple_of_a_cancelled_row_says_nothing`
 (`crates/pounce-convex/tests/mixed_units.rs`).
+
+## Convex IPM: some infeasible SDPs without an interior end at the iteration limit
+
+*Measured January 2027, on CBLIB's `infeas_*` and `weak_*` models (Liu and
+Pataki), put in standard form for `pounce.solve_socp`.*
+
+### What is wrong
+
+The feasible set of these SDPs is empty, by an argument of several steps: each
+one forces part of the matrix to zero. An interior-point solve has to take
+all the steps at once, and its iterates go to infinity before the ray is good enough to
+verify.
+
+### How big
+
+| | models | `primal_infeasible`, verified | `iteration_limit` | `optimal` |
+|---|---|---|---|---|
+| `infeas_*` | 24 | 15 | 9 | 0 |
+| `weak_*` | 24 | 4 | 18 | 2 |
+
+Clarabel gives a full verdict on 5 of the first 24. The second 24 are weakly infeasible: there are
+points that violate the rows by as little as you like, so to a tolerance both
+verdicts are right, and there is no exact ray.
+
+### What was tried
+
+Nothing. Facial reduction before the solve is the known way.
+
+### How to tell whether a fix works
+
+The first row's 15 rises, and none of the 48 becomes `optimal` that is not now.
+
+---
 
 ## Active-set QP: a few QPs with dependent rows still end at the iteration limit
 

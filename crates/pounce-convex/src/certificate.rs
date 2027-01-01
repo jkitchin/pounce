@@ -845,18 +845,24 @@ fn recession_candidate(
         let pos: Vec<f64> = gd.iter().map(|v| v.max(0.0)).collect();
         (inf_norm(&pos), rel(&pos, &gmag))
     } else {
-        // A conic block's membership is not a per-row property; measure it
-        // against the largest row scale of `G` (over all rows, not per block).
-        let v = primal_cone_violation(cones, &neg_gd);
-        let mag = inf_norm(&gmag);
-        let rho = if v == 0.0 {
-            0.0
-        } else if mag > 0.0 {
-            v / mag
-        } else {
-            f64::INFINITY
-        };
-        (v, rho)
+        // A conic block's membership is not a per-row property, so it is
+        // measured against the largest row scale of the block. Against that of
+        // all of `G`, a block with coefficients near `1e-6` passed when it was
+        // violated by 2% of its own size, and bounded models were certified
+        // unbounded.
+        let mut at = 0;
+        let rho = blocks(cones, &neg_gd)
+            .into_iter()
+            .fold(0.0_f64, |m, (c, b)| {
+                let mag = &gmag[at..at + b.len()];
+                at += b.len();
+                if matches!(c, ConeSpec::Nonneg(_)) {
+                    let neg: Vec<f64> = b.iter().map(|v| (-v).max(0.0)).collect();
+                    return m.max(rel(&neg, mag));
+                }
+                m.max(rel(&[crate::qp::cone_violation(&c, b)], &[inf_norm(mag)]))
+            });
+        (primal_cone_violation(cones, &neg_gd), rho)
     };
     let mut bound_violation = 0.0_f64;
     for (j, &dj) in d.iter().enumerate() {

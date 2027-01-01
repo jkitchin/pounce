@@ -522,9 +522,18 @@ fn in_units(
         // What fails as given may be a matter of units well within the
         // ordinary. Whether rows that may be rounding can hold is best left to
         // the units they come in.
+        //
+        // A conic ray that proves its verdict in natural units leaves nothing
+        // for a solve in them to settle, and that solve can come back with a ray
+        // that proves nothing. One of an unbounded problem has to: a row it
+        // leaves by `1e-8` of its largest coefficient may be one that it leaves
+        // by half of what the row comes to, where a column that it does not move
+        // along is `1e6` times the others.
+        QpStatus::DualInfeasible if !orthant => units.certifies(screened, cones, s),
         _ => {
             definite(s) && units.ordinary(screened)
                 || units.doubtful_rows() && s.status == QpStatus::PrimalInfeasible
+                || !orthant && units.certifies(screened, cones, s)
         }
     };
     let stop = || crate::deadline::expired() || crate::debug_stop::requested();
@@ -789,17 +798,7 @@ pub(crate) fn lifted_answer_holds(
     }
     match sol.status {
         QpStatus::Optimal | QpStatus::OptimalInaccurate => units.kkt_error(prob, cones, sol) <= bar,
-        QpStatus::DualInfeasible => {
-            let ray = units.scale_warm_start(&QpWarmStart {
-                x: sol.x.clone(),
-                y: sol.y.clone(),
-                z: sol.z.clone(),
-                z_lb: sol.z_lb.clone(),
-                z_ub: sol.z_ub.clone(),
-            });
-            crate::certificate::recession_certificate(&units.scale(prob), cones, &ray.x)
-                .is_some_and(|c| c.verified)
-        }
+        QpStatus::DualInfeasible => units.certifies(prob, cones, sol),
         _ => true,
     }
 }
@@ -913,11 +912,18 @@ where
         sol = settle_ray(prob, opts, sol, &mut make_backend);
     }
     let sol = unclean_ray_resolved(prob, sol, opts, &mut make_backend);
-    settle_unbounded(prob, opts, sol, &mut make_backend, |prob, opts, backend| {
-        let (sol, sigma_uncertified) =
-            crate::sigma_verdict::tracking(|| solve_qp_ipm_core(prob, opts, backend, None));
-        demote_uncertified_sigma_optimum(sol, sigma_uncertified)
-    })
+    settle_unbounded(
+        prob,
+        &[],
+        opts,
+        sol,
+        &mut make_backend,
+        |prob, opts, backend| {
+            let (sol, sigma_uncertified) =
+                crate::sigma_verdict::tracking(|| solve_qp_ipm_core(prob, opts, backend, None));
+            demote_uncertified_sigma_optimum(sol, sigma_uncertified)
+        },
+    )
 }
 
 /// The last test on a `DualInfeasible` verdict: its ray must survive cleaning
@@ -1577,7 +1583,8 @@ fn settle_feasibility(
     (sol, spent)
 }
 
-/// Settle whether an LP or QP that ended without a verdict is unbounded.
+/// Settle whether a problem that ended without a verdict is unbounded. `cones`
+/// is empty for an LP or QP.
 ///
 /// An unbounded problem is recognized from the direction its iterates run off
 /// in, and a run that breaks down first shows none. The direction is then
@@ -1595,6 +1602,7 @@ fn settle_feasibility(
 /// and within [`QpOptions::iterations_left`].
 pub(crate) fn settle_unbounded<F>(
     prob: &QpProblem,
+    cones: &[ConeSpec],
     opts: &QpOptions,
     mut sol: QpSolution,
     make_backend: &mut F,
@@ -1628,15 +1636,23 @@ where
     };
     let ray = solve(&recession_system(prob), &opts, make_backend);
     sol.iters += ray.iters;
-    let ray = if crate::active_set::recession_ray_certifies_within(prob, &ray.x, RAY_ULPS) {
-        Some(ray.x)
-    } else {
-        crate::active_set::recession_rescue(prob, &ray.x, None, make_backend)
+    let verified = |d: &[f64]| {
+        crate::certificate::recession_certificate(prob, cones, d).is_some_and(|c| c.verified)
     };
-    let ray = ray.filter(|d| {
-        crate::certificate::recession_certificate(prob, &[], d).is_some_and(|c| c.verified)
-            && !crate::active_set::unclean_ray_verdict(prob, d, None, make_backend)
-    });
+    let ray = if cones.iter().any(|c| !matches!(c, ConeSpec::Nonneg(_))) {
+        // The rest is for an orthant, where the ray of a run that diverged is
+        // cleaned up. This one was solved for.
+        Some(ray.x).filter(|d| crate::active_set::flat_within(prob, d, RAY_ULPS) && verified(d))
+    } else {
+        let ray = if crate::active_set::recession_ray_certifies_within(prob, &ray.x, RAY_ULPS) {
+            Some(ray.x)
+        } else {
+            crate::active_set::recession_rescue(prob, &ray.x, None, make_backend)
+        };
+        ray.filter(|d| {
+            verified(d) && !crate::active_set::unclean_ray_verdict(prob, d, None, make_backend)
+        })
+    };
     tracing::debug!(status = ?sol.status, found = ray.is_some(), "convex: looked for a ray");
     if (ray.is_some() || ask_embedding)
         && !stop()
@@ -1675,17 +1691,19 @@ const RAY_ULPS: f64 = 4.0;
 /// The projection of `-c` onto the recession cone of `prob`:
 ///
 /// ```text
-/// min ½‖d‖² + cᵀd   s.t.  Pd = 0,  Ad = 0,  Gd ≤ 0,
+/// min ½‖d‖² + cᵀd   s.t.  Pd = 0,  Ad = 0,  −Gd ∈ K,
 ///                         d_j ≥ 0 if x_j has a lower bound, ≤ 0 if an upper
 /// ```
 fn recession_system(prob: &QpProblem) -> QpProblem {
     use crate::qp::{BOUND_INF, Triplet};
     let (n, m_eq) = (prob.n, prob.m_eq());
     let mut a = prob.a.clone();
-    for t in &prob.p_lower {
-        a.push(Triplet::new(m_eq + t.row, t.col, t.val));
+    // `Pd` is zero in any unit, and is held to an absolute tolerance.
+    let size = prob.p_lower.iter().fold(0.0_f64, |m, t| m.max(t.val.abs()));
+    for t in prob.p_lower.iter().filter(|t| t.val != 0.0) {
+        a.push(Triplet::new(m_eq + t.row, t.col, t.val / size));
         if t.row != t.col {
-            a.push(Triplet::new(m_eq + t.col, t.row, t.val));
+            a.push(Triplet::new(m_eq + t.col, t.row, t.val / size));
         }
     }
     let side = |finite: bool, open: f64| if finite { 0.0 } else { open };
@@ -2742,12 +2760,19 @@ where
         // `solve_qp_ipm_warm_inner`, which forces a non-HSDE struct and
         // cannot. Before this, `solve_socp_ipm` returned the uncertified pick
         // as a clean `Optimal` on the same model `solve_qp_ipm` demotes.
-        in_units(prob, cones, opts, chosen, |prob, opts, _| {
-            let (sol, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
-                solve_socp_ipm_scoped(prob, cones, opts, &mut make_backend, None)
-            });
-            demote_uncertified_sigma_optimum(sol, sigma_uncertified)
-        })
+        let solve = |prob: &QpProblem, opts: &QpOptions, backend: &mut F| {
+            in_units(prob, cones, opts, chosen, |prob, opts, _| {
+                let (sol, sigma_uncertified) = crate::sigma_verdict::tracking(|| {
+                    solve_socp_ipm_scoped(prob, cones, opts, &mut *backend, None)
+                });
+                demote_uncertified_sigma_optimum(sol, sigma_uncertified)
+            })
+        };
+        let mut sol = solve(prob, opts, &mut make_backend);
+        if cones.iter().all(|c| matches!(c, ConeSpec::Nonneg(_))) {
+            sol = unclean_ray_resolved(prob, sol, opts, &mut make_backend);
+        }
+        settle_unbounded(prob, cones, opts, sol, &mut make_backend, solve)
     })
 }
 
@@ -3620,13 +3645,37 @@ where
         blocks
     }
 
+    let mut make_backend = make_backend;
+    // Exact cone-domain infeasibility screen (gh #283): a power/exp cone
+    // coordinate pinned strictly outside its `≥ 0` domain proves primal
+    // infeasibility, which the HSDE's residual-gated Farkas detector misses. The
+    // screen propagates bounds and has no ray, so one is found in the linear
+    // constraints that it read.
+    let mut domain_empty = |prob: &QpProblem, blocks: &[NsBlock]| {
+        if !crate::hsde_nonsym::detect_cone_domain_infeasible(prob, blocks) {
+            return None;
+        }
+        let mut sol = trivial_primal_infeasible_solution(prob);
+        let (lp, rows) = crate::hsde_nonsym::nonneg_slack_relaxation(prob, blocks);
+        let inner = QpOptions {
+            obj_constant: 0.0,
+            crossover: false,
+            use_hsde: true,
+            collect_iterates: false,
+            ..*opts
+        };
+        let ray = solve_qp_ipm(&lp, &inner, &mut make_backend);
+        sol.iters = ray.iters;
+        if ray.status == QpStatus::PrimalInfeasible {
+            sol.y = ray.y;
+            rows.iter().zip(&ray.z).for_each(|(&r, &z)| sol.z[r] = z);
+        }
+        Some(sol)
+    };
     if !prob.has_bounds() {
         let blocks = blocks_of(cones, 0);
-        // Exact cone-domain infeasibility screen (gh #283): a power/exp cone
-        // coordinate pinned strictly outside its `≥ 0` domain proves primal
-        // infeasibility, which the HSDE's residual-gated Farkas detector misses.
-        if crate::hsde_nonsym::detect_cone_domain_infeasible(prob, &blocks) {
-            return trivial_primal_infeasible_solution(prob);
+        if let Some(sol) = domain_empty(prob, &blocks) {
+            return sol;
         }
         return match hook {
             Some(h) => solve_conic_hsde_nonsym_debug(prob, &blocks, opts, h, make_backend),
@@ -3635,8 +3684,8 @@ where
     }
     let (expanded, bound_rows) = expand_bounds(prob);
     let blocks = blocks_of(cones, bound_rows.len());
-    if crate::hsde_nonsym::detect_cone_domain_infeasible(&expanded, &blocks) {
-        return trivial_primal_infeasible_solution(prob);
+    if let Some(sol) = domain_empty(&expanded, &blocks) {
+        return split_bound_duals(prob, &bound_rows, sol);
     }
     let sol = match hook {
         Some(h) => solve_conic_hsde_nonsym_debug(&expanded, &blocks, opts, h, make_backend),
@@ -6946,7 +6995,9 @@ fn trivial_primal_infeasible_solution(prob: &QpProblem) -> QpSolution {
 ///   none either: `‖h_C‖ > h₀` gives `z = (1, −h_C/‖h_C‖)` on `C`, zero on the
 ///   other tail rows, on the boundary of `K* = K`, and `hᵀz = h₀ − ‖h_C‖`.
 ///   With `C` empty that is `h₀ < 0` and `z = e₀`, since `s₀ = h₀` must be
-///   `≥ ‖s₁‖ ≥ 0`; with every row constant it is `(h₀, h₁) ∉ K`.
+///   `≥ ‖s₁‖ ≥ 0`; with every row constant it is `(h₀, h₁) ∉ K`;
+/// - a PSD, exponential or power block:
+///   [`crate::constant_block::separating_ray`].
 ///
 /// "≠ 0" and "<" are taken to presolve's empty-row tolerance,
 /// [`crate::presolve::EMPTY_ROW_TOL`] `× (1 + scale)`, with `scale` the size
@@ -6954,10 +7005,8 @@ fn trivial_primal_infeasible_solution(prob: &QpProblem) -> QpSolution {
 /// inconsistent here too. The certificate is exact at any magnitude; the
 /// tolerance only keeps a constant at rounding level from being read as a
 /// conflict. A block whose constants are not finite is left to the iteration
-/// (and to its finiteness guard), as are PSD, exponential and power blocks
-/// (the last two to the gh #283 domain screen). `cones = None` reads every
-/// inequality row as orthant, the QP entry points' layout. Returns `None`
-/// when no row is decisive.
+/// (and to its finiteness guard). `cones = None` reads every inequality row as
+/// orthant, the QP entry points' layout. Returns `None` when no row is decisive.
 fn constant_row_certificate(prob: &QpProblem, cones: Option<&[ConeSpec]>) -> Option<QpSolution> {
     use crate::presolve::EMPTY_ROW_TOL;
     let exceeds = |violation: f64, scale: f64| violation > EMPTY_ROW_TOL * (1.0 + scale);
@@ -7026,6 +7075,18 @@ fn constant_row_certificate(prob: &QpProblem, cones: Option<&[ConeSpec]>) -> Opt
                         }
                         return Some(infeasible(vec![0.0; m_eq], z));
                     }
+                }
+            }
+            ConeSpec::Psd(_) | ConeSpec::Exponential | ConeSpec::Power(_) => {
+                let block = r..r + d;
+                if let Some(ray) = crate::constant_block::separating_ray(
+                    spec,
+                    &prob.h[block.clone()],
+                    &g_used[block.clone()],
+                ) {
+                    let mut z = vec![0.0; m_ineq];
+                    z[block].copy_from_slice(&ray);
+                    return Some(infeasible(vec![0.0; m_eq], z));
                 }
             }
             _ => {}
@@ -8044,7 +8105,7 @@ pub(crate) fn detect_infeasibility(
         true,
         |z, tol| z.iter().all(|&zi| zi >= -tol),
         |gd, tol| gd.iter().all(|&v| v <= tol),
-        || vec![true; prob.m_ineq()],
+        || vec![ConeSpec::Nonneg(prob.m_ineq())],
     )
 }
 
@@ -8084,7 +8145,7 @@ pub(crate) fn detect_infeasibility_cone(
             let neg: Vec<f64> = gd.iter().map(|&v| -v).collect();
             cone.in_dual_cone(&neg, tol)
         },
-        || cone.nonneg_row_mask(),
+        || cone.specs(),
     )
 }
 
@@ -8098,7 +8159,7 @@ pub(crate) fn detect_infeasibility_with(
     orthant: bool,
     dual_cone_ok: impl Fn(&[f64], f64) -> bool,
     primal_recession_ok: impl Fn(&[f64], f64) -> bool,
-    nonneg_rows: impl FnOnce() -> Vec<bool>,
+    specs: impl FnOnce() -> Vec<ConeSpec>,
 ) -> Option<QpStatus> {
     let n = prob.n;
     // Certificate *value* threshold and cone-membership slack: a modest
@@ -8170,10 +8231,22 @@ pub(crate) fn detect_infeasibility_with(
     // `Ad = −e₀` on the epigraph row: the projected direction fails by ten
     // orders. On a genuine ray the projection only drops the finite offset,
     // which the iterate's own norm already dwarfs, so it passes as well.
-    let nonneg = std::cell::OnceCell::new();
-    let nonneg_rows = std::cell::RefCell::new(Some(nonneg_rows));
-    let mask = || -> &Vec<bool> {
-        nonneg.get_or_init(|| (nonneg_rows.borrow_mut().take().expect("init once"))())
+    let rows = std::cell::OnceCell::new();
+    let specs = std::cell::RefCell::new(Some(specs));
+    // The rows of nonnegative-orthant blocks, and the rows of each other block.
+    let rows = || -> &(Vec<bool>, Vec<std::ops::Range<usize>>) {
+        rows.get_or_init(|| {
+            let (mut nonneg, mut blocks, mut at) = (Vec::new(), Vec::new(), 0);
+            for spec in (specs.borrow_mut().take().expect("init once"))() {
+                let orthant = matches!(spec, ConeSpec::Nonneg(_));
+                nonneg.resize(at + spec.dim(), orthant);
+                if !orthant {
+                    blocks.push(at..at + spec.dim());
+                }
+                at += spec.dim();
+            }
+            (nonneg, blocks)
+        })
     };
     let recession_ok = |x: &[f64]| -> bool {
         let x_norm = inf_norm(x);
@@ -8238,8 +8311,11 @@ pub(crate) fn detect_infeasibility_with(
             // row when they belong to a nonnegative-orthant block (`nonneg_rows`),
             // whatever else the cone holds: gating on a whole-problem orthant flag
             // left the false verdict standing on the same model plus one unrelated
-            // SOC block. SOC/PSD/exp/power block rows stay with the cone test —
-            // their membership is not a per-row property.
+            // SOC block. The membership of an SOC/PSD/exp/power block is not a
+            // per-row property: such a block is tested as a whole, scaled up to
+            // its own size (a cone is closed under scaling). Without that, a
+            // block with coefficients near `1e-6` passed when it was violated by
+            // 2% of them, and the model was reported unbounded.
             //
             // Evaluated only once every other recession condition holds — i.e. on
             // a candidate certificate, not on every iterate — so the O(nnz) row
@@ -8261,12 +8337,28 @@ pub(crate) fn detect_infeasibility_with(
                         v <= tol * x_norm * nrm.min(1.0)
                     })
             };
+            let blocks_ok = || {
+                let blocks = &rows().1;
+                if blocks.is_empty() {
+                    return true;
+                }
+                let norms = crate::active_set::row_inf_norms(&prob.g, prob.m_ineq());
+                let mut scaled = gd.clone();
+                for block in blocks {
+                    let size = inf_norm(&norms[block.clone()]).min(1.0);
+                    if size > 0.0 {
+                        scaled[block.clone()].iter_mut().for_each(|v| *v /= size);
+                    }
+                }
+                primal_recession_ok(&scaled, ctol * x_norm)
+            };
             if cd < -ctol * x_norm
                 && curv_ok
                 && inf_norm(&ad) <= rtol * x_norm
                 && gd_ok
                 && rows_ok(&ad, &prob.a, prob.m_eq(), rtol, true, None)
-                && rows_ok(&gd, &prob.g, prob.m_ineq(), ctol, false, Some(mask()))
+                && rows_ok(&gd, &prob.g, prob.m_ineq(), ctol, false, Some(&rows().0))
+                && blocks_ok()
             {
                 return true;
             }
@@ -8274,7 +8366,7 @@ pub(crate) fn detect_infeasibility_with(
         false
     };
     if recession_ok(x) {
-        let projected = sign_projected_direction(prob, x, mask());
+        let projected = sign_projected_direction(prob, x, &rows().0);
         if recession_ok(&projected) {
             return Some(QpStatus::DualInfeasible);
         }
@@ -11189,6 +11281,59 @@ mod issue1351_inaccurate_runaway_tests {
             );
             assert_eq!(out.status, status);
         }
+    }
+}
+
+/// When a conic verdict of the solve as given ends [`in_natural_units`].
+#[cfg(test)]
+mod verdict_in_natural_units_tests {
+    use super::*;
+    use crate::qp::Triplet;
+
+    /// `x ≤ −1` and `x ≥ 1`, or only the first of them, in rows of `10⁻⁶`.
+    fn model(rows: usize) -> (QpProblem, Vec<ConeSpec>) {
+        let prob = QpProblem {
+            n: 1,
+            p_lower: vec![],
+            c: vec![1.0],
+            a: vec![],
+            b: vec![],
+            g: (0..rows)
+                .map(|i| Triplet::new(i, 0, [1e-6, -1e-6][i]))
+                .collect(),
+            h: vec![-1e-6; rows],
+            lb: vec![],
+            ub: vec![],
+        };
+        (prob, vec![ConeSpec::Psd(1); rows])
+    }
+
+    /// The number of solves, where the first ends with this verdict and ray.
+    fn solves(rows: usize, status: QpStatus, x: f64, z: &[f64]) -> usize {
+        let (prob, cones) = model(rows);
+        let mut calls = 0;
+        in_natural_units(&prob, &cones, &QpOptions::default(), |_, _, _| {
+            calls += 1;
+            QpSolution {
+                status,
+                ..failed_solution(&prob, vec![x], vec![], z.to_vec(), 0)
+            }
+        });
+        calls
+    }
+
+    #[test]
+    fn a_ray_that_proves_it_stands() {
+        assert_eq!(solves(2, QpStatus::PrimalInfeasible, 0.0, &[1.0, 1.0]), 1);
+        assert_eq!(solves(1, QpStatus::DualInfeasible, -1.0, &[0.0]), 1);
+    }
+
+    #[test]
+    fn a_ray_that_proves_nothing_does_not() {
+        assert_eq!(solves(2, QpStatus::PrimalInfeasible, 0.0, &[1.0, 0.0]), 2);
+        // `x = 1` leaves the first row, `x = −1` the second.
+        assert_eq!(solves(1, QpStatus::DualInfeasible, 1.0, &[0.0]), 2);
+        assert_eq!(solves(2, QpStatus::DualInfeasible, -1.0, &[0.0, 0.0]), 2);
     }
 }
 

@@ -221,6 +221,32 @@ changes.
   the row `0.5 ≤ x ≤ 1`.
 - `algorithm=active-set-sqp` recognizes some infeasible models that it ran to
   its iteration limit on, and solves some models it did not.
+- **Bounded conic models are no longer called unbounded** where the rows or
+  columns differ in size by `1e4` and more. What a ray does to a cone was measured
+  against the largest row of the whole model, and the certificate could say
+  `verified`. It is measured against the cone's own rows.
+- Unbounded conic QPs whose `P` is singular only up to rounding are reported
+  `dual_infeasible`, with a certificate. 64 of 4000 random ones ran to the
+  iteration limit or ended `numerical_failure`.
+- An infeasible model now has a certificate where slacks are outside the domain
+  of an exponential or power cone (380 of 4000 random ones had none), and a proof
+  that the first solve found is no longer replaced by a second one's that does not
+  hold.
+- Constant rows that contradict a PSD, exponential or power cone on their own, as
+  `[[1, 2], [2, 1]]` in a PSD block, are reported infeasible before the first
+  iteration, as for the other cones. Most ended `numerical_failure` or
+  `iteration_limit` after hundreds.
+- Conic solves end when they stop gaining, instead of at the iteration limit. Of
+  8000 random models with badly scaled data 152 took more than 60 iterations, and
+  26 do now. Two of them had a wrong objective, by up to `4e-4` of it.
+- `sos_minimize` is accurate on wide boxes. A quartic on `|x| ≤ 80` could
+  get a bound 0.1 too low, and one on `|x| ≤ 42` a minimizer 0.5 above its minimum,
+  with `is_exact`. Where the box makes the coefficients `1e3` times larger, the solve is
+  now to a tighter `tol`.
+- `pounce_cblib` gives an error for a `.cbf` file with an index outside the model, a
+  size that no model can have, a number that is not finite, an empty `Q` cone,
+  power-cone weights that are not positive, or the same section twice. These
+  panicked, ran out of memory, or were read as another model.
 
 ## [0.25.0] - 2026-12-28
 

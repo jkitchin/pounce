@@ -316,3 +316,149 @@ fn extreme_constants_give_a_valid_certificate_or_none() {
     assert_ne!(sol.status, QpStatus::PrimalInfeasible, "{sol:?}");
     assert!(sol.z.iter().all(|v| v.is_finite()), "{sol:?}");
 }
+
+/// A `3`-row block whose slacks are `h`, where the rows in `moving` also have the
+/// variable `x₀`, beside `|x| ≤ 5`.
+fn constant_block(h: &[f64], moving: &[usize]) -> QpProblem {
+    let m = h.len();
+    let mut g: Vec<Triplet> = moving.iter().map(|&i| Triplet::new(i, 0, 1.0)).collect();
+    g.extend([
+        Triplet::new(m, 0, 1.0),
+        Triplet::new(m + 1, 0, -1.0),
+        Triplet::new(m + 2, 1, 1.0),
+        Triplet::new(m + 3, 1, -1.0),
+    ]);
+    QpProblem {
+        n: 2,
+        p_lower: vec![],
+        c: vec![1.0, -0.5],
+        a: vec![],
+        b: vec![],
+        g,
+        h: h.iter().copied().chain([5.0; 4]).collect(),
+        lb: vec![],
+        ub: vec![],
+    }
+}
+
+/// `svec` of `[[a, b, d], [b, c, e], [d, e, f]]`.
+fn sym3([a, b, c, d, e, f]: [f64; 6]) -> Vec<f64> {
+    let r = std::f64::consts::SQRT_2;
+    vec![a, r * b, r * d, c, r * e, f]
+}
+
+/// PSD, exponential and power blocks that their constant rows alone rule out,
+/// one for each ray that proves it. Most ended `NumericalFailure` or
+/// `IterationLimit` after hundreds of iterations.
+#[test]
+fn constant_rows_that_contradict_a_psd_exponential_or_power_cone_are_infeasible() {
+    let exp = ConeSpec::Exponential;
+    let pow = ConeSpec::Power(0.3);
+    let psd = ConeSpec::Psd(3);
+    let cases: [(&str, &ConeSpec, Vec<f64>, &[usize]); 15] = [
+        // y·exp(x/y) ≤ z.
+        ("exp(5) > 1", &exp, vec![5.0, 1.0, 1.0], &[]),
+        ("exp(1) > 2.5", &exp, vec![1.0, 1.0, 2.5], &[]),
+        ("exp, far out", &exp, vec![900.0, 1.0, 1.0], &[]),
+        ("exp, y = 0 < x", &exp, vec![1.0, 0.0, 1.0], &[]),
+        ("exp, y < 0", &exp, vec![-1.0, -1.0, 1.0], &[0, 2]),
+        ("exp, z < 0", &exp, vec![-1.0, 1.0, -1.0], &[0, 1]),
+        ("exp, x > z/e for every y", &exp, vec![1.0, 0.0, 1.0], &[1]),
+        // |x| ≤ y^0.3·z^0.7.
+        ("power, 5 > 1", &pow, vec![5.0, 1.0, 1.0], &[]),
+        ("power, -1.1 < -1", &pow, vec![-1.1, 1.0, 1.0], &[]),
+        ("power, y = 0", &pow, vec![1.0, 0.0, 4.0], &[]),
+        ("power, z = 0", &pow, vec![1.0, 4.0, 0.0], &[]),
+        ("power, z < 0", &pow, vec![0.0, 1.0, -1.0], &[0, 1]),
+        (
+            "a negative diagonal entry",
+            &psd,
+            sym3([1.0, 0.0, -1.0, 0.0, 0.0, 1.0]),
+            &[0, 1, 2, 4, 5],
+        ),
+        (
+            "a 2 by 2 minor",
+            &psd,
+            sym3([1.0, 2.0, 1.0, 0.0, 0.0, 1.0]),
+            &[2, 4, 5],
+        ),
+        (
+            "every 2 by 2 minor is fine",
+            &psd,
+            sym3([1.0, -0.7, 1.0, -0.7, -0.7, 1.0]),
+            &[],
+        ),
+    ];
+    for (what, cone, h, moving) in cases {
+        let prob = constant_block(&h, moving);
+        let cones = [cone.clone(), ConeSpec::Nonneg(4)];
+        let sol = solve_socp_ipm(&prob, &cones, &QpOptions::default(), backend);
+        assert_certified(&prob, &sol, what);
+        let proof = pounce_convex::certificate(&prob, &cones, &sol);
+        assert!(
+            proof.as_ref().is_some_and(|c| c.verified()),
+            "{what}: {proof:?}"
+        );
+    }
+}
+
+/// The same blocks with constants that fit, some of them only just.
+#[test]
+fn constant_rows_that_fit_a_psd_exponential_or_power_cone_are_left_to_the_solve() {
+    let e = std::f64::consts::E;
+    let cases: [(&str, ConeSpec, Vec<f64>, &[usize]); 8] = [
+        (
+            "exp(1) < 3",
+            ConeSpec::Exponential,
+            vec![1.0, 1.0, 3.0],
+            &[],
+        ),
+        ("exp, on it", ConeSpec::Exponential, vec![1.0, 1.0, e], &[]),
+        (
+            "exp, x < z/e",
+            ConeSpec::Exponential,
+            vec![0.3, 1.0, 1.0],
+            &[1],
+        ),
+        (
+            "power, 1 < 1.1^0.7",
+            ConeSpec::Power(0.3),
+            vec![1.0, 1.0, 1.1],
+            &[],
+        ),
+        (
+            "power, on it",
+            ConeSpec::Power(0.3),
+            vec![-1.0, 1.0, 1.0],
+            &[],
+        ),
+        (
+            "psd",
+            ConeSpec::Psd(3),
+            sym3([1.0, 0.5, 1.0, 0.0, 0.0, 1.0]),
+            &[],
+        ),
+        (
+            "psd, singular",
+            ConeSpec::Psd(3),
+            sym3([1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+            &[],
+        ),
+        (
+            "psd, the bad minor has a variable",
+            ConeSpec::Psd(3),
+            sym3([1.0, 2.0, 1.0, 0.0, 0.0, 1.0]),
+            &[1],
+        ),
+    ];
+    for (what, cone, h, moving) in cases {
+        let prob = constant_block(&h, moving);
+        let sol = solve_socp_ipm(
+            &prob,
+            &[cone, ConeSpec::Nonneg(4)],
+            &QpOptions::default(),
+            backend,
+        );
+        assert_eq!(sol.status, QpStatus::Optimal, "{what}: {sol:?}");
+    }
+}
