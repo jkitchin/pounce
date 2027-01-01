@@ -24,14 +24,14 @@
 //! ```text
 //!   f(x, y, z) = −log(ψ) − log(y) − log(z),   on  ψ > 0, y > 0, z > 0.
 //! ```
-//! This module provides `f`, `∇f`, `∇²f`, and cone-membership tests. It is
-//! deliberately **standalone** (not yet a [`crate::cones::Cone`]): the
-//! non-symmetric driver path that consumes these oracles is the next step.
-//! The math here is validated both against finite differences and against
+//! This module provides `f`, `∇f`, `∇²f` and its inverse, `∇³f`, the conjugate's
+//! gradient, and cone-membership tests, as a [`BarrierCone`] for the
+//! non-symmetric driver ([`crate::hsde_nonsym`]). The math here is validated both against finite differences and against
 //! the exact log-homogeneity identities (`⟨∇f,p⟩ = −3`, `∇²f·p = −∇f`,
 //! `f(tp) = f(p) − 3 log t`).
 
 use super::BarrierCone;
+use super::nonsym::{log_barrier_third, slope_one_to_two};
 
 /// The 3-dimensional exponential cone `K_exp` and its degree-3 barrier.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -100,6 +100,59 @@ impl BarrierCone for ExponentialCone {
         out[3] = h_zx;
         out[4] = h_zy;
         out[5] = h_zz;
+    }
+
+    fn barrier_hess_solve(&self, point: &[f64], b: &[f64; 3]) -> [f64; 3] {
+        let (_, y, z) = (point[0], point[1], point[2]);
+        let psi = Self::psi(point);
+        let (a, q) = ((z / y).ln() - 1.0, y / z);
+        // Eliminating x, and in the relative steps (v_y/y, v_z/z), what is left
+        // is I + k·[1 −1; −1 1] with k = y/ψ.
+        let (ry, rz) = (y * (b[1] + a * b[0]), z * (b[2] + q * b[0]));
+        let k = y / psi;
+        let shared = k * (ry + rz);
+        let vy = y * ((ry + shared) / (1.0 + 2.0 * k));
+        let vz = z * ((rz + shared) / (1.0 + 2.0 * k));
+        [a * vy + q * vz + psi * psi * b[0], vy, vz]
+    }
+
+    fn conjugate_point(&self, d: &[f64]) -> Option<[f64; 3]> {
+        // ∇f(p) = −d reads ψ = 1/u, z = (1 + t)/(t·d₂), y = 1/(u·t) with u = −d₀
+        // and t > 0 the root of t + log(1 + t) = δ, δ the dual slack over u.
+        let (u, v, w) = (-d[0], d[1], d[2]);
+        if !(u > 0.0 && w > 0.0) {
+            return None;
+        }
+        let t = slope_one_to_two(v / u + 1.0 - (u / w).ln(), |t| {
+            (t + t.ln_1p(), 1.0 + 1.0 / (1.0 + t))
+        })?;
+        let y = 1.0 / (u * t);
+        let z = (1.0 + t) / (t * w);
+        Some([y * (t.ln_1p() + (u / w).ln()) - 1.0 / u, y, z])
+    }
+
+    fn barrier_third(&self, point: &[f64], u: &[f64; 3], v: &[f64; 3]) -> [f64; 3] {
+        let (_, y, z) = (point[0], point[1], point[2]);
+        let psi = Self::psi(point);
+        let grad = [-1.0, (z / y).ln() - 1.0, y / z];
+        // ∇²ψ[·] and ∇³ψ[u, v] of ψ = y·log(z/y) − x.
+        let hess = |w: &[f64; 3]| [0.0, -w[1] / y + w[2] / z, w[1] / z - y * w[2] / (z * z)];
+        let third = [
+            0.0,
+            u[1] * v[1] / (y * y) - u[2] * v[2] / (z * z),
+            -(u[1] * v[2] + u[2] * v[1]) / (z * z) + 2.0 * y * u[2] * v[2] / (z * z * z),
+        ];
+        log_barrier_third(
+            psi,
+            &grad,
+            &hess(u),
+            &hess(v),
+            &third,
+            (1.0, 1.0),
+            point,
+            u,
+            v,
+        )
     }
 
     fn in_primal_cone(&self, point: &[f64], tol: f64) -> bool {

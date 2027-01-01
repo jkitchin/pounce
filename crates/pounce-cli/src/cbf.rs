@@ -48,7 +48,7 @@ pub struct ConeDecl {
 
 /// The CBF cone kinds this reader supports (`F`/`L=`/`L+`/`L-`/`EXP`/`Q`,
 /// plus the 3-D power cone `@k:POW` resolved against `POWCONES`). Unsupported
-/// kinds (PSD `DCOORD`, the rotated SOC `QR`, dual power cones) are rejected
+/// kinds (the rotated SOC `QR`, dual power cones) are rejected
 /// at parse time with a clear error rather than silently mis-handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConeKind {

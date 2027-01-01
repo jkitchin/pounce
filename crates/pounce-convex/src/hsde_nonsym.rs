@@ -18,16 +18,18 @@
 //!   reduces to `−diag(s/z) = −W²` for the orthant and to the primal-Hessian
 //!   block `−(1/μ)∇²F⁻¹` on the central path;
 //! - the complementarity right-hand side is `rc = −z + γμ·s̃ − η` with
-//!   `s̃ = −∇F(s)` the shadow dual (the corrector `η` is Phase-H5b; here 0),
+//!   `s̃ = −∇F(s)` the shadow dual and `η` the corrector ([`comp_term_corr`]),
 //!   `comp_term = −M⁻¹·rc`, and the slack recovery `Δs = −comp_term − M⁻¹·Δz`;
 //! - for the orthant this is **identical** to the symmetric Mehrotra step,
 //!   which is the correctness anchor;
 //! - the exp cone has no closed-form fraction-to-boundary, so the step length
-//!   is found by backtracking on cone membership.
+//!   is found by bisection on cone membership.
 //!
-//! The barrier oracles, conjugate-gradient shadow iterate, and the scaling
-//! itself live in [`crate::cones::exp`]; this module is the outer iteration.
+//! The barrier oracles live in [`crate::cones::exp`] and
+//! [`crate::cones::power`], and the scaling in [`crate::cones::nonsym`]; this
+//! module is the outer iteration.
 
+use crate::cones::nonsym::{NonsymScaling, scaling};
 use crate::cones::psd::svec_index;
 use crate::cones::{
     BarrierCone, Cone, ConeBlock, ConeSpec, ExponentialCone, PowerCone, PsdCone, SecondOrderCone,
@@ -41,9 +43,8 @@ use pounce_linsol::{Factorization, SparseSymLinearSolverInterface};
 use std::collections::BTreeMap;
 
 /// A 3-dimensional non-symmetric cone the driver supports. It implements
-/// [`BarrierCone`] by dispatching to the concrete cone, so the generic scaling
-/// / conjugate-gradient / corrector machinery (in [`crate::cones::nonsym`])
-/// works over it unchanged.
+/// [`BarrierCone`] by dispatching to the concrete cone, so the scaling
+/// ([`crate::cones::nonsym`]) and the corrector work over it unchanged.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NonsymCone {
     /// The exponential cone.
@@ -119,6 +120,15 @@ impl BarrierCone for NonsymCone {
     }
     fn barrier_hess_lower(&self, p: &[f64], out: &mut [f64]) {
         ns_dispatch!(self, c => c.barrier_hess_lower(p, out))
+    }
+    fn barrier_hess_solve(&self, p: &[f64], b: &[f64; 3]) -> [f64; 3] {
+        ns_dispatch!(self, c => c.barrier_hess_solve(p, b))
+    }
+    fn conjugate_point(&self, d: &[f64]) -> Option<[f64; 3]> {
+        ns_dispatch!(self, c => c.conjugate_point(d))
+    }
+    fn barrier_third(&self, p: &[f64], u: &[f64; 3], v: &[f64; 3]) -> [f64; 3] {
+        ns_dispatch!(self, c => c.barrier_third(p, u, v))
     }
     fn in_primal_cone(&self, p: &[f64], tol: f64) -> bool {
         ns_dispatch!(self, c => c.in_primal_cone(p, tol))
@@ -571,11 +581,9 @@ enum BlockScaling {
     /// PSD cone: the NT scaling matrix `W` (row-major `n×n`), applied as
     /// `Δz ↦ svec(W·smat(Δz)·W)`.
     Psd { cone: PsdCone, w: Vec<f64> },
-    /// Non-symmetric cone (exp/power): dense `M⁻¹` (3×3) and the shadow dual.
-    Nonsym {
-        minv: [[f64; 3]; 3],
-        s_tilde: [f64; 3],
-    },
+    /// Non-symmetric cone (exp/power): dense `M⁻¹` (3×3) and what it maps the
+    /// iterate to.
+    Nonsym(NonsymScaling),
 }
 
 /// SOC dimension at or below which the `(z,z)` block is assembled as a dense
@@ -614,6 +622,69 @@ fn promotion_gate(tol: f64) -> f64 {
 /// dual feasibility is verified far more tightly than the overall KKT budget.
 const DUAL_CLOSURE_SLACK: f64 = 1e-9;
 
+/// A step length below which [`run_nonsym`] also tries the step without its
+/// corrector.
+const SHORT_STEP: f64 = 0.1;
+
+/// A step length from which a solve that already meets the scale-relative test
+/// goes on, since the absolute one is then an iteration or two away.
+const FAST_STEP: f64 = 0.5;
+
+/// The scale-relative residual has to fall by [`STALL_GAIN`] every
+/// [`STALL_ITERS`] iterations. A solve that does not manage it ends if its point
+/// already passes [`KktCertificate::is_optimal`], which is what it would be
+/// labelled with at `max_iter`.
+const STALL_ITERS: usize = 6;
+const STALL_GAIN: f64 = 0.5;
+
+/// Iterations without a gain after which a solve within the reduced-accuracy
+/// band ends whatever its certificate says. With an objective near `1e8` the
+/// steps can creep for hundreds of iterations at a point that the polish takes
+/// to machine precision.
+const GIVE_UP_ITERS: usize = 12;
+
+/// A search direction of the embedding with its step length.
+struct Step {
+    alpha: f64,
+    dtau: f64,
+    dkappa: f64,
+    dx: Vec<f64>,
+    dy: Vec<f64>,
+    dz: Vec<f64>,
+    ds: Vec<f64>,
+}
+
+/// The larger of the primal and dual residuals `pres` and `dres`, each beside
+/// the largest term it is made of at the homogeneous iterate.
+#[allow(clippy::too_many_arguments)]
+fn relative_residual(
+    prob: &QpProblem,
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
+    s: &[f64],
+    px: &[f64],
+    tau: f64,
+    pres: f64,
+    dres: f64,
+) -> f64 {
+    let mut ax = vec![0.0; prob.m_eq()];
+    prob.a_mul(x, &mut ax);
+    let mut gx = vec![0.0; prob.m_ineq()];
+    prob.g_mul(x, &mut gx);
+    let mut aty = vec![0.0; prob.n];
+    prob.at_mul(y, &mut aty);
+    let mut gtz = vec![0.0; prob.n];
+    prob.gt_mul(z, &mut gtz);
+    let scale = |terms: [&[f64]; 3], data: f64| {
+        let largest = terms.iter().map(|v| inf_norm(v)).fold(0.0, f64::max);
+        1.0 + (largest / tau).max(data)
+    };
+    let primal = scale([&ax, &gx, s], inf_norm(&prob.b).max(inf_norm(&prob.h)));
+    let dual = scale([&aty, &gtz, px], inf_norm(&prob.c));
+    (pres / primal).max(dres / dual)
+}
+
 /// What [`true_kkt_scale_rel`] measured at a dual-feasible point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct KktCertificate {
@@ -642,7 +713,16 @@ impl KktCertificate {
     /// in-loop test's own absolute gap, so an objective near zero is not held
     /// to more than a converged solve is.
     fn is_optimal(&self, tol: f64) -> bool {
-        let gate = promotion_gate(tol);
+        self.is_within(tol, promotion_gate(tol))
+    }
+
+    /// Whether the point meets `tol` itself on every scale-relative measure:
+    /// [`Self::is_optimal`] with `tol` for the gate.
+    fn is_solved(&self, tol: f64) -> bool {
+        self.is_within(tol, tol)
+    }
+
+    fn is_within(&self, tol: f64, gate: f64) -> bool {
         self.rel < gate && self.gap <= tol + gate * self.obj.abs()
     }
 }
@@ -1053,69 +1133,21 @@ impl NsKkt {
                 (NsBlock::Nonsym(nscone), ZPos::Dense { diag, lower }) => {
                     let sb = &s[*off..off + 3];
                     let zb = &z[*off..off + 3];
-                    let (minv, s_tilde) = block_minv(nscone, sb, zb)?;
+                    let sc = scaling(nscone, sb, zb)?;
+                    let minv = &sc.minv;
                     out[diag[0]] = -minv[0][0] - reg;
                     out[diag[1]] = -minv[1][1] - reg;
                     out[diag[2]] = -minv[2][2] - reg;
                     out[lower[0]] = -minv[1][0];
                     out[lower[1]] = -minv[2][0];
                     out[lower[2]] = -minv[2][1];
-                    scalings.push(BlockScaling::Nonsym { minv, s_tilde });
+                    scalings.push(BlockScaling::Nonsym(sc));
                 }
                 _ => unreachable!("block/position shape mismatch"),
             }
         }
         Some(scalings)
     }
-}
-
-/// `M⁻¹` and shadow dual for a non-symmetric cone block. Uses the dual-aware
-/// scaling off the central path; falls back to the primal Hessian
-/// `M = μ∇²F(s)` (so `M⁻¹ = (1/μ)∇²F⁻¹`) when the dual-aware scaling
-/// degenerates (near-center). Generic over the cone (exp or power).
-fn block_minv<C: BarrierCone>(cone: &C, s: &[f64], z: &[f64]) -> Option<([[f64; 3]; 3], [f64; 3])> {
-    use crate::cones::nonsym::{chol_solve3, scaling};
-    if let Some(sc) = scaling(cone, s, z) {
-        if let Some(minv) = sc.minv() {
-            return Some((minv, sc.s_tilde));
-        }
-    }
-    // Fallback: M = μ∇²F(s), μ = ⟨s,z⟩/3.
-    let mu = (s[0] * z[0] + s[1] * z[1] + s[2] * z[2]) / 3.0;
-    if mu <= 0.0 {
-        return None;
-    }
-    let mut hl = [0.0; 6];
-    cone.barrier_hess_lower(s, &mut hl);
-    // M = μH ⇒ M⁻¹ = (1/μ)H⁻¹.
-    let scaled = [
-        mu * hl[0],
-        mu * hl[1],
-        mu * hl[2],
-        mu * hl[3],
-        mu * hl[4],
-        mu * hl[5],
-    ];
-    let c0 = chol_solve3(&scaled, &[1.0, 0.0, 0.0])?;
-    let c1 = chol_solve3(&scaled, &[0.0, 1.0, 0.0])?;
-    let c2 = chol_solve3(&scaled, &[0.0, 0.0, 1.0])?;
-    let minv = [
-        [c0[0], c1[0], c2[0]],
-        [c0[1], c1[1], c2[1]],
-        [c0[2], c1[2], c2[2]],
-    ];
-    let mut g = [0.0; 3];
-    cone.barrier_grad(s, &mut g);
-    Some((minv, [-g[0], -g[1], -g[2]]))
-}
-
-/// Apply a symmetric 3×3 to a 3-slice.
-fn matvec3(m: &[[f64; 3]; 3], v: &[f64]) -> [f64; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
 }
 
 /// Right-hand side of a self-scaled (second-order or PSD) block,
@@ -1180,16 +1212,11 @@ fn comp_term(
                     &mut out[of],
                 );
             }
-            BlockScaling::Nonsym { minv, s_tilde } => {
-                let rc = [
-                    -z[off] + sigma_mu * s_tilde[0],
-                    -z[off + 1] + sigma_mu * s_tilde[1],
-                    -z[off + 2] + sigma_mu * s_tilde[2],
-                ];
-                let mc = matvec3(minv, &rc);
-                out[off] = -mc[0];
-                out[off + 1] = -mc[1];
-                out[off + 2] = -mc[2];
+            // −M⁻¹·rc with M⁻¹·z and M⁻¹·s̃ known exactly.
+            BlockScaling::Nonsym(sc) => {
+                for i in 0..3 {
+                    out[off + i] = sc.minv_z[i] - sigma_mu * sc.x_tilde[i];
+                }
             }
         }
     }
@@ -1200,8 +1227,7 @@ fn comp_term(
 /// (Dahl–Andersen eq. 16). For an orthant block `η_i = ds_aff_i·dz_aff_i/s_i`
 /// — exactly the Mehrotra second-order term, so the orthant corrector
 /// reproduces standard Mehrotra. For an exp block
-/// `η = −½ F'''(s)[ds_aff, (∇²F(s))⁻¹ dz_aff]`. If the exp third-derivative
-/// FD leaves the cone, `η = 0` for that block (still a valid centered step).
+/// `η = −½ F'''(s)[ds_aff, (∇²F(s))⁻¹ dz_aff]`.
 #[allow(clippy::too_many_arguments)]
 fn comp_term_corr(
     cone: &NsCone,
@@ -1213,7 +1239,6 @@ fn comp_term_corr(
     dz_aff: &[f64],
     out: &mut [f64],
 ) {
-    use crate::cones::nonsym::{chol_solve3, third_dir_apply};
     for (&(off, b), sc) in cone.blocks.iter().zip(scalings) {
         let d = b.dim();
         match (b, sc) {
@@ -1224,27 +1249,17 @@ fn comp_term_corr(
                     out[off + i] = -sz_ratio[i] * rc;
                 }
             }
-            (NsBlock::Nonsym(nscone), BlockScaling::Nonsym { minv, s_tilde }) => {
-                // η = −½ F'''(s)[ds_aff, H⁻¹ dz_aff], H = ∇²F(s) of *this* cone.
+            (NsBlock::Nonsym(nscone), BlockScaling::Nonsym(sc)) => {
+                // η = −½ F'''(s)[ds_aff, (∇²F(s))⁻¹ dz_aff].
                 let sb = &s[off..off + 3];
-                let mut hl = [0.0; 6];
-                nscone.barrier_hess_lower(sb, &mut hl);
                 let dza = [dz_aff[off], dz_aff[off + 1], dz_aff[off + 2]];
-                let hinv_dza = chol_solve3(&hl, &dza).unwrap_or([0.0; 3]);
-                let u = [ds_aff[off], ds_aff[off + 1], ds_aff[off + 2]];
-                let eta = match third_dir_apply(&nscone, sb, &u, &hinv_dza) {
-                    Some(t3) => [-0.5 * t3[0], -0.5 * t3[1], -0.5 * t3[2]],
-                    None => [0.0; 3],
-                };
-                let rc = [
-                    -z[off] + sigma_mu * s_tilde[0] - eta[0],
-                    -z[off + 1] + sigma_mu * s_tilde[1] - eta[1],
-                    -z[off + 2] + sigma_mu * s_tilde[2] - eta[2],
-                ];
-                let mc = matvec3(minv, &rc);
-                out[off] = -mc[0];
-                out[off + 1] = -mc[1];
-                out[off + 2] = -mc[2];
+                let dsa = [ds_aff[off], ds_aff[off + 1], ds_aff[off + 2]];
+                let hinv_dza = nscone.barrier_hess_solve(sb, &dza);
+                let eta = nscone.barrier_third(sb, &dsa, &hinv_dza).map(|t| -0.5 * t);
+                let minv_eta = sc.apply(&eta);
+                for i in 0..3 {
+                    out[off + i] = sc.minv_z[i] - sigma_mu * sc.x_tilde[i] + minv_eta[i];
+                }
             }
             // Self-scaled corrector: rhs from the Jordan second-order term
             // s∘z + ds_aff∘dz_aff − σμe (the cone's own corrector).
@@ -1303,8 +1318,8 @@ fn recover_ds(cone: &NsCone, scalings: &[BlockScaling], comp: &[f64], dz: &[f64]
                     *di = -ci - *di;
                 }
             }
-            BlockScaling::Nonsym { minv, .. } => {
-                let mdz = matvec3(minv, &dz[off..off + 3]);
+            BlockScaling::Nonsym(sc) => {
+                let mdz = sc.apply(&[dz[off], dz[off + 1], dz[off + 2]]);
                 for i in 0..3 {
                     ds[off + i] = -comp[off + i] - mdz[i];
                 }
@@ -1313,7 +1328,7 @@ fn recover_ds(cone: &NsCone, scalings: &[BlockScaling], comp: &[f64], dz: &[f64]
     }
 }
 
-/// Legacy fixed interior-membership floor for the exp/power backtracking
+/// Legacy fixed interior-membership floor for the exp/power step length
 /// below — the upper bound `nscone_mem_tol` is capped at, so a well-scaled
 /// solve (`μ` not yet tiny) sees exactly today's behavior.
 const NSCONE_MEM_TOL_CAP: f64 = 1e-12;
@@ -1325,8 +1340,14 @@ const NSCONE_MEM_TOL_CAP: f64 = 1e-12;
 /// approaching machine epsilon before `μ` itself does.
 const NSCONE_MEM_TOL_MU_FACTOR: f64 = 1e-6;
 
+/// Largest fraction of the way to the boundary of an exp or power cone that
+/// [`max_step`] goes. The other cones use [`QpOptions::tau`] (0.99 by default)
+/// as it is. Over CBLIB's exp/power models the mean is 18.7 iterations at 0.95,
+/// 19.8 at 0.99 and 19.9 at 0.9.
+const NONSYM_BOUNDARY_FRACTION: f64 = 0.95;
+
 /// Interior-membership tolerance for [`max_step`]'s exp/power-cone
-/// backtracking, scaled by the current barrier parameter `μ` rather than a
+/// bisection, scaled by the current barrier parameter `μ` rather than a
 /// fixed constant (gh #339).
 ///
 /// A non-symmetric cone coordinate that legitimately tracks `μ` down the
@@ -1334,7 +1355,7 @@ const NSCONE_MEM_TOL_MU_FACTOR: f64 = 1e-6;
 /// vanish at the optimum, which is driven to `0` as `μ → 0` — shrinks *with*
 /// `μ`, not independently of it. A fixed absolute floor (the original
 /// `1e-12`) is blind to that: once such a coordinate's magnitude drops near
-/// the floor, the backtracking line search in `max_step` starts rejecting
+/// the floor, the step length in `max_step` starts rejecting
 /// *any* further legitimate shrinkage as if the point were leaving the cone,
 /// collapsing the step length geometrically iteration over iteration until
 /// it hits `0` well short of convergence — even though the point remains
@@ -1359,7 +1380,7 @@ fn nscone_mem_tol(mu: f64) -> f64 {
 
 /// Largest `α ∈ (0, α_cap]` keeping `s + α ds ∈ int K` and `z + α dz ∈ int K*`
 /// for every block, by closed form on orthant and second-order blocks, by
-/// eigenvalues on PSD blocks and by backtracking on exp/power blocks (no
+/// eigenvalues on PSD blocks and by bisection on exp/power blocks (no
 /// closed-form boundary root). Returns a strictly interior step.
 fn max_step(
     cone: &NsCone,
@@ -1393,37 +1414,44 @@ fn max_step(
             }
         }
     }
-    // Backtrack on each non-symmetric block's membership (primal s ∈ K, dual
+    // Bisect for the boundary of each non-symmetric block (primal s ∈ K, dual
     // z ∈ K*), using that block's own cone. The interior-membership floor is
     // μ-relative (gh #339), not the fixed `1e-12` this used to be — see
     // `nscone_mem_tol`.
     let mem_tol = nscone_mem_tol(mu);
-    let interior = |alpha: f64| -> bool {
-        for &(off, b) in &cone.blocks {
-            if let NsBlock::Nonsym(nscone) = b {
-                let sp = [
-                    s[off] + alpha * ds[off],
-                    s[off + 1] + alpha * ds[off + 1],
-                    s[off + 2] + alpha * ds[off + 2],
-                ];
-                let zp = [
-                    z[off] + alpha * dz[off],
-                    z[off + 1] + alpha * dz[off + 1],
-                    z[off + 2] + alpha * dz[off + 2],
-                ];
-                if !nscone.in_primal_cone(&sp, mem_tol) || !nscone.in_dual_cone(&zp, mem_tol) {
-                    return false;
-                }
+    let tau = tau.min(NONSYM_BOUNDARY_FRACTION);
+    for &(off, b) in &cone.blocks {
+        let NsBlock::Nonsym(nscone) = b else {
+            continue;
+        };
+        let at = |v: &[f64], dv: &[f64], a: f64| -> [f64; 3] {
+            std::array::from_fn(|i| v[off + i] + a * dv[off + i])
+        };
+        let inside = |a: f64| {
+            nscone.in_primal_cone(&at(s, ds, a), mem_tol)
+                && nscone.in_dual_cone(&at(z, dz, a), mem_tol)
+        };
+        let mut outside = alpha / tau;
+        if inside(outside) {
+            continue;
+        }
+        let mut within = 0.0;
+        // The relative width halves each time once `within > 0`, and a boundary
+        // closer than `2⁻⁶⁰` is a step of zero.
+        for _ in 0..60 {
+            let mid = 0.5 * (within + outside);
+            if inside(mid) {
+                within = mid;
+            } else {
+                outside = mid;
+            }
+            if outside - within < 1e-3 * outside {
+                break;
             }
         }
-        true
-    };
-    let mut bt = 0;
-    while !interior(alpha) && bt < 100 {
-        alpha *= 0.8;
-        bt += 1;
+        alpha = tau * within;
     }
-    if bt >= 100 { 0.0 } else { alpha }
+    alpha
 }
 
 /// Cone-aware infeasibility detection for the non-symmetric driver.
@@ -1565,6 +1593,11 @@ where
     // (and judge its accuracy) rather than whatever degenerate iterate we died
     // on. See the reduced-accuracy acceptance after the loop.
     let mut best_res = f64::INFINITY;
+    // The scale-relative stop: the lowest residual that was a real gain, how
+    // many iterations ago it was, and the last step length.
+    let mut rel_best = f64::INFINITY;
+    let mut since_gain = 0usize;
+    let mut last_alpha = 1.0_f64;
     let mut best: Option<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, f64, f64)> = None;
 
     for it in 0..opts.max_iter {
@@ -1649,6 +1682,36 @@ where
             status = QpStatus::Optimal;
             break;
         }
+        // The test above is absolute. Where the data or `1/τ` are large it asks
+        // for more digits than the KKT solve has left: its entries reach
+        // `1/μ` beside eigenvalues near `μ`, and once those are lost the steps
+        // shrink to nothing. So a solve that has stopped making fast progress
+        // may end on the scale-relative residual, confirmed by the certificate
+        // of the point itself.
+        if tau > 0.0 {
+            let rel = relative_residual(prob, &x, &y, &z, &s, &px_vec, tau, pres, dres)
+                .max(gap.max(sz / (tau * tau)) / (1.0 + (0.5 * xpx / tau + ctx).abs() / tau));
+            if rel < STALL_GAIN * rel_best {
+                rel_best = rel;
+                since_gain = 0;
+            } else {
+                since_gain += 1;
+            }
+            let solved = rel < opts.tol && (since_gain > 0 || last_alpha < FAST_STEP);
+            let stalled = since_gain >= STALL_ITERS;
+            if (solved || stalled)
+                && true_kkt_scale_rel(prob, &cone, &x, &y, &z, tau)
+                    .is_some_and(|c| c.is_solved(opts.tol) || (stalled && c.is_optimal(opts.tol)))
+            {
+                status = QpStatus::Optimal;
+                break;
+            }
+            if since_gain >= GIVE_UP_ITERS && rel_best < crate::qp::reduced_accuracy_band(opts.tol)
+            {
+                status = breakdown_status(res < crate::qp::reduced_accuracy_band(opts.tol));
+                break;
+            }
+        }
         // "Acceptable level": near the cone boundary the barrier Hessian blows
         // up (ψ → 0) and the scaling/factorization can break down a hair short
         // of `tol`. If that happens while the KKT residuals are already tiny
@@ -1716,35 +1779,33 @@ where
         let dkappa_aff = (-tau * kappa - kappa * dtau_aff) / tau;
         recover_ds(&cone, &scalings, &comp, &dz_aff, &mut ds_aff);
 
-        // Affine step (closed form on τ/κ + orthant, backtracking on exp).
+        // Affine step (closed form on τ/κ + orthant, bisection on exp).
         let cap = ray_step(tau, dtau_aff, opts.tau).min(ray_step(kappa, dkappa_aff, opts.tau));
         let alpha_aff = if m_ineq > 0 {
             max_step(&cone, &s, &ds_aff, &z, &dz_aff, opts.tau, cap, mu)
         } else {
             cap
         };
-        let mut dot_aff = (tau + alpha_aff * dtau_aff) * (kappa + alpha_aff * dkappa_aff);
-        for i in 0..m_ineq {
-            dot_aff += (s[i] + alpha_aff * ds_aff[i]) * (z[i] + alpha_aff * dz_aff[i]);
-        }
-        let mu_aff = dot_aff / (degree as f64 + 1.0);
-        let sigma = if mu > 0.0 {
-            (mu_aff / mu).powi(3).min(1.0)
-        } else {
-            0.0
-        };
+        // Dahl & Andersen 2021, §7.
+        let sigma = (1.0 - alpha_aff) * (1.0 - alpha_aff).powi(2).min(0.25);
         let sigma_mu = sigma * mu;
 
         // Centering + corrector step. rc = −z + σμ·s̃ − η, with the
         // nonsymmetric corrector η (Mehrotra second-order for orthant/τκ,
         // third-order for exp). `use_corr = false` drops η (a plain centering
         // step) — the safeguard fallback when the corrector overshoots.
-        // Use the corrector in the bulk iterations only. Near convergence its
-        // marginal benefit is gone and the finite-difference third-derivative
-        // perturbation can stall the endgame, so fall to pure centering (the
-        // provably convergent path) once residuals are within ~1e3·tol.
-        let near_conv = pres.max(dres).max(gap) < 1e3 * opts.tol;
-        let mut use_corr = !near_conv;
+        //
+        // The step that brings μ down to σμ removes the same share `1 − σ` of
+        // every residual, `ρ_τ` included, so μ and the residuals fall together
+        // and the iterates stay near the central path. (For a linear objective
+        // the embedding's skew symmetry then makes `Δs·Δz + Δτ·Δκ` vanish.)
+        // Removing all of `ρ` instead leaves the residuals ahead of μ, and the
+        // step shortens with the number of exp and power blocks.
+        let keep = 1.0 - sigma;
+        let scaled = |v: &[f64]| v.iter().map(|a| keep * a).collect::<Vec<f64>>();
+        let (keep_x, keep_y, keep_z) = (scaled(&rho_x), scaled(&rho_y), scaled(&rho_z));
+        let mut use_corr = true;
+        let mut with_corr: Option<Step> = None;
         let mut dtau = 0.0_f64;
         let mut dkappa = 0.0_f64;
         let mut alpha = 0.0_f64;
@@ -1757,7 +1818,7 @@ where
             } else {
                 comp_term(&cone, &scalings, &s, &z, sigma_mu, &mut comp);
             }
-            build_rhs(&rho_x, &rho_y, &rho_z, &comp, n, m_eq, m_ineq, &mut rhs);
+            build_rhs(&keep_x, &keep_y, &keep_z, &comp, n, m_eq, m_ineq, &mut rhs);
             if fact.solve_one(&mut rhs).is_err() {
                 solve_failed = true;
                 break;
@@ -1773,7 +1834,7 @@ where
             } else {
                 tau * kappa
             };
-            dtau = (-rho_tau - gtq - (sigma_mu - r_tk) / tau) / denom;
+            dtau = (-keep * rho_tau - gtq - (sigma_mu - r_tk) / tau) / denom;
             for i in 0..n {
                 dx[i] += dtau * p_x[i];
             }
@@ -1792,10 +1853,26 @@ where
             } else {
                 cap
             };
-            // If the corrector collapses the step, retry once without it.
-            if use_corr && alpha < 1e-2 {
+            // A corrector that leaves a short step: try the step without it too,
+            // and take the longer.
+            if use_corr && alpha < SHORT_STEP {
+                with_corr = Some(Step {
+                    alpha,
+                    dtau,
+                    dkappa,
+                    dx: dx.clone(),
+                    dy: dy.clone(),
+                    dz: dz.clone(),
+                    ds: ds.clone(),
+                });
                 use_corr = false;
                 continue;
+            }
+            if let Some(c) = with_corr.take()
+                && c.alpha > alpha
+            {
+                (alpha, dtau, dkappa) = (c.alpha, c.dtau, c.dkappa);
+                (dx, dy, dz, ds) = (c.dx, c.dy, c.dz, c.ds);
             }
             break;
         }
@@ -1838,6 +1915,7 @@ where
             }
         }
 
+        last_alpha = alpha;
         for i in 0..n {
             x[i] += alpha * dx[i];
         }

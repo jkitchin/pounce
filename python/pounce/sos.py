@@ -78,10 +78,9 @@ class SosResult:
         relaxation has no valid bound).
     status:
         Underlying SDP solve status (``"optimal"`` on success).
-        ``"optimal_inaccurate"`` also when the solve converged but its own
-        moments show that the bound is off by much more than ``tol``. That
-        happens on steep valleys without a box, where ``lower_bound`` can be
-        well above the minimum.
+        ``"optimal_inaccurate"`` also when the solve converged but the bound
+        looks off by much more than ``tol``: it is above a value that the
+        polynomial has, or the solution itself shows the error.
     is_exact:
         ``True`` when the moment matrix is flat — a *sufficient* certificate
         that ``lower_bound`` is the global minimum. Non-unique optima (which an

@@ -301,8 +301,14 @@ fn a_weakly_active_block_is_refused_in_any_units() {
                     let (q, s) = restate(&f.prob, s, u);
                     let at = format!("{name} at {x:?}, {which}, in system {k}");
                     match build(&q, &f.cone, &s) {
+                        // A solve ends within round-off of the tip, and on which
+                        // side of the power cone's flat faces is up to its sign.
                         Err(SensError::NonsmoothConePoint { block: 0, what }) => assert!(
-                            what.contains("collapsed") || what.contains("strict complementarity"),
+                            what.contains("collapsed")
+                                || what.contains("strict complementarity")
+                                || (which == "solved"
+                                    && x.iter().all(|v| *v == 0.0)
+                                    && what.contains("no single normal")),
                             "{at}: {what}"
                         ),
                         Err(e) => panic!("{at}: {e:?}"),

@@ -37,11 +37,12 @@ python3 benchmarks/cblib/run_cblib.py --dir /path/to/cblib   # more instances
 ```
 
 `--dir` points at a folder of additional `.cbf` files — e.g. a local CBLIB
-checkout. The reader supports the cone kinds `F`/`L=`/`L+`/`L-`/`EXP`/`Q`
-and the 3-D power cone (`POWCONES` / `@k:POW`); instances using PSD
-(`DCOORD`), rotated SOC (`QR`), or dual power cones are skipped with a
-clear error. The large power-cone instances (`2013_fir*`, ~120 MB) are not
-vendored; fetch them into a `--dir` to include them.
+checkout. The reader supports the cone kinds `F`/`L=`/`L+`/`L-`/`EXP`/`Q`,
+the 3-D power cone (`POWCONES` / `@k:POW`) and PSD constraints (`PSDCON`);
+instances using PSD variables (`PSDVAR`), rotated SOC (`QR`) or dual power
+cones are skipped with a clear error. The large power-cone instances
+(`2013_fir*`, ~120 MB) are not vendored; fetch them into a `--dir` to include
+them.
 
 The underlying `pounce_cblib <file.cbf> --json-output <out>` emits a full
 `pounce.solve-report/v1` JSON (the same schema the `.nl` path writes, with
@@ -87,6 +88,10 @@ The `expdesign_D_*` failures are resolved: they mix a PSD and exponential cones,
 which the driver refused until gh#1498. All 21 `expdesign_*` objectives from
 before the reader took entries above the diagonal are wrong, those of the 14
 that passed included; do not compare against them.
+
+All 110 exp- and power-cone instances tried, without `2013_fir*`, are solved since
+December 2026 (`isil01` is infeasible), after a change that keeps the iterates
+near the central path (`dev-notes/hsde.md`, "Many blocks").
 
 > Note: the raw solve report renders `QpStatus::NumericalFailure` as
 > `InternalError` (`pounce_cblib.rs:33`); classify on the stderr banner, not

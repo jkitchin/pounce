@@ -73,6 +73,13 @@ changes.
   blocks; `x` and the objective were right). An infeasibility certificate could
   be outside the cone the same way. They are now filled in so that the block is
   positive semidefinite.
+- **Models with many exponential or power cones take far fewer iterations.** The
+  count grew with the number of cones: 13 on average with 10 of them and 54 with
+  80, on random analytic centers. Of 106 CBLIB instances with such cones all are
+  now solved; before, 6 took over 12 s and 15 ended at
+  `Solved_To_Acceptable_Level`. On the others the mean went from 42 to 18. A model
+  with an objective near `1e7` ends `optimal` too, where `tol` on its absolute
+  duality gap was out of reach.
 - **PSD programs take fewer iterations, and some no longer stall.** The
   second-order correction was taken in coordinates that sent some models into
   cycles of hundreds of iterations; it is now taken in the scaled ones, as for
@@ -88,10 +95,15 @@ changes.
   `(x − 50)⁴ + (y + 30)²` up to 20 at `tol=1e-6` and 0.4 at the default, depending
   on the units. Where the first solve finds the
   solution far away, a second one is made with the origin there.
-- `sos_minimize` reports `optimal_inaccurate` where the solution itself shows that
-  the bound is off by much more than `tol`, as on steep valleys, and on the
-  Motzkin polynomial, which has no such bound. Python gives no `lower_bound` then.
-  A few correct bounds without a box are lost to this.
+- `sos_minimize` is right on steep valleys without a box, such as
+  `1000(y − x²)² + (5 − x)²`, where it could return a bound far above the minimum
+  as `optimal`. A local search now looks for the lowest value of the polynomial.
+  Where the bound is above that, the relaxation is solved again around that point,
+  and no bound above it is returned. All of 600 random valleys now get the right
+  bound, where over a third did not.
+- `sos_minimize` reports `optimal_inaccurate` where the bound still looks off by
+  much more than `tol`, as on the Motzkin polynomial, which has no such bound.
+  Python gives no `lower_bound` then.
 - The documentation said that `pounce` reads `.cbf` files. `pounce_cblib` does,
   a separate binary in the container image and the source tree.
 - `pounce_cblib` no longer drops entries of a PSD constraint that a `.cbf` file

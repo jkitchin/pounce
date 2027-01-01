@@ -306,7 +306,8 @@ off the central path:
 ```
 `s̃ = −F'(x)` is free (reuse `∇F`). `x̃ = −F'_*(s)` has no closed form for the
 exp cone: it is `x̃ = argminₓ{−⟨s,x⟩ − F(x)}`, i.e. solve `F'(x̃) = −s` by a
-damped Newton iteration (DA p. 347); then `F''_*(s) = [F''(x̃)]⁻¹`.
+damped Newton iteration (DA p. 347); then `F''_*(s) = [F''(x̃)]⁻¹`. (pounce
+reduces it to one scalar equation instead: "H5 status" below.)
 `Y^T S ≻ 0` (with `S, Y` below) ⇔ the iterate is off the path.
 
 **Secant equations — definition of a primal–dual scaling** (DA 8, DA 29). A
@@ -398,35 +399,33 @@ step, termination", so the existing certificate path is reused.
 Implemented and validated (all to intrinsic tolerance, `cargo test -p
 pounce-convex`):
 
-- **Conjugate-barrier gradient** `x̃ = −F'_*(z)` (`cones/exp.rs`,
-  `ExponentialCone::conjugate_grad`) — damped self-concordant Newton,
-  validated by exact round-trip (`p → −∇F(p) → recover p`) and the residual
-  equation `∇F(x̃) = −z`.
-- **Dual-aware scaling** `M = WᵀW` (`ExponentialCone::scaling` →
-  `ExpScaling`) — the closed form `Y(YᵀS)⁻¹Yᵀ + t·z_cp z_cpᵀ` with the BFGS
-  `t` (DA 32). The driver needs only `M` (not `W`/`W⁻¹`): the secants
-  pre-multiplied by `Wᵀ` are the exact, `W`-free identities `M·s = z`,
-  `M·x̃ = s̃`, which the tests confirm; `M` is SPD and reduces to `μ∇²F` near
-  the path.
+- **Conjugate-barrier gradient** `x̃ = −F'_*(z)`
+  (`BarrierCone::conjugate_point`) — one scalar equation with a slope between
+  1 and 2, solved by Newton, and closed forms from its root. Validated by
+  round-trip (`p → −∇F(p) → recover p`). It was a damped Newton solve in 3-D
+  before; see "Many blocks" below.
+- **Dual-aware scaling** (`cones::nonsym::scaling` → `NonsymScaling`) — `M⁻¹`,
+  which is all the driver uses, as a sum of three rank-one terms:
+  `ssᵀ/⟨s,z⟩ + δ_pδ_pᵀ/⟨δ_p,δ_d⟩ + c·wwᵀ`, with `δ_p = s − μx̃`,
+  `δ_d = z − μs̃`, `w = z × s̃`, and the BFGS weight (DA 32) turned into
+  `c = nᵀ(∇²F)⁻¹n/(μ⟨n,w⟩²)`, `n = s × x̃`. The secants `M⁻¹z = s` and
+  `M⁻¹s̃ = x̃` are what the tests check. Near the path it is `(μ∇²F)⁻¹`.
 - **Non-symmetric driver** (`hsde_nonsym::solve_conic_hsde_nonsym`) — the
   same homogeneous embedding + two-solve τ scheme as `hsde.rs`, with the
   cone `(z,z)` block `−M⁻¹` (dense 3×3, genuine off-diagonals reserved in a
   local `NsKkt`), `comp_term = −M⁻¹·rc`, `rc = −z + σμ·s̃`, and a
-  backtracking step on cone membership. **For the orthant it reduces exactly
+  step length found by bisection on cone membership. **For the orthant it reduces exactly
   to the symmetric Mehrotra step** (the correctness anchor). Validated on
   `min z : (1,1,z)∈K_exp` → `z = e`; `log-sum-exp` (2 exp + 1 orthant) →
   `log 2`; and a geometric program `min x + 1/x` → `2`.
-- **Third-order corrector** (DA 16/34) — `ExponentialCone::third_dir_apply`
-  computes `F'''(s)[u, v]` as a directional derivative of the Hessian
-  (validated against the exact identity `F'''(s)[s,v] = −2∇²F·v`); the driver
+- **Third-order corrector** (DA 16/34) — `BarrierCone::barrier_third` is
+  `F'''(s)[u, v]` in closed form (validated against the exact identity
+  `F'''(s)[s,v] = −2∇²F·v`); the driver
   forms `η = −½ F'''(s)[ds_aff, ∇²F⁻¹ dz_aff]` and folds `−η` into `rc`. For
   the orthant `η_i = ds_aff_i dz_aff_i/s_i` — exactly the Mehrotra
-  second-order term, so the orthant corrector *is* standard Mehrotra. Two
-  safeguards keep it robust: a step-collapse fallback to pure centering, and
-  gating the corrector off within `~1e3·tol` of convergence (its
-  finite-difference perturbation otherwise stalls the endgame). The FD step is
-  scaled `∝ 1/‖u‖` so the third derivative stays accurate for a tiny affine
-  step.
+  second-order term, so the orthant corrector *is* standard Mehrotra. When the
+  step comes out below 0.1, the driver also solves for the step without `η`
+  and takes the longer of the two.
 - **Public-API routing** — `ConeSpec::Exponential`; `solve_socp_ipm` detects
   any exp spec and routes to `hsde_nonsym` (`solve_nonsym`), with bound
   expansion into a trailing orthant block and bound-dual splitting exactly as
@@ -466,9 +465,41 @@ pounce-convex`):
   current iterate (IPOPT's "solved to acceptable level") instead of reporting a
   spurious `NumericalFailure`.
 
+### Many blocks
+
+Until December 2026 the iteration count grew with the number of exp and power
+blocks: 13 on analytic centers with 10 of them, 54 with 80. The cause was the
+right-hand side of the combined step. It took out all of the residual `ρ` while
+centering at `σμ`, where DA (and every embedding of this kind) take out
+`(1 − σ)ρ`, `ρ_τ` included. The residuals then run ahead of `μ`, the
+iterates leave the central path a little more at every step, and with many
+blocks there is always one at the boundary. The orthant part hid it, because a
+self-scaled block recovers from a bad step at once.
+
+Three smaller things made it worse, and each is now a closed form in
+`BarrierCone`:
+
+- `F'''[u, v]` by finite differences, whose step left the cone near the
+  boundary, so the corrector was dropped just where it was needed;
+- `M` built and then inverted by Cholesky, at a condition number near `1/ψ²`;
+- the corrector switched off near convergence, to keep that noise out.
+
+What did *not* help, measured with the rest in place: a neighbourhood test in
+the step length (80 of the 106 CBLIB instances solved, against 104), iterative
+refinement of the KKT solve against the unregularized matrix, a smaller
+regularization, and recovering `Δs` from the primal rows instead of from `M⁻¹Δz`.
+
+The end of a solve is limited by the KKT matrix itself: its `(z, z)` entries
+reach `1/μ` while the eigenvalues that matter there are near `μ`, so past
+`μ ~ 1e-10` they are lost in the rounding of the assembled block. That is why
+the loop may also stop on the scale-relative residual (`is_solved`, and
+`is_optimal` once progress has stopped), as Clarabel does, and at reduced
+accuracy after `GIVE_UP_ITERS` iterations without progress. The active-set
+polish then takes the point to full accuracy.
+
 **H6 (power cone) — landed.** The non-symmetric machinery was generalized
-(`cones/nonsym.rs`): `conjugate_grad`, the dual-aware scaling
-(`NonsymScaling`), and `third_dir_apply` are now generic over any 3-D
+(`cones/nonsym.rs`): the dual-aware scaling
+(`NonsymScaling`) is generic over any 3-D
 `BarrierCone` (which gained an `interior_reference` returning a point in
 `K ∩ K*`). The exp and power cones supply only their barrier oracles. The
 `PowerCone { alpha }` (`cones/power.rs`) implements `K_α = {|x| ≤ y^α z^{1−α}}`
