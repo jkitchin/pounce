@@ -81,8 +81,8 @@ changes.
 - **`QpFactorization.solve` gives the answers of `solve_qp`.** An unbounded
   problem could come back `optimal`, with an objective like `-2e10`, a poor warm
   start could make a bounded one `dual_infeasible` or `numerical_failure`, and a
-  warm start with a `NaN` in it always failed. An instance that the reused factor
-  does not settle is now solved again from scratch. In Rust,
+  `NaN` in the `x` or `z` of a warm start always failed. An instance that the
+  reused factor does not settle is now solved again from scratch. In Rust,
   `QpFactorization::build` keeps the backend constructor for that, so it has to
   be `'static`.
 - A QP that is unbounded along a direction in which `P = LLᵀ` is zero only up to
