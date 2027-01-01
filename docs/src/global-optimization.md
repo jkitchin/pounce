@@ -54,9 +54,10 @@ double well, a constrained problem, and a 2-D example — is in
 **Give the variables a box if you know one** (`x − l ≥ 0` and `u − x ≥ 0`, or
 `c − a·x² ≥ 0`). Then the bound is *certified*: `r.certified` is `True`, and the
 error of the solve is measured and subtracted. Without a box, the bound is as
-accurate as the SDP solve, and on a steep valley such as
-`1000(y − x²)² + (3 − x)²` that can leave it above the minimum. Most such answers
-come back as `optimal_inaccurate`, not all.
+accurate as the SDP solve. POUNCE compares it with the lowest value that a local
+search finds, solves again more accurately where it is above that, and never
+returns a bound above it. A bound that still looks wrong comes back as
+`optimal_inaccurate`. That is a check, not a proof.
 
 The same solver from Rust, via the `pounce-rs` facade with the `convex`
 feature on (`pounce-rs = { version = "0.9", features = ["convex"] }`):

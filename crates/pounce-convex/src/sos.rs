@@ -89,6 +89,28 @@ impl Polynomial {
             .sum()
     }
 
+    /// An upper bound on the value at `x`: [`Self::eval`] and what rounding can
+    /// have taken from it. Far out in a level valley a polynomial is the
+    /// difference of large terms, and `eval` alone finds `-0.01` where it is `0`.
+    fn eval_upper(&self, x: &[f64]) -> f64 {
+        self.eval(x) + 16.0 * f64::EPSILON * self.eval_magnitude(x)
+    }
+
+    /// The partial derivative by variable `j`.
+    fn derivative(&self, j: usize) -> Polynomial {
+        let terms = self.terms.iter().filter(|(e, _)| e[j] > 0);
+        Polynomial {
+            n_vars: self.n_vars,
+            terms: terms
+                .map(|(e, c)| {
+                    let mut lower = e.clone();
+                    lower[j] -= 1;
+                    (lower, c * e[j] as f64)
+                })
+                .collect(),
+        }
+    }
+
     /// `∏ₖ xₖ^{eₖ}` for a single exponent vector at `x`.
     fn monomial(e: &[usize], x: &[f64]) -> f64 {
         e.iter()
@@ -315,10 +337,6 @@ impl PolyProblem {
     /// and a radius per variable: a variable without a box gets the one for its
     /// origin and at least the other for its scale.
     fn equilibrated_about(&self, place: Option<&[(f64, f64)]>) -> (PolyProblem, Rescaling) {
-        fn nonzero_norm(p: &Polynomial) -> f64 {
-            let s = p.coeff_inf_norm();
-            if s > 0.0 { s } else { 1.0 }
-        }
         let (mut shift, mut scale, boxed) = self.domain_normalization();
         let free: Vec<usize> = (0..self.n_vars).filter(|&j| !boxed[j]).collect();
         // Domain first, coefficients second: the substitution rewrites every
@@ -342,16 +360,147 @@ impl PolyProblem {
             }
             moved = moved.map(|p| p.affine_substitute(&vec![0.0; self.n_vars], &r));
         }
-        let s_obj = nonzero_norm(&moved.objective);
+        moved.in_units(shift, scale, free.is_empty())
+    }
+
+    /// This program in the units `x = shift + scale·u`.
+    fn about(&self, shift: Vec<f64>, scale: Vec<f64>) -> (PolyProblem, Rescaling) {
+        self.map(|p| p.moved_to(&shift, &scale))
+            .in_units(shift, scale, false)
+    }
+
+    /// Divide each polynomial by its largest coefficient. The program is in the
+    /// units `x = shift + scale·u` already.
+    fn in_units(&self, shift: Vec<f64>, scale: Vec<f64>, boxed: bool) -> (PolyProblem, Rescaling) {
+        let size = |p: &Polynomial| {
+            let s = p.coeff_inf_norm();
+            if s > 0.0 { s } else { 1.0 }
+        };
         (
-            moved.map(|p| p.scaled(nonzero_norm(p))),
+            self.map(|p| p.scaled(size(p))),
             Rescaling {
-                s_obj,
+                s_obj: size(&self.objective),
                 shift,
                 scale,
-                boxed: free.is_empty(),
+                boxed,
             },
         )
+    }
+
+    /// Points of the feasible set with a low objective: where a local solve from
+    /// each of `starts` ends, and what the constraints it violates could be worth
+    /// there. Those that end outside the feasible set are left out.
+    ///
+    /// The method is an augmented Lagrangian: with `t = λ − ρ·c(x)`, clamped at
+    /// zero for an inequality, it minimizes `p + Σ (t² − λ²)/2ρ` by Newton steps
+    /// on the Hessian with its eigenvalues made positive, then takes `t` for `λ`.
+    fn descend(&self, starts: Vec<Vec<f64>>) -> Vec<(Vec<f64>, f64)> {
+        const MAX_ROUNDS: usize = 12;
+        const MAX_STEPS: usize = 100;
+        const MAX_HALVINGS: usize = 40;
+        /// The first `ρ`, its factor after a round that does not bring the
+        /// constraints ten times closer, and what counts as satisfied.
+        const PENALTY: f64 = 10.0;
+        const FEASIBLE: f64 = 1e-9;
+        let n = self.n_vars;
+        let all = || {
+            let constraints = self.inequalities.iter().chain(&self.equalities);
+            std::iter::once(&self.objective).chain(constraints)
+        };
+        let grads: Vec<Vec<Polynomial>> = all()
+            .map(|p| (0..n).map(|i| p.derivative(i)).collect())
+            .collect();
+        let hessians: Vec<Vec<Polynomial>> = (grads.iter())
+            .map(|g| (0..n * n).map(|k| g[k / n].derivative(k % n)).collect())
+            .collect();
+        let constraints: Vec<&Polynomial> = all().skip(1).collect();
+        let forces = |x: &[f64], lambda: &[f64], rho: f64| -> Vec<f64> {
+            (constraints.iter().zip(lambda).enumerate())
+                .map(|(k, (c, l))| {
+                    let t = l - rho * c.eval(x);
+                    if k < self.inequalities.len() {
+                        t.max(0.0)
+                    } else {
+                        t
+                    }
+                })
+                .collect()
+        };
+        let merit = |x: &[f64], lambda: &[f64], rho: f64| -> f64 {
+            let t = forces(x, lambda, rho);
+            let paid: f64 = t.iter().zip(lambda).map(|(t, l)| t * t - l * l).sum();
+            let f = self.objective.eval_upper(x) + paid / (2.0 * rho);
+            if f.is_finite() { f } else { f64::INFINITY }
+        };
+        let (mut vals, mut vecs) = (vec![0.0; n], vec![0.0; n * n]);
+        let mut lower = |x: &[f64], f: f64, lambda: &[f64], rho: f64| -> Option<(Vec<f64>, f64)> {
+            let t = forces(x, lambda, rho);
+            let mut g = vec![0.0; n];
+            let mut h = vec![0.0; n * n];
+            for (k, (dp, hp)) in grads.iter().zip(&hessians).enumerate() {
+                let weight = if k == 0 { 1.0 } else { -t[k - 1] };
+                if weight == 0.0 {
+                    continue;
+                }
+                let d: Vec<f64> = dp.iter().map(|p| p.eval(x)).collect();
+                for i in 0..n {
+                    g[i] += weight * d[i];
+                    for j in 0..n {
+                        h[i * n + j] += weight * hp[i * n + j].eval(x);
+                        if k > 0 {
+                            h[i * n + j] += rho * d[i] * d[j];
+                        }
+                    }
+                }
+            }
+            if !symmetric_eigen(&h, n, &mut vals, &mut vecs) {
+                return None;
+            }
+            let top = vals.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            let mut step = vec![0.0; n];
+            for (v, val) in vecs.chunks(n).zip(&vals) {
+                let slope: f64 = v.iter().zip(&g).map(|(a, b)| a * b).sum();
+                let size = slope / val.abs().max(1e-14 * top);
+                step.iter_mut().zip(v).for_each(|(s, a)| *s -= size * a);
+            }
+            (0..MAX_HALVINGS).find_map(|k| {
+                let t = 0.5_f64.powi(k as i32);
+                let y: Vec<f64> = x.iter().zip(&step).map(|(a, s)| a + t * s).collect();
+                let fy = merit(&y, lambda, rho);
+                (fy < f).then_some((y, fy))
+            })
+        };
+        let mut ends = Vec::new();
+        for mut x in starts {
+            let mut lambda = vec![0.0; constraints.len()];
+            let (mut rho, mut before) = (PENALTY, f64::INFINITY);
+            for _ in 0..MAX_ROUNDS {
+                let mut f = merit(&x, &lambda, rho);
+                for _ in 0..MAX_STEPS {
+                    match lower(&x, f, &lambda, rho) {
+                        Some(next) => (x, f) = next,
+                        None => break,
+                    }
+                }
+                // By how much each constraint is off, or has a force for nothing.
+                let next = forces(&x, &lambda, rho);
+                let off = |k: usize| (lambda[k] - next[k]).abs() / rho;
+                let worst = (0..next.len()).map(off).fold(0.0, f64::max);
+                let cost: f64 = (0..next.len()).map(|k| 2.0 * next[k].abs() * off(k)).sum();
+                lambda = next;
+                if worst <= FEASIBLE {
+                    if f.is_finite() {
+                        ends.push((x, cost));
+                    }
+                    break;
+                }
+                if worst > 0.1 * before {
+                    rho *= PENALTY;
+                }
+                before = worst;
+            }
+        }
+        ends
     }
 
     /// The program with `f` applied to each of its polynomials.
@@ -1017,7 +1166,7 @@ where
     // The change of variables is value-preserving, so undoing the objective
     // scale is all a bound-only solve needs.
     SosBound {
-        lower_bound: solved.gamma() * solved.resc.s_obj,
+        lower_bound: solved.bound(),
         status: solved.sol.status,
     }
 }
@@ -1051,9 +1200,9 @@ where
 pub struct SosSolution {
     /// Certified global lower bound `γ*` (= the global minimum when `is_exact`).
     pub lower_bound: f64,
-    /// `OptimalInaccurate` also where the SDP converged but its own moments show
-    /// that the bound is off by much more than `tol`, as on a steep valley
-    /// without a box.
+    /// `OptimalInaccurate` also where the SDP converged but the bound is off by
+    /// much more than `tol`, as far as can be told without a box: from a value
+    /// that the objective attains, or else from the SDP's own moments.
     pub status: QpStatus,
     /// `true` when the moment matrix is flat (`rank M_d = rank M_{d-1}`): the
     /// relaxation is then exact, so `lower_bound` is the global minimum.
@@ -1165,6 +1314,13 @@ where
     requested_result
 }
 
+/// The lowest objective value found at a point of the feasible set, and the
+/// point. Nothing until there is one.
+struct Lowest {
+    value: f64,
+    at: Vec<f64>,
+}
+
 /// The relaxation of a [`PolyProblem`] at one order, and the solution of its SDP.
 struct Relaxation {
     /// The program in the units of the SDP, and how to undo them.
@@ -1186,6 +1342,13 @@ impl Relaxation {
     /// promises to gain two digits the relaxation is solved once more with its
     /// origin there.
     ///
+    /// The bound cannot be above a value the objective attains. Where it is
+    /// above the lowest one found, by more than `tol` is worth, the relaxation is
+    /// solved again about that point, in units of how far from it the moments
+    /// still reach. That narrows a steep valley to the part where the solution
+    /// is, whose coefficients are smaller, and so is the error of a solve. It is
+    /// repeated for as long as the error falls.
+    ///
     /// An answer whose error is still well above `tol` is not `Optimal`. A box
     /// needs none of this: it gives the units, and a bound that is certified.
     fn solve<F>(prob: &PolyProblem, d: usize, opts: &QpOptions, make_backend: &mut F) -> Self
@@ -1194,17 +1357,34 @@ impl Relaxation {
     {
         /// The least gain, by [`Self::error_scale`], worth a second solve.
         const GAIN: f64 = 100.0;
-        /// The largest [`Self::miss`] over `tol` of an `Optimal` answer. On
-        /// random steep valleys, 113 of the 124 answers above it were wrong, and
-        /// from `10` to `50` half of them. Elsewhere hardly any gets to `10`.
+        /// How far from a value the objective attains a bound may be, over `tol`,
+        /// relative to that value. Where the moments give the minimizers there is
+        /// nothing else to gain, and it may be as far as a solve to `tol` leaves
+        /// open. On dense quartics in four to eight variables that saves half of
+        /// the time.
+        const ABOVE: f64 = 10.0;
+        /// Solves about the lowest point. Most gains are in the first.
+        const ROUNDS: usize = 6;
+        /// The largest [`Self::error`] of an `Optimal` answer, over `tol` in the
+        /// better units of the first and the last solve. It was chosen for
+        /// [`Self::miss`]: of random steep valleys solved once, 113 of the 124
+        /// answers above it were wrong, and from `10` to `50` half of them.
         const TRUSTED: f64 = 50.0;
 
         let mut best = Self::solve_in(prob.equilibrated(), d, opts, make_backend);
-        if best.resc.boxed || d == 0 || best.sol.status != QpStatus::Optimal {
+        if best.resc.boxed || d == 0 || !(best.converged() || best.gave_up()) {
             return best;
         }
+        let coefficients = best.resc.s_obj;
+        let mut lowest = Lowest {
+            value: f64::INFINITY,
+            at: Vec::new(),
+        };
+        best.search(prob, &mut lowest);
         let place = best.place();
-        if place.iter().all(|(mean, dev)| (mean + dev).is_finite()) {
+        if best.sol.status == QpStatus::Optimal
+            && place.iter().all(|(mean, dev)| (mean + dev).is_finite())
+        {
             let about: Vec<(f64, f64)> = (place.iter().zip(&best.resc.scale))
                 .map(|(&(mean, dev), r)| {
                     // To no more digits than are known, or are of use: a short
@@ -1219,15 +1399,50 @@ impl Relaxation {
                 >= GAIN * Self::error_scale(&units.1, &place, d)
             {
                 let again = Self::solve_in(units, d, opts, make_backend);
-                if again.sol.status == QpStatus::Optimal
-                    && again.miss() * again.resc.s_obj <= best.miss() * best.resc.s_obj
-                {
-                    best = again;
+                if again.sol.status == QpStatus::Optimal {
+                    again.search(prob, &mut lowest);
+                    if again.error(&lowest, opts.tol) <= best.error(&lowest, opts.tol) {
+                        best = again;
+                    }
                 }
             }
         }
-        if best.miss() > TRUSTED * opts.tol {
+        for _ in 0..ROUNDS {
+            let settled = best.sol.status == QpStatus::Optimal && {
+                let above = best.bound() - lowest.value;
+                let open = best.resc.s_obj;
+                let mut least = ABOVE * (1.0 + lowest.value.abs());
+                if best.has_minimizers() {
+                    least = least.max(open);
+                }
+                // Further below than a solve leaves open is for the relaxation,
+                // not the units.
+                above.abs() <= opts.tol * least || above < -opts.tol * open
+            };
+            if settled || lowest.at.is_empty() {
+                break;
+            }
+            let units = best.units_about(prob, &lowest.at);
+            let again = Self::solve_in(units, d, opts, make_backend);
+            if again.sol.status != QpStatus::Optimal {
+                break;
+            }
+            again.search(prob, &mut lowest);
+            if again.error(&lowest, opts.tol) >= best.error(&lowest, opts.tol) {
+                break;
+            }
+            best = again;
+        }
+        if best.sol.status == QpStatus::Optimal
+            && best.error(&lowest, opts.tol)
+                > TRUSTED * opts.tol * best.resc.s_obj.min(coefficients)
+        {
             best.sol.status = QpStatus::OptimalInaccurate;
+        }
+        // What is left is within what a solve can tell, and a bound above a value
+        // that is attained is none.
+        if let Some(gamma) = best.sol.x.first_mut() {
+            *gamma = gamma.min(lowest.value / best.resc.s_obj);
         }
         best
     }
@@ -1257,6 +1472,32 @@ impl Relaxation {
         self.sol.x.first().copied().unwrap_or(f64::NEG_INFINITY)
     }
 
+    /// The bound, in the caller's units.
+    fn bound(&self) -> f64 {
+        self.gamma() * self.resc.s_obj
+    }
+
+    /// Whether the minimizers can be read off the moments.
+    fn has_minimizers(&self) -> bool {
+        recover_from_moments(&self.prob, &self.mi, &self.sol.y, self.gamma()).is_exact
+    }
+
+    fn converged(&self) -> bool {
+        matches!(
+            self.sol.status,
+            QpStatus::Optimal | QpStatus::OptimalInaccurate
+        )
+    }
+
+    /// Whether the solve ended without an answer that stands once a point of the
+    /// feasible set is known: a bound above every number says that there is none.
+    fn gave_up(&self) -> bool {
+        matches!(
+            self.sol.status,
+            QpStatus::IterationLimit | QpStatus::NumericalFailure | QpStatus::DualInfeasible
+        )
+    }
+
     /// The moment of `xᵅ`, of a measure of mass one.
     fn moment(&self, alpha: &[usize]) -> f64 {
         let y = |alpha: &[usize]| self.sol.y[self.mi.row_of[alpha]];
@@ -1278,6 +1519,113 @@ impl Relaxation {
                 (self.resc.shift[j] + r * mean, r * dev)
             })
             .collect()
+    }
+
+    /// Look for a value of the objective below `lowest`, from where the optimal
+    /// measure has its mass (its mean, and a standard deviation to either side
+    /// along each axis of its covariance) and from points about the origin of
+    /// the SDP. The second kind finds the lower of two wells where the solve
+    /// ended in the other.
+    fn search(&self, prob: &PolyProblem, lowest: &mut Lowest) {
+        /// Distances from the origin, and how many variables get a sign each.
+        const SIZES: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+        const SIGNS: usize = 4;
+        let n = self.mi.n_vars;
+        let power = |ks: &[usize]| {
+            let mut alpha = vec![0; n];
+            ks.iter().for_each(|&k| alpha[k] += 1);
+            self.moment(&alpha)
+        };
+        let mean: Vec<f64> = (0..n).map(|j| power(&[j])).collect();
+        let cov: Vec<f64> = (0..n * n)
+            .map(|k| power(&[k / n, k % n]) - mean[k / n] * mean[k % n])
+            .collect();
+        let mut starts = Vec::new();
+        for size in SIZES {
+            for signs in 0..1usize << n.min(SIGNS) {
+                let sign = |j: usize| {
+                    if signs >> (j % SIGNS) & 1 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                };
+                starts.push((0..n).map(|j| size * sign(j)).collect());
+            }
+        }
+        let (mut vals, mut vecs) = (vec![0.0; n], vec![0.0; n * n]);
+        if cov.iter().all(|v| v.is_finite()) && symmetric_eigen(&cov, n, &mut vals, &mut vecs) {
+            for (axis, var) in vecs.chunks(n).zip(&vals) {
+                let dev = var.max(0.0).sqrt();
+                for t in [dev, -dev] {
+                    starts.push(mean.iter().zip(axis).map(|(m, a)| m + t * a).collect());
+                }
+            }
+            starts.push(mean);
+        }
+        for (u, cost) in self.prob.descend(starts) {
+            let x = self.resc.unmap(&u);
+            let value = prob.objective.eval_upper(&x) + cost * self.resc.s_obj;
+            if value < lowest.value {
+                *lowest = Lowest { value, at: x };
+            }
+        }
+    }
+
+    /// `prob` about `centre`, in units of how far the optimal measure is from it,
+    /// or as much smaller as it takes to have no larger coefficients than this
+    /// solve had. Larger ones make a larger error, and where the moments are off
+    /// they can put the measure a thousand units away.
+    fn units_about(&self, prob: &PolyProblem, centre: &[f64]) -> (PolyProblem, Rescaling) {
+        /// The least scale over the largest, and the grid the origin is on over
+        /// the scale: a short number leaves less round-off.
+        const NARROWEST: f64 = 1e-3;
+        const GRID: f64 = 1.0 / 1024.0;
+        let far: Vec<f64> = (self.place().iter().zip(centre))
+            .map(|((mean, dev), x)| (mean - x).hypot(*dev))
+            .collect();
+        let most = far.iter().fold(0.0_f64, |m, v| m.max(*v));
+        let mut scale: Vec<f64> = if most > 0.0 && far.iter().all(|v| v.is_finite()) {
+            far.iter()
+                .map(|v| v.max(NARROWEST * most).log2().ceil().exp2())
+                .collect()
+        } else {
+            self.resc.scale.clone()
+        };
+        let about = |scale: &[f64]| {
+            let shift = (centre.iter().zip(scale))
+                .map(|(x, r)| (x / (GRID * r)).round() * GRID * r)
+                .collect();
+            prob.about(shift, scale.to_vec())
+        };
+        let mut units = about(&scale);
+        while units.1.s_obj > self.resc.s_obj {
+            scale.iter_mut().for_each(|r| *r *= 0.5);
+            let smaller = about(&scale);
+            // The constant is there in any units.
+            if smaller.1.s_obj >= units.1.s_obj {
+                break;
+            }
+            units = smaller;
+        }
+        units
+    }
+
+    /// About how far off [`Self::bound`] is: how far it is from the lowest value
+    /// found. A bound above that is wrong by at least the difference. One below
+    /// can be right, as the relaxation need not be exact, so the difference
+    /// counts up to what the solve leaves open, which is [`Self::miss`] or what
+    /// `tol` is worth in its units. With nothing found it is [`Self::miss`].
+    fn error(&self, lowest: &Lowest, tol: f64) -> f64 {
+        if !self.converged() {
+            return f64::INFINITY;
+        }
+        let miss = self.miss() * self.resc.s_obj;
+        if lowest.at.is_empty() {
+            return miss;
+        }
+        let above = self.bound() - lowest.value;
+        above.max((-above).min(miss.max(tol * self.resc.s_obj)))
     }
 
     /// What the error of a solve in the units `resc` is proportional to, for a
@@ -1825,8 +2173,8 @@ mod tests {
     }
 
     /// gh #345: a coarser order whose bound is not certified does not stand in
-    /// for the requested one. Order 2 converges in 9 iterations and order 4 needs
-    /// more than 15. Without the gate the answer to order 4 is order 2's, as
+    /// for the requested one. Order 2 converges in 8 iterations and order 4 needs
+    /// more than 10. Without the gate the answer to order 4 is order 2's, as
     /// `Optimal`, and nothing says that order 4 failed.
     #[test]
     fn an_uncertified_coarser_order_does_not_stand_in_for_a_failed_one() {
@@ -1839,7 +2187,7 @@ mod tests {
             ([1, 0], 0.3),
         ]));
         let opts = QpOptions {
-            max_iter: 12,
+            max_iter: 9,
             ..sos_opts()
         };
         let coarse = sos_minimize_opts(&prob, Some(2), &opts, backend);
@@ -2742,8 +3090,8 @@ mod tests {
         }
     }
 
-    fn poly(terms: &[([usize; 2], f64)]) -> Polynomial {
-        Polynomial::new(2, terms.iter().map(|(e, c)| (e.to_vec(), *c)).collect())
+    fn poly<const N: usize>(terms: &[([usize; N], f64)]) -> Polynomial {
+        Polynomial::new(N, terms.iter().map(|(e, c)| (e.to_vec(), *c)).collect())
     }
 
     /// Variables without a box, in units from 1e-6 to 1e6 and different ones
@@ -2981,25 +3329,232 @@ mod tests {
         }
     }
 
-    /// `100(y − x²)² + (5 − x)²`, too steep to gain two digits by moving the
-    /// origin. Its bound is about `3`, for a minimum of `0`, and was `Optimal`.
+    /// `w(x) + steep·(y − q(x))²`, with coefficients from the constant up.
+    fn valley(w: &[f64], steep: f64, q: &[f64]) -> PolyProblem {
+        let mut terms: Vec<([usize; 2], f64)> =
+            (w.iter().enumerate()).map(|(i, c)| ([i, 0], *c)).collect();
+        terms.push(([0, 2], steep));
+        for (i, a) in q.iter().enumerate() {
+            terms.push(([i, 1], -2.0 * steep * a));
+            terms.extend((q.iter().enumerate()).map(|(j, b)| ([i + j, 0], steep * a * b)));
+        }
+        PolyProblem::new(poly(&terms))
+    }
+
+    /// `c·((x − a)(x − b))² + e·x`, from the constant up.
+    fn two_wells(c: f64, a: f64, b: f64, e: f64) -> [f64; 5] {
+        let (s, m) = (a + b, a * b);
+        let square = [m * m, -2.0 * m * s, s * s + 2.0 * m, -2.0 * s, 1.0];
+        let mut w = square.map(|v| c * v);
+        w[1] += e;
+        w
+    }
+
+    /// The minimizer is far along a steep valley: every bound was up to `25` too
+    /// high or missing, some as `Optimal`. The units of the first solve have to
+    /// reach along the valley, and no solve to `tol` in those is accurate.
     #[test]
-    fn a_bound_its_own_moments_contradict_is_not_optimal() {
-        let steep = PolyProblem::new(poly(&[
-            ([0, 0], 25.0),
-            ([1, 0], -10.0),
-            ([2, 0], 1.0),
-            ([0, 2], 100.0),
-            ([2, 1], -200.0),
-            ([4, 0], 100.0),
-        ]));
+    fn a_steep_valley_has_the_right_bound() {
+        for (a, steep, q) in [
+            (5.0_f64, 100.0, &[0.0, 0.0, 1.0][..]),
+            (5.0, 1000.0, &[0.0, 0.0, 1.0]),
+            (-4.7, 2300.0, &[-1.4, 3.6, -2.4]),
+            // This one takes two more solves. After one it is still inaccurate.
+            (3.0, 3000.0, &[0.0, -1.0, 0.0, 2.0]),
+        ] {
+            let prob = valley(&[a * a, -2.0 * a, 1.0], steep, q);
+            let at = [a, q.iter().rev().fold(0.0, |f, c| f * a + c)];
+            for (order, tol) in [(2, 1e-6), (2, 1e-8), (3, 1e-6), (3, 1e-8)] {
+                let case = format!("steep {steep}, order {order}, tol {tol}");
+                let opts = QpOptions { tol, ..sos_opts() };
+                let r = sos_minimize_opts(&prob, Some(order), &opts, backend);
+                assert_eq!(r.status, QpStatus::Optimal, "{case}: {r:?}");
+                assert!(r.lower_bound < 1e-6, "{case}: {r:?}");
+                assert!(r.lower_bound > -1e-2, "{case}: {r:?}");
+                for x in &r.minimizers {
+                    assert!((x[0] - at[0]).abs() < 0.1, "{case}: {r:?}");
+                    assert!((x[1] - at[1]).abs() < 1.0, "{case}: {r:?}");
+                }
+            }
+        }
+    }
+
+    /// Two wells on the floor of a steep valley. The first solve ended at the
+    /// higher one, or with no answer: the bounds were `-0.61` and `1.33`, as
+    /// `Optimal`.
+    #[test]
+    fn the_lower_of_two_wells_is_found() {
+        for (w, steep, q) in [
+            (two_wells(0.7, 0.3, 3.6, -1.7), 175.0, [0.06, 0.31, -0.46]),
+            (
+                two_wells(1.3, 3.8, -2.9, -0.46),
+                1600.0,
+                [-0.04, 0.22, 0.62],
+            ),
+        ] {
+            let min = (-60_000..60_000)
+                .map(|i| i as f64 * 1e-4)
+                .map(|x| w.iter().rev().fold(0.0, |f, c| f * x + c))
+                .fold(f64::INFINITY, f64::min);
+            let prob = valley(&w, steep, &q);
+            for (order, tol) in [(2, 1e-6), (2, 1e-8), (3, 1e-6), (3, 1e-8)] {
+                let case = format!("minimum {min}, order {order}, tol {tol}");
+                let opts = QpOptions { tol, ..sos_opts() };
+                let r = sos_minimize_opts(&prob, Some(order), &opts, backend);
+                assert_eq!(r.status, QpStatus::Optimal, "{case}: {r:?}");
+                assert!((r.lower_bound - min).abs() < 1e-4, "{case}: {r:?}");
+            }
+        }
+    }
+
+    /// The minimizer `(5, 25)` of a steep valley with a constraint through it. On
+    /// `y = 5x` the valley has a second well, at the origin, whose value `25` was
+    /// the bound. On `x + y = 30` the relaxation was called unbounded. Under
+    /// `y ≥ x + 20` the other well is at `(-4, 16)`, and only a search that can
+    /// follow the constraint finds the lower one.
+    #[test]
+    fn a_steep_valley_with_a_constraint_has_the_right_bound() {
+        let free = |steep: f64| valley(&[25.0, -10.0, 1.0], steep, &[0.0, 0.0, 1.0]);
+        let through = poly(&[([1, 0], 5.0), ([0, 1], -1.0)]);
+        let across = poly(&[([1, 0], 1.0), ([0, 1], 1.0), ([0, 0], -30.0)]);
+        let above = poly(&[([1, 0], -1.0), ([0, 1], 1.0), ([0, 0], -20.0)]);
+        for (name, prob, order, tol) in [
+            ("y = 5x", free(1000.0).eq(through.clone()), 2, 1e-6),
+            ("y = 5x", free(1000.0).eq(through), 3, 1e-6),
+            ("x + y = 30", free(1000.0).eq(across.clone()), 2, 1e-8),
+            ("x + y = 30", free(100.0).eq(across), 3, 1e-6),
+            ("y >= x + 20", free(100.0).ge(above.clone()), 2, 1e-8),
+            ("y >= x + 20", free(1000.0).ge(above), 2, 1e-6),
+        ] {
+            let opts = QpOptions { tol, ..sos_opts() };
+            let r = sos_minimize_opts(&prob, Some(order), &opts, backend);
+            let case = format!("{name}, order {order}, tol {tol}: {r:?}");
+            assert_eq!(r.status, QpStatus::Optimal, "{case}");
+            assert!(r.lower_bound.abs() < 1e-3, "{case}");
+        }
+    }
+
+    /// A bound that is as good as a solve to `tol` leaves it is not solved for
+    /// again where the minimizers are known, which doubled the time of a dense
+    /// quartic. Where they are not, as on this valley, it is. Nor is one far
+    /// below every value, as the relaxation of the last polynomial is not exact:
+    /// its second solve is the one with a trace penalty.
+    #[test]
+    fn a_solve_that_gives_the_minimizer_is_not_repeated() {
+        let count = |prob: &PolyProblem, order: usize| {
+            let mut solves = 0;
+            let r = sos_minimize(prob, Some(2), || {
+                solves += 1;
+                backend()
+            });
+            assert_eq!(r.status, QpStatus::Optimal, "{r:?}");
+            (solves, r.is_exact)
+        };
+        // Squares of a·x² + b·xy + c·y² + d·x + e·y − (a + b + c + d + e), and
+        // (x − 1)² + (y − 1)².
+        let mut terms = vec![([2, 0], 1.0), ([0, 2], 1.0), ([0, 0], 2.0)];
+        terms.extend([([1, 0], -2.0), ([0, 1], -2.0)]);
+        for c in [[-4.0, -3.0, 3.0, 0.0, -9.0], [2.0, 4.0, -4.0, -5.0, -1.0]] {
+            let mut q: Vec<_> = [[2, 0], [1, 1], [0, 2], [1, 0], [0, 1]]
+                .into_iter()
+                .zip(c)
+                .collect();
+            q.push(([0, 0], -c.iter().sum::<f64>()));
+            for (e, v) in &q {
+                terms.extend((q.iter()).map(|(f, w)| ([e[0] + f[0], e[1] + f[1]], v * w)));
+            }
+        }
+        assert_eq!(count(&PolyProblem::new(poly(&terms)), 2), (1, true));
+        let valley = valley(&[1.0, -2.0, 1.0], 100.0, &[0.0, 0.0, 1.0]);
+        assert_eq!(count(&valley, 2), (3, true));
+        let motzkin = [([4, 2], 1.0), ([2, 4], 1.0), ([2, 2], -3.0), ([0, 0], 1.0)];
+        let bounded = [&motzkin[..], &[([6, 0], 0.01), ([0, 6], 0.01)]].concat();
+        assert_eq!(count(&PolyProblem::new(poly(&bounded)), 3), (2, false));
+    }
+
+    /// The first solve of [`the_lower_of_two_wells_is_found`] is done in ten
+    /// iterations, and the ones about the lower well are not. Its bound is then
+    /// known to be above that well, and nothing better is known.
+    #[test]
+    fn a_bound_above_an_attained_value_is_not_optimal() {
+        let w = two_wells(0.7, 0.3, 3.6, -1.7);
+        let prob = valley(&w, 175.0, &[0.06, 0.31, -0.46]);
         let opts = QpOptions {
             tol: 1e-6,
+            max_iter: 10,
             ..sos_opts()
         };
-        let r = sos_minimize_opts(&steep, Some(3), &opts, backend);
+        let r = sos_minimize_opts(&prob, Some(3), &opts, backend);
         assert_eq!(r.status, QpStatus::OptimalInaccurate, "{r:?}");
-        assert!(!r.is_exact && r.minimizers.is_empty(), "{r:?}");
+        assert!((r.lower_bound + 6.2091).abs() < 1e-3, "{r:?}");
+        assert!(!r.is_exact, "{r:?}");
+    }
+
+    /// A square whose zeros `y = −x/3`, `z = 0` reach out to infinity, with the
+    /// rest of `xz + 3y² + xy = 0`. Far out the value is what rounding leaves of
+    /// large terms, and a search that took it as it came went down to `-1e7`.
+    #[test]
+    fn a_level_valley_is_not_searched_for_rounding() {
+        let q = [([1, 0, 1], 1.0), ([0, 2, 0], 3.0), ([1, 1, 0], 1.0)];
+        let square = q.map(|(e, v)| q.map(|(f, w)| ([0, 1, 2].map(|k| e[k] + f[k]), v * w)));
+        let prob = PolyProblem::new(poly(&square.concat()));
+        for tol in [1e-6, 1e-8] {
+            let opts = QpOptions { tol, ..sos_opts() };
+            let r = sos_minimize_opts(&prob, Some(2), &opts, backend);
+            assert_eq!(r.status, QpStatus::Optimal, "{r:?}");
+            assert!(r.lower_bound.abs() < 1e-5, "{r:?}");
+        }
+    }
+
+    /// Each of five variables has a well at `±1`. In the lowest one the first is
+    /// at `+1` and the others are at `−1`, or also the other way round. No fixed
+    /// start has that pattern, since the signs repeat after four variables. The
+    /// moments have to give it, and with two of them their mean is no help.
+    #[test]
+    fn the_search_starts_from_the_moments_too() {
+        let unit = |j: usize, k: usize| std::array::from_fn(|i| if i == j { k } else { 0 });
+        let wells = (0..5).flat_map(|j| [(unit(j, 4), 1.0), (unit(j, 2), -2.0)]);
+        let wells: Vec<([usize; 5], f64)> = wells.collect();
+        let tilt = (0..5).map(|j| (unit(j, 1), if j == 0 { -0.3 } else { 0.3 }));
+        let pairs = (1..5).map(|j| (std::array::from_fn(|i| usize::from(i == 0 || i == j)), 0.3));
+        for rest in [tilt.collect::<Vec<_>>(), pairs.collect()] {
+            let prob = PolyProblem::new(poly(&[wells.clone(), rest].concat()));
+            let solved = Relaxation::solve_in(prob.equilibrated(), 2, &sos_opts(), &mut backend);
+            let mut lowest = Lowest {
+                value: f64::INFINITY,
+                at: Vec::new(),
+            };
+            solved.search(&prob, &mut lowest);
+            let at = &lowest.at;
+            assert!(at[1..].iter().all(|x| x * at[0] < -0.9), "{at:?}");
+        }
+    }
+
+    /// [`PolyProblem::descend`] ends at points of the feasible set only, with
+    /// what an active constraint is still off by priced in.
+    #[test]
+    fn a_descent_ends_in_the_feasible_set() {
+        let bowl = || PolyProblem::new(poly(&[([2, 0], 1.0), ([0, 2], 1.0)]));
+        let line = |c: f64| poly(&[([1, 0], 1.0), ([0, 1], 1.0), ([0, 0], c)]);
+        let starts = || vec![vec![0.3, -0.7], vec![4.0, 4.0]];
+        for (prob, min) in [
+            (bowl(), 0.0),
+            (bowl().ge(line(1.0)), 0.0),
+            (bowl().ge(line(-1.0)), 0.5),
+            (bowl().eq(line(-1.0)), 0.5),
+        ] {
+            let ends = prob.descend(starts());
+            assert_eq!(ends.len(), 2);
+            for (x, cost) in ends {
+                let f = prob.objective.eval(&x);
+                assert!((f - min).abs() < 1e-8, "{f} at {x:?}, not {min}");
+                assert!(f + cost >= min - 1e-15, "{f} + {cost} at {x:?}, not {min}");
+            }
+        }
+        // x + y ≥ 1 and x + y ≤ −1.
+        let empty = poly(&[([1, 0], -1.0), ([0, 1], -1.0), ([0, 0], -1.0)]);
+        let none = bowl().ge(line(-1.0)).ge(empty);
+        assert!(none.descend(starts()).is_empty());
     }
 
     /// The fallback the scale comes from: with nothing to balance it is the
@@ -3009,7 +3564,7 @@ mod tests {
         for p in [
             poly(&[([2, 0], 1e-9), ([0, 2], 1e-9)]),
             poly(&[([0, 0], 3.0)]),
-            poly(&[]),
+            poly::<2>(&[]),
         ] {
             let prob = PolyProblem::new(p);
             let (_, r) = prob.equilibrated();
