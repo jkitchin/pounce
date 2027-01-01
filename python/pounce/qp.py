@@ -1704,6 +1704,10 @@ class QpFactorization:
         Pass ``warm_start`` (a previous :class:`QpResult` for a nearby
         problem) to also seed the iteration — combining symbolic-factor
         reuse with warm starting.
+
+        Where the reused factor gives neither an optimum nor a proof of
+        infeasibility, the instance is solved again the way :func:`solve_qp`
+        does it, and ``iters`` counts both.
         """
         if c is None:
             raise ValueError("QpFactorization.solve: `c` is required")

@@ -276,3 +276,103 @@ fn stale_warm_start_dims_fall_back_to_cold() {
     let sol = solve_qp_ipm_warm(&prob, &opts, &bogus, backend);
     assert_eq!(sol.status, QpStatus::Optimal);
 }
+
+fn dense(p: &[&[f64]], c: &[f64], g: &[&[f64]], h: &[f64]) -> QpProblem {
+    let lower = (0..p.len()).flat_map(|i| (0..=i).map(move |j| (i, j)));
+    QpProblem {
+        n: c.len(),
+        p_lower: lower.map(|(i, j)| Triplet::new(i, j, p[i][j])).collect(),
+        c: c.to_vec(),
+        a: vec![],
+        b: vec![],
+        g: (0..g.len())
+            .flat_map(|i| (0..c.len()).map(move |j| (i, j)))
+            .map(|(i, j)| Triplet::new(i, j, g[i][j]))
+            .collect(),
+        h: h.to_vec(),
+        lb: vec![],
+        ub: vec![],
+    }
+}
+
+/// A start that cannot help costs the handle time, never the answer. Each of
+/// these came back `NumericalFailure` at iteration 0.
+#[test]
+fn factorization_handle_survives_a_start_it_cannot_use() {
+    let opts = QpOptions::default();
+    let prob = capped_qp(&[-1.0, -2.0, -0.5, -1.5], 2.0);
+    let cold = solve_qp_ipm(&prob, &opts, backend);
+    assert_eq!(cold.status, QpStatus::Optimal);
+    let mut handle = QpFactorization::build(&prob, &opts, backend).expect("factor builds");
+    for x0 in [f64::NAN, f64::INFINITY, 1e300] {
+        let mut warm = QpWarmStart::from_solution(&cold);
+        warm.x[0] = x0;
+        let sol = handle.solve_warm(&prob, &warm);
+        assert_eq!(sol.status, QpStatus::Optimal, "x0 = {x0}");
+        assert!((sol.obj - cold.obj).abs() < 1e-6, "x0 = {x0}: {}", sol.obj);
+    }
+    // The handle is as good as new after them.
+    let good = handle.solve_warm(&prob, &QpWarmStart::from_solution(&cold));
+    assert_eq!(good.status, QpStatus::Optimal);
+    assert!(good.iters <= cold.iters);
+}
+
+/// An unbounded problem's iterate goes off along the ray with a residual that
+/// is small for its size. The handle called that `Optimal` (objective -1.3e10).
+#[test]
+fn factorization_handle_does_not_call_an_unbounded_problem_optimal() {
+    let prob = dense(
+        &[
+            &[8.0, 8.0, 4.0, -2.0],
+            &[8.0, 8.0, 4.0, -2.0],
+            &[4.0, 4.0, 4.0, -2.0],
+            &[-2.0, -2.0, -2.0, 1.0],
+        ],
+        &[0.0, 4.0, -1.0, 3.0],
+        &[&[-1.0, -3.0, 3.0, -3.0], &[-3.0, 3.0, 3.0, -1.0]],
+        &[-1.0, 2.0],
+    );
+    let opts = QpOptions::default();
+    let mut handle = QpFactorization::build(&prob, &opts, backend).expect("factor builds");
+    for use_hsde in [true, false] {
+        let opts = QpOptions { use_hsde, ..opts };
+        let one_shot = solve_qp_ipm(&prob, &opts, backend);
+        assert_eq!(one_shot.status, QpStatus::DualInfeasible);
+    }
+    assert_eq!(handle.solve(&prob).status, QpStatus::DualInfeasible);
+}
+
+/// The optima of this problem are a ray's worth of points, and a start far out
+/// along it made the handle call the problem unbounded. Its minimum is -115.
+#[test]
+fn a_start_far_along_an_unbounded_face_is_not_an_unbounded_problem() {
+    let prob = dense(
+        &[
+            &[2.0, -2.0, 0.0, -2.0, 1.0],
+            &[-2.0, 3.0, -2.0, 0.0, 0.0],
+            &[0.0, -2.0, 12.0, 8.0, 0.0],
+            &[-2.0, 0.0, 8.0, 8.0, -2.0],
+            &[1.0, 0.0, 0.0, -2.0, 2.0],
+        ],
+        &[-3.0, -2.0, -2.0, 2.0, -2.0],
+        &[&[0.0, -3.0, 2.0, -2.0, -3.0], &[0.0, 2.0, -1.0, -2.0, 2.0]],
+        &[3.0, -2.0],
+    );
+    let opts = QpOptions::default();
+    let cold = solve_qp_ipm(&prob, &opts, backend);
+    assert_eq!(cold.status, QpStatus::Optimal);
+    assert!((cold.obj + 115.0).abs() < 1e-5, "{}", cold.obj);
+    let mut handle = QpFactorization::build(&prob, &opts, backend).expect("factor builds");
+    for scale in [1e7, 1e8, -1e8, 1e9] {
+        let mut warm = QpWarmStart::from_solution(&cold);
+        for v in warm.x.iter_mut().chain(&mut warm.z) {
+            *v *= scale;
+        }
+        for (entry, sol) in [
+            ("handle", handle.solve_warm(&prob, &warm)),
+            ("one-shot", solve_qp_ipm_warm(&prob, &opts, &warm, backend)),
+        ] {
+            assert_eq!(sol.status, QpStatus::Optimal, "{entry}, scale {scale:e}");
+        }
+    }
+}

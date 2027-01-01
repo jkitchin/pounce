@@ -66,6 +66,28 @@ changes.
   `SqpFilter::observe_stationarity` is removed.
 
 ### Fixed
+- **`pounce verify --require-optimal` accepted points that are not optimal and
+  rejected some that are.** It asked for a small stationarity residual alone,
+  which made-up constraint duals give at any point: `x = 0.5` passed for
+  `min −x, x ≤ 1`. A dual on a row the point is not on, one of the wrong sign
+  (for a bound multiplier too) and a `NaN` now fail, and are reported as the
+  misplaced constraint dual. On the other side, where the active bounds hid which
+  sign the duals are written in, the wrong one was assumed and a correct answer
+  failed, such as pounce's own to `min x + 2y, x = y, 0 ≤ x, y ≤ 5`.
+- `pounce verify` reads a `.sol` without duals as AMPL writes it, with the counts
+  `m 0 n n`; it called that file malformed.
+- A `.nl` or `.sol` file with a corrupt count in it is an error message. It ended
+  the process with an aborted allocation or a panic.
+- **`QpFactorization.solve` gives the answers of `solve_qp`.** An unbounded
+  problem could come back `optimal`, with an objective like `-2e10`, a poor warm
+  start could make a bounded one `dual_infeasible` or `numerical_failure`, and a
+  warm start with a `NaN` in it always failed. An instance that the reused factor
+  does not settle is now solved again from scratch. In Rust,
+  `QpFactorization::build` keeps the backend constructor for that, so it has to
+  be `'static`.
+- A QP that is unbounded along a direction in which `P = LLᵀ` is zero only up to
+  rounding is reported `dual_infeasible`. About 1 in 600 random ones ended at the
+  iteration limit, and one was called `optimal` at `x = 2e16`.
 - **The dual of a sparse PSD block was often not positive semidefinite.** A
   connected block whose entries are not all present is solved by its cliques,
   and the dual entries outside them came back as zeros, under `Optimal`, so

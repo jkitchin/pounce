@@ -746,3 +746,52 @@ def test_minimize_nlp_route_valid_tol_still_solves():
     assert r.success
     np.testing.assert_allclose(r.x, [1.0, 1.0], atol=1e-5)
     assert r.fun < 1e-8
+
+
+# ---------------------------------------------------------------------------
+# QpFactorization answers as solve_qp does
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("x0", [np.nan, np.inf, 1e300])
+def test_qp_factorization_survives_a_warm_start_it_cannot_use(x0):
+    """Each of these came back numerical_failure after 0 iterations."""
+    kw = dict(
+        P=np.eye(2),
+        c=np.array([-1.0, -1.0]),
+        G=np.array([[1.0, 1.0]]),
+        h=np.array([1.0]),
+        lb=np.zeros(2),
+        ub=np.ones(2),
+    )
+    handle = QpFactorization(**kw)
+    for warm in ({"x": [x0, 0.0]}, {"x": [x0, 0.0], "z": [x0]}):
+        r = handle.solve(**kw, warm_start=warm)
+        assert r.status == "optimal"
+        np.testing.assert_allclose(r.x, [0.5, 0.5], atol=1e-6)
+
+
+def test_qp_factorization_does_not_call_an_unbounded_qp_optimal():
+    """It returned optimal with an objective of -1.3e10."""
+    kw = dict(
+        P=np.array([[8, 8, 4, -2], [8, 8, 4, -2], [4, 4, 4, -2], [-2, -2, -2, 1.0]]),
+        c=np.array([0.0, 4.0, -1.0, 3.0]),
+        G=np.array([[-1.0, -3.0, 3.0, -3.0], [-3.0, 3.0, 3.0, -1.0]]),
+        h=np.array([-1.0, 2.0]),
+    )
+    assert solve_qp(**kw).status == "dual_infeasible"
+    assert QpFactorization(**kw).solve(**kw).status == "dual_infeasible"
+
+
+def test_rounded_rank_deficient_p_is_unbounded_not_optimal():
+    """P = vv' with its zero eigenvalue rounded to 3e-17: solve_qp said optimal
+    at x = -2e16, where the gradient is off by as much as c."""
+    kw = dict(
+        P=np.array([[2.7889, -0.5678, 0], [-0.5678, 0.11560000000000002, 0], [0, 0, 0]]),
+        c=np.array([0.62, 0.38, 0.65]),
+        lb=np.array([-1e20, -1e20, -0.8563644184883473]),
+        ub=np.array([-1.014946553488206, 0.23684743707210343, -0.8563644184883473]),
+    )
+    r = solve_qp(**kw)
+    assert r.status == "dual_infeasible"
+    assert r.certificate["verified"]

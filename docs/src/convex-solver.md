@@ -207,7 +207,9 @@ for c_k in cs:
 `solve_qp_batch` parallelizes across instances (outer-parallel /
 inner-serial) and `QpFactorization` reuses the AMD ordering and symbolic
 factorization across solves that share a structure — the two compose with
-warm starting.
+warm starting. A solve on the reused factor that ends without an optimum or a
+proof of infeasibility is repeated by `solve_qp`'s own method, so a poor warm
+start costs time and not the answer.
 
 ## Post-optimal sensitivity (`QpSensitivity`)
 
