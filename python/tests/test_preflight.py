@@ -93,6 +93,21 @@ def test_raising_callback_is_fatal_not_crashing():
     assert r.eval_errors and "ValueError" in r.eval_errors[0]
 
 
+@pytest.mark.parametrize("bounds", [dict(cl=[0.0] * 3, cu=[1.0] * 3),
+                                    dict(cl=[0.0] * 3), dict(cu=[1.0] * 3)])
+def test_constraints_of_the_wrong_length_are_fatal_not_a_crash(bounds):
+    # A Problem takes its m from the bounds. Taking it from what
+    # constraints() returned made the bounds look like the wrong ones.
+    r = pounce.preflight(HS071(), np.full(4, 2.0), lb=[1.0] * 4, ub=[5.0] * 4, **bounds)
+    assert r.fatal and r.m == 3
+    assert r.eval_errors == ["constraints(x0) returned 2 values, expected 3"]
+
+
+def test_constraint_bounds_on_one_side_only():
+    r = pounce.preflight(HS071(), np.full(4, 2.0), cu=[10.0, 40.0])
+    assert r.ok and r.m == 2 and r.n_con_violations == 1
+
+
 def test_bound_violation_reported_not_fatal():
     r = pounce.preflight(HS071(), np.array([-2.0, 3.0, 3.0, 2.0]), **HS071_BOUNDS)
     assert r.ok  # clampable, not fatal

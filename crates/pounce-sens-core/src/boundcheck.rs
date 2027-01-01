@@ -394,6 +394,61 @@ mod tests {
         }
     }
 
+    /// `min x^2/2 + x` over `x >= 0`, held at its bound with a multiplier
+    /// of 1, and the row of a released multiplier as an interior-point
+    /// factor gives it: `-(z/s) dx`.
+    #[derive(Clone)]
+    struct OneBound([crate::backsolver::BoundRow; 1]);
+
+    impl crate::backsolver::SensBacksolver for OneBound {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn solve(&self, rhs: &[Number], lhs: &mut [Number]) -> bool {
+            lhs.copy_from_slice(&[0.0, -rhs[0]]);
+            true
+        }
+        fn bound_rows(&self) -> Option<&[crate::backsolver::BoundRow]> {
+            Some(&self.0)
+        }
+        fn supports_release(&self) -> bool {
+            true
+        }
+        fn solve_released(&self, _released: &[usize], rhs: &[Number], lhs: &mut [Number]) -> bool {
+            lhs.copy_from_slice(&[rhs[0], -1e10 * rhs[0]]);
+            true
+        }
+    }
+
+    #[test]
+    fn a_bound_the_walk_releases_ends_with_no_multiplier() {
+        let bs = OneBound([crate::backsolver::BoundRow {
+            row: 1,
+            var_row: 0,
+            lower: true,
+        }]);
+        let held = [BoundMultiplier { row: 1, base: 1.0 }];
+        let inf = Number::INFINITY;
+        let (step, segments) = step_along_path(
+            &bs,
+            &[2.0, 0.0],
+            &[0.0],
+            &[0.0],
+            &[inf],
+            &held,
+            8,
+            &[],
+            &[],
+            &[],
+            1e-9,
+        )
+        .expect("a step");
+        assert_eq!(segments.len(), 1, "{segments:?}");
+        assert!((segments[0].at - 0.5).abs() < 1e-12 && !segments[0].pinned);
+        assert!((step[0] - 1.0).abs() < 1e-12, "{step:?}");
+        assert!((step[1] + 1.0).abs() < 1e-12, "{step:?}");
+    }
+
     /// `n × n` identity with `lever` at `(1, 0)`, so solving `K y = e0`
     /// gives `y = (1, -lever, 0, …)`: pinning row 0 drags row 1.
     fn lever_matrix(n: usize, lever: Number) -> Vec<Number> {
@@ -837,6 +892,35 @@ pub fn held_multipliers<B: crate::backsolver::SensBacksolver + ?Sized>(
     )
 }
 
+/// The base multipliers in the model's units and the sense in which every
+/// one of them is positive, with the factor, `1` or `-1`, that carries a
+/// multiplier row of a step into it.
+///
+/// The model's own multiplier of an active bound is negative when the solve
+/// maximized, `obj_scaling_factor < 0`: it multiplies the gradient of an
+/// objective that grows where a minimized one falls. Every test on a
+/// multiplier here asks how far it is from zero and which way it moves, and
+/// each of them is written for a minimization.
+fn minimized_multipliers<B: crate::backsolver::SensBacksolver + ?Sized>(
+    backsolver: &B,
+    multipliers: &[BoundMultiplier],
+) -> (Vec<BoundMultiplier>, Number) {
+    let f = backsolver.natural_units_factor();
+    let factor = |row: usize| f.map_or(1.0, |f| f[row]);
+    // The objective's factor is in every one of them. A single negative one
+    // is a constraint row the user scaled by a negative number.
+    let maximized = !multipliers.is_empty() && multipliers.iter().all(|m| factor(m.row) < 0.0);
+    let sense = if maximized { -1.0 } else { 1.0 };
+    let list = multipliers
+        .iter()
+        .map(|m| BoundMultiplier {
+            row: m.row,
+            base: m.base * factor(m.row) * sense,
+        })
+        .collect();
+    (list, sense)
+}
+
 /// Repair the active set the step implies, by pinning and releasing.
 ///
 /// Returns the refined step, the compound rows it constrained, and why
@@ -1010,22 +1094,7 @@ where
     // Into the units the step is in, before either is read. `F` is
     // indexed by compound row, the same space `BoundMultiplier::row`
     // lives in.
-    let multipliers: Vec<BoundMultiplier> = match backsolver.natural_units_factor() {
-        None => multipliers
-            .iter()
-            .map(|m| BoundMultiplier {
-                row: m.row,
-                base: m.base,
-            })
-            .collect(),
-        Some(f) => multipliers
-            .iter()
-            .map(|m| BoundMultiplier {
-                row: m.row,
-                base: m.base * f[m.row],
-            })
-            .collect(),
-    };
+    let (multipliers, sense) = minimized_multipliers(backsolver, multipliers);
     let multipliers = &multipliers[..];
     let bound_rows = backsolver.bound_rows();
     let can_release = backsolver.supports_release() && rhs_plain.len() == n_full;
@@ -1056,7 +1125,7 @@ where
                     ReleaseMargin::Absolute(e) => e,
                     ReleaseMargin::OfBase(share) => share * m.base.abs(),
                 };
-                (m.row, m.base + dx[m.row], below, m.base.abs())
+                (m.row, m.base + sense * dx[m.row], below, m.base.abs())
             })
             .filter(|&(_, v, below, _)| v < -below)
             .map(|(row, v, _, base)| (row, v / base))
@@ -1167,7 +1236,7 @@ where
         // complementarity row the factor still carries.
         for &r in &trial {
             if let Some(m) = multipliers.iter().find(|m| m.row == r) {
-                base[r] = -m.base;
+                base[r] = -sense * m.base;
             }
         }
         Some((trial, base))
@@ -1464,14 +1533,22 @@ pub struct PathSegment {
 struct PathHold {
     /// Var-x row held.
     row: usize,
-    /// `true` when the bound held is the variable's lower bound. Only
-    /// the record reads this: the drop test does not care which side
-    /// the hold is on.
+    /// `true` when the bound held is the variable's lower bound. The
+    /// record reads this, and so does the exchange, which has to know
+    /// which sign of `mult` is a multiplier pressing the right way.
     lower: bool,
-    /// Accumulated Schur-row multiplier, in whatever sign convention
-    /// the augmented system uses: the drop test only asks when it
-    /// crosses zero, so the convention never needs to be named.
+    /// Accumulated Schur-row multiplier: the force of `K w - E du = r`,
+    /// valid while it has the sign of [`Self::inward`].
     mult: Number,
+}
+
+impl PathHold {
+    /// The sign of the force that keeps a coordinate inside its bound.
+    /// `sense` is [`minimized_multipliers`]'s: where the solve maximized, a
+    /// positive force moves a coordinate down.
+    fn inward(lower: bool, sense: Number) -> Number {
+        if lower { sense } else { -sense }
+    }
 }
 
 /// Apply the perturbation a little at a time, stopping wherever the
@@ -1494,6 +1571,17 @@ struct PathHold {
 /// variable leaves that bound too: the direction changes at every
 /// breakpoint, so a bound reached under one direction may stop binding
 /// under a later one.
+///
+/// A bound can also be reached where the working set already decides
+/// that coordinate: every degree of freedom is held, so one more hold
+/// would be a combination of the ones in place and the system that
+/// carries them all has no solution. There the bound goes in and
+/// another comes out at the same fraction, the one whose multiplier
+/// the new bound's force takes to zero first, and two segments are
+/// recorded, or more where a limit is in place twice. When no
+/// multiplier can be taken to zero, no point satisfies the bounds past
+/// that fraction (under the linearized constraints, for an NLP), and
+/// the walk says so with an error.
 ///
 /// Releasing a base-active bound needs no right-hand-side shift,
 /// unlike the base-point refinement. The path stops exactly where the
@@ -1599,22 +1687,7 @@ where
     // The same conversion the refinement makes, for the same reason:
     // these arrive in the solve's coordinates and get compared against
     // the z rows of a step, which are in the model's.
-    let mult_nat: Vec<BoundMultiplier> = match backsolver.natural_units_factor() {
-        None => multipliers
-            .iter()
-            .map(|m| BoundMultiplier {
-                row: m.row,
-                base: m.base,
-            })
-            .collect(),
-        Some(f) => multipliers
-            .iter()
-            .map(|m| BoundMultiplier {
-                row: m.row,
-                base: m.base * f[m.row],
-            })
-            .collect(),
-    };
+    let (mult_nat, sense) = minimized_multipliers(backsolver, multipliers);
     let bound_rows: Option<Vec<crate::backsolver::BoundRow>> =
         backsolver.bound_rows().map(|b| b.to_vec());
     let can_release = backsolver.supports_release();
@@ -1661,7 +1734,8 @@ where
             if !slack_base.is_finite() {
                 continue;
             }
-            if forced_active.contains(&br.row)
+            if (can_release && hi[br.var_row] - lo[br.var_row] <= eps)
+                || forced_active.contains(&br.row)
                 || mult_nat
                     .iter()
                     .any(|m| m.row == br.row && m.base > slack_base)
@@ -1671,10 +1745,32 @@ where
             }
         }
     }
-    let base_active_rows: Vec<usize> = base_active_row
-        .iter()
-        .flatten()
-        .filter_map(|slot| *slot)
+    // A coordinate whose bounds are within the box check's margin of each
+    // other, as a fixed variable's are, has nowhere to go. It neither
+    // leaves a bound nor arrives at one.
+    let closed: Vec<bool> = (lo.iter().zip(hi))
+        .map(|(l, h)| can_release && h - l <= eps)
+        .collect();
+    // Further apart than that, and closer than the split can tell, as
+    // relaxed bounds are, both read active as well. The far one's
+    // multiplier is `mu` over the gap and its slack the gap itself. The
+    // spring the factorization has for it is soft, and lets the coordinate
+    // out of the box once it has to carry the force of the near one. So
+    // that one goes on the watch list below instead.
+    let mut soft_rows: Vec<usize> = Vec::new();
+    for (sides, closed) in base_active_row.iter_mut().zip(&closed) {
+        if let [Some(l), Some(u)] = *sides
+            && can_release
+            && !closed
+        {
+            let base = |r| (mult_nat.iter().find(|m| m.row == r)).map_or(0.0, |m| m.base);
+            let far = usize::from(base(l) >= base(u));
+            soft_rows.extend(sides[far].take());
+        }
+    }
+    let base_active_rows: Vec<usize> = (base_active_row.iter().zip(&closed))
+        .filter(|(_, closed)| !**closed)
+        .flat_map(|(sides, _)| sides.iter().flatten().copied())
         .collect();
 
     // The walk owes its caller a point inside the box, and the reach
@@ -1737,15 +1833,39 @@ where
         n_full,
         max_iter,
         mult_nat,
+        sense,
         bound_rows,
         can_release,
         base_active_row,
         base_active_rows,
         initial_holds,
+        closed,
+        eps,
     };
     let mut watch: Vec<usize> = weak_rows.to_vec();
-    let budget = path_box_repair_budget(setup.base_active_rows.len());
-    let mut best = walk_once(backsolver, &setup, &watch)?;
+    watch.extend(soft_rows.iter().filter(|r| !weak_rows.contains(r)));
+    let seeded = watch.len();
+    let budget = path_box_repair_budget(setup.base_active_row.iter().flatten().flatten().count());
+    // The factorization lets a coordinate with no room between its bounds
+    // give way by a little, and through the constraints that brings another
+    // one to its bound early. Where a walk fails, it is made once more with
+    // those coordinates held exactly, at the price of a back-solve for each.
+    let walk = |setup: &WalkSetup<'_>, watch: &mut Vec<usize>| {
+        walk_once(backsolver, setup, watch).or_else(|e| {
+            let sides = setup.base_active_row.iter().zip(&setup.closed);
+            let held_softly: Vec<usize> = sides
+                .filter(|(_, closed)| **closed)
+                .flat_map(|(sides, _)| sides.iter().flatten().copied())
+                .filter(|r| !watch.contains(r))
+                .collect();
+            if held_softly.is_empty() {
+                return Err(e);
+            }
+            watch.extend(held_softly);
+            walk_once(backsolver, setup, watch)
+        })
+    };
+    let mut best = walk(&setup, &mut watch)?;
     // The segments the caller's `max_iter` budgets are the path's own
     // active-set changes. A row the repair adds to the watch list brings a
     // breakpoint of its own -- the walk reaches that bound and holds it --
@@ -1786,9 +1906,9 @@ where
             break;
         }
         if caller_cap > 0 {
-            setup.max_iter = caller_cap + (watch.len() - weak_rows.len());
+            setup.max_iter = caller_cap + (watch.len() - seeded);
         }
-        best = walk_once(backsolver, &setup, &watch).map_err(|e| {
+        best = walk(&setup, &mut watch).map_err(|e| {
             format!(
                 "step_along_path: the walk left the box and the repair failed \
                  (watching {watch:?}): {e}"
@@ -1819,7 +1939,7 @@ where
     // read here is the extended one: a walk that ran out of segments only
     // because the repair's own breakpoints used them was not capped by
     // the caller.
-    if best.segments.len() >= setup.max_iter {
+    if best.stopped_at.is_some() {
         return Ok(best);
     }
     let left = bound_violations(
@@ -1864,11 +1984,17 @@ struct WalkSetup<'a> {
     n_full: usize,
     max_iter: usize,
     mult_nat: Vec<BoundMultiplier>,
+    /// See [`minimized_multipliers`].
+    sense: Number,
     bound_rows: Option<Vec<crate::backsolver::BoundRow>>,
     can_release: bool,
     base_active_row: Vec<[Option<usize>; 2]>,
     base_active_rows: Vec<usize>,
     initial_holds: &'a [(usize, bool)],
+    /// Per primal row, whether its two bounds leave it no room.
+    closed: Vec<bool>,
+    /// How far outside its bound a coordinate may end.
+    eps: Number,
 }
 
 /// One pass of the walk, under the weak-row set it is given.
@@ -1890,11 +2016,41 @@ where
     let n_full = su.n_full;
     let max_iter = su.max_iter;
     let mult_nat = &su.mult_nat;
+    let sense = su.sense;
     let bound_rows = &su.bound_rows;
     let can_release = su.can_release;
     let base_active_row = &su.base_active_row;
     let base_active_rows = &su.base_active_rows;
     let initial_holds = su.initial_holds;
+
+    // The multiplier row of one side of a primal row.
+    let multiplier_row_of = |var_row: usize, lower: bool| {
+        let rows = bound_rows.as_ref()?;
+        rows.iter()
+            .find(|b| b.var_row == var_row && b.lower == lower)
+            .map(|b| b.row)
+    };
+    let base_of = |row: usize| mult_nat.iter().find(|m| m.row == row).map(|m| m.base);
+    // What the bound at multiplier row `row` presses with after the
+    // accumulated step `acc`, positive while it is active.
+    let held_force = |row: usize, acc: &[Number]| {
+        base_of(row).unwrap_or(0.0) + sense * acc.get(row).copied().unwrap_or(0.0)
+    };
+    // Take the hold on `row` out, and the multiplier it took over from the
+    // factorization with it. Returns the side it held.
+    let drop_hold = |holds: &mut Vec<PathHold>, acc: &mut [Number], released: &[usize], row| {
+        let Some(k) = holds.iter().position(|h| h.row == row) else {
+            return Err("step_along_path: dropped a hold that does not exist".to_string());
+        };
+        let lower = holds.remove(k).lower;
+        if let Some(r) = multiplier_row_of(row, lower)
+            && let Some(base) = base_of(r)
+            && released.contains(&r)
+        {
+            acc[r] = -sense * base;
+        }
+        Ok(lower)
+    };
 
     let mut acc = vec![0.0; n_full];
     let mut t = 0.0_f64;
@@ -1916,33 +2072,62 @@ where
     // one-way door, though: `weak_rows` keeps it reachable, so a
     // direction that turns out to press into it is a breakpoint and
     // the walk takes the bound back there (gh#852).
-    let mut holds: Vec<PathHold> = initial_holds
-        .iter()
-        .map(|&(row, lower)| PathHold {
+    //
+    // A coordinate with no room between its bounds stays where it is by
+    // the factorization, both bounds of it, and its multipliers go through
+    // zero with nothing happening. Where the factorization turned out too
+    // soft for that, which puts it on the watch list, a hold that never
+    // drops replaces them.
+    let closed = &su.closed;
+    let rows_of = |i: usize| base_active_row[i].iter().flatten().copied();
+    let fixed: Vec<usize> = (0..n_p)
+        .filter(|&i| closed[i] && rows_of(i).any(|r| weak_rows.contains(&r)))
+        .collect();
+    let seeded = || initial_holds.iter().filter(|h| !closed[h.0]);
+    let mut holds: Vec<PathHold> = seeded()
+        .copied()
+        .chain(fixed.iter().map(|&i| (i, true)))
+        .map(|(row, lower)| PathHold {
             row,
             lower,
             mult: 0.0,
         })
         .collect();
-    let mut released: Vec<usize> = initial_holds
-        .iter()
-        .filter_map(|&(var_row, lower)| {
-            bound_rows.as_ref().and_then(|rows| {
-                rows.iter()
-                    .find(|b| b.var_row == var_row && b.lower == lower)
-                    .map(|b| b.row)
-            })
-        })
+    let mut released: Vec<usize> = seeded()
+        .filter_map(|&(var_row, lower)| multiplier_row_of(var_row, lower))
+        .chain(fixed.iter().flat_map(|&i| rows_of(i)))
         .collect();
     let mut segments: Vec<PathSegment> = Vec::new();
-    // Rows already changed at the fraction the path currently ends at.
-    // A zero-length segment is where cycling comes from, so a row that
-    // just changed cannot change back at the same fraction. The list
-    // clears as soon as the path advances: barring a row any longer
-    // makes it miss real breakpoints in the following segment,
-    // which showed up as a released variable whose next bound crossing
-    // went unrecorded.
-    let mut changed_here: Vec<usize> = Vec::new();
+    // The bounds in place, by the factorization or by a hold.
+    let working_set = |released: &[usize], holds: &[PathHold]| -> Vec<(usize, bool)> {
+        let of_base = base_active_row.iter().enumerate().flat_map(|(i, sides)| {
+            let in_place = |side: usize| sides[side].is_some_and(|r| !released.contains(&r));
+            (0..2).filter_map(move |side| in_place(side).then_some((i, side == 0)))
+        });
+        let mut set: Vec<_> = of_base
+            .chain(holds.iter().map(|h| (h.row, h.lower)))
+            .collect();
+        set.sort_unstable();
+        set.dedup();
+        set
+    };
+    // The working sets the path has been under at the fraction it ends at.
+    // A zero-length segment is where cycling comes from, so it does not
+    // return to one of them there. The list clears as soon as the path
+    // advances: barring a change any longer makes it miss real breakpoints
+    // in the following segment, which showed up as a released variable
+    // whose next bound crossing went unrecorded.
+    //
+    // Barring a bound that changed once is too much. Where more bounds meet
+    // than there are coordinates, one can have to come back once another
+    // has left.
+    let mut visited: Vec<Vec<(usize, bool)>> = Vec::new();
+    // Bounds whose arrival would end under one of them, which shows only
+    // once it is known what leaves.
+    let mut barred: Vec<(usize, bool)> = Vec::new();
+    // Bounds the walk found no room to hold, reached by a movement that
+    // leaves the coordinate inside the box check's margin at the target.
+    let mut grazed: Vec<(usize, bool)> = Vec::new();
     let mut last_beta = 1.0_f64;
 
     /// What the earliest breakpoint found so far does.
@@ -1954,20 +2139,56 @@ where
         DropHold,
     }
 
+    /// A bound that can leave for one the walk reaches.
+    #[derive(Clone, Copy)]
+    struct Leaver {
+        var_row: usize,
+        lower: bool,
+        /// Its multiplier row where the factorization holds it, `None`
+        /// where the walk does.
+        base_row: Option<usize>,
+    }
+
     // One pass more than the cap. The last pass applies no change: it
     // looks for the next one, so a walk that needed exactly `max_iter`
     // changes is told apart from one the cap stopped.
     let mut stopped_at = None;
-    for pass in 0..=max_iter {
+    let mut changes = 0;
+    loop {
         if last_beta > PATH_MIN_SEGMENT {
-            changed_here.clear();
+            visited.clear();
+            barred.clear();
         }
+        let here = working_set(&released, &holds);
+        if !visited.contains(&here) {
+            visited.push(here.clone());
+        }
+        // Whether these would be a working set the path has left here.
+        let returns = |released: &[usize], holds: &[PathHold]| {
+            let next = working_set(released, holds);
+            next != here && visited.contains(&next)
+        };
+        let moved = visited.len() == 1;
         let held: Vec<usize> = holds.iter().map(|h| h.row).collect();
-        let (d, du) = path_direction(backsolver, rhs_plain, &released, &held)?;
+        let (PinnedStep { mut d, du, .. }, operator) =
+            preferred_direction(backsolver, rhs_plain, &released, &held)?;
+        // A released bound's multiplier is zero from here on. Its own row
+        // of the solve is a by-product of the complementarity row.
+        for &r in &released {
+            d[r] = 0.0;
+        }
         let remaining = 1.0 - t;
         if remaining <= 0.0 {
             break;
         }
+
+        // Whether the rest of the step under this direction leaves the
+        // coordinate inside the box check's margin of a bound.
+        let start: Vec<Number> = acc[..n_p].to_vec();
+        let grazes = |i: usize, lower: bool| {
+            let end = x_curr[i] + start[i] + remaining * d[i];
+            (if lower { lo[i] - end } else { end - hi[i] }) <= su.eps
+        };
 
         let mut best: Option<(Number, usize, Event)> = None;
         let mut offer = |beta: Number, row: usize, ev: Event| {
@@ -1990,7 +2211,7 @@ where
         // `factor_holds` comment below draws, and it is narrower than
         // "active at the base".
         for i in 0..n_p {
-            if holds.iter().any(|h| h.row == i) || changed_here.contains(&i) {
+            if closed[i] || holds.iter().any(|h| h.row == i) {
                 continue;
             }
             // Base activity was decided once, at the table above; only
@@ -2014,11 +2235,30 @@ where
                     .is_some_and(|r| !released.contains(&r) && !weak_rows.contains(&r))
             };
             let v = x_curr[i] + acc[i];
-            if d[i] < 0.0 && lo[i] > NO_BOUND_LO && !factor_holds(true) {
-                offer((lo[i] - v) / d[i], i, Event::ReachLower);
+            // A coordinate already on its bound, or past it by what the
+            // solve was willing to leave, reaches it at once. The ratio
+            // comes out negative there, and dropping it let the walk carry
+            // the coordinate away on the wrong side.
+            let free_to_reach = |lower: bool| {
+                let arrived = || {
+                    let mut holds = holds.clone();
+                    holds.push(PathHold {
+                        row: i,
+                        lower,
+                        mult: 0.0,
+                    });
+                    returns(&released, &holds)
+                };
+                let passed = grazed.contains(&(i, lower)) && grazes(i, lower);
+                !factor_holds(lower)
+                    && !passed
+                    && (moved || !barred.contains(&(i, lower)) && !arrived())
+            };
+            if d[i] < 0.0 && lo[i] > NO_BOUND_LO && free_to_reach(true) {
+                offer((v - lo[i]).max(0.0) / -d[i], i, Event::ReachLower);
             }
-            if d[i] > 0.0 && hi[i] < NO_BOUND_HI && !factor_holds(false) {
-                offer((hi[i] - v) / d[i], i, Event::ReachUpper);
+            if d[i] > 0.0 && hi[i] < NO_BOUND_HI && free_to_reach(false) {
+                offer((hi[i] - v).max(0.0) / d[i], i, Event::ReachUpper);
             }
         }
         // A bound active at the base whose multiplier reaches zero.
@@ -2026,34 +2266,32 @@ where
         // since been released stays a live check.
         if can_release {
             for m in mult_nat {
-                if released.contains(&m.row)
-                    || changed_here.contains(&m.row)
-                    || !base_active_rows.contains(&m.row)
-                {
+                if released.contains(&m.row) || !base_active_rows.contains(&m.row) {
                     continue;
                 }
-                let z_curr = m.base + acc[m.row];
-                if d[m.row] < 0.0 {
-                    offer(-z_curr / d[m.row], m.row, Event::ReleaseBase);
+                let (z, rate) = (held_force(m.row, &acc), sense * d[m.row]);
+                let left = || {
+                    let mut released = released.clone();
+                    released.push(m.row);
+                    returns(&released, &holds)
+                };
+                if rate < 0.0 && (moved || !left()) {
+                    offer(z.max(0.0) / -rate, m.row, Event::ReleaseBase);
                 }
             }
         }
         // A hold this path added whose multiplier crosses zero. The
-        // rate is the row's `du` under the current direction. Which
-        // sign is the valid side depends on conventions three layers
-        // deep, so the test does not choose one: the multiplier took
-        // some sign on the segment after the hold was added, and
-        // crossing zero from that side is what ends the hold's
-        // validity. At creation the multiplier is exactly zero and the
-        // product below is zero, so a fresh hold cannot drop before it
-        // has accumulated a sign.
+        // rate is the row's `du` under the current direction.
         for (k, h) in holds.iter().enumerate() {
-            if changed_here.contains(&h.row) {
-                continue;
-            }
-            let rate = du[k];
-            if h.mult * rate < 0.0 {
-                offer(-h.mult / rate, h.row, Event::DropHold);
+            let side = PathHold::inward(h.lower, sense);
+            let rate = side * du[k];
+            let left = || {
+                let mut holds = holds.clone();
+                holds.remove(k);
+                returns(&released, &holds)
+            };
+            if rate < 0.0 && !closed[h.row] && (moved || !left()) {
+                offer((side * h.mult).max(0.0) / -rate, h.row, Event::DropHold);
             }
         }
 
@@ -2064,7 +2302,7 @@ where
             }
             break;
         };
-        if pass == max_iter {
+        if changes == max_iter {
             // The cap is spent and a change lies before the target, so
             // the rest is one step under the active set reached.
             for (a, dv) in acc.iter_mut().zip(d.iter()) {
@@ -2082,7 +2320,6 @@ where
         }
         last_beta = beta;
         t += beta;
-        changed_here.push(row);
         let (var_row, lower) = match ev {
             Event::ReachLower | Event::ReachUpper => {
                 let lower = ev == Event::ReachLower;
@@ -2102,24 +2339,171 @@ where
                 // here: sigma is in the factor for every bound, and a
                 // weak row lands on either side of that table's
                 // multiplier-against-slack comparison.
-                let reached_row = bound_rows.as_ref().and_then(|rows| {
-                    rows.iter()
-                        .find(|b| b.var_row == row && b.lower == lower)
-                        .map(|b| b.row)
-                });
-                if can_release
-                    && let Some(r) = reached_row
-                    && weak_rows.contains(&r)
-                    && !released.contains(&r)
-                {
-                    released.push(r);
-                    changed_here.push(r);
+                let reached_row = multiplier_row_of(row, lower);
+                let mut operator = Some(operator);
+                let inward = PathHold::inward(lower, sense);
+                let mut mult = 0.0;
+                // On copies, since nothing may be changed where the
+                // multipliers run out before there is room.
+                let mut room = (acc.clone(), released.clone(), holds.clone());
+                let mut gone: Vec<(usize, bool)> = Vec::new();
+                let in_factor = |r: &usize| {
+                    can_release
+                        && !released.contains(r)
+                        && (weak_rows.contains(r) || base_active_rows.contains(r))
+                };
+                // The hold takes the force of a bound that leaves the
+                // factorization over. A bound the box check put on the
+                // watch list can arrive with one of order one, and a hold
+                // that started at zero would drop that much too early.
+                let mut take_over = |r: usize| {
+                    room.1.push(r);
+                    // The factor the direction came from still carries the
+                    // row, so the response below needs its own.
+                    operator = None;
+                    inward * held_force(r, &acc).max(0.0)
+                };
+                if let Some(r) = reached_row.filter(in_factor) {
+                    mult += take_over(r);
                 }
-                holds.push(PathHold {
-                    row,
-                    lower,
-                    mult: 0.0,
-                });
+                // At one of its bounds the coordinate is not at the other.
+                // Where the two are close together the factorization can
+                // have both.
+                if let Some(r) = multiplier_row_of(row, !lower).filter(in_factor) {
+                    mult -= take_over(r);
+                    if base_active_rows.contains(&r) {
+                        gone.push((row, !lower));
+                    }
+                }
+                let enforced = |released: &[usize]| -> Vec<(usize, usize)> {
+                    (base_active_row.iter().enumerate())
+                        .flat_map(|(i, sides)| sides.iter().flatten().map(move |&r| (r, i)))
+                        .filter(|(r, _)| !released.contains(r) && !weak_rows.contains(r))
+                        .collect()
+                };
+                // The working set may already decide this coordinate.
+                // Holding it as well would put a combination of the
+                // holds in place into the Schur complement, which is
+                // then singular: the direction that comes back is
+                // rounding error over rounding error, and the point
+                // it leads to is wrong with nothing in the record
+                // saying so. The force at the new bound moves
+                // nothing here. What it moves is the multipliers, so
+                // the ratio test runs on those, and the first one it
+                // takes to zero leaves. That is enough unless a limit is
+                // in place more than once, as a bound and as a row say:
+                // then every copy of it has to go.
+                let found = loop {
+                    let (acc, released, holds) = &mut room;
+                    let held: Vec<usize> = holds.iter().map(|h| h.row).collect();
+                    let response = UnitForce::at(
+                        backsolver,
+                        row,
+                        n_full,
+                        released,
+                        &held,
+                        operator.take().as_ref(),
+                    )?;
+                    if !response.is_dependent(row, &enforced(released)) {
+                        break true;
+                    }
+                    let mut leaving: Vec<(Number, Leaver)> = Vec::new();
+                    let mut offer = |tau: Number, out: Leaver| {
+                        if tau.is_finite() {
+                            leaving.push((tau, out));
+                        }
+                    };
+                    for (k, h) in holds.iter().enumerate() {
+                        let side = PathHold::inward(h.lower, sense);
+                        let rate = side * inward * response.hold_rate(k);
+                        if rate < 0.0 && !closed[h.row] {
+                            let out = Leaver {
+                                var_row: h.row,
+                                lower: h.lower,
+                                base_row: None,
+                            };
+                            offer((side * h.mult).max(0.0) / -rate, out);
+                        }
+                    }
+                    if can_release {
+                        for b in bound_rows.iter().flatten() {
+                            if released.contains(&b.row)
+                                || !base_active_rows.contains(&b.row)
+                                || base_of(b.row).is_none()
+                            {
+                                continue;
+                            }
+                            let rate = sense * inward * response.rate(b.row);
+                            if rate < 0.0 {
+                                let out = Leaver {
+                                    var_row: b.var_row,
+                                    lower: b.lower,
+                                    base_row: Some(b.row),
+                                };
+                                offer(held_force(b.row, acc).max(0.0) / -rate, out);
+                            }
+                        }
+                    }
+                    let first = leaving.iter().min_by(|a, b| a.0.total_cmp(&b.0));
+                    let Some(&(tau, out)) = first else {
+                        break false;
+                    };
+                    // The multipliers alone. A primal entry of the
+                    // response is the distance a bound of the base point
+                    // gives way, which is the barrier's doing and not
+                    // the model's.
+                    let force = inward * tau;
+                    for (a, w) in acc.iter_mut().zip(response.step()).skip(n_p) {
+                        *a += force * w;
+                    }
+                    for (k, h) in holds.iter_mut().enumerate() {
+                        h.mult += force * response.hold_rate(k);
+                    }
+                    mult += force;
+                    match out.base_row {
+                        Some(r) => released.push(r),
+                        None => {
+                            drop_hold(holds, acc, released, out.var_row)?;
+                        }
+                    }
+                    gone.push((out.var_row, out.lower));
+                };
+                if !found {
+                    // A target that puts the coordinate on its bound
+                    // reaches it a rounding error early, and one the
+                    // working set decides drifts by as much. What is left
+                    // carries it no further out than the box check lets
+                    // pass, so nothing has to leave for it.
+                    if grazes(row, lower) {
+                        grazed.push((row, lower));
+                        continue;
+                    }
+                    return Err(format!(
+                        "step_along_path: no point satisfies every bound past \
+                         fraction {t} of the perturbation: primal row {row} \
+                         reaches its {} bound there, and the equality \
+                         constraints and the other active bounds leave it no \
+                         room. Rows below the `x` block's length are \
+                         variables; at or above it they are constraint \
+                         slacks, so read the row against `block_dims()`.",
+                        if lower { "lower" } else { "upper" }
+                    ));
+                }
+                room.2.push(PathHold { row, lower, mult });
+                let next = working_set(&room.1, &room.2);
+                if !gone.is_empty() && beta <= PATH_MIN_SEGMENT && visited.contains(&next) {
+                    barred.push((row, lower));
+                    continue;
+                }
+                (acc, released, holds) = room;
+                for (var_row, lower) in gone {
+                    segments.push(PathSegment {
+                        at: t,
+                        var_row,
+                        lower,
+                        pinned: false,
+                    });
+                }
                 (row, lower)
             }
             Event::ReleaseBase => {
@@ -2131,24 +2515,13 @@ where
                 else {
                     return Err("step_along_path: released a row with no bound metadata".into());
                 };
-                // Bar the released variable's own row too: the reach
-                // scan works in var rows while the release recorded the
-                // multiplier row, and without this the variable can be
-                // re-held at the same fraction it was just released.
-                changed_here.push(br.var_row);
                 released.push(row);
                 (br.var_row, br.lower)
             }
-            Event::DropHold => {
-                // The drop event came from iterating the holds, so the
-                // hold is present.
-                let Some(h) = holds.iter().find(|h| h.row == row).copied() else {
-                    return Err("step_along_path: dropped a hold that does not exist".into());
-                };
-                holds.retain(|h| h.row != row);
-                (row, h.lower)
-            }
+            Event::DropHold => (row, drop_hold(&mut holds, &mut acc, &released, row)?),
         };
+        changes += 1;
+        barred.clear();
         segments.push(PathSegment {
             at: t,
             var_row,
@@ -2310,16 +2683,102 @@ pub fn path_direction<B>(
 where
     B: crate::backsolver::SensBacksolver + Clone,
 {
+    preferred_direction(backsolver, rhs_plain, released, pinned).map(|(s, _)| (s.d, s.du))
+}
+
+/// [`path_direction`], with the operator it settled on, so a second
+/// right-hand side on the same working set costs back-solves only.
+fn preferred_direction<B>(
+    backsolver: &B,
+    rhs_plain: &[Number],
+    released: &[usize],
+    pinned: &[usize],
+) -> Result<(PinnedStep, PinnedOperator<B>), String>
+where
+    B: crate::backsolver::SensBacksolver + Clone,
+{
     let plain = path_direction_on(backsolver, rhs_plain, released, pinned, false);
-    if matches!(&plain, Ok((_, _, res)) if *res <= PIN_TAKE_RTOL) {
-        return plain.map(|(d, du, _)| (d, du));
+    if matches!(&plain, Ok((s, _)) if s.residual <= PIN_TAKE_RTOL) {
+        return plain;
     }
     let reg = path_direction_on(backsolver, rhs_plain, released, pinned, true);
     match (plain, reg) {
-        (Ok(p), Ok(r)) => Ok(if r.2 < p.2 { (r.0, r.1) } else { (p.0, p.1) }),
-        (Ok(p), Err(_)) => Ok((p.0, p.1)),
-        (Err(_), Ok(r)) => Ok((r.0, r.1)),
+        (Ok(p), Ok(r)) => Ok(if r.0.residual < p.0.residual { r } else { p }),
+        (Ok(p), Err(_)) => Ok(p),
+        (Err(_), Ok(r)) => Ok(r),
         (Err(e), Err(_)) => Err(e),
+    }
+}
+
+/// One solve of `K w - E du = r` with `Eᵀ w = 0`.
+struct PinnedStep {
+    /// `w`, over the compound KKT vector.
+    d: Vec<Number>,
+    /// `du`, one force per pinned row.
+    du: Vec<Number>,
+    /// [`pin_residual`] of the solve.
+    residual: Number,
+    /// `K⁻¹ r`, what the pins corrected.
+    free: Vec<Number>,
+}
+
+type PinDriver<B> = crate::schur_driver::DenseGenSchurDriver<
+    crate::p_calculator::IndexPCalculator<ReleasedView<B>>,
+    ReleasedView<B>,
+>;
+
+/// A released system with a set of rows pinned, its Schur complement
+/// factored, ready for any number of right-hand sides.
+struct PinnedOperator<B: crate::backsolver::SensBacksolver + Clone> {
+    view: ReleasedView<B>,
+    released: Vec<usize>,
+    pinned: Vec<usize>,
+    /// `None` when nothing is pinned.
+    driver: Option<PinDriver<B>>,
+}
+
+impl<B: crate::backsolver::SensBacksolver + Clone> PinnedOperator<B> {
+    fn solve(&self, rhs: &[Number]) -> Result<PinnedStep, String> {
+        use crate::backsolver::SensBacksolver;
+        use crate::step_calc::{SensStepCalc, StdStepCalc};
+
+        let n_full = self.view.dim();
+        let mut free = vec![0.0; n_full];
+        if !self.view.solve(rhs, &mut free) {
+            return Err("step_along_path: back-solve failed".into());
+        }
+        let Some(driver) = &self.driver else {
+            return Ok(PinnedStep {
+                d: free.clone(),
+                du: Vec::new(),
+                residual: 0.0,
+                free,
+            });
+        };
+        // Hold each variable where the path left it, on its bound, by
+        // asking the augmented system for the correction that takes its
+        // further movement to zero.
+        let want: Vec<Number> = self.pinned.iter().map(|&i| free[i]).collect();
+        let mut du = vec![0.0; self.pinned.len()];
+        let mut corr = vec![0.0; n_full];
+        if !StdStepCalc::new(driver, driver.pcalc()).compute_step(&want, &mut du, &mut corr) {
+            return Err(self.augmented_failure());
+        }
+        let d: Vec<Number> = free.iter().zip(&corr).map(|(f, c)| f + c).collect();
+        let residual = pin_residual(&d, &self.pinned, &want);
+        Ok(PinnedStep {
+            d,
+            du,
+            residual,
+            free,
+        })
+    }
+
+    fn augmented_failure(&self) -> String {
+        format!(
+            "step_along_path: augmented solve failed (holds {:?}, released {:?})",
+            self.pinned, self.released
+        )
     }
 }
 
@@ -2337,14 +2796,12 @@ fn path_direction_on<B>(
     released: &[usize],
     pinned: &[usize],
     regularized: bool,
-) -> Result<(Vec<Number>, Vec<Number>, Number), String>
+) -> Result<(PinnedStep, PinnedOperator<B>), String>
 where
     B: crate::backsolver::SensBacksolver + Clone,
 {
-    use crate::backsolver::SensBacksolver;
-    use crate::sens_app::{SensApplication, SensOptions};
+    use crate::schur_driver::{DenseGenSchurDriver, SchurDriver};
 
-    let n_full = backsolver.dim();
     let view = ReleasedView {
         base: backsolver.clone(),
         rows: released.to_vec(),
@@ -2354,38 +2811,162 @@ where
             Vec::new()
         },
     };
-    let mut d = vec![0.0; n_full];
-    if !view.solve(rhs_plain, &mut d) {
-        return Err("step_along_path: back-solve failed".into());
-    }
-    if pinned.is_empty() {
-        return Ok((d, Vec::new(), 0.0));
-    }
-    // Hold each variable where the path left it, on its bound, by
-    // asking the augmented system for the correction that takes its
-    // further movement to zero.
-    let rows: Vec<Index> = pinned.iter().map(|&r| r as Index).collect();
-    let signs = vec![1; rows.len()];
-    let mk =
-        |r: Vec<Index>| IndexSchurData::from_parts(r, signs.clone()).map_err(|e| format!("{e:?}"));
-    let opts = SensOptions {
-        run_sens: true,
-        ..SensOptions::default()
+    let mut op = PinnedOperator {
+        view,
+        released: released.to_vec(),
+        pinned: pinned.to_vec(),
+        driver: None,
     };
-    let mut app = SensApplication::new(mk(rows.clone())?, view, opts);
-    let rhs: Vec<Number> = pinned.iter().map(|&i| d[i]).collect();
-    let mut du = vec![0.0; rows.len()];
-    let mut corr = vec![0.0; n_full];
-    if !app.run_sens_step(&mk(rows)?, &rhs, &mut du, &mut corr) {
-        return Err(format!(
-            "step_along_path: augmented solve failed (holds {pinned:?}, released {released:?})"
-        ));
+    if !pinned.is_empty() {
+        let rows: Vec<Index> = pinned.iter().map(|&r| r as Index).collect();
+        let data = IndexSchurData::from_parts(rows.clone(), vec![1; rows.len()])
+            .map_err(|e| format!("{e:?}"))?;
+        let pcalc = crate::p_calculator::IndexPCalculator::new(op.view.clone(), data.clone());
+        let mut driver = DenseGenSchurDriver::new(pcalc);
+        if !driver.schur_build_and_factor(&data) {
+            return Err(op.augmented_failure());
+        }
+        op.driver = Some(driver);
     }
-    for (k, v) in d.iter_mut().enumerate() {
-        *v += corr[k];
+    let step = op.solve(rhs_plain)?;
+    Ok((step, op))
+}
+
+/// A compliance this far below what it was before the holds were
+/// applied is the rounding error of a row they already decide.
+///
+/// Both numbers are the movement of one row per unit of force on that
+/// row, so their ratio carries no units. Measured over 1,558 reaches on
+/// random QPs: a row the holds do not decide keeps 1e-7 of its
+/// compliance or more, and one they do decide keeps 1e-25 to 2e-11. A row
+/// decided by the holds together with a bound the factorization enforces
+/// is in between, and [`GIVES_WAY`] is what names it.
+const DEPENDENT_RTOL: Number = 1e-9;
+
+/// Share of a row's compliance that is the give of the bounds the
+/// factorization enforces, above which those bounds decide the row.
+///
+/// The factorization holds a bound by a stiff spring, `Sigma = z / s`, and
+/// the work a unit force does on the row is stored in those springs and in
+/// the model's curvature. Where the model leaves the row free the springs
+/// take a share of order `1/Sigma`, and where it does not they take all of
+/// it. The movement is not the model's then, and it is not small either:
+/// through a constraint with a long lever it moved a variable by `5e-3`.
+const GIVES_WAY: Number = 0.5;
+
+/// Two solves that should agree to rounding agree to this, or the
+/// quantity they return is itself rounding error.
+const RESOLVED_RTOL: Number = 1e-3;
+
+/// The scale of the second of [`UnitForce`]'s two solves. Not a power
+/// of two, so that the same solve rounds differently.
+const SECOND_FORCE: Number = -0.7;
+
+/// What a unit force on one primal row does to the walk's working set:
+/// how far the row itself yields, and how fast each multiplier moves.
+///
+/// Solved twice, with right-hand sides that round differently, and the
+/// second one refined where the engine has a
+/// [`residual`](crate::backsolver::SensBacksolver::residual). A
+/// quantity that is zero in exact arithmetic comes back as rounding
+/// error, or as what a regularized factor leaves of it, and there is no
+/// scale to call it small against: a row that the equality constraints
+/// alone decide has no larger compliance of its own to compare with.
+/// Neither survives the second solve, and a real response does. What is too
+/// small for the residual to see is zero as well.
+struct UnitForce {
+    one: PinnedStep,
+    two: PinnedStep,
+}
+
+impl UnitForce {
+    fn at<B>(
+        backsolver: &B,
+        row: usize,
+        n_full: usize,
+        released: &[usize],
+        pinned: &[usize],
+        operator: Option<&PinnedOperator<B>>,
+    ) -> Result<Self, String>
+    where
+        B: crate::backsolver::SensBacksolver + Clone,
+    {
+        let mut force = vec![0.0; n_full];
+        force[row] = 1.0;
+        let own;
+        let (one, op) = match operator {
+            Some(op) => (op.solve(&force)?, op),
+            None => {
+                own = preferred_direction(backsolver, &force, released, pinned)?;
+                (own.0, &own.1)
+            }
+        };
+        force[row] = SECOND_FORCE;
+        let mut two = op.solve(&force)?;
+        for (&r, du) in pinned.iter().zip(&two.du) {
+            force[r] += du;
+        }
+        let mut residual = vec![0.0; n_full];
+        if backsolver.residual(released, &force, &two.d, &mut residual) {
+            // Refinement leaves alone what the residual cannot see. The row
+            // moves by so little there that the residual is the same with
+            // that movement taken out.
+            let mut alone = vec![0.0; n_full];
+            alone[row] = std::mem::take(&mut two.d[row]);
+            let (mut without, mut part) = (residual.clone(), vec![0.0; n_full]);
+            let unseen = backsolver.residual(released, &force, &two.d, &mut without)
+                && without == residual
+                && backsolver.residual(released, &vec![0.0; n_full], &alone, &mut part)
+                && part.iter().any(|&v| v != 0.0);
+            two.d[row] = alone[row];
+            let more = op.solve(&residual)?;
+            for (v, c) in two.d.iter_mut().zip(&more.d) {
+                *v += c;
+            }
+            for (v, c) in two.du.iter_mut().zip(&more.du) {
+                *v += c;
+            }
+            if unseen {
+                two.d[row] = 0.0;
+            }
+        }
+        Ok(Self { one, two })
     }
-    let res = pin_residual(&d, pinned, &rhs);
-    Ok((d, du, res))
+
+    /// `a` where the two solves agree on it, zero where they do not.
+    fn resolved(a: Number, b: Number) -> Number {
+        let b = b / SECOND_FORCE;
+        if (a - b).abs() <= RESOLVED_RTOL * a.abs().max(b.abs()) {
+            a
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether the working set already decides where `row` sits.
+    /// `enforced` lists the bounds the factorization holds, as
+    /// (multiplier row, primal row).
+    fn is_dependent(&self, row: usize, enforced: &[(usize, usize)]) -> bool {
+        let yields = Self::resolved(self.one.d[row], self.two.d[row]).abs();
+        let springs: Number = (enforced.iter())
+            .map(|&(r, i)| (self.rate(r) * self.one.d[i]).abs())
+            .sum();
+        yields <= DEPENDENT_RTOL * self.one.free[row].abs() || springs >= GIVES_WAY * yields
+    }
+
+    fn step(&self) -> &[Number] {
+        &self.one.d
+    }
+
+    /// Rate of entry `i` of the compound vector.
+    fn rate(&self, i: usize) -> Number {
+        Self::resolved(self.one.d[i], self.two.d[i])
+    }
+
+    /// Rate of the `k`-th hold's multiplier.
+    fn hold_rate(&self, k: usize) -> Number {
+        Self::resolved(self.one.du[k], self.two.du[k])
+    }
 }
 
 /// [`path_direction`] against an operator the caller names.
@@ -2406,10 +2987,10 @@ where
     match operator {
         PathOperator::Preferred => path_direction(backsolver, rhs_plain, released, pinned),
         PathOperator::Plain => path_direction_on(backsolver, rhs_plain, released, pinned, false)
-            .map(|(d, du, _)| (d, du)),
+            .map(|(s, _)| (s.d, s.du)),
         PathOperator::Regularized => {
             path_direction_on(backsolver, rhs_plain, released, pinned, true)
-                .map(|(d, du, _)| (d, du))
+                .map(|(s, _)| (s.d, s.du))
         }
     }
 }

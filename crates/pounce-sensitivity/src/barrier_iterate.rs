@@ -297,6 +297,7 @@ impl KktOperator for PdReleasedOperator<'_> {
     fn solve(&self, rhs: &[Number], lhs: &mut [Number]) -> bool {
         self.bs.solve_released_prebuilt(
             &self.released,
+            &[],
             Rc::clone(&self.sigma),
             self.sigma_s.as_ref().map(Rc::clone),
             None,
@@ -344,6 +345,7 @@ impl KktOperator for PdCorrectorOperator<'_> {
     /// right-hand side, so it adds nothing to the system.
     fn solve(&self, rhs: &[Number], lhs: &mut [Number]) -> bool {
         self.bs.solve_released_prebuilt(
+            &[],
             &[],
             Rc::clone(&self.op.sigma_x),
             Some(Rc::clone(&self.op.sigma_s)),

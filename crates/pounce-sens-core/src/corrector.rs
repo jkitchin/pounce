@@ -987,6 +987,50 @@ pub fn run<E: BarrierIterate + ?Sized>(
     max_iter: usize,
     exact_hessian: bool,
 ) -> Result<(Vec<Number>, CorrectorReport), CorrectorError> {
+    let Some(view) = crate::sense::Minimized::of(bs) else {
+        return iterate_from(
+            bs,
+            base_scaled,
+            start,
+            pin_rows,
+            deltas,
+            lo,
+            hi,
+            mu,
+            max_iter,
+            exact_hessian,
+        );
+    };
+    let (step, report) = iterate_from(
+        &view,
+        base_scaled,
+        &view.turned(start),
+        pin_rows,
+        deltas,
+        lo,
+        hi,
+        mu,
+        max_iter,
+        exact_hessian,
+    )?;
+    Ok((view.turned(&step), report))
+}
+
+/// The body of [`run`], for an engine whose multipliers are positive in the
+/// model's units as they are in its own.
+#[allow(clippy::too_many_arguments)]
+fn iterate_from<E: BarrierIterate + ?Sized>(
+    bs: &E,
+    base_scaled: &[Number],
+    start: &[Number],
+    pin_rows: &[usize],
+    deltas: &[Number],
+    lo: &[Number],
+    hi: &[Number],
+    mu: Number,
+    max_iter: usize,
+    exact_hessian: bool,
+) -> Result<(Vec<Number>, CorrectorReport), CorrectorError> {
     let dim = bs.dim();
     if base_scaled.len() != dim || start.len() != dim {
         return Err(CorrectorError::Failed(format!(

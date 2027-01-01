@@ -309,16 +309,14 @@ def preflight(
             return None
         return arr
 
-    # --- constraint bounds first (they define m) ---
+    # --- constraint bounds first (they define m, as they do for a Problem) ---
+    bounds = cl if cl is not None else cu
+    m = None if bounds is None else np.asarray(bounds, dtype=float).ravel().size
     g = None
     if hasattr(problem_obj, "constraints"):
-        g = _call("constraints(x0)", problem_obj.constraints, x0)
-    if g is not None:
-        m = g.size
-    elif cl is not None:
-        m = np.asarray(cl, dtype=float).ravel().size
-    else:
-        m = 0
+        g = _call("constraints(x0)", problem_obj.constraints, x0, size=m)
+    if m is None:
+        m = 0 if g is None else g.size
     x_l = _as_bounds(lb, n, -np.inf)
     x_u = _as_bounds(ub, n, np.inf)
     g_l = _as_bounds(cl, m, -np.inf)

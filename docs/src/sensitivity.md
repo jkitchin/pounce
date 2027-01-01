@@ -611,6 +611,14 @@ leaves it again. That last kind is what no decision at the base point
 can represent: a variable can arrive at a bound partway through the
 change and depart before the end.
 
+A variable can also reach a bound where the bounds already held and the
+equality constraints leave it no room. One of those bounds then leaves as
+the new one is reached, and the record has both changes at the same
+fraction. Where none of them can leave, no point satisfies the constraints
+beyond that fraction (the linearized constraints, for an NLP), and the
+call raises an error that gives it: the perturbed model is infeasible, or
+was linearized too far from the base point to tell.
+
 `sens_active_set_changes()` returns that record, which is the part no other
 mode produces. It takes the same perturbation argument `sens_solution()`
 takes:
@@ -684,6 +692,17 @@ See
 [`python/notebooks/36_active_set_parametric_sensitivity.ipynb`](https://github.com/jkitchin/pounce/blob/main/python/notebooks/36_active_set_parametric_sensitivity.ipynb)
 for the worked CSTR example behind those numbers, including `predictor_iter`
 sweeps of both modes against re-solve wall time.
+
+The other modes assume that the active constraints have linearly
+independent gradients (LICQ). With more of them active than that, several
+active sets describe the same point, the solution can have a different
+derivative on each side, and a full step is right for neither. Take
+`min (x − 2)²` with `x ≤ 1` and `x ≤ 1 + p`, solved at `p = 0`. Both limits
+are active, `x` stays at 1 as `p` grows and follows it as it falls, and
+`mode="linear"` answers half of `p` both ways. Each limit has a multiplier
+of ordinary size, so neither is at a kink as the next section has it, and
+`degeneracy` does not help. `mode="path"` is right in both directions: it
+releases the limit whose multiplier the change takes to zero.
 
 ### A held solve at a kink: `degeneracy`
 

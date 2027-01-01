@@ -770,7 +770,10 @@ impl PdSensBacksolver {
         // callers route every solve through here without paying a
         // re-factorization for a step that releases nothing.
         if released.is_empty() {
-            return self.solve(rhs, lhs);
+            let scaled = self.engine_rhs(rhs);
+            return self.solve_scaled_space(&scaled, lhs)
+                && self.bound_multipliers_of_released(released, &[], &scaled, lhs)
+                && self.to_natural_units(lhs);
         }
         // Both diagonals: a released row can bound a slack rather than
         // a variable, and taking its `z / s` off the `x` block would
@@ -780,7 +783,7 @@ impl PdSensBacksolver {
         let Some((sigma, sigma_s)) = self.released_sigmas(released) else {
             return false;
         };
-        self.solve_released_prebuilt(released, sigma, sigma_s, None, rhs, lhs, shift)
+        self.solve_released_prebuilt(released, &[], sigma, sigma_s, None, rhs, lhs, shift)
     }
 
     /// [`Self::solve_released_inner`] with the released `Σ` supplied by
@@ -789,10 +792,14 @@ impl PdSensBacksolver {
     /// the sigma object's tag, so a sigma rebuilt per call forces a
     /// re-factorization per call, while a held one factorizes once and
     /// back-solves thereafter.
+    ///
+    /// `raised` names the primal rows whose diagonal carries a path pin's
+    /// addend, see [`Self::bound_multipliers_of_released`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn solve_released_prebuilt(
         &self,
         released: &[usize],
+        raised: &[usize],
         sigma: Rc<dyn pounce_linalg::Vector>,
         sigma_s: Option<Rc<dyn pounce_linalg::Vector>>,
         ratios: Option<(&[Number], &[Number])>,
@@ -803,10 +810,7 @@ impl PdSensBacksolver {
         if rhs.len() != self.dim() || lhs.len() != self.dim() {
             return false;
         }
-        let mut scaled: Vec<Number> = match self.conj.as_ref() {
-            Some(c) => rhs.iter().zip(c.e.iter()).map(|(&r, &e)| r * e).collect(),
-            None => rhs.to_vec(),
-        };
+        let mut scaled = self.engine_rhs(rhs);
         // A released bound's multiplier is fixed at zero, so its row
         // has no equation and the right-hand side there is meaningless.
         // It is also dangerous: the elimination folds a multiplier
@@ -828,18 +832,148 @@ impl PdSensBacksolver {
         if !self.solve_released_scaled(sigma, sigma_s, &scaled, lhs) {
             return false;
         }
-        // In scaled space, before the natural-units conjugation: the
-        // ceiling ratio is a property of the operator that was
-        // factored, and `z / s` is read off the iterate in the frame
-        // that operator lives in (gh#828).
-        if let Some((rx, rs)) = ratios {
-            if !self.rescale_bound_multipliers(lhs, rx, rs) {
-                return false;
+        match ratios {
+            None => {
+                if !self.bound_multipliers_of_released(released, raised, &scaled, lhs) {
+                    return false;
+                }
+            }
+            // In scaled space, before the natural-units conjugation: the
+            // ceiling ratio is a property of the operator that was
+            // factored, and `z / s` is read off the iterate in the frame
+            // that operator lives in (gh#828).
+            Some((rx, rs)) => {
+                if !self.rescale_bound_multipliers(lhs, rx, rs) {
+                    return false;
+                }
             }
         }
+        self.to_natural_units(lhs)
+    }
+
+    /// A right-hand side in natural units, in the frame the factor is in.
+    fn engine_rhs(&self, rhs: &[Number]) -> Vec<Number> {
+        match self.conj.as_ref() {
+            Some(c) => rhs.iter().zip(c.e.iter()).map(|(&r, &e)| r * e).collect(),
+            None => rhs.to_vec(),
+        }
+    }
+
+    /// The inverse for a solution, in place. Always `true`, so it chains.
+    fn to_natural_units(&self, lhs: &mut [Number]) -> bool {
         if let Some(c) = self.conj.as_ref() {
             for (l, &f) in lhs.iter_mut().zip(c.f.iter()) {
                 *l *= f;
+            }
+        }
+        true
+    }
+
+    /// Write the bound-multiplier rows of a released solve, read off the
+    /// stationarity rows rather than the complementarity ones.
+    ///
+    /// The solver recovers a multiplier as `dz = (r_z - z dx) / s`. Where
+    /// the bound is held tightly `z / s` is `1e10` and up, `dx` is what
+    /// is left of a cancellation, and this solve cannot be refined (see
+    /// [`Self::solve_released_scaled`]), so the product is the rounding
+    /// error of `dx` carried up by `z / s`. It is also the wrong factor
+    /// where the diagonal went under the stiffness ceiling (gh#828). The
+    /// walk takes its breakpoints from these rows, so after one release
+    /// the next one was placed by noise: a rate of `-37` came back as
+    /// `+29`.
+    ///
+    /// The row of the variable says the same thing with no large factor
+    /// in it: `dz_L - dz_U = (W + delta) dx + J' dy - r`. Where both
+    /// sides of a variable are bounded, the side with the smaller
+    /// multiplier keeps its complementarity value, which is accurate
+    /// there, and the other takes the rest. The row of a released bound is
+    /// left as it came: `-(z/s) dx`, whose sign tells the refinement that
+    /// the step takes the variable off that bound.
+    ///
+    /// `raised` rows are left as they are. Their diagonal carries an
+    /// addend that belongs to no bound.
+    fn bound_multipliers_of_released(
+        &self,
+        released: &[usize],
+        raised: &[usize],
+        rhs: &[Number],
+        lhs: &mut [Number],
+    ) -> bool {
+        let Some(rows) = self.bound_vars.as_deref() else {
+            return false;
+        };
+        let off = self.offsets();
+        let [delta_x, delta_s, _, _] = self.kkt_perturbations();
+        let mut x = self.template.x.make_new();
+        let mut y_c = self.template.y_c.make_new();
+        let mut y_d = self.template.y_d.make_new();
+        let mut row = self.template.x.make_new();
+        if !(write_rhs_box(&mut x, &lhs[off[0]..off[1]])
+            && write_rhs_box(&mut y_c, &lhs[off[2]..off[3]])
+            && write_rhs_box(&mut y_d, &lhs[off[3]..off[4]]))
+        {
+            return false;
+        }
+        let multiplier = {
+            let data = self.data.borrow();
+            let (Some(w), Some(curr)) = (data.w.as_ref(), data.curr.as_ref()) else {
+                return false;
+            };
+            w.mult_vector(1.0, &*x, 0.0, &mut *row);
+            let cq = self.cq.borrow();
+            cq.curr_jac_c()
+                .trans_mult_vector(1.0, &*y_c, 1.0, &mut *row);
+            cq.curr_jac_d()
+                .trans_mult_vector(1.0, &*y_d, 1.0, &mut *row);
+            let mut z = vec![0.0; off[8] - off[4]];
+            let at = |k: usize| off[k] - off[4]..off[k + 1] - off[4];
+            if !(read_res_block(&*curr.z_l, &mut z[at(4)])
+                && read_res_block(&*curr.z_u, &mut z[at(5)])
+                && read_res_block(&*curr.v_l, &mut z[at(6)])
+                && read_res_block(&*curr.v_u, &mut z[at(7)]))
+            {
+                return false;
+            }
+            z
+        };
+        // What the two sides of each primal row have to add up to,
+        // lower minus upper.
+        let mut balance = vec![0.0; off[2]];
+        if !read_res_block(&*row, &mut balance[off[0]..off[1]]) {
+            return false;
+        }
+        for i in off[0]..off[1] {
+            balance[i] += delta_x * lhs[i] - rhs[i];
+        }
+        for (k, i) in (off[1]..off[2]).enumerate() {
+            balance[i] = delta_s * lhs[i] - lhs[off[3] + k] - rhs[i];
+        }
+        // The held side of each primal row: the larger multiplier of the
+        // ones that stay.
+        let mut held: Vec<Option<usize>> = vec![None; off[2]];
+        for (k, b) in rows.iter().enumerate() {
+            if b.var_row >= off[2] || !(off[4]..off[8]).contains(&b.row) {
+                return false;
+            }
+            if released.contains(&b.row) {
+                continue;
+            }
+            let z = |k: usize| multiplier[rows[k].row - off[4]];
+            if held[b.var_row].is_none_or(|h| z(h) < z(k)) {
+                held[b.var_row] = Some(k);
+            }
+        }
+        for (k, b) in rows.iter().enumerate() {
+            if held[b.var_row] != Some(k) && !released.contains(&b.row) {
+                balance[b.var_row] -= if b.lower { lhs[b.row] } else { -lhs[b.row] };
+            }
+        }
+        for (i, k) in held.iter().enumerate() {
+            if let Some(k) = k
+                && !raised.contains(&i)
+            {
+                let b = &rows[*k];
+                lhs[b.row] = if b.lower { balance[i] } else { -balance[i] };
             }
         }
         true
@@ -925,7 +1059,7 @@ impl PdSensBacksolver {
         let Some((sigma_x, sigma_s)) = self.active_set_sigmas(released, &pins) else {
             return false;
         };
-        self.solve_released_prebuilt(released, sigma_x, sigma_s, None, rhs, lhs, false)
+        self.solve_released_prebuilt(released, pinned, sigma_x, sigma_s, None, rhs, lhs, false)
     }
 
     /// The barrier's **primal** diagonals with each released bound's
@@ -2726,6 +2860,13 @@ impl PdSensBacksolver {
         /// refinement. What `BROKEN` is for, a row off by a tenth and
         /// more, is `test_a_sensitivity_step_with_a_large_objective_factor`.
         const BROKEN: Number = 1e-3;
+        /// Residual at which the rows hold with a step of zero, relative to
+        /// the largest term they could have at the first residual. A force on
+        /// a variable the rows decide moves nothing, and what the first solve
+        /// returns is round-off of zero. It is as large as its own residual,
+        /// and both fall by full precision with every correction, so neither
+        /// is ever small beside the other.
+        const VANISHED: Number = ROUNDING * ROUNDING;
         const MAX_STEPS: usize = 5;
 
         let off = self.offsets();
@@ -2736,6 +2877,7 @@ impl PdSensBacksolver {
         let mut correction = vec![0.0; rhs.len()];
         let mut last = Number::INFINITY;
         let mut allowed = 0.0;
+        let mut first_term = None;
         for _ in 0..=MAX_STEPS {
             let Some(term) = self.row_residual(rhs, lhs, &mut resid[rows.clone()]) else {
                 return true;
@@ -2748,7 +2890,7 @@ impl PdSensBacksolver {
             } else {
                 (rounding, BROKEN * term)
             };
-            if size <= holds {
+            if size <= holds || size <= VANISHED * *first_term.get_or_insert(term) {
                 return true;
             }
             if !(size < 0.5 * last) {
@@ -2932,6 +3074,33 @@ impl SensBacksolver for PdSensBacksolver {
         self.solve_released_inner(released, rhs, lhs, true)
     }
 
+    /// The constraint rows, which neither a release nor a pin changes.
+    fn residual(
+        &self,
+        _released: &[usize],
+        rhs: &[Number],
+        lhs: &[Number],
+        out: &mut [Number],
+    ) -> bool {
+        if [rhs.len(), lhs.len(), out.len()] != [self.dim(); 3] {
+            return false;
+        }
+        let off = self.offsets();
+        let rhs = self.engine_rhs(rhs);
+        let mut lhs = lhs.to_vec();
+        if let Some(c) = &self.conj {
+            lhs.iter_mut().zip(c.f.iter()).for_each(|(l, f)| *l /= f);
+        }
+        out.fill(0.0);
+        if (self.row_residual(&rhs, &lhs, &mut out[off[2]..off[4]])).is_none() {
+            return false;
+        }
+        if let Some(c) = &self.conj {
+            out.iter_mut().zip(c.e.iter()).for_each(|(o, e)| *o /= e);
+        }
+        true
+    }
+
     fn solve_released_pinned(
         &self,
         released: &[usize],
@@ -2951,24 +3120,10 @@ impl SensBacksolver for PdSensBacksolver {
     /// the z/v bound-multiplier rows. Use
     /// [`Self::solve_scaled_space`] for the raw factor.
     fn solve(&self, rhs: &[Number], lhs: &mut [Number]) -> bool {
-        match &self.conj {
-            None => self.solve_scaled_space(rhs, lhs),
-            Some(c) => {
-                let total = self.dim();
-                if rhs.len() != total || lhs.len() != total {
-                    return false;
-                }
-                let rhs_scaled: Vec<Number> =
-                    rhs.iter().zip(c.e.iter()).map(|(&r, &ei)| r * ei).collect();
-                if !self.solve_scaled_space(&rhs_scaled, lhs) {
-                    return false;
-                }
-                for (l, &fi) in lhs.iter_mut().zip(c.f.iter()) {
-                    *l *= fi;
-                }
-                true
-            }
+        if rhs.len() != self.dim() || lhs.len() != self.dim() {
+            return false;
         }
+        self.solve_scaled_space(&self.engine_rhs(rhs), lhs) && self.to_natural_units(lhs)
     }
 }
 

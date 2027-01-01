@@ -2807,7 +2807,8 @@ impl QpSensitivity {
     ///
     /// Returns `(dx, segments)`; each [`PathSegment`] records the fraction of
     /// the perturbation at which a bound was reached or released, and which
-    /// variable it belonged to.
+    /// variable it belonged to. An error where the perturbed problem is
+    /// infeasible, naming the fraction past which it is.
     ///
     /// Runs `pounce_sens_core::boundcheck::step_along_path` — the NLP arm's
     /// code, reached through [`backsolver`](Self::backsolver).
@@ -4916,6 +4917,36 @@ impl SensBacksolver for QpKktBacksolver {
 
     fn solve_released_step(&self, released: &[usize], rhs: &[Number], lhs: &mut [Number]) -> bool {
         self.solve_released_inner(released, rhs, lhs, true)
+    }
+
+    fn residual(
+        &self,
+        released: &[usize],
+        rhs: &[Number],
+        lhs: &[Number],
+        out: &mut [Number],
+    ) -> bool {
+        if [rhs.len(), lhs.len(), out.len()] != [self.dim; 3] {
+            return false;
+        }
+        let mut key = released.to_vec();
+        key.sort_unstable();
+        key.dedup();
+        if !key.is_empty() && !self.ensure_released(&key) {
+            return false;
+        }
+        let slot = self.released.borrow();
+        let kkt = match slot.as_ref() {
+            Some(rf) if !key.is_empty() => &rf.kkt,
+            _ => &*self.kkt,
+        };
+        let KktPattern { airn, ajcn, scale } = &*kkt.pattern;
+        let scaled: Vec<f64> = lhs.iter().zip(scale).map(|(v, s)| v / s).collect();
+        kkt_matvec(airn, ajcn, &kkt.vals_true, &scaled, out);
+        for ((o, r), s) in out.iter_mut().zip(rhs).zip(scale) {
+            *o = r - *o / s;
+        }
+        true
     }
 }
 

@@ -1090,6 +1090,8 @@ impl HessianProgram {
                             };
                             scratch[adj_dot_a as usize] += wd_v * p_a + w_v * dp_a;
                         }
+                    } else if u > 0.0 {
+                        scratch[adj_dot_a as usize] += w_v * dr / u;
                     }
                     if u > 0.0 {
                         let ln_u = u.ln();
@@ -1585,6 +1587,10 @@ mod tests {
         let tape = Tape::build(&e);
         assert_program_matches_tape(&tape, &[2.5, 1.4], 1.0);
         assert_program_matches_tape(&tape, &[0.6, 2.1], -1.0);
+        // An exponent of zero, with the mixed entry read from either side.
+        assert_program_matches_tape(&tape, &[0.6, 0.0], 1.0);
+        let swapped = Tape::build(&pow(var(1), var(0)));
+        assert_program_matches_tape(&swapped, &[0.0, 0.6], 1.0);
     }
 
     #[test]
